@@ -583,11 +583,40 @@ RSpec.describe Kiosk do
       expect(kiosk.identify_my_kiosk).to be_nil
     end
 
-    it 'returns nil without a command when no kiosk matches' do
+    it 'returns nil without a command when the room has no kiosk at all' do
       SessionVars.kiosk_name = 'jaggedly dendritic crystalline kiosk'
-      room_holds('heptagonally symmetrical crystalline kiosk', 'wooden bench')
+      room_holds('wooden bench')
       expect(kiosk.identify_my_kiosk).to be_nil
       expect(commands).to be_empty
+    end
+
+    context 'when the remembered long name is stale, e.g. PRIA was recast while the script was not running' do
+      it 'forgets the name and finds our kiosk among every kiosk in the room' do
+        SessionVars.kiosk_name = 'vitreous crystalline kiosk'
+        room_holds('heptagonally symmetrical crystalline kiosk', 'jaggedly dendritic crystalline kiosk')
+        we_own('second kiosk')
+
+        expect(kiosk.identify_my_kiosk).to eq('second kiosk')
+        expect(SessionVars.kiosk_name).to be_nil
+      end
+
+      it "tries the rest when the only kiosk with the remembered name is someone else's" do
+        SessionVars.kiosk_name = 'jaggedly dendritic crystalline kiosk'
+        room_holds('jaggedly dendritic crystalline kiosk', 'heptagonally symmetrical crystalline kiosk')
+        we_own('second kiosk')
+
+        expect(kiosk.identify_my_kiosk).to eq('second kiosk')
+        expect(commands).to eq(['rub first kiosk', 'rub first kiosk', 'rub second kiosk', 'rub second kiosk'])
+      end
+
+      it 'returns nil after a single pass over every kiosk when none is ours' do
+        SessionVars.kiosk_name = 'vitreous crystalline kiosk'
+        room_holds('heptagonally symmetrical crystalline kiosk', 'jaggedly dendritic crystalline kiosk')
+        we_own
+
+        expect(kiosk.identify_my_kiosk).to be_nil
+        expect(commands).to eq(['rub first kiosk', 'rub second kiosk'])
+      end
     end
 
     it 'uses a customised kiosk noun for both matching and ordinals' do
