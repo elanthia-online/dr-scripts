@@ -642,6 +642,30 @@ RSpec.describe Kiosk do
       expect(SessionVars.kiosk_name).to eq('vitreous crystalline kiosk')
     end
 
+    context 'when the kiosk waggle has no recast' do
+      before { settings.waggle_sets['kiosk']['Prosperity in Absentia'].delete('recast') }
+
+      # The reported crash: "comparison of Integer with nil failed" at the recast check.
+      it 'leaves PRIA alone while it is up, as DRCA.cast_spells would' do
+        pria_active(1)
+        expect(DRCA).not_to receive(:do_buffs)
+        expect { kiosk.create_kiosk }.not_to raise_error
+      end
+
+      it 'still casts a new kiosk when PRIA is down' do
+        pria_active(nil)
+        expect(DRCA).to receive(:do_buffs).with(settings, 'kiosk')
+        kiosk.create_kiosk
+      end
+    end
+
+    it 'leaves PRIA alone, rather than crashing, when there is no kiosk waggle at all' do
+      settings.waggle_sets = {}
+      pria_active(1)
+      expect(DRCA).not_to receive(:do_buffs)
+      expect { kiosk.create_kiosk }.not_to raise_error
+    end
+
     it 'recasts after a failed attempt even with PRIA up' do
       failed = build_kiosk(failed_attempt: true)
       expect(DRCA).to receive(:do_buffs)

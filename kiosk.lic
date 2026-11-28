@@ -115,14 +115,16 @@ class Kiosk
       echo "failed_attempt: #{@failed_attempt}"
     end
 
-    return unless DRSpells.active_spells['Prosperity in Absentia'].nil? ||
-                  DRSpells.active_spells['Prosperity in Absentia'].to_i <= @settings.waggle_sets['kiosk']['Prosperity in Absentia']['recast'] ||
-                  @failed_attempt
+    remaining = DRSpells.active_spells['Prosperity in Absentia']
+    # recast can be nil, and comparing against it crashed. Treat nil as
+    # DRCA.cast_spells does: no refresh while the spell is up.
+    recast = @settings.waggle_sets&.dig('kiosk', 'Prosperity in Absentia', 'recast')
+    return unless remaining.nil? || (recast && remaining.to_i <= recast) || @failed_attempt
 
     DRCT.walk_to(@kiosk_room)
     DRCI.get_item_if_not_held?(@tessera)
 
-    cast_type = DRSpells.active_spells['Prosperity in Absentia'].nil? ? 'new' : 'refresh'
+    cast_type = remaining.nil? ? 'new' : 'refresh'
     if cast_type == 'new'
       # A new kiosk has a new long name. If the flag misses its announcement,
       # identify_my_kiosk then probes every kiosk rather than filtering on the old name.
