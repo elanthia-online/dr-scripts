@@ -107,6 +107,15 @@ class Kiosk
     exit
   end
 
+  NO_PRIA_WAGGLE_MESSAGE = "kiosk: There's no 'kiosk' waggle with Prosperity in Absentia to cast a new kiosk, so I'm leaving PRIA up. " \
+                           "If the kiosk is gone, release PRIA and cast it again by hand, or add the waggle."
+
+  # True when the kiosk waggle can cast PRIA. DRCA.do_buffs casts from that
+  # waggle, so without it a released kiosk can't be replaced.
+  def pria_in_waggle?
+    !@settings.waggle_sets&.dig('kiosk', 'Prosperity in Absentia').nil?
+  end
+
   def create_kiosk
     if @debug
       echo "create_kiosk"
@@ -233,6 +242,10 @@ class Kiosk
     if report.empty?
       if @failed_attempt
         DRC.message("kiosk: Unable to gather a report.")
+        exit
+      end
+      unless pria_in_waggle?
+        DRC.message(NO_PRIA_WAGGLE_MESSAGE)
         exit
       end
       @failed_attempt = true
