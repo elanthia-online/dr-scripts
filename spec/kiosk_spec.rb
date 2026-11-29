@@ -790,6 +790,18 @@ RSpec.describe Kiosk do
       expect(tessera_timeouts).to be_empty
     end
 
+    [
+      'Bob says, "You do not have an active manifestation of the Prosperity in Absentia spell at this time."',
+      "Bob says, \"#{KIOSK_NO_KIOSK_STREAM[1]}\""
+    ].each do |speech|
+      it "takes the report, not room speech quoting the no-kiosk reply ahead of it (#{speech[0, 40]}...)" do
+        tessera_sends([speech, *KIOSK_REPORT_STREAM])
+
+        expect(kiosk.gather_report['markup']).to eq(55)
+        expect(fput_commands).not_to include('release PRIA')
+      end
+    end
+
     it 'gets the tessera in hand first' do
       expect(DRCI).to receive(:get_item_if_not_held?).with('tessera').ordered.and_return(true)
       expect(Lich::Util).to receive(:issue_command).ordered.and_return(KIOSK_REPORT.dup)
