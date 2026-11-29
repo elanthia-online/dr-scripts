@@ -152,8 +152,8 @@ class Kiosk
   # the run starts over from the new kiosk's report. After that, exit.
   #
   # Only a kiosk shown to be missing from cast_room is recast: identify_my_kiosk
-  # doesn't check that its walk arrived, so look again once there, and a kiosk
-  # that didn't answer RUB may still be ours.
+  # doesn't check that its walk arrived, so LOOK and scan again once there, and
+  # a kiosk that didn't answer RUB may still be ours.
   def require_my_kiosk(force = false)
     kiosk = identify_my_kiosk(force)
     return kiosk if kiosk
@@ -167,6 +167,11 @@ class Kiosk
       exit
     end
 
+    # The scan reads DRRoom.room_objs, which changes only when the game sends
+    # the room's objects. LOOK makes it send them, so a kiosk the list missed
+    # isn't taken for gone.
+    fput('look')
+    pause 0.5
     kiosk = identify_my_kiosk(true)
     return kiosk if kiosk
 

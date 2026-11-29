@@ -3333,7 +3333,8 @@ kiosk_settings:
   # Leave markup out of your own kiosk_settings to keep a markup you set by hand.
   # A new PRIA cast doesn't keep the old kiosk's markup, so when kiosk recasts
   # PRIA itself, it sets the new kiosk to the old kiosk's markup, if it could
-  # read the old kiosk's report first.
+  # read the old kiosk's report first. A run starts over for this only once: if
+  # it has to cast PRIA again in the same run, that kiosk keeps the new-cast markup.
   markup: 0
   # The maximum amount of copper kronar you'll load your kiosk with (probably 1000 plat, unless you can't afford it)
   target_deposit: 10000000

@@ -252,7 +252,7 @@ RSpec.describe Kiosk do
 
         instance.send(:initialize)
 
-        expect(fput_commands).to eq(['release PRIA', 'perceive self'])
+        expect(fput_commands).to eq(['look', 'release PRIA', 'perceive self'])
       end
 
       it "gives the new kiosk the old kiosk's markup when the markup setting is absent" do
@@ -785,7 +785,7 @@ RSpec.describe Kiosk do
         expect(kiosk).to receive(:create_kiosk).ordered
 
         expect { kiosk.require_my_kiosk }.to throw_symbol(:kiosk_recast)
-        expect(fput_commands).to eq(['release PRIA', 'perceive self'])
+        expect(fput_commands).to eq(['look', 'release PRIA', 'perceive self'])
         expect(kiosk.instance_variable_get(:@failed_attempt)).to be(true)
       end
 
@@ -804,7 +804,7 @@ RSpec.describe Kiosk do
         expect(DRC).to receive(:message).with(/no 'kiosk' waggle with Prosperity in Absentia/)
 
         expect { kiosk.require_my_kiosk }.to raise_error(SystemExit)
-        expect(fput_commands).to be_empty
+        expect(fput_commands).to eq(['look'])
       end
 
       it 'exits with a message naming cast_room once PRIA has already been recast this run' do
@@ -836,19 +836,32 @@ RSpec.describe Kiosk do
       expect(fput_commands).not_to include('release PRIA')
     end
 
+    it "finds our kiosk when the room's object list missed it until LOOK" do
+      # The room object list only changes when the game sends it; LOOK makes it.
+      room_holds
+      allow(kiosk).to receive(:fput).and_wrap_original do |original, command|
+        original.call(command)
+        room_holds('jaggedly dendritic crystalline kiosk') if command == 'look'
+      end
+      game_replies { |command| command.start_with?('rub') ? KIOSK_RUB_TO_POUCH : nil }
+
+      expect(kiosk.require_my_kiosk).to eq('first kiosk')
+      expect(fput_commands).to eq(['look'])
+    end
+
     it "exits without releasing PRIA when a kiosk in cast_room doesn't answer RUB, as it may be ours" do
       game_replies { |_command| nil }
       expect(DRC).to receive(:message).with(/didn't answer RUB/)
 
       expect { kiosk.require_my_kiosk }.to raise_error(SystemExit)
-      expect(fput_commands).to be_empty
+      expect(fput_commands).to eq(['look'])
     end
 
     it "recasts when every kiosk in cast_room answers that it's someone else's" do
       game_replies { |_command| KIOSK_NOT_OWNER }
 
       expect { kiosk.require_my_kiosk }.to throw_symbol(:kiosk_recast)
-      expect(fput_commands).to eq(['release PRIA', 'perceive self'])
+      expect(fput_commands).to eq(['look', 'release PRIA', 'perceive self'])
     end
   end
 
