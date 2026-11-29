@@ -46,6 +46,27 @@ KIOSK_REPORT = [
   'The floating data fades with a friendly chime, leaving you blinking away a brief visual afterglow.'
 ].freeze
 
+# The whole stream for that report, as the game sends it: the lines before the
+# report and the Roundtime after the chime. Same transcripts.
+KIOSK_REPORT_STREAM = [
+  'You send your clear tessera a wordless thought of acquiescence.',
+  "Your head fills with the psychic backlash of the Negotiants' chatter, \"... TRANSACTIONAL ANALYSIS ALIGNS WITH " \
+  'INCENTIVE-PERSUASION REWARD-CAPTIVITY COMPOUNDING EQUITY-JURISDICTIONAL PROGRESSION...", cut short when the tessera ' \
+  'swiftly rearranges in a series of involutions, and a silvery-voiced message ringing of glass and order echoes in ' \
+  'your mind, "Analysis complete.  Audit-abstraction follows."',
+  *KIOSK_REPORT,
+  'Roundtime: 6 sec.'
+].freeze
+
+# Verbatim from a player's transcript: PRIA still up after logging out, but
+# its kiosk gone.
+KIOSK_NO_KIOSK_STREAM = [
+  'You send your clear tessera a wordless thought of acquiescence.',
+  'A silvery-voiced message ringing of glass and order echoes in your mind, "You do not have an active manifestation ' \
+  'of the Prosperity in Absentia spell at this time."',
+  'Roundtime: 5 sec.'
+].freeze
+
 # The replies below are shaped to the phrases kiosk.lic matches, not copied
 # from a log. Each keeps the matched phrase intact and adds the kind of
 # surrounding text the game sends, so a too-loose or too-tight pattern shows.
@@ -735,11 +756,50 @@ RSpec.describe Kiosk do
       allow(Lich::Util).to receive(:issue_command).and_return(KIOSK_REPORT.dup)
     end
 
-    it 'asks the tessera for its report between the start and end lines, without XML' do
-      expect(Lich::Util).to receive(:issue_command).with(
-        'ask my tessera about report', /key sales data:$/, /The floating data fades with a friendly chime/, usexml: false
-      ).and_return(KIOSK_REPORT.dup)
+    it 'asks the tessera for its report, without XML' do
+      expect(Lich::Util).to receive(:issue_command).with('ask my tessera about report', Regexp, Regexp, usexml: false).and_return(KIOSK_REPORT.dup)
       kiosk.gather_report
+    end
+
+    # What Lich::Util.issue_command collects from a stream of game lines with
+    # the given patterns: from the first line matching the start pattern through
+    # the first later line matching the end pattern, or to the end of the stream
+    # (its timeout, recorded in tessera_timeouts) when no end line comes.
+    #
+    # @param stream [Array<String>] the game's lines, in order
+    # @return [void]
+    def tessera_sends(stream)
+      allow(Lich::Util).to receive(:issue_command) do |command, start_pattern, end_pattern, **|
+        first = stream.index { |line| line.match?(start_pattern) }
+        last = first && ((first + 1)...stream.size).find { |i| stream[i].match?(end_pattern) }
+        tessera_timeouts << command unless last
+        first ? stream[first..last] : []
+      end
+    end
+
+    let(:tessera_timeouts) { [] }
+
+    it "catches the real report from its start line through the chime, stopping short of the Roundtime after it" do
+      tessera_sends(KIOSK_REPORT_STREAM)
+      expect(kiosk.ask_for_report).to eq(KIOSK_REPORT)
+    end
+
+    it "recognises the tessera's no-kiosk reply and ends on its Roundtime instead of timing out" do
+      tessera_sends(KIOSK_NO_KIOSK_STREAM)
+      expect(kiosk.ask_for_report).to eq(:no_kiosk)
+      expect(tessera_timeouts).to be_empty
+    end
+
+    [
+      'Bob says, "You do not have an active manifestation of the Prosperity in Absentia spell at this time."',
+      "Bob says, \"#{KIOSK_NO_KIOSK_STREAM[1]}\""
+    ].each do |speech|
+      it "takes the report, not room speech quoting the no-kiosk reply ahead of it (#{speech[0, 40]}...)" do
+        tessera_sends([speech, *KIOSK_REPORT_STREAM])
+
+        expect(kiosk.gather_report['markup']).to eq(55)
+        expect(fput_commands).not_to include('release PRIA')
+      end
     end
 
     it 'gets the tessera in hand first' do
@@ -810,6 +870,12 @@ RSpec.describe Kiosk do
         expect(fput_commands).to eq(['release PRIA', 'perceive self'])
       end
 
+      it 'still asks twice when the second reply is the one that arrives' do
+        allow(Lich::Util).to receive(:issue_command).and_return([], KIOSK_REPORT.dup)
+        kiosk.gather_report
+        expect(Lich::Util).to have_received(:issue_command).twice
+      end
+
       it 'exits when the recast kiosk gives no report either, having released PRIA only once' do
         allow(Lich::Util).to receive(:issue_command).and_return([])
         expect(DRC).to receive(:message).with(/Unable to gather a report/)
@@ -846,6 +912,28 @@ RSpec.describe Kiosk do
 
         expect { kiosk.gather_report }.to raise_error(SystemExit)
         expect(fput_commands).not_to include('release PRIA')
+      end
+    end
+
+    context 'when PRIA is up but its kiosk is gone, e.g. after logging out' do
+      before { allow(kiosk).to receive(:create_kiosk) }
+
+      it 'releases PRIA and recasts after the first no-kiosk reply, without asking again' do
+        tessera_sends(KIOSK_NO_KIOSK_STREAM)
+        expect(kiosk).to(receive(:create_kiosk).once { tessera_sends(KIOSK_REPORT_STREAM) })
+
+        expect(kiosk.gather_report['markup']).to eq(55)
+        expect(fput_commands).to eq(['release PRIA', 'perceive self'])
+        expect(Lich::Util).to have_received(:issue_command).twice
+      end
+
+      it 'exits with a message when the tessera still reports no kiosk after the recast' do
+        tessera_sends(KIOSK_NO_KIOSK_STREAM)
+        expect(DRC).to receive(:message).with(/still reports no kiosk after recasting PRIA/)
+
+        expect { kiosk.gather_report }.to raise_error(SystemExit)
+        expect(fput_commands.count('release PRIA')).to eq(1)
+        expect(Lich::Util).to have_received(:issue_command).twice
       end
     end
   end
