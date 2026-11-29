@@ -642,6 +642,30 @@ RSpec.describe Kiosk do
       expect(SessionVars.kiosk_name).to eq('vitreous crystalline kiosk')
     end
 
+    context 'when the kiosk waggle has no recast' do
+      before { settings.waggle_sets['kiosk']['Prosperity in Absentia'].delete('recast') }
+
+      # The reported crash: "comparison of Integer with nil failed" at the recast check.
+      it 'leaves PRIA alone while it is up, as DRCA.cast_spells would' do
+        pria_active(1)
+        expect(DRCA).not_to receive(:do_buffs)
+        expect { kiosk.create_kiosk }.not_to raise_error
+      end
+
+      it 'still casts a new kiosk when PRIA is down' do
+        pria_active(nil)
+        expect(DRCA).to receive(:do_buffs).with(settings, 'kiosk')
+        kiosk.create_kiosk
+      end
+    end
+
+    it 'leaves PRIA alone, rather than crashing, when there is no kiosk waggle at all' do
+      settings.waggle_sets = {}
+      pria_active(1)
+      expect(DRCA).not_to receive(:do_buffs)
+      expect { kiosk.create_kiosk }.not_to raise_error
+    end
+
     it 'recasts after a failed attempt even with PRIA up' do
       failed = build_kiosk(failed_attempt: true)
       expect(DRCA).to receive(:do_buffs)
@@ -793,6 +817,35 @@ RSpec.describe Kiosk do
         expect { kiosk.gather_report }.to raise_error(SystemExit)
         expect(fput_commands.count('release PRIA')).to eq(1)
         expect(Lich::Util).to have_received(:issue_command).exactly(4).times
+      end
+
+      # e.g. a kiosk cast by hand: releasing it would leave nothing to cast a new one with.
+      context 'with no kiosk waggle to cast a new kiosk from' do
+        before { settings.waggle_sets.delete('kiosk') }
+
+        it 'leaves PRIA up and exits after two missed replies' do
+          allow(Lich::Util).to receive(:issue_command).and_return([])
+          expect(DRC).to receive(:message).with(/no 'kiosk' waggle with Prosperity in Absentia/)
+          expect(kiosk).not_to receive(:create_kiosk)
+
+          expect { kiosk.gather_report }.to raise_error(SystemExit)
+          expect(fput_commands).not_to include('release PRIA')
+        end
+
+        it 'still reads a report that arrives' do
+          allow(Lich::Util).to receive(:issue_command).and_return(KIOSK_REPORT.dup)
+
+          expect(kiosk.gather_report['markup']).to eq(55)
+        end
+      end
+
+      it 'leaves PRIA up when the kiosk waggle has no Prosperity in Absentia in it' do
+        settings.waggle_sets['kiosk'] = { 'Khri Prowess' => { 'abbrev' => 'prowess' } }
+        allow(Lich::Util).to receive(:issue_command).and_return([])
+        expect(DRC).to receive(:message).with(/no 'kiosk' waggle with Prosperity in Absentia/)
+
+        expect { kiosk.gather_report }.to raise_error(SystemExit)
+        expect(fput_commands).not_to include('release PRIA')
       end
     end
   end
