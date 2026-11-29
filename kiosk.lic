@@ -37,8 +37,9 @@ class Kiosk
       DRCI.put_away_item?(@tessera) if DRCI.in_hands?(@tessera)
     end
 
-    # A kiosk missing from cast_room is recast there (see require_my_kiosk),
-    # which starts the run over from a fresh report. That happens at most once.
+    # A kiosk missing from cast_room is recast there (see require_my_kiosk), and
+    # one that ran out mid-run is cast again (see identify_my_kiosk). Either
+    # starts the run over from a fresh report, at most once.
     tend_kiosk unless catch(:kiosk_recast) { tend_kiosk || true }
 
     DRCI.put_away_item?(@tessera)
@@ -57,8 +58,18 @@ class Kiosk
   end
 
   # Releases PRIA and casts a new kiosk in cast_room. The kiosk's coins and
-  # uncollected sales survive the release. Only one recast per run.
+  # uncollected sales survive the release. Only one recast per run. Nothing is
+  # released unless the new kiosk can be cast, and cast in cast_room.
   def recast_kiosk
+    unless pria_in_waggle?
+      DRC.message(NO_PRIA_WAGGLE_MESSAGE)
+      exit
+    end
+    unless DRCT.walk_to(@kiosk_room)
+      DRC.message("kiosk: Couldn't reach cast_room #{@kiosk_room}, so I'm not recasting PRIA. Check cast_room.")
+      exit
+    end
+
     @failed_attempt = true
     fput('release PRIA')
     fput('perceive self')
@@ -79,7 +90,14 @@ class Kiosk
 
     return @my_kiosk if @my_kiosk && !force
 
-    create_kiosk unless DRSpells.active_spells['Prosperity in Absentia']
+    unless DRSpells.active_spells['Prosperity in Absentia']
+      # PRIA ran out mid-run. The new kiosk doesn't keep the old one's markup,
+      # so start the run over from its report, as a recast does.
+      restart = !@failed_attempt
+      @failed_attempt = true
+      create_kiosk
+      throw :kiosk_recast if restart
+    end
 
     DRCT.walk_to(@kiosk_room)
     if Flags['kiosk-desc']
@@ -107,8 +125,11 @@ class Kiosk
     # It toggles the payout mode between pouch and bundle, so rub again on our kiosk to restore it.
     # Every candidate is probed, including a lone match, so a foreign kiosk is caught here
     # and require_my_kiosk exits cleanly instead of the caller sending commands at it.
+    # A kiosk that doesn't answer may be ours, so nil then doesn't mean none is.
+    @kiosk_unsure = false
     found = kiosks.find do |kiosk|
       result = DRC.bput("rub #{kiosk}", 'It is now set to pay out pouch sales', 'It is now set to pay out bundle sales', 'As you are not the owner of')
+      @kiosk_unsure = true if result.empty?
       next false unless result.start_with?('It is now set to pay out')
 
       DRC.bput("rub #{kiosk}", 'It is now set to pay out pouch sales', 'It is now set to pay out bundle sales')
@@ -129,19 +150,33 @@ class Kiosk
   # The kiosk may be up somewhere else, e.g. cast before cast_room changed, or
   # by hand. The first time, recast it in cast_room and throw :kiosk_recast so
   # the run starts over from the new kiosk's report. After that, exit.
+  #
+  # Only a kiosk shown to be missing from cast_room is recast: identify_my_kiosk
+  # doesn't check that its walk arrived, so look again once there, and a kiosk
+  # that didn't answer RUB may still be ours.
   def require_my_kiosk(force = false)
     kiosk = identify_my_kiosk(force)
     return kiosk if kiosk
 
     if @failed_attempt
       DRC.message("kiosk: Unable to identify my kiosk in room #{@kiosk_room}, even after recasting PRIA. Check cast_room.")
-    elsif !DRCT.walk_to(@kiosk_room)
-      DRC.message("kiosk: Couldn't reach cast_room #{@kiosk_room}, so I'm not recasting PRIA. Check cast_room.")
-    else
-      recast_kiosk
-      throw :kiosk_recast
+      exit
     end
-    exit
+    unless DRCT.walk_to(@kiosk_room)
+      DRC.message("kiosk: Couldn't reach cast_room #{@kiosk_room}, so I'm not recasting PRIA. Check cast_room.")
+      exit
+    end
+
+    kiosk = identify_my_kiosk(true)
+    return kiosk if kiosk
+
+    if @kiosk_unsure
+      DRC.message("kiosk: A kiosk in room #{@kiosk_room} didn't answer RUB, so I can't tell if mine is there. Not recasting PRIA.")
+      exit
+    end
+
+    recast_kiosk
+    throw :kiosk_recast
   end
 
   NO_PRIA_WAGGLE_MESSAGE = "kiosk: There's no 'kiosk' waggle with Prosperity in Absentia to cast a new kiosk, so I'm leaving PRIA up. " \
@@ -299,10 +334,6 @@ class Kiosk
     if report == :no_kiosk || report.empty?
       if @failed_attempt
         DRC.message(report == :no_kiosk ? "kiosk: The #{@tessera} still reports no kiosk after recasting PRIA." : "kiosk: Unable to gather a report.")
-        exit
-      end
-      unless pria_in_waggle?
-        DRC.message(NO_PRIA_WAGGLE_MESSAGE)
         exit
       end
       recast_kiosk
