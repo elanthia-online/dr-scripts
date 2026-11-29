@@ -88,13 +88,19 @@ class Kiosk
     # It toggles the payout mode between pouch and bundle, so rub again on our kiosk to restore it.
     # Every candidate is probed, including a lone match, so a foreign kiosk is caught here
     # and require_my_kiosk exits cleanly instead of the caller sending commands at it.
-    kiosks.find do |kiosk|
+    found = kiosks.find do |kiosk|
       result = DRC.bput("rub #{kiosk}", 'It is now set to pay out pouch sales', 'It is now set to pay out bundle sales', 'As you are not the owner of')
       next false unless result.start_with?('It is now set to pay out')
 
       DRC.bput("rub #{kiosk}", 'It is now set to pay out pouch sales', 'It is now set to pay out bundle sales')
       true
     end
+    return found if found || SessionVars.kiosk_name.nil?
+
+    # The remembered long name can be stale: a kiosk cast while this script
+    # wasn't running has a new name the flag never saw. Forget it and try every kiosk.
+    SessionVars.kiosk_name = nil
+    identify_my_kiosk(true)
   end
 
   # identify_my_kiosk, but not finding a kiosk is fatal. Otherwise callers send
