@@ -48,6 +48,9 @@ class Kiosk
   def tend_kiosk
     create_kiosk
     report = gather_report
+    # A new cast doesn't keep the old kiosk's markup, so note it before
+    # anything can recast.
+    @markup_before_recast = report['markup'] unless @failed_attempt
     ensure_markup(report['markup'])
     refill_kiosk(report['on_hand_amount'])
     withdraw_kiosk(report['pouch_amount'], report['bundle_amount'])
@@ -187,16 +190,25 @@ class Kiosk
     target.clamp(-10, 80) # Must be between -10 and 80
   end
 
+  # The markup to hold the kiosk at: the markup setting, or, when that's unset,
+  # the markup in the run's first report, which is the old kiosk's if the run
+  # then recast it. Nil means leave the markup alone.
+  def markup_to_keep
+    return target_markup if @kiosk_settings['markup']
+
+    @markup_before_recast
+  end
+
   # current_markup comes from the tessera report, so checking it costs no roundtime.
   def ensure_markup(current_markup)
-    return unless @kiosk_settings['markup']
+    target = markup_to_keep
+    return unless target
 
     if current_markup.nil?
       DRC.message("kiosk: Couldn't read the markup from the report, so I'm leaving it alone.")
       return
     end
 
-    target = target_markup
     echo "ensure_markup: current=#{current_markup}, target=#{target}" if @debug
     return if current_markup == target
 

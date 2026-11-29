@@ -254,6 +254,29 @@ RSpec.describe Kiosk do
         expect(fput_commands).to eq(['release PRIA', 'perceive self'])
       end
 
+      it "gives the new kiosk the old kiosk's markup when the markup setting is absent" do
+        kiosk_settings.delete('markup')
+        instance = Kiosk.allocate
+        allow(instance).to receive(:before_dying)
+        allow(instance).to receive(:create_kiosk)
+        allow(instance).to receive(:identify_my_kiosk).and_return(nil, 'first kiosk')
+        allow(instance).to receive(:gather_report).and_return(report, recast_report)
+        # The refill finds no kiosk of ours; the real require_my_kiosk recasts.
+        allow(instance).to receive(:refill_kiosk).with(1) { instance.require_my_kiosk }
+        allow(instance).to receive(:refill_kiosk).with(4)
+        allow(instance).to receive(:withdraw_kiosk)
+        markup = 0
+        game_replies do |command|
+          markup += 5 if command.start_with?('pull')
+          "You adjust the kiosk.  The markup is now set to #{markup}%."
+        end
+
+        instance.send(:initialize)
+
+        # The old kiosk reported 15%, the new one 0%.
+        expect(commands).to eq(['pull first kiosk'] * 3)
+      end
+
       it 'exits rather than recasting a second time' do
         instance = Kiosk.allocate
         allow(instance).to receive(:before_dying)
@@ -408,6 +431,32 @@ RSpec.describe Kiosk do
       expect(DRCT).not_to receive(:walk_to)
       kiosk.ensure_markup(40)
       expect(commands).to be_empty
+    end
+
+    context 'when the markup setting is absent and this run recast the kiosk' do
+      subject(:kiosk) { build_kiosk(my_kiosk: 'first kiosk', failed_attempt: true, markup_before_recast: old_markup) }
+
+      before { kiosk_settings.delete('markup') }
+
+      context 'with the old kiosk at 30%' do
+        let(:old_markup) { 30 }
+
+        it 'sets the new kiosk to the old markup, since a new cast does not keep it' do
+          kiosk_markup_starts_at(0)
+          kiosk.ensure_markup(0)
+          expect(commands).to eq(['pull first kiosk'] * 6)
+        end
+      end
+
+      context 'with the old markup unreadable' do
+        let(:old_markup) { nil }
+
+        it 'leaves the new kiosk alone' do
+          expect(DRCT).not_to receive(:walk_to)
+          kiosk.ensure_markup(0)
+          expect(commands).to be_empty
+        end
+      end
     end
 
     it 'still enforces a markup setting of 0, which Ruby treats as set' do
