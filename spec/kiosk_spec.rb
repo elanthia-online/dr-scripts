@@ -234,6 +234,92 @@ RSpec.describe Kiosk do
       instance.send(:initialize)
     end
 
+    context 'when the kiosk turns out not to be in cast_room' do
+      let(:recast_report) { { 'on_hand_amount' => 4, 'pouch_amount' => 5, 'bundle_amount' => 6, 'markup' => 0 } }
+
+      it 'recasts it there and starts over from the new kiosk report, acting on that one' do
+        instance = Kiosk.allocate
+        allow(instance).to receive(:before_dying)
+        allow(instance).to receive(:create_kiosk)
+        # Missing from both scans (before and after reaching cast_room), then found once recast.
+        allow(instance).to receive(:identify_my_kiosk).and_return(nil, nil, 'first kiosk')
+        allow(instance).to receive(:gather_report).and_return(report, recast_report)
+        # The first markup check finds no kiosk of ours; the real require_my_kiosk recasts.
+        allow(instance).to receive(:ensure_markup).with(15) { instance.require_my_kiosk }
+        expect(instance).to receive(:ensure_markup).with(0).ordered
+        expect(instance).to receive(:refill_kiosk).with(4).ordered
+        expect(instance).to receive(:withdraw_kiosk).with(5, 6).ordered
+
+        instance.send(:initialize)
+
+        expect(fput_commands).to eq(['look', 'release PRIA', 'perceive self'])
+      end
+
+      it "gives the new kiosk the old kiosk's markup when the markup setting is absent" do
+        kiosk_settings.delete('markup')
+        instance = Kiosk.allocate
+        allow(instance).to receive(:before_dying)
+        allow(instance).to receive(:create_kiosk)
+        # Missing from both scans (before and after reaching cast_room), then found once recast.
+        allow(instance).to receive(:identify_my_kiosk).and_return(nil, nil, 'first kiosk')
+        allow(instance).to receive(:gather_report).and_return(report, recast_report)
+        # The refill finds no kiosk of ours; the real require_my_kiosk recasts.
+        allow(instance).to receive(:refill_kiosk).with(1) { instance.require_my_kiosk }
+        allow(instance).to receive(:refill_kiosk).with(4)
+        allow(instance).to receive(:withdraw_kiosk)
+        markup = 0
+        game_replies do |command|
+          markup += 5 if command.start_with?('pull')
+          "You adjust the kiosk.  The markup is now set to #{markup}%."
+        end
+
+        instance.send(:initialize)
+
+        # The old kiosk reported 15%, the new one 0%.
+        expect(commands).to eq(['pull first kiosk'] * 3)
+      end
+
+      it "starts over from the new kiosk's report, with the old markup, when PRIA ran out during the refill" do
+        kiosk_settings.delete('markup')
+        instance = Kiosk.allocate
+        allow(instance).to receive(:before_dying)
+        allow(instance).to receive(:create_kiosk) { pria_active(180) }
+        allow(instance).to receive(:gather_report).and_return(report, recast_report)
+        # PRIA runs out on the bank trip; the real require_my_kiosk finds it down.
+        allow(instance).to receive(:refill_kiosk).with(1) do
+          pria_active(nil)
+          instance.require_my_kiosk
+        end
+        expect(instance).to receive(:refill_kiosk).with(4)
+        expect(instance).to receive(:withdraw_kiosk).with(5, 6)
+        room_holds('jaggedly dendritic crystalline kiosk')
+        markup = 0
+        game_replies do |command|
+          markup += 5 if command.start_with?('pull')
+          command.start_with?('rub') ? KIOSK_RUB_TO_POUCH : "You adjust the kiosk.  The markup is now set to #{markup}%."
+        end
+
+        instance.send(:initialize)
+
+        # The old kiosk reported 15%, the new one 0%.
+        expect(commands.grep(/^pull/)).to eq(['pull first kiosk'] * 3)
+        expect(fput_commands).not_to include('release PRIA')
+      end
+
+      it 'exits rather than recasting a second time' do
+        instance = Kiosk.allocate
+        allow(instance).to receive(:before_dying)
+        allow(instance).to receive(:create_kiosk)
+        allow(instance).to receive(:identify_my_kiosk).and_return(nil)
+        allow(instance).to receive(:gather_report).and_return(report)
+        allow(instance).to receive(:ensure_markup) { instance.require_my_kiosk }
+        expect(DRC).to receive(:message).with(/even after recasting PRIA/)
+
+        expect { instance.send(:initialize) }.to raise_error(SystemExit)
+        expect(fput_commands.count('release PRIA')).to eq(1)
+      end
+    end
+
     it 'exits naming every setting a partial kiosk_settings block leaves out' do
       # A kiosk_settings block in a character file replaces base.yaml's whole block.
       settings.kiosk_settings = { 'bank_town' => 'Crossing', 'markup' => 20 }
@@ -376,6 +462,32 @@ RSpec.describe Kiosk do
       expect(commands).to be_empty
     end
 
+    context 'when the markup setting is absent and this run recast the kiosk' do
+      subject(:kiosk) { build_kiosk(my_kiosk: 'first kiosk', failed_attempt: true, markup_before_recast: old_markup) }
+
+      before { kiosk_settings.delete('markup') }
+
+      context 'with the old kiosk at 30%' do
+        let(:old_markup) { 30 }
+
+        it 'sets the new kiosk to the old markup, since a new cast does not keep it' do
+          kiosk_markup_starts_at(0)
+          kiosk.ensure_markup(0)
+          expect(commands).to eq(['pull first kiosk'] * 6)
+        end
+      end
+
+      context 'with the old markup unreadable' do
+        let(:old_markup) { nil }
+
+        it 'leaves the new kiosk alone' do
+          expect(DRCT).not_to receive(:walk_to)
+          kiosk.ensure_markup(0)
+          expect(commands).to be_empty
+        end
+      end
+    end
+
     it 'still enforces a markup setting of 0, which Ruby treats as set' do
       kiosk_settings['markup'] = 0
       kiosk_markup_starts_at(10)
@@ -443,7 +555,8 @@ RSpec.describe Kiosk do
       expect(commands).to eq(['pull first kiosk', 'pull second kiosk'])
     end
 
-    it 'exits instead of retrying forever when the kiosk cannot be re-found' do
+    it 'exits instead of retrying forever when the kiosk cannot be re-found after a recast' do
+      kiosk.instance_variable_set(:@failed_attempt, true)
       game_replies { |_command| KIOSK_NOT_OWNER }
       expect(kiosk).to receive(:identify_my_kiosk).with(true).and_return(nil)
       expect { kiosk.ensure_markup(20) }.to raise_error(SystemExit)
@@ -510,10 +623,24 @@ RSpec.describe Kiosk do
       expect(build_kiosk(my_kiosk: 'second kiosk').identify_my_kiosk(true)).to eq('first kiosk')
     end
 
-    it 'casts a kiosk first when PRIA is not up' do
-      pria_active(nil)
-      expect(kiosk).to receive(:create_kiosk) { pria_active(180) }
-      kiosk.identify_my_kiosk
+    context 'when PRIA is not up, e.g. it ran out mid-run' do
+      before { pria_active(nil) }
+
+      it "casts a kiosk, then starts the run over, since the new kiosk doesn't keep the old markup" do
+        expect(kiosk).to receive(:create_kiosk) { pria_active(180) }
+
+        expect { kiosk.identify_my_kiosk }.to throw_symbol(:kiosk_recast)
+        expect(kiosk.instance_variable_get(:@failed_attempt)).to be(true)
+      end
+
+      it 'casts a kiosk and carries on once the run has already started over' do
+        recast = build_kiosk(failed_attempt: true)
+        room_holds('jaggedly dendritic crystalline kiosk')
+        we_own('first kiosk')
+        expect(recast).to receive(:create_kiosk) { pria_active(180) }
+
+        expect(recast.identify_my_kiosk).to eq('first kiosk')
+      end
     end
 
     it 'walks to cast_room before reading the room' do
@@ -646,10 +773,95 @@ RSpec.describe Kiosk do
       kiosk.require_my_kiosk(true)
     end
 
-    it 'exits with a message naming cast_room when no kiosk is ours' do
-      allow(kiosk).to receive(:identify_my_kiosk).and_return(nil)
-      expect(DRC).to receive(:message).with(/in room #{kiosk_settings['cast_room']}/)
+    context 'when no kiosk in cast_room is ours' do
+      before do
+        allow(kiosk).to receive(:identify_my_kiosk).and_return(nil)
+        allow(kiosk).to receive(:create_kiosk)
+      end
+
+      it 'releases PRIA, recasts in cast_room, and starts the run over' do
+        expect(DRCT).to receive(:walk_to).with(kiosk_settings['cast_room']).twice.and_return(true)
+        expect(kiosk).to receive(:identify_my_kiosk).with(true).ordered.and_return(nil)
+        expect(kiosk).to receive(:create_kiosk).ordered
+
+        expect { kiosk.require_my_kiosk }.to throw_symbol(:kiosk_recast)
+        expect(fput_commands).to eq(['look', 'release PRIA', 'perceive self'])
+        expect(kiosk.instance_variable_get(:@failed_attempt)).to be(true)
+      end
+
+      it "exits without releasing PRIA when cast_room can't be reached, rather than recasting somewhere else" do
+        allow(DRCT).to receive(:walk_to).and_return(false)
+        expect(kiosk).not_to receive(:create_kiosk)
+        expect(DRC).to receive(:message).with(/Couldn't reach cast_room #{kiosk_settings['cast_room']}/)
+
+        expect { kiosk.require_my_kiosk }.to raise_error(SystemExit)
+        expect(fput_commands).to be_empty
+      end
+
+      it 'leaves PRIA up when there is no kiosk waggle to cast a new kiosk from' do
+        settings.waggle_sets.delete('kiosk')
+        expect(kiosk).not_to receive(:create_kiosk)
+        expect(DRC).to receive(:message).with(/no 'kiosk' waggle with Prosperity in Absentia/)
+
+        expect { kiosk.require_my_kiosk }.to raise_error(SystemExit)
+        expect(fput_commands).to eq(['look'])
+      end
+
+      it 'exits with a message naming cast_room once PRIA has already been recast this run' do
+        kiosk.instance_variable_set(:@failed_attempt, true)
+        expect(kiosk).not_to receive(:create_kiosk)
+        expect(DRC).to receive(:message).with(/in room #{kiosk_settings['cast_room']}, even after recasting PRIA/)
+
+        expect { kiosk.require_my_kiosk }.to raise_error(SystemExit)
+        expect(fput_commands).to be_empty
+      end
+    end
+  end
+
+  describe '#require_my_kiosk with the real room scan' do
+    subject(:kiosk) { build_kiosk }
+
+    before do
+      allow(kiosk).to receive(:create_kiosk)
+      room_holds('jaggedly dendritic crystalline kiosk')
+    end
+
+    it "finds our kiosk once in cast_room when the first scan's walk didn't get there" do
+      # The first scan reads another room with no kiosk in it.
+      allow(DRCT).to receive(:walk_to).and_return(false, true, true)
+      allow(DRRoom).to receive(:room_objs).and_return([], *Array.new(4) { ['jaggedly dendritic crystalline kiosk'] })
+      game_replies { |command| command.start_with?('rub') ? KIOSK_RUB_TO_POUCH : nil }
+
+      expect(kiosk.require_my_kiosk).to eq('first kiosk')
+      expect(fput_commands).not_to include('release PRIA')
+    end
+
+    it "finds our kiosk when the room's object list missed it until LOOK" do
+      # The room object list only changes when the game sends it; LOOK makes it.
+      room_holds
+      allow(kiosk).to receive(:fput).and_wrap_original do |original, command|
+        original.call(command)
+        room_holds('jaggedly dendritic crystalline kiosk') if command == 'look'
+      end
+      game_replies { |command| command.start_with?('rub') ? KIOSK_RUB_TO_POUCH : nil }
+
+      expect(kiosk.require_my_kiosk).to eq('first kiosk')
+      expect(fput_commands).to eq(['look'])
+    end
+
+    it "exits without releasing PRIA when a kiosk in cast_room doesn't answer RUB, as it may be ours" do
+      game_replies { |_command| nil }
+      expect(DRC).to receive(:message).with(/didn't answer RUB/)
+
       expect { kiosk.require_my_kiosk }.to raise_error(SystemExit)
+      expect(fput_commands).to eq(['look'])
+    end
+
+    it "recasts when every kiosk in cast_room answers that it's someone else's" do
+      game_replies { |_command| KIOSK_NOT_OWNER }
+
+      expect { kiosk.require_my_kiosk }.to throw_symbol(:kiosk_recast)
+      expect(fput_commands).to eq(['look', 'release PRIA', 'perceive self'])
     end
   end
 
@@ -905,6 +1117,16 @@ RSpec.describe Kiosk do
         expect(Lich::Util).to have_received(:issue_command).twice
       end
 
+      it "exits without releasing PRIA when cast_room can't be reached for the recast" do
+        allow(Lich::Util).to receive(:issue_command).and_return([])
+        allow(DRCT).to receive(:walk_to).and_return(false)
+        expect(kiosk).not_to receive(:create_kiosk)
+        expect(DRC).to receive(:message).with(/Couldn't reach cast_room/)
+
+        expect { kiosk.gather_report }.to raise_error(SystemExit)
+        expect(fput_commands).to be_empty
+      end
+
       it 'exits when the recast kiosk gives no report either, having released PRIA only once' do
         allow(Lich::Util).to receive(:issue_command).and_return([])
         expect(DRC).to receive(:message).with(/Unable to gather a report/)
@@ -1120,7 +1342,8 @@ RSpec.describe Kiosk do
       expect(commands).to eq(['poke first kiosk', 'poke second kiosk', 'poke second kiosk'])
     end
 
-    it "exits instead of poking forever when the only kiosk left is someone else's" do
+    it "exits instead of poking forever when the only kiosk left after a recast is someone else's" do
+      kiosk.instance_variable_set(:@failed_attempt, true)
       room_holds('jaggedly dendritic crystalline kiosk')
       game_replies { |_command| KIOSK_NOT_OWNER }
       expect { kiosk.refill_kiosk(0) }.to raise_error(SystemExit)
@@ -1213,7 +1436,8 @@ RSpec.describe Kiosk do
       expect(commands.last).to eq('tap second kiosk')
     end
 
-    it "exits instead of rubbing forever when the only kiosk left is someone else's" do
+    it "exits instead of rubbing forever when the only kiosk left after a recast is someone else's" do
+      kiosk.instance_variable_set(:@failed_attempt, true)
       room_holds('jaggedly dendritic crystalline kiosk')
       game_replies { |_command| KIOSK_NOT_OWNER }
       expect { kiosk.withdraw_kiosk(pouch_minimum, 0) }.to raise_error(SystemExit)
