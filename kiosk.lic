@@ -144,6 +144,15 @@ class Kiosk
     exit
   end
 
+  NO_PRIA_WAGGLE_MESSAGE = "kiosk: There's no 'kiosk' waggle with Prosperity in Absentia to cast a new kiosk, so I'm leaving PRIA up. " \
+                           "If the kiosk is gone, release PRIA and cast it again by hand, or add the waggle."
+
+  # True when the kiosk waggle can cast PRIA. DRCA.do_buffs casts from that
+  # waggle, so without it a released kiosk can't be replaced.
+  def pria_in_waggle?
+    !@settings.waggle_sets&.dig('kiosk', 'Prosperity in Absentia').nil?
+  end
+
   def create_kiosk
     if @debug
       echo "create_kiosk"
@@ -252,7 +261,9 @@ class Kiosk
   end
 
   # The tessera's answer when PRIA is up but its kiosk is gone, e.g. after logging out.
-  NO_KIOSK_REPLY = 'You do not have an active manifestation of the Prosperity in Absentia spell'
+  # Anchored on the tessera's own opening, so a player in the room quoting the
+  # message isn't taken for the answer.
+  NO_KIOSK_REPLY = /^A silvery-voiced message ringing of glass and order echoes in your mind, "You do not have an active manifestation of the Prosperity in Absentia spell/
 
   # The report lines; :no_kiosk when the tessera says PRIA has no kiosk; or []
   # when the reply didn't arrive in full. issue_command returns whatever it
@@ -262,13 +273,13 @@ class Kiosk
     waitrt?
     report = Lich::Util.issue_command(
       "ask my #{@tessera} about report",
-      /key sales data:$|#{NO_KIOSK_REPLY}/,
+      Regexp.union(/key sales data:$/, NO_KIOSK_REPLY),
       # The no-kiosk reply is a single line, so end on the Roundtime after it
       # rather than waiting out the timeout. A full report's chime comes first.
       /The floating data fades with a friendly chime|Roundtime:/,
       usexml: false
     )
-    return :no_kiosk if report.first.to_s.include?(NO_KIOSK_REPLY)
+    return :no_kiosk if report.first.to_s.match?(NO_KIOSK_REPLY)
 
     report.last.to_s.include?('The floating data fades with a friendly chime') ? report : []
   end
@@ -288,6 +299,10 @@ class Kiosk
     if report == :no_kiosk || report.empty?
       if @failed_attempt
         DRC.message(report == :no_kiosk ? "kiosk: The #{@tessera} still reports no kiosk after recasting PRIA." : "kiosk: Unable to gather a report.")
+        exit
+      end
+      unless pria_in_waggle?
+        DRC.message(NO_PRIA_WAGGLE_MESSAGE)
         exit
       end
       recast_kiosk
