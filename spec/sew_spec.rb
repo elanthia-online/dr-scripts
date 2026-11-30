@@ -4527,4 +4527,58 @@ RSpec.describe Sew do
       expect(sew.send(:by_id, 'count #25917288')).to eq('count #25917288')
     end
   end
+
+  # ===========================================================================
+  # #cube_ref -- the worn cube by id
+  # ===========================================================================
+  describe '#cube_ref' do
+    def worn(name, noun, id)
+      OpenStruct.new(name: name, noun: noun, id: id)
+    end
+
+    let(:armguard) { worn("pugilist's armguard of layered black steel plates", 'armguard', '110632789') }
+
+    before { sew.instance_variable_set(:@cube, 'pugilist armguard') }
+    after { $worn_items = nil }
+
+    # Mahtra's cube_armor_piece; the worn list's name has "pugilist's",
+    # which the game's parser, and this rule, take "pugilist" to start.
+    it 'names the one worn item the setting means by its id' do
+      $worn_items = [worn('slender onyx-hide tailor\'s toolbelt', 'toolbelt', '110632772'), armguard]
+
+      expect(sew.send(:cube_ref)).to eq('#110632789')
+    end
+
+    it 'keeps "my <setting>" before the worn list has streamed' do
+      $worn_items = nil
+
+      expect(sew.send(:cube_ref)).to eq('my pugilist armguard')
+    end
+
+    it 'keeps "my <setting>" when nothing worn matches, or two do' do
+      $worn_items = [worn('iron bracer', 'bracer', '1')]
+      expect(sew.send(:cube_ref)).to eq('my pugilist armguard')
+
+      $worn_items = [armguard, worn("pugilist's armguard of dented iron", 'armguard', '110632790')]
+      expect(sew.send(:cube_ref)).to eq('my pugilist armguard')
+    end
+
+    it 'touches the cube by id at the start of work' do
+      $worn_items = [armguard]
+      sew.instance_variable_set(:@cube, 'pugilist armguard')
+      allow(DRCA).to receive(:crafting_magic_routine)
+      allow(sew).to receive(:renew_rental)
+      allow(sew).to receive(:assemble_part)
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *|
+        sent << command
+        raise 'second command' if sent.size > 1
+
+        'You reach out and touch'
+      end
+
+      expect { sew.send(:work, 'analyze my rucksack') }.to raise_error(RuntimeError, 'second command')
+      expect(sent.first).to eq('touch #110632789')
+    end
+  end
 end

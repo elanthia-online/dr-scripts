@@ -943,7 +943,7 @@ class Sew
   # NO_ROUNDTIME_STREAK replies in a row, with no roundtime, stops the run
   # with the hands put away (ENGAGED, which has its own recovery, aside).
   def work(command)
-    DRC.bput("touch my #{@cube}", /^Warm vapor swirls around your head in a misty halo/, /^A thin cloud of vapor manifests with no particular effect./, /^Touch what/, /^You reach out and touch/) if @cube
+    DRC.bput("touch #{cube_ref}", /^Warm vapor swirls around your head in a misty halo/, /^A thin cloud of vapor manifests with no particular effect./, /^Touch what/, /^You reach out and touch/) if @cube
     unmatched = 0
     stalled = nil
     repeats = 0
@@ -1301,6 +1301,19 @@ class Sew
       matches = held.select { |obj| reference_matches?(Regexp.last_match(1), obj) }
       matches.size == 1 ? "##{matches.first.id}" : reference
     end
+  end
+
+  # The cube as TOUCH names it: the "#<id>" of the one worn item the
+  # cube_armor_piece setting names, by by_id's rule (reference_matches?),
+  # so "pugilist armguard" is the worn "pugilist's armguard of layered
+  # black steel plates". TOUCH takes a player too, so "touch my <cube>" can
+  # reach one whose name starts with "My" (see by_id). With no worn list
+  # yet, no match or two, it is "my <setting>" as before.
+  #
+  # @return [String] e.g. "#110632789", or "my pugilist armguard"
+  def cube_ref
+    matches = Array(GameObj.inv).select { |obj| obj&.id && obj.noun && reference_matches?(@cube, obj) }
+    matches.size == 1 ? "##{matches.first.id}" : "my #{@cube}"
   end
 
   # Whether the reference words name +obj+: its noun is the reference's
