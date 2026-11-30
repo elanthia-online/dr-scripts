@@ -671,6 +671,12 @@ class Trade
     return false if @no_lead_towns.include?(town_name)
 
     track_caravan
+    # Edge case where user starts the script with an already-rented caravan within a stable
+    # When this happens, we need to walk the caravan to the target outpost,
+    # because TELL CARAVAN TO LEAD will keep us in the stable.
+    if ((Room.current&.tags || []) & %w[caravan_stable stable stables]).any?
+      take_caravan_to(outpost_from_name(town_name))
+    end
     return true if Room.current.id == outpost_from_name(town_name)
 
     @caravan_being_led = true
