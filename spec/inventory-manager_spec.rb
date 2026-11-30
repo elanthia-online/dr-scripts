@@ -265,6 +265,60 @@ RSpec.describe InventoryManager do
       end
     end
 
+    it 'keeps the saved vault rows when the game gives no usable response' do
+      allow(manager).to receive(:capture_command).and_return([])
+
+      manager.add_vault_standard
+      expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (vault)'])
+      expect(manager).not_to have_received(:save_item_data)
+    end
+
+    it 'keeps the saved vault rows when the rent is due' do
+      allow(manager).to receive(:capture_command).and_return([rent_due])
+
+      expect { manager.add_vault_standard }.to raise_error(SystemExit)
+      expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (vault)'])
+    end
+
+    context 'when the character has no vault rented' do
+      let(:not_rented) { 'You currently do not have a vault rented.' }
+      let(:not_rented_note) { 'inventory-manager: you do not have a vault rented, so there is nothing to save.' }
+
+      it 'waits for the no-vault refusal too, so it is not retried as a timeout' do
+        sent = nil
+        allow(Lich::Util).to receive(:issue_command) do |_command, start_pattern, **|
+          sent = start_pattern
+          [not_rented]
+        end
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(Lich::Util).to have_received(:issue_command).once
+        expect(not_rented).to match(sent)
+      end
+
+      it 'exits with the no-vault note and saves nothing' do
+        allow(manager).to receive(:capture_command).and_return([not_rented])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(messages).to eq([not_rented_note])
+        expect(manager).not_to have_received(:save_item_data)
+      end
+
+      it 'spots the refusal when the line carries XML' do
+        allow(manager).to receive(:capture_command).and_return(["<pushBold/>#{not_rented}<popBold/>"])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(messages).to eq([not_rented_note])
+      end
+
+      it 'keeps the saved vault rows for the next save in the same run' do
+        allow(manager).to receive(:capture_command).and_return([not_rented])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (vault)'])
+      end
+    end
+
     it 'restarts sorter before exiting' do
       $running_scripts << 'sorter'
       allow(manager).to receive(:stop_script) { $running_scripts.delete('sorter') }
