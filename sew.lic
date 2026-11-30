@@ -400,7 +400,7 @@ class Sew
   def study_instructions
     reply = ''
     MAX_STUDIES.times do
-      reply = DRC.bput('study my instructions', { 'timeout' => STUDY_TIMEOUT }, STUDY_AGAIN, STUDY_DONE, STUDY_NOT_HOLDING, STUDY_NOT_FOUND)
+      reply = DRC.bput(by_id('study my instructions'), { 'timeout' => STUDY_TIMEOUT }, STUDY_AGAIN, STUDY_DONE, STUDY_NOT_HOLDING, STUDY_NOT_FOUND)
       return if reply.match?(STUDY_DONE)
       break unless reply.match?(STUDY_AGAIN)
     end
@@ -576,7 +576,7 @@ class Sew
     return nil unless @material_noun
 
     line = Sew.instruction_yards_line(@material_noun)
-    reply = DRC.bput("read my #{@noun} instructions", line)
+    reply = DRC.bput(by_id("read my #{@noun} instructions"), line)
     yards = reply[line, 1]
     return yards.to_i if yards
 
@@ -847,7 +847,7 @@ class Sew
       part = match.to_a[1..-1].join(' ')
       Flags.reset('sew-assembly')
       DRCC.get_crafting_item(part, @bag, @bag_items, @belt)
-      reply = DRC.bput("assemble my #{@noun} with my #{part}", *ASSEMBLE_SUCCESS, ASSEMBLE_NOT_REQUIRED, ASSEMBLE_NOT_HELD)
+      reply = DRC.bput(by_id("assemble my #{@noun} with my #{part}"), *ASSEMBLE_SUCCESS, ASSEMBLE_NOT_REQUIRED, ASSEMBLE_NOT_HELD)
       stop_assembly(part, asked_part(match, part), reply) unless ASSEMBLE_SUCCESS.include?(reply)
       swap_tool(tool) if tool
     end
@@ -943,7 +943,7 @@ class Sew
   # NO_ROUNDTIME_STREAK replies in a row, with no roundtime, stops the run
   # with the hands put away (ENGAGED, which has its own recovery, aside).
   def work(command)
-    DRC.bput("touch my #{@cube}", /^Warm vapor swirls around your head in a misty halo/, /^A thin cloud of vapor manifests with no particular effect./, /^Touch what/, /^You reach out and touch/) if @cube
+    DRC.bput("touch #{cube_ref}", /^Warm vapor swirls around your head in a misty halo/, /^A thin cloud of vapor manifests with no particular effect./, /^Touch what/, /^You reach out and touch/) if @cube
     unmatched = 0
     stalled = nil
     repeats = 0
@@ -955,7 +955,7 @@ class Sew
       renew_rental if Flags['sew-rental-warning']
       assemble_part
       roundtime_before = XMLData.roundtime_end
-      result = DRC.bput(command,
+      result = DRC.bput(by_id(command),
                         *(stalled ? [{ 'timeout' => ANALYZE_TIMEOUT }] : []),
                         'a slip knot in your yarn',
                         'A sufficient quantity of wax exists',
@@ -1274,6 +1274,62 @@ class Sew
     end
   end
 
+  # A "my <words>" reference in a sew command: the words run to the next
+  # " with ", " to ", " on " or " in ", or to the end of the command.
+  MY_REFERENCE = /\bmy ([a-z][a-z.' -]*?)(?= (?:with|to|on|in) |\z)/i
+
+  # +command+ with each "my <words>" that names something held changed to
+  # that item's id. The game reads "my" as a word that can match a name:
+  # with Myya in the room, "[sew]>push my needles" got "Myya is not here!"
+  # (2026-11-30) and the knitting stalled. An id reaches only the item.
+  #
+  # The words are those sew writes ("needles", "sewing needles",
+  # "rucksack", "duffel.bag"), always as DR's reference form, adjectives
+  # then the noun, so the held item matches when its GameObj noun is that
+  # noun and each adjective starts a word of its name, as the game's own
+  # parser takes them. A reference that matches no held item, or both, is
+  # left as written; tools on the belt and items in the bag still go by
+  # name.
+  #
+  # @param command [String] e.g. "push my rucksack with my sewing needles"
+  # @return [String] e.g. "push #61234567 with #24321517"
+  def by_id(command)
+    held = [GameObj.right_hand, GameObj.left_hand].select { |obj| obj&.id && obj.noun }
+    return command if held.empty?
+
+    command.gsub(MY_REFERENCE) do |reference|
+      matches = held.select { |obj| reference_matches?(Regexp.last_match(1), obj) }
+      matches.size == 1 ? "##{matches.first.id}" : reference
+    end
+  end
+
+  # The cube as TOUCH names it: the "#<id>" of the one worn item the
+  # cube_armor_piece setting names, by by_id's rule (reference_matches?),
+  # so "pugilist armguard" is the worn "pugilist's armguard of layered
+  # black steel plates". TOUCH takes a player too, so "touch my <cube>" can
+  # reach one whose name starts with "My" (see by_id). With no worn list
+  # yet, no match or two, it is "my <setting>" as before.
+  #
+  # @return [String] e.g. "#110632789", or "my pugilist armguard"
+  def cube_ref
+    matches = Array(GameObj.inv).select { |obj| obj&.id && obj.noun && reference_matches?(@cube, obj) }
+    matches.size == 1 ? "##{matches.first.id}" : "my #{@cube}"
+  end
+
+  # Whether the reference words name +obj+: its noun is the reference's
+  # noun, and each adjective starts a word of its name.
+  #
+  # @param words [String] e.g. "sewing needles", "duffel.bag"
+  # @param obj [GameObj, OpenStruct] a hand object
+  # @return [Boolean]
+  def reference_matches?(words, obj)
+    *adjectives, noun = words.downcase.split(/[ .]+/)
+    return false unless noun && obj.noun.to_s.casecmp?(noun)
+
+    name_words = obj.name.to_s.downcase.scan(/[a-z'-]+/)
+    adjectives.all? { |adjective| name_words.any? { |word| word.start_with?(adjective) } }
+  end
+
   def swap_tool(next_tool, skip = false)
     return if next_tool.nil? || DRC.right_hand&.include?(next_tool)
 
@@ -1288,7 +1344,7 @@ class Sew
   def finish
     if @stamp
       swap_tool('stamp', true)
-      DRC.bput("mark my #{@noun} with my stamp", 'Roundtime')
+      DRC.bput(by_id("mark my #{@noun} with my stamp"), 'Roundtime')
       DRCC.stow_crafting_item('stamp', @bag, @belt)
     end
 
