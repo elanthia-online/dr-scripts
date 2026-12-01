@@ -258,6 +258,10 @@ class InventoryManager
   # so retrying is as pointless as for unpaid rent.
   VAULT_NOT_RENTED = /You currently do not have a vault rented\./
 
+  # The character has no family vault access. The game points at VAULT PAY
+  # CONVERT; until then there is nothing to list, so retrying is pointless.
+  FAMILY_VAULT_NO_ACCESS = /You currently do not have access to VAULT FAMILY\./
+
   # The inventory types that hold a vault's contents, personal and family.
   VAULT_TYPES = ['vault', 'Family'].freeze
 
@@ -563,7 +567,10 @@ class InventoryManager
   end
 
   def add_vault_family
-    check_inventory("vault family", /^Vault Inventory:/, 'Family')
+    check_inventory("vault family", Regexp.union(/^Vault Inventory:/, FAMILY_VAULT_NO_ACCESS), 'Family',
+                    refusals: {
+                      FAMILY_VAULT_NO_ACCESS => 'inventory-manager: you do not have access to VAULT FAMILY (the game says to use VAULT PAY CONVERT), so there is nothing to save.'
+                    })
   end
 
   def add_vault_book
