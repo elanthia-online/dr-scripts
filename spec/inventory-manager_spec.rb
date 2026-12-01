@@ -179,6 +179,73 @@ RSpec.describe InventoryManager do
     end
   end
 
+  describe '#add_vault_family' do
+    let(:manager) do
+      described_class.allocate.tap do |m|
+        m.instance_variable_set(:@active_character, :Alpha)
+        m.instance_variable_set(:@item_data, { Alpha: ['a sack of rocks (Family)'] })
+        m.instance_variable_set(:@inventory_ignores, [])
+        m.instance_variable_set(:@vault_surfaces, [])
+      end
+    end
+    let(:messages) { [] }
+    let(:no_access) do
+      'You currently do not have access to VAULT FAMILY.  You will need to use VAULT PAY CONVERT to convert an urchin runner for this purpose.'
+    end
+    let(:no_access_note) do
+      'inventory-manager: you do not have access to VAULT FAMILY (the game says to use VAULT PAY CONVERT), so there is nothing to save.'
+    end
+
+    before do
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(manager).to receive(:save_item_data)
+    end
+
+    it 'waits for the no-access refusal too, so it is not retried as a timeout' do
+      sent = nil
+      allow(Lich::Util).to receive(:issue_command) do |_command, start_pattern, **|
+        sent = start_pattern
+        [no_access]
+      end
+
+      expect { manager.add_vault_family }.to raise_error(SystemExit)
+      expect(Lich::Util).to have_received(:issue_command).once
+      expect(no_access).to match(sent)
+      expect('Vault Inventory:').to match(sent)
+    end
+
+    it 'exits with the no-access note and saves nothing' do
+      allow(manager).to receive(:capture_command).and_return([no_access])
+
+      expect { manager.add_vault_family }.to raise_error(SystemExit)
+      expect(messages).to eq([no_access_note])
+      expect(manager).not_to have_received(:save_item_data)
+    end
+
+    it 'spots the refusal when the line carries XML' do
+      allow(manager).to receive(:capture_command).and_return(["<pushBold/>#{no_access}<popBold/>"])
+
+      expect { manager.add_vault_family }.to raise_error(SystemExit)
+      expect(messages).to eq([no_access_note])
+    end
+
+    it 'keeps the saved family vault rows for the next save in the same run' do
+      allow(manager).to receive(:capture_command).and_return([no_access])
+
+      expect { manager.add_vault_family }.to raise_error(SystemExit)
+      expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (Family)'])
+    end
+
+    it 'restarts sorter before exiting' do
+      $running_scripts << 'sorter'
+      allow(manager).to receive(:stop_script) { $running_scripts.delete('sorter') }
+      allow(manager).to receive(:capture_command).and_return([no_access])
+
+      expect { manager.add_vault_family }.to raise_error(SystemExit)
+      expect($started_scripts).to eq([['sorter']])
+    end
+  end
+
   describe '#add_vault_standard' do
     let(:manager) do
       described_class.allocate.tap do |m|
@@ -262,6 +329,60 @@ RSpec.describe InventoryManager do
 
         expect { manager.add_vault_standard }.to raise_error(SystemExit)
         expect($started_scripts).to eq([['sorter']])
+      end
+    end
+
+    it 'keeps the saved vault rows when the game gives no usable response' do
+      allow(manager).to receive(:capture_command).and_return([])
+
+      manager.add_vault_standard
+      expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (vault)'])
+      expect(manager).not_to have_received(:save_item_data)
+    end
+
+    it 'keeps the saved vault rows when the rent is due' do
+      allow(manager).to receive(:capture_command).and_return([rent_due])
+
+      expect { manager.add_vault_standard }.to raise_error(SystemExit)
+      expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (vault)'])
+    end
+
+    context 'when the character has no vault rented' do
+      let(:not_rented) { 'You currently do not have a vault rented.' }
+      let(:not_rented_note) { 'inventory-manager: you do not have a vault rented, so there is nothing to save.' }
+
+      it 'waits for the no-vault refusal too, so it is not retried as a timeout' do
+        sent = nil
+        allow(Lich::Util).to receive(:issue_command) do |_command, start_pattern, **|
+          sent = start_pattern
+          [not_rented]
+        end
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(Lich::Util).to have_received(:issue_command).once
+        expect(not_rented).to match(sent)
+      end
+
+      it 'exits with the no-vault note and saves nothing' do
+        allow(manager).to receive(:capture_command).and_return([not_rented])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(messages).to eq([not_rented_note])
+        expect(manager).not_to have_received(:save_item_data)
+      end
+
+      it 'spots the refusal when the line carries XML' do
+        allow(manager).to receive(:capture_command).and_return(["<pushBold/>#{not_rented}<popBold/>"])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(messages).to eq([not_rented_note])
+      end
+
+      it 'keeps the saved vault rows for the next save in the same run' do
+        allow(manager).to receive(:capture_command).and_return([not_rented])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (vault)'])
       end
     end
 

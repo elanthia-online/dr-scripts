@@ -254,6 +254,14 @@ class InventoryManager
   # clears on its own, so the note says to come back later.
   VAULT_IN_TRANSIT = /Your possessions are being transferred from one branch office to another\./
 
+  # The character rents no vault at all. Nothing to list until they rent one,
+  # so retrying is as pointless as for unpaid rent.
+  VAULT_NOT_RENTED = /You currently do not have a vault rented\./
+
+  # The character has no family vault access. The game points at VAULT PAY
+  # CONVERT; until then there is nothing to list, so retrying is pointless.
+  FAMILY_VAULT_NO_ACCESS = /You currently do not have access to VAULT FAMILY\./
+
   # The inventory types that hold a vault's contents, personal and family.
   VAULT_TYPES = ['vault', 'Family'].freeze
 
@@ -341,8 +349,6 @@ class InventoryManager
       using_sorter = true
     end
 
-    get_item_data(inventory_type)
-
     capture = capture_command(command, end_pattern)
     if capture.empty?
       DRC.message("inventory-manager: skipping #{inventory_type}, no usable response to \"#{command}\".")
@@ -358,6 +364,11 @@ class InventoryManager
       start_script('sorter') if using_sorter && !Script.running?('sorter')
       exit
     end
+
+    # Only now drop the old rows of this type. Done before the checks above, a
+    # skipped or refused scan left them out of @item_data, and the next scan to
+    # save in the same run (the GUI queue) wrote the file without them.
+    get_item_data(inventory_type)
 
     lines = capture
     # when rummaging, this block splits the items, including the last two that are split by and instead of a comma
@@ -547,15 +558,19 @@ class InventoryManager
   end
 
   def add_vault_standard
-    check_inventory("vault standard", Regexp.union(/^Vault Inventory:/, VAULT_RENT_DUE, VAULT_IN_TRANSIT), 'vault',
+    check_inventory("vault standard", Regexp.union(/^Vault Inventory:/, VAULT_RENT_DUE, VAULT_IN_TRANSIT, VAULT_NOT_RENTED), 'vault',
                     refusals: {
                       VAULT_RENT_DUE   => 'Pay yer rent, ya slob!',
-                      VAULT_IN_TRANSIT => 'inventory-manager: your vault is being moved between branch offices. Try again later.'
+                      VAULT_IN_TRANSIT => 'inventory-manager: your vault is being moved between branch offices. Try again later.',
+                      VAULT_NOT_RENTED => 'inventory-manager: you do not have a vault rented, so there is nothing to save.'
                     })
   end
 
   def add_vault_family
-    check_inventory("vault family", /^Vault Inventory:/, 'Family')
+    check_inventory("vault family", Regexp.union(/^Vault Inventory:/, FAMILY_VAULT_NO_ACCESS), 'Family',
+                    refusals: {
+                      FAMILY_VAULT_NO_ACCESS => 'inventory-manager: you do not have access to VAULT FAMILY (the game says to use VAULT PAY CONVERT), so there is nothing to save.'
+                    })
   end
 
   def add_vault_book
