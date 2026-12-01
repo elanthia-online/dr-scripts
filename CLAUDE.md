@@ -10,7 +10,7 @@ mind when a symbol appears "undefined" here.
 ## Runtime environment (read before flagging "bugs")
 
 - **Ruby 4.0.0 floor, no ceiling.** Code must run on Ruby `>= 4.0.0`
-  (`.ruby-version` is the exact version CI runs, currently 4.0.9, but code must
+  (`.ruby-version` is the exact version CI runs, currently 4.0.10, but code must
   still work on any Ruby `>= 4.0.0` — don't flag a mismatch against it). The only real constraint is:
   don't rely on APIs introduced *after* 4.0.0. Stdlib classes autoloaded since
   Ruby 3.2 (e.g. `Set`) need no `require` — a missing `require 'set'` is **not**
