@@ -417,6 +417,86 @@ RSpec.describe InventoryManager do
     end
   end
 
+  describe '#add_register_inv' do
+    let(:manager) do
+      described_class.allocate.tap do |m|
+        m.instance_variable_set(:@active_character, :Alpha)
+        m.instance_variable_set(:@item_data, { Alpha: ['a steel deed (register)'] })
+        m.instance_variable_set(:@inventory_ignores, [])
+      end
+    end
+    let(:messages) { [] }
+    let(:read_refusal) { "You shouldn't read somebody else's deed book." }
+    let(:turn_refusal) { "You shouldn't do that to somebody else's deed book." }
+    let(:note) { described_class::REGISTER_NOT_YOURS_NOTE }
+
+    before do
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(DRC).to receive(:bput).and_return('You flip your deed register to the contents page.')
+      allow(DRCI).to receive(:get_item_if_not_held?).and_return(true)
+      allow(DRCI).to receive(:stow_item?).and_return(true)
+      allow(manager).to receive(:save_item_data)
+    end
+
+    context "when the register belongs to someone else" do
+      it 'waits for the read refusal too, so it is not retried as a timeout' do
+        sent = nil
+        allow(Lich::Util).to receive(:issue_command) do |_command, start_pattern, **|
+          sent = start_pattern
+          [read_refusal]
+        end
+
+        expect { manager.add_register_inv }.to raise_error(SystemExit)
+        expect(Lich::Util).to have_received(:issue_command).once
+        expect(read_refusal).to match(sent)
+        expect('Stored Deeds:').to match(sent)
+      end
+
+      it 'exits with a note, saves nothing and still stows the register' do
+        allow(manager).to receive(:capture_command).and_return([read_refusal])
+
+        expect { manager.add_register_inv }.to raise_error(SystemExit)
+        expect(messages).to eq([note])
+        expect(manager).not_to have_received(:save_item_data)
+        expect(DRCI).to have_received(:stow_item?).with('register')
+      end
+
+      it 'spots the read refusal when the line carries XML' do
+        allow(manager).to receive(:capture_command).and_return(["<pushBold/>#{read_refusal}<popBold/>"])
+
+        expect { manager.add_register_inv }.to raise_error(SystemExit)
+        expect(messages).to eq([note])
+      end
+
+      it 'stops at the turn refusal without reading, and stows the register' do
+        allow(DRC).to receive(:bput).and_return(turn_refusal)
+        allow(manager).to receive(:capture_command)
+
+        expect { manager.add_register_inv }.to raise_error(SystemExit)
+        expect(DRC).to have_received(:bput).with('turn my register to contents', anything, anything, described_class::REGISTER_NOT_YOURS)
+        expect(manager).not_to have_received(:capture_command)
+        expect(messages).to eq([note])
+        expect(DRCI).to have_received(:stow_item?).with('register')
+      end
+
+      it 'matches a curly apostrophe too' do
+        curly = [0x2019].pack('U')
+        expect("You shouldn#{curly}t read somebody else#{curly}s deed book.").to match(described_class::REGISTER_NOT_YOURS)
+      end
+    end
+
+    it 'saves an empty register and stows it' do
+      allow(manager).to receive(:capture_command)
+        .and_return(["You haven't stored any deeds in this register."])
+
+      manager.add_register_inv
+
+      expect(messages).to be_empty
+      expect(manager).to have_received(:save_item_data).with('register')
+      expect(DRCI).to have_received(:stow_item?).with('register')
+    end
+  end
+
   describe 'saving where each vault item is' do
     let(:surfaces) { ['a brass hook', 'a steel wire rack', 'a small shelf', 'a top drawer', 'a middle drawer', 'a bottom drawer', 'a large shelf'] }
     let(:ignores) { ['[', 'Roundtime', 'Vault Inventory', 'The last note'] }
