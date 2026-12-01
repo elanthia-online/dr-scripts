@@ -49,8 +49,12 @@ class Almanac
   def use_almanac
     unless @almanac_skills.empty?
       training_skill = almanac_sort_by_rate_then_rank(@priority_skills) || almanac_sort_by_rate_then_rank(@almanac_skills) || skill_with_lowest_mindstate
+      unless training_skill
+        # Nothing to train right now: check again in a minute, not every second.
+        UserVars.almanac_last_use = Time.now - 540
+        return
+      end
       echo("training skill is #{training_skill}")
-      return unless training_skill
     end
 
     # Pause scripts to prevent interference
@@ -111,8 +115,15 @@ class Almanac
 
   # An empty list means the skills haven't been parsed yet, not that they are capped.
   def all_skills_capped?
-    skills = DRSkill.list
+    skills = almanac_trainable_skills
     !skills.empty? && skills.all? { |skill| skill.rank.to_i >= 1750 }
+  end
+
+  # Skills the almanac can pick. EXP ALL 0 lists untrained skills at rank 0 (a
+  # capped character still shows "Mechanical Lore: 0"), and those must count as
+  # neither trainable nor uncapped.
+  def almanac_trainable_skills
+    DRSkill.list.reject { |skill| skill.rank.to_i.zero? || skill.name == 'Mechanical Lore' }
   end
 
   def almanac_sort_by_rate_then_rank(skills)
@@ -122,15 +133,10 @@ class Almanac
   end
 
   def skill_with_lowest_mindstate
-    list = []
-    DRSkill.list
-           .map { |skill| [skill.name, skill.exp, skill.rank] }
-           .select { |element| element[1] }
-           .reject { |_skill, _exp, rank| (rank.to_i == 1750 || rank.to_i == 0) }
-           .reject { |skill, _exp| skill == "Mechanical Lore" }
-           .select { |skill, exp| list.append [skill, exp] }
-    skill = list.sort_by(&:last).first[0].sub(/(Lunar|Life|Arcane|Holy|Elemental)\s/, '')
-    return skill
+    skill = almanac_trainable_skills
+            .reject { |s| s.rank.to_i >= 1750 }
+            .min_by(&:exp)
+    skill&.name&.sub(/(Lunar|Life|Arcane|Holy|Elemental)\s/, '')
   end
 
   def study_almanac

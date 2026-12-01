@@ -122,11 +122,83 @@ RSpec.describe 'Almanac#run' do
     end
   end
 
+  # EXP ALL 0 lists untrained skills at rank 0. Mahtra, fully capped, still showed
+  # "Mechanical Lore:      0 00% clear" (2026-12-01 21:20:39), and Lich keeps it
+  # in DRSkill.list, so a plain all-at-1750 check never fired for her. Others
+  # hold real Mechanical Lore ranks (Byd: 121), which the almanac never trains.
+  context 'when the only skills below 1750 are at rank 0 or Mechanical Lore' do
+    before do
+      allow(DRSkill).to receive(:list).and_return(
+        [skill.new('Alchemy', 1750, 34), skill.new('Mechanical Lore', 121, 0), skill.new('Thievery', 0, 0)]
+      )
+      allow(almanac).to receive(:should_not_use_almanac?)
+    end
+
+    it 'exits with a message' do
+      expect { almanac.run }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('All skills are capped, exiting')
+    end
+  end
+
   context 'when the skill list has not been parsed yet' do
     before { allow(DRSkill).to receive(:list).and_return([]) }
 
     it 'does not treat it as capped' do
       expect(almanac.send(:all_skills_capped?)).to be(false)
     end
+  end
+end
+
+RSpec.describe 'Almanac#skill_with_lowest_mindstate' do
+  before(:all) { load_lic_class('almanac.lic', 'Almanac') }
+
+  let(:almanac) { Almanac.allocate }
+  let(:skill) { Struct.new(:name, :rank, :exp) }
+
+  it 'picks the uncapped skill with the lowest mindstate, skipping rank 0 and Mechanical Lore' do
+    allow(DRSkill).to receive(:list).and_return(
+      [skill.new('Mechanical Lore', 0, 0), skill.new('Thievery', 0, 0), skill.new('Alchemy', 1750, 34),
+       skill.new('Forging', 1600, 20), skill.new('Life Magic', 1700, 5)]
+    )
+
+    expect(almanac.send(:skill_with_lowest_mindstate)).to eq('Magic')
+  end
+
+  it 'returns nil when nothing is left to train' do
+    allow(DRSkill).to receive(:list).and_return([skill.new('Alchemy', 1750, 34), skill.new('Mechanical Lore', 0, 0)])
+
+    expect(almanac.send(:skill_with_lowest_mindstate)).to be_nil
+  end
+end
+
+# When no training skill is found, use_almanac used to return without touching
+# the use timer, so the run loop came straight back every second.
+RSpec.describe 'Almanac#use_almanac with nothing to train' do
+  before(:all) { load_lic_class('almanac.lic', 'Almanac') }
+
+  let(:skill) { Struct.new(:name, :rank, :exp) }
+  let(:almanac) do
+    instance = Almanac.allocate
+    instance.instance_variable_set(:@almanac_skills, ['Alchemy'])
+    instance.instance_variable_set(:@priority_skills, [])
+    instance
+  end
+
+  before do
+    reset_data
+    DRSkill._set_xp('Alchemy', 34)
+    allow(DRSkill).to receive(:list).and_return([skill.new('Alchemy', 1750, 34), skill.new('Mechanical Lore', 0, 0)])
+    allow(DRC).to receive(:safe_pause_list)
+    allow(almanac).to receive(:echo)
+  end
+
+  it 'waits a minute before trying again and does not pause scripts' do
+    UserVars.almanac_last_use = Time.at(0)
+
+    almanac.use_almanac
+
+    expect(Time.now - UserVars.almanac_last_use).to be_within(5).of(540)
+    expect(almanac.send(:almanac_on_cooldown?)).to be(true)
+    expect(DRC).not_to have_received(:safe_pause_list)
   end
 end
