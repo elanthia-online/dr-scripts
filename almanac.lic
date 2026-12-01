@@ -6,10 +6,7 @@ $ALMANAC = nil
 
 class Almanac
   def initialize
-    unless DRSkill.list.map(&:rank).any? { |skill| skill < 1750 }
-      DRC.message("All skills are capped, exiting")
-      exit
-    end
+    exit_if_all_skills_capped
     settings = get_settings
     UserVars.almanac_last_use ||= Time.now - 600
     @no_use_scripts = settings.almanac_no_use_scripts
@@ -36,6 +33,10 @@ class Almanac
 
   def run
     loop do
+      # A skill can cap while the script runs. Capped skills read 34/34, so
+      # no skill is left to pick and use_almanac would return every second
+      # without studying or starting the cooldown.
+      exit_if_all_skills_capped
       result = use_almanac unless should_not_use_almanac?
       if result == :not_found
         DRC.message('Almanac not found, exiting')
@@ -100,6 +101,19 @@ class Almanac
   end
 
   private
+
+  def exit_if_all_skills_capped
+    return unless all_skills_capped?
+
+    DRC.message('All skills are capped, exiting')
+    exit
+  end
+
+  # An empty list means the skills haven't been parsed yet, not that they are capped.
+  def all_skills_capped?
+    skills = DRSkill.list
+    !skills.empty? && skills.all? { |skill| skill.rank.to_i >= 1750 }
+  end
 
   def almanac_sort_by_rate_then_rank(skills)
     skills

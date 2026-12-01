@@ -75,3 +75,58 @@ RSpec.describe 'Almanac#use_almanac' do
     end
   end
 end
+
+# The capped check used to run only at startup. When the last skill capped while
+# almanac was running, every skill read 34/34, no skill was left to pick, and
+# use_almanac returned before starting the cooldown: "training skill is" every
+# second, forever (Mahtra, Alchemy 1750, 2026-12-01).
+RSpec.describe 'Almanac#run' do
+  before(:all) { load_lic_class('almanac.lic', 'Almanac') }
+
+  let(:almanac) { Almanac.allocate }
+  let(:skill) { Struct.new(:name, :rank, :exp) }
+
+  before do
+    reset_data
+    allow(almanac).to receive(:pause)
+    allow(DRC).to receive(:message)
+  end
+
+  context 'when every skill caps while the script runs' do
+    before do
+      allow(DRSkill).to receive(:list).and_return([skill.new('Alchemy', 1750, 34), skill.new('Forging', 1750, 34)])
+    end
+
+    it 'exits with a message before trying the almanac' do
+      allow(almanac).to receive(:should_not_use_almanac?)
+
+      expect { almanac.run }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('All skills are capped, exiting')
+      expect(almanac).not_to have_received(:should_not_use_almanac?)
+    end
+  end
+
+  context 'when a skill is still below 1750' do
+    before do
+      allow(DRSkill).to receive(:list).and_return([skill.new('Alchemy', 1749, 32), skill.new('Forging', 1750, 34)])
+      # Leave the loop on the second pass.
+      allow(almanac).to receive(:should_not_use_almanac?).and_return(true, true)
+      allow(almanac).to receive(:pause).and_invoke(->(*) {}, ->(*) { raise StopIteration })
+    end
+
+    it 'keeps looping' do
+      almanac.run
+
+      expect(almanac).to have_received(:should_not_use_almanac?).twice
+      expect(DRC).not_to have_received(:message)
+    end
+  end
+
+  context 'when the skill list has not been parsed yet' do
+    before { allow(DRSkill).to receive(:list).and_return([]) }
+
+    it 'does not treat it as capped' do
+      expect(almanac.send(:all_skills_capped?)).to be(false)
+    end
+  end
+end
