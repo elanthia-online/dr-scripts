@@ -2505,6 +2505,7 @@ sanowret_no_use_rooms: # Don't try to use crystal while in these rooms. This set
   - Carousel Booth       # Room just before vault
   - 1900                 # You can specify room ids, too
   - Knife Clan, Triage
+  - Clerics' Guild, Esuin's Study # Room 7901
 
 walkingastro_no_use_scripts:
   - alchemy
