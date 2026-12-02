@@ -32,7 +32,13 @@ class Register
       ]
     args = parse_args(arg_definitions)
     @container = get_settings.crafting_container
-    @pen = get_settings.writing_instrument
+    @pen = get_settings.writing_instrument.to_s.strip
+
+    # Unset, the pen's get and put go out with no item name and every write fails.
+    if args.label && @pen.empty?
+      DRC.message('Labeling needs writing_instrument set in your YAML: the pen or quill to write deed labels with.')
+      exit
+    end
 
     DRCI.stow_hands
     get_item('deed register')
