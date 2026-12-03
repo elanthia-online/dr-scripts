@@ -2746,9 +2746,10 @@ class TaskMaster
   end
 
   # Whether give_item can skip its search: the room objects data is cut
-  # short (so DRRoom.npcs cannot say either way) and the taskmaster answered
-  # a GIVE in this room, with no move since. A complete DRRoom decides on
-  # its own, in find_npc.
+  # short (a taskmaster missing from a cut-short list may be past the cut)
+  # and the taskmaster answered a GIVE in this room, with no move since. A
+  # complete DRRoom decides on its own in find_npc, and so does any list
+  # that names them.
   #
   # @param npc [String] taskmaster name, lower case
   # @return [Boolean]
