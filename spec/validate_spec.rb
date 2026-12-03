@@ -307,6 +307,15 @@ RSpec.describe DRYamlValidator do
       expect($error_msgs).to be_empty
     end
 
+    it 'warns about non-ASCII text, as Lich does, alongside the noun check' do
+      check(sling.merge(remove_text: "You yank your sling off your belt#{[0x2019].pack('U')}s loop",
+                        wear_text: ["You hang it on#{[0x00A0].pack('U')}your belt"]))
+      expect($warn_msgs.size).to eq(3)
+      expect($warn_msgs.first).to include('spidersilk sling', 'remove_text', 'non-ASCII', 'can never match')
+      expect($warn_msgs.drop(1).join).to include('wear_text', 'non-ASCII', 'does not mention sling')
+      expect($error_msgs).to be_empty
+    end
+
     it 'needs the noun as a whole word, not the adjective' do
       check(sling.merge(remove_text: 'You yank your spidersilk slingshot off your belt'))
       expect($warn_msgs.join).to include('does not mention sling')
