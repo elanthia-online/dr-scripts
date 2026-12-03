@@ -45,7 +45,8 @@ class SmeltDeeds
       exit
     end
 
-    DRCC.find_empty_crucible(settings.hometown)
+    # The crafting town (force_crafting_town, else hometown), as forge and smith use.
+    DRCC.find_empty_crucible(DRCC.crafting_hometown(settings))
 
     prepare_crucible(metal)
 
