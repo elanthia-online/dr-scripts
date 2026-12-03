@@ -1,17 +1,21 @@
 =begin
-  Documentation: https://elanthipedia.play.net/Lich_script_repository#clean-lumber
+  Documentation: ;clean-lumber help
+  (the Lich script repository wiki page has no clean-lumber section yet)
 =end
 
 # Cleans raw wood into lumber: every stick, log, branch and limb of one
 # wood type in a source container, and the raw wood from its deeds (tapped
-# in a Crafting Society hall), is sawn and scraped and added to one stack
-# of lumber in a storage container.
+# in a Crafting Society hall), is sawn and scraped and added to the lumber
+# stack in a storage container. When the next piece would take that stack
+# past 75 pieces, the full stack is put back and a new one starts.
 #
 # Every item it works on goes by its GameObj id: the deed it fetched, the
 # wood the tap handed over, the lumber stack it is building, and the worn
-# containers. It never moves an item it did not fetch, leaves lumber deeds
-# deeded, and stops with a message (saying where everything is) on any
-# reply it does not expect.
+# containers. It never moves an item it did not fetch, and stops with a
+# message (saying where everything is) on any reply it does not expect.
+# A deed whose GET reply names lumber ('a deed for some <type> lumber') is
+# put back untapped. Any other deed is tapped; if what it hands over is not
+# raw wood, the run stops there, before any sawing.
 #
 # @example Clean every silverwood piece and deed in the duffel bag
 #   ;clean-lumber silverwood duffel.bag duffel.bag
@@ -163,11 +167,13 @@ class CleanLumber
   # can only reach the item just fetched. Looks at the hands before each GET, so nothing is fetched into
   # a busy hand, and gives the last store up to one second to empty them.
   #
-  # A lumber deed is never tapped: its wood is already lumber, which the saw
-  # and drawknife cannot work, and the tap would spend the deed. It goes
-  # back in the source by its id, which puts it in front of the other
-  # deeds, so the next GET asks for the second <type> deed, then the third,
-  # one place further for each lumber deed put back ($ORDINALS).
+  # A deed whose GET reply names lumber is never tapped: its wood is
+  # already lumber, which the saw and drawknife cannot work, and the tap
+  # would spend the deed. It goes back in the source by its id, which puts
+  # it in front of the other deeds, so the next GET asks for the second
+  # <type> deed, then the third, one place further for each lumber deed put
+  # back ($ORDINALS). Any other deed is tapped, and #raw_wood stops the run
+  # if what it hands over is not raw wood.
   #
   # @param args [OpenStruct] the parsed arguments: type, source and storage
   # @param size [String] the noun to fetch: stick, log, branch, limb or deed
