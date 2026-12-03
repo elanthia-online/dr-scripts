@@ -12,8 +12,16 @@
     ;smelt-deeds <material> dry               list the deeds, change nothing
     ;smelt-deeds <material> settings=<name>   use get_settings([name]) (e.g. a <char>-<name>.yaml with its
                                               own hometown and use_private_forge) instead of the setup's
+                                              for the crucible town, the private forge, the deed shop
+                                              and PHK; ;smelt itself always reads the setup's tools and
+                                              containers, so the tool check reads those too
 
   e.g. ;smelt-deeds damite from=123456789 to=987654321
+
+  A material of two words is fine when it is a known metal (yellow gold). Any
+  other word it cannot read (a second word, a from=/to= that is not an item
+  id, an unknown name=value) stops the run with the usage before anything is
+  touched.
 
   New ingot deeds go into to=, else into the from= container, else are stowed.
   Never into the eddy or an autolooter (lootsack, lootbelt: nothing can be put
@@ -22,16 +30,21 @@
   Deeds are found once, at the start, in the inventory feed: the deeded item is
   listed inside its deed ("a huge silversteel bar" inside "a bar silversteel
   deed"), so a deed's material is read from that item (else from the deed's
-  name). Deeds inside a register, a vault, a bucket, another deed or a container
-  within the eddy are left alone, as are deeds in hand. Ingot deeds are not
-  smelted again by the plain run. The new ingot deeds are never smelted again in
-  the same run.
+  name). A deed whose item names a longer metal that contains the material
+  belongs to that metal (a yellow gold nugget is not gold). Deeds inside a
+  register, a vault, a bucket, another deed or a container within the eddy are
+  left alone, as are deeds in hand. Ingot deeds are not smelted again by the
+  plain run. The new ingot deeds are never smelted again in the same run. A deed
+  got from the eddy and put back is stowed instead (the eddy takes nothing
+  back), and is got from there afterwards.
 
   Each round:
     1. an empty crucible in the crafting town (force_crafting_town, else
        hometown); the crucible is named by its room object id, or as
        "crucible" when only the room description has one;
-       it is looked in first, and the run stops if anything is left in it;
+       it is looked in first, and the run stops if anything is left in it (in
+       a society hall DRCC.find_empty_crucible has already cleared it, so this
+       guards the private forge and a crucible that search could not clear);
     2. for each deed: get #<deed>, tap #<deed>, put #<material> in the crucible,
        until it is full ("... at once would be dangerous"); the piece that did
        not fit is stowed and goes in first next round. A deed tapped too soon
@@ -48,13 +61,18 @@
   crafting town's deed shop (base-crafting deeds: room and large_number).
 
   Before each smelt a Trader keeps Platinum Hands of Kertigen (PHK) up with at
-  least 10 minutes left; otherwise ;buff phk force casts it.
+  least 10 minutes left; otherwise it is cast with the PHK entry of any waggle
+  set in the settings (no set needs to be named phk). With no set listing PHK
+  the run says so once and smelts without it.
 
   The crucible: with use_private_forge set, the private forge of the crafting
   town when it has one (DRCC.go_to_private_forge), else a society crucible.
 
   It stops, saying why, on any reply it does not know. It never trashes
-  anything.
+  anything itself, but in a society hall DRCC.find_empty_crucible clears
+  whatever it finds in a crucible and throws it away. So when a run stops with
+  pieces already in the crucible it names them: take them out by hand before
+  the next run. It also names any loose, undeeded piece it stowed.
 =end
 
 # Everything lives inside the SmeltDeeds class: Lich evaluates scripts inside
@@ -96,18 +114,42 @@ class SmeltDeeds
                   /What were you referring to/, /I could not find/].freeze
 
   # Reads the script arguments: a material, from=<id>, to=<id> and the FLAGS,
-  # in any order.
+  # in any order. The words left over are the material ("yellow gold" is two);
+  # a name=value it cannot read is an error.
   #
   # @param words [Array<String>] e.g. ["damite", "from=123", "to=456", "dry"]
-  # @return [Hash] :material, :from, :to (Strings or nil), a Boolean per flag
+  # @return [Hash] :material, :from, :to (Strings or nil), a Boolean per flag,
+  #   :error (the words it could not read, or nil)
   def self.read_args(words)
     words = Array(words).compact.map { |w| w.to_s.strip }.reject(&:empty?)
-    id_for = ->(key) { words.map { |w| w[/\A#{key}=#?(\d+)\z/i, 1] }.compact.first }
-    rest = words.reject { |w| w.include?('=') || FLAGS.any? { |f| w.casecmp?(f) } }
-    args = { material: rest.first&.downcase, from: id_for.call('from'), to: id_for.call('to') }
-    FLAGS.each { |f| args[f.to_sym] = words.any? { |w| w.casecmp?(f) } }
-    args[:settings] = words.map { |w| w[/\Asettings=([\w-]+)\z/i, 1] }.compact.first
+    args = { from: nil, to: nil }
+    FLAGS.each { |f| args[f.to_sym] = false }
+    rest = []
+    bad = []
+    words.each do |w|
+      if (flag = FLAGS.find { |f| w.casecmp?(f) })
+        args[flag.to_sym] = true
+      elsif (m = w.match(/\A(from|to)=#?(\d+)\z/i))
+        args[m[1].downcase.to_sym] = m[2]
+      elsif (m = w.match(/\Asettings=([\w-]+)\z/i))
+        args[:settings] = m[1]
+      elsif w.include?('=')
+        bad << w
+      else
+        rest << w.downcase
+      end
+    end
+    args[:material] = rest.empty? ? nil : rest.join(' ')
+    args[:error] = bad.empty? ? nil : "Could not read #{bad.join(' ')}"
     args
+  end
+
+  # The usage line, from the options the script reads.
+  # @return [String]
+  def self.usage
+    opts = ['[<material>]', '[from=<id>]', '[to=<id>]']
+    opts << '[settings=<name>]'
+    "Usage: ;smelt-deeds #{(opts + FLAGS.map { |f| "[#{f}]" }).join(' ')} (see the script header)"
   end
 
   # True when the text names the material as a whole word ("steel" is not in
@@ -123,19 +165,22 @@ class SmeltDeeds
   end
 
   # True when the deed is for the material: read from the item inside the deed
-  # when the feed lists it, else from the deed's own name.
+  # when the feed lists it, else from the deed's own name. A name that holds a
+  # longer metal containing the material is that metal's ("a yellow gold nugget"
+  # is yellow gold, not gold), so each deed has one material.
   #
   # @param deed [Object] inventory feed item (noun "deed")
   # @param inside [Object, nil] the feed item inside the deed
   # @param material [String]
+  # @param metals [Array<String>] the known metals (items data metal_types)
   # @return [Boolean]
-  def self.deed_for?(deed, inside, material)
-    if inside
-      return true if inside.adjective.to_s.casecmp?(material.to_s)
+  def self.deed_for?(deed, inside, material, metals = [])
+    text = inside ? inside.name : deed.name
+    longer = metals.select { |m| m.length > material.to_s.length && names_material?(m, material) }
+    return false if longer.any? { |m| names_material?(text, m) }
+    return true if inside&.adjective.to_s.casecmp?(material.to_s)
 
-      return names_material?(inside.name, material)
-    end
-    names_material?(deed.name, material)
+    names_material?(text, material)
   end
 
   # The deeds to smelt, in feed order.
@@ -145,8 +190,9 @@ class SmeltDeeds
   # @param material [String]
   # @param from [String, nil] only deeds inside this container (at any depth)
   # @param ingots [Boolean] ingot deeds instead of raw-piece deeds
+  # @param metals [Array<String>] the known metals (see deed_for?)
   # @return [Array<Object>] the deed items
-  def self.select_deeds(items, by_id, material, from: nil, ingots: false)
+  def self.select_deeds(items, by_id, material, from: nil, ingots: false, metals: [])
     inside = items.group_by { |i| i.parent_id.to_s }
     items.select do |deed|
       next false unless deed.noun.to_s == 'deed' && %w[in on].include?(deed.relation.to_s)
@@ -156,7 +202,7 @@ class SmeltDeeds
       item = Array(inside[deed.id.to_s]).first
       next false if ingot_deed?(deed, item) != ingots
 
-      deed_for?(deed, item, material)
+      deed_for?(deed, item, material, metals)
     end
   end
 
@@ -256,6 +302,15 @@ class SmeltDeeds
     !minutes.nil? && minutes.to_i >= PHK_MIN_MINUTES
   end
 
+  # The PHK casting entry of the first waggle set that lists it (a set of
+  # spells; a thief's or barbarian's set is a list and has none).
+  # @param sets [Hash, nil] settings.waggle_sets
+  # @return [Hash, nil]
+  def self.phk_entry(sets)
+    (sets || {}).each_value { |spells| return spells[PHK] if spells.is_a?(Hash) && spells[PHK].is_a?(Hash) }
+    nil
+  end
+
   # The crucible among room objects.
   # @param objs [Array] GameObj room objects
   # @return [Object, nil]
@@ -323,6 +378,11 @@ class SmeltDeeds
   def initialize(argv = [])
     @args = self.class.read_args(argv)
     @leftover = nil
+    # Ids of what went in the crucible since the last smelt, for finish.
+    @in_crucible = []
+    # Ids of deeds no longer where the feed saw them (stowed by put_back).
+    @moved = {}
+    # Loose undeeded ingots stowed between loads (id => volume), for finish.
     @packet_id = nil
     @spares = []
     @counts = Hash.new(0)
@@ -332,6 +392,7 @@ class SmeltDeeds
   # named (or lists them with 'dry').
   # @return [void]
   def run
+    check_args
     snapshot
     materials = @args[:material] ? [@args[:material]] : metals_with_deeds
     return echo('***NO DEEDS FOUND TO SMELT***') if materials.empty?
@@ -341,12 +402,30 @@ class SmeltDeeds
 
   private
 
+  # Stops with the usage on words it could not read, before anything is
+  # touched: a name=value it does not know, or a material of more than one word
+  # that is not a known metal (`damite dyr`, a mistyped flag).
+  # @return [void]
+  def check_args
+    material = @args[:material]
+    @args[:error] ||= "Could not read #{material}" if material&.include?(' ') && !metals.include?(material)
+    return unless @args[:error]
+
+    echo self.class.usage
+    finish("#{@args[:error]}. Stopping.")
+  end
+
+  # @return [Array<String>] the known metals (items data metal_types)
+  def metals
+    @metals ||= Array(get_data('items').metal_types)
+  end
+
   # Smelts one metal's deeds the way the arguments ask.
   # @param material [String]
   # @return [void]
   def run_material(material)
     @counts = Hash.new(0)
-    deeds = self.class.select_deeds(@items, @by_id, material, from: @args[:from])
+    deeds = self.class.select_deeds(@items, @by_id, material, from: @args[:from], metals: metals)
     where = @args[:from] ? " in #{@by_id[@args[:from]]&.name} (##{@args[:from]})" : ''
     kind = 'deed(s)'
     echo "#{deeds.size} #{material} #{kind}#{where}; new deeds go to #{destination_label}"
@@ -359,8 +438,8 @@ class SmeltDeeds
   # the run without a material smelts.
   # @return [Array<String>]
   def metals_with_deeds
-    (get_data('items').metal_types - ALLOY_METALS).select do |metal|
-      self.class.select_deeds(@items, @by_id, metal, from: @args[:from]).size > 1
+    (metals - ALLOY_METALS).select do |metal|
+      self.class.select_deeds(@items, @by_id, metal, from: @args[:from], metals: metals).size > 1
     end
   end
 
@@ -391,7 +470,7 @@ class SmeltDeeds
   # @return [void]
   def smelt_all(deeds)
     settings = load_settings
-    check_tools(settings)
+    check_tools
     finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
     Flags.add(PACKET_FLAG, PACKET_OUT)
     before_dying { Flags.delete(PACKET_FLAG) }
@@ -406,10 +485,7 @@ class SmeltDeeds
       loaded = load_crucible(queue, crucible)
       break if loaded.zero?
 
-      put_away_packet
-      ensure_phk
-      DRC.wait_for_script_to_complete('smelt')
-      @counts[:smelted] += 1
+      smelt_crucible
       deed_ingot
     end
     put_away_packet
@@ -418,20 +494,43 @@ class SmeltDeeds
          "#{@counts[:deeded]} ingot deed(s) made; skipped #{@counts[:too_new]} too new"
   end
 
+  # Smelts what is in the crucible (;smelt needs empty hands, so the packet is
+  # put away first).
+  # @return [void]
+  def smelt_crucible
+    put_away_packet
+    ensure_phk
+    DRC.wait_for_script_to_complete('smelt')
+    @in_crucible.clear
+    @counts[:smelted] += 1
+  end
+
   # @return [OpenStruct] the settings to smelt with
   def load_settings
     @args[:settings] ? get_settings([@args[:settings]]) : get_settings
   end
 
-  # A Trader casts PHK unless it is up with at least 10 minutes left.
+  # A Trader casts PHK unless it is up with at least 10 minutes left, with the
+  # PHK entry of a waggle set in the settings (as DRCA.do_buffs casts a set).
+  # With no set listing PHK it says so once and smelts without it.
   # @return [void]
   def ensure_phk
     return unless DRStats.guild == 'Trader'
-    return if self.class.phk_ok?(DRSpells.active_spells)
+    return if @phk_missing || self.class.phk_ok?(DRSpells.active_spells)
 
-    echo "#{PHK} is down or short; ;buff phk force."
-    DRC.wait_for_script_to_complete('buff', %w[phk force])
-    echo "#{PHK} still not up after ;buff phk force; smelting anyway." unless DRSpells.active_spells[PHK]
+    settings = load_settings
+    data = self.class.phk_entry(settings.waggle_sets)
+    unless data
+      @phk_missing = true
+      return echo("#{PHK} is down or short, but no waggle set lists it; add it to one to keep it up. Smelting without it.")
+    end
+
+    echo "#{PHK} is down or short; casting it."
+    # recast 99: cast it although it is up (with under PHK_MIN_MINUTES left), as ;buff force does.
+    data = data.merge('recast' => 99)
+    DRCA.check_discern(data, settings) if data['use_auto_mana']
+    DRCA.cast_spells({ PHK => data }, settings, settings.waggle_force_cambrinth)
+    echo "#{PHK} still not up after casting it; smelting anyway." unless DRSpells.active_spells[PHK]
   end
 
   # Goes to a crucible: the private forge when use_private_forge is set and it
@@ -464,10 +563,11 @@ class SmeltDeeds
     finish("The crucible is not empty (#{reply.empty? ? 'no answer' : reply}). Empty it by hand; nothing was put in. Stopping.")
   end
 
-  # Stops when a smelting tool is missing.
+  # Stops when a smelting tool is missing. ;smelt reads the setup's settings
+  # (plain get_settings) for its tools and containers, so the check does too.
   # @return [void]
-  def check_tools(settings)
-    tools = settings.adjustable_tongs ? %w[rod bellows tongs] : %w[rod bellows shovel]
+  def check_tools
+    tools = get_settings.adjustable_tongs ? %w[rod bellows tongs] : %w[rod bellows shovel]
     missing = tools.reject { |tool| @items.any? { |i| i.noun.to_s == tool } || DRCI.exists?(tool) }
     finish("Missing tool(s): #{missing.join(', ')}. Find them and restart. Stopping.") unless missing.empty?
   end
@@ -506,6 +606,7 @@ class SmeltDeeds
     reply = DRC.bput("put ##{piece} in #{crucible}", *PUT_REPLIES)
     case self.class.put_result(reply)
     when :ok
+      @in_crucible << piece.to_s
       true
     when :full
       finish("##{piece} does not fit even in an empty crucible; it is in your hand. Stopping.") if loaded.zero?
@@ -553,11 +654,12 @@ class SmeltDeeds
     end
   end
 
-  # Gets a deed into a hand by id (through the portal when loose in the eddy;
-  # GET #item IN #container for one in a sack, whose items have no id until got).
+  # Gets a deed into a hand by id (through the portal when loose in the eddy and
+  # not moved since; GET #item IN #container for one in a sack, whose items have
+  # no id until got).
   # @return [void]
   def get_deed(deed)
-    got = if self.class.in_eddy?(deed, @by_id)
+    got = if self.class.in_eddy?(deed, @by_id) && !@moved[deed.id.to_s]
             DRCI.get_item?("##{deed.id}", 'portal')
           else
             DRCI.get_item?("##{deed.id}") ||
@@ -572,7 +674,9 @@ class SmeltDeeds
   # In a private forge the piece at the feet is not a room object ("The ingot
   # rests safely at your feet" and nothing new in GameObj.loot), so then it is
   # LIFTed: LIFT takes only from the ground or the feet, never from a container,
-  # so it cannot pick up a carried ingot of another metal.
+  # so it cannot pick up a carried ingot of another metal. It is not tried when
+  # another piece of that noun lies here as a room object (someone else's, in a
+  # society hall whose room list lags): LIFT could take that one instead.
   # @return [String] id of the piece in hand
   def pick_up_at_feet(deed, noun, loot_before)
     obj = nil
@@ -585,6 +689,9 @@ class SmeltDeeds
     if obj
       finish("Could not pick up the #{noun} ##{obj.id} at your feet. Stopping.") unless DRCI.get_item?("##{obj.id}")
     else
+      others = Array(GameObj.loot).count { |o| o.noun.to_s == noun }
+      finish("Tapped #{deed.name} (##{deed.id}); the #{noun} at your feet was not seen, and #{others} other #{noun}(s) " \
+             "lie here, so LIFT could take the wrong one. Pick yours up by hand. Stopping.") if others.positive?
       finish("Tapped #{deed.name} (##{deed.id}); LIFT #{noun} did not pick up the #{noun} at your feet. Stopping.") \
         unless DRCI.lift?(noun)
     end
@@ -657,7 +764,8 @@ class SmeltDeeds
   end
 
   # Puts an item into a container by id, or stows it (no container, or one that
-  # takes nothing, or a full one).
+  # takes nothing, or a full one). A stowed item is recorded as moved, so
+  # get_deed no longer looks for it where the feed saw it (the eddy).
   # @return [void]
   def put_back(id, container_id)
     if container_id && self.class.can_put_in?(@by_id[container_id.to_s])
@@ -669,6 +777,7 @@ class SmeltDeeds
       echo "Could not put ##{id} in ##{container_id} (#{reply}); stowing it."
     end
     finish("Could not stow ##{id}. Stopping.") unless DRCI.stow_item?("##{id}")
+    @moved[id.to_s] = true
   end
 
   # @return [Array<Object>] the GameObj hands that hold something
@@ -696,6 +805,10 @@ class SmeltDeeds
   def finish(message)
     echo message
     echo "A piece that did not fit the crucible (##{@leftover}) is stowed, not deeded." if @leftover
+    unless @in_crucible.empty?
+      echo "Already in the crucible, not smelted: #{@in_crucible.map { |id| "##{id}" }.join(' ')}. Take them out " \
+           'by hand before the next run (a society crucible is cleared, and its contents thrown away, by the next search).'
+    end
     exit
   end
 end
