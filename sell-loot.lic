@@ -224,10 +224,14 @@ class SellLoot
         valid = false
       end
 
+      # Only the kiosk pouch pass empties pouches, so bundles-only mode
+      # (sell_loot_trader_pouches: false) does not need the two apart.
       full = @settings.full_pouch_container.to_s.strip
-      if !full.empty? && full.casecmp?(@settings.spare_gem_pouch_container.to_s.strip)
+      if @settings.sell_loot_trader_pouches != false && !full.empty? &&
+         full.casecmp?(@settings.spare_gem_pouch_container.to_s.strip)
         DRC.message('***ERROR: sell_loot_trader needs full_pouch_container and spare_gem_pouch_container ' \
-                    'to be different containers -- emptied pouches would be mixed back in with the full ones***')
+                    'to be different containers -- emptied pouches would be mixed back in with the full ones ' \
+                    '(or set sell_loot_trader_pouches: false to sell only bundles at the kiosks)***')
         valid = false
       end
     end
@@ -273,7 +277,7 @@ class SellLoot
 
     # A TIED worn pouch is full and is what a kiosk buys; one that opened
     # (@found_gems) is gemshop work.
-    if trader_room_enabled? && gem_pouch_command_name && !@found_gems
+    if trader_pouches_enabled? && gem_pouch_command_name && !@found_gems
       @sell_worn_at_kiosk = worn_pouch_sellable?
       if @sell_worn_at_kiosk
         DRC.message('Found a tied worn gem pouch to sell')
@@ -301,7 +305,7 @@ class SellLoot
       end
     end
 
-    if trader_room_enabled?
+    if trader_pouches_enabled?
       @found_stored_pouches = stored_pouch_count
       if @found_stored_pouches.positive?
         DRC.message("Found #{@found_stored_pouches} gem pouch(es) in #{@full_pouch_container}")
@@ -821,6 +825,14 @@ class SellLoot
 
   def trader_room_enabled?
     @sell_loot_trader && @trader_rooms.any?
+  end
+
+  # Kiosks buy pouches unless sell_loot_trader_pouches is false (unset means
+  # on). Off, only bundles go to the kiosks: neither the worn pouch nor the
+  # tied ones in full_pouch_container -- which may be appraisal stock -- are
+  # offered. sell_loot_pouch has no say here; it is the gemshop setting.
+  def trader_pouches_enabled?
+    trader_room_enabled? && @settings.sell_loot_trader_pouches != false
   end
 
   # Not gated on sell_loot_pouch: tie-users set that false, yet they are the
