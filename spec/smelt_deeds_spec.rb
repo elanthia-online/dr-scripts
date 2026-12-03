@@ -26,13 +26,24 @@ RSpec.describe SmeltDeeds do
       expect(SmeltDeeds.read_args([])).to include(material: nil, from: nil, to: nil, dry: false)
     end
 
-    it 'ignores a from= that is not an id' do
-      expect(SmeltDeeds.read_args(%w[damite from=rucksack])[:from]).to be_nil
+    it 'reports a from= or to= that is not an id, and any other name=value' do
+      expect(SmeltDeeds.read_args(%w[damite from=rucksack])).to include(from: nil, error: 'Could not read from=rucksack')
+      expect(SmeltDeeds.read_args(%w[damite from=123x])[:error]).to eq('Could not read from=123x')
+      expect(SmeltDeeds.read_args(%w[damite to=bag size=5])[:error]).to eq('Could not read to=bag size=5')
+      expect(SmeltDeeds.read_args(%w[damite from=#12 to=34])[:error]).to be_nil
+    end
+
+    it 'joins the words left over into the material' do
+      expect(SmeltDeeds.read_args(%w[Yellow gold dry])).to include(material: 'yellow gold', dry: true, error: nil)
     end
 
     it 'reads the settings name to load' do
       expect(SmeltDeeds.read_args(%w[krakenite settings=task from=5])).to include(material: 'krakenite', settings: 'task')
       expect(SmeltDeeds.read_args(%w[krakenite])[:settings]).to be_nil
+    end
+
+    it 'reports a settings= that is not a settings name' do
+      expect(SmeltDeeds.read_args(%w[krakenite settings=../task])[:error]).to eq('Could not read settings=../task')
     end
 
     it 'reads merge as a flag, not the material' do
@@ -41,6 +52,33 @@ RSpec.describe SmeltDeeds do
 
     it 'reads roll as a flag, not the material' do
       expect(SmeltDeeds.read_args(%w[haralun roll])).to include(material: 'haralun', roll: true)
+    end
+  end
+
+  describe '#check_args (before anything is touched)' do
+    before { $test_data.items = OpenStruct.new(metal_types: ['damite', 'gold', 'yellow gold']) }
+
+    def run_with(words)
+      smelter = SmeltDeeds.new(words)
+      expect(smelter).not_to receive(:snapshot)
+      expect { smelter.run }.to raise_error(SystemExit)
+      smelter
+    end
+
+    it 'stops with the usage on a second word that is not part of a known metal' do
+      run_with(%w[damite dyr])
+      expect(displayed_messages).to include(a_string_starting_with('Usage: ;smelt-deeds'),
+                                            'Could not read damite dyr. Stopping.')
+    end
+
+    it 'stops on a from= that is not an id instead of taking every container' do
+      run_with(%w[damite from=rucksack])
+      expect(displayed_messages).to include('Could not read from=rucksack. Stopping.')
+    end
+
+    it 'takes a material of two words when it is a known metal' do
+      smelter = SmeltDeeds.new(%w[yellow gold])
+      expect { smelter.send(:check_args) }.not_to raise_error
     end
   end
 
@@ -74,6 +112,17 @@ RSpec.describe SmeltDeeds do
     it 'falls back to the deed name when the feed lists nothing inside' do
       expect(SmeltDeeds.deed_for?(deed, nil, 'silversteel')).to be true
       expect(SmeltDeeds.deed_for?(item.new(noun: 'deed', name: 'a deed for a medium kiralan lump'), nil, 'damite'))
+        .to be false
+    end
+
+    it 'gives a deed to the longer metal its name holds: a yellow gold nugget is not gold' do
+      metals = ['gold', 'yellow gold']
+      nugget = item.new(noun: 'nugget', name: 'a yellow gold nugget', adjective: 'gold')
+      expect(SmeltDeeds.deed_for?(deed, nugget, 'gold', metals)).to be false
+      expect(SmeltDeeds.deed_for?(deed, nugget, 'yellow gold', metals)).to be true
+      expect(SmeltDeeds.deed_for?(deed, item.new(noun: 'nugget', name: 'a gold nugget', adjective: 'gold'), 'gold', metals))
+        .to be true
+      expect(SmeltDeeds.deed_for?(item.new(noun: 'deed', name: 'a deed for a yellow gold nugget'), nil, 'gold', metals))
         .to be false
     end
   end
@@ -157,6 +206,20 @@ RSpec.describe SmeltDeeds do
 
     it 'takes each metal with two or more deeds, leaving out a single deed and the alloy metals' do
       expect(smelter.send(:metals_with_deeds)).to eq(%w[damite])
+    end
+
+    it 'counts yellow gold deeds for yellow gold only, so no deed is in two groups' do
+      $test_data.items = OpenStruct.new(metal_types: ['gold', 'yellow gold'])
+      pack = item.new(id: 'pack', noun: 'pack', name: 'a pack', relation: 'worn', parent_id: 'player')
+      golds = %w[y1 y2].flat_map do |id|
+        [item.new(id: id, noun: 'deed', name: 'a deed', relation: 'in', parent_id: 'pack'),
+         item.new(id: "#{id}n", noun: 'nugget', name: 'a yellow gold nugget', adjective: 'gold', relation: 'in',
+                  parent_id: id)]
+      end
+      all = [pack] + golds
+      smelter.instance_variable_set(:@items, all)
+      smelter.instance_variable_set(:@by_id, all.to_h { |i| [i.id, i] })
+      expect(smelter.send(:metals_with_deeds)).to eq(['yellow gold'])
     end
   end
 
@@ -278,11 +341,27 @@ RSpec.describe SmeltDeeds do
       smelter.send(:ensure_phk)
     end
 
-    it 'has a Trader recast PHK when it is down' do
-      allow(DRStats).to receive(:guild).and_return('Trader')
-      allow(DRSpells).to receive(:active_spells).and_return({})
-      expect(DRC).to receive(:wait_for_script_to_complete).with('buff', %w[phk force])
-      smelter.send(:ensure_phk)
+    context 'with a Trader whose PHK is down' do
+      let(:phk) { { 'abbrev' => 'phk', 'mana' => 20, 'recast' => 6 } }
+
+      before do
+        allow(DRStats).to receive(:guild).and_return('Trader')
+        allow(DRSpells).to receive(:active_spells).and_return({})
+      end
+
+      it 'casts it with the PHK entry of whichever waggle set lists it (no set named phk needed)' do
+        $test_settings = OpenStruct.new(waggle_sets: { 'default' => { 'Ease Burden' => {} }, 'forge' => { 'Platinum Hands of Kertigen' => phk } })
+        expect(DRCA).to receive(:cast_spells).with({ 'Platinum Hands of Kertigen' => phk.merge('recast' => 99) }, $test_settings, nil)
+        smelter.send(:ensure_phk)
+        expect(phk['recast']).to eq(6)
+      end
+
+      it 'says once that no waggle set lists it, and casts nothing' do
+        $test_settings = OpenStruct.new(waggle_sets: { 'default' => { 'Ease Burden' => {} }, 'khri' => ['Khri Focus'] })
+        expect(DRCA).not_to receive(:cast_spells)
+        2.times { smelter.send(:ensure_phk) }
+        expect(displayed_messages.grep(/no waggle set lists it/).size).to eq(1)
+      end
     end
   end
 
@@ -317,12 +396,120 @@ RSpec.describe SmeltDeeds do
     end
   end
 
+  describe 'merge mode' do
+    let(:pack) { item.new(id: 'pack', noun: 'pack', name: 'a pack', relation: 'worn', parent_id: 'player') }
+    let(:eddy) { item.new(id: 'eddy', noun: 'eddy', name: 'a swirling eddy', relation: 'worn', parent_id: 'player') }
+    let(:young) { item.new(id: '71', noun: 'deed', name: 'an ingot kadepa deed', relation: 'in', parent_id: 'pack') }
+    let(:loose) { item.new(id: '72', noun: 'deed', name: 'an ingot kadepa deed', relation: 'in', parent_id: 'eddy') }
+
+    def smelter_with(words)
+      smelter = SmeltDeeds.new(words)
+      smelter.instance_variable_set(:@items, [pack, eddy, young, loose])
+      smelter.instance_variable_set(:@by_id, { 'pack' => pack, 'eddy' => eddy, '71' => young, '72' => loose })
+      smelter
+    end
+
+    it 'waits out a deed too new to tap instead of leaving the group half loaded' do
+      smelter = smelter_with(%w[kadepa merge])
+      calls = 0
+      allow(smelter).to receive(:tap_deed) do
+        calls += 1
+        if calls < 3
+          smelter.instance_variable_get(:@counts)[:too_new] += 1
+          nil
+        else
+          '88'
+        end
+      end
+      expect(smelter).to receive(:pause).with(30).twice
+      expect(smelter.send(:tap_waiting, young)).to eq('88')
+    end
+
+    it 'stops, naming what is already in the crucible, when a deed cannot be tapped for another reason' do
+      smelter = smelter_with(%w[kadepa merge])
+      smelter.instance_variable_set(:@in_crucible, %w[61])
+      allow(smelter).to receive(:tap_deed).and_return(nil)
+      expect { smelter.send(:tap_waiting, young) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include(a_string_starting_with('Already in the crucible, not smelted: #61.'))
+    end
+
+    it 'does not read (or move) a deed loose in the eddy under dry' do
+      smelter = smelter_with(%w[kadepa merge dry])
+      allow(smelter).to receive(:read_deed).and_return('Volume: 90')
+      allow(DRCI).to receive(:stow_hands).and_return(true)
+      expect(DRCI).to receive(:get_item?).with('#71').and_return(true)
+      expect(DRCI).not_to receive(:get_item?).with('#72', 'portal')
+      expect(DRCI).not_to receive(:stow_item?)
+      allow(DRC).to receive(:bput).with('put #71 in #pack', any_args).and_return('You put your deed in your pack.')
+      smelter.send(:merge_ingots, [young, loose])
+      expect(displayed_messages).to include(a_string_including('(#72) is loose in the eddy: not read under dry'))
+    end
+  end
+
   describe '.roll_fits?' do
     it 'fits while the load stays at or under 210 volumes and under 22 pieces' do
       expect(SmeltDeeds.roll_fits?(205, 10, 5)).to be true
       expect(SmeltDeeds.roll_fits?(206, 10, 5)).to be false
       expect(SmeltDeeds.roll_fits?(100, 22, 1)).to be false
       expect(SmeltDeeds.roll_fits?(0, 0, 5)).to be true
+    end
+  end
+
+  # The roll loop against a simulated forge: volumes only.
+  describe 'roll mode loop' do
+    def run_roll(smelter, vols)
+      deed_s = Struct.new(:id, :name, :parent_id, keyword_init: true)
+      ing_s = Struct.new(:id, :noun, :name, keyword_init: true)
+      deeds = vols.each_with_index.map { |_v, i| deed_s.new(id: "d#{i}", name: 'a deed', parent_id: 'pack') }
+      vol_of = deeds.zip(vols).to_h { |d, v| [d.id, v] }
+      ingot_vol = {}
+      crucible = 0
+      count = 0
+      hand = nil
+      deeded = []
+      seq = 0
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new, reach_crucible: '#900')
+      %i[check_tools put_away_packet hold_packet ensure_phk echo get_deed put_back].each { |m| allow(smelter).to receive(m) }
+      allow(DRCI).to receive(:stow_hands).and_return(true)
+      allow(smelter).to receive(:read_deed) { |id| "Volume: #{vol_of.fetch(id.to_s)}" }
+      allow(smelter).to receive(:tap_held) { |deed| "p#{deed.id}" }
+      allow(smelter).to receive(:put_in_crucible) do |piece, _c, _n|
+        crucible += piece.start_with?('pd') ? vol_of.fetch(piece.delete_prefix('p')) : ingot_vol.fetch(piece)
+        count += 1
+        true
+      end
+      allow(DRC).to receive(:wait_for_script_to_complete).with('smelt') do
+        raise "crucible at #{crucible} volumes, #{count} pieces" if crucible > 210 || count > 22
+
+        hand = "i#{seq += 1}"
+        ingot_vol[hand] = crucible
+        crucible = 0
+        count = 0
+      end
+      allow(smelter).to receive(:held_items) { hand ? [ing_s.new(id: hand, noun: 'ingot', name: 'ingot')] : [] }
+      allow(DRCI).to receive(:stow_item?) do
+        hand = nil
+        true
+      end
+      allow(DRCI).to receive(:get_item?) { |ref| hand = ref.delete_prefix('#') }
+      allow(smelter).to receive(:deed_ingot) do
+        deeded << ingot_vol.fetch(hand)
+        hand = nil
+      end
+      smelter.send(:smelt_roll, deeds)
+      deeded
+    end
+
+    it 'tops a carried 208-volume ingot up to 210 instead of deeding it short' do
+      # 22 pieces of 189 + 19 = 208 fill the first load; two 1-volume nuggets follow.
+      expect(run_roll(SmeltDeeds.new(%w[kadepa roll]), [9] * 21 + [19, 1, 1, 7])).to eq([210, 7])
+    end
+
+    it 'names the undeeded carried ingot when it stops' do
+      smelter = SmeltDeeds.new(%w[kadepa roll])
+      smelter.instance_variable_get(:@loose)['i1'] = 150
+      expect { smelter.send(:finish, 'Stopping.') }.to raise_error(SystemExit)
+      expect(displayed_messages).to include('Undeeded ingot(s) stowed: #i1 (150 volumes).')
     end
   end
 
@@ -388,6 +575,29 @@ RSpec.describe SmeltDeeds do
       expect { smelter.send(:tap_deed, deed) }.to raise_error(SystemExit)
     end
 
+    it 'gets an eddy deed it stowed from where it went, not through the portal' do
+      eddy = item.new(id: 'eddy', noun: 'eddy', name: 'a swirling eddy', relation: 'worn', parent_id: 'player')
+      deed = item.new(id: '77', noun: 'deed', name: 'a lump damite deed', relation: 'in', parent_id: 'eddy')
+      smelter.instance_variable_set(:@by_id, { 'eddy' => eddy, '77' => deed })
+      expect(DRCI).to receive(:get_item?).with('#77', 'portal').ordered.and_return(true)
+      expect(DRCI).to receive(:stow_item?).with('#77').ordered.and_return(true)
+      expect(DRCI).to receive(:get_item?).with('#77').ordered.and_return(true)
+      smelter.send(:get_deed, deed)
+      smelter.send(:put_back, '77', 'eddy')
+      smelter.send(:get_deed, deed)
+    end
+
+    it 'names what is in the crucible when it stops before the smelt, and forgets it once smelted' do
+      allow(DRC).to receive(:bput).and_return('You put your lump in the crucible.')
+      smelter.send(:put_in_crucible, '55', '#900', 0)
+      smelter.send(:put_in_crucible, '56', '#900', 1)
+      expect { smelter.send(:finish, 'Stopping.') }.to raise_error(SystemExit)
+      expect(displayed_messages).to include(a_string_starting_with('Already in the crucible, not smelted: #55 #56.'))
+      allow(smelter).to receive(:put_away_packet)
+      smelter.send(:smelt_crucible)
+      expect(smelter.instance_variable_get(:@in_crucible)).to be_empty
+    end
+
     it 'never puts a deed into an autolooter: it stows it instead' do
       loot = item.new(id: 'ls', noun: 'lootsack', name: 'a heavy Imperial weave cloth lootsack', relation: 'worn',
                       parent_id: 'player')
@@ -427,6 +637,13 @@ RSpec.describe SmeltDeeds do
       it 'stops when LIFT does not pick it up' do
         allow(GameObj).to receive(:loot).and_return([])
         allow(DRCI).to receive(:lift?).and_return(false)
+        expect { smelter.send(:tap_deed, deed) }.to raise_error(SystemExit)
+      end
+
+      it 'does not LIFT while another ingot lies here as a room object (it could be taken instead)' do
+        other = obj.new(id: '60', noun: 'ingot', name: 'damite ingot')
+        allow(GameObj).to receive(:loot).and_return([other])
+        expect(DRCI).not_to receive(:lift?)
         expect { smelter.send(:tap_deed, deed) }.to raise_error(SystemExit)
       end
 
@@ -502,13 +719,21 @@ RSpec.describe SmeltDeeds do
     before { smelter.instance_variable_set(:@items, []) }
 
     it 'stops before anything else when a smelting tool is missing' do
+      $test_settings = OpenStruct.new(adjustable_tongs: true)
       allow(DRCI).to receive(:exists?) { |tool| tool != 'tongs' }
-      expect { smelter.send(:check_tools, OpenStruct.new(adjustable_tongs: true)) }.to raise_error(SystemExit)
+      expect { smelter.send(:check_tools) }.to raise_error(SystemExit)
     end
 
     it 'wants a shovel instead of tongs without adjustable_tongs, and passes with every tool' do
+      $test_settings = OpenStruct.new(adjustable_tongs: false)
       allow(DRCI).to receive(:exists?) { |tool| %w[rod bellows shovel].include?(tool) }
-      expect { smelter.send(:check_tools, OpenStruct.new(adjustable_tongs: false)) }.not_to raise_error
+      expect { smelter.send(:check_tools) }.not_to raise_error
+    end
+
+    it 'checks the tools ;smelt will use: the setup, even with settings=' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+      SmeltDeeds.new(%w[damite settings=task]).tap { |s| s.instance_variable_set(:@items, []) }.send(:check_tools)
+      expect($settings_called_with).to be_nil
     end
   end
 
