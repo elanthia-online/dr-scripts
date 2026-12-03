@@ -9,12 +9,20 @@
     ;smelt-deeds <material>                   every carried raw-piece deed of that metal
     ;smelt-deeds <material> from=<container>  only deeds inside that container (an item id)
     ;smelt-deeds <material> to=<container>    where the new ingot deeds go (an item id)
-    ;smelt-deeds <material> dry               list the deeds, change nothing
+    ;smelt-deeds <material> dry               list the deeds, change nothing (a dry run that reads
+                                              deeds needs a free hand; a deed whose container takes
+                                              nothing back is not read)
     ;smelt-deeds <material> settings=<name>   use get_settings([name]) (e.g. a <char>-<name>.yaml with its
                                               own hometown and use_private_forge) instead of the setup's
                                               for the crucible town, the private forge, the deed shop
                                               and PHK; ;smelt itself always reads the setup's tools and
                                               containers, so the tool check reads those too
+    ;smelt-deeds <material> merge             smelt that metal's INGOT deeds together into fewer ingots
+                                              (first fit decreasing: largest first, each into the first
+                                              crucible it fits; 210 volumes, 22 pieces a crucible; close
+                                              to, not always, the fewest); add dry to see the plan. A
+                                              deed too new to tap is waited for (up to 10 minutes), so a
+                                              group is never left half loaded
 
   e.g. ;smelt-deeds damite from=123456789 to=987654321
 
@@ -80,6 +88,12 @@
 class SmeltDeeds
   PACKET_FLAG = 'smelt-deeds-packet-out'
   PACKET_OUT = /The deed packet appears out of deeds, so you toss it away/
+  # Ingots top out at 210 volumes: an ingot deed this full gains nothing from
+  # smelting.
+  MAX_INGOT_VOLUME = 210
+  # A crucible takes at most this many pieces ("smelting so many metal pieces at
+  # once would be dangerous" after the 22nd kadepa bar).
+  MAX_CRUCIBLE_PIECES = 22
   PHK = 'Platinum Hands of Kertigen'
   PHK_MIN_MINUTES = 10
   CRUCIBLE_EMPTY = /^There is nothing in there/
@@ -97,6 +111,7 @@ class SmeltDeeds
   # Word options of the script.
   FLAGS = %w[
     dry
+    merge
   ].freeze
 
   TAP_IN_HAND = /^You pick up/
@@ -311,6 +326,34 @@ class SmeltDeeds
     nil
   end
 
+  # Groups ingots for merging into few ingots by first fit decreasing (close to,
+  # not always, the fewest), each group at most MAX_INGOT_VOLUME volumes and
+  # MAX_CRUCIBLE_PIECES pieces. Only groups of two or more are worth a smelt;
+  # a full ingot or one that fits nowhere stays as it is.
+  #
+  # @param volumes [Hash{String=>Integer}] ingot deed id => volume
+  # @return [Array<Array<String>>] groups of deed ids to smelt together, largest first
+  def self.merge_plan(volumes)
+    bins = []
+    volumes.reject { |_id, v| v.nil? || v >= MAX_INGOT_VOLUME }.sort_by { |id, v| [-v, id] }.each do |id, v|
+      bin = bins.find { |b| b[:vol] + v <= MAX_INGOT_VOLUME && b[:ids].size < MAX_CRUCIBLE_PIECES }
+      if bin
+        bin[:ids] << id
+        bin[:vol] += v
+      else
+        bins << { ids: [id], vol: v }
+      end
+    end
+    bins.select { |b| b[:ids].size > 1 }.map { |b| b[:ids] }
+  end
+
+  # The volume printed on a deed ("Volume:       5"), or nil.
+  # @param text [String] the deed text
+  # @return [Integer, nil]
+  def self.deed_volume(text)
+    text.to_s[/\bVolume:\s*(\d+)/, 1]&.to_i
+  end
+
   # The crucible among room objects.
   # @param objs [Array] GameObj room objects
   # @return [Object, nil]
@@ -425,10 +468,11 @@ class SmeltDeeds
   # @return [void]
   def run_material(material)
     @counts = Hash.new(0)
-    deeds = self.class.select_deeds(@items, @by_id, material, from: @args[:from], metals: metals)
+    deeds = self.class.select_deeds(@items, @by_id, material, from: @args[:from], ingots: @args[:merge], metals: metals)
     where = @args[:from] ? " in #{@by_id[@args[:from]]&.name} (##{@args[:from]})" : ''
-    kind = 'deed(s)'
+    kind = @args[:merge] ? 'ingot deed(s)' : 'deed(s)'
     echo "#{deeds.size} #{material} #{kind}#{where}; new deeds go to #{destination_label}"
+    return merge_ingots(deeds) if @args[:merge]
     return echo("Nothing to smelt: #{deeds.size} deed(s).") if @args[:dry] || deeds.empty?
 
     smelt_all(deeds)
@@ -439,7 +483,7 @@ class SmeltDeeds
   # @return [Array<String>]
   def metals_with_deeds
     (metals - ALLOY_METALS).select do |metal|
-      self.class.select_deeds(@items, @by_id, metal, from: @args[:from], metals: metals).size > 1
+      self.class.select_deeds(@items, @by_id, metal, from: @args[:from], ingots: @args[:merge], metals: metals).size > 1
     end
   end
 
@@ -492,6 +536,52 @@ class SmeltDeeds
     Flags.delete(PACKET_FLAG)
     echo "smelt-deeds: #{@counts[:smelted]} crucible(s) smelted from #{@counts[:tapped]} deed(s), " \
          "#{@counts[:deeded]} ingot deed(s) made; skipped #{@counts[:too_new]} too new"
+  end
+
+  # Merge mode: reads each ingot deed's volume, plans the fewest ingots
+  # (merge_plan), and with no dry smelts each group into one ingot.
+  # @param deeds [Array<Object>] ingot deeds of the material
+  # @return [void]
+  def merge_ingots(deeds)
+    return echo('Nothing to merge: fewer than two ingot deeds.') if deeds.size < 2
+
+    free_hand_for_reading
+    volumes = read_deeds(deeds).to_h { |deed, text| [deed.id.to_s, self.class.deed_volume(text)] }
+    groups = self.class.merge_plan(volumes)
+    echo "Volumes: #{volumes.map { |id, v| "##{id}=#{v.inspect}" }.join(' ')}"
+    groups.each { |g| echo "Merge: #{g.map { |id| "##{id}(#{volumes[id]})" }.join(' + ')} = #{g.sum { |id| volumes[id] }} volumes" }
+    return echo('Nothing to merge: no two ingots fit one crucible.') if groups.empty?
+    return if @args[:dry]
+
+    smelt_merge(groups.map { |g| g.map { |id| @by_id[id] } })
+  end
+
+  # Smelts each group of ingot deeds into one ingot and deeds it.
+  # @param groups [Array<Array<Object>>] feed deeds per crucible
+  # @return [void]
+  def smelt_merge(groups)
+    settings = load_settings
+    check_tools
+    Flags.add(PACKET_FLAG, PACKET_OUT)
+    before_dying { Flags.delete(PACKET_FLAG) }
+    hold_packet
+    town = self.class.crafting_town(settings)
+    groups.each do |group|
+      crucible = reach_crucible(town)
+      finish('No crucible here (no room object and none in the room description). Stopping.') unless crucible
+      loaded = 0
+      group.each do |deed|
+        piece = tap_waiting(deed)
+        finish("The merge group did not fit one crucible (##{piece} is stowed). Stopping.") unless put_in_crucible(piece, crucible, loaded)
+        loaded += 1
+      end
+      smelt_crucible
+      deed_ingot
+    end
+    put_away_packet
+    Flags.delete(PACKET_FLAG)
+    echo "smelt-deeds merge: #{@counts[:smelted]} crucible(s) from #{@counts[:tapped]} ingot deed(s), " \
+         "#{@counts[:deeded]} ingot deed(s) made"
   end
 
   # Smelts what is in the crucible (;smelt needs empty hands, so the packet is
@@ -637,6 +727,7 @@ class SmeltDeeds
   # @return [String, nil] id of the material in hand, nil when the deed was skipped
   def tap_held(deed)
     inside = self.class.deeded_item(deed, @items)
+    return nil if inside&.noun.to_s == 'ingot' && full_ingot?(deed)
 
     loot_before = Array(GameObj.loot).map { |o| o.id.to_s }
     reply = DRC.bput("tap ##{deed.id}", *TAP_REPLIES)
@@ -672,6 +763,75 @@ class SmeltDeeds
                  .start_with?('You get')
           end
     finish("Could not get #{deed.name} (##{deed.id}). Stopping.") unless got
+  end
+
+  # Frees the hands for reading deeds. A live run stows what is held; dry
+  # changes nothing, so it needs a hand that is already free.
+  # @return [void]
+  def free_hand_for_reading
+    if @args[:dry]
+      return if held_items.size < 2
+
+      finish('dry changes nothing, so it needs a free hand to read the deeds with. Free one and retry. Stopping.')
+    end
+    finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
+  end
+
+  # Reads each deed (get, read, put back). Under dry a deed whose container
+  # takes nothing back (the eddy, an autolooter) is not read: putting it back
+  # would stow it somewhere else.
+  # @param deeds [Array<Object>] feed deeds
+  # @return [Hash{Object=>String}] deed => its text
+  def read_deeds(deeds)
+    deeds.each_with_object({}) do |deed, texts|
+      if @args[:dry] && !self.class.can_put_in?(@by_id[deed.parent_id.to_s])
+        echo "#{deed.name} (##{deed.id}): not read under dry, since its container takes nothing back."
+        next
+      end
+      get_deed(deed)
+      texts[deed] = read_deed(deed.id)
+      put_back(deed.id, deed.parent_id)
+    end
+  end
+
+  # Taps a deed, waiting out the 10 minutes after it was made when it can't be
+  # tapped yet (a merge or pack crucible already holds pieces, so skipping it
+  # would leave them there).
+  # @param deed [Object] feed deed
+  # @return [String] id of the material in hand
+  def tap_waiting(deed)
+    # 21 taps with 20 waits of 30 s between them: the last tap comes at the
+    # 10-minute mark, not before the last wait.
+    21.times do |i|
+      too_new = @counts[:too_new]
+      got = tap_deed(deed)
+      return got if got
+      finish("Could not tap #{deed.name} (##{deed.id}). Stopping.") if @counts[:too_new] == too_new
+      break if i == 20
+
+      echo "Waiting 30 seconds for #{deed.name} (##{deed.id}) to be old enough to tap."
+      pause 30
+    end
+    finish("#{deed.name} (##{deed.id}) still could not be tapped after 10 minutes. Stopping.")
+  end
+
+  # Reads an ingot deed in hand; a full one is put back.
+  # @return [Boolean] true when it is full (and was put back)
+  def full_ingot?(deed)
+    volume = self.class.deed_volume(read_deed(deed.id))
+    return false unless volume && volume >= MAX_INGOT_VOLUME
+
+    echo "#{deed.name} (##{deed.id}) is already a full ingot (#{volume} volumes); skipped."
+    put_back(deed.id, deed.parent_id)
+    true
+  end
+
+  # Reads a deed. Capture starts at "A deed for ... reads:", which in the XML
+  # stream is split by a link tag.
+  # @return [String] the deed text, tags stripped
+  def read_deed(id)
+    lines = Lich::Util.issue_command("read ##{id}", /deed for .*reads:/, timeout: 5)
+    Array(lines).map { |l| l.to_s.gsub(/<[^>]*>/, '').strip }.reject(&:empty?).join(' | ')
   end
 
   # Picks up what a TAP left at the feet (too heavy to come into the hand):

@@ -45,6 +45,10 @@ RSpec.describe SmeltDeeds do
     it 'reports a settings= that is not a settings name' do
       expect(SmeltDeeds.read_args(%w[krakenite settings=../task])[:error]).to eq('Could not read settings=../task')
     end
+
+    it 'reads merge as a flag, not the material' do
+      expect(SmeltDeeds.read_args(%w[merge kadepa from=7])).to include(material: 'kadepa', merge: true, from: '7')
+    end
   end
 
   describe '#check_args (before anything is touched)' do
@@ -353,6 +357,142 @@ RSpec.describe SmeltDeeds do
         expect(DRCA).not_to receive(:cast_spells)
         2.times { smelter.send(:ensure_phk) }
         expect(displayed_messages.grep(/no waggle set lists it/).size).to eq(1)
+      end
+    end
+  end
+
+  describe '.merge_plan' do
+    it 'packs two part ingots into one crucible (kadepa 92 + 78)' do
+      expect(SmeltDeeds.merge_plan('a' => 92, 'b' => 78)).to eq([%w[a b]])
+    end
+
+    it 'never goes over 210 volumes and packs largest first' do
+      vols = { 'a' => 150, 'b' => 100, 'c' => 60, 'd' => 50, 'e' => 110 }
+      plan = SmeltDeeds.merge_plan(vols)
+      expect(plan.map { |g| g.sum { |id| vols[id] } }).to all(be <= 210)
+      expect(plan).to eq([%w[a c], %w[e b]])
+    end
+
+    it 'leaves full ingots, unread ones and a lone leftover alone' do
+      expect(SmeltDeeds.merge_plan('full' => 210, 'x' => nil, 'solo' => 120, 'big' => 200)).to eq([])
+    end
+
+    it 'caps a crucible at 22 pieces' do
+      plan = SmeltDeeds.merge_plan((1..30).to_h { |i| ["i#{i}", 1] })
+      expect(plan.map(&:size)).to eq([22, 8])
+    end
+  end
+
+  describe '.deed_volume' do
+    it 'reads the volume from a deed, or nil' do
+      text = 'A deed for a damite ingot reads: | --=== Metallurgical Properties ===-- | ' \
+             'Quality:       91 (very pure) | Volume:       210 | Hardness:      40'
+      expect(SmeltDeeds.deed_volume(text)).to eq(210)
+      expect(SmeltDeeds.deed_volume('You see nothing special.')).to be_nil
+    end
+  end
+
+  describe 'merge mode' do
+    let(:pack) { item.new(id: 'pack', noun: 'pack', name: 'a pack', relation: 'worn', parent_id: 'player') }
+    let(:eddy) { item.new(id: 'eddy', noun: 'eddy', name: 'a swirling eddy', relation: 'worn', parent_id: 'player') }
+    let(:young) { item.new(id: '71', noun: 'deed', name: 'an ingot kadepa deed', relation: 'in', parent_id: 'pack') }
+    let(:loose) { item.new(id: '72', noun: 'deed', name: 'an ingot kadepa deed', relation: 'in', parent_id: 'eddy') }
+
+    def smelter_with(words)
+      smelter = SmeltDeeds.new(words)
+      smelter.instance_variable_set(:@items, [pack, eddy, young, loose])
+      smelter.instance_variable_set(:@by_id, { 'pack' => pack, 'eddy' => eddy, '71' => young, '72' => loose })
+      smelter
+    end
+
+    def too_new_then(smelter, times, result)
+      calls = 0
+      allow(smelter).to receive(:tap_deed) do
+        calls += 1
+        if calls <= times
+          smelter.instance_variable_get(:@counts)[:too_new] += 1
+          nil
+        else
+          result
+        end
+      end
+    end
+
+    it 'taps once more at the 10-minute mark, after the last wait' do
+      smelter = smelter_with(%w[kadepa merge])
+      too_new_then(smelter, 20, '88')
+      expect(smelter).to receive(:pause).with(30).exactly(20).times
+      expect(smelter.send(:tap_waiting, young)).to eq('88')
+    end
+
+    it 'stops after the tap at the 10-minute mark is still too soon' do
+      smelter = smelter_with(%w[kadepa merge])
+      too_new_then(smelter, 21, '88')
+      expect(smelter).to receive(:pause).with(30).exactly(20).times
+      expect { smelter.send(:tap_waiting, young) }.to raise_error(SystemExit)
+    end
+
+    it 'waits out a deed too new to tap instead of leaving the group half loaded' do
+      smelter = smelter_with(%w[kadepa merge])
+      calls = 0
+      allow(smelter).to receive(:tap_deed) do
+        calls += 1
+        if calls < 3
+          smelter.instance_variable_get(:@counts)[:too_new] += 1
+          nil
+        else
+          '88'
+        end
+      end
+      expect(smelter).to receive(:pause).with(30).twice
+      expect(smelter.send(:tap_waiting, young)).to eq('88')
+    end
+
+    it 'stops, naming what is already in the crucible, when a deed cannot be tapped for another reason' do
+      smelter = smelter_with(%w[kadepa merge])
+      smelter.instance_variable_set(:@in_crucible, %w[61])
+      allow(smelter).to receive(:tap_deed).and_return(nil)
+      expect { smelter.send(:tap_waiting, young) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include(a_string_starting_with('Already in the crucible, not smelted: #61.'))
+    end
+
+    context 'with dry' do
+      let(:smelter) { smelter_with(%w[kadepa merge dry]) }
+      let(:rod) { obj.new(id: '40', noun: 'rod', name: 'stirring rod') }
+      let(:none) { obj.new(id: nil, noun: nil, name: 'Empty') }
+
+      before do
+        allow(smelter).to receive(:read_deed).and_return('Volume: 90')
+        allow(DRC).to receive(:bput).with('put #71 in #pack', any_args).and_return('You put your deed in your pack.')
+        allow(GameObj).to receive(:right_hand).and_return(rod)
+        allow(GameObj).to receive(:left_hand).and_return(none)
+      end
+
+      it 'keeps what is held and reads with the free hand' do
+        expect(DRCI).not_to receive(:stow_hands)
+        expect(DRCI).to receive(:get_item?).with('#71').twice.and_return(true)
+        allow(smelter).to receive(:echo)
+        smelter.send(:merge_ingots, [young, young])
+      end
+
+      it 'stops before moving anything when both hands are full' do
+        allow(GameObj).to receive(:left_hand).and_return(obj.new(id: '41', noun: 'sword', name: 'sword'))
+        expect(DRCI).not_to receive(:stow_hands)
+        expect(DRCI).not_to receive(:get_item?)
+        expect { smelter.send(:merge_ingots, [young, young]) }.to raise_error(SystemExit)
+      end
+
+      it 'does not read (or move) a deed whose container takes nothing back: the eddy, an autolooter' do
+        sack = item.new(id: 'ls', noun: 'lootsack', name: 'a cloth lootsack', relation: 'worn', parent_id: 'player')
+        looted = item.new(id: '73', noun: 'deed', name: 'an ingot kadepa deed', relation: 'in', parent_id: 'ls')
+        smelter.instance_variable_get(:@by_id)['ls'] = sack
+        expect(DRCI).to receive(:get_item?).with('#71').and_return(true)
+        expect(DRCI).not_to receive(:get_item?).with('#72', 'portal')
+        expect(DRCI).not_to receive(:get_item?).with('#73')
+        expect(DRCI).not_to receive(:stow_item?)
+        smelter.send(:merge_ingots, [young, loose, looted])
+        expect(displayed_messages).to include(a_string_including('(#72): not read under dry'),
+                                              a_string_including('(#73): not read under dry'))
       end
     end
   end
