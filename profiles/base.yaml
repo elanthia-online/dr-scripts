@@ -1690,7 +1690,9 @@ storage_containers:
 # A reply is matched as written, at the start of a line, ignoring case and
 # spacing, and Lich's own patterns still win. It is checked on every REMOVE or
 # WEAR, not only this item's, so use the exact reply; Lich warns about one that
-# does not name the item.
+# does not name the item. Lich reads these two keys from the gear: in your setup
+# file (or a file it includes), and picks up edits to them the next time you log
+# in.
 gear:
 gear_sets:
 
