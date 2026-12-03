@@ -1,7 +1,20 @@
 =begin
-  Documentation: https://elanthipedia.play.net/Lich_script_repository#clean-leather
+  Documentation: https://elanthipedia.play.net/Lich_script_repository#clean-lumber
 =end
 
+# Cleans raw wood into lumber: every stick, log, branch and limb of one
+# wood type in a source container, and the raw wood from its deeds (tapped
+# in a Crafting Society hall), is sawn and scraped and added to one stack
+# of lumber in a storage container.
+#
+# Every item it works on goes by its GameObj id: the deed it fetched, the
+# wood the tap handed over, the lumber stack it is building, and the worn
+# containers. It never moves an item it did not fetch, leaves lumber deeds
+# deeded, and stops with a message (saying where everything is) on any
+# reply it does not expect.
+#
+# @example Clean every silverwood piece and deed in the duffel bag
+#   ;clean-lumber silverwood duffel.bag duffel.bag
 class CleanLumber
   # The reply to TAP when the wood is handed over: 'You pick up the
   # branch.' (Saelia 2026-12-03, 17 times).
@@ -69,13 +82,19 @@ class CleanLumber
   # combine them.' (Saelia 2026-12-03).
   COMBINE_REPLIES = [COMBINE_DONE, COMBINE_TOO_BIG, /^You must be holding both/].freeze
 
-  # The replies to a GET from the source bag: the item came ('You get a deed
-  # for a silverwood branch from inside your duffel bag.', Saelia
-  # 2026-12-03; 'You carefully remove', the reply carve.lic waits for on a
-  # GET of wood), or no such item is left ('What were you referring to?').
-  # Anchored, so another player's speech or whisper never matches.
+  # The replies to a GET when no such item is left: 'What were you
+  # referring to?' (Saelia 2026-12-03), or 'I could not find what you were
+  # referring to.' (lich-5's DRCI lists it with the GET failures). Anchored,
+  # like every pattern here, so another player's speech or whisper never
+  # matches.
   GET_NONE_LEFT = /^(What were you|I could not find)/
+
+  # The replies to a GET that brought the item: 'You get a deed for a
+  # silverwood branch from inside your duffel bag.' (Saelia 2026-12-03), or
+  # 'You carefully remove', the reply carve.lic waits for on a GET of wood.
   GET_DONE = /^You (get|carefully remove)/
+
+  # Every GET reply clean-lumber knows, for DRC.bput.
   GET_REPLIES = [GET_DONE, GET_NONE_LEFT].freeze
 
   # The reply to CUT that ends the sawing: 'Finally you complete sawing
@@ -109,8 +128,9 @@ class CleanLumber
 
   # Parses the arguments and works every stick, log, branch, limb and deed
   # of the given wood type in the source bag into lumber, in that order of
-  # sizes. Stops at once, with a message, when either hand is busy, and
-  # tries no later size once one size has stopped.
+  # sizes, then says how the run ended (see #report). Stops at once, with a
+  # message, when either hand is busy, and tries no later size once one size
+  # has stopped.
   def initialize
     arg_definitions = [
       [
@@ -138,10 +158,9 @@ class CleanLumber
     report(args, SIZES.all? { |size| process_size(args, size) })
   end
 
-  # Fetches every <type> <size> from the source bag in turn and works each
-  # into lumber: a deed is tapped for its wood first, and the wood is sawn
-  # and scraped by its id, so the command can only reach the item just
-  # fetched. Looks at the hands before each GET, so nothing is fetched into
+  # Fetches every <type> <size> from the source bag in turn and has
+  # #clean_piece work each into lumber and store it, by id, so every command
+  # can only reach the item just fetched. Looks at the hands before each GET, so nothing is fetched into
   # a busy hand, and gives the last store up to one second to empty them.
   #
   # A lumber deed is never tapped: its wood is already lumber, which the saw
