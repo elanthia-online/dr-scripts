@@ -50,6 +50,9 @@ RSpec.describe CleanLumber do
   let(:next_lumber_ids) { %w[6156457 6156458 6156459] }
   # Nouns whose GET the game never answers (bput times out on them).
   let(:unanswered_gets) { [] }
+  # Nouns whose GET the game answers with 'I could not find what you were
+  # referring to.' (lich-5's DRCI lists it with the GET failures).
+  let(:could_not_gets) { [] }
   # Hands a swap leaves as they were (the game answered, the hands never changed).
   let(:swaps_that_move_nothing) { [] }
   # For each swap in turn: how many of clean-lumber's sleeps go by before
@@ -74,6 +77,14 @@ RSpec.describe CleanLumber do
   let(:put_place) { { at: :front } }
   # The room's objects as GameObj.loot lists them.
   let(:floor) { [] }
+  # For each cut or scrape in turn, by tool: the lines the game sends
+  # instead of the real run's (nil or missing: the real run's lines).
+  let(:work_overrides) { Hash.new { |hash, key| hash[key] = [] } }
+  # Tools DRCC.get_crafting_item can't get (it returns false).
+  let(:missing_tools) { [] }
+  # Lines another player sends just before the game answers a command, the
+  # first time that command is sent.
+  let(:speech) { {} }
 
   # Everything clean-lumber did, in order: each command sent (bput or fput)
   # and :pause for each fixed pause.
@@ -151,6 +162,7 @@ RSpec.describe CleanLumber do
   # the logs).
   def get_from(noun, word, ordinal: nil)
     return [] if unanswered_gets.include?(noun)
+    return ['I could not find what you were referring to.'] if could_not_gets.include?(noun)
 
     bag = containers[word] || []
     matches = bag.each_index.select { |i| bag[i][:noun] == noun }
@@ -232,6 +244,9 @@ RSpec.describe CleanLumber do
     hand = hand_holding(target)
     return [raw_only_line] unless hand && %w[stick log branch limb].include?(hands[hand][:noun])
 
+    override = work_overrides[tool].shift
+    return override if override
+
     step = steps[[tool, hands[hand][:id]]]
     steps[[tool, hands[hand][:id]]] += 1
     if tool == 'drawknife' && step >= 2
@@ -280,7 +295,7 @@ RSpec.describe CleanLumber do
     events << command
     raise stuck, "sent #{command.inspect} 30 times" if sent.count(command) > 30
 
-    game(command)
+    Array(speech.delete(command)) + game(command)
   end
 
   before do
@@ -311,6 +326,8 @@ RSpec.describe CleanLumber do
     end
     allow(DRC).to receive(:message) { |text, *| messages << text }
     allow(DRCC).to receive(:get_crafting_item) do |tool, *|
+      next false if missing_tools.include?(tool)
+
       take_into_hand(held("steel #{tool}", noun: tool, id: tool == 'saw' ? '5642059' : '5641918'))
       true
     end
@@ -694,6 +711,104 @@ RSpec.describe CleanLumber do
       expect(sent.grep(/\Aswap|\Acut/)).to be_empty
       expect(hands.values.compact.map { |item| item[:id] }).to eq(['6129902'])
       expect(messages.join).to include('the deed gave you silverwood lumber, which is not raw wood')
+    end
+  end
+
+  describe 'cutting and scraping end (R-05, R-09, R-10, R-12, R-19)' do
+    before { containers['rucksack'] << deed('branch', id: '6129901') << deed('log', id: '6129903') }
+
+    def tool_held?(tool)
+      hands.values.compact.any? { |item| item[:noun] == tool }
+    end
+
+    it 'stops after one cut, with the saw put away, when the game says the wood is not raw' do
+      work_overrides['saw'] << [raw_only_line]
+
+      run_clean_lumber
+
+      expect(sent.grep(/\Acut/)).to eq(['cut #6129902 with my saw'])
+      expect(sent).not_to include('tap #6129903')
+      expect(tool_held?('saw')).to be(false)
+      expect(messages.join).to include("'cut #6129902 with my saw' got 'You stop, realizing that should only be used on raw wood'")
+      expect(messages.join).to include('the wood is still in your hands')
+    end
+
+    it 'stops after one scrape when the game sends nothing clean-lumber knows' do
+      work_overrides['drawknife'] << []
+
+      run_clean_lumber
+
+      expect(sent.grep(/\Ascrape/)).to eq(['scrape #6129902 with my drawknife'])
+      expect(sent).not_to include('get silverwood lumber from my duffel.bag')
+      expect(tool_held?('drawknife')).to be(false)
+      expect(messages.join).to include("'scrape #6129902 with my drawknife' got no reply")
+    end
+
+    it 'gives up after ten cuts that never finish' do
+      10.times { work_overrides['saw'] << ['The blade vanishes as it cuts deeper into the wood.', 'Roundtime: 12 sec.'] }
+
+      run_clean_lumber
+
+      expect(sent.grep(/\Acut/).size).to eq(10)
+      expect(sent.grep(/\Ascrape/)).to be_empty
+      expect(messages.join).to include('did not finish after 10 tries')
+    end
+
+    it 'keeps cutting when another player says the done words before the roundtime line' do
+      work_overrides['saw'] << ['Mallory says, "Finally you complete sawing, I see."', 'Roundtime: 10 sec.']
+
+      run_clean_lumber
+
+      expect(sent.grep(/\Acut #6129902/).size).to eq(4)
+      expect(messages).to be_empty
+    end
+
+    it 'sends no cut and stops when the saw cannot be got' do
+      missing_tools << 'saw'
+
+      run_clean_lumber
+
+      expect(sent.grep(/\Acut|\Ascrape/)).to be_empty
+      expect(messages.join).to include('could not get your saw')
+      expect(hands[:right]).to include(id: '6129902')
+    end
+
+    it 'sends no scrape and stops when the drawknife cannot be got' do
+      missing_tools << 'drawknife'
+
+      run_clean_lumber
+
+      expect(sent.grep(/\Acut/).size).to eq(3)
+      expect(sent.grep(/\Ascrape/)).to be_empty
+      expect(messages.join).to include('could not get your drawknife')
+    end
+
+    it 'asks DRCC not to exit when a tool is missing, so clean-lumber can say where the wood is' do
+      run_clean_lumber
+
+      expect(DRCC).to have_received(:get_crafting_item).with('saw', 'duffel bag', %w[saw], anything, true).twice
+      expect(DRCC).to have_received(:get_crafting_item).with('drawknife', 'duffel bag', %w[saw], anything, true).twice
+    end
+  end
+
+  describe 'the GET reply (R-12)' do
+    it "reads 'I could not find what you were referring to.' as none of that size left" do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      could_not_gets << 'stick'
+
+      run_clean_lumber
+
+      expect(sent.first(2)).to eq(['get silverwood stick from my rucksack', 'get silverwood log from my rucksack'])
+      expect(sent).to include('tap #6129901')
+    end
+
+    it 'does not end the run when another player says the not-found words during a GET' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      speech['get silverwood deed from my rucksack'] = ['Mallory whispers, "What were you thinking?"']
+
+      run_clean_lumber
+
+      expect(sent).to include('tap #6129901')
     end
   end
 
