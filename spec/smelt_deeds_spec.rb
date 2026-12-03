@@ -38,6 +38,10 @@ RSpec.describe SmeltDeeds do
     it 'reads merge as a flag, not the material' do
       expect(SmeltDeeds.read_args(%w[merge kadepa from=7])).to include(material: 'kadepa', merge: true, from: '7')
     end
+
+    it 'reads roll as a flag, not the material' do
+      expect(SmeltDeeds.read_args(%w[haralun roll])).to include(material: 'haralun', roll: true)
+    end
   end
 
   describe '.names_material?' do
@@ -310,6 +314,15 @@ RSpec.describe SmeltDeeds do
              'Quality:       91 (very pure) | Volume:       210 | Hardness:      40'
       expect(SmeltDeeds.deed_volume(text)).to eq(210)
       expect(SmeltDeeds.deed_volume('You see nothing special.')).to be_nil
+    end
+  end
+
+  describe '.roll_fits?' do
+    it 'fits while the load stays at or under 210 volumes and under 22 pieces' do
+      expect(SmeltDeeds.roll_fits?(205, 10, 5)).to be true
+      expect(SmeltDeeds.roll_fits?(206, 10, 5)).to be false
+      expect(SmeltDeeds.roll_fits?(100, 22, 1)).to be false
+      expect(SmeltDeeds.roll_fits?(0, 0, 5)).to be true
     end
   end
 

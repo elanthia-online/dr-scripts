@@ -15,6 +15,8 @@
     ;smelt-deeds <material> merge             smelt that metal's INGOT deeds together into as few ingots
                                               as fit (210 volumes, 22 pieces a crucible); add dry to see
                                               the plan
+    ;smelt-deeds <material> roll              rolling ingot: keep one undeeded ingot and put it back in the
+                                              next load until it reaches 210 volumes; deed it only then
 
   e.g. ;smelt-deeds damite from=123456789 to=987654321
 
@@ -89,6 +91,7 @@ class SmeltDeeds
   FLAGS = %w[
     dry
     merge
+    roll
   ].freeze
 
   TAP_IN_HAND = /^You pick up/
@@ -294,6 +297,13 @@ class SmeltDeeds
     text.to_s[/\bVolume:\s*(\d+)/, 1]&.to_i
   end
 
+  # Rolling ingot: true when a piece of volume v still fits a load holding vol
+  # volumes in pieces pieces.
+  # @return [Boolean]
+  def self.roll_fits?(vol, pieces, v)
+    vol + v <= MAX_INGOT_VOLUME && pieces < MAX_CRUCIBLE_PIECES
+  end
+
   # The crucible among room objects.
   # @param objs [Array] GameObj room objects
   # @return [Object, nil]
@@ -391,7 +401,7 @@ class SmeltDeeds
     return merge_ingots(deeds) if @args[:merge]
     return echo("Nothing to smelt: #{deeds.size} deed(s).") if @args[:dry] || deeds.empty?
 
-    smelt_all(deeds)
+    @args[:roll] ? smelt_roll(deeds) : smelt_all(deeds)
   end
 
   # Metals (from the items data, alloys left out) with two or more deeds, as
@@ -455,6 +465,104 @@ class SmeltDeeds
     Flags.delete(PACKET_FLAG)
     echo "smelt-deeds: #{@counts[:smelted]} crucible(s) smelted from #{@counts[:tapped]} deed(s), " \
          "#{@counts[:deeded]} ingot deed(s) made; skipped #{@counts[:too_new]} too new"
+  end
+
+  # Rolling-ingot smelting: one undeeded ingot is carried into the next load and
+  # topped up with raw pieces until 210 volumes (or 22 pieces); it is deeded
+  # only when the next piece no longer fits or the metal runs out. Volume is
+  # read from each deed before it is tapped (smelting keeps volume). No deed is
+  # tapped again, so there is no 10-minute wait and no merge pass.
+  # @param deeds [Array<Object>] raw-piece deeds of one metal
+  # @return [void]
+  def smelt_roll(deeds)
+    settings = load_settings
+    check_tools(settings)
+    finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
+    Flags.add(PACKET_FLAG, PACKET_OUT)
+    before_dying { Flags.delete(PACKET_FLAG) }
+    hold_packet
+    town = self.class.crafting_town(settings)
+    queue = deeds.dup
+    carry = nil
+    carry_vol = 0
+    until queue.empty? && carry.nil?
+      if queue.empty?
+        deed_carry(carry, carry_vol)
+        carry = nil
+        next
+      end
+      deed = queue.first
+      get_deed(deed)
+      v = self.class.deed_volume(read_deed(deed.id))
+      finish("No volume on #{deed.name} (##{deed.id}). Stopping.") unless v
+      if carry && !self.class.roll_fits?(carry_vol, 1, v)
+        put_back(deed.id, deed.parent_id)
+        deed_carry(carry, carry_vol)
+        carry = nil
+        next
+      end
+      crucible = reach_crucible(town)
+      finish('No crucible here (no room object and none in the room description). Stopping.') unless crucible
+      vol = 0
+      pieces = 0
+      if carry
+        put_back(deed.id, deed.parent_id) if held_items.any? { |h| h.id.to_s == deed.id.to_s }
+        finish("Could not get the carried ingot ##{carry}. Stopping.") unless DRCI.get_item?("##{carry}")
+        finish("The carried ingot ##{carry} did not go in the crucible. Stopping.") unless put_in_crucible(carry, crucible, 0)
+        vol = carry_vol
+        pieces = 1
+        carry = nil
+        get_deed(deed)
+      end
+      while (deed = queue.first)
+        get_deed(deed) unless held_items.any? { |h| h.id.to_s == deed.id.to_s }
+        v = self.class.deed_volume(read_deed(deed.id)) || finish("No volume on ##{deed.id}. Stopping.")
+        unless self.class.roll_fits?(vol, pieces, v)
+          put_back(deed.id, deed.parent_id)
+          break
+        end
+        queue.shift
+        piece = tap_held(deed)
+        next unless piece
+
+        finish("Crucible refused ##{piece} after #{pieces} pieces; it is stowed. Stopping.") unless put_in_crucible(piece, crucible, pieces)
+        vol += v
+        pieces += 1
+      end
+      break if pieces.zero?
+
+      put_away_packet
+      ensure_phk
+      DRC.wait_for_script_to_complete('smelt')
+      @counts[:smelted] += 1
+      ingot = held_items.find { |h| h.noun.to_s == 'ingot' }
+      finish('No ingot in hand after smelting. Stopping.') unless ingot
+      if queue.empty? || vol >= MAX_INGOT_VOLUME - 2
+        echo "Ingot of #{vol} volumes: deeding it."
+        deed_ingot
+      elsif DRCI.stow_item?("##{ingot.id}")
+        echo "Ingot of #{vol} volumes carried into the next load."
+        carry = ingot.id.to_s
+        carry_vol = vol
+      else
+        echo "Could not stow the #{vol}-volume ingot; deeding it."
+        deed_ingot
+      end
+    end
+    put_away_packet
+    Flags.delete(PACKET_FLAG)
+    echo "smelt-deeds roll: #{@counts[:smelted]} crucible(s) from #{@counts[:tapped]} deed(s), " \
+         "#{@counts[:deeded]} ingot deed(s) made"
+  end
+
+  # Deeds the carried ingot (gets it back into an empty hand first; the packet
+  # is put away so the ingot is the only thing held, as deed_ingot needs).
+  # @return [void]
+  def deed_carry(carry, carry_vol)
+    put_away_packet
+    finish("Could not get the carried ingot ##{carry}. Stopping.") unless DRCI.get_item?("##{carry}")
+    echo "Ingot of #{carry_vol} volumes: deeding it."
+    deed_ingot
   end
 
   # Merge mode: reads each ingot deed's volume, plans the fewest ingots
