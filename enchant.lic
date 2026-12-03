@@ -175,39 +175,6 @@ class Enchant
     ]
   ].freeze
 
-  # Local copy of lich-5 DRCC.study_instructions (lich-5 #2246, first
-  # released in v5.24.0), for a Lich older than that: $MIN_LICH_VERSION
-  # (dependency.lic) is 5.23.0. study_instructions already prefers DRCC's
-  # when the running Lich has it, so on 5.24.0 and later this copy is not
-  # used, and the study counts a Roundtime as done until a release includes
-  # lich-5#2321. Remove these constants and local_study_instructions once
-  # the minimum Lich includes the release with lich-5#2321. Same commands,
-  # success line and toss rule as that release.
-  #
-  # The first study of instructions that wear out asks for a second one,
-  # with the uses left (log 1: "[These instructions have only 9 uses
-  # remaining.  Study them again to proceed.]"). No quote may come before
-  # it, so a player saying the line does not count.
-  STUDY_INSTRUCTIONS_AGAIN = /^[^"]*?(?:These instructions have only (?<uses>\d+) uses? remaining\.\s+)?Study them again/.freeze
-  # A completed study's own line, before "You now feel ready to begin the
-  # crafting process." and the roundtime ("You scan the spongestone
-  # instructions with a glance and completely understand all facets of the
-  # design.", November 2026 logs). Not the roundtime: when the game lags, a
-  # late Roundtime from an earlier command can arrive before the study's
-  # reply, or in place of it.
-  STUDY_INSTRUCTIONS_DONE = /^You scan the .+ instructions with a glance and /.freeze
-  # No instructions by that name.
-  STUDY_INSTRUCTIONS_NOT_FOUND = /^What were you referring to/.freeze
-  # Log 1 has the second: "You must be holding the instructions to study them."
-  # (#2246 takes both too.)
-  STUDY_INSTRUCTIONS_NOT_HOLDING = [/^But you're not holding/, /^You must be holding the instructions/].freeze
-  # Sent after the roundtime of the study that used the last use.
-  STUDY_INSTRUCTIONS_TOSSED = /^(?:<[^>]*>|\s)*The instructions have grown so smudged and faded from use that you can no longer make them out/.freeze
-  # Flag that catches STUDY_INSTRUCTIONS_TOSSED during one study.
-  STUDY_INSTRUCTIONS_TOSSED_FLAG = 'enchant-instructions-tossed'
-  # Most studies sent per study; the game asks for a second once.
-  STUDY_INSTRUCTIONS_MAX_STUDIES = 3
-
   # Reads the settings and the enchanting tools, and notes whether the room
   # has a public enchanter's brazier (used instead of your own). Sends
   # nothing to the game; {#run} does the work.
@@ -795,47 +762,14 @@ class Enchant
   end
 
   # Studies the instructions until the game is ready to craft and puts them
-  # back unless the game threw them away. Uses lich-5's DRCC helper when the
-  # installed Lich has it.
+  # back unless the game threw them away, with lich-5's DRCC helper
+  # (lich-5#2246, with the study-line fix of lich-5#2321 and the quoted-prompt
+  # fix of lich-5#2250; all three are in the minimum Lich, 5.25.1).
   #
   # @param name [String] e.g. 'spongestone instructions'
   # @return [Boolean] true when a study completed
   def study_instructions(name)
-    return DRCC.study_instructions(name, @bag, @bag_items, @belt, true).studied? if DRCC.respond_to?(:study_instructions)
-
-    local_study_instructions(name)
-  end
-
-  # The local copy of DRCC.study_instructions, for a Lich without it: GETs
-  # the instructions, studies them (again when asked, up to
-  # STUDY_INSTRUCTIONS_MAX_STUDIES), and stows them unless the game tossed
-  # them (a toss line, or a completed study after "1 uses").
-  #
-  # @param name [String]
-  # @return [Boolean] true when a study completed
-  def local_study_instructions(name)
-    return false unless DRCC.get_crafting_item(name, @bag, @bag_items, @belt, true)
-
-    begin
-      Flags.add(STUDY_INSTRUCTIONS_TOSSED_FLAG, STUDY_INSTRUCTIONS_TOSSED)
-      uses = nil
-      studies = 0
-      reply = ''
-      while studies < STUDY_INSTRUCTIONS_MAX_STUDIES
-        studies += 1
-        reply = DRC.bput("study my #{name}", STUDY_INSTRUCTIONS_AGAIN, STUDY_INSTRUCTIONS_DONE, STUDY_INSTRUCTIONS_NOT_FOUND, *STUDY_INSTRUCTIONS_NOT_HOLDING)
-        break unless STUDY_INSTRUCTIONS_AGAIN.match?(reply)
-
-        uses = reply[STUDY_INSTRUCTIONS_AGAIN, :uses]&.to_i || uses
-      end
-      waitrt?
-      studied = STUDY_INSTRUCTIONS_DONE.match?(reply)
-      tossed = Flags[STUDY_INSTRUCTIONS_TOSSED_FLAG] || (studied && uses == 1)
-      stow_tool(name) unless tossed
-      studied
-    ensure
-      Flags.delete(STUDY_INSTRUCTIONS_TOSSED_FLAG)
-    end
+    DRCC.study_instructions(name, @bag, @bag_items, @belt, true).studied?
   end
 
   # Stops the script with a bold reason. Whatever is on the brazier stays

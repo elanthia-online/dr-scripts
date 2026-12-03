@@ -327,6 +327,18 @@ RSpec.describe SellLoot do
         expect(instance.validate_settings).to be false
       end
 
+      it 'passes when they share a container but only bundles go to the kiosks' do
+        settings = trader_settings('haversack', 'haversack')
+        settings.sell_loot_trader_pouches = false
+        expect(build_instance(settings: settings).validate_settings).to be true
+      end
+
+      it 'still fails a shared container when sell_loot_trader_pouches is explicitly true' do
+        settings = trader_settings('haversack', 'haversack')
+        settings.sell_loot_trader_pouches = true
+        expect(build_instance(settings: settings).validate_settings).to be false
+      end
+
       it 'passes when they are different containers' do
         instance = build_instance(settings: trader_settings('pack', 'sack'))
         expect(instance.validate_settings).to be true
@@ -611,6 +623,34 @@ RSpec.describe SellLoot do
       allow(instance).to receive(:has_runestones_to_sell?) { |c| checked << c; false }
       instance.has_loot_to_sell?
       expect(checked).to eq(['haversack'])
+    end
+
+    context 'with trader selling on' do
+      def trader_seller(**overrides)
+        build_instance(settings: make_settings(sell_loot_bundle: true, **overrides),
+                       sell_loot_trader: true, trader_rooms: [5000], full_pouch_container: 'purse')
+      end
+
+      it 'offers no pouch at the kiosks when sell_loot_trader_pouches is false, but still finds the bundle' do
+        seller = trader_seller(sell_loot_trader_pouches: false)
+        expect(seller).not_to receive(:worn_pouch_sellable?)
+        expect(seller).not_to receive(:stored_pouch_count)
+        allow(seller).to receive(:has_bundle_to_sell?).and_return(true)
+
+        expect(seller.has_loot_to_sell?).to be true
+        expect(seller.instance_variable_get(:@sell_worn_at_kiosk)).to be_falsy
+        expect(seller.instance_variable_get(:@found_stored_pouches)).to be_falsy
+      end
+
+      it 'checks the worn and stored pouches when sell_loot_trader_pouches is unset' do
+        seller = trader_seller
+        expect(seller).to receive(:worn_pouch_sellable?).and_return(true)
+        expect(seller).to receive(:stored_pouch_count).and_return(2)
+        allow(seller).to receive(:has_bundle_to_sell?).and_return(false)
+
+        expect(seller.has_loot_to_sell?).to be true
+        expect(seller.instance_variable_get(:@found_stored_pouches)).to eq(2)
+      end
     end
   end
 
@@ -1650,24 +1690,62 @@ RSpec.describe SellLoot do
     before do
       allow(DRC).to receive(:message) { |text| messages << text }
       $right_hand = 'soft gem pouch'
+      # What goes into a container or the trash leaves the hand.
+      allow(DRCI).to receive(:put_away_item?) do
+        $right_hand = nil
+        true
+      end
+      allow(DRCI).to receive(:dispose_trash) do
+        $right_hand = nil
+        true
+      end
     end
 
     after { $right_hand = nil }
 
+    # Puts +name+ in the right hand as GameObj shows it, with the game id +id+.
+    def take_into_hand(name, id)
+      $right_hand = name
+      $hand_item_ids = ($hand_item_ids || {}).merge(right: [name, id])
+    end
+
     # Each entry in +sales+ is how the next offer goes: :empty or :partial sell,
-    # :too_cheap refuses the pouch, :dry refuses for funds.
-    def kiosk_room(sales, open_reply: 'The soft gem pouch has been tied off.', rummage_reply: '')
+    # :too_cheap refuses the pouch, :dry refuses for funds. +pouches+ are the
+    # names the game gives what each GET of a pouch brings out, in order; each
+    # comes into the right hand with an id of its own (701, 702, ...).
+    # +handback+ is what a sale leaves in hand: the same pouch (:same), nothing
+    # (:kept), or the pouch under a new id (a String).
+    def kiosk_room(sales, open_reply: 'The soft gem pouch has been tied off.', rummage_reply: '',
+                   pouches: Array.new(10, 'soft gem pouch'), handback: :same)
       commands = []
       sales = sales.dup
+      pouches = pouches.dup
+      fetches = 0
       quoted = false
       reply = lambda do |command|
         case command
-        when /^open my / then open_reply
-        when /^rummage my / then rummage_reply
+        when /^get my \w+ pouch from /
+          name = pouches.shift
+          next 'What were you referring to?' unless name
+
+          fetches += 1
+          take_into_hand(name, "70#{fetches}")
+          "You get a #{name} from inside your pack."
+        when 'count my bundle' then 'You flip through the bundle and find 12 skins in it.'
+        when 'remove my bundle'
+          take_into_hand('tight bundle', '601')
+          'You remove a tight bundle from your belt.'
+        when /^tie / then 'Satisfied, you tie the bundle.'
+        when /^open #/ then open_reply
+        when /^rummage #/ then rummage_reply
         when /^give /
           if quoted
             quoted = false
             Flags["sell-loot-returned-#{sales.shift}"] = true
+            case handback
+            when :kept then $right_hand = nil
+            when String then take_into_hand($right_hand, handback)
+            end
             sold_line
           elsif sales.first == :too_cheap
             sales.shift
@@ -1690,6 +1768,10 @@ RSpec.describe SellLoot do
                 .find(&:itself).to_s
       end
       commands
+    end
+
+    def fetches(commands)
+      commands.grep(/^get /)
     end
 
     describe '#trader_rooms_from' do
@@ -1881,26 +1963,6 @@ RSpec.describe SellLoot do
       end
 
       context 'through the real stored-pouch pass' do
-        let(:fetched) { [] }
-
-        # A fetch puts the pouch in hand; a put-away (when it works) or a
-        # discard empties it.
-        def model_hands(put_back:)
-          allow(DRCI).to receive(:get_item?) do |item, _container|
-            fetched << item
-            $right_hand = 'soft gem pouch'
-            true
-          end
-          allow(DRCI).to receive(:put_away_item?) do |_item, _container|
-            $right_hand = nil if put_back
-            put_back
-          end
-          allow(DRCI).to receive(:dispose_trash) do |*|
-            $right_hand = nil
-            true
-          end
-        end
-
         def two_rooms
           instance = trader_run(rooms: [5000, 6000], kiosks: { 5000 => ['kiosk'], 6000 => ['kiosk'] }, stored: 1)
           allow(instance).to receive(:stored_pouch_count).and_return(1)
@@ -1909,23 +1971,22 @@ RSpec.describe SellLoot do
 
         it "hands over to the next room when the first room's kiosk runs dry" do
           commands = kiosk_room(%i[dry empty])
-          model_hands(put_back: true)
 
           two_rooms.sell_at_trader_room
 
           expect(walked).to eq([5000, 6000])
-          expect(fetched).to eq(['first soft pouch', 'first soft pouch'])
+          expect(fetches(commands)).to eq(['get my first pouch from my pack'] * 2)
           expect(commands.grep(/^give /).size).to eq(3) # refused for funds, then quoted and confirmed
         end
 
         it 'stops instead of fetching another pouch when the put-back fails' do
-          kiosk_room(%i[dry])
-          model_hands(put_back: false)
+          commands = kiosk_room(%i[dry])
+          allow(DRCI).to receive(:put_away_item?).and_return(false)
 
           two_rooms.sell_at_trader_room
 
           expect(walked).to eq([5000])
-          expect(fetched).to eq(['first soft pouch'])
+          expect(fetches(commands).size).to eq(1)
           expect(messages).to include(a_string_including('Still holding what could not be put away'))
         end
       end
@@ -2010,69 +2071,158 @@ RSpec.describe SellLoot do
     end
 
     describe '#sell_stored_pouches' do
-      let(:fetched) { [] }
-
-      before do
-        allow(DRCI).to receive(:get_item?) { |item, _container| fetched << item }
-        allow(DRCI).to receive(:dispose_trash).and_return(true)
+      def seller(spare: nil, **settings)
+        build_instance(full_pouch_container: 'pack',
+                       settings: make_settings(spare_gem_pouch_container: spare, **settings))
       end
 
-      def seller(spare: nil)
-        build_instance(full_pouch_container: 'pack',
-                       settings: make_settings(spare_gem_pouch_container: spare))
+      # stub_bput_lines, with a GET that brings a soft gem pouch (701) into hand.
+      def stub_stored_pouch_lines(responses)
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          if command.start_with?('get ')
+            take_into_hand('soft gem pouch', '701')
+            next bput_reply(patterns, ['You get a soft gem pouch from inside your pack.'])
+          end
+
+          pair = responses.find { |key, _| command.include?(key) }
+          bput_reply(patterns, pair ? pair.last : [])
+        end
       end
 
       it 'keeps a part-full pouch that follows a fully sold one' do
-        kiosk_room(%i[empty partial])
-        expect(DRCI).to receive(:dispose_trash).with('soft pouch', anything, anything).once.and_return(true)
-        expect(DRCI).to receive(:put_away_item?).with('soft pouch', 'pack').once.and_return(true)
+        commands = kiosk_room(%i[empty partial])
+        expect(DRCI).to receive(:dispose_trash).with('#701', anything, anything).once.and_return(true)
+        expect(DRCI).to receive(:put_away_item?).with('#702', 'pack').once.and_return(true)
 
         expect(seller.sell_stored_pouches(['kiosk'], 3)).to eq(2)
-        expect(fetched.size).to eq(2) # the partial drained the only kiosk
+        expect(fetches(commands).size).to eq(2) # the partial drained the only kiosk
       end
 
       it 'steps past a refused pouch instead of stopping the run' do
-        kiosk_room(%i[too_cheap empty empty])
+        commands = kiosk_room(%i[too_cheap empty empty])
         seller.sell_stored_pouches(['kiosk'], 3)
 
         # Put back at the front, so the next fetch is the second.
-        expect(fetched).to eq(['first soft pouch', 'second soft pouch', 'second soft pouch'])
+        expect(fetches(commands)).to eq(['get my first pouch from my pack', 'get my second pouch from my pack',
+                                         'get my second pouch from my pack'])
       end
 
       it 'stops once every kiosk is out of funds' do
-        kiosk_room(%i[dry])
-        expect(DRCI).to receive(:put_away_item?).with('soft pouch', 'pack').and_return(true)
+        commands = kiosk_room(%i[dry])
+        expect(DRCI).to receive(:put_away_item?).with('#701', 'pack').and_return(true)
 
         seller.sell_stored_pouches(['kiosk'], 3)
-        expect(fetched.size).to eq(1)
+        expect(fetches(commands).size).to eq(1)
+      end
+
+      # The reported bug: lich-5's DRC.right_hand keeps only the first and last
+      # words of a longer name, so a held "soft gem pouch" reads "soft pouch".
+      it 'sells a gem pouch that DRC.right_hand shortens to "soft pouch"' do
+        commands = kiosk_room(%i[empty])
+        allow(DRC).to receive(:right_hand).and_return('soft pouch')
+
+        expect(seller.sell_stored_pouches(['kiosk'], 1)).to eq(1)
+        expect(commands).to include('open #701')
+        expect(messages.grep(/could not be read|not gem pouches/)).to be_empty
+      end
+
+      it 'sells gem pouches whatever their adjectives, with or without gem_pouch_adjective set' do
+        [make_settings, make_settings(gem_pouch_adjective: nil)].each do |settings|
+          commands = kiosk_room(%i[empty empty], pouches: ['dark gem pouch', 'soft gem pouch'])
+          stored = build_instance(full_pouch_container: 'pack', settings: settings)
+
+          expect(stored.sell_stored_pouches(['kiosk'], 2)).to eq(2)
+          expect(commands.grep(/^open /)).to eq(['open #701', 'open #702'])
+        end
+      end
+
+      it 'puts back a pouch that is not a gem pouch unopened, and still sells the gem pouch behind it' do
+        commands = kiosk_room(%i[empty], pouches: ['soft silk pouch', 'soft gem pouch'])
+        expect(DRCI).to receive(:put_away_item?).with('#701', 'pack').and_return(true)
+
+        expect(seller.sell_stored_pouches(['kiosk'], 1)).to eq(1)
+        expect(fetches(commands)).to eq(['get my first pouch from my pack', 'get my second pouch from my pack'])
+        expect(commands.grep(/^open /)).to eq(['open #702'])
+        expect(messages).to include('***STATUS*** Left 1 pouch(es) in pack that are not gem pouches -- not offered.')
+      end
+
+      it 'keeps an emptied pouch as a spare only when it has gem_pouch_adjective, and trashes the rest' do
+        kiosk_room(%i[empty empty], pouches: ['dark gem pouch', 'soft gem pouch'])
+        expect(DRCI).to receive(:dispose_trash).with('#701', anything, anything).and_return(true)
+        expect(DRCI).to receive(:put_away_item?).with('#702', 'sack').and_return(true)
+
+        seller(spare: 'sack').sell_stored_pouches(['kiosk'], 2)
+      end
+
+      it 'keeps an emptied pouch of any adjective as a spare when gem_pouch_adjective is unset' do
+        kiosk_room(%i[empty], pouches: ['dark gem pouch'])
+        expect(DRCI).not_to receive(:dispose_trash)
+        expect(DRCI).to receive(:put_away_item?).with('#701', 'sack').and_return(true)
+
+        seller(spare: 'sack', gem_pouch_adjective: nil).sell_stored_pouches(['kiosk'], 1)
+      end
+
+      it 'offers a pouch handed back under a new id to the next kiosk by that id' do
+        commands = kiosk_room(%i[partial empty], handback: '799')
+        expect(DRCI).to receive(:dispose_trash).with('#799', anything, anything).and_return(true)
+
+        expect(seller.sell_stored_pouches(%w[kiosk booth], 1)).to eq(1)
+        expect(commands.grep(/^give /)).to eq(['give kiosk', 'give kiosk', 'give booth', 'give booth'])
+      end
+
+      it 'stops when the container runs out of pouches before the count is reached' do
+        commands = kiosk_room(%i[empty], pouches: ['soft gem pouch'])
+
+        expect(seller.sell_stored_pouches(['kiosk'], 3)).to eq(1)
+        expect(fetches(commands).size).to eq(2)
+      end
+
+      it 'stows the pouch a kiosk hands back under a new id, never the other pouch in hand' do
+        $left_hand = 'coin pouch'
+        $hand_item_ids = { left: ['coin pouch', '900'] }
+        kiosk_room(%i[empty], handback: '799')
+        expect(DRCI).to receive(:dispose_trash).with('#799', anything, anything).and_return(true)
+
+        seller.sell_stored_pouches(['kiosk'], 1)
+      end
+
+      it 'leaves alone a pouch the kiosk kept, even with another pouch in hand' do
+        $left_hand = 'coin pouch'
+        $hand_item_ids = { left: ['coin pouch', '900'] }
+        kiosk_room(%i[empty], handback: :kept)
+        expect(DRCI).not_to receive(:dispose_trash)
+        expect(DRCI).not_to receive(:put_away_item?)
+
+        seller.sell_stored_pouches(['kiosk'], 1)
       end
 
       it 'never ties an untied pouch, and puts it back as found' do
         commands = kiosk_room([], open_reply: 'You open your soft gem pouch.',
                                   rummage_reply: 'You rummage through a soft gem pouch and see a ruby.')
-        expect(DRCI).to receive(:put_away_item?).with('soft pouch', 'pack').twice.and_return(true)
+        expect(DRCI).to receive(:put_away_item?).with('#701', 'pack').and_return(true)
+        expect(DRCI).to receive(:put_away_item?).with('#702', 'pack').and_return(true)
 
         seller.sell_stored_pouches(['kiosk'], 2)
         expect(commands.grep(/^(tie|give) /)).to be_empty
-        expect(fetched).to eq(['first soft pouch', 'second soft pouch'])
+        expect(fetches(commands)).to eq(['get my first pouch from my pack', 'get my second pouch from my pack'])
         expect(messages).to include(a_string_including('Left 2 untied pouch(es)'))
       end
 
       it 'moves an empty untied pouch to the spares container' do
         kiosk_room([], open_reply: 'You open your soft gem pouch.',
                        rummage_reply: 'You rummage through a soft gem pouch but there is nothing in there.')
-        expect(DRCI).to receive(:put_away_item?).with('soft pouch', 'sack').and_return(true)
+        expect(DRCI).to receive(:put_away_item?).with('#701', 'sack').and_return(true)
 
         seller(spare: 'sack').sell_stored_pouches(['kiosk'], 1)
       end
 
       %i[esp say whisper].each do |shape|
         it "does not discard an untied pouch with gems when #{shape} text says it is empty" do
-          stub_bput_lines('open my'    => ['You open your soft gem pouch.'],
-                          'rummage my' => [send(shape, 'there is nothing in there'),
-                                           'You rummage through a soft gem pouch and see a ruby.'])
+          stub_stored_pouch_lines('open #'    => ['You open your soft gem pouch.'],
+                                  'rummage #' => [send(shape, 'there is nothing in there'),
+                                                  'You rummage through a soft gem pouch and see a ruby.'])
           expect(DRCI).not_to receive(:dispose_trash)
-          expect(DRCI).to receive(:put_away_item?).with('soft pouch', 'pack').and_return(true)
+          expect(DRCI).to receive(:put_away_item?).with('#701', 'pack').and_return(true)
 
           seller.sell_stored_pouches(['kiosk'], 1)
         end
@@ -2083,7 +2233,10 @@ RSpec.describe SellLoot do
           quoted = false
           allow(DRC).to receive(:bput) do |command, *patterns|
             lines = case command
-                    when /^open my / then ['The soft gem pouch has been tied off.']
+                    when /^get /
+                      take_into_hand('soft gem pouch', '701')
+                      ['You get a soft gem pouch from inside your pack.']
+                    when /^open #/ then ['The soft gem pouch has been tied off.']
                     when /^give /
                       quoted = !quoted
                       [quoted ? 'The kiosk will purchase the pouch for 90 platinum Kronars based on the markup of 55%.' : sold_line]
@@ -2095,7 +2248,7 @@ RSpec.describe SellLoot do
           heard = [send(shape, 'Retrieving your now empty soft gem pouch.')]
           allow(stored).to receive(:pause) { deliver(heard.shift) if heard.any? }
           expect(DRCI).not_to receive(:dispose_trash)
-          expect(DRCI).to receive(:put_away_item?).with('soft pouch', 'pack').and_return(true)
+          expect(DRCI).to receive(:put_away_item?).with('#701', 'pack').and_return(true)
 
           stored.sell_stored_pouches(['kiosk'], 1)
         end
@@ -2104,7 +2257,7 @@ RSpec.describe SellLoot do
       context 'without positive evidence that the pouch is empty' do
         before do
           expect(DRCI).not_to receive(:dispose_trash)
-          expect(DRCI).to receive(:put_away_item?).with('soft pouch', 'pack').and_return(true)
+          expect(DRCI).to receive(:put_away_item?).with('#701', 'pack').and_return(true)
         end
 
         it 'keeps a pouch whose OPEN got no reply' do
@@ -2123,27 +2276,193 @@ RSpec.describe SellLoot do
           allow(DRC).to receive(:bput) do |command, *_patterns|
             raise NoMethodError, "undefined method 'strip' for nil" if command.start_with?('rummage')
 
+            if command.start_with?('get ')
+              take_into_hand('soft gem pouch', '701')
+              next 'You get a soft gem pouch from '
+            end
             command.start_with?('open') ? 'You open' : ''
           end
           expect { seller.sell_stored_pouches(['kiosk'], 1) }.not_to raise_error
           expect(messages).to include(a_string_including('could not be read as a gem pouch'))
           expect(messages.grep(/untied/)).to be_empty
         end
+      end
+    end
 
-        it 'leaves a same-adjective pouch that is not a gem pouch unopened' do
-          $right_hand = 'soft silk pouch'
-          commands = kiosk_room([])
-          seller.sell_stored_pouches(['kiosk'], 1)
-          expect(commands.grep(/^open /)).to be_empty
-          expect(messages).to include(a_string_including('could not be read as a gem pouch'))
-          expect(messages.grep(/untied/)).to be_empty
+    describe '#offer_item' do
+      it 'names a held pouch by its id when the kiosk wants the item named' do
+        stub_bput_lines('give kiosk'         => ["What is it you're trying to give?"],
+                        'give #701 to kiosk' => ['The kiosk will purchase the pouch for 90 platinum ' \
+                                                 'Kronars based on the markup of 55%.'])
+
+        expect(build_instance.offer_item('kiosk', '#701', 'soft gem pouch')).to eq([:quoted, 'give #701 to kiosk'])
+      end
+    end
+
+    describe '#worn_pouch_ref' do
+      def wear(*items)
+        $worn_items = items.map { |name, id| OpenStruct.new(name: name, noun: name.split.last, id: id) }
+      end
+
+      it 'is the id of the one gem pouch in the worn list, whatever its adjectives' do
+        wear(['a dark gem pouch', '501'], ['a leather backpack', '502'])
+        expect(build_instance.worn_pouch_ref).to eq('#501')
+      end
+
+      it 'falls back to the configured adjective and noun when the worn list shows no single gem pouch' do
+        wear(['a dark gem pouch', '501'], ['a soft gem pouch', '503'])
+        expect(build_instance.worn_pouch_ref).to eq('soft pouch')
+
+        $worn_items = nil
+        expect(build_instance.worn_pouch_ref).to eq('soft pouch')
+      end
+
+      it 'is nil with neither, so the worn pouch is left alone' do
+        seller = build_instance(settings: make_settings(gem_pouch_adjective: nil))
+        expect(seller.worn_pouch_ref).to be_nil
+        expect(seller.worn_pouch_sellable?).to be false
+      end
+    end
+
+    describe '#sell_worn_pouch' do
+      before do
+        $right_hand = nil
+        allow(DRCI).to receive(:remove_item?) do |ref|
+          take_into_hand('soft gem pouch', '501')
+          ref == '#501'
         end
+      end
+
+      def worn_seller(spare: nil)
+        build_instance(settings: make_settings(spare_gem_pouch_container: spare), worn_pouch_ref: '#501')
+      end
+
+      it 'puts an unsold pouch back on by its id' do
+        commands = kiosk_room(%i[too_cheap])
+        expect(DRCI).to receive(:wear_item?).with('#501').and_return(true)
+
+        expect(worn_seller.sell_worn_pouch(['kiosk'])).to be false
+        expect(commands.grep(/^give /)).to eq(['give kiosk'])
+      end
+
+      it 'wears the emptied pouch again by its id' do
+        kiosk_room(%i[empty])
+        expect(DRCI).to receive(:wear_item?).with('#501').and_return(true)
+
+        expect(worn_seller.sell_worn_pouch(['kiosk'])).to be true
+      end
+
+      it 'puts on the first spare gem pouch, skipping any other pouch, when the kiosk keeps the worn one' do
+        commands = kiosk_room(%i[empty], handback: :kept, pouches: ['soft silk pouch', 'soft gem pouch'])
+        expect(DRCI).to receive(:put_away_item?).with('#701', 'sack').and_return(true)
+        expect(DRCI).to receive(:wear_item?).with('#702').and_return(true)
+
+        expect(worn_seller(spare: 'sack').sell_worn_pouch(['kiosk'])).to be true
+        expect(fetches(commands)).to eq(['get my first pouch from my sack', 'get my second pouch from my sack'])
+      end
+
+      it 'warns when the spares container has no gem pouch' do
+        kiosk_room(%i[empty], handback: :kept, pouches: [])
+
+        worn_seller(spare: 'sack').sell_worn_pouch(['kiosk'])
+        expect(messages.last).to eq('***STATUS*** WARNING: no spare soft gem pouch in sack -- you are now carrying ' \
+                                    'no gem pouch.')
+      end
+
+      it 'never puts on a spare of another adjective, which the other scripts could not find' do
+        commands = kiosk_room(%i[empty], handback: :kept, pouches: ['dark gem pouch', 'soft gem pouch'])
+        expect(DRCI).to receive(:put_away_item?).with('#701', 'sack').and_return(true)
+        expect(DRCI).to receive(:wear_item?).with('#702').and_return(true)
+
+        worn_seller(spare: 'sack').sell_worn_pouch(['kiosk'])
+        expect(fetches(commands).size).to eq(2)
+      end
+
+      it 'says it stopped with a pouch in hand when one will not go back in the spares' do
+        kiosk_room(%i[empty], handback: :kept, pouches: ['dark gem pouch'])
+        allow(DRCI).to receive(:put_away_item?).and_return(false)
+        expect(DRCI).not_to receive(:wear_item?)
+
+        worn_seller(spare: 'sack').sell_worn_pouch(['kiosk'])
+        expect(messages.last).to include('could not put the dark gem pouch back in sack -- stopping with it in hand')
+      end
+
+      it 'removes the pouch by its new id in the next room after a partial sale handed it back under one' do
+        allow(DRCI).to receive(:remove_item?) do |ref|
+          take_into_hand('soft gem pouch', ref.delete('#'))
+          %w[#501 #777].include?(ref)
+        end
+        # Wearing it empties the hand, so the next remove brings it back as new.
+        allow(DRCI).to receive(:wear_item?) do
+          $right_hand = nil
+          $hand_item_ids = {}
+          true
+        end
+        seller = worn_seller
+        kiosk_room(%i[partial dry], handback: '777')
+        expect(seller.sell_worn_pouch(['kiosk'])).to be false
+
+        kiosk_room(%i[empty])
+        expect(seller.sell_worn_pouch(['kiosk'])).to be true
+        expect(DRCI).to have_received(:remove_item?).with('#777')
+        expect(messages).to include(a_string_including('Sold the soft gem pouch to the kiosk'))
+      end
+
+      it 'reads the worn list again in the next room when the pouch went into a container instead of back on' do
+        allow(DRCI).to receive(:wear_item?).and_return(false)
+        seller = worn_seller
+        kiosk_room(%i[dry])
+        expect(seller.sell_worn_pouch(['kiosk'])).to be false
+
+        $worn_items = [OpenStruct.new(name: 'a soft gem pouch', noun: 'pouch', id: '888')]
+        kiosk_room(%i[empty])
+        seller.sell_worn_pouch(['kiosk'])
+        expect(DRCI).to have_received(:remove_item?).with('#888')
+      end
+
+      it 'finds the worn pouch by id in the worn list, checks it and removes it by that id' do
+        $worn_items = [OpenStruct.new(name: 'a dark gem pouch', noun: 'pouch', id: '501')]
+        commands = kiosk_room(%i[empty])
+        allow(DRCI).to receive(:wear_item?).and_return(true)
+        seller = build_instance(settings: make_settings)
+
+        expect(seller.worn_pouch_sellable?).to be true
+        expect(seller.sell_worn_pouch(['kiosk'])).to be true
+        expect(commands).to include('open #501')
+        expect(DRCI).to have_received(:remove_item?).with('#501')
+      end
+    end
+
+    describe '#sell_bundle_to_trader' do
+      before { $right_hand = nil }
+
+      it 'ties, offers and wears the bundle by the id it has once removed' do
+        commands = kiosk_room(%i[empty])
+        expect(DRCI).to receive(:wear_item?).with('#601').and_return(true)
+
+        expect(build_instance.sell_bundle_to_trader(['kiosk'])).to be true
+        expect(commands).to include('tie #601')
+      end
+
+      it 'leaves alone a bundle the kiosk kept, so no other bundle is worn or trashed in its place' do
+        kiosk_room(%i[empty], handback: :kept)
+        expect(DRCI).not_to receive(:wear_item?)
+        expect(DRCI).not_to receive(:dispose_trash)
+
+        expect(build_instance.sell_bundle_to_trader(['kiosk'])).to be true
+      end
+
+      it 'puts an unsold bundle back on by its id' do
+        kiosk_room(%i[too_cheap])
+        expect(DRCI).to receive(:wear_item?).with('#601').and_return(true)
+
+        expect(build_instance.sell_bundle_to_trader(['kiosk'])).to be false
       end
     end
 
     describe '#stored_pouch_count' do
-      def counter(tie)
-        build_instance(full_pouch_container: 'pack', settings: make_settings(tie_gem_pouches: tie))
+      def counter(tie, **settings)
+        build_instance(full_pouch_container: 'pack', settings: make_settings(tie_gem_pouches: tie, **settings))
       end
 
       it 'skips stored pouches when tie_gem_pouches is off, since none can be tied' do
@@ -2151,9 +2470,10 @@ RSpec.describe SellLoot do
         expect(counter(false).stored_pouch_count).to eq(0)
       end
 
-      it 'counts them when tie_gem_pouches is on' do
-        allow(DRCI).to receive(:count_items_in_container).with('soft gem pouch', 'pack').and_return(3)
+      it 'counts every gem pouch when tie_gem_pouches is on, whatever its adjectives' do
+        allow(DRCI).to receive(:count_items_in_container).with('gem pouch', 'pack').and_return(3)
         expect(counter(true).stored_pouch_count).to eq(3)
+        expect(counter(true, gem_pouch_adjective: nil).stored_pouch_count).to eq(3)
       end
     end
   end

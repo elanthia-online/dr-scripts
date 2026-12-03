@@ -179,6 +179,73 @@ RSpec.describe InventoryManager do
     end
   end
 
+  describe '#add_vault_family' do
+    let(:manager) do
+      described_class.allocate.tap do |m|
+        m.instance_variable_set(:@active_character, :Alpha)
+        m.instance_variable_set(:@item_data, { Alpha: ['a sack of rocks (Family)'] })
+        m.instance_variable_set(:@inventory_ignores, [])
+        m.instance_variable_set(:@vault_surfaces, [])
+      end
+    end
+    let(:messages) { [] }
+    let(:no_access) do
+      'You currently do not have access to VAULT FAMILY.  You will need to use VAULT PAY CONVERT to convert an urchin runner for this purpose.'
+    end
+    let(:no_access_note) do
+      'inventory-manager: you do not have access to VAULT FAMILY (the game says to use VAULT PAY CONVERT), so there is nothing to save.'
+    end
+
+    before do
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(manager).to receive(:save_item_data)
+    end
+
+    it 'waits for the no-access refusal too, so it is not retried as a timeout' do
+      sent = nil
+      allow(Lich::Util).to receive(:issue_command) do |_command, start_pattern, **|
+        sent = start_pattern
+        [no_access]
+      end
+
+      expect { manager.add_vault_family }.to raise_error(SystemExit)
+      expect(Lich::Util).to have_received(:issue_command).once
+      expect(no_access).to match(sent)
+      expect('Vault Inventory:').to match(sent)
+    end
+
+    it 'exits with the no-access note and saves nothing' do
+      allow(manager).to receive(:capture_command).and_return([no_access])
+
+      expect { manager.add_vault_family }.to raise_error(SystemExit)
+      expect(messages).to eq([no_access_note])
+      expect(manager).not_to have_received(:save_item_data)
+    end
+
+    it 'spots the refusal when the line carries XML' do
+      allow(manager).to receive(:capture_command).and_return(["<pushBold/>#{no_access}<popBold/>"])
+
+      expect { manager.add_vault_family }.to raise_error(SystemExit)
+      expect(messages).to eq([no_access_note])
+    end
+
+    it 'keeps the saved family vault rows for the next save in the same run' do
+      allow(manager).to receive(:capture_command).and_return([no_access])
+
+      expect { manager.add_vault_family }.to raise_error(SystemExit)
+      expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (Family)'])
+    end
+
+    it 'restarts sorter before exiting' do
+      $running_scripts << 'sorter'
+      allow(manager).to receive(:stop_script) { $running_scripts.delete('sorter') }
+      allow(manager).to receive(:capture_command).and_return([no_access])
+
+      expect { manager.add_vault_family }.to raise_error(SystemExit)
+      expect($started_scripts).to eq([['sorter']])
+    end
+  end
+
   describe '#add_vault_standard' do
     let(:manager) do
       described_class.allocate.tap do |m|
@@ -224,6 +291,101 @@ RSpec.describe InventoryManager do
       expect(messages).to eq(['Pay yer rent, ya slob!'])
     end
 
+    context 'when the vault is being moved between branch offices' do
+      let(:in_transit) { 'Your possessions are being transferred from one branch office to another.' }
+      let(:transit_note) { 'inventory-manager: your vault is being moved between branch offices. Try again later.' }
+
+      it 'waits for the transfer refusal too, so it is not retried as a timeout' do
+        sent = nil
+        allow(Lich::Util).to receive(:issue_command) do |_command, start_pattern, **|
+          sent = start_pattern
+          [in_transit]
+        end
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(Lich::Util).to have_received(:issue_command).once
+        expect(in_transit).to match(sent)
+      end
+
+      it 'exits with a try-again-later note and saves nothing' do
+        allow(manager).to receive(:capture_command).and_return([in_transit])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(messages).to eq([transit_note])
+        expect(manager).not_to have_received(:save_item_data)
+      end
+
+      it 'spots the refusal when the line carries XML' do
+        allow(manager).to receive(:capture_command).and_return(["<pushBold/>#{in_transit}<popBold/>"])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(messages).to eq([transit_note])
+      end
+
+      it 'restarts sorter before exiting' do
+        $running_scripts << 'sorter'
+        allow(manager).to receive(:stop_script) { $running_scripts.delete('sorter') }
+        allow(manager).to receive(:capture_command).and_return([in_transit])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect($started_scripts).to eq([['sorter']])
+      end
+    end
+
+    it 'keeps the saved vault rows when the game gives no usable response' do
+      allow(manager).to receive(:capture_command).and_return([])
+
+      manager.add_vault_standard
+      expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (vault)'])
+      expect(manager).not_to have_received(:save_item_data)
+    end
+
+    it 'keeps the saved vault rows when the rent is due' do
+      allow(manager).to receive(:capture_command).and_return([rent_due])
+
+      expect { manager.add_vault_standard }.to raise_error(SystemExit)
+      expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (vault)'])
+    end
+
+    context 'when the character has no vault rented' do
+      let(:not_rented) { 'You currently do not have a vault rented.' }
+      let(:not_rented_note) { 'inventory-manager: you do not have a vault rented, so there is nothing to save.' }
+
+      it 'waits for the no-vault refusal too, so it is not retried as a timeout' do
+        sent = nil
+        allow(Lich::Util).to receive(:issue_command) do |_command, start_pattern, **|
+          sent = start_pattern
+          [not_rented]
+        end
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(Lich::Util).to have_received(:issue_command).once
+        expect(not_rented).to match(sent)
+      end
+
+      it 'exits with the no-vault note and saves nothing' do
+        allow(manager).to receive(:capture_command).and_return([not_rented])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(messages).to eq([not_rented_note])
+        expect(manager).not_to have_received(:save_item_data)
+      end
+
+      it 'spots the refusal when the line carries XML' do
+        allow(manager).to receive(:capture_command).and_return(["<pushBold/>#{not_rented}<popBold/>"])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(messages).to eq([not_rented_note])
+      end
+
+      it 'keeps the saved vault rows for the next save in the same run' do
+        allow(manager).to receive(:capture_command).and_return([not_rented])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (vault)'])
+      end
+    end
+
     it 'restarts sorter before exiting' do
       $running_scripts << 'sorter'
       allow(manager).to receive(:stop_script) { $running_scripts.delete('sorter') }
@@ -252,6 +414,103 @@ RSpec.describe InventoryManager do
       manager.add_vault_standard
 
       expect(manager).to have_received(:save_item_data).with('vault')
+    end
+  end
+
+  describe '#add_register_inv' do
+    let(:manager) do
+      described_class.allocate.tap do |m|
+        m.instance_variable_set(:@active_character, :Alpha)
+        m.instance_variable_set(:@item_data, { Alpha: ['a steel deed (register)'] })
+        m.instance_variable_set(:@inventory_ignores, [])
+      end
+    end
+    let(:messages) { [] }
+    let(:read_refusal) { "You shouldn't read somebody else's deed book." }
+    let(:turn_refusal) { "You shouldn't do that to somebody else's deed book." }
+    let(:note) { described_class::REGISTER_NOT_YOURS_NOTE }
+
+    before do
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(DRC).to receive(:bput).and_return('You flip your deed register to the contents page.')
+      allow(DRCI).to receive(:get_item_if_not_held?).and_return(true)
+      allow(DRCI).to receive(:stow_item?).and_return(true)
+      allow(manager).to receive(:save_item_data)
+    end
+
+    context "when the register belongs to someone else" do
+      it 'waits for the read refusal too, so it is not retried as a timeout' do
+        sent = nil
+        allow(Lich::Util).to receive(:issue_command) do |_command, start_pattern, **|
+          sent = start_pattern
+          [read_refusal]
+        end
+
+        expect { manager.add_register_inv }.to raise_error(SystemExit)
+        expect(Lich::Util).to have_received(:issue_command).once
+        expect(read_refusal).to match(sent)
+        expect('Stored Deeds:').to match(sent)
+      end
+
+      it 'exits with a note, saves nothing and still stows the register' do
+        allow(manager).to receive(:capture_command).and_return([read_refusal])
+
+        expect { manager.add_register_inv }.to raise_error(SystemExit)
+        expect(messages).to eq([note])
+        expect(manager).not_to have_received(:save_item_data)
+        expect(DRCI).to have_received(:stow_item?).with('register')
+      end
+
+      it 'spots the read refusal when the line carries XML' do
+        allow(manager).to receive(:capture_command).and_return(["<pushBold/>#{read_refusal}<popBold/>"])
+
+        expect { manager.add_register_inv }.to raise_error(SystemExit)
+        expect(messages).to eq([note])
+      end
+
+      it 'stops at the turn refusal without reading, and stows the register' do
+        allow(DRC).to receive(:bput).and_return(turn_refusal)
+        allow(manager).to receive(:capture_command)
+
+        expect { manager.add_register_inv }.to raise_error(SystemExit)
+        expect(DRC).to have_received(:bput).with('turn my register to contents', anything, anything, described_class::REGISTER_NOT_YOURS)
+        expect(manager).not_to have_received(:capture_command)
+        expect(messages).to eq([note])
+        expect(DRCI).to have_received(:stow_item?).with('register')
+      end
+
+      it 'matches a curly apostrophe too' do
+        curly = [0x2019].pack('U')
+        expect("You shouldn#{curly}t read somebody else#{curly}s deed book.").to match(described_class::REGISTER_NOT_YOURS)
+      end
+    end
+
+    it 'reads an empty register in one try when the reply carries the XML link tag' do
+      empty = 'You haven\'t stored any deeds in this <a exist="8673337" noun="register">register</a>.  It can hold 100 deeds in total.'
+      sent = nil
+      allow(Lich::Util).to receive(:issue_command) do |_command, start_pattern, **|
+        sent = start_pattern
+        empty.match?(start_pattern) ? [empty] : []
+      end
+
+      manager.add_register_inv
+
+      expect(Lich::Util).to have_received(:issue_command).once
+      expect(empty).to match(sent)
+      expect(messages).to be_empty
+      expect(manager.instance_variable_get(:@item_data)[:Alpha]).to be_empty
+      expect(manager).to have_received(:save_item_data).with('register')
+    end
+
+    it 'saves an empty register and stows it' do
+      allow(manager).to receive(:capture_command)
+        .and_return(["You haven't stored any deeds in this register."])
+
+      manager.add_register_inv
+
+      expect(messages).to be_empty
+      expect(manager).to have_received(:save_item_data).with('register')
+      expect(DRCI).to have_received(:stow_item?).with('register')
     end
   end
 

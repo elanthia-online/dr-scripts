@@ -37,15 +37,13 @@ RSpec.describe Tinker do
 
   describe 'the instructions form' do
     before do
-      allow(DRC).to receive(:bput).and_call_original
-      allow(DRC).to receive(:bput).with('study my instructions', any_args)
-                                  .and_return('You scan the crossbow instructions with a glance and completely understand all facets of the design.')
+      allow(DRCC).to receive(:study_instructions).and_return(Struct.new(:studied?, :discarded?).new(true, false))
     end
 
     it 'studies the instructions, then starts on the lumber' do
       start(instructions: 'instructions', material: 'maple', noun: 'crossbow')
 
-      expect(DRCC).to have_received(:get_crafting_item).with('crossbow instructions', 'backpack', [], nil)
+      expect(DRCC).to have_received(:study_instructions).with('crossbow instructions', 'backpack', [], nil, true)
       expect(DRCC).to have_received(:get_crafting_item).with('maple lumber', 'backpack', [], nil)
       expect(@command).to eq('scrape my lumber with my drawknife')
     end
@@ -79,10 +77,16 @@ RSpec.describe Tinker do
         hands[side] = nil if side
         true
       end
+      # DRCC.study_instructions gets the instructions and puts them away again.
+      allow(DRCC).to receive(:study_instructions) do |item, *|
+        side = %i[right left].find { |s| hands[s].nil? }
+        raise "no free hand for #{item}: #{hands.inspect}" unless side
+
+        hands[side] = nil
+        Struct.new(:studied?, :discarded?).new(true, false)
+      end
       allow(DRC).to receive(:bput) do |command, *|
         hands[:right], hands[:left] = hands[:left], hands[:right] if command == 'swap'
-        next 'You scan the crossbow instructions with a glance and completely understand all facets of the design.' if command == 'study my instructions'
-
         'Roundtime'
       end
       hands
@@ -105,28 +109,11 @@ RSpec.describe Tinker do
     end
   end
 
-  # The game answers a study with its own line, then "You now feel ready to
-  # begin the crafting process." and the roundtime. When the game lags,
-  # replies to earlier commands (a stray Roundtime) can come first, so the
-  # bput stub below reads a queue of lines the way DRC.bput does: it skips
-  # lines that match none of the matchers it was given and returns the
-  # matched text of the first that does, or '' (a timeout) when none is left.
+  # lich-5's DRCC.study_instructions does the get, the study and the stow;
+  # these pin what tinker passes it and what tinker does with its answer.
   describe '#study_instructions' do
-    let(:study_line_endings) do
-      [
-        'completely understand all facets of the design.',
-        'comprehend all but several minor details in the text.',
-        "confidently discern most of the design's minutiae."
-      ]
-    end
-    let(:again_reply) do
-      ['The delicate nature of the instructions will cause them to wear out with use.',
-       '[These instructions have only 5 uses remaining.  Study them again to proceed.]']
-    end
-    let(:study_replies) { [] }
-    let(:study_options) { [] }
-    let(:matched_lines) { [] }
-    let(:sent) { [] }
+    # The fields of lich-5's DRCC::StudyInstructionsResult that tinker reads.
+    let(:result_class) { Struct.new(:studied?, :discarded?) }
     # Instantiate without running initialize, setting only what the study reads.
     let(:tinker) do
       instance = Tinker.allocate
@@ -135,158 +122,47 @@ RSpec.describe Tinker do
       instance
     end
 
-    def study_reply(ending)
-      ["You scan the crossbow instructions with a glance and #{ending}",
-       'You now feel ready to begin the crafting process.',
-       'Roundtime: 7 sec.']
-    end
-
     before do
-      allow(DRC).to receive(:bput) do |command, *args|
-        sent << command
-        next 'Roundtime' unless command == 'study my instructions'
-
-        study_options << (args.first.is_a?(Hash) ? args.shift : {})
-        matchers = args.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-        lines = (study_replies.shift || []).dup
-        found = nil
-        while found.nil? && (line = lines.shift)
-          matchers.each do |matcher|
-            next unless (match = line.match(matcher))
-
-            matched_lines << line
-            found = match.to_a.first
-            break
-          end
-        end
-        found || ''
-      end
       allow(DRC).to receive(:message)
-      allow(DRCC).to receive(:stow_crafting_item)
       allow(tinker).to receive(:magic_cleanup)
-      allow(tinker).to receive(:waitrt?)
     end
 
-    it 'succeeds on each of the three endings of the study line, and on nothing earlier' do
-      study_line_endings.each do |ending|
-        study_replies.replace([study_reply(ending)])
-        matched_lines.clear
-
-        tinker.study_instructions
-
-        expect(matched_lines).to eq(["You scan the crossbow instructions with a glance and #{ending}"])
-      end
-      expect(DRC).not_to have_received(:message)
-      expect(DRCC).not_to have_received(:stow_crafting_item)
-    end
-
-    it 'waits out the study roundtime after the study line' do
-      study_replies.replace([study_reply(study_line_endings.first)])
+    it 'studies with DRCC.study_instructions, passing the bag, its items and the belt, without letting DRCC stop the script' do
+      expect(DRCC).to receive(:study_instructions).with('crossbow instructions', 'backpack', [], nil, true).and_return(result_class.new(true, false))
+      expect(DRC).not_to receive(:bput)
 
       tinker.study_instructions
 
-      expect(tinker).to have_received(:waitrt?)
+      expect(tinker).not_to have_received(:magic_cleanup)
     end
 
-    it 'waits 90 seconds for each study reply' do
-      study_replies.replace([again_reply, study_reply(study_line_endings.first)])
+    it 'carries on after the study that used the last of the instructions' do
+      allow(DRCC).to receive(:study_instructions).and_return(result_class.new(true, true))
 
-      tinker.study_instructions
-
-      expect(study_options).to eq([{ 'timeout' => 90 }, { 'timeout' => 90 }])
+      expect { tinker.study_instructions }.not_to raise_error
     end
 
-    it 'studies again when asked, then succeeds' do
-      study_replies.replace([again_reply, study_reply(study_line_endings[2])])
-
-      tinker.study_instructions
-
-      expect(sent).to eq(['study my instructions'] * 2)
-      expect(matched_lines.last).to eq("You scan the crossbow instructions with a glance and #{study_line_endings[2]}")
-    end
-
-    it 'stops, putting the instructions away, when still asked to study again after three studies' do
-      study_replies.replace([again_reply, again_reply, again_reply, study_reply(study_line_endings.first)])
+    it 'stops, with magic cleanup, when the study did not complete' do
+      allow(DRCC).to receive(:study_instructions).and_return(result_class.new(false, false))
 
       expect { tinker.study_instructions }.to raise_error(SystemExit)
-      expect(sent).to eq(['study my instructions'] * 3)
-      expect(DRC).to have_received(:message).with('***Still told to study the crossbow instructions again after 3 studies. Exiting.***')
-      expect(DRCC).to have_received(:stow_crafting_item).with('crossbow instructions', 'backpack', nil)
+      expect(DRC).to have_received(:message).with('***Could not study the crossbow instructions. Exiting.***')
       expect(tinker).to have_received(:magic_cleanup)
-    end
-
-    it 'stops, putting the instructions away, when the game says they are not in hand' do
-      study_replies.replace([['You must be holding the instructions to study them.']])
-
-      expect { tinker.study_instructions }.to raise_error(SystemExit)
-      expect(DRC).to have_received(:message).with('***Not holding the crossbow instructions to study them. Exiting.***')
-      expect(DRCC).to have_received(:stow_crafting_item).with('crossbow instructions', 'backpack', nil)
-      expect(tinker).to have_received(:magic_cleanup)
-    end
-
-    it 'stops when there are no instructions to study' do
-      study_replies.replace([['What were you referring to?']])
-
-      expect { tinker.study_instructions }.to raise_error(SystemExit)
-      expect(DRC).to have_received(:message).with('***Could not find the crossbow instructions to study. Exiting.***')
-    end
-
-    it 'stops, putting the instructions away, when the study gets no reply' do
-      study_replies.replace([[]])
-
-      expect { tinker.study_instructions }.to raise_error(SystemExit)
-      expect(sent).to eq(['study my instructions'])
-      expect(DRC).to have_received(:message).with('***No reply to studying the crossbow instructions. Exiting.***')
-      expect(DRCC).to have_received(:stow_crafting_item).with('crossbow instructions', 'backpack', nil)
-    end
-
-    it 'skips a late Roundtime from an earlier command and succeeds on the study line after it' do
-      study_replies.replace([['Roundtime: 8 sec.'] + study_reply(study_line_endings[1])])
-
-      tinker.study_instructions
-
-      expect(matched_lines).to eq(["You scan the crossbow instructions with a glance and #{study_line_endings[1]}"])
-    end
-
-    it 'stops when a late Roundtime is followed by the instructions not being in hand' do
-      study_replies.replace([['Roundtime: 8 sec.', 'You must be holding the instructions to study them.']])
-
-      expect { tinker.study_instructions }.to raise_error(SystemExit)
-      expect(DRC).to have_received(:message).with('***Not holding the crossbow instructions to study them. Exiting.***')
-    end
-
-    it 'stops when a late Roundtime is the only reply (the study itself never answered)' do
-      study_replies.replace([['Roundtime: 8 sec.']])
-
-      expect { tinker.study_instructions }.to raise_error(SystemExit)
-      expect(DRC).to have_received(:message).with('***No reply to studying the crossbow instructions. Exiting.***')
-      expect(tinker).not_to have_received(:waitrt?)
-    end
-
-    it "does not take a player's speech of the study line as done" do
-      study_replies.replace([['Mallory says, "You scan the crossbow instructions with a glance and completely understand all facets of the design."']])
-
-      expect { tinker.study_instructions }.to raise_error(SystemExit)
-      expect(DRC).to have_received(:message).with('***No reply to studying the crossbow instructions. Exiting.***')
-    end
-
-    it "does not take a player's speech of the again prompt as a request to study again" do
-      study_replies.replace([['Mallory says, "[These instructions have only 5 uses remaining.  Study them again to proceed.]"'],
-                             study_reply(study_line_endings.first)])
-
-      expect { tinker.study_instructions }.to raise_error(SystemExit)
-      expect(sent).to eq(['study my instructions'])
     end
 
     it 'sends no crafting command after a study that does not complete' do
-      study_replies.replace([['You must be holding the instructions to study them.']])
+      allow(DRCC).to receive(:study_instructions).and_return(result_class.new(false, false))
+      allow(DRC).to receive(:message)
 
       expect { start(instructions: 'instructions', material: 'maple', noun: 'crossbow') }.to raise_error(SystemExit)
-      expect(sent).to eq(['study my instructions'])
-      expect(DRCC).to have_received(:get_crafting_item).with('crossbow instructions', 'backpack', [], nil)
       expect(DRCC).not_to have_received(:get_crafting_item).with('drawknife', any_args)
       expect(DRCC).not_to have_received(:get_crafting_item).with('maple lumber', any_args)
       expect(@command).to be_nil
+    end
+
+    it 'keeps no local copy of the study loop' do
+      expect(Tinker.constants.grep(/\ASTUDY_/)).to be_empty
+      expect(Tinker.private_instance_methods + Tinker.instance_methods).not_to include(:stop_studying)
     end
   end
 
