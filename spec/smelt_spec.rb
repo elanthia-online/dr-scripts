@@ -82,6 +82,24 @@ RSpec.describe Smelt do
     expect(sent).to eq(['stir #77846 with #8678372', 'push #77848 with #8678373', 'push #77848 with #8678375'])
   end
 
+  it 'stops instead of looping when the shovel will not push the fuel either' do
+    messages = []
+    allow(DRC).to receive(:message) { |text| messages << text }
+    reply_with('needs more fuel', 'think pushing that would have any effect', 'think pushing that would have any effect', 'You can only mix a crucible')
+    smelter.work(:stir, 'stirring rod', true)
+
+    expect(sent).to eq(['stir #77846 with #8678372', 'push #77848 with #8678373', 'push #77848 with #8678375'])
+    expect(messages).to eq(['*** The shovel will not push the fuel either. Stopping the smelt; tend the forge by hand. ***'])
+  end
+
+  it 'stops at once when a plain shovel will not push the fuel' do
+    allow(DRC).to receive(:message)
+    reply_with('needs more fuel', 'think pushing that would have any effect', 'You can only mix a crucible')
+    smelter.work(:stir, 'stirring rod')
+
+    expect(sent).to eq(['stir #77846 with #8678372', 'push #77848 with #8678375'])
+  end
+
   it 'falls back to the nouns when the room has no links and the hands give no id' do
     $room_loot = []
     allow(DRCI).to receive(:held_id).and_return(nil)
