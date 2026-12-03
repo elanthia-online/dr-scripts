@@ -1561,6 +1561,45 @@ module Harness
         [GameObj.right_hand, GameObj.left_hand].filter_map { |obj| obj.id&.to_s }.reject(&:empty?).uniq
       end
 
+      # lich-5's DRCI.held_id (5.24.0+): the id of the one held item whose
+      # noun is the name's last word. The real rule also checks the name's
+      # other words.
+      #
+      # @param name [String, nil] the name; nil for any held item
+      # @return [String, nil] the id; nil for no match or two matches
+      def held_id(name = nil, except: [])
+        skip = Array(except).map { |id| id.to_s.delete_prefix('#') }
+        ids = [GameObj.right_hand, GameObj.left_hand].filter_map do |obj|
+          id = obj.id&.to_s
+          next if id.nil? || id.empty? || skip.include?(id)
+          next if name && !obj.noun.to_s.casecmp?(name.to_s.split.last.to_s)
+
+          id
+        end.uniq
+        ids.size == 1 ? ids.first : nil
+      end
+
+      # lich-5's DRCI.worn_ref (5.24.0+): "#<id>" when exactly one worn item
+      # (GameObj.inv) has the name's words as whole words of its name, in
+      # order and side by side, one of them its noun; else "my <name>".
+      #
+      # @param name [String, nil] the container name
+      # @return [String, nil]
+      def worn_ref(name)
+        return nil if name.nil?
+
+        name = name.to_s.strip
+        return name if name =~ /\A(my |#)/i
+
+        words = name.downcase.split
+        matches = Array(GameObj.inv).select do |obj|
+          item_words = obj.name.to_s.downcase.split
+          words.include?(obj.noun.to_s.downcase) &&
+            (0..(item_words.size - words.size)).any? { |i| item_words[i, words.size] == words }
+        end
+        matches.size == 1 ? "##{matches.first.id}" : "my #{name}"
+      end
+
       # lich-5's DRCI.id_into_hand (5.24.0+): runs the block, then gives the
       # id of the one item in hand that was not held before it. Looks once:
       # the harness hands change as the block runs, so there is nothing to
