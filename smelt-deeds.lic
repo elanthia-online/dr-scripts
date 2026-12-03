@@ -10,6 +10,11 @@
     ;smelt-deeds <material> from=<container>  only deeds inside that container (an item id)
     ;smelt-deeds <material> to=<container>    where the new ingot deeds go (an item id)
     ;smelt-deeds <material> dry               list the deeds, change nothing
+    ;smelt-deeds <material> settings=<name>   use get_settings([name]) (e.g. a <char>-<name>.yaml with its
+                                              own hometown and use_private_forge) instead of the setup's
+                                              for the crucible town, the private forge, the deed shop
+                                              and PHK; ;smelt itself always reads the setup's tools and
+                                              containers, so the tool check reads those too
 
   e.g. ;smelt-deeds damite from=123456789 to=987654321
 
@@ -112,6 +117,8 @@ class SmeltDeeds
         args[flag.to_sym] = true
       elsif (m = w.match(/\A(from|to)=#?(\d+)\z/i))
         args[m[1].downcase.to_sym] = m[2]
+      elsif (m = w.match(/\Asettings=([\w-]+)\z/i))
+        args[:settings] = m[1]
       elsif w.include?('=')
         bad << w
       else
@@ -127,6 +134,7 @@ class SmeltDeeds
   # @return [String]
   def self.usage
     opts = ['[<material>]', '[from=<id>]', '[to=<id>]']
+    opts << '[settings=<name>]'
     "Usage: ;smelt-deeds #{(opts + FLAGS.map { |f| "[#{f}]" }).join(' ')} (see the script header)"
   end
 
@@ -465,7 +473,7 @@ class SmeltDeeds
 
   # @return [OpenStruct] the settings to smelt with
   def load_settings
-    get_settings
+    @args[:settings] ? get_settings([@args[:settings]]) : get_settings
   end
 
   # Goes to an empty society crucible in the crafting town.

@@ -36,6 +36,15 @@ RSpec.describe SmeltDeeds do
     it 'joins the words left over into the material' do
       expect(SmeltDeeds.read_args(%w[Yellow gold dry])).to include(material: 'yellow gold', dry: true, error: nil)
     end
+
+    it 'reads the settings name to load' do
+      expect(SmeltDeeds.read_args(%w[krakenite settings=task from=5])).to include(material: 'krakenite', settings: 'task')
+      expect(SmeltDeeds.read_args(%w[krakenite])[:settings]).to be_nil
+    end
+
+    it 'reports a settings= that is not a settings name' do
+      expect(SmeltDeeds.read_args(%w[krakenite settings=../task])[:error]).to eq('Could not read settings=../task')
+    end
   end
 
   describe '#check_args (before anything is touched)' do
@@ -503,6 +512,15 @@ RSpec.describe SmeltDeeds do
     end
   end
 
+  describe '#load_settings' do
+    it 'loads the named settings with settings=, else the setup' do
+      SmeltDeeds.new(%w[damite settings=task]).send(:load_settings)
+      expect($settings_called_with).to eq(['task'])
+      SmeltDeeds.new(%w[damite]).send(:load_settings)
+      expect($settings_called_with).to be_nil
+    end
+  end
+
   describe '#check_tools' do
     let(:smelter) { SmeltDeeds.new(%w[damite]) }
 
@@ -518,6 +536,12 @@ RSpec.describe SmeltDeeds do
       $test_settings = OpenStruct.new(adjustable_tongs: false)
       allow(DRCI).to receive(:exists?) { |tool| %w[rod bellows shovel].include?(tool) }
       expect { smelter.send(:check_tools) }.not_to raise_error
+    end
+
+    it 'checks the tools ;smelt will use: the setup, even with settings=' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+      SmeltDeeds.new(%w[damite settings=task]).tap { |s| s.instance_variable_set(:@items, []) }.send(:check_tools)
+      expect($settings_called_with).to be_nil
     end
   end
 
