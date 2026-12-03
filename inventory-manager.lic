@@ -258,6 +258,11 @@ class InventoryManager
   # it ("do that to") or read it ("read"), so nothing can be saved. The dots
   # stand in for the apostrophes so either quote style matches.
   REGISTER_NOT_YOURS = /You shouldn.t (?:read|do that to) somebody else.s deed book/
+
+  # An empty register. The XML reply wraps "register" in a link tag
+  # (<a exist="..." noun="register">register</a>), so the pattern stops before
+  # that word; matching it made every empty read time out and retry.
+  REGISTER_EMPTY = /You haven.t stored any deeds in this\b/
   REGISTER_NOT_YOURS_NOTE = "inventory-manager: the register you're holding belongs to someone else, so it can't be read. Hand it back or hold your own register and try again."
 
   # The character rents no vault at all. Nothing to list until they rent one,
@@ -644,7 +649,7 @@ class InventoryManager
       end
 
       check_inventory("read my register",
-                      Regexp.union(/^Stored Deeds:|You haven't stored any deeds in this register/, REGISTER_NOT_YOURS), 'register',
+                      Regexp.union(/^Stored Deeds:/, REGISTER_EMPTY, REGISTER_NOT_YOURS), 'register',
                       refusals: { REGISTER_NOT_YOURS => REGISTER_NOT_YOURS_NOTE })
     ensure
       # Put the register away even when the read is refused and the script exits.

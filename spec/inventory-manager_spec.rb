@@ -485,6 +485,23 @@ RSpec.describe InventoryManager do
       end
     end
 
+    it 'reads an empty register in one try when the reply carries the XML link tag' do
+      empty = 'You haven\'t stored any deeds in this <a exist="8673337" noun="register">register</a>.  It can hold 100 deeds in total.'
+      sent = nil
+      allow(Lich::Util).to receive(:issue_command) do |_command, start_pattern, **|
+        sent = start_pattern
+        empty.match?(start_pattern) ? [empty] : []
+      end
+
+      manager.add_register_inv
+
+      expect(Lich::Util).to have_received(:issue_command).once
+      expect(empty).to match(sent)
+      expect(messages).to be_empty
+      expect(manager.instance_variable_get(:@item_data)[:Alpha]).to be_empty
+      expect(manager).to have_received(:save_item_data).with('register')
+    end
+
     it 'saves an empty register and stows it' do
       allow(manager).to receive(:capture_command)
         .and_return(["You haven't stored any deeds in this register."])
