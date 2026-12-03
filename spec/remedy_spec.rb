@@ -4014,15 +4014,15 @@ RSpec.describe Remedy do
 
   # Layer 20: `;remedy instructions <herb1>
   # <catalyst> <container> <noun> [herb quantity]` studies loose crafting
-  # instructions, "<noun> instructions", with the local study_instructions
-  # (Remedy::LocalStudyInstructions, a mirror of lich-5's
-  # DRCC.study_instructions, elanthia-online/lich-5#2246) instead of opening a book.
+  # instructions, "<noun> instructions", with lich-5's DRCC.study_instructions
+  # (elanthia-online/lich-5#2246, modelled at game level by ReplayCommons)
+  # instead of opening a book.
   #
   # The run replayed is the marram salve of 25:94367-94890, which the log
   # made from instructions: its GET (25:94375), its two studies
   # (25:94394-94396, then 25:94406-94410) and its PUT (25:94420), then the
   # crafting the contract replays through the book form (25:94433-94890).
-  describe 'instructions remedies with a local study_instructions (layer 20)' do
+  describe 'instructions remedies studied with DRCC.study_instructions (layer 20)' do
     let(:settings) { logged_settings }
     let(:salve_instructions) { 'marram grass salve instructions' } # 25:94375
     let(:inventory) { logged_tools.merge(logged_supplies, 'dried marram' => toolbag, salve_instructions => toolbag) }
@@ -4090,39 +4090,37 @@ RSpec.describe Remedy do
       commons.calls.select { |call| call[1].to_s.include?('marram') || call.first == 'DRCI.lower_item?' }
     end
 
-    %i[current v5_22 v5_21].each do |release|
-      context "on lich-5 #{release}, whose DRCC.get_crafting_item answers #{release == :current ? 'true' : 'nil'} on success" do
-        let(:lich5) { release }
+    # Only lich-5 v5.24.0 and later have DRCC.study_instructions, so these
+    # runs are on the current release alone.
+    context 'on the current lich-5' do
+      before do
+        script_salve_study
+        script_salve_crafting
+      end
 
-        before do
-          script_salve_study
-          script_salve_crafting
-        end
+      it 'studies the salve instructions twice, then crafts the salve with the commands of the book form, byte for byte' do
+        expect(run_remedy(salve_line)).to eq(:exited)
+        expect(game.sent).to eq([study, study, *salve_crafting, *salve_finishing]), game.report
+        expect(game.diagnostics).to be_empty
+      end
 
-        it 'studies the salve instructions twice, then crafts the salve with the commands of the book form, byte for byte' do
-          expect(run_remedy(salve_line)).to eq(:exited)
-          expect(game.sent).to eq([study, study, *salve_crafting, *salve_finishing]), game.report
-          expect(game.diagnostics).to be_empty
-        end
+      it 'gets the instructions from the toolbag and puts them back there before anything else moves, and opens no book' do
+        run_remedy(salve_line)
+        expect(commons.moves.first(3)).to eq(["#{salve_instructions}: #{toolbag} -> hand", "#{salve_instructions}: hand -> #{toolbag}",
+                                              "diamondique large mortar: #{toolstrap} -> hand"])
+        expect(instructions_calls).to eq([['DRCC.study_instructions', 'salve instructions', toolbag, settings[:crafting_items_in_container], settings[:alchemy_belt], true],
+                                          ['DRCC.get_crafting_item', 'salve instructions', toolbag, settings[:crafting_items_in_container], settings[:alchemy_belt], true],
+                                          ['DRCC.stow_crafting_item', 'salve instructions', toolbag, settings[:alchemy_belt]]])
+        expect(commons.calls.map(&:first)).not_to include('DRCC.find_recipe2')
+        expect(commons.moves.grep(/remed book/)).to be_empty
+      end
 
-        it 'gets the instructions from the toolbag and puts them back there before anything else moves, and opens no book' do
-          run_remedy(salve_line)
-          expect(commons.moves.first(3)).to eq(["#{salve_instructions}: #{toolbag} -> hand", "#{salve_instructions}: hand -> #{toolbag}",
-                                                "diamondique large mortar: #{toolstrap} -> hand"])
-          expect(instructions_calls).to eq([['DRCC.get_crafting_item', 'salve instructions', toolbag, settings[:crafting_items_in_container], settings[:alchemy_belt], true],
-                                            ['DRCI.in_hands?', 'salve instructions'],
-                                            ['DRCC.stow_crafting_item', 'salve instructions', toolbag, settings[:alchemy_belt]]])
-          expect(commons.calls.map(&:first)).not_to include('DRCC.find_recipe2')
-          expect(commons.moves.grep(/remed book/)).to be_empty
-        end
-
-        it 'says 7 uses are left (8 before the study, 25:94396), then ends with the salve in hand and every tool back' do
-          expect(run_remedy(salve_line)).to eq(:exited)
-          expect(remedy_messages).to eq(['Remedy: 7 uses left on the salve instructions.', yield_line('marram salve')])
-          expect(commons.location_of('marram salve')).to eq('left').or eq('right')
-          expect(commons.location_of(salve_instructions)).to eq(toolbag)
-          expect(tool_locations).to eq(logged_tools)
-        end
+      it 'says 7 uses are left (8 before the study, 25:94396), then ends with the salve in hand and every tool back' do
+        expect(run_remedy(salve_line)).to eq(:exited)
+        expect(remedy_messages).to eq(['Remedy: 7 uses left on the salve instructions.', yield_line('marram salve')])
+        expect(commons.location_of('marram salve')).to eq('left').or eq('right')
+        expect(commons.location_of(salve_instructions)).to eq(toolbag)
+        expect(tool_locations).to eq(logged_tools)
       end
     end
 
@@ -4141,7 +4139,8 @@ RSpec.describe Remedy do
       script_salve_study
       script_salve_crafting
       expect(run_remedy(salve_line)).to eq(:exited)
-      expect(instructions_calls.first).to eq(['DRCC.get_crafting_item', 'salve instructions', toolbag, bag_items, settings[:alchemy_belt], true])
+      expect(instructions_calls.first(2)).to eq([['DRCC.study_instructions', 'salve instructions', toolbag, bag_items, settings[:alchemy_belt], true],
+                                                 ['DRCC.get_crafting_item', 'salve instructions', toolbag, bag_items, settings[:alchemy_belt], true]])
     end
 
     # The lines are the liniment set's last use (25:30338-30352), as an
@@ -4174,24 +4173,21 @@ RSpec.describe Remedy do
       expect(remedy_messages).to eq([yield_line('marram salve')])
     end
 
-    %i[current v5_22 v5_21].each do |release|
-      context "with no instructions on hand, on lich-5 #{release}" do
-        let(:lich5) { release }
-        let(:inventory) { logged_tools.merge(logged_supplies, 'dried marram' => toolbag) }
+    context 'with no instructions on hand' do
+      let(:inventory) { logged_tools.merge(logged_supplies, 'dried marram' => toolbag) }
 
-        # The GET of missing instructions gets "What were you referring
-        # to?" (26:60708); ReplayCommons answers it at API level as each
-        # release's DRCC.get_crafting_item does with skip_exit.
-        it 'stops before any study or herb, with only the helper\'s missing line and remedy\'s stop' do
-          expect(run_remedy(salve_line)).to eq(:exited)
-          expect(game.sent).to be_empty
-          expect(gathering_calls).to be_empty
-          expect(commons.messages).to eq(['DRCC: You seem to be missing: salve instructions'])
-          expect(remedy_messages).to eq([stopped_message])
-          exit_hooks.each(&:call)
-          expect(game.sent).to be_empty
-          expect(remedy_flags).to be_empty
-        end
+      # The GET of missing instructions gets "What were you referring
+      # to?" (26:60708); ReplayCommons answers it at API level as each
+      # release's DRCC.get_crafting_item does with skip_exit.
+      it 'stops before any study or herb, with only the helper\'s missing line and remedy\'s stop' do
+        expect(run_remedy(salve_line)).to eq(:exited)
+        expect(game.sent).to be_empty
+        expect(gathering_calls).to be_empty
+        expect(commons.messages).to eq(['DRCC: You seem to be missing: salve instructions'])
+        expect(remedy_messages).to eq([stopped_message])
+        exit_hooks.each(&:call)
+        expect(game.sent).to be_empty
+        expect(remedy_flags).to be_empty
       end
     end
 
@@ -4202,7 +4198,8 @@ RSpec.describe Remedy do
       expect(game.sent).to eq([study, study, study])
       expect(commons.location_of(salve_instructions)).to eq(toolbag)
       expect(gathering_calls).to be_empty
-      expect(remedy_messages).to eq(['DRCC: Still told to study salve instructions again after 3 studies.', stopped_message])
+      expect(commons.messages).to eq(['DRCC: Still told to study salve instructions again after 3 studies.'])
+      expect(remedy_messages).to eq([stopped_message])
       expect(DRC).to have_received(:beep).twice
     end
 
@@ -4211,7 +4208,8 @@ RSpec.describe Remedy do
       expect(run_remedy(salve_line)).to eq(:exited)
       expect(game.sent).to eq([study])
       expect(commons.location_of(salve_instructions)).to eq(toolbag)
-      expect(remedy_messages).to eq(['DRCC: No reply to studying salve instructions.', stopped_message])
+      expect(commons.messages).to eq(['DRCC: No reply to studying salve instructions.'])
+      expect(remedy_messages).to eq([stopped_message])
     end
 
     it 'stops before the first crush when the instructions fade while the herb is gathered (25:37919), the mortar and pestle in hand' do
@@ -4274,7 +4272,7 @@ RSpec.describe Remedy do
       expect(commons.calls).to be_empty
     end
 
-    it 'leaves the Flag of the local study_instructions deleted by the cleanup, however the run ends' do
+    it 'leaves no study Flag behind, remedy\'s or the helper\'s, however the run ends' do
       game.script(study, log('25:94394'), log('25:94396'))
       outcome = run_remedy(salve_line) do
         allow(DRC).to receive(:bput).with(study, any_args) do |*args|
@@ -4285,6 +4283,7 @@ RSpec.describe Remedy do
       expect(outcome).to eq(:exited)
       exit_hooks.each(&:call)
       expect(remedy_flags).to be_empty
+      expect(Flags.matchers).not_to have_key(ReplayCommons::STUDY_DISCARDED_FLAG)
     end
 
     describe 'the order an instructions form makes' do
@@ -9058,438 +9057,6 @@ RSpec.describe 'Remedy craft loop, liquids, herbs and finishing' do
         expect { supplies.buy_missing(water: plain_water, alcohol: plain_alcohol, catalyst: 'pewter ingot') }.to raise_error(SystemExit)
         expect(messages).to eq(['Remedy: no water on hand, and no alchemy shop is known in Aesry to buy it from: put water in your crafting_container, or set force_crafting_town to a town with one. Stopping.'])
         expect(calls).to be_empty
-      end
-    end
-  end
-end
-
-# Layer 20: the local copy
-# of lich-5's DRCC.study_instructions (elanthia-online/lich-5#2246),
-# tested as a unit on a ReplayGame and ReplayCommons. Every
-# game line is a real log cite or labelled code-derived. The liniment set
-# of the logs ("shining clubmoss liniment instructions", 25:10795) is the
-# one studied.
-RSpec.describe 'Remedy::LocalStudyInstructions (layer 20)' do
-  let(:toolbag) { "botanist's toolbag" }
-  let(:liniment) { 'shining clubmoss liniment instructions' } # 25:10795
-  let(:name) { 'liniment instructions' }
-  let(:belt) { { 'name' => 'grass toolstrap', 'items' => ['large mortar', 'rounded pestle'] } }
-  let(:bag_items) { ['alcohol', 'water', 'pewter ingot', 'remed book'] }
-  let(:study) { 'study my liniment instructions' } # 25:10808, 25:10819
-  let(:lich5) { :current }
-  let(:inventory) { { liniment => toolbag } }
-  let(:game) { ReplayGame.new }
-  let(:commons) { ReplayCommons.new(game: game, lich5: lich5, inventory: inventory) }
-  let(:messages) { [] }
-  let(:flag) { Remedy::LocalStudyInstructions::STUDY_INSTRUCTIONS_DISCARDED_FLAG }
-
-  before do
-    game.install(self)
-    commons.install(self)
-    allow(DRC).to receive(:message) { |text| messages << text }
-    allow(DRC).to receive(:beep)
-  end
-
-  # @param cite [String] "<log>:<line>"
-  # @return [ReplayGame::Line]
-  def log(cite)
-    ReplayGame.log(cite)
-  end
-
-  # @param text [String]
-  # @param from [String] the code line it comes from
-  # @return [ReplayGame::Line]
-  def code(text, from:)
-    ReplayGame.code(text, from: from)
-  end
-
-  # Studies the liniment instructions as remedy does, with skip_exit.
-  #
-  # @param skip_exit [Boolean]
-  # @return [Remedy::LocalStudyInstructions::StudyInstructionsResult]
-  def study_liniment(skip_exit: true)
-    Remedy::LocalStudyInstructions.study_instructions(name, toolbag, bag_items, belt, skip_exit)
-  end
-
-  # @return [Array<Array>] the stows of the liniment instructions
-  def instructions_stows
-    commons.calls.select { |call| call.first == 'DRCC.stow_crafting_item' && call[1] == name }
-  end
-
-  # Scripts the first study of a set: "The delicate nature ..." and the
-  # prompt with the uses left before this study.
-  #
-  # @param cites [Array<String>] the two lines
-  # @return [void]
-  def script_prompt(*cites)
-    game.script(study, *cites.map { |cite| log(cite) })
-  end
-
-  # Scripts the study that completes: the scan, "ready" and Roundtime
-  # lines of 25:10821-10825.
-  #
-  # @return [void]
-  def script_completed_study
-    game.script(study, log('25:10821'), log('25:10823'), log('25:10825'))
-  end
-
-  # The toss line spoken by another player: it follows a quote, which the
-  # anchored pattern refuses.
-  #
-  # @return [ReplayGame::Line]
-  def spoken_toss
-    code(%(Mallory says, "#{log('25:30352').text}"), from: '25:30352 as player speech (STUDY_INSTRUCTIONS_DISCARDED anchor)')
-  end
-
-  describe 'the API, mirrored from DRCC.study_instructions (lich-5#2246)' do
-    it 'takes (name, bag, bag_items, belt, skip_exit = false), as the helper does' do
-      expect(Remedy::LocalStudyInstructions.method(:study_instructions).parameters)
-        .to eq([%i[req name], %i[req bag], %i[req bag_items], %i[req belt], %i[opt skip_exit]])
-    end
-
-    it 'answers a Data result with the helper\'s members and predicates' do
-      result = Remedy::LocalStudyInstructions::StudyInstructionsResult.new(studied: true, uses_left: 4, discarded: false)
-      expect(Remedy::LocalStudyInstructions::StudyInstructionsResult.members).to eq(%i[studied uses_left discarded])
-      expect(Remedy::LocalStudyInstructions::StudyInstructionsResult.ancestors).to include(Data)
-      expect([result.studied?, result.discarded?, result.uses_left]).to eq([true, false, 4])
-      expect(result).to be_frozen
-    end
-
-    it 'keeps its helpers private, as the helper keeps them off DRCC' do
-      expect(Remedy::LocalStudyInstructions.singleton_class.public_instance_methods(false)).to contain_exactly(:study_instructions)
-    end
-
-    it 'uses its own remedy- Flag, never the helper\'s' do
-      expect(flag).to eq('remedy-instructions-discarded')
-    end
-
-    it 'is a Flag Remedy.delete_flags deletes, for a ;kill that skips the method\'s own delete' do
-      Flags.add(flag, Remedy::LocalStudyInstructions::STUDY_INSTRUCTIONS_DISCARDED)
-      Remedy.delete_flags
-      expect(Flags.matchers).to be_empty
-    end
-
-    it 'loads again in the same Lich session with its result class intact (no superclass mismatch)' do
-      session = Module.new
-      lines = File.readlines(lic_path('remedy.lic'))
-      range = lic_definition_range(lines, 'class', 'Remedy', 'remedy.lic')
-      verbose = $VERBOSE
-      $VERBOSE = nil # the second run re-assigns every constant, which only warns
-      begin
-        2.times { session.module_eval(lines[range].join, lic_path('remedy.lic'), range.begin + 1) }
-      ensure
-        $VERBOSE = verbose
-      end
-      result = session::Remedy::LocalStudyInstructions::StudyInstructionsResult.new(studied: false, uses_left: nil, discarded: true)
-      expect(result.discarded?).to be(true)
-    end
-  end
-
-  describe 'the patterns, against the real lines' do
-    it 'reads the uses count from the prompt, as DRC.bput returns it (25:10812, 25:30340)' do
-      again = Remedy::LocalStudyInstructions::STUDY_INSTRUCTIONS_AGAIN
-      # Anchored at the line's start (lich-5#2250), so the match takes the bracket too.
-      expect(log('25:10812').text[again]).to eq('[These instructions have only 5 uses remaining.  Study them again')
-      expect(log('25:10812').text[again][again, :uses]).to eq('5')
-      expect(log('25:30340').text[again, :uses]).to eq('1')
-    end
-
-    it 'catches the toss line (25:30352), behind a tag too, but not another player quoting it' do
-      discarded = Remedy::LocalStudyInstructions::STUDY_INSTRUCTIONS_DISCARDED
-      expect(log('25:30352').text).to match(discarded)
-      expect("<pushBold/>#{log('25:30352').text}").to match(discarded) # code-derived: a tag before the game's line
-      expect(spoken_toss.text).not_to match(discarded)
-    end
-  end
-
-  describe 'a set that wears out' do
-    it 'studies twice by full name, then puts the instructions back: 5 uses before, 4 left (25:10810-10825)' do
-      script_prompt('25:10810', '25:10812')
-      script_completed_study
-      result = study_liniment
-      expect(game.sent).to eq([study, study])
-      expect(result.to_h).to eq(studied: true, uses_left: 4, discarded: false)
-      expect(instructions_stows).to eq([['DRCC.stow_crafting_item', name, toolbag, belt]])
-      expect(commons.location_of(liniment)).to eq(toolbag)
-      expect(messages).to be_empty
-      expect(Flags.matchers).not_to have_key(flag)
-    end
-
-    it 'gets them with skip_exit as asked, and through the belt and bag items it is given' do
-      script_completed_study
-      study_liniment(skip_exit: true)
-      expect(commons.calls.first).to eq(['DRCC.get_crafting_item', name, toolbag, bag_items, belt, true])
-    end
-
-    it 'reports the toss and puts nothing away after the last use (25:30340, 25:30349, then 25:30352)' do
-      script_prompt('25:30338', '25:30340')
-      game.script(study, log('25:30345'), log('25:30347'), log('25:30349'), log('25:30352'), after: ->(_game) { commons.release(name) })
-      result = study_liniment
-      expect(result.to_h).to eq(studied: true, uses_left: 0, discarded: true)
-      expect(instructions_stows).to be_empty
-      expect(Flags.matchers).not_to have_key(flag)
-    end
-
-    it 'counts the last use as a toss when the toss line does not reach the Flag (25:30340, then 25:30345-30349 alone)' do
-      script_prompt('25:30338', '25:30340')
-      game.script(study, log('25:30345'), log('25:30347'), log('25:30349'))
-      expect(study_liniment.to_h).to eq(studied: true, uses_left: 0, discarded: true)
-      expect(instructions_stows).to be_empty
-    end
-
-    it 'counts a toss line behind a tag (code-derived form of 25:30352) as a toss, whatever the count' do
-      script_prompt('25:10810', '25:10812')
-      tagged = code("<pushBold/>#{log('25:30352').text}", from: '25:30352 behind a tag (STUDY_INSTRUCTIONS_DISCARDED anchor)')
-      game.script(study, log('25:10821'), log('25:10823'), log('25:10825'), tagged)
-      expect(study_liniment.to_h).to eq(studied: true, uses_left: 0, discarded: true)
-      expect(instructions_stows).to be_empty
-    end
-
-    it 'puts the instructions back when another player quotes the toss line after a 5-uses study' do
-      script_prompt('25:10810', '25:10812')
-      game.script(study, log('25:10821'), log('25:10823'), log('25:10825'), spoken_toss)
-      expect(study_liniment.to_h).to eq(studied: true, uses_left: 4, discarded: false)
-      expect(instructions_stows.size).to eq(1)
-    end
-
-    it 'keeps the count of an earlier prompt when a later prompt gives none (bare "Study them again", code-derived)' do
-      bare = code('Study them again to proceed.', from: 'forge.lic:993 waits for a bare "Study them again"')
-      script_prompt('25:10810', '25:10812')
-      game.script(study, bare)
-      script_completed_study
-      expect(study_liniment.to_h).to eq(studied: true, uses_left: 4, discarded: false)
-      expect(game.sent).to eq([study] * 3)
-    end
-
-    it 'does not take a toss Flag left set by an earlier call for this one' do
-      Flags.add(flag, /never/)
-      Flags[flag] = true
-      script_prompt('25:10810', '25:10812')
-      script_completed_study
-      expect(study_liniment.discarded?).to be(false)
-    end
-
-    it 'keeps the count when a "1 uses" prompt is followed by silence: not a toss, put back, 1 left' do
-      script_prompt('25:30338', '25:30340')
-      game.script(study)
-      result = study_liniment
-      expect(result.to_h).to eq(studied: false, uses_left: 1, discarded: false)
-      expect(instructions_stows.size).to eq(1)
-      expect(messages).to eq(['DRCC: No reply to studying liniment instructions.'])
-    end
-  end
-
-  # Game lag (DragonRealms, 2026-11-12, about 01:00-01:03 NZDT): the server
-  # went quiet, then ran the queued commands in order and sent their replies
-  # at once, so a reply to a command sent before the study can be the first
-  # line after it. A study is complete on its own line
-  # (STUDY_INSTRUCTIONS_SUCCESS, as lich-5#2321), never on a Roundtime line.
-  describe 'the study line, not a Roundtime, completes a study (lich-5#2321)' do
-    let(:success) { Remedy::LocalStudyInstructions::STUDY_INSTRUCTIONS_SUCCESS }
-    let(:scan) { 'You scan the liniment instructions with a glance and ' }
-    let(:late_roundtime) { code('Roundtime: 8 sec.', from: '2026-11-12 lag: a Roundtime line from a command sent before the study') }
-    let(:returned) { [] }
-
-    # Records what DRC.bput returned for each study, so an example can see
-    # which line counted. The replay still answers every command.
-    before do
-      allow(DRC).to receive(:bput) do |*args|
-        game.bput(*args).tap { |reply| returned << reply if args.first == study }
-      end
-    end
-
-    # The three endings of the study line in the November logs of 2023-2026
-    # (about 940,000 studies): the first nearly always, the second and the
-    # third (25:10821) rarely.
-    [
-      ['completely understand all facets of the design.', nil],
-      ['comprehend all but several minor details in the text.', nil],
-      ["confidently discern most of the design's minutiae.", '25:10821']
-    ].each do |ending, cite|
-      it "counts a study whose line ends #{ending.inspect}, on that line" do
-        study_line = cite ? log(cite) : code("#{scan}#{ending}", from: 'November 2023-2026 logs (ClickHouse log index)')
-        expect(study_line.text).to eq("#{scan}#{ending}")
-        expect(study_line.text).to match(success)
-        game.script(study, study_line, log('25:10823'), log('25:10825'))
-        expect(study_liniment.to_h).to eq(studied: true, uses_left: nil, discarded: false)
-        expect(returned).to eq([scan])
-        expect(instructions_stows.size).to eq(1)
-      end
-    end
-
-    it 'reads past a late Roundtime before the study line and counts the study line' do
-      game.script(study, late_roundtime, log('25:10821'), log('25:10823'), log('25:10825'))
-      expect(study_liniment.to_h).to eq(studied: true, uses_left: nil, discarded: false)
-      expect(returned).to eq([scan])
-    end
-
-    # As lich-5#2250 anchored the helper's prompt: another player quoting the
-    # prompt is not the game asking for another study.
-    it 'does not study again for a player quoting the "Study them again" prompt' do
-      quoted = code(%(<preset id='speech'>Mallory says</preset>, "These instructions have only 5 uses remaining.  Study them again to proceed."),
-                    from: '25:10812 as player speech (lich-5#2250)')
-      game.script(study, quoted, log('25:10821'), log('25:10823'), log('25:10825'))
-      expect(study_liniment.to_h).to eq(studied: true, uses_left: nil, discarded: false)
-      expect(returned).to eq([scan])
-    end
-
-    it 'reads past a late Roundtime before a "Study them again" prompt and studies again, 4 uses left (25:10810-10825)' do
-      game.script(study, late_roundtime, log('25:10810'), log('25:10812'))
-      script_completed_study
-      expect(study_liniment.to_h).to eq(studied: true, uses_left: 4, discarded: false)
-      expect(game.sent).to eq([study, study])
-    end
-
-    it 'is not done on a late Roundtime followed by "You must be holding the instructions to study them."' do
-      holding = code('You must be holding the instructions to study them.', from: 'enchant.lic STUDY_INSTRUCTIONS_NOT_HOLDING in #7891')
-      game.script(study, late_roundtime, holding)
-      expect(study_liniment.to_h).to eq(studied: false, uses_left: nil, discarded: false)
-      expect(instructions_stows.size).to eq(1)
-      expect(messages).to eq(['DRCC: Not holding liniment instructions to study.'])
-    end
-
-    it 'is not done on a late Roundtime alone: no reply, put back' do
-      game.script(study, late_roundtime)
-      expect(study_liniment.to_h).to eq(studied: false, uses_left: nil, discarded: false)
-      expect(instructions_stows.size).to eq(1)
-      expect(messages).to eq(['DRCC: No reply to studying liniment instructions.'])
-    end
-
-    it 'stops the script on a late Roundtime alone without skip_exit, after putting the instructions back' do
-      game.script(study, late_roundtime)
-      expect { study_liniment(skip_exit: false) }.to raise_error(SystemExit)
-      expect(instructions_stows.size).to eq(1)
-      expect(messages.last).to eq('DRCC: Cannot continue crafting without required item. Stopping script.')
-    end
-
-    it 'does not take a late Roundtime after a "1 uses" prompt for the last use: not done, not tossed, put back (25:30340)' do
-      holding = code('You must be holding the instructions to study them.', from: 'enchant.lic STUDY_INSTRUCTIONS_NOT_HOLDING in #7891')
-      script_prompt('25:30338', '25:30340')
-      game.script(study, late_roundtime, holding)
-      expect(study_liniment.to_h).to eq(studied: false, uses_left: 1, discarded: false)
-      expect(instructions_stows.size).to eq(1)
-    end
-
-    it 'still sees the toss after the last use when a late Roundtime came before the "1 uses" prompt (25:30338-30352)' do
-      game.script(study, late_roundtime, log('25:30338'), log('25:30340'))
-      game.script(study, log('25:30345'), log('25:30347'), log('25:30349'), log('25:30352'), after: ->(_game) { commons.release(name) })
-      expect(study_liniment.to_h).to eq(studied: true, uses_left: 0, discarded: true)
-      expect(game.sent).to eq([study, study])
-      expect(instructions_stows).to be_empty
-    end
-
-    it "does not take another player's speech quoting the study line as the study" do
-      spoken = code(%(Mallory says, "#{log('25:10821').text}"), from: '25:10821 as player speech (STUDY_INSTRUCTIONS_SUCCESS anchor)')
-      expect(log('25:10821').text).to match(success)
-      expect(spoken.text).not_to match(success)
-      game.script(study, spoken)
-      expect(study_liniment.to_h).to eq(studied: false, uses_left: nil, discarded: false)
-      expect(messages).to eq(['DRCC: No reply to studying liniment instructions.'])
-    end
-  end
-
-  describe 'a set that does not wear out' do
-    it 'reports no count when the first study completes (25:10821-10825)' do
-      script_completed_study
-      expect(study_liniment.to_h).to eq(studied: true, uses_left: nil, discarded: false)
-      expect(game.sent).to eq([study])
-    end
-  end
-
-  describe 'a study that never completes' do
-    {
-      'still "Study them again" after three studies (25:10812 each time)' => [['25:10812'], 'DRCC: Still told to study liniment instructions again after 3 studies.'],
-      'not found (26:60708, analog: the reply to the GET)'                => [['26:60708'], 'DRCC: Could not find liniment instructions to study.'],
-      "not holding (25:10805, analog: the reply to `turn my book`)"       => [['25:10805'], 'DRCC: Not holding liniment instructions to study.']
-    }.each do |what, (cites, message)|
-      it "puts the instructions back, then reports #{what}" do
-        game.fallback(study, *cites.map { |cite| log(cite) })
-        result = study_liniment
-        expect(result.studied?).to be(false)
-        expect(result.discarded?).to be(false)
-        expect(instructions_stows.size).to eq(1)
-        expect(commons.location_of(liniment)).to eq(toolbag)
-        expect(messages).to eq([message])
-        expect(DRC).to have_received(:beep).once
-      end
-    end
-
-    it 'reports not holding at once, with no 15 s timeout, on "You must be holding the instructions to study them."' do
-      # A real study reply, but from an enchanting log (enchant.lic in #7891 matches it), not from the remedy fixtures.
-      game.fallback(study, ReplayGame.code('You must be holding the instructions to study them.', from: 'enchant.lic STUDY_INSTRUCTIONS_NOT_HOLDING in #7891'))
-      result = study_liniment
-      expect(result.studied?).to be(false)
-      expect(instructions_stows.size).to eq(1)
-      expect(messages).to eq(['DRCC: Not holding liniment instructions to study.'])
-      expect(game.clock).to be < 15
-    end
-
-    it 'sends three studies at most' do
-      game.fallback(study, log('25:10812'))
-      expect(study_liniment.uses_left).to eq(5)
-      expect(game.sent).to eq([study] * 3)
-    end
-
-    it 'stops the script without skip_exit, after the instructions are put back, with the helper\'s stop line' do
-      game.fallback(study, log('26:60708'))
-      expect { study_liniment(skip_exit: false) }.to raise_error(SystemExit)
-      expect(instructions_stows.size).to eq(1)
-      expect(messages).to eq(['DRCC: Could not find liniment instructions to study.',
-                              'DRCC: Cannot continue crafting without required item. Stopping script.'])
-      expect(Flags.matchers).not_to have_key(flag)
-    end
-
-    it 'deletes its Flag when the study is ended from outside (a ;kill or a commons exit)' do
-      allow(DRC).to receive(:bput).with(study, any_args) { exit }
-      expect { study_liniment }.to raise_error(SystemExit)
-      expect(Flags.matchers).not_to have_key(flag)
-    end
-  end
-
-  describe 'getting the instructions' do
-    %i[current v5_22 v5_21].each do |release|
-      context "on lich-5 #{release}" do
-        let(:lich5) { release }
-
-        it 'studies when a hand holds them after the get, whatever the get answered' do
-          script_completed_study
-          expect(study_liniment.studied?).to be(true)
-        end
-
-        context 'with none on hand (the GET gets "What were you referring to?", 26:60708)' do
-          let(:inventory) { {} }
-
-          it 'returns not studied with skip_exit, sending no study and printing nothing of its own' do
-            expect(study_liniment.to_h).to eq(studied: false, uses_left: nil, discarded: false)
-            expect(game.sent).to be_empty
-            expect(instructions_stows).to be_empty
-            expect(messages).to be_empty
-            expect(commons.messages).to eq(['DRCC: You seem to be missing: liniment instructions'])
-            expect(Flags.matchers).to be_empty
-          end
-
-          it 'stops the script without skip_exit' do
-            expect { study_liniment(skip_exit: false) }.to raise_error(SystemExit)
-            expect(game.sent).to be_empty
-          end
-        end
-      end
-    end
-
-    it 'stops with its own line on lich-5 v5.21, whose get returns without stopping on a missing item' do
-      commons = ReplayCommons.new(game: game, lich5: :v5_21, inventory: {}).install(self)
-      expect { study_liniment(skip_exit: false) }.to raise_error(SystemExit)
-      expect(commons.messages.first).to eq('DRCC: You seem to be missing: liniment instructions')
-      expect(messages).to eq(['DRCC: Could not get liniment instructions to study.',
-                              'DRCC: Cannot continue crafting without required item. Stopping script.'])
-    end
-
-    [nil, '', '   '].each do |blank|
-      it "raises ArgumentError for the name #{blank.inspect} before anything is sent or a Flag added" do
-        expect { Remedy::LocalStudyInstructions.study_instructions(blank, toolbag, bag_items, belt, true) }.to raise_error(ArgumentError)
-        expect(commons.calls).to be_empty
-        expect(game.sent).to be_empty
-        expect(Flags.matchers).to be_empty
       end
     end
   end

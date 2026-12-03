@@ -3487,345 +3487,6 @@ class Remedy
     end
   end
 
-  # A local copy of lich-5's DRCC.study_instructions, for the instructions
-  # form ({Order#instructions?}): gets crafting instructions, studies them
-  # until the game is ready to craft, and puts them away again unless the
-  # game tossed them.
-  #
-  # It mirrors the helper of elanthia-online/lich-5#2246, with the success
-  # line of elanthia-online/lich-5#2321 (common-crafting.rb, its
-  # STUDY_INSTRUCTIONS_* constants, StudyInstructionsResult and
-  # study_instructions with its private helpers): the same signature,
-  # result, constants, steps and messages, with two differences:
-  # - the GET's success is read from the hands, DRCI.in_hands?(name), not
-  #   from DRCC.get_crafting_item's answer, which is nil on success too on
-  #   lich-5 v5.20.0 to v5.22.0 (common-crafting.rb:324-363 at those tags);
-  #   only v5.23.0 and later answer true or false. DRCI.in_hands? exists on
-  #   every release and matches the hand's full name by the short_regex
-  #   (/\bliniment.*\binstructions/i finds "shining clubmoss liniment
-  #   instructions", 25:10795);
-  # - its Flag has its own name ({STUDY_INSTRUCTIONS_DISCARDED_FLAG}), so it
-  #   cannot collide with the helper's once both exist, and the failure
-  #   report is its own ({.instructions_failed}), because
-  #   DRCC.crafting_item_failed is private in lich-5.
-  #
-  # Remedy calls it once, from {Recipe::Instructions#prepare}, with skip_exit
-  # true, and decides itself what a failure means. That call always uses
-  # this copy, never DRCC.study_instructions, whatever Lich is running.
-  #
-  # @deprecated Use DRCC.study_instructions once the minimum Lich has a
-  #   release with elanthia-online/lich-5#2321.
-  # @note DRCC.study_instructions (elanthia-online/lich-5#2246) first
-  #   shipped in lich-5 v5.24.0, but $MIN_LICH_VERSION (dependency.lic) is
-  #   5.23.0, which lacks it, and v5.24.0 and v5.24.1 still count a study
-  #   done on any line starting "Roundtime"; lich-5#2321 makes it the
-  #   study's own line, as here. Remove this module once the minimum Lich
-  #   includes the release with lich-5#2321: the follow-up
-  #   `refactor(remedy): use DRCC.study_instructions` deletes this module
-  #   and its specs, calls DRCC.study_instructions from
-  #   {Recipe::Instructions#prepare}, drops the Flag from
-  #   {Remedy.delete_flags}, and adds a study_instructions default to
-  #   Harness::DRCC in test/test_harness.rb. Until then, a change to the
-  #   helper must be made here too; the API spec in spec/remedy_spec.rb
-  #   pins the parameters and the result members.
-  # @api private
-  module LocalStudyInstructions
-    # The first study of instructions that wear out asks for a second one,
-    # on one line that also gives the uses left before this study:
-    #   [These instructions have only 5 uses remaining.  Study them again to proceed.]
-    # (25:10812). The uses part is optional so that a bare "Study them
-    # again" prompt (what forge, sew, shape and tinker wait for) still
-    # counts as a prompt. The game says "1 uses" for the last use
-    # (25:30340); the singular "use" is accepted but has not been seen.
-    # DRC.bput returns the matched text, from which +uses+ is read with
-    # this same pattern. No double quote may come before the prompt, so
-    # another player's speech, whisper or ESP that quotes it is not taken
-    # as the game asking for another study (as lich-5#2250 anchored the
-    # helper's).
-    STUDY_INSTRUCTIONS_AGAIN = /^[^"]*?(?:These instructions have only (?<uses>\d+) uses? remaining\.\s+)?Study them again/
-
-    # The study's own line, the first line of a completed study's reply:
-    # "You scan the liniment instructions with a glance and confidently
-    # discern most of the design's minutiae." (25:10821), then "You now
-    # feel ready to begin the crafting process." and "Roundtime: 7 sec."
-    # (25:10823, 25:10825). In the November logs of 2023-2026 (about
-    # 940,000 studies) it always starts "You scan the <x> instructions with
-    # a glance and ", with three endings: "completely understand all
-    # facets of the design.", "comprehend all but several minor details in
-    # the text." and "confidently discern most of the design's minutiae.".
-    # Only the start is matched, so an ending not seen yet still counts.
-    #
-    # Not "Roundtime": DRC.bput returns on the first line after the command
-    # that matches, and when the game lags it can still be answering
-    # commands sent before the study, so a late "Roundtime: N sec." from
-    # one of them would count a study that had not happened, or had failed,
-    # as done. Anchored, so another player's speech or ESP that quotes the
-    # line does not match either. The same as lich-5#2321.
-    STUDY_INSTRUCTIONS_SUCCESS = /^You scan the .+ instructions with a glance and /
-
-    # The reply to a `<verb> my <name>` that names nothing on the
-    # character, as the GET of missing instructions got at 26:60708.
-    #
-    # @note code-derived (unverified) for a study: never seen after one.
-    STUDY_INSTRUCTIONS_NOT_FOUND = /^What were you referring to/
-
-    # A study when the game does not see the instructions in hand. "You must
-    # be holding the instructions to study them." is the real reply to
-    # `study instruc` in a 2026-11 enchanting log (enchant.lic in #7891
-    # matches it too). "But you're not holding" is the reply to a book command when the
-    # book is not in hand (25:10805).
-    #
-    # @note "But you're not holding" is code-derived (unverified) for a
-    #   study: never seen after one.
-    STUDY_INSTRUCTIONS_NOT_HOLDING = /^(?:But you're not holding|You must be holding the instructions)/
-
-    # Sent after the Roundtime of the study that used the last use, two
-    # lines after the study's own line DRC.bput returns on, so a Flag has to
-    # catch it (25:30349 then 25:30352; same order at 25:32936, 26:49540 and
-    # 26:58546). Anchored like DRParser's spoof-guarded patterns (StatLine,
-    # TDPValue): only tags or whitespace may come before the text, so
-    # another player's speech or ESP that quotes it does not count as a
-    # toss and skip the stow of instructions still in hand.
-    STUDY_INSTRUCTIONS_DISCARDED = /^(?:<[^>]*>|\s)*The instructions have grown so smudged and faded from use that you can no longer make them out/
-
-    # Flag that catches {STUDY_INSTRUCTIONS_DISCARDED} during one
-    # {.study_instructions} call. Its own name, not the helper's
-    # 'drcc-study-instructions-discarded', and a remedy- name, so
-    # {Remedy.delete_flags} deletes it after a ;kill.
-    STUDY_INSTRUCTIONS_DISCARDED_FLAG = 'remedy-instructions-discarded'
-
-    # The uses count in the prompt before the study that uses the last use.
-    # Every "1 uses" prompt in the logs is followed by the toss once that
-    # study completes (25:30340 then 25:30352, 25:32923 then 25:32936;
-    # 26:49528 then 26:49540, 26:58534 then 26:58546), and no set is tossed
-    # without one. A completed study after this count is a toss even when
-    # the Flag missed the line, so the instructions are not put away after
-    # they are gone.
-    STUDY_INSTRUCTIONS_LAST_USE = 1
-
-    # Most studies sent per {.study_instructions} call. The game asks for
-    # one more study, once (31 prompts in 62 studies over both logs); the
-    # third is headroom, not an expected path.
-    STUDY_INSTRUCTIONS_MAX_STUDIES = 3
-
-    # The line {.instructions_failed} prints before it stops the script,
-    # as DRCC.crafting_item_failed does (lich-5 common-crafting.rb:538 at
-    # upstream main bae103f5).
-    STUDY_INSTRUCTIONS_STOP_MESSAGE = 'DRCC: Cannot continue crafting without required item. Stopping script.'
-
-    # What one {.study_instructions} call did.
-    #
-    # @!attribute [r] studied
-    #   @return [Boolean] a study reply matched {STUDY_INSTRUCTIONS_SUCCESS}
-    # @!attribute [r] uses_left
-    #   @return [Integer, nil] 0 when the instructions were tossed; the
-    #     game's count less one after a completed study (the count is shown
-    #     before the study uses one: 5 at 25:10812, 4 on the next set at
-    #     25:11657, and "1 uses" is followed by the toss at 25:30340/30352);
-    #     the game's count when the study did not complete; nil when the
-    #     game gave no count (instructions that do not wear out, or a
-    #     failure first)
-    # @!attribute [r] discarded
-    #   @return [Boolean] true when the game tossed the worn-out
-    #     instructions away after the study: the Flag caught the toss line,
-    #     or the study that completed followed a "1 uses" prompt
-    #     ({STUDY_INSTRUCTIONS_LAST_USE})
-    #
-    # There is no stow field: DRCC.stow_crafting_item answers true for a PUT
-    # that timed out or got "What were you referring to?" (25:30361), so it
-    # cannot tell whether the instructions were put away.
-    #
-    # Defined as a constant and reopened below without a superclass, as
-    # {Order} is: Lich evals the whole script again on every run in the
-    # same session and keeps its constants.
-    StudyInstructionsResult = Data.define(:studied, :uses_left, :discarded)
-
-    class StudyInstructionsResult
-      # @return [Boolean] see #studied
-      def studied?
-        studied
-      end
-
-      # @return [Boolean] see #discarded
-      def discarded?
-        discarded
-      end
-    end
-
-    module_function
-
-    # Gets crafting instructions, studies them until the game is ready to
-    # craft, and puts them away again unless the game tossed them.
-    #
-    # Steps:
-    # 1. DRCC.get_crafting_item(+name+, +bag+, +bag_items+, +belt+,
-    #    +skip_exit+); the instructions are got when a hand holds them
-    #    afterwards (DRCI.in_hands?).
-    # 2. `study my <name>`, by full name so a second set of instructions or
-    #    another "instructions" item cannot answer it. A "Study them again"
-    #    prompt sends it again, up to {STUDY_INSTRUCTIONS_MAX_STUDIES}
-    #    studies in all; the prompt's uses count is kept for +uses_left+.
-    # 3. A study is complete on the study's own line
-    #    ({STUDY_INSTRUCTIONS_SUCCESS}), not on "Roundtime", which a reply to
-    #    an earlier command can send while the game is lagging. Waits out
-    #    the study's roundtime, then checks a Flag for
-    #    {STUDY_INSTRUCTIONS_DISCARDED}, which arrives after the study's
-    #    Roundtime line, after DRC.bput returned. A completed study after a
-    #    "1 uses" prompt counts as a toss even if the Flag missed the line.
-    # 4. DRCC.stow_crafting_item(+name+, +bag+, +belt+), unless the
-    #    instructions were tossed. A study that says they are not there or
-    #    not in hand still comes after a GET that got them, so they are put
-    #    away too; if they really are gone, the PUT only gets "What were you
-    #    referring to?" (25:30361).
-    #
-    # A study that does not complete (not found, not holding, a timeout,
-    # or still "Study them again" after the last study) is a final
-    # failure: it beeps, prints a bold line and stops the script, or returns
-    # with +studied+ false when +skip_exit+ is set. The instructions are put
-    # away first, so a stop does not leave them in hand. A GET that leaves
-    # no instructions in hand returns +studied+ false without a message of
-    # its own (DRCC.get_crafting_item has reported a final failure);
-    # without +skip_exit+ it stops the script, since crafting cannot start
-    # without the design.
-    #
-    # @param name [String] the instructions, as `get my`/`study my` take
-    #   them, e.g. "liniment instructions"
-    # @param bag [String] container that holds +bag_items+ and takes the
-    #   instructions back
-    # @param bag_items [Array<String>, nil] items kept in +bag+
-    # @param belt [Hash, nil] crafting belt settings ('name', 'items')
-    # @param skip_exit [Boolean] return a result on a final failure instead
-    #   of stopping the script
-    # @return [StudyInstructionsResult]
-    # @raise [ArgumentError] when +name+ is nil or blank, before any command
-    #   is sent (a blank name would GET or untie nothing in particular)
-    # @raise [SystemExit] on a final failure without +skip_exit+, or when
-    #   DRCC.get_crafting_item stops the script itself
-    # @note When the GET's reply comes after DRC.bput gave up, the hands are
-    #   read before the instructions arrive, and the call fails as if they
-    #   were missing; the helper on v5.23.0 and later has the same window
-    #   for that reply. No get in the logs timed out.
-    #
-    # @example Prepare a remedy from instructions
-    #   result = LocalStudyInstructions.study_instructions('liniment instructions', bag, bag_items, belt, true)
-    #   DRC.message('Last use of these instructions.') if result.discarded?
-    def study_instructions(name, bag, bag_items, belt, skip_exit = false)
-      raise ArgumentError, 'study_instructions needs the name of the instructions' if name.to_s.strip.empty?
-
-      DRCC.get_crafting_item(name, bag, bag_items, belt, skip_exit)
-      unless DRCI.in_hands?(name)
-        # A final GET failure has already reported; only stop here.
-        instructions_failed("DRCC: Could not get #{name} to study.", skip_exit) unless skip_exit
-        return StudyInstructionsResult.new(studied: false, uses_left: nil, discarded: false)
-      end
-
-      outcome, uses, discarded = study_held_instructions(name)
-      studied = outcome == :studied
-      DRCC.stow_crafting_item(name, bag, belt) unless discarded
-      instructions_failed(study_instructions_failure(outcome, name), skip_exit) unless studied
-      StudyInstructionsResult.new(
-        studied: studied,
-        uses_left: discarded ? 0 : instructions_uses_left(uses, studied),
-        discarded: discarded
-      )
-    end
-
-    # Sends `study my <name>` until a reply other than "Study them again",
-    # or {STUDY_INSTRUCTIONS_MAX_STUDIES} studies, then waits out roundtime
-    # and reads the discard Flag. The Flag is added before the first study
-    # and deleted on the way out, however the method leaves. A completed
-    # study after a {STUDY_INSTRUCTIONS_LAST_USE} count is a toss too, so a
-    # toss line that arrives after waitrt? cannot lead to a stow of
-    # instructions that are gone.
-    #
-    # @param name [String] the instructions, as study_instructions got them
-    # @return [Array(Symbol, Integer, Boolean)] the outcome (:studied,
-    #   :again, :not_found, :not_holding or :timeout), the last uses count
-    #   the game gave (nil if none), and whether the instructions were
-    #   tossed
-    def study_held_instructions(name)
-      Flags.add(STUDY_INSTRUCTIONS_DISCARDED_FLAG, STUDY_INSTRUCTIONS_DISCARDED)
-      outcome = :again
-      uses = nil
-      STUDY_INSTRUCTIONS_MAX_STUDIES.times do
-        reply = DRC.bput("study my #{name}", STUDY_INSTRUCTIONS_AGAIN, STUDY_INSTRUCTIONS_SUCCESS, STUDY_INSTRUCTIONS_NOT_FOUND, STUDY_INSTRUCTIONS_NOT_HOLDING)
-        outcome = study_instructions_outcome(reply)
-        break unless outcome == :again
-
-        uses = reply[STUDY_INSTRUCTIONS_AGAIN, :uses]&.to_i || uses
-      end
-      waitrt?
-      tossed = Flags[STUDY_INSTRUCTIONS_DISCARDED_FLAG] || (outcome == :studied && uses == STUDY_INSTRUCTIONS_LAST_USE)
-      [outcome, uses, tossed ? true : false]
-    ensure
-      Flags.delete(STUDY_INSTRUCTIONS_DISCARDED_FLAG)
-    end
-
-    # Classifies one study reply.
-    #
-    # @param reply [String] text DRC.bput matched ('' on a timeout)
-    # @return [Symbol] :again, :studied, :not_found, :not_holding or :timeout
-    def study_instructions_outcome(reply)
-      case reply
-      when STUDY_INSTRUCTIONS_AGAIN then :again
-      when STUDY_INSTRUCTIONS_SUCCESS then :studied
-      when STUDY_INSTRUCTIONS_NOT_FOUND then :not_found
-      when STUDY_INSTRUCTIONS_NOT_HOLDING then :not_holding
-      else :timeout
-      end
-    end
-
-    # The bold line for a study that did not complete.
-    #
-    # @param outcome [Symbol] a study_instructions_outcome other than :studied
-    # @param name [String] the instructions
-    # @return [String]
-    def study_instructions_failure(outcome, name)
-      case outcome
-      when :again then "DRCC: Still told to study #{name} again after #{STUDY_INSTRUCTIONS_MAX_STUDIES} studies."
-      when :not_found then "DRCC: Could not find #{name} to study."
-      when :not_holding then "DRCC: Not holding #{name} to study."
-      else "DRCC: No reply to studying #{name}."
-      end
-    end
-
-    # Uses left after a study_instructions call that kept the instructions.
-    #
-    # @param uses [Integer, nil] the game's count, taken before the study
-    # @param studied [Boolean] whether the study completed (and so used one)
-    # @return [Integer, nil] nil when the game gave no count
-    def instructions_uses_left(uses, studied)
-      return nil unless uses
-
-      studied ? uses - 1 : uses
-    end
-
-    # Reports a final failure as DRCC.crafting_item_failed does (lich-5
-    # common-crafting.rb:533-540 at upstream main bae103f5, private there): beeps and
-    # prints +message+ in bold, then, unless +skip_exit+, prints
-    # {STUDY_INSTRUCTIONS_STOP_MESSAGE} and stops the script. DRC.message is
-    # the bold line on every lich-5 release.
-    #
-    # @param message [String] bold line naming the failure
-    # @param skip_exit [Boolean] return instead of stopping the script
-    # @return [false] when +skip_exit+
-    # @raise [SystemExit] without +skip_exit+
-    def instructions_failed(message, skip_exit)
-      DRC.beep
-      DRC.message(message)
-      return false if skip_exit
-
-      DRC.message(STUDY_INSTRUCTIONS_STOP_MESSAGE)
-      exit
-    end
-
-    # Internal to study_instructions; kept off the module's public API, as
-    # the helper keeps them off DRCC's.
-    private_class_method :study_held_instructions, :study_instructions_outcome,
-                         :study_instructions_failure, :instructions_uses_left,
-                         :instructions_failed
-  end
-
   # Where a fresh craft (the book or the instructions form) studies its
   # recipe before the herb goes in: one strategy class per recipe source,
   # each with {Book#prepare} and {Book#studied_instructions}, picked by the
@@ -3891,8 +3552,9 @@ class Remedy
     end
 
     # Studies loose crafting instructions, "<noun> instructions"
-    # ({Order#instructions_name}), with the local study_instructions
-    # ({LocalStudyInstructions.study_instructions}), routed like every
+    # ({Order#instructions_name}), with lich-5's DRCC.study_instructions
+    # (lich-5#2246, with the study-line match of lich-5#2321 and the
+    # quoted-prompt anchor of lich-5#2250), routed like every
     # other crafting item: from crafting_container (by name when
     # crafting_items_in_container lists them) or alchemy_belt, and back
     # there. No book is opened.
@@ -3924,7 +3586,7 @@ class Remedy
       #   a commons helper stops the script
       def prepare
         name = @order.instructions_name
-        result = LocalStudyInstructions.study_instructions(name, @inventory.bag, @inventory.bag_items, @inventory.belt, true)
+        result = DRCC.study_instructions(name, @inventory.bag, @inventory.bag_items, @inventory.belt, true)
         Remedy.stop("could not study the #{name}.") unless result.studied?
         if result.discarded?
           DRC.message("Remedy: that was the last use of the #{name}; they are gone.")
@@ -3958,17 +3620,14 @@ class Remedy
     end
   end
 
-  # Deletes every remedy Flag: {REGISTERED_FLAGS}, and the Flag the local
-  # study_instructions adds while it studies
-  # ({LocalStudyInstructions::STUDY_INSTRUCTIONS_DISCARDED_FLAG}), which it
-  # deletes itself unless the script is killed mid-study. The before_dying
+  # Deletes every remedy Flag ({REGISTERED_FLAGS}). The before_dying
   # cleanup {#run} registers ends with it, so it runs however the script
-  # ends.
+  # ends. The Flag DRCC.study_instructions adds while it studies is its own,
+  # deleted by the helper's ensure.
   #
   # @return [void]
   def self.delete_flags
     REGISTERED_FLAGS.each_key { |name| Flags.delete(name) }
-    Flags.delete(LocalStudyInstructions::STUDY_INSTRUCTIONS_DISCARDED_FLAG)
   end
 
   # Stops the script: beeps, prints a bold "Remedy: <why> Stopping." line

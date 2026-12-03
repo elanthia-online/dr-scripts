@@ -1574,11 +1574,28 @@ module Harness
     # lich-5's one shared memo (common-crafting.rb:213).
     CRAFTING_ITEM_IDS = ItemIdMemo.new
 
+    # Stand-in for lich-5's DRCC::StudyInstructionsResult (v5.25.1
+    # common-crafting.rb:1417-1427), what DRCC.study_instructions answers:
+    # the same members and predicates. Keep in sync with lich-5. There is no
+    # study_instructions double here: a spec stubs it, or ReplayCommons
+    # routes it, because a script that checks DRCC.respond_to? for it (enchant
+    # before its local copy was dropped) must not see one on every spec.
+    StudyInstructionsResult = Data.define(:studied, :uses_left, :discarded) do
+      def studied?
+        studied
+      end
+
+      def discarded?
+        discarded
+      end
+    end
+
     class << self
       def check_for_existing_sigil?(*_args); true; end
       def get_adjust_tongs?(*_args); true; end
       def stow_crafting_item(*_args); true; end
       def get_crafting_item(*_args); true; end
+
       def logbook_item(*_args); end
       def crafting_cost(*_args); 0; end
       def order_enchant(*_args); end
