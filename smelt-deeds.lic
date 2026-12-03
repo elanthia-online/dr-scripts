@@ -42,6 +42,9 @@
     1. an empty crucible in the crafting town (force_crafting_town, else
        hometown); the crucible is named by its room object id, or as
        "crucible" when only the room description has one;
+       it is looked in first, and the run stops if anything is left in it (in
+       a society hall DRCC.find_empty_crucible has already cleared it, so this
+       guards the private forge and a crucible that search could not clear);
     2. for each deed: get #<deed>, tap #<deed>, put #<material> in the crucible,
        until it is full ("... at once would be dangerous"); the piece that did
        not fit is stowed and goes in first next round. A deed tapped too soon
@@ -72,6 +75,7 @@
 class SmeltDeeds
   PACKET_FLAG = 'smelt-deeds-packet-out'
   PACKET_OUT = /The deed packet appears out of deeds, so you toss it away/
+  CRUCIBLE_EMPTY = /^There is nothing in there/
   # Metals that are alloys by name; a run without a material skips them, as
   # the old script did.
   ALLOY_METALS = %w[steel bronze pewter brass].freeze
@@ -274,6 +278,13 @@ class SmeltDeeds
     packets = items.select { |i| i.noun.to_s == 'packet' && reachable?(i, by_id) && !in_eddy?(i, by_id) }
     claims, others = packets.partition { |i| "#{i.name} #{i.respond_to?(:long) ? i.long : nil}" =~ /deed|claim/i }
     (claims + others).map { |i| i.id.to_s }
+  end
+
+  # True when a LOOK IN the crucible says it is empty.
+  # @param reply [String]
+  # @return [Boolean]
+  def self.crucible_empty?(reply)
+    reply.to_s.match?(CRUCIBLE_EMPTY)
   end
 
   # The crucible among room objects.
@@ -493,7 +504,20 @@ class SmeltDeeds
       DRCC.find_empty_crucible(town)
       ref = self.class.crucible_ref(Array(GameObj.loot) + Array(GameObj.room_desc), XMLData.room_description)
     end
+    check_crucible_empty(ref) if ref
     ref
+  end
+
+  # Looks in the crucible before anything goes in: metal left from an earlier
+  # smelt would mix into this one. Stops when it is not empty or the look gets
+  # no known answer.
+  # @param ref [String] "#<id>" or "crucible"
+  # @return [void]
+  def check_crucible_empty(ref)
+    reply = DRC.bput("look in #{ref}", CRUCIBLE_EMPTY, /^In the .* you see/, /^I could not find/, /^What were you/)
+    return if self.class.crucible_empty?(reply)
+
+    finish("The crucible is not empty (#{reply.empty? ? 'no answer' : reply}). Empty it by hand; nothing was put in. Stopping.")
   end
 
   # Stops when a smelting tool is missing. ;smelt reads the setup's settings
