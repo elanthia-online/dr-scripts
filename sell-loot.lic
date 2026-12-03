@@ -224,10 +224,14 @@ class SellLoot
         valid = false
       end
 
+      # Only the kiosk pouch pass empties pouches, so bundles-only mode
+      # (sell_loot_trader_pouches: false) does not need the two apart.
       full = @settings.full_pouch_container.to_s.strip
-      if !full.empty? && full.casecmp?(@settings.spare_gem_pouch_container.to_s.strip)
+      if @settings.sell_loot_trader_pouches != false && !full.empty? &&
+         full.casecmp?(@settings.spare_gem_pouch_container.to_s.strip)
         DRC.message('***ERROR: sell_loot_trader needs full_pouch_container and spare_gem_pouch_container ' \
-                    'to be different containers -- emptied pouches would be mixed back in with the full ones***')
+                    'to be different containers -- emptied pouches would be mixed back in with the full ones ' \
+                    '(or set sell_loot_trader_pouches: false to sell only bundles at the kiosks)***')
         valid = false
       end
     end
