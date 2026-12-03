@@ -311,6 +311,52 @@ RSpec.describe SmeltDeeds do
     end
   end
 
+  describe '.phk_ok?' do
+    it 'is true with Platinum Hands of Kertigen up for 10 minutes or more' do
+      expect(SmeltDeeds.phk_ok?('Platinum Hands of Kertigen' => 10)).to be true
+      expect(SmeltDeeds.phk_ok?('Platinum Hands of Kertigen' => 45, 'Other' => 1)).to be true
+    end
+
+    it 'is false when it is down or under 10 minutes' do
+      expect(SmeltDeeds.phk_ok?('Platinum Hands of Kertigen' => 9)).to be false
+      expect(SmeltDeeds.phk_ok?('Other' => 99)).to be false
+      expect(SmeltDeeds.phk_ok?(nil)).to be false
+    end
+  end
+
+  describe '#ensure_phk' do
+    let(:smelter) { SmeltDeeds.new(%w[damite]) }
+
+    it 'casts nothing for a character who is not a Trader' do
+      allow(DRStats).to receive(:guild).and_return('Cleric')
+      expect(DRC).not_to receive(:wait_for_script_to_complete)
+      smelter.send(:ensure_phk)
+    end
+
+    context 'with a Trader whose PHK is down' do
+      let(:phk) { { 'abbrev' => 'phk', 'mana' => 20, 'recast' => 6 } }
+
+      before do
+        allow(DRStats).to receive(:guild).and_return('Trader')
+        allow(DRSpells).to receive(:active_spells).and_return({})
+      end
+
+      it 'casts it with the PHK entry of whichever waggle set lists it (no set named phk needed)' do
+        $test_settings = OpenStruct.new(waggle_sets: { 'default' => { 'Ease Burden' => {} }, 'forge' => { 'Platinum Hands of Kertigen' => phk } })
+        expect(DRCA).to receive(:cast_spells).with({ 'Platinum Hands of Kertigen' => phk.merge('recast' => 99) }, $test_settings, nil)
+        smelter.send(:ensure_phk)
+        expect(phk['recast']).to eq(6)
+      end
+
+      it 'says once that no waggle set lists it, and casts nothing' do
+        $test_settings = OpenStruct.new(waggle_sets: { 'default' => { 'Ease Burden' => {} }, 'khri' => ['Khri Focus'] })
+        expect(DRCA).not_to receive(:cast_spells)
+        2.times { smelter.send(:ensure_phk) }
+        expect(displayed_messages.grep(/no waggle set lists it/).size).to eq(1)
+      end
+    end
+  end
+
   describe 'round handling' do
     let(:smelter) { SmeltDeeds.new(%w[damite]) }
     let(:pack) { item.new(id: 'pack', noun: 'pack', name: 'a pack', relation: 'worn', parent_id: 'player') }
