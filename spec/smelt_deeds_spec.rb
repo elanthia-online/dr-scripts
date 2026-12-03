@@ -559,5 +559,13 @@ RSpec.describe SmeltDeeds do
       expect(DRCC).to receive(:find_empty_crucible).with('Crossing')
       expect(smelter.send(:reach_crucible, 'Crossing')).to eq('#900')
     end
+
+    it 'uses the private forge when use_private_forge is set and it has a crucible' do
+      allow(smelter).to receive(:load_settings).and_return(settings)
+      allow(DRCC).to receive(:use_private_forge?).with(settings).and_return(true)
+      allow(DRCC).to receive(:go_to_private_forge).with('Crossing', settings).and_return(true)
+      expect(DRCC).not_to receive(:find_empty_crucible)
+      expect(smelter.send(:reach_crucible, 'Crossing')).to eq('#900')
+    end
   end
 end
