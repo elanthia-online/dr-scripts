@@ -29,6 +29,11 @@ RSpec.describe SmeltDeeds do
     it 'ignores a from= that is not an id' do
       expect(SmeltDeeds.read_args(%w[damite from=rucksack])[:from]).to be_nil
     end
+
+    it 'reads the settings name to load' do
+      expect(SmeltDeeds.read_args(%w[krakenite settings=task from=5])).to include(material: 'krakenite', settings: 'task')
+      expect(SmeltDeeds.read_args(%w[krakenite])[:settings]).to be_nil
+    end
   end
 
   describe '.names_material?' do
@@ -393,6 +398,15 @@ RSpec.describe SmeltDeeds do
       expect(DRCI).to receive(:get_item?).with('#301').and_return(true)
       smelter.send(:hold_packet)
       expect(smelter.instance_variable_get(:@packet_id)).to eq('301')
+    end
+  end
+
+  describe '#load_settings' do
+    it 'loads the named settings with settings=, else the setup' do
+      SmeltDeeds.new(%w[damite settings=task]).send(:load_settings)
+      expect($settings_called_with).to eq(['task'])
+      SmeltDeeds.new(%w[damite]).send(:load_settings)
+      expect($settings_called_with).to be_nil
     end
   end
 

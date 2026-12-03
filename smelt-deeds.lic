@@ -10,6 +10,8 @@
     ;smelt-deeds <material> from=<container>  only deeds inside that container (an item id)
     ;smelt-deeds <material> to=<container>    where the new ingot deeds go (an item id)
     ;smelt-deeds <material> dry               list the deeds, change nothing
+    ;smelt-deeds <material> settings=<name>   use get_settings([name]) (e.g. a <char>-<name>.yaml with its
+                                              own hometown and use_private_forge) instead of the setup's
 
   e.g. ;smelt-deeds damite from=123456789 to=987654321
 
@@ -94,6 +96,7 @@ class SmeltDeeds
     rest = words.reject { |w| w.include?('=') || FLAGS.any? { |f| w.casecmp?(f) } }
     args = { material: rest.first&.downcase, from: id_for.call('from'), to: id_for.call('to') }
     FLAGS.each { |f| args[f.to_sym] = words.any? { |w| w.casecmp?(f) } }
+    args[:settings] = words.map { |w| w[/\Asettings=([\w-]+)\z/i, 1] }.compact.first
     args
   end
 
@@ -391,7 +394,7 @@ class SmeltDeeds
 
   # @return [OpenStruct] the settings to smelt with
   def load_settings
-    get_settings
+    @args[:settings] ? get_settings([@args[:settings]]) : get_settings
   end
 
   # Goes to an empty society crucible in the crafting town.
