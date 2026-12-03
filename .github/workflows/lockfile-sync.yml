@@ -1,0 +1,19 @@
+# Daily check that Gemfile.lock and .ruby-version are still aligned with
+# lich-5's. ci.yml runs the same check on PRs and pushes, but a PR fails only
+# for drift it adds, so this scheduled run is how the repo learns that lich-5
+# has moved on (a new Ruby, a gem bump). To fix drift, run in the repo and
+# commit the result:
+#   curl -fsSL https://raw.githubusercontent.com/elanthia-online/.github/main/bin/sync-lockfile | ruby -
+name: Lockfile sync
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lockfile:
+    uses: elanthia-online/.github/.github/workflows/lockfile-sync.yml@e09eb1093eba7d4872725ea029e529d6db1a4ecc # v1.2.0

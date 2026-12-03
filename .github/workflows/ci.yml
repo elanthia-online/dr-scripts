@@ -19,6 +19,12 @@ jobs:
     with:
       lint-scope: repo
 
+  # Gemfile.lock and .ruby-version stay aligned with lich-5's. On a PR this
+  # fails only for drift the PR adds; on a push to main it fails for any drift.
+  # lockfile-sync.yml runs the same check daily to catch lich-5 moving on.
+  lockfile:
+    uses: elanthia-online/.github/.github/workflows/lockfile-sync.yml@e09eb1093eba7d4872725ea029e529d6db1a4ecc # v1.2.0
+
   yamllint:
     name: yamllint
     runs-on: ubuntu-latest
@@ -54,7 +60,7 @@ jobs:
   ci-gate:
     name: ci-gate
     if: always()
-    needs: [ruby, yamllint]
+    needs: [ruby, lockfile, yamllint]
     runs-on: ubuntu-latest
     steps:
       - name: Require every job to pass
