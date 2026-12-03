@@ -347,9 +347,34 @@ RSpec.describe SmeltDeeds do
       expect(smelter.instance_variable_get(:@packet_id)).to eq('300')
     end
 
-    it 'stops when no packet can be had' do
+    it 'orders a large packet at the crafting town deed shop when none is carried' do
       smelter.instance_variable_set(:@spares, [])
+      allow(smelter).to receive(:load_settings).and_return(OpenStruct.new)
+      allow(SmeltDeeds).to receive(:crafting_town).and_return('Crossing')
+      $test_data.crafting = { 'deeds' => { 'Crossing' => { 'room' => 8775, 'large_number' => 15 } } }
+      expect(DRCT).to receive(:order_item).with(8775, 15) do
+        allow(GameObj).to receive(:right_hand).and_return(packet)
+      end
+      smelter.send(:hold_packet)
+      expect(smelter.instance_variable_get(:@packet_id)).to eq('300')
+    end
+
+    it 'stops when the crafting town has no deed shop' do
+      smelter.instance_variable_set(:@spares, [])
+      allow(smelter).to receive(:load_settings).and_return(OpenStruct.new)
+      allow(SmeltDeeds).to receive(:crafting_town).and_return('Nowhere')
+      $test_data.crafting = { 'deeds' => {} }
       expect { smelter.send(:hold_packet) }.to raise_error(SystemExit)
+    end
+
+    it 'drops the packet in use once the game says it ran out of forms' do
+      smelter.instance_variable_set(:@packet_id, '300')
+      smelter.instance_variable_set(:@spares, %w[301])
+      allow(Flags).to receive(:[]).with('smelt-deeds-packet-out').and_return(true)
+      allow(Flags).to receive(:reset)
+      expect(DRCI).to receive(:get_item?).with('#301').and_return(true)
+      smelter.send(:hold_packet)
+      expect(smelter.instance_variable_get(:@packet_id)).to eq('301')
     end
   end
 

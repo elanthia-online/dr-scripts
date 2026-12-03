@@ -40,6 +40,9 @@
 
   The packet of deed claim forms is kept in hand from the push until ;smelt
   starts (;smelt needs empty hands), then put away by id.
+  When the last form is used ("The deed packet appears out of deeds, so you toss
+  it away!") the next carried packet is used, else a large one is ordered at the
+  crafting town's deed shop (base-crafting deeds: room and large_number).
 
   It stops, saying why, on any reply it does not know. It never trashes
   anything.
@@ -48,6 +51,8 @@
 # Everything lives inside the SmeltDeeds class: Lich evaluates scripts inside
 # Lich::Common, so top-level defs or constants would leak into later scripts.
 class SmeltDeeds
+  PACKET_FLAG = 'smelt-deeds-packet-out'
+  PACKET_OUT = /The deed packet appears out of deeds, so you toss it away/
   # Metals that are alloys by name; a run without a material skips them, as
   # the old script did.
   ALLOY_METALS = %w[steel bronze pewter brass].freeze
@@ -360,6 +365,8 @@ class SmeltDeeds
     settings = load_settings
     check_tools(settings)
     finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
+    Flags.add(PACKET_FLAG, PACKET_OUT)
+    before_dying { Flags.delete(PACKET_FLAG) }
     # Make sure a packet can be had before anything is tapped.
     hold_packet
     queue = deeds.dup
@@ -377,6 +384,7 @@ class SmeltDeeds
       deed_ingot
     end
     put_away_packet
+    Flags.delete(PACKET_FLAG)
     echo "smelt-deeds: #{@counts[:smelted]} crucible(s) smelted from #{@counts[:tapped]} deed(s), " \
          "#{@counts[:deeded]} ingot deed(s) made; skipped #{@counts[:too_new]} too new"
   end
@@ -537,9 +545,14 @@ class SmeltDeeds
     @counts[:deeded] += 1
   end
 
-  # Holds a deed packet: the one in use, else the next carried one.
+  # Holds a deed packet: the one in use, the next carried one, or a large one
+  # ordered at the crafting town's deed shop (it comes into the hand).
   # @return [void]
   def hold_packet
+    if Flags[PACKET_FLAG]
+      @packet_id = nil
+      Flags.reset(PACKET_FLAG)
+    end
     return if @packet_id && held_items.any? { |h| h.id.to_s == @packet_id }
 
     while (id = @packet_id || @spares.shift)
@@ -549,7 +562,21 @@ class SmeltDeeds
       echo "Could not get the deed packet ##{id}; trying another."
       @packet_id = nil
     end
-    finish('No packet of deed claim forms to deed the ingot with. Stopping.')
+    order_packet
+  end
+
+  # Orders a large packet at the crafting town's deed shop and walks back.
+  # @return [void]
+  def order_packet
+    start = Room.current.id
+    shop = get_data('crafting')['deeds'][self.class.crafting_town(load_settings)]
+    finish('No deed packet left and no deed shop known for the crafting town. Stopping.') unless shop
+    echo 'No deed packet left; ordering a large one.'
+    DRCT.order_item(shop['room'], shop['large_number'])
+    packet = held_items.find { |h| h.noun.to_s == 'packet' }
+    finish('Could not order a deed packet (no coins, hands full or shop unreachable). Stopping.') unless packet
+    @packet_id = packet.id.to_s
+    DRCT.walk_to(start) if start
   end
 
   # Puts the packet away by id (;smelt needs empty hands).
