@@ -327,6 +327,18 @@ RSpec.describe SellLoot do
         expect(instance.validate_settings).to be false
       end
 
+      it 'passes when they share a container but only bundles go to the kiosks' do
+        settings = trader_settings('haversack', 'haversack')
+        settings.sell_loot_trader_pouches = false
+        expect(build_instance(settings: settings).validate_settings).to be true
+      end
+
+      it 'still fails a shared container when sell_loot_trader_pouches is explicitly true' do
+        settings = trader_settings('haversack', 'haversack')
+        settings.sell_loot_trader_pouches = true
+        expect(build_instance(settings: settings).validate_settings).to be false
+      end
+
       it 'passes when they are different containers' do
         instance = build_instance(settings: trader_settings('pack', 'sack'))
         expect(instance.validate_settings).to be true
