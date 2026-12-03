@@ -1017,7 +1017,9 @@ RSpec.describe CleanLumber do
 
       args = definitions.first.to_h { |arg| [arg[:name], arg] }
       expect(args['script_summary']).to include(optional: true)
-      expect(args['script_summary'][:description]).to include('lumber deeds stay deeded')
+      expect(args['script_summary'][:description]).to include('A deed whose GET reply names lumber stays deeded')
+        .and include('a new stack starts when the next piece would pass 75')
+      expect(args['storage'][:description]).to include('a new stack starts when the next piece would pass 75')
       expect(args['source'][:description]).to include('duffel.bag')
     end
   end

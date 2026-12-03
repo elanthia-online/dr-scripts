@@ -115,9 +115,9 @@ class CleanLumber
       [
         { name: 'type', regex: /\w+/, description: 'Wood type to clean, e.g. silverwood.' },
         { name: 'source', regex: /\w+/, description: "Container holding the raw wood or wood deeds: its noun, or adjective.noun such as duffel.bag ('duffel' alone is not the bag's noun)." },
-        { name: 'storage', regex: /\w+/, description: 'Container for the finished lumber; it is added to the <type> lumber stack already there.' },
+        { name: 'storage', regex: /\w+/, description: 'Container for the finished lumber; it is added to the <type> lumber stack already there, and a new stack starts when the next piece would pass 75.' },
         { name: 'script_summary', optional: true,
-          description: 'Saws and scrapes every stick, log, branch and limb of a wood type, and the raw wood from its deeds (tapped in a Crafting Society hall; lumber deeds stay deeded), into one stack of lumber.' }
+          description: 'Saws and scrapes every stick, log, branch and limb of a wood type, and the raw wood from its deeds (tapped in a Crafting Society hall), into lumber added to the stack in the storage container; a new stack starts when the next piece would pass 75. A deed whose GET reply names lumber stays deeded.' }
       ]
     ]
     args = parse_args(arg_definitions)
