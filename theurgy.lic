@@ -845,7 +845,7 @@ class TheurgyActions
     DRCI.get_item_safe('golden parchment', @theurgy_supply_container)
     fput 'invoke my parchment'
     waitfor_game_line 'You conclude'
-    DRCI.put_away_item?('golden parchment', @theurgy_supply_containe)
+    DRCI.put_away_item?('golden parchment', @theurgy_supply_container)
   end
 
   ### RESEARCH ###
