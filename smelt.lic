@@ -3,8 +3,35 @@
 =end
 
 class Smelt
+  # Every private forge's room title ends ", A Private Forge]", e.g.
+  # XMLData.room_title "[[Crossing Forging Society, A Private Forge]]". The
+  # title needs no town or settings to tell a private forge from a public one.
+  PRIVATE_FORGE_TITLE = /, A Private Forge\]/
+
+  # READ NOTICE in a rented forge: "[It will expire Thu Dec  3 23:34:47 ET 2026.]"
+  RENTAL_EXPIRE_PATTERN = /^(?:<[^>]+>)*\[It will expire (?<expire_time>[^\]]+)\.\]/
+  RENTAL_NOT_FOUND_PATTERNS = ['I could not find', 'What were you referring to'].freeze
+
+  # The game's bracketed rental warning, e.g. "[You have less than 10 minutes
+  # remaining.  If you wish to renew your rental, simply MARK NOTICE to signal
+  # the sentry.]". Anchored at line start so player speech can't fake it.
+  RENTAL_WARNING_PATTERN = /^(?:<[^>]+>)*\[You have less than \d+ minutes remaining\.\s+If you wish to renew your rental/
+
+  # "[Your private forge rental has been extended until Thu Dec  3 23:34:47 ET 2026.]"
+  RENTAL_RENEW_SUCCESS_PATTERN = /^(?:<[^>]+>)*\[Your [^\]]*rental has been extended until/
+
+  # The sentry turns MARK NOTICE away when the coin isn't on hand: "You reach
+  # to make your mark, signaling your intent to extend your forge rental.  The
+  # sentry blocks your path, shaking her head.  "Costs 25704 Kronars. ..."
+  RENTAL_RENEW_NO_COIN_PATTERN = /^(?:<[^>]+>)*You reach to make your mark, signaling your intent to extend your forge rental\.\s+The sentry blocks your path/
+  RENTAL_RENEW_FAILURE_PATTERNS = [RENTAL_RENEW_NO_COIN_PATTERN, "You don't have enough", 'I could not find', 'What were you referring to'].freeze
+
+  # Renew at the start when the rental has fewer minutes left than this.
+  RENTAL_RENEW_MINUTES = 10
+
   def initialize
     Flags.add('smelt-done', 'At last the metal appears to be thoroughly mixed')
+    Flags.add('smelt-rental-warning', RENTAL_WARNING_PATTERN)
     arg_definitions = [
       [
         { name: 'refine', regex: /refine/i, optional: true }
@@ -23,6 +50,7 @@ class Smelt
       @rod = 'stirring rod'
     end
     DRCI.stow_hands
+    check_rental if private_forge?
     if settings.adjustable_tongs
       adjustable_tongs = DRCC.get_adjust_tongs?('reset shovel', @bag, @bag_items, @belt)
       DRCC.stow_crafting_item('tongs', @bag, @belt) if adjustable_tongs
@@ -41,6 +69,75 @@ class Smelt
       DRCC.stow_crafting_item(DRC.right_hand, @bag, @belt)
       DRCC.get_crafting_item(next_tool, @bag, @bag_items, @belt)
     end
+  end
+
+  # Whether the character stands in a private forge ({PRIVATE_FORGE_TITLE}).
+  #
+  # @return [Boolean]
+  def private_forge?
+    PRIVATE_FORGE_TITLE.match?(XMLData.room_title.to_s)
+  end
+
+  # Reads the forge's rental notice and renews the rental when fewer than
+  # {RENTAL_RENEW_MINUTES} minutes are left, so a long smelt does not run
+  # past it. A notice that can't be read or parsed changes nothing; the
+  # game's own warning ({RENTAL_WARNING_PATTERN}) still renews mid-smelt.
+  #
+  # @return [void]
+  def check_rental
+    match = DRC.bput("read #{room_ref('notice')}", RENTAL_EXPIRE_PATTERN, *RENTAL_NOT_FOUND_PATTERNS).match(RENTAL_EXPIRE_PATTERN)
+    return unless match
+
+    minutes = rental_minutes_left(match[:expire_time])
+    renew_rental if minutes && minutes < RENTAL_RENEW_MINUTES
+  end
+
+  # Minutes until the rental expires.
+  #
+  # @param expire_str [String] the notice's time, e.g. "Thu Dec  3 23:34:47 ET 2026";
+  #   the game gives US Eastern time
+  # @param now [Time]
+  # @return [Integer, nil] nil when the time can't be parsed
+  def rental_minutes_left(expire_str, now = Time.now)
+    expire_time = Time.parse(expire_str.sub(' ET ', " #{eastern_utc_offset(now)} "))
+    ((expire_time - now) / 60).floor
+  rescue ArgumentError
+    DRC.message("*** Could not read the private forge rental time: #{expire_str} ***")
+    nil
+  end
+
+  # US Eastern's UTC offset at +now+: EDT (-0400) from the second Sunday of
+  # March 2am to the first Sunday of November 2am, EST (-0500) otherwise.
+  #
+  # @param now [Time]
+  # @return [String] "-0400" or "-0500"
+  def eastern_utc_offset(now = Time.now)
+    now = now.utc
+    march_day = (8..14).find { |d| Time.utc(now.year, 3, d).sunday? }
+    november_day = (1..7).find { |d| Time.utc(now.year, 11, d).sunday? }
+    dst_start = Time.utc(now.year, 3, march_day, 7)
+    dst_end = Time.utc(now.year, 11, november_day, 6)
+    now >= dst_start && now < dst_end ? '-0400' : '-0500'
+  end
+
+  # MARK NOTICE to extend the private forge rental. A refusal (no coin on
+  # hand, no notice) or no reply is reported; the smelt carries on.
+  #
+  # @return [Boolean] true when the game confirmed the extension
+  def renew_rental
+    Flags.reset('smelt-rental-warning')
+    result = DRC.bput("mark #{room_ref('notice')}", RENTAL_RENEW_SUCCESS_PATTERN, *RENTAL_RENEW_FAILURE_PATTERNS)
+    return true if RENTAL_RENEW_SUCCESS_PATTERN.match?(result)
+
+    reason = if RENTAL_RENEW_NO_COIN_PATTERN.match?(result) || result == "You don't have enough"
+               'not enough coin on hand'
+             elsif result.empty?
+               'no reply'
+             else
+               'no notice here'
+             end
+    DRC.message("*** Could not renew the private forge rental (#{reason}). MARK NOTICE by hand before it runs out. ***")
+    false
   end
 
   # How a command names the room object with +noun+ (the crucible, the
@@ -108,6 +205,7 @@ class Smelt
         item = @rod
       end
       waitrt?
+      renew_rental if Flags['smelt-rental-warning']
       break if Flags['smelt-done']
     end
   end
