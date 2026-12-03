@@ -26,6 +26,12 @@ class CleanLumber
   # The nouns of raw wood, the only wood the saw and drawknife work.
   RAW_NOUNS = %w[stick log branch limb].freeze
 
+  # The reply to a GET that brought a lumber deed: 'You get a deed for some
+  # mistwood lumber from inside your ...' (18 in the logs). A raw wood deed
+  # names its wood with 'a': 'You get a deed for a silverwood branch from
+  # inside your duffel bag.' (Saelia 2026-12-03).
+  LUMBER_DEED_GET = /^You get a deed for some .*\blumber\b/
+
   # The replies to a GET of the wood from the floor that say it worked.
   FLOOR_GET_DONE = /^You (get|pick up)/
 
@@ -76,19 +82,33 @@ class CleanLumber
   # fetched. Looks at the hands before each GET, so nothing is fetched into
   # a busy hand, and gives the last store up to one second to empty them.
   #
+  # A lumber deed is never tapped: its wood is already lumber, which the saw
+  # and drawknife cannot work, and the tap would spend the deed. It goes
+  # back in the source by its id, which puts it in front of the other
+  # deeds, so the next GET asks for the second <type> deed, then the third,
+  # one place further for each lumber deed put back ($ORDINALS).
+  #
   # @param args [OpenStruct] the parsed arguments: type, source and storage
   # @param size [String] the noun to fetch: stick, log, branch, limb or deed
   # @return [Boolean] true when the source has no <type> <size> left; false
   #   when clean-lumber stopped (it has said why), so no later size is tried
   def process_size(args, size)
+    skipped = []
     loop do
       return false unless hands_empty? { |held| "stopped before getting another #{args.type} #{size}: you are still holding #{held}, so there is no hand free for the saw." }
+      return stop(ordinals_used_up(args, size)) if skipped.size >= $ORDINALS.size
 
-      get = "get #{args.type} #{size} from my #{args.source}"
+      get = "get #{"#{$ORDINALS[skipped.size]} " unless skipped.empty?}#{args.type} #{size} from my #{args.source}"
       reply = nil
-      item_id = DRCI.id_into_hand { (reply = DRC.bput(get, 'You get', 'You carefully remove', 'What were you')) != 'What were you' }
+      item_id = DRCI.id_into_hand { (reply = DRC.bput(get, LUMBER_DEED_GET, 'You get', 'You carefully remove', 'What were you')) != 'What were you' }
       return true if reply == 'What were you'
       return stop(nothing_new(get, reply, 'you got it')) unless item_id
+
+      if reply.match?(LUMBER_DEED_GET)
+        return false unless skip_lumber_deed(item_id, args.source, reply, skipped)
+
+        next
+      end
 
       material_id = size == 'deed' ? redeem_deed(item_id, args.source) : item_id
       return false unless material_id && material_in_right_hand?(material_id)
@@ -160,6 +180,41 @@ class CleanLumber
     [GameObj.right_hand, GameObj.left_hand].reject { |obj| obj.name == 'Empty' }
   end
 
+  # Puts a lumber deed just got back in the source bag by its id, untapped,
+  # and adds its id to the skipped ones, so the next GET asks for the next
+  # place. Stops instead when the GET brought back a deed already put back
+  # (the bag did not keep it in front of the others, so the next place may
+  # hold it again), or when the deed would not go back.
+  #
+  # @param deed_id [String] the lumber deed's id, in hand
+  # @param source [String] the source bag word
+  # @param reply [String] the GET's reply, 'You get a deed for some ... lumber'
+  # @param skipped [Array<String>] the ids of the lumber deeds put back so
+  #   far; the deed's id is added to it when it goes back
+  # @return [Boolean] true when the deed is back in the source and the run
+  #   goes on; false when clean-lumber stopped (it has said why)
+  def skip_lumber_deed(deed_id, source, reply, skipped)
+    deed = reply.delete_prefix('You get ')
+    put_back = DRC.bput("put ##{deed_id} in my #{source}", PUT_DONE, 'What were you').match?(PUT_DONE)
+    return stop("#{deed} could not be put back in your #{source}, so it is still in your hands. clean-lumber never taps a lumber deed.") unless put_back
+    return stop("the GET brought back the #{deed.delete_prefix('a ')} it had put back, so clean-lumber cannot tell which deeds it has not tried yet. It is back in your #{source}; no lumber deed was tapped.") if skipped.include?(deed_id)
+
+    skipped << deed_id
+    DRC.message("clean-lumber: left #{deed} in your #{source}: its wood is already lumber, so it stays deeded.")
+    true
+  end
+
+  # The stop message for when every place the game can be asked for by
+  # ordinal held a lumber deed.
+  #
+  # @param args [OpenStruct] the parsed arguments: type and source
+  # @param size [String] the noun asked for
+  # @return [String]
+  def ordinals_used_up(args, size)
+    "the first #{$ORDINALS.size} #{args.type} #{size}s in your #{args.source} are lumber deeds, left deeded, and clean-lumber cannot ask for one further back. " \
+      'Move them to another container, then run clean-lumber again.'
+  end
+
   # The stop message for a command whose new item never showed in the hands.
   #
   # @param command [String] the command sent
@@ -186,7 +241,7 @@ class CleanLumber
     reply = nil
     floor_before = floor_ids
     material_id = DRCI.id_into_hand { (reply = DRC.bput(tap, *TAP_REPLIES)).match?(TAP_PICKED_UP) }
-    return material_id if material_id
+    return raw_wood(material_id) if material_id
 
     case reply
     when TAP_NOT_A_HALL, TAP_NOT_IN_DEPOT
@@ -215,6 +270,21 @@ class CleanLumber
     return stop("the deed was not redeemed: #{line}. It is back in your #{source}.") if DRC.bput("put ##{deed_id} in my #{source}", PUT_DONE, 'What were you').match?(PUT_DONE)
 
     stop("the deed was not redeemed: #{line}. It could not be put back in your #{source}, so it is still in your hands.")
+  end
+
+  # The id of the wood a tap handed over when it is raw wood (RAW_NOUNS),
+  # the only wood the saw and drawknife work. Anything else (lumber from a
+  # lumber deed the GET reply did not give away) is left in hand, and
+  # clean-lumber says so and stops: sawing it would never finish.
+  #
+  # @param material_id [String] the id of the item the tap handed over
+  # @return [String, nil] the id; nil when clean-lumber stopped
+  def raw_wood(material_id)
+    held = [GameObj.right_hand, GameObj.left_hand].find { |obj| obj.id.to_s == material_id }
+    return material_id if held && RAW_NOUNS.include?(held.noun)
+
+    stop("the deed gave you #{held ? held.name : 'something'}, which is not raw wood, so clean-lumber will not saw it. It is in your hands: put it away, then run clean-lumber again.")
+    nil
   end
 
   # The ids of the objects in the room, as GameObj.loot lists them.
