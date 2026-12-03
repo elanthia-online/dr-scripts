@@ -199,6 +199,12 @@ class Smelt
         action = :fuel
         item = adjustable_tongs ? "tongs" : "shovel"
       when 'think pushing that would have any effect'
+        # The tongs (not in shovel form) won't push fuel: try the shovel once.
+        # The shovel getting the same answer would loop here for good.
+        if item == 'shovel'
+          DRC.message('*** The shovel will not push the fuel either. Stopping the smelt; tend the forge by hand. ***')
+          break
+        end
         item = "shovel"
       else
         action = :stir
