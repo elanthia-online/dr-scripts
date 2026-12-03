@@ -385,15 +385,33 @@ RSpec.describe SmeltDeeds do
       smelter.send(:get_deed, deed)
     end
 
-    it 'names what is in the crucible when it stops before the smelt, and forgets it once smelted' do
-      allow(DRC).to receive(:bput).and_return('You put your lump in the crucible.')
-      smelter.send(:put_in_crucible, '55', '#900', 0)
-      smelter.send(:put_in_crucible, '56', '#900', 1)
-      expect { smelter.send(:finish, 'Stopping.') }.to raise_error(SystemExit)
-      expect(displayed_messages).to include(a_string_starting_with('Already in the crucible, not smelted: #55 #56.'))
-      allow(smelter).to receive(:put_away_packet)
-      smelter.send(:smelt_crucible)
-      expect(smelter.instance_variable_get(:@in_crucible)).to be_empty
+    context 'with two pieces in the crucible' do
+      before do
+        allow(DRC).to receive(:bput).and_return('You put your lump in the crucible.')
+        allow(smelter).to receive(:put_away_packet)
+        allow(GameObj).to receive(:left_hand).and_return(empty)
+        smelter.send(:put_in_crucible, '55', '#900', 0)
+        smelter.send(:put_in_crucible, '56', '#900', 1)
+      end
+
+      it 'names them when it stops before the smelt' do
+        expect { smelter.send(:finish, 'Stopping.') }.to raise_error(SystemExit)
+        expect(displayed_messages).to include(a_string_starting_with('Already in the crucible, not smelted: #55 #56.'))
+      end
+
+      it 'still names them when ;smelt returns without an ingot (an early exit)' do
+        allow(GameObj).to receive(:right_hand).and_return(empty)
+        expect { smelter.send(:smelt_crucible) }.to raise_error(SystemExit)
+        expect(displayed_messages).to include('No ingot in hand after smelting. Stopping.',
+                                              a_string_starting_with('Already in the crucible, not smelted: #55 #56.'))
+      end
+
+      it 'forgets them once the new ingot is in hand, and returns it' do
+        ingot = obj.new(id: '70', noun: 'ingot', name: 'damite ingot')
+        allow(GameObj).to receive(:right_hand).and_return(ingot)
+        expect(smelter.send(:smelt_crucible)).to eq(ingot)
+        expect(smelter.instance_variable_get(:@in_crucible)).to be_empty
+      end
     end
 
     it 'never puts a deed into an autolooter: it stows it instead' do
