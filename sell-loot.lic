@@ -1366,11 +1366,20 @@ class SellLoot
     false
   end
 
+  # Every caller puts this pouch on as the worn one, so the ref the next
+  # trader room removes by follows it: its id once worn (a kiosk may have
+  # handed it back under a new one), else nil so the worn list is read again.
   def wear_pouch(pouch)
     id = held_pouch_id(pouch)
     return false unless id
 
-    DRCI.wear_item?("##{id}") || DRCI.put_away_item?("##{id}")
+    if DRCI.wear_item?("##{id}")
+      @worn_pouch_ref = "##{id}"
+      return true
+    end
+
+    @worn_pouch_ref = nil
+    DRCI.put_away_item?("##{id}")
   end
 
   def wear_emptied_pouch(pouch)

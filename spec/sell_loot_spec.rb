@@ -2387,6 +2387,39 @@ RSpec.describe SellLoot do
         expect(messages.last).to include('could not put the dark gem pouch back in sack -- stopping with it in hand')
       end
 
+      it 'removes the pouch by its new id in the next room after a partial sale handed it back under one' do
+        allow(DRCI).to receive(:remove_item?) do |ref|
+          take_into_hand('soft gem pouch', ref.delete('#'))
+          %w[#501 #777].include?(ref)
+        end
+        # Wearing it empties the hand, so the next remove brings it back as new.
+        allow(DRCI).to receive(:wear_item?) do
+          $right_hand = nil
+          $hand_item_ids = {}
+          true
+        end
+        seller = worn_seller
+        kiosk_room(%i[partial dry], handback: '777')
+        expect(seller.sell_worn_pouch(['kiosk'])).to be false
+
+        kiosk_room(%i[empty])
+        expect(seller.sell_worn_pouch(['kiosk'])).to be true
+        expect(DRCI).to have_received(:remove_item?).with('#777')
+        expect(messages).to include(a_string_including('Sold the soft gem pouch to the kiosk'))
+      end
+
+      it 'reads the worn list again in the next room when the pouch went into a container instead of back on' do
+        allow(DRCI).to receive(:wear_item?).and_return(false)
+        seller = worn_seller
+        kiosk_room(%i[dry])
+        expect(seller.sell_worn_pouch(['kiosk'])).to be false
+
+        $worn_items = [OpenStruct.new(name: 'a soft gem pouch', noun: 'pouch', id: '888')]
+        kiosk_room(%i[empty])
+        seller.sell_worn_pouch(['kiosk'])
+        expect(DRCI).to have_received(:remove_item?).with('#888')
+      end
+
       it 'finds the worn pouch by id in the worn list, checks it and removes it by that id' do
         $worn_items = [OpenStruct.new(name: 'a dark gem pouch', noun: 'pouch', id: '501')]
         commands = kiosk_room(%i[empty])
