@@ -46,6 +46,9 @@
   it away!") the next carried packet is used, else a large one is ordered at the
   crafting town's deed shop (base-crafting deeds: room and large_number).
 
+  The crucible: with use_private_forge set, the private forge of the crafting
+  town when it has one (DRCC.go_to_private_forge), else a society crucible.
+
   It stops, saying why, on any reply it does not know. It never trashes
   anything.
 =end
@@ -397,10 +400,16 @@ class SmeltDeeds
     @args[:settings] ? get_settings([@args[:settings]]) : get_settings
   end
 
-  # Goes to an empty society crucible in the crafting town.
+  # Goes to a crucible: the private forge when use_private_forge is set and it
+  # has one, else an empty society crucible.
   # @return [String, nil] the crucible reference for PUT (see crucible_ref)
   def reach_crucible(town)
     ref = nil
+    settings = load_settings
+    if DRCC.respond_to?(:use_private_forge?) && DRCC.use_private_forge?(settings) && DRCC.go_to_private_forge(town, settings)
+      ref = self.class.crucible_ref(Array(GameObj.loot) + Array(GameObj.room_desc), XMLData.room_description)
+      echo 'The private forge has no crucible; using a society crucible.' unless ref
+    end
     unless ref
       DRCC.find_empty_crucible(town)
       ref = self.class.crucible_ref(Array(GameObj.loot) + Array(GameObj.room_desc), XMLData.room_description)
