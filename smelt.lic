@@ -29,13 +29,10 @@ class Smelt
     end
 
     if args.refine
-      command = "pour my flux in crucible"
-      item = "flux"
+      work(:pour, 'flux', adjustable_tongs)
     else
-      command = "stir crucible with my rod"
-      item = @rod
+      work(:stir, @rod, adjustable_tongs)
     end
-    work(command, item, adjustable_tongs)
     DRCC.stow_crafting_item(@rod, @bag, @belt)
   end
 
@@ -46,32 +43,68 @@ class Smelt
     end
   end
 
-  def work(command, item, adjustable_tongs = false)
+  # How a command names the room object with +noun+ (the crucible, the
+  # forge's pile of fuel): "#<id>" when exactly one object the room's links
+  # list (GameObj.loot) has that noun, otherwise the bare noun, so a room
+  # without links or with two crucibles behaves as before. Reads GameObj
+  # only, so it is safe in roundtime.
+  #
+  # @param noun [String]
+  # @return [String] "#<id>" or +noun+
+  def room_ref(noun)
+    matches = (GameObj.loot || []).select { |obj| obj.noun == noun }
+    matches.size == 1 ? "##{matches.first.id}" : noun
+  end
+
+  # How a command names the tool in hand: "#<id>" when +name+ means exactly
+  # one held item (DRCI.held_id), otherwise "my <name>".
+  #
+  # @param name [String] tool name from the settings ("stirring rod", "flux")
+  # @return [String]
+  def held_ref(name)
+    id = DRCI.held_id(name)
+    id ? "##{id}" : "my #{name}"
+  end
+
+  # The command for +action+ with +item+ already in hand. Built after each
+  # swap so the tool's id is the one in hand now.
+  #
+  # @param action [Symbol] :pour, :stir, :turn, :bellows or :fuel
+  # @param item [String] the tool the action uses
+  # @return [String]
+  def command_for(action, item)
+    tool = held_ref(item)
+    case action
+    when :pour then "pour #{tool} in #{room_ref('crucible')}"
+    when :stir then "stir #{room_ref('crucible')} with #{tool}"
+    when :turn then "turn #{room_ref('crucible')} with #{tool}"
+    when :bellows then "push #{tool}"
+    when :fuel then "push #{room_ref('fuel')} with #{tool}"
+    end
+  end
+
+  def work(action, item, adjustable_tongs = false)
     loop do
       swap_tool(item)
-      case DRC.bput(command, 'Pour what', 'You can only mix a crucible', 'clumps of molten metal', 'flickers and is unable to consume', 'needs more fuel', 'needs some more fuel', 'think pushing that would have any effect', 'roundtime')
+      case DRC.bput(command_for(action, item), 'Pour what', 'You can only mix a crucible', 'clumps of molten metal', 'flickers and is unable to consume', 'needs more fuel', 'needs some more fuel', 'think pushing that would have any effect', 'roundtime')
       when 'Pour what'
         DRC.message("Missing Flux")
         break
       when 'You can only mix a crucible'
         break
       when 'clumps of molten metal'
-        command = "turn crucible with my #{@rod}"
+        action = :turn
         item = @rod
       when 'flickers and is unable to consume'
-        command = "push my bellows"
+        action = :bellows
         item = "bellows"
       when 'needs more fuel', 'needs some more fuel'
-        if adjustable_tongs
-          item = "tongs"
-        else
-          item = "shovel"
-        end
-        command = "push fuel with my #{item}"
+        action = :fuel
+        item = adjustable_tongs ? "tongs" : "shovel"
       when 'think pushing that would have any effect'
         item = "shovel"
       else
-        command = "stir crucible with my #{@rod}"
+        action = :stir
         item = @rod
       end
       waitrt?
