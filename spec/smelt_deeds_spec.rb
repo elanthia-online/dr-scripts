@@ -42,6 +42,10 @@ RSpec.describe SmeltDeeds do
     it 'reads roll as a flag, not the material' do
       expect(SmeltDeeds.read_args(%w[haralun roll])).to include(material: 'haralun', roll: true)
     end
+
+    it 'reads pack and alloys as flags, not as the material' do
+      expect(SmeltDeeds.read_args(%w[glaes pack alloys])).to include(material: 'glaes', pack: true, alloys: true)
+    end
   end
 
   describe '.names_material?' do
@@ -326,6 +330,151 @@ RSpec.describe SmeltDeeds do
     end
   end
 
+  describe '.pack_pick' do
+    pile = [{ vol: 150, cuttable: true }, { vol: 60, cuttable: true }, { vol: 5, cuttable: false }]
+
+    it 'takes the largest piece that fits whole' do
+      expect(SmeltDeeds.pack_pick(pile, 210)).to eq([:whole, pile[0]])
+      expect(SmeltDeeds.pack_pick(pile, 60)).to eq([:whole, pile[1]])
+    end
+
+    it 'cuts the largest ingot when nothing fits whole' do
+      expect(SmeltDeeds.pack_pick(pile, 4)).to eq([:cut, pile[0]])
+    end
+
+    it 'never cuts a raw piece, and gives up when nothing can be used' do
+      expect(SmeltDeeds.pack_pick([{ vol: 9, cuttable: false }], 4)).to be_nil
+      expect(SmeltDeeds.pack_pick([], 4)).to be_nil
+    end
+  end
+
+  describe '.alloy?' do
+    it 'sees an alloy by its metal shares, and a pure deed as not one' do
+      expect(SmeltDeeds.alloy?('Volume: 27 | 67.00% Damite, 33.00% Gold')).to be true
+      expect(SmeltDeeds.alloy?('Volume: 210 | This ingot is certified pure by the MAMAS Company.')).to be false
+    end
+  end
+
+  describe '.count_volume' do
+    it 'reads the volume COUNT reports' do
+      expect(SmeltDeeds.count_volume('About 44 volumes of material make up the silversteel ingot.')).to eq(44)
+      expect(SmeltDeeds.count_volume('About 1 volume of material make up the silversteel ingot.')).to eq(1)
+      expect(SmeltDeeds.count_volume('What were you referring to?')).to be_nil
+    end
+  end
+
+  # The pack loop against a simulated forge: taps, cuts, smelts and deeds are
+  # faked with volumes only, to prove every deed is 210 but the last, no volume
+  # is lost, a crucible never holds more than 210 or 22 pieces, and raw pieces
+  # are never cut.
+  describe 'pack mode loop' do
+    def run_pack(smelter, spec)
+      ing_s = Struct.new(:id, :noun, :name, keyword_init: true)
+      deed_s = Struct.new(:id, :name, keyword_init: true)
+      vols = {}
+      raw = {}
+      pieces = spec.each_with_index.map do |(v, cuttable), i|
+        { deed: deed_s.new(id: "d#{i}", name: 'a deed'), vol: v, cuttable: cuttable }
+      end
+      crucible = 0
+      count = 0
+      hand = nil
+      deeded = []
+      smelts = 0
+      seq = 0
+      new_id = -> { "i#{seq += 1}" }
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new, reach_crucible: '#900', cutter_here?: true,
+                                         pack_pieces: pieces)
+      %i[check_tools put_away_packet ensure_phk echo].each { |m| allow(smelter).to receive(m) }
+      allow(smelter).to receive(:pack_to_hand) do |piece|
+        if piece[:deed]
+          id = new_id.call
+          vols[id] = piece[:vol]
+          raw[id] = !piece[:cuttable]
+          hand = id
+        else
+          hand = piece[:id]
+        end
+      end
+      allow(smelter).to receive(:cut_ingot) do |id, vol, need|
+        raise "cut a raw piece ##{id}" if raw[id]
+
+        rest = new_id.call
+        vols[id] = need
+        vols[rest] = vol - need
+        [id, rest, vol - need]
+      end
+      allow(smelter).to receive(:put_in_crucible) do |id, _c, _n|
+        crucible += vols.fetch(id)
+        count += 1
+        hand = nil
+        true
+      end
+      allow(DRCI).to receive(:stow_item?) do
+        hand = nil
+        true
+      end
+      allow(DRC).to receive(:wait_for_script_to_complete).with('smelt') do
+        raise "crucible at #{crucible}" if crucible > 210
+        raise "crucible with #{count} pieces" if count > 22
+
+        smelts += 1
+        hand = new_id.call
+        vols[hand] = crucible
+        crucible = 0
+        count = 0
+      end
+      allow(smelter).to receive(:held_items) { hand ? [ing_s.new(id: hand, noun: 'ingot', name: 'ingot')] : [] }
+      allow(smelter).to receive(:deed_ingot) do
+        deeded << vols.fetch(hand)
+        hand = nil
+      end
+      allow(smelter).to receive(:deed_carry) { |id, _v| deeded << vols.fetch(id) }
+      smelter.send(:smelt_pack, [])
+      [deeded, smelts]
+    end
+
+    let(:smelter) { SmeltDeeds.new(%w[niello pack]) }
+
+    it 'packs niello 163/129/127 + a 5-volume bar into 210, 210, 4 in two smelts, never cutting the bar' do
+      out, smelts = run_pack(smelter, [[163, true], [129, true], [127, true], [5, false]])
+      expect(out).to eq([210, 210, 4])
+      expect(smelts).to eq(2)
+    end
+
+    it 'leaves a full 210 deed alone' do
+      out, = run_pack(smelter, [[210, true], [200, true], [109, true], [89, true], [5, false]])
+      expect(out).to eq([210, 193])
+    end
+
+    it 'packs ingots: all 210 but the last, nothing lost, the fewest deeds' do
+      spec = [188, 178, 146, 112, 103, 94, 81, 77, 48, 47, 45, 45, 15].map { |v| [v, true] }
+      out, smelts = run_pack(smelter, spec)
+      expect(out[0..-2]).to all(eq(210))
+      expect(out.sum).to eq(1179)
+      expect(out.size).to eq(6)
+      expect(smelts).to eq(6)
+    end
+
+    it 'packs only raw pieces (never cut) through short smelts: still 210s plus one remainder' do
+      out, = run_pack(smelter, [[5, false]] * 100)
+      expect(out[0..-2]).to all(eq(210))
+      expect(out.sum).to eq(500)
+      expect(out.size).to eq(3)
+    end
+
+    it 'mixes ingots with tiny raw nuggets' do
+      out, = run_pack(smelter, [[157, true], [145, true], [1, false], [1, false]])
+      expect(out).to eq([210, 94])
+    end
+
+    it 'does nothing for a single deed' do
+      out, smelts = run_pack(smelter, [[88, true]])
+      expect(out).to eq([])
+      expect(smelts).to eq(0)
+    end
+  end
+
   describe 'round handling' do
     let(:smelter) { SmeltDeeds.new(%w[damite]) }
     let(:pack) { item.new(id: 'pack', noun: 'pack', name: 'a pack', relation: 'worn', parent_id: 'player') }
@@ -436,6 +585,59 @@ RSpec.describe SmeltDeeds do
         allow(GameObj).to receive(:right_hand).and_return(empty)
         allow(GameObj).to receive(:left_hand).and_return(empty)
         expect { smelter.send(:tap_deed, deed) }.to raise_error(SystemExit)
+      end
+    end
+
+    context 'when cutting an ingot' do
+      let(:orig) { obj.new(id: '50', noun: 'ingot', name: 'glaes ingot') }
+      let(:offcut) { obj.new(id: '51', noun: 'ingot', name: 'glaes ingot') }
+
+      before do
+        allow(DRCI).to receive(:get_item?).with('#50').and_return(true)
+        allow(DRC).to receive(:bput).with('turn cutter to 44', any_args)
+                                    .and_return('You dial the device to 44 and ready it for cutting.')
+        allow(DRC).to receive(:bput).with('push #50 with cutter', any_args).and_return('You push')
+      end
+
+      def counts(first, second)
+        allow(DRC).to receive(:bput).with('count #50', any_args)
+                                    .and_return("About #{first} volumes of material make up the glaes ingot.")
+        allow(DRC).to receive(:bput).with('count #51', any_args)
+                                    .and_return("About #{second} volumes of material make up the glaes ingot.")
+      end
+
+      it 'returns the piece of the asked volume first, by COUNT, and the offcut with its volume' do
+        allow(GameObj).to receive(:right_hand).and_return(orig)
+        allow(GameObj).to receive(:left_hand).and_return(offcut)
+        counts(44, 7)
+        expect(smelter.send(:cut_ingot, '50', 51, 44)).to eq(['50', '51', 7])
+      end
+
+      it 'trusts the counts over the ids when the new piece is the asked one' do
+        allow(GameObj).to receive(:right_hand).and_return(orig)
+        allow(GameObj).to receive(:left_hand).and_return(offcut)
+        counts(7, 44)
+        expect(smelter.send(:cut_ingot, '50', 51, 44)).to eq(['51', '50', 7])
+      end
+
+      it 'stops when the pieces do not add up to the ingot it cut' do
+        allow(GameObj).to receive(:right_hand).and_return(orig)
+        allow(GameObj).to receive(:left_hand).and_return(offcut)
+        counts(44, 9)
+        expect { smelter.send(:cut_ingot, '50', 51, 44) }.to raise_error(SystemExit)
+      end
+
+      it 'stops when the cut does not leave two ingots in hand' do
+        allow(GameObj).to receive(:right_hand).and_return(orig)
+        allow(GameObj).to receive(:left_hand).and_return(empty)
+        expect { smelter.send(:cut_ingot, '50', 51, 44) }.to raise_error(SystemExit)
+      end
+
+      it 'stops when the cutter will not turn' do
+        allow(GameObj).to receive(:right_hand).and_return(orig)
+        allow(GameObj).to receive(:left_hand).and_return(empty)
+        allow(DRC).to receive(:bput).with('turn cutter to 44', any_args).and_return('What were you referring to?')
+        expect { smelter.send(:cut_ingot, '50', 51, 44) }.to raise_error(SystemExit)
       end
     end
   end
