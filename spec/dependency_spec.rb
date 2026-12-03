@@ -230,12 +230,16 @@ end
 
 RSpec.describe 'Dependency Structure' do
   describe 'version' do
-    it 'declares version 4.2.4' do
-      expect(DEP_SOURCE).to include("$DEPENDENCY_VERSION = '4.2.4'")
+    it 'declares version 4.2.5' do
+      expect(DEP_SOURCE).to include("$DEPENDENCY_VERSION = '4.2.5'")
     end
 
-    it 'requires minimum lich version 5.3.0' do
-      expect(DEP_SOURCE).to include("$MIN_LICH_VERSION = '5.23.0'")
+    it 'requires minimum lich version 5.25.1' do
+      expect(DEP_SOURCE).to include("$MIN_LICH_VERSION = '5.25.1'")
+    end
+
+    it 'leaves the ruby version check to core lich (REQUIRED_RUBY / RECOMMENDED_RUBY)' do
+      expect(DEP_SOURCE).not_to include('RUBY_VERSION')
     end
   end
 

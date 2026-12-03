@@ -539,6 +539,12 @@ module Harness
     def self.loot
       $room_loot
     end
+
+    # @return [Array<OpenStruct>] the objects named in the room description
+    #   (lich-5 GameObj.room_desc). Specs set $room_desc; reset_data empties it.
+    def self.room_desc
+      $room_desc
+    end
   end
 
   class Flags
@@ -794,6 +800,7 @@ module Harness
     @@_name = nil
     @@_room_count = 0
     @@_roundtime_end = 0
+    @@_room_description = nil
 
     def self._reset
       @@_room_title = nil
@@ -803,6 +810,16 @@ module Harness
       @@_name = nil
       @@_room_count = 0
       @@_roundtime_end = 0
+      @@_room_description = nil
+    end
+
+    # The room description text (lich-5 XMLData.room_description). Defaults to nil.
+    def self.room_description
+      @@_room_description
+    end
+
+    def self.room_description=(val)
+      @@_room_description = val
     end
 
     # When the last roundtime the game set ends (lich-5 xmlparser.rb sets it
@@ -1082,6 +1099,7 @@ module Harness
     $worn_items = []
     $containers = {}
     $room_loot = []
+    $room_desc = []
 
     Flags._reset
     DRSpells._reset
@@ -1551,6 +1569,81 @@ module Harness
       def count_item_parts(*_args); 0; end
       def count_all_boxes(*_args); 0; end
       def count_lockpick_container(*_args); 0; end
+
+      # The ids of the items in hand, right hand first, as lich-5's
+      # DRCI.held_ids (5.24.0+) reads them from the GameObj hands: an empty
+      # hand (nil id) is skipped.
+      #
+      # @return [Array<String>]
+      def held_ids
+        [GameObj.right_hand, GameObj.left_hand].filter_map { |obj| obj.id&.to_s }.reject(&:empty?).uniq
+      end
+
+      # lich-5's DRCI.held_id (5.24.0+): the id of the one held item whose
+      # noun is the name's last word. The real rule also checks the name's
+      # other words.
+      #
+      # @param name [String, nil] the name; nil for any held item
+      # @return [String, nil] the id; nil for no match or two matches
+      def held_id(name = nil, except: [])
+        skip = Array(except).map { |id| id.to_s.delete_prefix('#') }
+        ids = [GameObj.right_hand, GameObj.left_hand].filter_map do |obj|
+          id = obj.id&.to_s
+          next if id.nil? || id.empty? || skip.include?(id)
+          next if name && !obj.noun.to_s.casecmp?(name.to_s.split.last.to_s)
+
+          id
+        end.uniq
+        ids.size == 1 ? ids.first : nil
+      end
+
+      # lich-5's DRCI.worn_ref (5.24.0+): "#<id>" when exactly one worn item
+      # (GameObj.inv) has the name's words as whole words of its name, in
+      # order and side by side, one of them its noun; else "my <name>".
+      #
+      # @param name [String, nil] the container name
+      # @return [String, nil]
+      def worn_ref(name)
+        return nil if name.nil?
+
+        name = name.to_s.strip
+        return name if name =~ /\A(my |#)/i
+
+        words = name.downcase.split
+        matches = Array(GameObj.inv).select do |obj|
+          item_words = obj.name.to_s.downcase.split
+          words.include?(obj.noun.to_s.downcase) &&
+            (0..(item_words.size - words.size)).any? { |i| item_words[i, words.size] == words }
+        end
+        matches.size == 1 ? "##{matches.first.id}" : "my #{name}"
+      end
+
+      # lich-5's DRCI.id_into_hand (5.24.0+): runs the block, then gives the
+      # id of the one item in hand that was not held before it. Looks once:
+      # the harness hands change as the block runs, so there is nothing to
+      # wait for (a spec models a late hand update by not changing the hands).
+      # name: matches the new item's noun to the name's last word only; the
+      # real rule also checks the name's other words.
+      #
+      # @param name [String, nil] the new item must match it; nil for any
+      # @param except [String, Array<String>] ids never returned
+      # @param timeout [Numeric] accepted for the real signature; unused
+      # @return [String, nil] the new id; nil when the block was falsy, nothing
+      #   new arrived, or two new items did
+      def id_into_hand(name: nil, except: [], timeout: 1)
+        raise ArgumentError, 'DRCI.id_into_hand needs a block' unless block_given?
+
+        _ = timeout
+        skip = held_ids + Array(except).map { |id| id.to_s.delete_prefix('#') }
+        return nil unless yield
+
+        found = [GameObj.right_hand, GameObj.left_hand].select do |obj|
+          id = obj.id&.to_s
+          id && !id.empty? && !skip.include?(id) && (name.nil? || obj.noun.to_s.casecmp?(name.to_s.split.last.to_s))
+        end
+        ids = found.map { |obj| obj.id.to_s }.uniq
+        ids.size == 1 ? ids.first : nil
+      end
     end
   end
 
@@ -1561,11 +1654,41 @@ module Harness
     PRIVATE_FORGE_ENTRY_SUCCESS = ['You head through', 'You walk', 'You go', 'Obvious exits'].freeze
     PRIVATE_FORGE_ENTRY_BLOCKED = ["You don't have enough", 'The sentry blocks', 'cannot enter', 'You need to pay'].freeze
 
+    # Stand-in for lich-5's DRCC::ItemIdMemo (common-crafting.rb:106-210):
+    # the ids of crafting items DRCC moved, shared by every DRCC caller.
+    # Only the public calls scripts make are here, and they keep nothing; a
+    # spec spies on them (allow / have_received), or hides the constant
+    # (hide_const) for a lich-5 without the memo.
+    class ItemIdMemo
+      def forget(_id); end
+      def dead?(_id); false; end
+    end
+
+    # lich-5's one shared memo (common-crafting.rb:213).
+    CRAFTING_ITEM_IDS = ItemIdMemo.new
+
+    # Stand-in for lich-5's DRCC::StudyInstructionsResult (v5.25.1
+    # common-crafting.rb:1417-1427), what DRCC.study_instructions answers:
+    # the same members and predicates. Keep in sync with lich-5. There is no
+    # study_instructions double here: a spec stubs it, or ReplayCommons
+    # routes it, because a script that checks DRCC.respond_to? for it (enchant
+    # before its local copy was dropped) must not see one on every spec.
+    StudyInstructionsResult = Data.define(:studied, :uses_left, :discarded) do
+      def studied?
+        studied
+      end
+
+      def discarded?
+        discarded
+      end
+    end
+
     class << self
       def check_for_existing_sigil?(*_args); true; end
       def get_adjust_tongs?(*_args); true; end
       def stow_crafting_item(*_args); true; end
       def get_crafting_item(*_args); true; end
+
       def logbook_item(*_args); end
       def crafting_cost(*_args); 0; end
       def order_enchant(*_args); end
@@ -1779,10 +1902,13 @@ module Harness
 
     # lich-5's Lich::Common::Inventory read model (lib/common/inventory.rb).
     # refresh answers nil, as it does when the extended feed is absent; a
-    # spec that needs a snapshot stubs it.
+    # spec that needs a snapshot stubs it. feed_available? and current
+    # answer as with no feed seen (false, no snapshot).
     module Common
       module Inventory
         def self.refresh(*_args); end
+        def self.feed_available?; false; end
+        def self.current; end
       end
 
       # lich-5's user-regex timeout (lib/common/user_defs.rb), present from
@@ -1809,6 +1935,35 @@ module Harness
           "Survival" => ["Evasion", "Athletics", "Perception", "Stealth", "Locksmithing", "Thievery", "First Aid", "Outdoorsmanship", "Skinning", "Instinct", "Backstab", "Thanatology"].freeze
         }.freeze
       }.freeze unless const_defined?(:DR_SKILLS_DATA)
+
+      # Fake lich-5 SlackBot (lib/dragonrealms/commons/slackbot.rb), with no
+      # network or lnet dependency. Every instance is kept in .instances and
+      # records its direct_message calls in #dm_calls; .next_initialized sets
+      # what #initialized? returns for the next instance built.
+      class SlackBot
+        class << self
+          attr_accessor :next_initialized
+          attr_reader :instances
+        end
+        @instances = []
+
+        attr_reader :dm_calls
+
+        def initialize
+          @initialized = self.class.next_initialized
+          @dm_calls = []
+          self.class.instances << self
+        end
+
+        def initialized?
+          @initialized
+        end
+
+        def direct_message(username, message)
+          @dm_calls << [username, message]
+          { 'ok' => true }
+        end
+      end
 
       # Stand-in for lich-5's CreatureInstance (lib/dragonrealms/creature.rb)
       # for roster entries a script calls #matches? or #crtr_flag?(:dead) on.
