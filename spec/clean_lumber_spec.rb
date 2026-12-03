@@ -1024,6 +1024,67 @@ RSpec.describe CleanLumber do
     end
   end
 
+  describe "Saelia's 17-deed run, replayed (R-07, R-16)" do
+    # The duffel bag held 5 branch, 8 log and 4 limb silverwood deeds
+    # (LOOK at 13:44:59), taken in this order from 13:45:11 to 14:03:33.
+    let(:order) { %w[branch log limb log limb log log log branch log branch branch limb branch log limb log] }
+
+    before do
+      order.each_with_index { |noun, i| containers['rucksack'] << deed(noun, id: (6_200_101 + (2 * i)).to_s) }
+      next_lumber_ids.replace((1..17).map { |i| (6_300_000 + i).to_s })
+      next_stack_ids.replace((1..16).map { |i| (6_400_000 + i).to_s })
+    end
+
+    it 'cleans all 17 into one stack in the storage container and leaves the source empty' do
+      run_clean_lumber
+
+      expect(sent.grep(/\Atap/).size).to eq(17)
+      expect(containers['rucksack']).to be_empty
+      expect(containers['duffel.bag'].map { |item| item[:id] }).to eq(['6400016'])
+      expect(hands.values.compact).to be_empty
+      expect(messages.last).to eq('clean-lumber: done. Cleaned 17 pieces of silverwood into lumber, in your duffel.bag.')
+      expect(problems).to be_empty
+    end
+
+    it 'gets deeds only from the source and puts lumber only in the storage container' do
+      run_clean_lumber
+
+      expect(sent.grep(/deed from/)).to all(end_with('from my rucksack'))
+      expect(sent.grep(/\Aput #/)).to all(end_with('in my duffel.bag'))
+      expect(sent.grep(/\Aget #\d+ from|lumber from/)).to all(end_with('from my duffel.bag'))
+    end
+
+    it 'builds each combine on the stack the last one made' do
+      run_clean_lumber
+
+      combines = sent.grep(/\Acombine/)
+      expect(combines.size).to eq(16)
+      expect(combines.first).to eq('combine #6300002 with #6300001')
+      expect(combines.last).to eq('combine #6300017 with #6400015')
+    end
+  end
+
+  describe 'which belt holds the tools (#1420, R-16)' do
+    before { containers['rucksack'] << deed('branch', id: '6129901') }
+
+    it 'uses the shaping belt when one is set' do
+      shaping = { 'name' => 'toolbelt', 'items' => ['drawknife'] }
+      $test_settings.shaping_belt = shaping
+
+      run_clean_lumber
+
+      expect(DRCC).to have_received(:get_crafting_item).with('drawknife', 'duffel bag', %w[saw], shaping, true)
+      expect(DRCC).to have_received(:stow_crafting_item).with('drawknife', 'duffel bag', shaping)
+    end
+
+    it 'falls back to the engineering belt when no shaping belt is set' do
+      run_clean_lumber
+
+      expect(DRCC).to have_received(:get_crafting_item).with('drawknife', 'duffel bag', %w[saw], $test_settings.engineering_belt, true)
+      expect(DRCC).to have_received(:stow_crafting_item).with('saw', 'duffel bag', $test_settings.engineering_belt)
+    end
+  end
+
   describe 'waiting on the hands, not the clock (R-17)' do
     it 'sends the next command straight after the tap and after the swap, with no fixed pause' do
       containers['rucksack'] << deed('branch', id: '6129901') << deed('log', id: '6129903')
