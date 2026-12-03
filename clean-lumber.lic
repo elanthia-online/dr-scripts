@@ -75,7 +75,8 @@ class CleanLumber
   # GET of wood), or no such item is left ('What were you referring to?').
   # Anchored, so another player's speech or whisper never matches.
   GET_NONE_LEFT = /^(What were you|I could not find)/
-  GET_REPLIES = [/^You get/, /^You carefully remove/, GET_NONE_LEFT].freeze
+  GET_DONE = /^You (get|carefully remove)/
+  GET_REPLIES = [GET_DONE, GET_NONE_LEFT].freeze
 
   # The reply to CUT that ends the sawing: 'Finally you complete sawing
   # through the branch, sending the jagged stub tumbling away.' (Saelia
@@ -159,7 +160,7 @@ class CleanLumber
       return false unless hands_empty? { |held| "stopped before getting another #{args.type} #{size}: you are still holding #{held}, so there is no hand free for the saw." }
       return stop(ordinals_used_up(args, size)) if skipped.size >= $ORDINALS.size
 
-      get = "get #{"#{$ORDINALS[skipped.size]} " unless skipped.empty?}#{args.type} #{size} from #{@source_ref}"
+      get = get_command(args, size, skipped)
       reply = nil
       item_id = DRCI.id_into_hand { !(reply = DRC.bput(get, LUMBER_DEED_GET, *GET_REPLIES)).match?(GET_NONE_LEFT) }
       return true if reply.match?(GET_NONE_LEFT)
@@ -171,21 +172,68 @@ class CleanLumber
         next
       end
 
-      material_id = size == 'deed' ? redeem_deed(item_id, args.source) : item_id
-      return false unless material_id && material_in_right_hand?(material_id)
-
-      wood = GameObj.right_hand.name
-
-      return false unless work_wood(material_id, 'saw', 'cut', CUT_DONE) && work_wood(material_id, 'drawknife', 'scrape', SCRAPE_DONE)
-
-      return false unless store_lumber(args.type)
-
-      @cleaned += 1
-      DRC.message("clean-lumber: cleaned the #{wood} into lumber (#{@cleaned} so far).")
+      return false unless clean_piece(item_id, size, args)
     end
   end
 
   private
+
+  # The GET for the next <type> <size> in the source: the first, or, once
+  # lumber deeds have been put back in front, the one just past them.
+  #
+  # @param args [OpenStruct] the parsed arguments: type and source
+  # @param size [String] the noun to fetch
+  # @param skipped [Array<String>] the ids of the lumber deeds put back
+  # @return [String] e.g. 'get second silverwood deed from my rucksack'
+  def get_command(args, size, skipped)
+    "get #{"#{$ORDINALS[skipped.size]} " unless skipped.empty?}#{args.type} #{size} from #{@source_ref}"
+  end
+
+  # Works one item just got into lumber and stores it: a deed is tapped for
+  # its wood first, then the wood is sawn and scraped by its id and added
+  # to the stack.
+  #
+  # @param item_id [String] the id of the deed or raw wood in hand
+  # @param size [String] the noun it was fetched by
+  # @param args [OpenStruct] the parsed arguments: type, source and storage
+  # @return [Boolean] true when the lumber is stored; false when
+  #   clean-lumber stopped (it has said why)
+  def clean_piece(item_id, size, args)
+    material_id = size == 'deed' ? redeem_deed(item_id, args.source) : item_id
+    return false unless material_id && material_in_right_hand?(material_id)
+
+    wood = GameObj.right_hand.name
+    return false unless work_wood(material_id, 'saw', 'cut', CUT_DONE) && work_wood(material_id, 'drawknife', 'scrape', SCRAPE_DONE)
+    return false unless store_lumber(args.type)
+
+    @cleaned += 1
+    DRC.message("clean-lumber: cleaned the #{wood} into lumber (#{@cleaned} so far).")
+    true
+  end
+
+  # The held item with this id, as GameObj shows it.
+  #
+  # @param id [String] the item's id
+  # @return [GameObj, nil] nil when neither hand holds it
+  def held_obj(id)
+    [GameObj.right_hand, GameObj.left_hand].find { |obj| obj.id.to_s == id }
+  end
+
+  # A game reply as stop messages quote it in brackets.
+  #
+  # @param reply [String] what DRC.bput gave back ('' when nothing matched)
+  # @return [String] the reply, or 'no reply'
+  def reply_text(reply)
+    reply.empty? ? 'no reply' : reply
+  end
+
+  # A game reply as stop messages quote it after the command.
+  #
+  # @param reply [String] what DRC.bput gave back ('' when nothing matched)
+  # @return [String] "got '<reply>'", or 'got no reply'
+  def got(reply)
+    reply.empty? ? 'got no reply' : "got '#{reply}'"
+  end
 
   # Whether both hands are empty. A busy hand is looked at again every
   # HAND_LOOK_INTERVAL for up to one second before clean-lumber gives up,
@@ -319,7 +367,7 @@ class CleanLumber
   # @param material_id [String] the id of the item the tap handed over
   # @return [String, nil] the id; nil when clean-lumber stopped
   def raw_wood(material_id)
-    held = [GameObj.right_hand, GameObj.left_hand].find { |obj| obj.id.to_s == material_id }
+    held = held_obj(material_id)
     return material_id if held && RAW_NOUNS.include?(held.noun)
 
     stop("the deed gave you #{held ? held.name : 'something'}, which is not raw wood, so clean-lumber will not saw it. It is in your hands: put it away, then run clean-lumber again.")
@@ -364,7 +412,7 @@ class CleanLumber
     material_id = DRCI.id_into_hand { (reply = DRC.bput(get, *FLOOR_GET_REPLIES)).match?(FLOOR_GET_DONE) }
     return material_id if material_id
 
-    stop("#{line}, and '#{get}' did not pick it up (#{reply.empty? ? 'no reply' : reply}): pick it up and put it away, then run clean-lumber again.")
+    stop("#{line}, and '#{get}' did not pick it up (#{reply_text(reply)}): pick it up and put it away, then run clean-lumber again.")
     nil
   end
 
@@ -387,7 +435,7 @@ class CleanLumber
 
       sleep HAND_LOOK_INTERVAL
     end
-    held = [GameObj.right_hand, GameObj.left_hand].find { |obj| obj.id.to_s == material_id }
+    held = held_obj(material_id)
     stop("the swap did not move the #{held ? held.name : 'wood'} to your right hand.")
   end
 
@@ -432,7 +480,7 @@ class CleanLumber
       return put_stack(lumber_id)
     end
 
-    stop("'combine ##{lumber_id} with ##{stack_id}' #{reply.empty? ? 'got no reply' : "got '#{reply}'"}: both stacks are in your hands. Put them away, then run clean-lumber again.")
+    stop("'combine ##{lumber_id} with ##{stack_id}' #{got(reply)}: both stacks are in your hands. Put them away, then run clean-lumber again.")
   end
 
   # Gets the stack being built from the storage container: by its id once
@@ -442,10 +490,10 @@ class CleanLumber
   # @return [String, nil] the stack's id in hand; nil when there is none yet
   def get_stack(type)
     if @stack_id
-      stack_id = DRCI.id_into_hand { DRC.bput("get ##{@stack_id} from #{@storage_ref}", *GET_REPLIES).match?(/^You (get|carefully remove)/) }
+      stack_id = DRCI.id_into_hand { DRC.bput("get ##{@stack_id} from #{@storage_ref}", *GET_REPLIES).match?(GET_DONE) }
       return stack_id if stack_id
     end
-    DRCI.id_into_hand(name: 'lumber') { DRC.bput("get #{type} lumber from #{@storage_ref}", *GET_REPLIES).match?(/^You (get|carefully remove)/) }
+    DRCI.id_into_hand(name: 'lumber') { DRC.bput("get #{type} lumber from #{@storage_ref}", *GET_REPLIES).match?(GET_DONE) }
   end
 
   # Puts the stack being built in the storage container by id, and
@@ -470,7 +518,7 @@ class CleanLumber
     reply = DRC.bput("put ##{item_id} in #{@storage_ref}", *PUT_REPLIES)
     return true if reply.match?(PUT_DONE)
 
-    stop("could not put #{what} in your #{@storage} (#{reply.empty? ? 'no reply' : reply}). It is still in your hands, and the remaining deeds are untouched.")
+    stop("could not put #{what} in your #{@storage} (#{reply_text(reply)}). It is still in your hands, and the remaining deeds are untouched.")
   end
 
   # Gets the tool, cuts or scrapes the wood in hand by its id until the
@@ -499,7 +547,7 @@ class CleanLumber
       end
       unless reply.match?(WORK_STEP)
         DRCC.stow_crafting_item(tool, @bag, @belt)
-        return stop("'#{command}' #{reply.empty? ? 'got no reply' : "got '#{reply}'"}, so clean-lumber stopped; the wood is still in your hands.")
+        return stop("'#{command}' #{got(reply)}, so clean-lumber stopped; the wood is still in your hands.")
       end
 
       waitrt?
