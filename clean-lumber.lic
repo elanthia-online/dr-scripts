@@ -46,6 +46,26 @@ class CleanLumber
   # The reply to a PUT that worked ('You put your deed in your duffel bag.').
   PUT_DONE = /^You put your/
 
+  # The replies to a PUT: it worked, or one of the refusals lich-5's DRCI
+  # PUT_AWAY_ITEM_FAILURE_PATTERNS lists for a missing or full container.
+  PUT_REPLIES = [PUT_DONE, /^What were you referring to/, /^I could not find what you were referring to/,
+                 /^There isn't any more room in/, /^There's no room/, /^(The|That).* too heavy to go in there/,
+                 /^You can't put that.*there/, /no matter how you arrange it/].freeze
+
+  # The reply to COMBINE that worked: 'You combine the stacks of lumber
+  # together.' (Saelia 2026-12-03).
+  COMBINE_DONE = /^You combine the stacks/
+
+  # The reply to COMBINE when the stack would pass 75 pieces (Fidon
+  # 2026-12-03): 'The resulting stack of lumber would be too large and
+  # unwieldy.  Perhaps you could break them apart and combine smaller
+  # portions until they reach a maximum thickness of 75 pieces.'
+  COMBINE_TOO_BIG = /^The resulting stack of lumber would be too large/
+
+  # The other COMBINE reply seen: 'You must be holding both substances to
+  # combine them.' (Saelia 2026-12-03).
+  COMBINE_REPLIES = [COMBINE_DONE, COMBINE_TOO_BIG, /^You must be holding both/].freeze
+
   # The replies to a GET from the source bag: the item came ('You get a deed
   # for a silverwood branch from inside your duffel bag.', Saelia
   # 2026-12-03; 'You carefully remove', the reply carve.lic waits for on a
@@ -100,6 +120,10 @@ class CleanLumber
     @bag = settings.crafting_container
     @bag_items = settings.crafting_items_in_container
     @belt = settings.shaping_belt || settings.engineering_belt # lumber prep for shaping; shaping_belt falls back to engineering_belt (#1420)
+    @source_ref = container_ref(args.source)
+    @storage_ref = container_ref(args.storage)
+    @storage = args.storage
+    @stack_id = nil
 
     return unless hands_empty? { |held| "empty your hands first: you are holding #{held}. Nothing was moved." }
 
@@ -128,7 +152,7 @@ class CleanLumber
       return false unless hands_empty? { |held| "stopped before getting another #{args.type} #{size}: you are still holding #{held}, so there is no hand free for the saw." }
       return stop(ordinals_used_up(args, size)) if skipped.size >= $ORDINALS.size
 
-      get = "get #{"#{$ORDINALS[skipped.size]} " unless skipped.empty?}#{args.type} #{size} from my #{args.source}"
+      get = "get #{"#{$ORDINALS[skipped.size]} " unless skipped.empty?}#{args.type} #{size} from #{@source_ref}"
       reply = nil
       item_id = DRCI.id_into_hand { !(reply = DRC.bput(get, LUMBER_DEED_GET, *GET_REPLIES)).match?(GET_NONE_LEFT) }
       return true if reply.match?(GET_NONE_LEFT)
@@ -145,24 +169,16 @@ class CleanLumber
 
       return false unless work_wood(material_id, 'saw', 'cut', CUT_DONE) && work_wood(material_id, 'drawknife', 'scrape', SCRAPE_DONE)
 
-      fput("get #{args.type} lumber from my #{args.storage}")
-      fput('combine')
-
-      if args.storage
-        fput("put my lumber in my #{args.storage}")
-      else
-        fput('stow lumber')
-      end
+      return false unless store_lumber(args.type)
     end
   end
 
   private
 
   # Whether both hands are empty. A busy hand is looked at again every
-  # HAND_LOOK_INTERVAL for up to one second before clean-lumber gives up:
-  # fput returns on the first game line, which can be a late reply or a room
-  # line, so the hand update of the lumber PUT just sent can still be on its
-  # way. When a hand still holds anything, says why clean-lumber stops, with
+  # HAND_LOOK_INTERVAL for up to one second before clean-lumber gives up,
+  # as the hand update of the lumber PUT just sent can land after its reply
+  # line. When a hand still holds anything, says why clean-lumber stops, with
   # the block's text, and stops: clean-lumber never moves an item it did not
   # fetch, and a busy hand leaves no room for the saw, so a tapped deed would
   # be wasted.
@@ -205,7 +221,7 @@ class CleanLumber
   #   goes on; false when clean-lumber stopped (it has said why)
   def skip_lumber_deed(deed_id, source, reply, skipped)
     deed = reply.delete_prefix('You get ')
-    put_back = DRC.bput("put ##{deed_id} in my #{source}", PUT_DONE, 'What were you').match?(PUT_DONE)
+    put_back = DRC.bput("put ##{deed_id} in #{@source_ref}", *PUT_REPLIES).match?(PUT_DONE)
     return stop("#{deed} could not be put back in your #{source}, so it is still in your hands. clean-lumber never taps a lumber deed.") unless put_back
     return stop("the GET brought back the #{deed.delete_prefix('a ')} it had put back, so clean-lumber cannot tell which deeds it has not tried yet. It is back in your #{source}; no lumber deed was tapped.") if skipped.include?(deed_id)
 
@@ -277,7 +293,7 @@ class CleanLumber
   # @return [false]
   def refused(deed_id, source, line)
     return stop("the deed was not redeemed: #{line}. The deed is no longer in your hands.") unless DRCI.held_ids.include?(deed_id)
-    return stop("the deed was not redeemed: #{line}. It is back in your #{source}.") if DRC.bput("put ##{deed_id} in my #{source}", PUT_DONE, 'What were you').match?(PUT_DONE)
+    return stop("the deed was not redeemed: #{line}. It is back in your #{source}.") if DRC.bput("put ##{deed_id} in #{@source_ref}", *PUT_REPLIES).match?(PUT_DONE)
 
     stop("the deed was not redeemed: #{line}. It could not be put back in your #{source}, so it is still in your hands.")
   end
@@ -360,6 +376,88 @@ class CleanLumber
     end
     held = [GameObj.right_hand, GameObj.left_hand].find { |obj| obj.id.to_s == material_id }
     stop("the swap did not move the #{held ? held.name : 'wood'} to your right hand.")
+  end
+
+  # The reference for a container word in commands: the worn container's
+  # "#<id>" when exactly one worn item matches it (dots read as spaces, so
+  # 'duffel.bag' finds the duffel bag), else "my <word>" as typed, which
+  # also reaches a container inside another one.
+  #
+  # @param word [String] the container word as typed, e.g. 'duffel.bag'
+  # @return [String] "#<id>" or "my <word>"
+  def container_ref(word)
+    ref = DRCI.worn_ref(word.tr('.', ' '))
+    ref.to_s.start_with?('#') ? ref : "my #{word}"
+  end
+
+  # Adds the lumber just made to the stack in the storage container, by id,
+  # and puts the stack back. The first time, the stack is got by name (any
+  # <type> lumber already there); after that by the id clean-lumber put it
+  # away with, so it is always the same stack. When the stack is full (75
+  # pieces), the full stack goes back and the new lumber starts the next one.
+  # Stops when the lumber can't be stored, so no deed is redeemed into a busy
+  # hand.
+  #
+  # @param type [String] the wood type, e.g. 'silverwood'
+  # @return [Boolean] true when both hands are empty again; false when
+  #   clean-lumber stopped (it has said why)
+  def store_lumber(type)
+    lumber_id = DRCI.held_id('lumber')
+    return stop('the drawknife finished, but no lumber showed in your hands.') unless lumber_id
+
+    stack_id = get_stack(type)
+    return put_stack(lumber_id) unless stack_id
+
+    reply = nil
+    combined_id = DRCI.id_into_hand(name: 'lumber') { (reply = DRC.bput("combine ##{lumber_id} with ##{stack_id}", *COMBINE_REPLIES)).match?(COMBINE_DONE) }
+    return put_stack(combined_id) if combined_id
+
+    if reply.match?(COMBINE_TOO_BIG)
+      return false unless put_away(stack_id, 'the full stack of lumber')
+
+      DRC.message("clean-lumber: the stack of lumber in your #{@storage} can't take this lumber without passing 75 pieces; starting a new one.")
+      return put_stack(lumber_id)
+    end
+
+    stop("'combine ##{lumber_id} with ##{stack_id}' #{reply.empty? ? 'got no reply' : "got '#{reply}'"}: both stacks are in your hands. Put them away, then run clean-lumber again.")
+  end
+
+  # Gets the stack being built from the storage container: by its id once
+  # clean-lumber has stored it, else (or when it is gone) by name.
+  #
+  # @param type [String] the wood type
+  # @return [String, nil] the stack's id in hand; nil when there is none yet
+  def get_stack(type)
+    if @stack_id
+      stack_id = DRCI.id_into_hand { DRC.bput("get ##{@stack_id} from #{@storage_ref}", *GET_REPLIES).match?(/^You (get|carefully remove)/) }
+      return stack_id if stack_id
+    end
+    DRCI.id_into_hand(name: 'lumber') { DRC.bput("get #{type} lumber from #{@storage_ref}", *GET_REPLIES).match?(/^You (get|carefully remove)/) }
+  end
+
+  # Puts the stack being built in the storage container by id, and
+  # remembers its id for the next GET.
+  #
+  # @param stack_id [String] the stack's id, in hand
+  # @return [Boolean] true when it went in; false when clean-lumber stopped
+  def put_stack(stack_id)
+    return false unless put_away(stack_id, 'the lumber')
+
+    @stack_id = stack_id
+    true
+  end
+
+  # Puts an item in hand in the storage container by id. Stops, with the
+  # item in hand and the remaining deeds untouched, when the game refuses.
+  #
+  # @param item_id [String] the item's id
+  # @param what [String] what to call it in the message
+  # @return [Boolean] true when it went in; false when clean-lumber stopped
+  def put_away(item_id, what)
+    reply = DRC.bput("put ##{item_id} in #{@storage_ref}", *PUT_REPLIES)
+    return true if reply.match?(PUT_DONE)
+
+    stop("could not put #{what} in your #{@storage} (#{reply.empty? ? 'no reply' : reply}). It is still in your hands, and the remaining deeds are untouched.")
   end
 
   # Gets the tool, cuts or scrapes the wood in hand by its id until the
