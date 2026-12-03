@@ -4,6 +4,10 @@
 # (DRCC, DRCI, DRCT, DRCM, DRCA and DRC.wait_for_script_to_complete), for
 # replays driven by a ReplayGame. No lich-5 code is copied.
 #
+# DRCC.study_instructions is the one exception to "API-level": it sends the
+# helper's study commands through the game, so a replay answers them from
+# log lines (see {#study_instructions}).
+#
 # "API-level" means the model does not send the commands the real helpers
 # send. It answers each call from a model of the character's things:
 # - the hands are the harness's $left_hand / $right_hand (what DRC.left_hand
@@ -151,6 +155,36 @@ class ReplayCommons
   # common-crafting.rb:521).
   STOP_MESSAGE = 'DRCC: Cannot continue crafting without required item. Stopping script.'
 
+  # The game's lines DRCC.study_instructions reads, as lich-5 v5.25.1 matches
+  # them (common-crafting.rb:234-291): the prompt for another study, with
+  # the uses left before it ("[These instructions have only 5 uses
+  # remaining.  Study them again to proceed.]", no quote before it); the
+  # study's own line; no instructions; not holding them; and the toss after
+  # the last use, which comes after the study's Roundtime.
+  STUDY_AGAIN = /^[^"]*?(?:These instructions have only (?<uses>\d+) uses? remaining\.\s+)?Study them again/
+  STUDY_SUCCESS = /^You scan the .+ instructions with a glance and /
+  STUDY_NOT_FOUND = /^What were you referring to/
+  STUDY_NOT_HOLDING = /^(?:But you're not holding|You must be holding the instructions)/
+  STUDY_DISCARDED = /^(?:<[^>]*>|\s)*The instructions have grown so smudged and faded from use that you can no longer make them out/
+
+  # The Flag DRCC.study_instructions holds for one call (v5.25.1 :279).
+  STUDY_DISCARDED_FLAG = 'drcc-study-instructions-discarded'
+
+  # The game's count on the prompt before the study that uses the last use.
+  STUDY_LAST_USE = 1
+
+  # Most studies one call sends.
+  STUDY_MAX_STUDIES = 3
+
+  # The helper's bold line for each study that did not complete (v5.25.1
+  # common-crafting.rb:1546-1553).
+  STUDY_FAILURES = {
+    again: 'DRCC: Still told to study %<name>s again after %<max>s studies.',
+    not_found: 'DRCC: Could not find %<name>s to study.',
+    not_holding: 'DRCC: Not holding %<name>s to study.',
+    timeout: 'DRCC: No reply to studying %<name>s.'
+  }.freeze
+
   # @return [Array<Item>] what the character owns but is not holding
   attr_reader :inventory
 
@@ -261,6 +295,7 @@ class ReplayCommons
     example.instance_exec do
       allow(DRCC).to receive(:get_crafting_item) { |*args| commons.get_crafting_item(*args) }
       allow(DRCC).to receive(:stow_crafting_item) { |*args| commons.stow_crafting_item(*args) }
+      allow(DRCC).to receive(:study_instructions) { |*args| commons.study_instructions(*args) }
       allow(DRCC).to receive(:find_recipe2) { |*args| commons.find_recipe2(*args) }
       allow(DRCC).to receive(:repair_own_tools) { |*args| commons.repair_own_tools(*args) }
       allow(DRCI).to receive(:get_item?) { |*args| commons.get_item?(*args) }
@@ -399,6 +434,47 @@ class ReplayCommons
     hand = hand_holding(name)
     stow_from_hand(hand, belt_holds?(belt, name) ? belt['name'] : bag) if hand
     true
+  end
+
+  # Model of DRCC.study_instructions (lich-5 v5.25.1 common-crafting.rb:1476-1495,
+  # the helper of lich-5#2246 with lich-5#2250 and lich-5#2321). Unlike the
+  # other DRCC models it sends its commands through the game, because a
+  # replay scripts the study's lines from the logs:
+  # 1. the get, with {#get_crafting_item} (answered as on :current, the only
+  #    release with the helper); a failed get answers not studied;
+  # 2. `study my <name>`, again on the game's "Study them again" prompt
+  #    (reading its uses count), up to {STUDY_MAX_STUDIES} studies; a study
+  #    is done only on the study's own line;
+  # 3. waitrt?, then the toss: the {STUDY_DISCARDED} line caught by a Flag
+  #    held for the call, or a completed study after a "1 uses" prompt;
+  # 4. {#stow_crafting_item} unless tossed. A replay's `after:` hook takes
+  #    tossed instructions out of the hand, as the game does.
+  # A study that did not complete beeps and prints the helper's line, and
+  # without skip_exit stops the script.
+  #
+  # @param name [String] the instructions, e.g. "salve instructions"
+  # @param bag [String] the crafting container
+  # @param bag_items [Array<String>, nil] items kept in +bag+
+  # @param belt [Hash, nil] the crafting belt ('name', 'items')
+  # @param skip_exit [Boolean]
+  # @return [DRCC::StudyInstructionsResult]
+  # @raise [SystemExit] when the study did not complete, without skip_exit
+  def study_instructions(name, bag, bag_items, belt, skip_exit = false)
+    record('DRCC.study_instructions', name, bag, bag_items, belt, skip_exit)
+    unless as_current_release { get_crafting_item(name, bag, bag_items, belt, skip_exit) }
+      return DRCC::StudyInstructionsResult.new(studied: false, uses_left: nil, discarded: false)
+    end
+
+    outcome, uses, discarded = study_held_instructions(name)
+    studied = outcome == :studied
+    stow_crafting_item(name, bag, belt) unless discarded
+    study_failure(STUDY_FAILURES.fetch(outcome) % { name: name, max: STUDY_MAX_STUDIES }, skip_exit) unless studied
+    uses_left = if discarded
+                  0
+                elsif uses
+                  studied ? uses - 1 : uses
+                end
+    DRCC::StudyInstructionsResult.new(studied: studied, uses_left: uses_left, discarded: discarded)
   end
 
   # Model of DRCC.find_recipe2: recorded only.
@@ -647,6 +723,72 @@ class ReplayCommons
   end
 
   private
+
+  # Runs the block answering as :current, then restores {#lich5}, however
+  # the block ends.
+  #
+  # @return [Object] the block's value
+  def as_current_release
+    modelled_release = @lich5
+    @lich5 = :current
+    yield
+  ensure
+    @lich5 = modelled_release
+  end
+
+  # Sends the study until a reply other than the prompt for another, or
+  # {STUDY_MAX_STUDIES} studies, then waits out roundtime and reads the toss
+  # Flag, deleted however the call ends.
+  #
+  # @param name [String]
+  # @return [Array(Symbol, Integer, Boolean)] the outcome (:studied, :again,
+  #   :not_found, :not_holding or :timeout), the last uses count (nil if
+  #   none) and whether the instructions were tossed
+  def study_held_instructions(name)
+    Flags.add(STUDY_DISCARDED_FLAG, STUDY_DISCARDED)
+    outcome = :again
+    uses = nil
+    STUDY_MAX_STUDIES.times do
+      reply = DRC.bput("study my #{name}", STUDY_AGAIN, STUDY_SUCCESS, STUDY_NOT_FOUND, STUDY_NOT_HOLDING)
+      outcome = study_outcome(reply)
+      break unless outcome == :again
+
+      uses = reply[STUDY_AGAIN, :uses]&.to_i || uses
+    end
+    waitrt?
+    tossed = Flags[STUDY_DISCARDED_FLAG] || (outcome == :studied && uses == STUDY_LAST_USE)
+    [outcome, uses, tossed ? true : false]
+  ensure
+    Flags.delete(STUDY_DISCARDED_FLAG)
+  end
+
+  # @param reply [String] what bput matched ('' on a timeout)
+  # @return [Symbol] :again, :studied, :not_found, :not_holding or :timeout
+  def study_outcome(reply)
+    case reply
+    when STUDY_AGAIN then :again
+    when STUDY_SUCCESS then :studied
+    when STUDY_NOT_FOUND then :not_found
+    when STUDY_NOT_HOLDING then :not_holding
+    else :timeout
+    end
+  end
+
+  # A study that did not complete, as the helper's crafting_item_failed
+  # reports it: a beep and the bold line, then a stop without skip_exit.
+  #
+  # @param message [String]
+  # @param skip_exit [Boolean]
+  # @return [void]
+  # @raise [SystemExit] without skip_exit
+  def study_failure(message, skip_exit)
+    DRC.beep
+    @messages << message
+    return if skip_exit
+
+    @messages << STOP_MESSAGE
+    exit
+  end
 
   # What a successful get_crafting_item returns on {#lich5}.
   #

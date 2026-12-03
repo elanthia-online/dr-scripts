@@ -37,7 +37,7 @@ group :development do
   gem "guard-rspec"
   gem "webmock"
   gem "rack"
-  gem "regexp_parser", "2.13.1" # pinned: test/textsubs_corpus.rb expands catalog regexes from its parse trees, so a new release can change the committed textsubs fixtures
+  gem "regexp_parser", "2.13.4" # pinned at lich-5's version: test/textsubs_corpus.rb expands catalog regexes from its parse trees, so after a bump run TEXTSUBS_CORPUS_WRITE=1 bundle exec rspec spec/textsubs_spec.rb and review any fixture diff
 end
 
 group :vscode do

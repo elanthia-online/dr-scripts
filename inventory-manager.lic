@@ -250,6 +250,29 @@ class InventoryManager
   # skipping it hides why nothing was saved. Unanchored: the line can carry XML.
   VAULT_RENT_DUE = /You can't access your vault at this time\.\s+Rent is due\./
 
+  # The vault is mid-move between branch offices. Same kind of refusal, but it
+  # clears on its own, so the note says to come back later.
+  VAULT_IN_TRANSIT = /Your possessions are being transferred from one branch office to another\./
+
+  # The register in hand belongs to another character. The game refuses to turn
+  # it ("do that to") or read it ("read"), so nothing can be saved. The dots
+  # stand in for the apostrophes so either quote style matches.
+  REGISTER_NOT_YOURS = /You shouldn.t (?:read|do that to) somebody else.s deed book/
+
+  # An empty register. The XML reply wraps "register" in a link tag
+  # (<a exist="..." noun="register">register</a>), so the pattern stops before
+  # that word; matching it made every empty read time out and retry.
+  REGISTER_EMPTY = /You haven.t stored any deeds in this\b/
+  REGISTER_NOT_YOURS_NOTE = "inventory-manager: the register you're holding belongs to someone else, so it can't be read. Hand it back or hold your own register and try again."
+
+  # The character rents no vault at all. Nothing to list until they rent one,
+  # so retrying is as pointless as for unpaid rent.
+  VAULT_NOT_RENTED = /You currently do not have a vault rented\./
+
+  # The character has no family vault access. The game points at VAULT PAY
+  # CONVERT; until then there is nothing to list, so retrying is pointless.
+  FAMILY_VAULT_NO_ACCESS = /You currently do not have access to VAULT FAMILY\./
+
   # The inventory types that hold a vault's contents, personal and family.
   VAULT_TYPES = ['vault', 'Family'].freeze
 
@@ -337,8 +360,6 @@ class InventoryManager
       using_sorter = true
     end
 
-    get_item_data(inventory_type)
-
     capture = capture_command(command, end_pattern)
     if capture.empty?
       DRC.message("inventory-manager: skipping #{inventory_type}, no usable response to \"#{command}\".")
@@ -354,6 +375,11 @@ class InventoryManager
       start_script('sorter') if using_sorter && !Script.running?('sorter')
       exit
     end
+
+    # Only now drop the old rows of this type. Done before the checks above, a
+    # skipped or refused scan left them out of @item_data, and the next scan to
+    # save in the same run (the GUI queue) wrote the file without them.
+    get_item_data(inventory_type)
 
     lines = capture
     # when rummaging, this block splits the items, including the last two that are split by and instead of a comma
@@ -543,12 +569,19 @@ class InventoryManager
   end
 
   def add_vault_standard
-    check_inventory("vault standard", Regexp.union(/^Vault Inventory:/, VAULT_RENT_DUE), 'vault',
-                    refusals: { VAULT_RENT_DUE => 'Pay yer rent, ya slob!' })
+    check_inventory("vault standard", Regexp.union(/^Vault Inventory:/, VAULT_RENT_DUE, VAULT_IN_TRANSIT, VAULT_NOT_RENTED), 'vault',
+                    refusals: {
+                      VAULT_RENT_DUE   => 'Pay yer rent, ya slob!',
+                      VAULT_IN_TRANSIT => 'inventory-manager: your vault is being moved between branch offices. Try again later.',
+                      VAULT_NOT_RENTED => 'inventory-manager: you do not have a vault rented, so there is nothing to save.'
+                    })
   end
 
   def add_vault_family
-    check_inventory("vault family", /^Vault Inventory:/, 'Family')
+    check_inventory("vault family", Regexp.union(/^Vault Inventory:/, FAMILY_VAULT_NO_ACCESS), 'Family',
+                    refusals: {
+                      FAMILY_VAULT_NO_ACCESS => 'inventory-manager: you do not have access to VAULT FAMILY (the game says to use VAULT PAY CONVERT), so there is nothing to save.'
+                    })
   end
 
   def add_vault_book
@@ -608,11 +641,20 @@ class InventoryManager
       exit
     end
 
-    DRC.bput("turn my register to contents", 'You flip your deed register', 'already at the table of contents')
+    begin
+      turned = DRC.bput("turn my register to contents", 'You flip your deed register', 'already at the table of contents', REGISTER_NOT_YOURS)
+      if turned.match?(REGISTER_NOT_YOURS)
+        DRC.message(REGISTER_NOT_YOURS_NOTE)
+        exit
+      end
 
-    check_inventory("read my register", /^Stored Deeds:|You haven't stored any deeds in this register/, 'register')
-
-    DRCI.stow_item?("register")
+      check_inventory("read my register",
+                      Regexp.union(/^Stored Deeds:/, REGISTER_EMPTY, REGISTER_NOT_YOURS), 'register',
+                      refusals: { REGISTER_NOT_YOURS => REGISTER_NOT_YOURS_NOTE })
+    ensure
+      # Put the register away even when the read is refused and the script exits.
+      DRCI.stow_item?("register")
+    end
   end
 
   def add_eddy_inv

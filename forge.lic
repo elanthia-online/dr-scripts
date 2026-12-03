@@ -367,54 +367,6 @@ class Forge
 
   # @!endgroup
 
-  # @!group Study Patterns
-
-  # These mirror lich-5 DRCC.study_instructions (its STUDY_INSTRUCTIONS_*
-  # patterns; lich-5#2321 moves its success match from Roundtime to the
-  # study line below). forge keeps its own loop because $MIN_LICH_VERSION
-  # (dependency.lic) is 5.23.0, older than v5.24.0, the first release with
-  # DRCC.study_instructions. Once the minimum Lich includes the release with
-  # lich-5#2321, the get, study and stow in prep_with_instructions can become
-  # DRCC.study_instructions("#{@item} instructions", @bag, @bag_items,
-  # @forging_belt), which does all three. Where this copy differs: a 90 s wait per study (DRCC
-  # uses bput's 15 s), `study my instructions` without the item's name, and
-  # only "You must be holding the instructions" as the not-holding reply.
-
-  # The study's own line, which comes before "You now feel ready to begin the
-  # crafting process." and its roundtime. It always ends one of three ways:
-  # "completely understand all facets of the design.", "comprehend all but
-  # several minor details in the text." or "confidently discern most of the
-  # design's minutiae." A Roundtime line is not enough: when the game lags,
-  # a late Roundtime from an earlier command can arrive before the study's
-  # reply, or in place of it.
-  # @return [Regexp]
-  STUDY_SUCCESS_PATTERN = /^You scan the .+ instructions with a glance and /
-
-  # The game asking for another study, e.g. "[These instructions have only 9
-  # uses remaining.  Study them again to proceed.]". No quote may come
-  # before it, so a player saying the line does not count.
-  # @return [Regexp]
-  STUDY_AGAIN_PATTERN = /^[^"]*Study them again/
-
-  # A study when the game does not see the instructions in hand.
-  # @return [Regexp]
-  STUDY_NOT_HOLDING_PATTERN = /^You must be holding the instructions/
-
-  # A study when there are no instructions on the character.
-  # @return [Regexp]
-  STUDY_NOT_FOUND_PATTERN = /^What were you referring to/
-
-  # Seconds to wait for each study's reply. Long, since a lagging game can
-  # answer minutes late, and a reply that never comes stops the script.
-  # @return [Integer]
-  STUDY_TIMEOUT = 90
-
-  # Most studies sent; the game asks for a second one at most once.
-  # @return [Integer]
-  STUDY_MAX_ATTEMPTS = 3
-
-  # @!endgroup
-
   # Initialize and run the forge script.
   #
   # Parses command-line arguments, validates settings, and orchestrates
@@ -1049,50 +1001,20 @@ class Forge
     prep_ingot if @metal
   end
 
-  # Prepare using instructions (loose paper).
-  #
-  # @return [void]
-  # @raise [SystemExit] if instructions cannot be found
-  def prep_with_instructions
-    DRCC.get_crafting_item("#{@item} instructions", @bag, @bag_items, @forging_belt)
-    unless DRCI.in_hands?('instructions')
-      cleanup_and_exit("Failed to get #{@item} instructions.")
-    end
-    study_instructions
-    DRCC.stow_crafting_item("#{@item} instructions", @bag, @forging_belt)
-  end
-
-  # Study the instructions in hand, again when the game asks, up to
-  # STUDY_MAX_ATTEMPTS studies.
-  #
-  # Only the study's own line (STUDY_SUCCESS_PATTERN) counts as done. Any
-  # other end -- no reply within STUDY_TIMEOUT, not holding the instructions,
-  # no instructions, or still asked to study again after the last study --
-  # stops the script through cleanup_and_exit, which puts away what is in
-  # hand (the instructions) first, so forging never starts without the
-  # design in effect.
+  # Prepare using instructions (loose paper). lich-5's
+  # DRCC.study_instructions gets them, studies them by full name (again when
+  # the game asks), counts a study done only on its own line, and puts them
+  # away unless the game tossed them after their last use. A study that does
+  # not complete (no instructions, not in hand, no reply, or still asked to
+  # study again) stops the script through cleanup_and_exit, after DRCC's own
+  # bold line gives the reason, so forging never starts without the design.
   #
   # @return [void]
   # @raise [SystemExit] when the study does not complete
-  def study_instructions
-    STUDY_MAX_ATTEMPTS.times do
-      result = DRC.bput('study my instructions', { 'timeout' => STUDY_TIMEOUT },
-                        STUDY_SUCCESS_PATTERN, STUDY_AGAIN_PATTERN, STUDY_NOT_HOLDING_PATTERN, STUDY_NOT_FOUND_PATTERN)
-      case result
-      when STUDY_SUCCESS_PATTERN
-        waitrt?
-        return
-      when STUDY_AGAIN_PATTERN
-        next
-      when STUDY_NOT_HOLDING_PATTERN
-        cleanup_and_exit("Not holding the #{@item} instructions to study them.")
-      when STUDY_NOT_FOUND_PATTERN
-        cleanup_and_exit("Could not find the #{@item} instructions to study.")
-      else
-        cleanup_and_exit("No reply to studying the #{@item} instructions.")
-      end
-    end
-    cleanup_and_exit("Still told to study the #{@item} instructions again after #{STUDY_MAX_ATTEMPTS} studies.")
+  def prep_with_instructions
+    return if DRCC.study_instructions("#{@item} instructions", @bag, @bag_items, @forging_belt, true).studied?
+
+    cleanup_and_exit("Could not study the #{@item} instructions.")
   end
 
   # Prepare using a recipe book.

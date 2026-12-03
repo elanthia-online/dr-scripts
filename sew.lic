@@ -400,7 +400,7 @@ class Sew
   def study_instructions
     reply = ''
     MAX_STUDIES.times do
-      reply = DRC.bput('study my instructions', { 'timeout' => STUDY_TIMEOUT }, STUDY_AGAIN, STUDY_DONE, STUDY_NOT_HOLDING, STUDY_NOT_FOUND)
+      reply = DRC.bput(by_id('study my instructions'), { 'timeout' => STUDY_TIMEOUT }, STUDY_AGAIN, STUDY_DONE, STUDY_NOT_HOLDING, STUDY_NOT_FOUND)
       return if reply.match?(STUDY_DONE)
       break unless reply.match?(STUDY_AGAIN)
     end
@@ -434,9 +434,14 @@ class Sew
     exit
   end
 
-  # Most pieces of material ensure_enough_material looks at for one item,
-  # the one in hand included, so the top-up always ends.
-  MAX_MATERIAL_PIECES = 5
+  # Most pieces of material a top-up (ensure_enough_material, or
+  # top_up_material in a book run) looks at for one item, the one in hand
+  # included, so the top-up always ends. Bags hold more scraps of one
+  # material than 5: on 2026-11-25 Jazriel's heavy silk duffel bag held 10
+  # pieces of burlap cloth and 9 of wool yarn (data/inventory.yaml). Six
+  # 15-yard scraps need five added for a 90-yard knitted blanket. 20 is the
+  # count of $ORDINALS, the most pieces workorders counts in the bag.
+  MAX_MATERIAL_PIECES = 20
 
   # The ingredient line of READ INSTRUCTIONS, for the material's noun:
   # "(1) finished fabric cloth (10 yards)" (netting), "(1) refined fabric
@@ -462,7 +467,20 @@ class Sew
   # the bolts of cloth together." the right hand was empty and the left held
   # #27484597 (2026-11-11 08:52:14). Yarn and leather pieces combine and
   # count in yards the same way as cloth.
-  COMBINE_REPLIES = [/^You combine/, /^You must be holding both.*/, /^Those items cannot be combined.*/].freeze
+  #
+  # A spool of yarn holds at most 400 yards. A COMBINE that would pass that
+  # is refused with SPOOL_FULL, leaving both pieces in hand (workorders,
+  # 2026-11-24: "[workorders]>combine wool yarn with wool yarn" / "The spool
+  # is not large enough to combine both threads.  Perhaps you could break
+  # them apart and combine smaller portions to a maximum of 400 yards of
+  # thread."). Unlisted, it cost a 15 second timeout.
+  SPOOL_FULL = /^The spool is not large enough to combine both threads.*/
+  COMBINE_REPLIES = [/^You combine/, /^You must be holding both.*/, /^Those items cannot be combined.*/, SPOOL_FULL].freeze
+
+  # The tool a crafting command names last: 'knitting needles' in "knit my
+  # yarn with my knitting needles", 'scissors' in "cut my burlap cloth with
+  # my scissors".
+  TOOL_IN_COMMAND = / with my (.+)\z/
 
   # Makes sure the material in hand is enough for one item before the
   # instructions are studied, since every study uses one of their uses.
@@ -504,7 +522,7 @@ class Sew
         break
       end
       stop = add_material_piece(material)
-      break unless stop.first == :added
+      break unless MATERIAL_ADDED.include?(stop.first)
 
       stop = nil
       combined += 1
@@ -558,7 +576,7 @@ class Sew
     return nil unless @material_noun
 
     line = Sew.instruction_yards_line(@material_noun)
-    reply = DRC.bput("read my #{@noun} instructions", line)
+    reply = DRC.bput(by_id("read my #{@noun} instructions"), line)
     yards = reply[line, 1]
     return yards.to_i if yards
 
@@ -589,11 +607,19 @@ class Sew
   # hand, its id in @material_id. Nothing is thrown away: on a refusal both
   # pieces stay in hand for the stop to put back.
   #
+  # Except a full spool (SPOOL_FULL): the two together pass 400 yards, so
+  # the larger is worked on its own. When the piece got is the larger (by
+  # COUNT of each), the short one goes back in the bag by its id and the
+  # one got becomes the material, in the left hand. A short piece is under
+  # one item's yards, so a piece that cannot join it is over 300 yards,
+  # enough for any item.
+  #
   # @param material [String]
-  # @return [Array(Symbol, String)] [:added] or the reason it stopped:
-  #   :no_free_hand, :none_in_bag, :no_new_piece (a GET that said it worked,
-  #   "You are already holding that", with no new piece in hand),
-  #   :combine_refused (with COMBINE's reply), :swap_failed, :lost
+  # @return [Array(Symbol, String)] [:added], [:swapped, reply] (the piece
+  #   got replaced the short one) or the reason it stopped: :no_free_hand,
+  #   :none_in_bag, :no_new_piece (a GET that said it worked, "You are
+  #   already holding that", with no new piece in hand), :combine_refused
+  #   (with COMBINE's reply), :swap_failed, :lost
   def add_material_piece(material)
     return [:no_free_hand] if DRC.right_hand && DRC.left_hand
     return [:none_in_bag] unless DRCC.get_crafting_item(material, @bag, [material], @belt, true)
@@ -605,11 +631,103 @@ class Sew
     added = piece.id.to_s
     reply = DRC.bput("combine #{@material_noun}", *COMBINE_REPLIES)
     held = material_pieces
-    return [:combine_refused, reply] if held.map { |obj| obj.id.to_s }.sort == [short, added].sort
+    return work_larger_piece(short, added, reply) if held.map { |obj| obj.id.to_s }.sort == [short, added].sort
     return [:lost] if held.empty?
 
     # The combined stack (a new id), or the one original piece left.
     keep_material_in_left_hand(held.first.id) ? [:added] : [:swap_failed]
+  end
+
+  # What add_material_piece reports as more material in hand.
+  MATERIAL_ADDED = %i[added swapped].freeze
+
+  # After a refused COMBINE, with both pieces still in hand: on a full
+  # spool, works the piece got (+added+) instead of the short one when it
+  # is the larger, putting the short one back in the bag by its id. Any
+  # other refusal, a COUNT with no yards, or a short piece that is the
+  # larger, stays refused.
+  #
+  # @param short [String] id of the piece being worked
+  # @param added [String] id of the piece got from the bag
+  # @param reply [String] COMBINE's reply
+  # @return [Array(Symbol, String)] [:swapped, reply], [:combine_refused,
+  #   reply] or [:swap_failed]
+  def work_larger_piece(short, added, reply)
+    return [:combine_refused, reply] unless reply.match?(SPOOL_FULL)
+
+    short_yards = piece_yards(short)
+    added_yards = piece_yards(added)
+    return [:combine_refused, reply] unless short_yards && added_yards && added_yards > short_yards
+    return [:combine_refused, reply] unless DRCI.put_away_item?("##{short}", @bag)
+
+    keep_material_in_left_hand(added) ? [:swapped, reply] : [:swap_failed]
+  end
+
+  # The yards COUNT gives for the held piece with this id, or nil.
+  #
+  # @param id [String]
+  # @return [Integer, nil]
+  def piece_yards(id)
+    DRC.bput("count ##{id}", *MATERIAL_COUNT_REPLIES)[MATERIAL_COUNT_YARDS, 1]&.to_i
+  end
+
+  # Answers "You need a larger amount of material to continue crafting."
+  # while the raw material is still in the left hand (the first cut or knit
+  # of a book run, which has no READ of instructions to check the yards
+  # with first): puts the tool in the right hand away in the bag by its id,
+  # adds a piece from the bag (add_material_piece), and gets the tool back
+  # (swap_tool), so #work can send the command again. Several pieces of
+  # material in the bag used to stop the run whenever the one got was too
+  # small for the item; a full spool (SPOOL_FULL) can leave yarn in several
+  # pieces. At most MAX_MATERIAL_PIECES - 1 pieces are added in a run. On a
+  # stop every piece but the one being worked goes back in the bag by its
+  # id and the tool comes back to hand, as before the top-up.
+  #
+  # @param command [String] the crafting command that got the reply
+  # @return [Array(Symbol, String)] a MATERIAL_ADDED result, or the reason
+  #   no more material is in hand: :not_raw (no raw material in the left
+  #   hand: the item is under way), :cap, :tool_stuck (with the tool's
+  #   name), or an add_material_piece stop
+  def top_up_material(command)
+    left = GameObj.left_hand
+    return [:not_raw] unless @material_noun && @material_id && left&.id.to_s == @material_id.to_s && left.noun == @material_noun
+
+    @top_ups = @top_ups.to_i
+    return [:cap] if @top_ups + 1 >= MAX_MATERIAL_PIECES
+
+    tool = command[TOOL_IN_COMMAND, 1]
+    right = GameObj.right_hand
+    return [:tool_stuck, right.name] if tool && right&.id && right.noun != @material_noun && !DRCI.put_away_item?("##{right.id}", @bag)
+
+    stop = add_material_piece(@material_name)
+    if MATERIAL_ADDED.include?(stop.first)
+      @top_ups += 1
+    else
+      material_pieces.each { |obj| DRCI.put_away_item?("##{obj.id}", @bag) unless obj.id.to_s == @material_id.to_s }
+    end
+    swap_tool(tool) if tool
+    stop
+  end
+
+  # What #work says when it stops on "You need a larger amount of material"
+  # with no more added (top_up_material's reason).
+  #
+  # @param stop [Array(Symbol, String)]
+  # @return [String]
+  def not_enough_material_message(stop)
+    reason, detail = stop
+    why = case reason
+          when :not_raw then nil
+          when :cap then "Already added #{MAX_MATERIAL_PIECES - 1} more pieces of #{@material_name}"
+          when :tool_stuck then "Could not put the #{detail} away to free a hand for more #{@material_name}"
+          when :none_in_bag then "There is no more #{@material_name} in your #{@bag} to add"
+          when :no_free_hand then "With both hands full no more #{@material_name} could be got from your #{@bag}"
+          when :no_new_piece then "Getting more #{@material_name} from your #{@bag} said it worked, but no new piece of it is in hand"
+          when :combine_refused then "Could not combine more #{@material_name} into it (#{detail.to_s.empty? ? 'no reply' : detail})"
+          when :swap_failed then "The #{@material_name} could not be moved to your left hand to work it"
+          else "No piece of #{@material_name} is in hand after combining"
+          end
+    ["sew: Not enough material to continue crafting #{@noun}.", why && "#{why}.", 'Exiting.'].compact.join(' ')
   end
 
   # The pieces of the material held: hand objects with an id and the
@@ -729,7 +847,7 @@ class Sew
       part = match.to_a[1..-1].join(' ')
       Flags.reset('sew-assembly')
       DRCC.get_crafting_item(part, @bag, @bag_items, @belt)
-      reply = DRC.bput("assemble my #{@noun} with my #{part}", *ASSEMBLE_SUCCESS, ASSEMBLE_NOT_REQUIRED, ASSEMBLE_NOT_HELD)
+      reply = DRC.bput(by_id("assemble my #{@noun} with my #{part}"), *ASSEMBLE_SUCCESS, ASSEMBLE_NOT_REQUIRED, ASSEMBLE_NOT_HELD)
       stop_assembly(part, asked_part(match, part), reply) unless ASSEMBLE_SUCCESS.include?(reply)
       swap_tool(tool) if tool
     end
@@ -825,7 +943,7 @@ class Sew
   # NO_ROUNDTIME_STREAK replies in a row, with no roundtime, stops the run
   # with the hands put away (ENGAGED, which has its own recovery, aside).
   def work(command)
-    DRC.bput("touch my #{@cube}", /^Warm vapor swirls around your head in a misty halo/, /^A thin cloud of vapor manifests with no particular effect./, /^Touch what/, /^You reach out and touch/) if @cube
+    DRC.bput("touch #{cube_ref}", /^Warm vapor swirls around your head in a misty halo/, /^A thin cloud of vapor manifests with no particular effect./, /^Touch what/, /^You reach out and touch/) if @cube
     unmatched = 0
     stalled = nil
     repeats = 0
@@ -837,7 +955,7 @@ class Sew
       renew_rental if Flags['sew-rental-warning']
       assemble_part
       roundtime_before = XMLData.roundtime_end
-      result = DRC.bput(command,
+      result = DRC.bput(by_id(command),
                         *(stalled ? [{ 'timeout' => ANALYZE_TIMEOUT }] : []),
                         'a slip knot in your yarn',
                         'A sufficient quantity of wax exists',
@@ -927,7 +1045,12 @@ class Sew
 
       case result
       when /You need a larger amount of material to continue crafting/
-        stop_with_hands_put_away("sew: Not enough material to continue crafting #{@noun}. Exiting.")
+        stop = top_up_material(command)
+        stop_with_hands_put_away(not_enough_material_message(stop)) unless MATERIAL_ADDED.include?(stop.first)
+        # More material in hand changes what the same command gets back.
+        last_reply = nil
+        repeats = 0
+        streak = 0
       when /^You must be holding the .* to do that/
         stop_with_hands_put_away("sew: Required tool not in hand. Cannot continue crafting #{@noun}.")
       when NO_DESIGN
@@ -1151,6 +1274,62 @@ class Sew
     end
   end
 
+  # A "my <words>" reference in a sew command: the words run to the next
+  # " with ", " to ", " on " or " in ", or to the end of the command.
+  MY_REFERENCE = /\bmy ([a-z][a-z.' -]*?)(?= (?:with|to|on|in) |\z)/i
+
+  # +command+ with each "my <words>" that names something held changed to
+  # that item's id. The game reads "my" as a word that can match a name:
+  # with Myya in the room, "[sew]>push my needles" got "Myya is not here!"
+  # (2026-11-30) and the knitting stalled. An id reaches only the item.
+  #
+  # The words are those sew writes ("needles", "sewing needles",
+  # "rucksack", "duffel.bag"), always as DR's reference form, adjectives
+  # then the noun, so the held item matches when its GameObj noun is that
+  # noun and each adjective starts a word of its name, as the game's own
+  # parser takes them. A reference that matches no held item, or both, is
+  # left as written; tools on the belt and items in the bag still go by
+  # name.
+  #
+  # @param command [String] e.g. "push my rucksack with my sewing needles"
+  # @return [String] e.g. "push #61234567 with #24321517"
+  def by_id(command)
+    held = [GameObj.right_hand, GameObj.left_hand].select { |obj| obj&.id && obj.noun }
+    return command if held.empty?
+
+    command.gsub(MY_REFERENCE) do |reference|
+      matches = held.select { |obj| reference_matches?(Regexp.last_match(1), obj) }
+      matches.size == 1 ? "##{matches.first.id}" : reference
+    end
+  end
+
+  # The cube as TOUCH names it: the "#<id>" of the one worn item the
+  # cube_armor_piece setting names, by by_id's rule (reference_matches?),
+  # so "pugilist armguard" is the worn "pugilist's armguard of layered
+  # black steel plates". TOUCH takes a player too, so "touch my <cube>" can
+  # reach one whose name starts with "My" (see by_id). With no worn list
+  # yet, no match or two, it is "my <setting>" as before.
+  #
+  # @return [String] e.g. "#110632789", or "my pugilist armguard"
+  def cube_ref
+    matches = Array(GameObj.inv).select { |obj| obj&.id && obj.noun && reference_matches?(@cube, obj) }
+    matches.size == 1 ? "##{matches.first.id}" : "my #{@cube}"
+  end
+
+  # Whether the reference words name +obj+: its noun is the reference's
+  # noun, and each adjective starts a word of its name.
+  #
+  # @param words [String] e.g. "sewing needles", "duffel.bag"
+  # @param obj [GameObj, OpenStruct] a hand object
+  # @return [Boolean]
+  def reference_matches?(words, obj)
+    *adjectives, noun = words.downcase.split(/[ .]+/)
+    return false unless noun && obj.noun.to_s.casecmp?(noun)
+
+    name_words = obj.name.to_s.downcase.scan(/[a-z'-]+/)
+    adjectives.all? { |adjective| name_words.any? { |word| word.start_with?(adjective) } }
+  end
+
   def swap_tool(next_tool, skip = false)
     return if next_tool.nil? || DRC.right_hand&.include?(next_tool)
 
@@ -1165,7 +1344,7 @@ class Sew
   def finish
     if @stamp
       swap_tool('stamp', true)
-      DRC.bput("mark my #{@noun} with my stamp", 'Roundtime')
+      DRC.bput(by_id("mark my #{@noun} with my stamp"), 'Roundtime')
       DRCC.stow_crafting_item('stamp', @bag, @belt)
     end
 

@@ -9,10 +9,14 @@ mind when a symbol appears "undefined" here.
 
 ## Runtime environment (read before flagging "bugs")
 
-- **Ruby 4.0.0 floor, no ceiling.** Code must run on Ruby `>= 4.0.0`
-  (`.ruby-version` is the exact version CI runs, currently 4.0.9, but code must
-  still work on any Ruby `>= 4.0.0` — don't flag a mismatch against it). The only real constraint is:
-  don't rely on APIs introduced *after* 4.0.0. Stdlib classes autoloaded since
+- **Ruby versions come from core Lich, no ceiling.** dr-scripts sets no Ruby
+  version of its own. `dependency.lic` requires a minimum Lich
+  (`$MIN_LICH_VERSION`), and that Lich's `lib/version.rb` defines the Ruby
+  versions. Lich refuses to start below `REQUIRED_RUBY` (currently 4.0) and
+  warns at login below `RECOMMENDED_RUBY` (currently 4.0.10). Code must run on
+  any Ruby `>= REQUIRED_RUBY`, so don't rely on APIs introduced *after* 4.0
+  (rubocop targets 4.0). `.ruby-version` is the exact version CI runs and
+  tracks `RECOMMENDED_RUBY`; don't flag a mismatch against it. Stdlib classes autoloaded since
   Ruby 3.2 (e.g. `Set`) need no `require` — a missing `require 'set'` is **not**
   a bug here.
 - **`.lic` scripts run inside Lich**, which injects a large global API. Do not
