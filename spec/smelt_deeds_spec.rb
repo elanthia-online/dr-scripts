@@ -6,36 +6,382 @@ require_relative 'spec_helper'
 
 load_lic_class('smelt-deeds.lic', 'SmeltDeeds')
 
+# smelt-deeds.lic: the pure parts (arguments, a deed's material, which feed
+# deeds are smelted, reply classification) and the crucible, tap and packet
+# handling with the game faked.
 RSpec.describe SmeltDeeds do
-  # A setup yaml can inherit a hometown far from where the character crafts
-  # (hometown Shard, force_crafting_town Crossing): the crucible must be found in
-  # the crafting town, or the run walks to the hometown's forging society.
-  describe '#smelt crucible town' do
-    let(:smelter) { SmeltDeeds.allocate }
-    let(:settings) { OpenStruct.new(hometown: 'Shard', force_crafting_town: 'Crossing', adjustable_tongs: true) }
+  # Minimal inventory feed item.
+  item = Struct.new(:id, :noun, :name, :adjective, :relation, :parent_id, keyword_init: true)
+  # Minimal GameObj (hand or room object).
+  obj = Struct.new(:id, :noun, :name, keyword_init: true)
+
+  describe '.read_args' do
+    it 'reads the material, from=, to= and dry in any order' do
+      expect(SmeltDeeds.read_args(%w[to=456 Damite from=#123 dry]))
+        .to include(material: 'damite', from: '123', to: '456', dry: true)
+    end
+
+    it 'leaves the material nil when only options are given' do
+      expect(SmeltDeeds.read_args(%w[from=123])[:material]).to be_nil
+      expect(SmeltDeeds.read_args([])).to include(material: nil, from: nil, to: nil, dry: false)
+    end
+
+    it 'ignores a from= that is not an id' do
+      expect(SmeltDeeds.read_args(%w[damite from=rucksack])[:from]).to be_nil
+    end
+  end
+
+  describe '.names_material?' do
+    it 'matches the material as a whole word' do
+      expect(SmeltDeeds.names_material?('a medium kiralan lump', 'kiralan')).to be true
+      expect(SmeltDeeds.names_material?('a bar silversteel deed', 'silversteel')).to be true
+    end
+
+    it 'does not find steel inside silversteel or icesteel' do
+      expect(SmeltDeeds.names_material?('a huge silversteel bar', 'steel')).to be false
+      expect(SmeltDeeds.names_material?('an icesteel ingot', 'steel')).to be false
+      expect(SmeltDeeds.names_material?('a steel ingot', 'steel')).to be true
+    end
+
+    it 'is false for an empty material' do
+      expect(SmeltDeeds.names_material?('a steel ingot', '')).to be false
+    end
+  end
+
+  describe '.deed_for?' do
+    let(:deed) { item.new(id: 'd', noun: 'deed', name: 'a bar silversteel deed') }
+
+    it 'reads the material from the deeded item first' do
+      bar = item.new(noun: 'bar', name: 'a huge silversteel bar', adjective: 'silversteel')
+      expect(SmeltDeeds.deed_for?(deed, bar, 'silversteel')).to be true
+      lump = item.new(noun: 'lump', name: 'a medium damite lump', adjective: 'damite')
+      expect(SmeltDeeds.deed_for?(deed, lump, 'silversteel')).to be false
+    end
+
+    it 'falls back to the deed name when the feed lists nothing inside' do
+      expect(SmeltDeeds.deed_for?(deed, nil, 'silversteel')).to be true
+      expect(SmeltDeeds.deed_for?(item.new(noun: 'deed', name: 'a deed for a medium kiralan lump'), nil, 'damite'))
+        .to be false
+    end
+  end
+
+  describe '.select_deeds' do
+    let(:items) do
+      [
+        item.new(id: 'pack', noun: 'pack', name: "a scuffed traveler's pack", relation: 'worn', parent_id: 'player'),
+        item.new(id: 'ruck', noun: 'rucksack', name: 'a leather rucksack', relation: 'in', parent_id: 'pack'),
+        item.new(id: 'eddy', noun: 'eddy', name: 'a swirling eddy', relation: 'worn', parent_id: 'player'),
+        item.new(id: 'duffel', noun: 'duffel', name: 'a duffel', relation: 'in', parent_id: 'eddy'),
+        item.new(id: 'reg', noun: 'register', name: 'a deed register', relation: 'in', parent_id: 'pack'),
+        # damite in the pack, in the rucksack, loose in the eddy
+        item.new(id: 'd1', noun: 'deed', name: 'a lump damite deed', relation: 'in', parent_id: 'pack'),
+        item.new(id: 'm1', noun: 'lump', name: 'a medium damite lump', adjective: 'damite', relation: 'in',
+                 parent_id: 'd1'),
+        item.new(id: 'd2', noun: 'deed', name: 'a deed', relation: 'in', parent_id: 'ruck'),
+        item.new(id: 'm2', noun: 'ingot', name: 'a damite ingot', adjective: 'damite', relation: 'in',
+                 parent_id: 'd2'),
+        item.new(id: 'd3', noun: 'deed', name: 'a lump damite deed', relation: 'in', parent_id: 'eddy'),
+        # damite out of reach: in a register, in a container in the eddy, in hand
+        item.new(id: 'd4', noun: 'deed', name: 'a lump damite deed', relation: 'in', parent_id: 'reg'),
+        item.new(id: 'd5', noun: 'deed', name: 'a lump damite deed', relation: 'in', parent_id: 'duffel'),
+        item.new(id: 'd6', noun: 'deed', name: 'a lump damite deed', relation: 'righthand', parent_id: 'player'),
+        # other metals, and a damite lump that is not deeded
+        item.new(id: 'd7', noun: 'deed', name: 'a deed', relation: 'in', parent_id: 'pack'),
+        item.new(id: 'm7', noun: 'bar', name: 'a huge kiralan bar', adjective: 'kiralan', relation: 'in',
+                 parent_id: 'd7'),
+        item.new(id: 'l8', noun: 'lump', name: 'a large damite lump', adjective: 'damite', relation: 'in',
+                 parent_id: 'pack')
+      ]
+    end
+    let(:by_id) { items.to_h { |i| [i.id, i] } }
+
+    it 'takes carried deeds of the material, including one loose in the eddy' do
+      expect(SmeltDeeds.select_deeds(items, by_id, 'damite').map(&:id)).to eq(%w[d1 d3])
+    end
+
+    it 'leaves deeds in registers, in containers in the eddy, in hand, and other metals alone' do
+      ids = SmeltDeeds.select_deeds(items, by_id, 'damite').map(&:id)
+      expect(ids).not_to include('d4', 'd5', 'd6', 'd7', 'l8')
+      expect(SmeltDeeds.select_deeds(items, by_id, 'kiralan').map(&:id)).to eq(%w[d7])
+    end
+
+    it 'never takes an ingot deed in the plain run' do
+      expect(SmeltDeeds.select_deeds(items, by_id, 'damite').map(&:id)).not_to include('d2')
+      expect(SmeltDeeds.ingot_deed?(item.new(noun: 'deed', name: 'a deed for a damite ingot'), nil)).to be true
+      expect(SmeltDeeds.ingot_deed?(item.new(noun: 'deed', name: 'a lump damite deed'), nil)).to be false
+    end
+
+    it 'with ingots: true takes only the ingot deeds of the material' do
+      expect(SmeltDeeds.select_deeds(items, by_id, 'damite', ingots: true).map(&:id)).to eq(%w[d2])
+    end
+
+    it 'with from= takes only deeds inside that container' do
+      expect(SmeltDeeds.select_deeds(items, by_id, 'damite', from: 'ruck')).to be_empty
+      expect(SmeltDeeds.select_deeds(items, by_id, 'damite', from: 'pack').map(&:id)).to eq(%w[d1])
+    end
+
+    it 'finds nothing for a from= container holding no deed of the material' do
+      expect(SmeltDeeds.select_deeds(items, by_id, 'kiralan', from: 'ruck')).to be_empty
+    end
+  end
+
+  describe '#metals_with_deeds (a run without a material)' do
+    let(:smelter) { SmeltDeeds.new([]) }
+    let(:items) do
+      pack = item.new(id: 'pack', noun: 'pack', name: 'a pack', relation: 'worn', parent_id: 'player')
+      deed = lambda do |id, metal|
+        item.new(id: id, noun: 'deed', name: "a lump #{metal} deed", relation: 'in', parent_id: 'pack')
+      end
+      [pack, deed.call('a', 'damite'), deed.call('b', 'damite'), deed.call('c', 'kiralan'),
+       deed.call('d', 'steel'), deed.call('e', 'steel')]
+    end
+
+    before do
+      $test_data.items = OpenStruct.new(metal_types: %w[damite kiralan steel])
+      smelter.instance_variable_set(:@items, items)
+      smelter.instance_variable_set(:@by_id, items.to_h { |i| [i.id, i] })
+    end
+
+    it 'takes each metal with two or more deeds, leaving out a single deed and the alloy metals' do
+      expect(smelter.send(:metals_with_deeds)).to eq(%w[damite])
+    end
+  end
+
+  describe '.can_put_in?' do
+    it 'refuses the eddy, the portal and autolooters' do
+      [item.new(noun: 'eddy', name: 'a swirling eddy'), item.new(noun: 'portal', name: 'a portal'),
+       item.new(noun: 'lootsack', name: 'a heavy Imperial weave cloth lootsack'),
+       item.new(noun: 'lootbelt', name: 'a morgawr-scale leather lootbelt')]
+        .each { |c| expect(SmeltDeeds.can_put_in?(c)).to be(false), c.name }
+    end
+
+    it 'takes an ordinary container, and refuses one not in the feed' do
+      expect(SmeltDeeds.can_put_in?(item.new(noun: 'rucksack', name: 'a leather rucksack'))).to be true
+      expect(SmeltDeeds.can_put_in?(nil)).to be false
+    end
+  end
+
+  describe '.packet_ids' do
+    it 'lists carried deed packets first, then other packets, never one in the eddy' do
+      items = [
+        item.new(id: 'pack', noun: 'pack', name: 'a pack', relation: 'worn', parent_id: 'player'),
+        item.new(id: 'eddy', noun: 'eddy', name: 'a swirling eddy', relation: 'worn', parent_id: 'player'),
+        item.new(id: 'p1', noun: 'packet', name: 'a seed packet', relation: 'in', parent_id: 'pack'),
+        item.new(id: 'p2', noun: 'packet', name: 'a packet of deed claim forms', relation: 'in', parent_id: 'pack'),
+        item.new(id: 'p3', noun: 'packet', name: 'a packet of deed claim forms', relation: 'in', parent_id: 'eddy')
+      ]
+      expect(SmeltDeeds.packet_ids(items, items.to_h { |i| [i.id, i] })).to eq(%w[p2 p1])
+    end
+  end
+
+  describe '.crucible_in' do
+    it 'finds the crucible among room objects by noun' do
+      objs = [obj.new(id: '1', noun: 'anvil'), obj.new(id: '2', noun: 'crucible')]
+      expect(SmeltDeeds.crucible_in(objs).id).to eq('2')
+    end
+
+    it 'is nil when there is none (or no room objects at all)' do
+      expect(SmeltDeeds.crucible_in([obj.new(id: '1', noun: 'anvil')])).to be_nil
+      expect(SmeltDeeds.crucible_in(nil)).to be_nil
+    end
+  end
+
+  describe '.crucible_ref' do
+    it 'names a crucible room object by id' do
+      objs = [obj.new(id: '9', noun: 'bucket', name: 'bucket'), obj.new(id: '42', noun: 'crucible', name: 'crucible')]
+      expect(SmeltDeeds.crucible_ref(objs, 'whatever')).to eq('#42')
+    end
+
+    it 'falls back to the word crucible when only the room description has one' do
+      text = 'Over the firepit, a blackened granite crucible hangs by stout chains.'
+      expect(SmeltDeeds.crucible_ref([obj.new(id: '9', noun: 'bucket', name: 'bucket')], text)).to eq('crucible')
+    end
+
+    it 'is nil with no crucible object and none in the description' do
+      expect(SmeltDeeds.crucible_ref([], 'A plain stone room.')).to be_nil
+      expect(SmeltDeeds.crucible_ref(nil, nil)).to be_nil
+    end
+  end
+
+  describe '.crafting_town' do
+    let(:settings) { OpenStruct.new(hometown: 'Shard', force_crafting_town: 'Crossing') }
+
+    it 'is the town DRCC.crafting_hometown picks (force_crafting_town over hometown)' do
+      allow(DRCC).to receive(:crafting_hometown).with(settings).and_return('Crossing')
+      expect(SmeltDeeds.crafting_town(settings)).to eq('Crossing')
+    end
+  end
+
+  describe '.tap_result' do
+    it 'tells the three known tap replies apart' do
+      expect(SmeltDeeds.tap_result('You pick up a medium damite lump')).to eq(:in_hand)
+      expect(SmeltDeeds.tap_result('The worker explains that')).to eq(:too_new)
+      expect(SmeltDeeds.tap_result('The ingot rests safely at your feet')).to eq(:at_feet)
+    end
+
+    it 'is unknown for anything else, including a timeout' do
+      expect(SmeltDeeds.tap_result('What were you referring to?')).to eq(:unknown)
+      expect(SmeltDeeds.tap_result('')).to eq(:unknown)
+    end
+  end
+
+  describe '.put_result' do
+    it 'tells a put from a full crucible, and anything else is unknown' do
+      expect(SmeltDeeds.put_result('You put your lump in the crucible.')).to eq(:ok)
+      expect(SmeltDeeds.put_result('Putting that much metal into the crucible at once would be dangerous'))
+        .to eq(:full)
+      expect(SmeltDeeds.put_result('What were you referring to?')).to eq(:unknown)
+      expect(SmeltDeeds.put_result('')).to eq(:unknown)
+    end
+  end
+
+  describe 'round handling' do
+    let(:smelter) { SmeltDeeds.new(%w[damite]) }
+    let(:pack) { item.new(id: 'pack', noun: 'pack', name: 'a pack', relation: 'worn', parent_id: 'player') }
+    let(:empty) { obj.new(id: nil, noun: nil, name: 'Empty') }
+
+    before do
+      smelter.instance_variable_set(:@by_id, { 'pack' => pack })
+      smelter.instance_variable_set(:@items, [pack])
+    end
+
+    it 'stows a piece that does not fit and keeps it for next round' do
+      allow(DRC).to receive(:bput).and_return('at once would be dangerous')
+      expect(DRCI).to receive(:stow_item?).with('#55').and_return(true)
+      expect(smelter.send(:put_in_crucible, '55', '#900', 2)).to be false
+      expect(smelter.instance_variable_get(:@leftover)).to eq('55')
+    end
+
+    it 'stops when a piece does not fit even an empty crucible' do
+      allow(DRC).to receive(:bput).and_return('at once would be dangerous')
+      expect(DRCI).not_to receive(:stow_item?)
+      expect { smelter.send(:put_in_crucible, '55', '#900', 0) }.to raise_error(SystemExit)
+    end
+
+    it 'stops on an unknown put reply' do
+      allow(DRC).to receive(:bput).and_return('')
+      expect { smelter.send(:put_in_crucible, '55', '#900', 1) }.to raise_error(SystemExit)
+    end
+
+    it 'puts the material in the crucible by id' do
+      expect(DRC).to receive(:bput).with('put #55 in #900', any_args).and_return('You put your lump in the crucible.')
+      expect(smelter.send(:put_in_crucible, '55', '#900', 0)).to be true
+    end
+
+    it 'puts the material in a crucible known only by name' do
+      expect(DRC).to receive(:bput).with('put #55 in crucible', any_args).and_return('You put your lump in the crucible.')
+      expect(smelter.send(:put_in_crucible, '55', 'crucible', 0)).to be true
+    end
+
+    it 'puts a deed that is too new back where it came from and skips it' do
+      deed = item.new(id: '77', noun: 'deed', name: 'a lump damite deed', relation: 'in', parent_id: 'pack')
+      allow(DRCI).to receive(:get_item?).with('#77').and_return(true)
+      expect(DRC).to receive(:bput).with('tap #77', any_args).and_return('The worker explains')
+      expect(DRC).to receive(:bput).with('put #77 in #pack', any_args).and_return('You put your deed in your pack.')
+      expect(smelter.send(:tap_deed, deed)).to be_nil
+    end
+
+    it 'returns the id of the material that came into the hand, not the deed' do
+      deed = item.new(id: '77', noun: 'deed', name: 'a lump damite deed', relation: 'in', parent_id: 'pack')
+      allow(DRCI).to receive(:get_item?).with('#77').and_return(true)
+      allow(GameObj).to receive(:right_hand).and_return(obj.new(id: '88', noun: 'lump', name: 'medium damite lump'))
+      allow(GameObj).to receive(:left_hand).and_return(empty)
+      expect(DRC).to receive(:bput).with('tap #77', any_args).and_return('You pick up a medium damite lump')
+      expect(smelter.send(:tap_deed, deed)).to eq('88')
+    end
+
+    it 'stops on an unknown tap reply' do
+      deed = item.new(id: '77', noun: 'deed', name: 'a lump damite deed', relation: 'in', parent_id: 'pack')
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      allow(DRC).to receive(:bput).and_return('')
+      expect { smelter.send(:tap_deed, deed) }.to raise_error(SystemExit)
+    end
+
+    it 'never puts a deed into an autolooter: it stows it instead' do
+      loot = item.new(id: 'ls', noun: 'lootsack', name: 'a heavy Imperial weave cloth lootsack', relation: 'worn',
+                      parent_id: 'player')
+      smelter.instance_variable_set(:@by_id, { 'ls' => loot })
+      expect(DRC).not_to receive(:bput)
+      expect(DRCI).to receive(:stow_item?).with('#77').and_return(true)
+      smelter.send(:put_back, '77', 'ls')
+    end
+
+    context 'when the tapped ingot rests at the feet' do
+      let(:deed) { item.new(id: '77', noun: 'deed', name: 'a ingot haralun deed', relation: 'in', parent_id: 'pack') }
+      let(:ingot) { obj.new(id: '88', noun: 'ingot', name: 'haralun ingot') }
+
+      before do
+        allow(DRCI).to receive(:get_item?).with('#77').and_return(true)
+        allow(DRC).to receive(:bput).with('tap #77', any_args).and_return('The ingot rests safely at your feet.')
+      end
+
+      it 'gets it by id when it shows as a new room object' do
+        allow(GameObj).to receive(:loot).and_return([], [ingot])
+        expect(DRCI).to receive(:get_item?).with('#88').and_return(true)
+        expect(DRCI).not_to receive(:lift?)
+        allow(GameObj).to receive(:right_hand).and_return(ingot)
+        allow(GameObj).to receive(:left_hand).and_return(empty)
+        expect(smelter.send(:tap_deed, deed)).to eq('88')
+      end
+
+      it 'stops when it is not seen as a room object' do
+        allow(GameObj).to receive(:loot).and_return([])
+        expect { smelter.send(:tap_deed, deed) }.to raise_error(SystemExit)
+      end
+    end
+  end
+
+  describe 'packet handling' do
+    let(:smelter) { SmeltDeeds.new(%w[damite]) }
+    let(:packet) { obj.new(id: '300', noun: 'packet', name: 'packet of deed claim forms') }
+
+    before do
+      allow(GameObj).to receive(:right_hand).and_return(obj.new(id: nil, noun: nil, name: 'Empty'))
+      allow(GameObj).to receive(:left_hand).and_return(obj.new(id: nil, noun: nil, name: 'Empty'))
+    end
+
+    it 'takes the first carried packet' do
+      smelter.instance_variable_set(:@spares, %w[300])
+      expect(DRCI).to receive(:get_item?).with('#300').and_return(true)
+      smelter.send(:hold_packet)
+      expect(smelter.instance_variable_get(:@packet_id)).to eq('300')
+    end
+
+    it 'stops when no packet can be had' do
+      smelter.instance_variable_set(:@spares, [])
+      expect { smelter.send(:hold_packet) }.to raise_error(SystemExit)
+    end
+  end
+
+  describe '#check_tools' do
+    let(:smelter) { SmeltDeeds.new(%w[damite]) }
+
+    before { smelter.instance_variable_set(:@items, []) }
+
+    it 'stops before anything else when a smelting tool is missing' do
+      allow(DRCI).to receive(:exists?) { |tool| tool != 'tongs' }
+      expect { smelter.send(:check_tools, OpenStruct.new(adjustable_tongs: true)) }.to raise_error(SystemExit)
+    end
+
+    it 'wants a shovel instead of tongs without adjustable_tongs, and passes with every tool' do
+      allow(DRCI).to receive(:exists?) { |tool| %w[rod bellows shovel].include?(tool) }
+      expect { smelter.send(:check_tools, OpenStruct.new(adjustable_tongs: false)) }.not_to raise_error
+    end
+  end
+
+  describe '#reach_crucible' do
+    let(:smelter) { SmeltDeeds.new(%w[damite]) }
+    let(:settings) { OpenStruct.new }
 
     before do
       $test_settings = settings
-      allow(DRCI).to receive(:exists?).and_return(true)
-      allow(DRCC).to receive(:crafting_hometown).with(settings).and_return('Crossing')
-      allow(DRCC).to receive(:find_empty_crucible)
-      allow(smelter).to receive(:prepare_crucible)
-      allow(DRC).to receive(:wait_for_script_to_complete)
-      allow(smelter).to receive(:packet?).and_return(false)
+      $room_loot = [obj.new(id: '900', noun: 'crucible', name: 'crucible')]
+      allow(DRC).to receive(:bput).with('look in #900', any_args).and_return('There is nothing in there.')
     end
 
-    it 'looks for an empty crucible in the crafting town DRCC picks, not the hometown' do
-      smelter.smelt('kadepa')
-
-      expect(DRCC).to have_received(:find_empty_crucible).with('Crossing')
-      expect(DRCC).not_to have_received(:find_empty_crucible).with('Shard')
-    end
-
-    it 'stops before walking anywhere when a smelting tool is missing' do
-      allow(DRCI).to receive(:exists?).with('tongs').and_return(false)
-
-      expect { smelter.smelt('kadepa') }.to raise_error(SystemExit)
-      expect(DRCC).not_to have_received(:find_empty_crucible)
+    it 'goes to an empty society crucible in the crafting town and names it by id' do
+      expect(DRCC).to receive(:find_empty_crucible).with('Crossing')
+      expect(smelter.send(:reach_crucible, 'Crossing')).to eq('#900')
     end
   end
 end

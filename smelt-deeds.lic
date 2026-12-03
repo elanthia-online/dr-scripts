@@ -1,120 +1,607 @@
 =begin
   Documentation: https://elanthipedia.play.net/Lich_script_repository#smelt-deeds
+
+  Smelts deeds of a metal into ingots and deeds each ingot, using item ids for
+  every command (deeds, the material, the crucible, the ingot, the packet and
+  the containers).
+
+    ;smelt-deeds                              every metal with two or more raw-piece deeds
+    ;smelt-deeds <material>                   every carried raw-piece deed of that metal
+    ;smelt-deeds <material> from=<container>  only deeds inside that container (an item id)
+    ;smelt-deeds <material> to=<container>    where the new ingot deeds go (an item id)
+    ;smelt-deeds <material> dry               list the deeds, change nothing
+
+  e.g. ;smelt-deeds damite from=123456789 to=987654321
+
+  New ingot deeds go into to=, else into the from= container, else are stowed.
+  Never into the eddy or an autolooter (lootsack, lootbelt: nothing can be put
+  in).
+
+  Deeds are found once, at the start, in the inventory feed: the deeded item is
+  listed inside its deed ("a huge silversteel bar" inside "a bar silversteel
+  deed"), so a deed's material is read from that item (else from the deed's
+  name). Deeds inside a register, a vault, a bucket, another deed or a container
+  within the eddy are left alone, as are deeds in hand. Ingot deeds are not
+  smelted again by the plain run. The new ingot deeds are never smelted again in
+  the same run.
+
+  Each round:
+    1. an empty crucible in the crafting town (force_crafting_town, else
+       hometown); the crucible is named by its room object id, or as
+       "crucible" when only the room description has one;
+    2. for each deed: get #<deed>, tap #<deed>, put #<material> in the crucible,
+       until it is full ("... at once would be dangerous"); the piece that did
+       not fit is stowed and goes in first next round. A deed tapped too soon
+       ("The worker explains": a deed can be tapped only 10 minutes after it was
+       made, and only in a society hall) is put back and skipped;
+    3. ;smelt smelts the crucible;
+    4. push #<ingot> with the packet, and the deed goes to the destination.
+  Rounds repeat until no deed of the material is left.
+
+  The packet of deed claim forms is kept in hand from the push until ;smelt
+  starts (;smelt needs empty hands), then put away by id.
+
+  It stops, saying why, on any reply it does not know. It never trashes
+  anything.
 =end
 
+# Everything lives inside the SmeltDeeds class: Lich evaluates scripts inside
+# Lich::Common, so top-level defs or constants would leak into later scripts.
 class SmeltDeeds
-  def initialize
-    arg_definitions = [
-      [
-        { name: 'material', regex: /\w+/i, optional: true, description: 'Single material to smelt' }
-      ]
-    ]
-    args = parse_args(arg_definitions)
-    alloys = %w[steel bronze pewter brass]
-    all_metals = get_data('items').metal_types - alloys
-    all_metals += [args.material] if args.material && alloys.include?(args.material)
+  # Metals that are alloys by name; a run without a material skips them, as
+  # the old script did.
+  ALLOY_METALS = %w[steel bronze pewter brass].freeze
+  # Containers whose deeds are never taken. The feed lists a deeded item inside
+  # its deed, so a deed counts as one too.
+  SKIP_PARENT_RE = /\b(vault|bucket|register|deed)\b/i
+  EDDY_RE = /\b(eddy|portal)\b/i
+  # Containers nothing may be put into: the eddy, and autolooters ("You can't
+  # put items into a heavy Imperial weave cloth lootsack.  You can only take
+  # items out.").
+  NO_PUT_RE = /\b(eddy|portal|loot(sack|belt))\b/i
+  # Word options of the script.
+  FLAGS = %w[
+    dry
+  ].freeze
 
-    unless DRCI.search?('deed')
-      echo '***NO DEEDS FOUND TO SMELT***'
-      return
-    end
+  TAP_IN_HAND = /^You pick up/
+  TAP_TOO_NEW = /^The worker explains/
+  TAP_AT_FEET = /^The ingot rests safely at your feet/
+  TAP_REPLIES = [TAP_IN_HAND, TAP_TOO_NEW, TAP_AT_FEET, /^What were you referring to/, /^I could not find/].freeze
 
-    @equipment_manager = EquipmentManager.new
+  PUT_FULL = /at once would be dangerous/
+  PUT_FAILS = [/What were you referring to/, /I could not find/, /too heavy/, /any more room/, /can't fit/,
+               /no room/, /You can't put/].freeze
+  PUT_REPLIES = [/^You put/, PUT_FULL, *PUT_FAILS].freeze
 
-    @equipment_manager.empty_hands
+  PUSH_OK = /^You push the .* to the side and tear off a claim notice/
+  PUSH_REPLIES = [PUSH_OK, /does not look like something that can be deeded/, /needs to be held or on the ground/,
+                  /What were you referring to/, /I could not find/].freeze
 
-    results = reget(100, 'A deed for')
-    waitrt?
-
-    results
-      .each_with_object([]) { |line, array| array << line.match(/A deed for (.+) (.*) (.+) is in/)[2] }
-      .each_with_object(Hash.new(0)) { |name, counts| counts[name] += 1 }
-      .select { |metal, _count| all_metals.include?(metal) }
-      .reject { |_metal, count| count <= 1 }
-      .reject { |metal, _count| metal.nil? }
-      .reject { |metal, _count| args.material && metal !~ /#{args.material}/i }
-      .each_key { |metal| smelt(metal) }
+  # Reads the script arguments: a material, from=<id>, to=<id> and the FLAGS,
+  # in any order.
+  #
+  # @param words [Array<String>] e.g. ["damite", "from=123", "to=456", "dry"]
+  # @return [Hash] :material, :from, :to (Strings or nil), a Boolean per flag
+  def self.read_args(words)
+    words = Array(words).compact.map { |w| w.to_s.strip }.reject(&:empty?)
+    id_for = ->(key) { words.map { |w| w[/\A#{key}=#?(\d+)\z/i, 1] }.compact.first }
+    rest = words.reject { |w| w.include?('=') || FLAGS.any? { |f| w.casecmp?(f) } }
+    args = { material: rest.first&.downcase, from: id_for.call('from'), to: id_for.call('to') }
+    FLAGS.each { |f| args[f.to_sym] = words.any? { |w| w.casecmp?(f) } }
+    args
   end
 
-  def smelt(metal)
-    settings = get_settings
+  # True when the text names the material as a whole word ("steel" is not in
+  # "silversteel" or "icesteel").
+  #
+  # @param text [String] an item name
+  # @param material [String] e.g. "damite"
+  # @return [Boolean]
+  def self.names_material?(text, material)
+    return false if material.to_s.empty?
 
+    text.to_s.match?(/(?<![\w-])#{Regexp.escape(material)}(?![\w-])/i)
+  end
+
+  # True when the deed is for the material: read from the item inside the deed
+  # when the feed lists it, else from the deed's own name.
+  #
+  # @param deed [Object] inventory feed item (noun "deed")
+  # @param inside [Object, nil] the feed item inside the deed
+  # @param material [String]
+  # @return [Boolean]
+  def self.deed_for?(deed, inside, material)
+    if inside
+      return true if inside.adjective.to_s.casecmp?(material.to_s)
+
+      return names_material?(inside.name, material)
+    end
+    names_material?(deed.name, material)
+  end
+
+  # The deeds to smelt, in feed order.
+  #
+  # @param items [Array] inventory feed items (id, noun, name, adjective, relation, parent_id)
+  # @param by_id [Hash{String=>Object}] the same items by id
+  # @param material [String]
+  # @param from [String, nil] only deeds inside this container (at any depth)
+  # @param ingots [Boolean] ingot deeds instead of raw-piece deeds
+  # @return [Array<Object>] the deed items
+  def self.select_deeds(items, by_id, material, from: nil, ingots: false)
+    inside = items.group_by { |i| i.parent_id.to_s }
+    items.select do |deed|
+      next false unless deed.noun.to_s == 'deed' && %w[in on].include?(deed.relation.to_s)
+      next false unless reachable?(deed, by_id)
+      next false if from && !inside_of?(deed, from, by_id)
+
+      item = Array(inside[deed.id.to_s]).first
+      next false if ingot_deed?(deed, item) != ingots
+
+      deed_for?(deed, item, material)
+    end
+  end
+
+  # True for a deed of an ingot (the plain run smelts only raw pieces: bars,
+  # lumps, shards...).
+  #
+  # @param deed [Object] inventory feed item (the deed)
+  # @param inside [Object, nil] the item the feed lists inside the deed
+  # @return [Boolean]
+  def self.ingot_deed?(deed, inside)
+    return inside.noun.to_s == 'ingot' if inside
+
+    deed.name.to_s =~ /\bingot\b/i ? true : false
+  end
+
+  # The feed item inside a deed (the deeded material), or nil.
+  #
+  # @param deed [Object] inventory feed item
+  # @param items [Array] inventory feed items
+  # @return [Object, nil]
+  def self.deeded_item(deed, items)
+    items.find { |i| i.parent_id.to_s == deed.id.to_s }
+  end
+
+  # True when the deed can be got: no register, vault, bucket or deed above it,
+  # the chain ends at something worn, and it is not in a container within the
+  # eddy (a deed loose in the eddy is got through the portal).
+  #
+  # @param item [Object] inventory feed item
+  # @param by_id [Hash{String=>Object}]
+  # @return [Boolean]
+  def self.reachable?(item, by_id)
+    node = item
+    12.times do
+      parent = by_id[node.parent_id.to_s]
+      return false if parent.nil?
+
+      text = label(parent)
+      return false if text =~ SKIP_PARENT_RE
+      return node.equal?(item) if text =~ EDDY_RE
+      return true if parent.relation.to_s == 'worn'
+
+      node = parent
+    end
+    false
+  end
+
+  # True when the item is inside the container, at any depth.
+  # @return [Boolean]
+  def self.inside_of?(item, container_id, by_id)
+    node = item
+    12.times do
+      return true if node.parent_id.to_s == container_id.to_s
+
+      node = by_id[node.parent_id.to_s]
+      return false if node.nil?
+    end
+    false
+  end
+
+  # True when the item sits directly in the eddy.
+  # @return [Boolean]
+  def self.in_eddy?(item, by_id)
+    parent = by_id[item.parent_id.to_s]
+    !parent.nil? && label(parent).match?(EDDY_RE)
+  end
+
+  # True when items may be put into the container (not the eddy or an autolooter).
+  # @param container [Object, nil] inventory feed item
+  # @return [Boolean]
+  def self.can_put_in?(container)
+    !container.nil? && !label(container).match?(NO_PUT_RE)
+  end
+
+  # Carried deed claim packets, by id: those whose name or description says
+  # deed or claim first, then any other carried packet (a wrong packet makes
+  # the push fail, which stops the run).
+  # @return [Array<String>]
+  def self.packet_ids(items, by_id)
+    packets = items.select { |i| i.noun.to_s == 'packet' && reachable?(i, by_id) && !in_eddy?(i, by_id) }
+    claims, others = packets.partition { |i| "#{i.name} #{i.respond_to?(:long) ? i.long : nil}" =~ /deed|claim/i }
+    (claims + others).map { |i| i.id.to_s }
+  end
+
+  # The crucible among room objects.
+  # @param objs [Array] GameObj room objects
+  # @return [Object, nil]
+  def self.crucible_in(objs)
+    Array(objs).find { |o| o.noun.to_s == 'crucible' && o.id }
+  end
+
+  # How to name the crucible in a PUT: "#<id>" when it is a room object, else
+  # "crucible" when the room text has one. Some foundries only describe theirs
+  # ("a blackened granite crucible hangs by stout chain", Crossing): no object,
+  # no id, but PUT ... IN CRUCIBLE works (find_empty_crucible's own LOOK IN
+  # CRUCIBLE answers there). nil when neither.
+  #
+  # @param objs [Array] GameObj room objects
+  # @param room_text [String, nil] the room description
+  # @return [String, nil]
+  def self.crucible_ref(objs, room_text)
+    obj = crucible_in(objs)
+    return "##{obj.id}" if obj
+
+    room_text.to_s.match?(/\bcrucible\b/i) ? 'crucible' : nil
+  end
+
+  # What a TAP of a deed did.
+  # @param reply [String] the matched reply ('' on timeout)
+  # @return [Symbol] :in_hand, :too_new, :at_feet or :unknown
+  def self.tap_result(reply)
+    case reply.to_s
+    when TAP_IN_HAND then :in_hand
+    when TAP_TOO_NEW then :too_new
+    when TAP_AT_FEET then :at_feet
+    else :unknown
+    end
+  end
+
+  # What a PUT into the crucible did.
+  # @param reply [String]
+  # @return [Symbol] :ok, :full or :unknown
+  def self.put_result(reply)
+    case reply.to_s
+    when /^You put/ then :ok
+    when PUT_FULL then :full
+    else :unknown
+    end
+  end
+
+  # The town whose crucibles are used: force_crafting_town, else hometown, as
+  # DRCC.crafting_hometown does (a setup yaml can inherit a hometown far from
+  # where the character crafts).
+  #
+  # @param settings [OpenStruct] get_settings
+  # @return [String]
+  def self.crafting_town(settings)
+    return DRCC.crafting_hometown(settings) if defined?(DRCC) && DRCC.respond_to?(:crafting_hometown)
+
+    settings.force_crafting_town || settings.hometown
+  end
+
+  # @return [String] noun and name together, for matching
+  def self.label(item)
+    [item.noun, item.name].join(' ')
+  end
+
+  # @param argv [Array<String>] script arguments
+  def initialize(argv = [])
+    @args = self.class.read_args(argv)
+    @leftover = nil
+    @packet_id = nil
+    @spares = []
+    @counts = Hash.new(0)
+  end
+
+  # Smelts the named metal, or every metal with two or more deeds when none is
+  # named (or lists them with 'dry').
+  # @return [void]
+  def run
+    snapshot
+    materials = @args[:material] ? [@args[:material]] : metals_with_deeds
+    return echo('***NO DEEDS FOUND TO SMELT***') if materials.empty?
+
+    materials.each { |material| run_material(material) }
+  end
+
+  private
+
+  # Smelts one metal's deeds the way the arguments ask.
+  # @param material [String]
+  # @return [void]
+  def run_material(material)
+    @counts = Hash.new(0)
+    deeds = self.class.select_deeds(@items, @by_id, material, from: @args[:from])
+    where = @args[:from] ? " in #{@by_id[@args[:from]]&.name} (##{@args[:from]})" : ''
+    kind = 'deed(s)'
+    echo "#{deeds.size} #{material} #{kind}#{where}; new deeds go to #{destination_label}"
+    return echo("Nothing to smelt: #{deeds.size} deed(s).") if @args[:dry] || deeds.empty?
+
+    smelt_all(deeds)
+  end
+
+  # Metals (from the items data, alloys left out) with two or more deeds, as
+  # the run without a material smelts.
+  # @return [Array<String>]
+  def metals_with_deeds
+    (get_data('items').metal_types - ALLOY_METALS).select do |metal|
+      self.class.select_deeds(@items, @by_id, metal, from: @args[:from]).size > 1
+    end
+  end
+
+  # Reads the inventory feed and checks the from= and to= containers.
+  # @return [void]
+  def snapshot
+    inv = Lich::Common::Inventory.refresh(timeout: 20)
+    finish('The inventory feed did not answer. Stopping.') unless inv
+    @items = inv.all
+    @by_id = @items.to_h { |i| [i.id.to_s, i] }
+    @spares = self.class.packet_ids(@items, @by_id)
+    from = @args[:from]
+    to = @args[:to]
+    finish("No container ##{from} (from=) in the inventory. Stopping.") if from && !@by_id[from]
+    finish("No container ##{to} (to=) in the inventory. Stopping.") if to && !@by_id[to]
+    finish("Nothing can be put into #{@by_id[to].name} (##{to}). Choose another to=. Stopping.") \
+      if to && !self.class.can_put_in?(@by_id[to])
+    @dest = to || (from if self.class.can_put_in?(@by_id[from]))
+  end
+
+  # @return [String]
+  def destination_label
+    @dest ? "#{@by_id[@dest]&.name} (##{@dest})" : 'stow'
+  end
+
+  # Smelts round after round until no deed is left.
+  # @param deeds [Array<Object>] feed deeds, in order
+  # @return [void]
+  def smelt_all(deeds)
+    settings = load_settings
+    check_tools(settings)
+    finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
+    # Make sure a packet can be had before anything is tapped.
+    hold_packet
+    queue = deeds.dup
+    town = self.class.crafting_town(settings)
+    echo "Crucibles in #{town} (force_crafting_town, else hometown)."
+    until queue.empty? && @leftover.nil?
+      crucible = reach_crucible(town)
+      finish('No crucible here (no room object and none in the room description). Stopping.') unless crucible
+      loaded = load_crucible(queue, crucible)
+      break if loaded.zero?
+
+      put_away_packet
+      DRC.wait_for_script_to_complete('smelt')
+      @counts[:smelted] += 1
+      deed_ingot
+    end
+    put_away_packet
+    echo "smelt-deeds: #{@counts[:smelted]} crucible(s) smelted from #{@counts[:tapped]} deed(s), " \
+         "#{@counts[:deeded]} ingot deed(s) made; skipped #{@counts[:too_new]} too new"
+  end
+
+  # @return [OpenStruct] the settings to smelt with
+  def load_settings
+    get_settings
+  end
+
+  # Goes to an empty society crucible in the crafting town.
+  # @return [String, nil] the crucible reference for PUT (see crucible_ref)
+  def reach_crucible(town)
+    ref = nil
+    unless ref
+      DRCC.find_empty_crucible(town)
+      ref = self.class.crucible_ref(Array(GameObj.loot) + Array(GameObj.room_desc), XMLData.room_description)
+    end
+    ref
+  end
+
+  # Stops when a smelting tool is missing.
+  # @return [void]
+  def check_tools(settings)
     tools = settings.adjustable_tongs ? %w[rod bellows tongs] : %w[rod bellows shovel]
-    unless tools.all? { |tool| DRCI.exists?(tool) }
-      echo 'A TOOL WAS MISSING. FIND IT AND RESTART'
-      exit
-    end
-
-    # The crafting town (force_crafting_town, else hometown), as forge and smith use.
-    DRCC.find_empty_crucible(DRCC.crafting_hometown(settings))
-
-    prepare_crucible(metal)
-
-    DRC.wait_for_script_to_complete('smelt')
-
-    return unless packet?
-
-    DRC.bput('push my ingot with my packet', 'You push')
-    DRC.bput('stow my deed', 'You put')
-    DRC.bput('stow my packet', 'You put') # TODO: What happens if that was your last deed in the packet?
+    missing = tools.reject { |tool| @items.any? { |i| i.noun.to_s == tool } || DRCI.exists?(tool) }
+    finish("Missing tool(s): #{missing.join(', ')}. Find them and restart. Stopping.") unless missing.empty?
   end
 
-  def packet?
-    case DRC.bput('get my packet', 'You get', 'What were you referring to')
-    when 'What were you referring to'
-      DRC.bput('stow my ingot', 'You put')
-      return false
+  # Fills the crucible: last round's leftover first, then deeds from the queue
+  # until it is full or the queue is empty.
+  #
+  # @param queue [Array<Object>] deeds still to tap (shifted as used)
+  # @param crucible [String] "#<id>" or "crucible" (see crucible_ref)
+  # @return [Integer] pieces put in
+  def load_crucible(queue, crucible)
+    loaded = 0
+    if @leftover
+      finish("Could not get the leftover piece ##{@leftover}. Stopping.") unless DRCI.get_item?("##{@leftover}")
+      piece = @leftover
+      @leftover = nil
+      return 0 unless put_in_crucible(piece, crucible, loaded)
+
+      loaded += 1
     end
-    true
+    while (deed = queue.shift)
+      piece = tap_deed(deed)
+      next unless piece
+      break unless put_in_crucible(piece, crucible, loaded)
+
+      loaded += 1
+    end
+    loaded
   end
 
-  def prepare_crucible(metal)
-    $ORDINALS.each do |ordinal|
-      break unless more_deeds?(ordinal, metal)
+  # Puts a held piece in the crucible. When it is full the piece is stowed for
+  # next round (or, with an empty crucible, the run stops: it can never fit).
+  #
+  # @return [Boolean] true when it went in
+  def put_in_crucible(piece, crucible, loaded)
+    reply = DRC.bput("put ##{piece} in #{crucible}", *PUT_REPLIES)
+    case self.class.put_result(reply)
+    when :ok
+      true
+    when :full
+      finish("##{piece} does not fit even in an empty crucible; it is in your hand. Stopping.") if loaded.zero?
+      finish("Could not stow ##{piece}, which did not fit the crucible. Stopping.") \
+        unless DRCI.stow_item?("##{piece}")
+      @leftover = piece
+      echo "Crucible full after #{loaded} piece(s); ##{piece} goes in first next round."
+      false
+    else
+      finish("Putting ##{piece} in the crucible (#{crucible}) got: #{reply.empty? ? 'no reply' : reply}. Stopping.")
     end
   end
 
-  def more_deeds?(ordinal, metal)
-    loop do
-      return false unless deed?(ordinal, metal)
-      return true unless tap_deed?
-      return false unless load_crucible?(DRC.right_hand)
-      return false unless load_crucible?(DRC.left_hand)
+  # Gets and taps a deed.
+  # @param deed [Object] feed deed
+  # @return [String, nil] id of the material in hand, nil when the deed was skipped
+  def tap_deed(deed)
+    get_deed(deed)
+    tap_held(deed)
+  end
+
+  # Taps a deed already in hand (see tap_deed).
+  # @return [String, nil] id of the material in hand, nil when the deed was skipped
+  def tap_held(deed)
+    inside = self.class.deeded_item(deed, @items)
+
+    loot_before = Array(GameObj.loot).map { |o| o.id.to_s }
+    reply = DRC.bput("tap ##{deed.id}", *TAP_REPLIES)
+    case self.class.tap_result(reply)
+    when :in_hand
+      piece = wait_for_held(noun: nil, except: [deed.id.to_s])
+      finish("Tapped #{deed.name} (##{deed.id}) but nothing new is in hand. Stopping.") unless piece
+      @counts[:tapped] += 1
+      piece.id.to_s
+    when :too_new
+      echo "#{deed.name} (##{deed.id}) is too new to tap (10 minutes after it was made); skipped."
+      put_back(deed.id, deed.parent_id)
+      @counts[:too_new] += 1
+      nil
+    when :at_feet
+      @counts[:tapped] += 1
+      pick_up_at_feet(deed, inside&.noun || 'ingot', loot_before)
+    else
+      finish("Tapping #{deed.name} (##{deed.id}) got: #{reply.empty? ? 'no reply' : reply}. Stopping.")
     end
   end
 
-  def deed?(ordinal, metal)
-    case DRC.bput("get my #{ordinal} #{metal} deed", 'You get', 'What were you referring to')
-    when 'What were you referring to'
-      return false
-    end
-    true
+  # Gets a deed into a hand by id (through the portal when loose in the eddy;
+  # GET #item IN #container for one in a sack, whose items have no id until got).
+  # @return [void]
+  def get_deed(deed)
+    got = if self.class.in_eddy?(deed, @by_id)
+            DRCI.get_item?("##{deed.id}", 'portal')
+          else
+            DRCI.get_item?("##{deed.id}") ||
+              DRC.bput("get ##{deed.id} in ##{deed.parent_id}", /^You get/, /What were you/, /rephrase/)
+                 .start_with?('You get')
+          end
+    finish("Could not get #{deed.name} (##{deed.id}). Stopping.") unless got
   end
 
-  def tap_deed?
-    case DRC.bput('tap my deed', /^You pick up/, /^The worker explains/, /^The ingot rests safely at your feet/)
-    when 'The worker explains'
-      DRC.bput('stow my deed', 'You put')
-      return false
-    when /The ingot rests safely at your feet/ # Anything heavy enough to not be picked up is almost certainly an ingot here
-      DRC.bput('get my ingot', 'You pick up')
-      waitrt?
-      DRC.fix_standing
+  # Picks up what a TAP left at the feet (too heavy to come into the hand):
+  # the new room object of that noun, by id.
+  # @return [String] id of the piece in hand
+  def pick_up_at_feet(deed, noun, loot_before)
+    obj = nil
+    30.times do
+      obj = Array(GameObj.loot).find { |o| o.noun.to_s == noun && !loot_before.include?(o.id.to_s) }
+      break if obj
+
+      pause 0.1
     end
-    true
+    finish("Tapped #{deed.name} (##{deed.id}); the #{noun} is at your feet but was not seen. Stopping.") unless obj
+    finish("Could not pick up the #{noun} ##{obj.id} at your feet. Stopping.") unless DRCI.get_item?("##{obj.id}")
+    waitrt?
+    DRC.fix_standing
+    obj.id.to_s
   end
 
-  def load_crucible?(item)
-    unless item.nil?
-      case DRC.bput("put my #{item} in cruc", 'You put', 'at once would be dangerous')
-      when 'at once would be dangerous'
-        echo '***CRUCIBLE IS FULL***'
-        @equipment_manager.empty_hands
-        return false
-      end
+  # Deeds the ingot ;smelt left in hand and puts the deed away.
+  # @return [void]
+  def deed_ingot
+    ingot = held_items.find { |h| h.noun.to_s == 'ingot' }
+    finish('No ingot in hand after smelting. Stopping.') unless ingot
+    finish("Both hands are full after smelting (#{held_items.map(&:name).join(', ')}). Stopping.") \
+      if held_items.size > 1
+    hold_packet
+    waitrt?
+    reply = DRC.bput("push ##{ingot.id} with my packet", *PUSH_REPLIES)
+    finish("Push did not deed the ingot ##{ingot.id}: #{reply.empty? ? 'no reply' : reply}. Stopping.") \
+      unless reply.match?(PUSH_OK)
+
+    deed = wait_for_held(noun: 'deed')
+    finish("No deed in hand after deeding the ingot ##{ingot.id}. Stopping.") unless deed
+    put_back(deed.id, @dest)
+    @counts[:deeded] += 1
+  end
+
+  # Holds a deed packet: the one in use, else the next carried one.
+  # @return [void]
+  def hold_packet
+    return if @packet_id && held_items.any? { |h| h.id.to_s == @packet_id }
+
+    while (id = @packet_id || @spares.shift)
+      @packet_id = id
+      return if DRCI.get_item?("##{id}")
+
+      echo "Could not get the deed packet ##{id}; trying another."
+      @packet_id = nil
     end
-    true
+    finish('No packet of deed claim forms to deed the ingot with. Stopping.')
+  end
+
+  # Puts the packet away by id (;smelt needs empty hands).
+  # @return [void]
+  def put_away_packet
+    return unless @packet_id && held_items.any? { |h| h.id.to_s == @packet_id }
+
+    finish("Could not stow the deed packet ##{@packet_id}. Stopping.") unless DRCI.stow_item?("##{@packet_id}")
+  end
+
+  # Puts an item into a container by id, or stows it (no container, or one that
+  # takes nothing, or a full one).
+  # @return [void]
+  def put_back(id, container_id)
+    if container_id && self.class.can_put_in?(@by_id[container_id.to_s])
+      reply = DRC.bput("put ##{id} in ##{container_id}", /^You put/, *PUT_FAILS)
+      return if reply.start_with?('You put')
+
+      finish("Putting ##{id} in ##{container_id} got no reply. Stopping.") if reply.empty?
+
+      echo "Could not put ##{id} in ##{container_id} (#{reply}); stowing it."
+    end
+    finish("Could not stow ##{id}. Stopping.") unless DRCI.stow_item?("##{id}")
+  end
+
+  # @return [Array<Object>] the GameObj hands that hold something
+  def held_items
+    [GameObj.right_hand, GameObj.left_hand].select { |h| h&.id }
+  end
+
+  # Waits up to 2 s for a held item other than the packet.
+  # @param noun [String, nil] only an item with this noun
+  # @param except [Array<String>] ids never returned (the deed just tapped)
+  # @return [Object, nil]
+  def wait_for_held(noun:, except: [])
+    skip = except + [@packet_id.to_s]
+    20.times do
+      found = held_items.find { |h| !skip.include?(h.id.to_s) && (noun.nil? || h.noun.to_s == noun) }
+      return found if found
+
+      pause 0.1
+    end
+    nil
+  end
+
+  # @param message [String]
+  # @return [void]
+  def finish(message)
+    echo message
+    echo "A piece that did not fit the crucible (##{@leftover}) is stowed, not deeded." if @leftover
+    exit
   end
 end
 
-SmeltDeeds.new
+SmeltDeeds.new(Script.current.vars.drop(1)).run

@@ -539,6 +539,12 @@ module Harness
     def self.loot
       $room_loot
     end
+
+    # @return [Array<OpenStruct>] the objects named in the room description
+    #   (lich-5 GameObj.room_desc). Specs set $room_desc; reset_data empties it.
+    def self.room_desc
+      $room_desc
+    end
   end
 
   class Flags
@@ -794,6 +800,7 @@ module Harness
     @@_name = nil
     @@_room_count = 0
     @@_roundtime_end = 0
+    @@_room_description = nil
 
     def self._reset
       @@_room_title = nil
@@ -803,6 +810,16 @@ module Harness
       @@_name = nil
       @@_room_count = 0
       @@_roundtime_end = 0
+      @@_room_description = nil
+    end
+
+    # The room description text (lich-5 XMLData.room_description). Defaults to nil.
+    def self.room_description
+      @@_room_description
+    end
+
+    def self.room_description=(val)
+      @@_room_description = val
     end
 
     # When the last roundtime the game set ends (lich-5 xmlparser.rb sets it
@@ -1082,6 +1099,7 @@ module Harness
     $worn_items = []
     $containers = {}
     $room_loot = []
+    $room_desc = []
 
     Flags._reset
     DRSpells._reset
