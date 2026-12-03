@@ -14,7 +14,8 @@ require_relative 'spec_helper'
 #
 # Covered: which pages `label all` (unlabeled only) and `label force` (every page)
 # turn to and label, in both layouts, and that header and totals lines never
-# become a page.
+# become a page. Also that labeling without writing_instrument stops before any
+# game command, while a search needs none.
 load_lic_class('register.lic', 'Register')
 
 describe Register do
@@ -86,6 +87,53 @@ describe Register do
 
     it 'defaults to unlabeled-only when called without an argument' do
       expect(run_find_unlabeled(listing_layout)).to eq([3, 12])
+    end
+  end
+
+  describe '#initialize' do
+    before do
+      allow(DRC).to receive(:message)
+      allow(DRC).to receive(:bput)
+      allow(DRCI).to receive(:stow_hands)
+      allow(register).to receive(:get_item)
+      allow(register).to receive(:stow_item)
+      allow(register).to receive(:turn_register?).and_return(true)
+    end
+
+    def start(args, pen)
+      $parsed_args = OpenStruct.new(args)
+      $test_settings = OpenStruct.new(crafting_container: 'satchel', writing_instrument: pen)
+      register.send(:initialize)
+    end
+
+    [nil, '', '  '].each do |pen|
+      it "stops before any game command when labeling with writing_instrument #{pen.inspect}" do
+        expect { start({ label: 'label', all: 'all' }, pen) }.to raise_error(SystemExit)
+
+        expect(DRC).to have_received(:message).with('Labeling needs writing_instrument set in your YAML: the pen or quill to write deed labels with.')
+        expect(DRCI).not_to have_received(:stow_hands)
+        expect(register).not_to have_received(:get_item)
+        expect(DRC).not_to have_received(:bput)
+      end
+    end
+
+    it 'gets the writing instrument and labels when one is set' do
+      allow(register).to receive(:find_unlabeled)
+
+      start({ label: 'label', all: 'all' }, 'quill')
+
+      expect(register).to have_received(:get_item).with('quill')
+      expect(register).to have_received(:find_unlabeled)
+    end
+
+    it 'searches without a writing instrument' do
+      allow(register).to receive(:search).and_return([])
+      allow(register).to receive(:display_results)
+
+      start({ query: 'bronze' }, nil)
+
+      expect(register).to have_received(:search).with('bronze')
+      expect(register).not_to have_received(:get_item).with('')
     end
   end
 

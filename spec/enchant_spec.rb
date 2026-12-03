@@ -783,149 +783,31 @@ RSpec.describe Enchant do
   describe '#study_instructions' do
     let(:instance) { build_instance }
     let(:name) { 'spongestone instructions' }
+    # The fields of lich-5's DRCC::StudyInstructionsResult that enchant reads.
+    let(:result_class) { Struct.new(:studied?, :discarded?) }
 
-    before(:each) do
-      allow(DRCC).to receive(:get_crafting_item).and_return(true)
-      allow(DRCC).to receive(:stow_crafting_item)
-    end
-
-    it "uses lich-5's DRCC.study_instructions when the installed Lich has it" do
-      result = Struct.new(:studied?).new(true)
-      allow(DRCC).to receive(:study_instructions).with(name, 'backpack', ['burin'], 'toolbelt', true).and_return(result)
+    it "studies with lich-5's DRCC.study_instructions, passing the bag, its items and the belt, without stopping the script" do
+      expect(DRCC).to receive(:study_instructions).with(name, 'backpack', ['burin'], 'toolbelt', true).and_return(result_class.new(true, false))
       expect(DRC).not_to receive(:bput)
 
       expect(instance.send(:study_instructions, name)).to be(true)
     end
 
-    # Reads queued reply lines the way DRC.bput does: lines that match none
-    # of the matchers given are skipped, the matched text of the first that
-    # does is returned, and '' (a timeout) when none is left. When the game
-    # lags, a late Roundtime from an earlier command can come before the
-    # study's own line, so a stub that only hands back canned values would
-    # hide which line counted.
-    def queue_study_replies(*replies)
-      matched = []
-      queue = replies.map(&:dup)
-      allow(DRC).to receive(:bput) do |_command, *matchers|
-        regexes = matchers.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-        lines = queue.shift || []
-        found = nil
-        while found.nil? && (line = lines.shift)
-          regexes.each do |re|
-            next unless (m = line.match(re))
+    it 'answers false when the study did not complete, so the caller can stop with its own reason' do
+      allow(DRCC).to receive(:study_instructions).and_return(result_class.new(false, false))
 
-            matched << line
-            found = m.to_a.first
-            break
-          end
-        end
-        found || ''
-      end
-      matched
+      expect(instance.send(:study_instructions, name)).to be(false)
     end
 
-    it 'counts a study done on each of the three endings of its own line' do
-      ['completely understand all facets of the design.',
-       'comprehend all but several minor details in the text.',
-       "confidently discern most of the design's minutiae."].each do |ending|
-        study_line = "You scan the spongestone instructions with a glance and #{ending}"
-        matched = queue_study_replies([study_line, 'You now feel ready to begin the crafting process.', 'Roundtime: 7 sec.'])
-
-        expect(instance.send(:study_instructions, name)).to be(true)
-        expect(matched).to eq([study_line])
-      end
-    end
-
-    it 'skips a late Roundtime from an earlier command and counts the study line after it' do
-      matched = queue_study_replies(['Roundtime: 8 sec.'] + ENCHANT_LOG[:study_spongestone_instructions])
+    it 'answers true when the study completed on the last use, though the game tossed the instructions' do
+      allow(DRCC).to receive(:study_instructions).and_return(result_class.new(true, true))
 
       expect(instance.send(:study_instructions, name)).to be(true)
-
-      expect(matched).to eq([ENCHANT_LOG[:study_spongestone_instructions].first])
     end
 
-    it 'does not count a late Roundtime followed by the instructions not being in hand' do
-      queue_study_replies(['Roundtime: 8 sec.', 'You must be holding the instructions to study them.'])
-
-      expect(instance.send(:study_instructions, name)).to be(false)
-    end
-
-    it 'does not count a late Roundtime that is the only reply' do
-      queue_study_replies(['Roundtime: 8 sec.'])
-
-      expect(instance.send(:study_instructions, name)).to be(false)
-    end
-
-    it "does not take a player's speech as the study line" do
-      expect(ENCHANT_LOG[:study_wand_instructions].first).to match(Enchant::STUDY_INSTRUCTIONS_DONE)
-      player_lines('You scan the wand instructions with a glance and completely understand all facets of the design.').each do |line|
-        expect(line).not_to match(Enchant::STUDY_INSTRUCTIONS_DONE)
-      end
-    end
-
-    it 'studies twice when the first study asks for another, then puts them back' do
-      queue_study_replies(ENCHANT_LOG[:study_instructions_again], ENCHANT_LOG[:study_spongestone_instructions])
-
-      expect(instance.send(:study_instructions, name)).to be(true)
-
-      expect(DRC).to have_received(:bput).with("study my #{name}", any_args).twice
-      expect(DRCC).to have_received(:stow_crafting_item).with(name, 'backpack', 'toolbelt')
-    end
-
-    it 'does not put back instructions the game threw away' do
-      allow(DRC).to receive(:bput) do
-        Flags[Enchant::STUDY_INSTRUCTIONS_TOSSED_FLAG] = true
-        'You scan the spongestone instructions with a glance and '
-      end
-
-      expect(instance.send(:study_instructions, name)).to be(true)
-
-      expect(DRCC).not_to have_received(:stow_crafting_item)
-    end
-
-    it 'counts a completed study after "1 uses" as the last, and keeps nothing' do
-      queue_study_replies(['[These instructions have only 1 uses remaining.  Study them again to proceed.]'],
-                          ENCHANT_LOG[:study_spongestone_instructions])
-
-      expect(instance.send(:study_instructions, name)).to be(true)
-
-      expect(DRCC).not_to have_received(:stow_crafting_item)
-    end
-
-    it 'fails when the instructions are not in hand (log 1)' do
-      allow(DRC).to receive(:bput).and_return('You must be holding the instructions')
-
-      expect(instance.send(:study_instructions, name)).to be(false)
-    end
-
-    it 'fails without studying when the instructions cannot be fetched' do
-      allow(DRCC).to receive(:get_crafting_item).with(name, 'backpack', ['burin'], 'toolbelt', true).and_return(false)
-      expect(DRC).not_to receive(:bput)
-
-      expect(instance.send(:study_instructions, name)).to be(false)
-    end
-
-    it "asks for another study only on the game's line, not a player's" do
-      expect('[These instructions have only 9 uses remaining.  Study them again to proceed.]').to match(Enchant::STUDY_INSTRUCTIONS_AGAIN)
-      player_lines('These instructions have only 1 uses remaining.  Study them again to proceed.').each do |line|
-        expect(line).not_to match(Enchant::STUDY_INSTRUCTIONS_AGAIN)
-      end
-    end
-
-    it 'fails after three studies that only ever ask for another' do
-      allow(DRC).to receive(:bput).and_return('Study them again')
-
-      expect(instance.send(:study_instructions, name)).to be(false)
-
-      expect(DRC).to have_received(:bput).exactly(3).times
-    end
-
-    it 'removes its flag however it ends' do
-      allow(DRC).to receive(:bput).and_raise(StandardError, 'connection lost')
-
-      expect { instance.send(:study_instructions, name) }.to raise_error(StandardError)
-
-      expect(Flags.matchers).not_to have_key(Enchant::STUDY_INSTRUCTIONS_TOSSED_FLAG)
+    it 'keeps no local copy of the study loop' do
+      expect(Enchant.constants.grep(/STUDY_INSTRUCTIONS/)).to be_empty
+      expect(Enchant.private_instance_methods + Enchant.instance_methods).not_to include(:local_study_instructions)
     end
   end
 
@@ -1443,7 +1325,7 @@ RSpec.describe Enchant, 'whole runs' do
     allow(DRC).to receive(:bput) { |text, *patterns| game.bput(text, patterns) }
     allow(DRC).to receive(:wait_for_script_to_complete) { |*args| game.commons('DRC.wait_for_script_to_complete', *args) }
     allow_any_instance_of(EquipmentManager).to receive(:empty_hands) { game.commons('EquipmentManager#empty_hands') }
-    %i[get_crafting_item stow_crafting_item find_recipe2].each do |name|
+    %i[get_crafting_item stow_crafting_item find_recipe2 study_instructions].each do |name|
       allow(DRCC).to receive(name) { |*args| game.commons("DRCC.#{name}", *args) }
     end
     %i[get_item? lift? dispose_trash].each do |name|
@@ -2184,10 +2066,7 @@ RSpec.describe Enchant, 'whole runs' do
     before(:each) do
       game.call('EquipmentManager#empty_hands')
       game.call('DRC.wait_for_script_to_complete', 'buff', ['enchant'])
-      game.call('DRCC.get_crafting_item', 'spongestone instructions', bag, [], nil, true, gives: 'spongestone instructions')
-      game.command('study my spongestone instructions', ENCHANT_LOG[:study_instructions_again])
-      game.command('study my spongestone instructions', ENCHANT_LOG[:study_spongestone_instructions])
-      game.call('DRCC.stow_crafting_item', 'spongestone instructions', bag, nil, takes: 'spongestone instructions')
+      game.call('DRCC.study_instructions', 'spongestone instructions', bag, [], nil, true, returns: Struct.new(:studied?, :discarded?).new(true, false))
       game.call('DRCC.get_crafting_item', 'brazier', bag, [], nil, gives: 'brazier')
       game.command("get my rock from my #{bag}", ENCHANT_LOG[:get_rock], gives: 'rock')
       game.command('put my rock on my brazier', ENCHANT_LOG[:put_glance])
@@ -2225,10 +2104,7 @@ RSpec.describe Enchant, 'whole runs' do
     before(:each) do
       game.call('EquipmentManager#empty_hands')
       game.call('DRC.wait_for_script_to_complete', 'buff', ['enchant'])
-      game.call('DRCC.get_crafting_item', 'virga wand instructions', bag, [], nil, true, gives: 'virga wand instructions')
-      game.command('study my virga wand instructions', ENCHANT_LOG[:study_instructions_again])
-      game.command('study my virga wand instructions', ENCHANT_LOG[:study_wand_instructions])
-      game.call('DRCC.stow_crafting_item', 'virga wand instructions', bag, nil, takes: 'virga wand instructions')
+      game.call('DRCC.study_instructions', 'virga wand instructions', bag, [], nil, true, returns: Struct.new(:studied?, :discarded?).new(true, false))
       game.call('DRCC.get_crafting_item', 'brazier', bag, [], nil, gives: 'brazier')
       game.command("get my wand from my #{bag}", ENCHANT_LOG[:get_wand], gives: 'redwood wand')
       game.command('put my wand on my brazier', ENCHANT_LOG[:put_glance])
@@ -2259,7 +2135,7 @@ RSpec.describe Enchant, 'whole runs' do
     it 'stops before touching the brazier' do
       game.call('EquipmentManager#empty_hands')
       game.call('DRC.wait_for_script_to_complete', 'buff', ['enchant'])
-      game.call('DRCC.get_crafting_item', 'spongestone instructions', bag, [], nil, true, returns: false)
+      game.call('DRCC.study_instructions', 'spongestone instructions', bag, [], nil, true, returns: Struct.new(:studied?, :discarded?).new(false, false))
 
       expect { run_script(instructions: 'instructions', recipe: 'spongestone', noun: 'rock') }.to raise_error(SystemExit)
 

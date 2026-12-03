@@ -2428,15 +2428,16 @@ RSpec.describe Sew do
     it 'threads the needles it was using by id, not by noun' do
       run_work(needs_thread, 'You carefully thread some cotton thread', out_of_material)
 
-      expect(sent).to include('put my thread on #63049908')
+      expect(sent).to include('put #63116961 on #63049908')
       expect(sent).not_to include('put thread on my sewing needles')
     end
 
     it 'reads the needles id before swap_tool puts the thread in hand' do
       run_work(needs_thread, out_of_material)
 
-      expect(sent[1]).to eq('put my thread on #63049908')
-      expect(sent[1]).not_to include('63116961')
+      # The thread, now in hand, goes by its id; the needles keep the id
+      # read before the swap.
+      expect(sent[1]).to eq('put #63116961 on #63049908')
     end
 
     it 'gets the cotton thread, skipping the restock exit' do
@@ -2455,7 +2456,7 @@ RSpec.describe Sew do
     it 'treats "already threaded" as ready to sew instead of retrying the put' do
       run_work(needs_thread, 'is already threaded with', out_of_material)
 
-      expect(sent).to eq(['push my rucksack with my sewing needles', 'put my thread on #63049908', 'push my rucksack with my sewing needles'])
+      expect(sent).to eq(['push my rucksack with #63049908', 'put #63116961 on #63049908', 'push my rucksack with my sewing needles'])
     end
 
     it 'exits with a message when the needles have no id' do
@@ -2545,7 +2546,7 @@ RSpec.describe Sew do
 
       run_work('knit my needles', '', 'Now the needles must be turned', 'You need a larger amount of material to continue crafting')
 
-      expect(sent).to eq(['knit my needles', 'analyze my knitting needles', 'turn my needles'])
+      expect(sent).to eq(['knit #1', 'analyze #1', 'turn #1'])
     end
 
     it 'gives up after MAX_UNMATCHED misses, naming the command that stalled' do
@@ -3075,6 +3076,9 @@ RSpec.describe Sew do
     let(:swap_stuck) { [false] }
     let(:count_override) { {} }
     let(:next_id) { [9_000_000] }
+    # Tools put in the bag by id, name => id: a GET of the tool takes it
+    # back out, never as a piece of material.
+    let(:tools) { {} }
 
     def hold(hand, name, id)
       if hand == :left
@@ -3157,6 +3161,13 @@ RSpec.describe Sew do
           hold(:right, 'netting instructions', nil)
           next true
         end
+        tool = tools.keys.find { |held| held.end_with?(name) }
+        if tool
+          next false if $right_hand
+
+          hold(:right, tool, tools.delete(tool))
+          next true
+        end
         free = %i[right left].find { |hand| held_id(hand).nil? && (hand == :left ? $left_hand : $right_hand).nil? }
         id = bag.shift
         next false unless id && free
@@ -3165,6 +3176,9 @@ RSpec.describe Sew do
         true
       end
       allow(DRCC).to receive(:stow_crafting_item) do |name, _bag, _belt|
+        # DRCC returns at once for nothing named (an empty hand).
+        next nil unless name
+
         sent << "stow #{name}"
         hand = $right_hand == name ? :right : (:left if $left_hand == name)
         empty(hand) if hand
@@ -3175,11 +3189,17 @@ RSpec.describe Sew do
         hand = hand_of(ref)
         next false unless hand
 
-        bag << held_id(hand)
+        name = hand == :left ? $left_hand : $right_hand
+        if $hand_nouns[name] == sew.instance_variable_get(:@material_noun)
+          bag << held_id(hand)
+        else
+          tools[name] = held_id(hand)
+        end
         empty(hand)
         true
       end
       allow(DRCI).to receive(:in_left_hand?) { |item| item.to_s.start_with?('#') ? item == "##{held_id(:left)}" : $left_hand.to_s.include?(item.to_s) }
+      allow(DRCI).to receive(:in_hands?) { |item| [$left_hand, $right_hand].compact.any? { |held| held.include?(item.to_s) } }
       allow(DRCI).to receive(:dispose_trash) do |ref, _can, _verb|
         sent << "dispose #{ref}"
         hand = hand_of(ref)
@@ -3322,8 +3342,8 @@ RSpec.describe Sew do
     end
 
     it 'stops after MAX_MATERIAL_PIECES pieces, never studying' do
-      7.times { |n| bag << "2591730#{n}" }
-      7.times { |n| yards["2591730#{n}"] = 0 }
+      (Sew::MAX_MATERIAL_PIECES + 2).times { |n| bag << (25_917_300 + n).to_s }
+      (Sew::MAX_MATERIAL_PIECES + 2).times { |n| yards[(25_917_300 + n).to_s] = 0 }
       expect { sew.send(:read_recipe, 'burlap cloth') }.to raise_error(SystemExit)
       expect(sent.count('combine cloth')).to eq(Sew::MAX_MATERIAL_PIECES - 1)
       expect(sent).not_to include('study my instructions')
@@ -3436,7 +3456,7 @@ RSpec.describe Sew do
         expect(bag).to eq(['25917288'])
         expect($left_hand).to be_nil
         expect($right_hand).to be_nil
-        expect(messages).to include('sew: Not enough material to continue crafting netting. Exiting.')
+        expect(messages).to include('sew: Not enough material to continue crafting netting. There is no more burlap cloth in your duffel bag to add. Exiting.')
       end
 
       it 'leaves the knitting needles in hand while knitting, putting only the yarn back' do
@@ -3452,8 +3472,9 @@ RSpec.describe Sew do
         end
         expect { sew.send(:work, 'knit my yarn with my knitting needles') }.to raise_error(SystemExit)
         expect(sent).to include('put #25917288 in duffel bag')
-        expect(sent).not_to include(a_string_starting_with('stow'))
+        expect(sent.last).to eq('put #25917288 in duffel bag')
         expect($right_hand).to eq('polished loimic knitting needles')
+        expect(messages).to eq(['sew: Not enough material to continue crafting netting. There is no more yarn in your duffel bag to add. Exiting.'])
       end
 
       it 'sends no put or stow on the stall stop, leaving the hands as they are' do
@@ -3488,6 +3509,198 @@ RSpec.describe Sew do
         expect(sent).to include('put #25917288 in duffel bag')
         expect(messages).to include("sew: Failed to get 'yardstick'. Cannot continue crafting.")
       end
+    end
+
+    # Book runs (workorders, craft.lic) read no instructions, so the yards
+    # an item needs are only known when the first cut or knit says "You need
+    # a larger amount of material to continue crafting." With more of the
+    # material in the bag, a piece is added and the command sent again.
+    # Workorders, 2026-11-24, shows the full spool: "[workorders]>combine
+    # wool yarn with wool yarn" / "The spool is not large enough to combine
+    # both threads.  Perhaps you could break them apart and combine smaller
+    # portions to a maximum of 400 yards of thread."
+    describe 'topping up a book run on "You need a larger amount of material"' do
+      let(:short_reply) { 'You need a larger amount of material to continue crafting.' }
+      let(:spool_full) { 'The spool is not large enough to combine both threads.  Perhaps you could break them apart and combine smaller portions to a maximum of 400 yards of thread.' }
+      let(:crafting_replies) { [] }
+
+      before do
+        sew.instance_variable_set(:@instructions, false)
+        sew.instance_variable_set(:@cube, nil)
+        sew.instance_variable_set(:@belt, nil)
+        allow(DRCA).to receive(:crafting_magic_routine)
+        allow(sew).to receive(:magic_cleanup)
+        hold(:right, 'clockwork scissors', '25917287')
+        # The crafting command gets crafting_replies in turn; once they run
+        # out the run is taken as under way and the example ends.
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          line = if command.start_with?('cut ', 'knit ')
+                   throw(:under_way) if crafting_replies.empty?
+
+                   crafting_replies.shift
+                 else
+                   reply_for(command)
+                 end
+          patterns.flatten.reject { |pattern| pattern.is_a?(Hash) }
+                  .map { |pattern| line.match(pattern.is_a?(Regexp) ? pattern : /#{pattern}/i) }.compact.first.to_a.first || ''
+        end
+      end
+
+      def knitting_yarn(yards_in_hand)
+        sew.instance_variable_set(:@material_name, 'yarn')
+        sew.instance_variable_set(:@material_noun, 'yarn')
+        sew.instance_variable_set(:@home_tool, 'knitting needles')
+        hold(:left, 'wool yarn', '25917288')
+        hold(:right, 'polished loimic knitting needles', '24321517')
+        $hand_nouns.merge!('wool yarn' => 'yarn', 'yarn' => 'yarn', 'polished loimic knitting needles' => 'needles')
+        yards['25917288'] = yards_in_hand
+      end
+
+      def run(command)
+        catch(:under_way) { sew.send(:work, command) }
+      end
+
+      it 'puts the scissors away, combines another piece in, gets the scissors back and cuts again' do
+        crafting_replies << short_reply
+        bag << '25917300'
+        yards['25917300'] = 50
+        run('cut my burlap cloth with my scissors')
+        expect(sent).to eq(['cut #25917288 with #25917287', 'put #25917287 in duffel bag', 'get burlap cloth', 'combine cloth', 'swap',
+                            'get scissors', 'cut #9000001 with #25917287'])
+        expect(sew.instance_variable_get(:@material_id)).to eq('9000001')
+        expect(held_id(:left)).to eq('9000001')
+        expect(yards['9000001']).to eq(54)
+        expect($right_hand).to eq('clockwork scissors')
+        expect(trashed).to be_empty
+        expect(messages).to be_empty
+      end
+
+      it 'works the piece got on its own when the spool is full and it is the larger, putting the short one back' do
+        knitting_yarn(60)
+        crafting_replies << short_reply
+        combine_into.replace([:refuse])
+        combine_reply.replace(spool_full)
+        bag << '25917300'
+        yards['25917300'] = 380
+        run('knit my yarn with my knitting needles')
+        expect(sent).to eq(['knit #25917288 with #24321517', 'put #24321517 in duffel bag', 'get yarn', 'combine yarn',
+                            'count #25917288', 'count #25917300', 'put #25917288 in duffel bag', 'swap', 'get knitting needles',
+                            'knit #25917300 with #24321517'])
+        expect(sew.instance_variable_get(:@material_id)).to eq('25917300')
+        expect(held_id(:left)).to eq('25917300')
+        expect(bag).to eq(['25917288'])
+        expect($right_hand).to eq('polished loimic knitting needles')
+        expect(trashed).to be_empty
+      end
+
+      it 'stops, both pieces back in the bag and the needles in hand, when the spool is full and the piece got is the smaller' do
+        knitting_yarn(60)
+        crafting_replies << short_reply
+        combine_into.replace([:refuse])
+        combine_reply.replace(spool_full)
+        bag << '25917300'
+        yards['25917300'] = 50
+        expect { run('knit my yarn with my knitting needles') }.to raise_error(SystemExit)
+        expect(bag).to contain_exactly('25917288', '25917300')
+        expect($left_hand).to be_nil
+        expect($right_hand).to eq('polished loimic knitting needles')
+        expect(trashed).to be_empty
+        expect(messages).to eq(["sew: Not enough material to continue crafting netting. Could not combine more yarn into it (#{spool_full}). Exiting."])
+      end
+
+      it 'stays refused when a COUNT gives no yards, never guessing which piece is larger' do
+        knitting_yarn(60)
+        crafting_replies << short_reply
+        combine_into.replace([:refuse])
+        combine_reply.replace(spool_full)
+        bag << '25917300'
+        yards['25917300'] = 380
+        count_override['25917300'] = ''
+        expect { run('knit my yarn with my knitting needles') }.to raise_error(SystemExit)
+        expect(bag).to contain_exactly('25917288', '25917300')
+        expect(messages.last).to start_with('sew: Not enough material to continue crafting netting. Could not combine more yarn into it (The spool is not large enough')
+      end
+
+      it 'never swaps on another refusal ("Those items cannot be combined."), not even to a larger piece' do
+        crafting_replies << short_reply
+        combine_into.replace([:refuse])
+        combine_reply.replace('Those items cannot be combined.')
+        bag << '25917300'
+        yards['25917300'] = 50
+        expect { run('cut my burlap cloth with my scissors') }.to raise_error(SystemExit)
+        expect(sent).not_to include(a_string_starting_with('count '))
+        expect(bag).to contain_exactly('25917288', '25917300')
+        expect(messages.last).to eq('sew: Not enough material to continue crafting netting. Could not combine more burlap cloth into it (Those items cannot be combined.). Exiting.')
+      end
+
+      it 'adds at most MAX_MATERIAL_PIECES - 1 pieces, then stops, never caught as a reply that changes nothing' do
+        crafting_replies.concat([short_reply] * (Sew::MAX_MATERIAL_PIECES + 2))
+        (Sew::MAX_MATERIAL_PIECES + 2).times { |n| bag << (25_917_310 + n).to_s }
+        (Sew::MAX_MATERIAL_PIECES + 2).times { |n| yards[(25_917_310 + n).to_s] = 1 }
+        expect { run('cut my burlap cloth with my scissors') }.to raise_error(SystemExit)
+        expect(sent.count('combine cloth')).to eq(Sew::MAX_MATERIAL_PIECES - 1)
+        expect(messages).to eq(["sew: Not enough material to continue crafting netting. Already added #{Sew::MAX_MATERIAL_PIECES - 1} more pieces of burlap cloth. Exiting."])
+        expect(trashed).to be_empty
+      end
+
+      # Review of #8153 (mrhoribu): six 15-yard scraps and one 90-yard
+      # blanket stopped at 75 yards when only 4 pieces could be added.
+      it 'adds five 15-yard scraps to a 15-yard piece for a 90-yard blanket' do
+        knitting_yarn(15)
+        crafting_replies.concat([short_reply] * 5)
+        5.times do |n|
+          bag << (25_917_320 + n).to_s
+          yards[(25_917_320 + n).to_s] = 15
+        end
+        run('knit my yarn with my knitting needles')
+        expect(sent.count('combine yarn')).to eq(5)
+        expect(yards[held_id(:left)]).to eq(90)
+        expect(sent.last).to eq('knit #9000005 with #24321517')
+        expect(messages).to be_empty
+      end
+
+      it 'stops as before, adding nothing, once the item is under way (no raw material in the left hand)' do
+        hold(:left, 'netting', '25917288')
+        $hand_nouns['netting'] = 'netting'
+        crafting_replies << short_reply
+        bag << '25917300'
+        expect { run('cut my burlap cloth with my scissors') }.to raise_error(SystemExit)
+        expect(sent).not_to include('get burlap cloth', 'put #25917287 in duffel bag')
+        expect(messages).to eq(['sew: Not enough material to continue crafting netting. Exiting.'])
+      end
+
+      it 'stops, getting nothing, when the tool will not go in the bag' do
+        crafting_replies << short_reply
+        bag << '25917300'
+        allow(DRCI).to receive(:put_away_item?) do |ref, container|
+          sent << "put #{ref} in #{container}"
+          false
+        end
+        expect { run('cut my burlap cloth with my scissors') }.to raise_error(SystemExit)
+        expect(sent).not_to include('get burlap cloth')
+        expect(messages.first).to eq('sew: Not enough material to continue crafting netting. Could not put the clockwork scissors away to free a hand for more burlap cloth. Exiting.')
+      end
+    end
+
+    it 'works a larger piece on its own before the study when a full spool refuses the combine' do
+      sew.instance_variable_set(:@noun, 'outfit')
+      sew.instance_variable_set(:@material_name, 'wool yarn')
+      sew.instance_variable_set(:@material_noun, 'yarn')
+      read_reply.replace('   (1) refined fabric yarn (12 yards)')
+      hold(:left, 'wool yarn', '25917288')
+      hold(:right, 'outfit instructions', nil)
+      $hand_nouns['wool yarn'] = 'yarn'
+      combine_into.replace([:refuse])
+      combine_reply.replace('The spool is not large enough to combine both threads.  Perhaps you could break them apart and combine smaller portions to a maximum of 400 yards of thread.')
+      bag << '25917300'
+      yards['25917300'] = 390
+      sew.send(:ensure_enough_material, 'wool yarn')
+      expect(held_id(:left)).to eq('25917300')
+      expect(sew.instance_variable_get(:@material_id)).to eq('25917300')
+      expect(bag).to eq(['25917288'])
+      expect(sent.last(2)).to eq(['count #25917300', 'get outfit instructions'])
+      expect(messages).to be_empty
     end
   end
 
@@ -3597,14 +3810,14 @@ RSpec.describe Sew do
       it 'puts away the held item the command does not name, by id, and sends the same command again' do
         play('knit my needles', free_hand, knit_row, out_of_material)
 
-        expect(sent).to eq(['knit my needles', 'put #29869585 in duffel bag', 'knit my needles', 'knit my needles'])
+        expect(sent).to eq(['knit #29846001', 'put #29869585 in duffel bag', 'knit #29846001', 'knit #29846001'])
         expect(sent).not_to include('put #29846001 in duffel bag')
       end
 
       it "stops on Byd's endless free-hand replies after one put-away, instead of looping" do
         play('knit my needles', *Array.new(50) { free_hand })
 
-        expect(sent.count('knit my needles')).to eq(2)
+        expect(sent.count('knit #29846001')).to eq(2)
         expect(messages).to include("sew: Still no free hand for 'knit my needles' after putting away what was held. Cannot continue crafting outfit.")
       end
 
@@ -3613,7 +3826,7 @@ RSpec.describe Sew do
 
         play('knit my needles', free_hand)
 
-        expect(sent).to eq(['knit my needles'])
+        expect(sent).to eq(['knit #29846001'])
         expect(messages).to include("sew: No free hand for 'knit my needles', and everything held is needed. Cannot continue crafting outfit.")
       end
 
@@ -3624,7 +3837,7 @@ RSpec.describe Sew do
 
         play('push my netting with my sewing needles', free_hand)
 
-        expect(sent).to eq(['push my netting with my sewing needles'])
+        expect(sent).to eq(['push #2 with #1'])
         expect(messages).to include(a_string_starting_with("sew: No free hand for 'push my netting with my sewing needles'"))
       end
 
@@ -3634,7 +3847,7 @@ RSpec.describe Sew do
         play('knit my needles', free_hand)
 
         expect(messages).to include('sew: Could not put the wool yarn (#29869585) in your duffel bag to free a hand. Cannot continue crafting outfit.')
-        expect(sent.count('knit my needles')).to eq(1)
+        expect(sent.count('knit #29846001')).to eq(1)
       end
 
       it 'frees a hand again later in the run: the count is of replies in a row' do
@@ -3709,7 +3922,7 @@ RSpec.describe Sew do
         # to the push, the next two to the cut, so no three are the same.
         play('push my outfit with my needles', 'scissor cuts', 'scissor cuts', 'scissor cuts', out_of_material)
 
-        expect(sent).to eq(['push my outfit with my needles', 'cut my outfit with my scissors', 'cut my outfit with my scissors', 'cut my outfit with my scissors'])
+        expect(sent).to eq(['push my outfit with #29846001', 'cut my outfit with my scissors', 'cut my outfit with my scissors', 'cut my outfit with my scissors'])
         expect(messages).not_to include(a_string_matching(/no roundtime/))
       end
 
@@ -3769,7 +3982,7 @@ RSpec.describe Sew do
       it 'stops at once on "You cannot figure out how to do that", with no ANALYZE, and puts the yarn away' do
         play('knit my yarn with my knitting needles', no_design)
 
-        expect(sent).to eq(['knit my yarn with my knitting needles', 'put #29869585 in duffel bag'])
+        expect(sent).to eq(['knit #29869585 with #29846001', 'put #29869585 in duffel bag'])
         expect(messages).to include('sew: The game says no design is in mind for outfit: the study did not take, or it has faded. Cannot continue crafting.')
       end
 
@@ -3778,7 +3991,7 @@ RSpec.describe Sew do
 
         play('knit my needles', bare_needles)
 
-        expect(sent).to eq(['knit my needles'])
+        expect(sent).to eq(['knit #29846001'])
         expect(messages).to include('sew: There is no knitting on the needles to go on with. Cannot continue crafting outfit.')
       end
 
@@ -3805,7 +4018,7 @@ RSpec.describe Sew do
       it 'leaves the bare "You cannot figure out how to do that." to the no-reply path (other scripts read it as done)' do
         play('knit my yarn with my knitting needles', 'You cannot figure out how to do that.', 'Now the needles must be turned to add some ribbing to the piece.', out_of_material)
 
-        expect(sent[1]).to eq('analyze my knitting needles')
+        expect(sent[1]).to eq('analyze #29846001')
         expect(messages).not_to include(a_string_starting_with('sew: The game says no design'))
       end
 
@@ -3815,7 +4028,7 @@ RSpec.describe Sew do
       it "ends Byd's loop in three commands: free the hand, try again, stop" do
         play('knit my needles', free_hand, bare_needles)
 
-        expect(sent).to eq(['knit my needles', 'put #29869585 in duffel bag', 'knit my needles'])
+        expect(sent).to eq(['knit #29846001', 'put #29869585 in duffel bag', 'knit #29846001'])
         expect(messages).to include('sew: There is no knitting on the needles to go on with. Cannot continue crafting outfit.')
       end
     end
@@ -3848,9 +4061,9 @@ RSpec.describe Sew do
       it 'goes on with its own outfit: puts the yarn away, ANALYZEs, knits on' do
         play('knit my yarn with my knitting needles', already, analyze_wip, knit_row, out_of_material)
 
-        expect(sent).to eq(['knit my yarn with my knitting needles', 'put #29869585 in duffel bag',
-                            'analyze my knitting needles', 'knit my needles', 'knit my needles'])
-        expect(sent).not_to include('pull my needles')
+        expect(sent).to eq(['knit #29869585 with #29846001', 'put #29869585 in duffel bag',
+                            'analyze #29846001', 'knit #29846001', 'knit #29846001'])
+        expect(sent).not_to include('pull #29846001')
         expect(messages).to include('sew: The needles already hold an unfinished outfit; going on with it.')
       end
 
@@ -3859,8 +4072,8 @@ RSpec.describe Sew do
 
         play('knit my yarn with my knitting needles', hat, consider, 'You untie and discard an unfinished knitted wool hat from around the needles.', out_of_material)
 
-        expect(sent.first(4)).to eq(['knit my yarn with my knitting needles', 'pull my needles', 'pull my needles', 'knit my yarn with my knitting needles'])
-        expect(sent).not_to include('analyze my knitting needles')
+        expect(sent.first(4)).to eq(['knit #29869585 with #29846001', 'pull #29846001', 'pull #29846001', 'knit #29869585 with #29846001'])
+        expect(sent).not_to include('analyze #29846001')
       end
 
       it 'still discards its noun in another material' do
@@ -3868,8 +4081,8 @@ RSpec.describe Sew do
 
         play('knit my yarn with my knitting needles', silk, out_of_material)
 
-        expect(sent[1]).to eq('pull my needles')
-        expect(sent).not_to include('analyze my knitting needles')
+        expect(sent[1]).to eq('pull #29846001')
+        expect(sent).not_to include('analyze #29846001')
       end
 
       it 'matches the noun as a word: a hatband is not a hat' do
@@ -3878,8 +4091,8 @@ RSpec.describe Sew do
 
         play('knit my yarn with my knitting needles', band, out_of_material)
 
-        expect(sent[1]).to eq('pull my needles')
-        expect(sent).not_to include('analyze my knitting needles')
+        expect(sent[1]).to eq('pull #29846001')
+        expect(sent).not_to include('analyze #29846001')
       end
 
       it 'goes by the noun alone when the run names bare yarn (book runs)' do
@@ -3887,8 +4100,8 @@ RSpec.describe Sew do
 
         play('knit my yarn with my knitting needles', already, analyze_wip, out_of_material)
 
-        expect(sent).to include('analyze my knitting needles')
-        expect(sent).not_to include('pull my needles')
+        expect(sent).to include('analyze #29846001')
+        expect(sent).not_to include('pull #29846001')
       end
 
       # Review of #8084 (mrhoribu): "a knitted hat" and "a lacework hat" are
@@ -3903,8 +4116,8 @@ RSpec.describe Sew do
 
           play('knit my yarn with my knitting needles', knitted_hat, out_of_material)
 
-          expect(sent[1]).to eq('pull my needles')
-          expect(sent).not_to include('analyze my knitting needles')
+          expect(sent[1]).to eq('pull #29846001')
+          expect(sent).not_to include('analyze #29846001')
         end
 
         it "goes on with a knitted hat on a knitted hat's run, article or not" do
@@ -3912,8 +4125,8 @@ RSpec.describe Sew do
 
           play('knit my yarn with my knitting needles', knitted_hat, analyze_wip, out_of_material)
 
-          expect(sent).to include('analyze my knitting needles')
-          expect(sent).not_to include('pull my needles')
+          expect(sent).to include('analyze #29846001')
+          expect(sent).not_to include('pull #29846001')
         end
       end
 
@@ -3923,8 +4136,8 @@ RSpec.describe Sew do
 
         play('knit my yarn with my knitting needles', hat, analyze_wip, out_of_material)
 
-        expect(sent).to include('analyze my knitting needles')
-        expect(sent).not_to include('pull my needles')
+        expect(sent).to include('analyze #29846001')
+        expect(sent).not_to include('pull #29846001')
       end
 
       it 'is not set off by a player saying the line: no pull, no discard' do
@@ -3933,7 +4146,7 @@ RSpec.describe Sew do
         play('knit my yarn with my knitting needles', [speech, out_of_material])
 
         expect(sent).not_to include('pull my needles', 'analyze my knitting needles')
-        expect(messages).to include('sew: Not enough material to continue crafting outfit. Exiting.')
+        expect(messages).to include(a_string_starting_with('sew: Not enough material to continue crafting outfit.'))
       end
 
       it 'goes by the noun alone when the run names no material' do
@@ -4064,7 +4277,7 @@ RSpec.describe Sew do
         studies(["You scan the outfit instructions with a glance and #{ending}", 'Roundtime: 5 sec.'])
 
         expect { sew.send(:study_instructions) }.not_to raise_error
-        expect(sent).to eq(['study my instructions'])
+        expect(sent).to eq(['study #29862597'])
       end
     end
 
@@ -4080,7 +4293,7 @@ RSpec.describe Sew do
       studies(again, done_lines)
 
       expect { sew.send(:study_instructions) }.not_to raise_error
-      expect(sent).to eq(['study my instructions', 'study my instructions'])
+      expect(sent).to eq(['study #29862597', 'study #29862597'])
     end
 
     it 'does not take a late Roundtime from an earlier command as the study' do
@@ -4107,7 +4320,7 @@ RSpec.describe Sew do
       studies(not_holding)
 
       expect { sew.send(:study_instructions) }.to raise_error(SystemExit)
-      expect(sent).to eq(['study my instructions', 'stow outfit instructions', 'put #29869585 in duffel bag'])
+      expect(sent).to eq(['study #29862597', 'stow outfit instructions', 'put #29869585 in duffel bag'])
       expect(messages).to include(stop_message('the game says they are not in hand'))
     end
 
@@ -4129,7 +4342,7 @@ RSpec.describe Sew do
       studies(*Array.new(Sew::MAX_STUDIES) { again }, done_lines)
 
       expect { sew.send(:study_instructions) }.to raise_error(SystemExit)
-      expect(sent.count('study my instructions')).to eq(Sew::MAX_STUDIES)
+      expect(sent.count('study #29862597')).to eq(Sew::MAX_STUDIES)
       expect(messages).to include(stop_message("still told to study them again after #{Sew::MAX_STUDIES} studies"))
     end
 
@@ -4137,7 +4350,7 @@ RSpec.describe Sew do
       studies(['Pryce says, "Study them again."', 'Pryce says, "You scan the outfit instructions with a glance and completely understand all facets of the design."'])
 
       expect { sew.send(:study_instructions) }.to raise_error(SystemExit)
-      expect(sent.count('study my instructions')).to eq(1)
+      expect(sent.count('study #29862597')).to eq(1)
     end
 
     it 'sends no crafting command when the study fails during prep' do
@@ -4237,6 +4450,135 @@ RSpec.describe Sew do
       expect(calls.index(:work)).to be > calls.index(['glance', Sew::BACKLOG_TIMEOUT])
     ensure
       $right_hand = nil
+    end
+  end
+
+  # ===========================================================================
+  # #by_id -- held items go by id, so "my" never reaches a player
+  # ===========================================================================
+  describe '#by_id' do
+    def hand(name, noun, id)
+      OpenStruct.new(name: name, noun: noun, id: id)
+    end
+
+    let(:empty_hand) { hand('Empty', nil, nil) }
+    let(:knitting_needles) { hand('polished loimic knitting needles', 'needles', '29846001') }
+
+    before do
+      allow(GameObj).to receive(:right_hand).and_return(knitting_needles)
+      allow(GameObj).to receive(:left_hand).and_return(empty_hand)
+    end
+
+    # 2026-11-30: "[sew]>push my needles" / "Myya is not here!"
+    it 'sends the held knitting needles by id, so "my" cannot match a player like Myya' do
+      expect(sew.send(:by_id, 'push my needles')).to eq('push #29846001')
+    end
+
+    it 'takes the adjectives as the parser does: each starts a word of the name' do
+      expect(sew.send(:by_id, 'analyze my knitting needles')).to eq('analyze #29846001')
+      expect(sew.send(:by_id, 'analyze my loim knit needles')).to eq('analyze #29846001')
+    end
+
+    it 'leaves a reference whose adjective names another tool' do
+      expect(sew.send(:by_id, 'push my rucksack with my sewing needles')).to eq('push my rucksack with my sewing needles')
+    end
+
+    it 'resolves both references of a two-item command' do
+      allow(GameObj).to receive(:left_hand).and_return(hand('wool yarn', 'yarn', '29869585'))
+
+      expect(sew.send(:by_id, 'knit my yarn with my knitting needles')).to eq('knit #29869585 with #29846001')
+    end
+
+    it 'takes a dotted reference as adjective.noun' do
+      allow(GameObj).to receive(:left_hand).and_return(hand('reinforced duffel bag', 'bag', '61234567'))
+
+      expect(sew.send(:by_id, 'cut my duffel.bag with my scissors')).to eq('cut #61234567 with my scissors')
+    end
+
+    it 'leaves what is not held by name (worn, on the belt, in the bag)' do
+      expect(sew.send(:by_id, 'touch my armband')).to eq('touch my armband')
+    end
+
+    it 'leaves a reference that both hands match' do
+      allow(GameObj).to receive(:left_hand).and_return(hand('smooth knitting needles', 'needles', '29846002'))
+
+      expect(sew.send(:by_id, 'push my needles')).to eq('push my needles')
+    end
+
+    it 'keeps an id already in the command' do
+      allow(GameObj).to receive(:right_hand).and_return(hand('cotton thread', 'thread', '63116961'))
+
+      expect(sew.send(:by_id, 'put my thread on #63049908')).to eq('put #63116961 on #63049908')
+    end
+
+    it 'goes by the noun, not by a word that only ends the name' do
+      allow(GameObj).to receive(:right_hand).and_return(hand('knitted outfit instructions', 'instructions', '29862597'))
+
+      expect(sew.send(:by_id, 'read my outfit instructions')).to eq('read #29862597')
+      expect(sew.send(:by_id, 'analyze my outfit')).to eq('analyze my outfit')
+    end
+
+    it 'changes nothing with empty hands, or in a command with no "my"' do
+      allow(GameObj).to receive(:right_hand).and_return(empty_hand)
+
+      expect(sew.send(:by_id, 'push my needles')).to eq('push my needles')
+      allow(GameObj).to receive(:right_hand).and_return(knitting_needles)
+      expect(sew.send(:by_id, 'glance')).to eq('glance')
+      expect(sew.send(:by_id, 'count #25917288')).to eq('count #25917288')
+    end
+  end
+
+  # ===========================================================================
+  # #cube_ref -- the worn cube by id
+  # ===========================================================================
+  describe '#cube_ref' do
+    def worn(name, noun, id)
+      OpenStruct.new(name: name, noun: noun, id: id)
+    end
+
+    let(:armguard) { worn("pugilist's armguard of layered black steel plates", 'armguard', '110632789') }
+
+    before { sew.instance_variable_set(:@cube, 'pugilist armguard') }
+    after { $worn_items = nil }
+
+    # Mahtra's cube_armor_piece; the worn list's name has "pugilist's",
+    # which the game's parser, and this rule, take "pugilist" to start.
+    it 'names the one worn item the setting means by its id' do
+      $worn_items = [worn('slender onyx-hide tailor\'s toolbelt', 'toolbelt', '110632772'), armguard]
+
+      expect(sew.send(:cube_ref)).to eq('#110632789')
+    end
+
+    it 'keeps "my <setting>" before the worn list has streamed' do
+      $worn_items = nil
+
+      expect(sew.send(:cube_ref)).to eq('my pugilist armguard')
+    end
+
+    it 'keeps "my <setting>" when nothing worn matches, or two do' do
+      $worn_items = [worn('iron bracer', 'bracer', '1')]
+      expect(sew.send(:cube_ref)).to eq('my pugilist armguard')
+
+      $worn_items = [armguard, worn("pugilist's armguard of dented iron", 'armguard', '110632790')]
+      expect(sew.send(:cube_ref)).to eq('my pugilist armguard')
+    end
+
+    it 'touches the cube by id at the start of work' do
+      $worn_items = [armguard]
+      sew.instance_variable_set(:@cube, 'pugilist armguard')
+      allow(DRCA).to receive(:crafting_magic_routine)
+      allow(sew).to receive(:renew_rental)
+      allow(sew).to receive(:assemble_part)
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *|
+        sent << command
+        raise 'second command' if sent.size > 1
+
+        'You reach out and touch'
+      end
+
+      expect { sew.send(:work, 'analyze my rucksack') }.to raise_error(RuntimeError, 'second command')
+      expect(sent.first).to eq('touch #110632789')
     end
   end
 end

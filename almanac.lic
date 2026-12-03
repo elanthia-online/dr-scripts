@@ -6,10 +6,7 @@ $ALMANAC = nil
 
 class Almanac
   def initialize
-    unless DRSkill.list.map(&:rank).any? { |skill| skill < 1750 }
-      DRC.message("All skills are capped, exiting")
-      exit
-    end
+    exit_if_all_skills_capped
     settings = get_settings
     UserVars.almanac_last_use ||= Time.now - 600
     @no_use_scripts = settings.almanac_no_use_scripts
@@ -36,6 +33,10 @@ class Almanac
 
   def run
     loop do
+      # A skill can cap while the script runs. Capped skills read 34/34, so
+      # no skill is left to pick and use_almanac would return every second
+      # without studying or starting the cooldown.
+      exit_if_all_skills_capped
       result = use_almanac unless should_not_use_almanac?
       if result == :not_found
         DRC.message('Almanac not found, exiting')
@@ -48,8 +49,12 @@ class Almanac
   def use_almanac
     unless @almanac_skills.empty?
       training_skill = almanac_sort_by_rate_then_rank(@priority_skills) || almanac_sort_by_rate_then_rank(@almanac_skills) || skill_with_lowest_mindstate
+      unless training_skill
+        # Nothing to train right now: check again in a minute, not every second.
+        UserVars.almanac_last_use = Time.now - 540
+        return
+      end
       echo("training skill is #{training_skill}")
-      return unless training_skill
     end
 
     # Pause scripts to prevent interference
@@ -69,6 +74,14 @@ class Almanac
     # and can cause combat-trainer to hang if it's trying to use a twohanded weapon.
     pause 1
     clear
+
+    # should_not_use_almanac? checked the no-use scripts before the pause, but a
+    # script can start in between (taskmaster starting remedy). It isn't in the
+    # pause list, so it keeps running and loses a hand to the almanac.
+    if running_no_use_scripts?
+      DRC.safe_unpause_list(scripts_to_unpause)
+      return
+    end
 
     unless DRCI.get_item_if_not_held?(@almanac) && DRCI.in_hands?(@almanac)
       if DRCI.exists?(@almanac)
@@ -93,6 +106,26 @@ class Almanac
 
   private
 
+  def exit_if_all_skills_capped
+    return unless all_skills_capped?
+
+    DRC.message('All skills are capped, exiting')
+    exit
+  end
+
+  # An empty list means the skills haven't been parsed yet, not that they are capped.
+  def all_skills_capped?
+    skills = almanac_trainable_skills
+    !skills.empty? && skills.all? { |skill| skill.rank.to_i >= 1750 }
+  end
+
+  # Skills the almanac can pick. EXP ALL 0 lists untrained skills at rank 0 (a
+  # capped character still shows "Mechanical Lore: 0"), and those must count as
+  # neither trainable nor uncapped.
+  def almanac_trainable_skills
+    DRSkill.list.reject { |skill| skill.rank.to_i.zero? || skill.name == 'Mechanical Lore' }
+  end
+
   def almanac_sort_by_rate_then_rank(skills)
     skills
       .select { |skill| DRSkill.getxp(skill) < 18 }
@@ -100,15 +133,10 @@ class Almanac
   end
 
   def skill_with_lowest_mindstate
-    list = []
-    DRSkill.list
-           .map { |skill| [skill.name, skill.exp, skill.rank] }
-           .select { |element| element[1] }
-           .reject { |_skill, _exp, rank| (rank.to_i == 1750 || rank.to_i == 0) }
-           .reject { |skill, _exp| skill == "Mechanical Lore" }
-           .select { |skill, exp| list.append [skill, exp] }
-    skill = list.sort_by(&:last).first[0].sub(/(Lunar|Life|Arcane|Holy|Elemental)\s/, '')
-    return skill
+    skill = almanac_trainable_skills
+            .reject { |s| s.rank.to_i >= 1750 }
+            .min_by(&:exp)
+    skill&.name&.sub(/(Lunar|Life|Arcane|Holy|Elemental)\s/, '')
   end
 
   def study_almanac
