@@ -248,6 +248,36 @@ RSpec.describe SmeltDeeds do
     end
   end
 
+  describe '.phk_ok?' do
+    it 'is true with Platinum Hands of Kertigen up for 10 minutes or more' do
+      expect(SmeltDeeds.phk_ok?('Platinum Hands of Kertigen' => 10)).to be true
+      expect(SmeltDeeds.phk_ok?('Platinum Hands of Kertigen' => 45, 'Other' => 1)).to be true
+    end
+
+    it 'is false when it is down or under 10 minutes' do
+      expect(SmeltDeeds.phk_ok?('Platinum Hands of Kertigen' => 9)).to be false
+      expect(SmeltDeeds.phk_ok?('Other' => 99)).to be false
+      expect(SmeltDeeds.phk_ok?(nil)).to be false
+    end
+  end
+
+  describe '#ensure_phk' do
+    let(:smelter) { SmeltDeeds.new(%w[damite]) }
+
+    it 'casts nothing for a character who is not a Trader' do
+      allow(DRStats).to receive(:guild).and_return('Cleric')
+      expect(DRC).not_to receive(:wait_for_script_to_complete)
+      smelter.send(:ensure_phk)
+    end
+
+    it 'has a Trader recast PHK when it is down' do
+      allow(DRStats).to receive(:guild).and_return('Trader')
+      allow(DRSpells).to receive(:active_spells).and_return({})
+      expect(DRC).to receive(:wait_for_script_to_complete).with('buff', %w[phk force])
+      smelter.send(:ensure_phk)
+    end
+  end
+
   describe 'round handling' do
     let(:smelter) { SmeltDeeds.new(%w[damite]) }
     let(:pack) { item.new(id: 'pack', noun: 'pack', name: 'a pack', relation: 'worn', parent_id: 'player') }

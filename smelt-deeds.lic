@@ -47,6 +47,9 @@
   it away!") the next carried packet is used, else a large one is ordered at the
   crafting town's deed shop (base-crafting deeds: room and large_number).
 
+  Before each smelt a Trader keeps Platinum Hands of Kertigen (PHK) up with at
+  least 10 minutes left; otherwise ;buff phk force casts it.
+
   The crucible: with use_private_forge set, the private forge of the crafting
   town when it has one (DRCC.go_to_private_forge), else a society crucible.
 
@@ -59,6 +62,8 @@
 class SmeltDeeds
   PACKET_FLAG = 'smelt-deeds-packet-out'
   PACKET_OUT = /The deed packet appears out of deeds, so you toss it away/
+  PHK = 'Platinum Hands of Kertigen'
+  PHK_MIN_MINUTES = 10
   CRUCIBLE_EMPTY = /^There is nothing in there/
   # Metals that are alloys by name; a run without a material skips them, as
   # the old script did.
@@ -243,6 +248,14 @@ class SmeltDeeds
     reply.to_s.match?(CRUCIBLE_EMPTY)
   end
 
+  # True when PHK is up with at least PHK_MIN_MINUTES left.
+  # @param active [Hash{String=>Integer}] DRSpells.active_spells (name => minutes)
+  # @return [Boolean]
+  def self.phk_ok?(active)
+    minutes = (active || {})[PHK]
+    !minutes.nil? && minutes.to_i >= PHK_MIN_MINUTES
+  end
+
   # The crucible among room objects.
   # @param objs [Array] GameObj room objects
   # @return [Object, nil]
@@ -394,6 +407,7 @@ class SmeltDeeds
       break if loaded.zero?
 
       put_away_packet
+      ensure_phk
       DRC.wait_for_script_to_complete('smelt')
       @counts[:smelted] += 1
       deed_ingot
@@ -407,6 +421,17 @@ class SmeltDeeds
   # @return [OpenStruct] the settings to smelt with
   def load_settings
     @args[:settings] ? get_settings([@args[:settings]]) : get_settings
+  end
+
+  # A Trader casts PHK unless it is up with at least 10 minutes left.
+  # @return [void]
+  def ensure_phk
+    return unless DRStats.guild == 'Trader'
+    return if self.class.phk_ok?(DRSpells.active_spells)
+
+    echo "#{PHK} is down or short; ;buff phk force."
+    DRC.wait_for_script_to_complete('buff', %w[phk force])
+    echo "#{PHK} still not up after ;buff phk force; smelting anyway." unless DRSpells.active_spells[PHK]
   end
 
   # Goes to a crucible: the private forge when use_private_forge is set and it
