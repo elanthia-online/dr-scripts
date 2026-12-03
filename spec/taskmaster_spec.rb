@@ -2279,6 +2279,109 @@ RSpec.describe TaskMaster do
           expect(build.npc_here?('zasele')).to be(true)
         end
       end
+
+      # Her answer to a GIVE proves she is in the room, so the next hand-in in
+      # the same room needs no LOOK. In the 2026-11-19 logs every hand-in on a
+      # littered Lithralia Street cost one: her "N more are needed" reply was
+      # followed by a cut-short room objs update without her.
+      describe 'after she answers a GIVE' do
+        before { XMLData.room_count = 7 }
+
+        def answered(tm, reply = more_needed(3))
+          tm.note_give_reply(reply)
+          tm
+        end
+
+        it 'takes her to be here in a cut-short room, without a LOOK' do
+          in_room(cut_short)
+          expect(answered(build).npc_here?('zasele')).to be(true)
+          expect(game.sent).to eq([])
+        end
+
+        it 'looks again once the character has moved (XMLData.room_count went up)' do
+          in_room(cut_short)
+          tm = answered(build)
+          XMLData.room_count += 1
+          game.script('look', *brief_look)
+          expect(tm.npc_here?('zasele')).to be(true)
+          expect(game.sent).to eq(['look'])
+        end
+
+        it 'believes a complete DRRoom without her over her earlier answer' do
+          in_room(neighbour)
+          expect(answered(build).npc_here?('zasele')).to be(false)
+          expect(game.sent).to eq([])
+        end
+
+        it 'does not count an answer from another taskmaster' do
+          in_room(cut_short)
+          tm = answered(build(npc: 'poltu'))
+          game.script('look', *brief_look)
+          expect(tm.npc_here?('zasele')).to be(true)
+          expect(game.sent).to eq(['look'])
+        end
+
+        it 'forgets the answer when a GIVE misses her' do
+          in_room(cut_short)
+          tm = answered(build)
+          tm.note_give_reply(missed_give)
+          game.script('look', ReplayGame.log('6300:23'), listing_without_her, ReplayGame.log('6300:25'), ReplayGame.log('6300:26'))
+          expect(tm.npc_here?('zasele')).to be(false)
+          expect(game.sent).to eq(['look'])
+        end
+
+        {
+          '"Don\'t be silly." (about the hands, not her)' => "Don't be silly.",
+          'no reply at all'                               => ''
+        }.each do |case_name, reply|
+          it "keeps neither a mark nor a doubt for #{case_name}" do
+            tm = build
+            tm.note_give_reply(reply)
+            expect(tm.answered_here?('zasele')).to be(false)
+            answered(tm).note_give_reply(reply)
+            expect(tm.answered_here?('zasele')).to be(true)
+          end
+        end
+
+        {
+          'more needed'     => ->(spec) { spec.more_needed(2) },
+          'task done'       => ->(_) { 'Seamstress Zasele hands you a slip of paper.' },
+          'not good enough' => ->(_) { 'Seamstress Zasele inspects the reinforced netting and frowns uncomfortably.  She writes, "I\'m sorry, but this could be done better.' },
+          'not made by you' => ->(_) { 'Seamstress Zasele shakes her head and fishes out a piece of parchment.  "It needs to be something that you made.' },
+          'ignored'         => ->(_) { 'Potion Peddler Nezhiri ignores your offer.' }
+        }.each do |case_name, reply|
+          it "counts \"#{case_name}\" as her answer" do
+            tm = build
+            tm.note_give_reply(reply.call(self))
+            expect(tm.answered_here?('zasele')).to be(true)
+          end
+        end
+
+        # The whole hand-in: two gives in her cut-short room cost one LOOK.
+        # She then walks off; the third GIVE misses and the search looks again.
+        it 'looks once for two hand-ins in a row, and again after she walks off' do
+          tm = build(rooms: [16_276])
+          UserVars.taskmaster_last_seen = { 'zasele' => 16_276 }
+          allow(Room).to receive(:current) { OpenStruct.new(id: 16_276) }
+          allow(DRCT).to receive(:walk_to)
+          allow(tm).to receive(:holding_hand_in?).and_return(true)
+          in_room(cut_short)
+          reply = ->(text) { ReplayGame.code(text, from: 'her hand-in reply, as in the 2026-11-19 Lithralia Street logs') }
+          game.script('look', *brief_look)
+          game.script('give my straps to zasele', reply.call(more_needed(2)))
+          game.script('give my straps to zasele', reply.call(more_needed(1)))
+          game.script('give my straps to zasele', reply.call(missed_give))
+          game.script('look', ReplayGame.log('6300:23'), listing_without_her, ReplayGame.log('6300:25'), ReplayGame.log('6300:26'))
+          game.script('give my straps to zasele', reply.call(more_needed(1)))
+
+          expect(tm.give_item('straps')).to eq('2 more are needed')
+          expect(tm.give_item('straps')).to eq('1 more is needed')
+          expect(game.sent).to eq(['look', 'give my straps to zasele', 'give my straps to zasele'])
+
+          tm.give_item('straps')
+          expect(game.sent.drop(3)).to eq(['give my straps to zasele', 'look', 'give my straps to zasele'])
+        end
+      end
     end
   end
 

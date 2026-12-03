@@ -2673,16 +2673,19 @@ class TaskMaster
     false
   end
 
-  # Still needed once Lich repairs DRRoom from the full room view: a refresh
-  # while standing in the room arrives cut short with no view after it, so a
-  # taskmaster listed after the cut drops out of DRRoom.npcs until a LOOK.
-  # See elanthia-online/dr-scripts#7993.
-  #
   # In a cluttered room the game cuts its room objects data short, ending it
-  # "... and some other stuff." (or "and a lot of other stuff."). Lich builds
-  # DRRoom.npcs from that data alone, so a taskmaster listed after the cut is
-  # missing from it, and DRRoom.room_objs ends with what Lich makes of the
-  # marker: 'other stuff' or 'lot of other stuff'.
+  # "... and some other stuff." (or "and a lot of other stuff."), and
+  # DRRoom.room_objs ends with what Lich makes of the marker: 'other stuff'
+  # or 'lot of other stuff'. Dropped items are listed first and creatures
+  # after them, so a taskmaster is the first thing past the cut.
+  #
+  # Lich repairs DRRoom from the full listing of a room view (on arrival and
+  # on LOOK), but the game resends the data, still cut short, whenever
+  # anything happens in the room, and a taskmaster listed after the cut drops
+  # out of DRRoom.npcs again. Nothing the game sends tells Lich she is still
+  # there: <crtrStatus> is sent only for the creatures named before the cut
+  # (Andreshlew logs, 2026-11-19). So this check is permanent, not a stopgap
+  # (elanthia-online/dr-scripts#7993).
   ROOM_OBJS_CUT_SHORT = /\A(?:lot of )?other stuff\z/
 
   # LOOK lists the whole room on one line: at the start of the line, or after
@@ -2694,8 +2697,10 @@ class TaskMaster
   LOOK_ROOM_EXITS = /^Obvious (?:exits|paths):/
 
   # Whether the taskmaster is in this room. When DRRoom.npcs does not list
-  # them and the room objects data was cut short, LOOK's full listing
-  # decides, once per room per search; otherwise no command is sent.
+  # them and the room objects data was cut short, they are taken to be here
+  # if they answered a GIVE and the character has not moved since
+  # (answered_here?); otherwise LOOK's full listing decides, once per room per
+  # search. No command is sent in any other case.
   #
   # @param npc [String] taskmaster name, lower case
   # @param looked_in [Array<Integer>] rooms already looked in this search; a
@@ -2707,6 +2712,7 @@ class TaskMaster
     name = npc.capitalize
     return true if DRRoom.npcs.include?(name)
     return false unless DRRoom.room_objs.last.to_s.match?(ROOM_OBJS_CUT_SHORT)
+    return true if answered_here?(npc)
 
     room = Room.current.id
     return false if room && looked_in.include?(room)
@@ -2714,6 +2720,35 @@ class TaskMaster
     looked_in << room if room
     # Not followed by ' or -, so an item named for them ("Zasele's ...") is not taken for them.
     DRC.bput('look', LOOK_ROOM_LISTING, LOOK_ROOM_EXITS).match?(/\b#{Regexp.escape(name)}\b(?!['-])/)
+  end
+
+  # Records what a GIVE reply says about where the taskmaster is: an answer
+  # from them marks this room (by XMLData.room_count, which goes up on every
+  # move and not on LOOK or the room's own updates); GIVE_MISSED clears the
+  # mark, so the next search looks properly.
+  #
+  # In a cut-short room every hand-in used to cost a LOOK (about 150 a day
+  # per character in Hollow Eve 2026), though she had answered the GIVE
+  # before it a second earlier. If she walks off between two gives, the next
+  # GIVE misses and give_item searches again, so trusting the mark costs at
+  # most one missed GIVE.
+  #
+  # @param reply [String, nil] the GIVE's reply
+  # @return [void]
+  def note_give_reply(reply)
+    if reply.to_s.match?(GIVE_MISSED)
+      @answered_in = nil
+    elsif GIVE_ANSWERED.any? { |answer| reply.to_s.match?(answer) }
+      @answered_in = [@npc, XMLData.room_count]
+    end
+  end
+
+  # Whether the taskmaster answered a GIVE in this room, with no move since.
+  #
+  # @param npc [String] taskmaster name, lower case
+  # @return [Boolean]
+  def answered_here?(npc)
+    @answered_in == [npc, XMLData.room_count]
   end
 
   # The room list starting at start_room and alternating outwards from it
@@ -5695,6 +5730,7 @@ class TaskMaster
 
       reply = DRC.bput("give my #{noun} to #{@npc}", *GIVE_REPLIES)
       reply = give_from_right_hand(noun, hand_in_id(noun)) || reply if reply.match?(GIVE_NOT_NOW) || reply.match?(GIVE_IGNORED)
+      note_give_reply(reply)
       if reply.match?(GIVE_NOT_NOW)
         if @not_now_waited < GIVE_NOT_NOW_MAX_WAIT
           DRC.message("#{@npc.capitalize} answered \"Don't be silly.\" to the #{noun} from the right hand too. Trying again every #{GIVE_NOT_NOW_PAUSE} seconds, for up to #{GIVE_NOT_NOW_MAX_WAIT / 60} minutes.") if @not_now_waited.zero?
@@ -5716,6 +5752,11 @@ class TaskMaster
 
   # Every reply a GIVE to the taskmaster waits for.
   GIVE_REPLIES = [TURN_IN_MORE_NEEDED, /hands you a/, GIVE_MISSED, GIVE_NOT_ENCHANTED, GIVE_NOT_GOOD_ENOUGH, GIVE_NOT_MADE_BY_YOU, GIVE_NOT_NOW, GIVE_WRONG_AMOUNT, GIVE_IGNORED].freeze
+
+  # GIVE replies only the taskmaster sends, from the room: each proves they
+  # are here. GIVE_NOT_NOW is about the character's hands, so it proves
+  # nothing either way.
+  GIVE_ANSWERED = [TURN_IN_MORE_NEEDED, /hands you a/, GIVE_NOT_ENCHANTED, GIVE_NOT_GOOD_ENOUGH, GIVE_NOT_MADE_BY_YOU, GIVE_WRONG_AMOUNT, GIVE_IGNORED].freeze
 
   # Hands the item over the way the game asks after GIVE_NOT_NOW: in the
   # right hand, with GIVE <taskmaster> and no object. A bare GIVE hands over
