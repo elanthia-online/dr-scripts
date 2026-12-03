@@ -265,4 +265,70 @@ RSpec.describe DRYamlValidator do
       expect($error_msgs.first).to include('not valid: Lockpicking')
     end
   end
+
+  describe '#assert_that_gear_reply_texts_are_valid' do
+    let(:instance) { build }
+    let(:sling) { { adjective: 'spidersilk', name: 'sling', is_worn: true } }
+
+    def check(*gear)
+      instance.assert_that_gear_reply_texts_are_valid(OpenStruct.new(gear: gear))
+    end
+
+    it 'is quiet for replies that name their item, singly or in a list' do
+      check(sling.merge(remove_text: 'You yank your sling off your belt', wear_text: ['You hang your SLING on your belt', 'You hook the sling on']))
+      expect($warn_msgs).to be_empty
+      expect($error_msgs).to be_empty
+    end
+
+    it 'is quiet for gear without the keys, and for String keys that name the item' do
+      check(sling, { 'name' => 'sling', 'remove_text' => 'You yank your sling off your belt' })
+      expect($warn_msgs).to be_empty
+      expect($error_msgs).to be_empty
+    end
+
+    it 'errors for each value that is not reply text, naming the item and key' do
+      check(sling.merge(remove_text: 42), sling.merge(wear_text: ['You hang your sling on your belt', '', '  ', nil, :sym]))
+      expect($error_msgs.size).to eq(5)
+      expect($error_msgs.first).to include('spidersilk sling', 'remove_text', '42', 'Lich ignores it')
+      expect($error_msgs.drop(1).join).to include('wear_text')
+      expect($warn_msgs).to be_empty
+    end
+
+    it 'checks String keys too' do
+      check({ 'name' => 'sling', 'remove_text' => 7 })
+      expect($error_msgs.join).to include('sling', 'remove_text')
+    end
+
+    it 'warns when a reply does not name its item, with the verb it applies to' do
+      check(sling.merge(remove_text: 'You yank it off your belt', wear_text: 'You hang it on your belt'))
+      expect($warn_msgs.size).to eq(2)
+      expect($warn_msgs.first).to include('spidersilk sling', 'remove_text', 'does not mention sling', 'every REMOVE reply')
+      expect($warn_msgs.last).to include('wear_text', 'every WEAR reply')
+      expect($error_msgs).to be_empty
+    end
+
+    it 'needs the noun as a whole word, not the adjective' do
+      check(sling.merge(remove_text: 'You yank your spidersilk slingshot off your belt'))
+      expect($warn_msgs.join).to include('does not mention sling')
+    end
+
+    it 'skips the noun check for an entry with no name' do
+      check({ remove_text: 'You yank it off your belt' })
+      expect($warn_msgs).to be_empty
+      expect($error_msgs).to be_empty
+    end
+
+    it 'ignores a gear setting that is not a list, and entries that are not maps' do
+      instance.assert_that_gear_reply_texts_are_valid(OpenStruct.new(gear: nil))
+      check('sling', nil)
+      expect($warn_msgs).to be_empty
+      expect($error_msgs).to be_empty
+    end
+
+    it 'runs as one of the validator assertions' do
+      assertions = DRYamlValidator.instance_methods.select { |x| x.to_s =~ /^assert_that_/ && DRYamlValidator.instance_method(x).arity == 1 }
+      expect(assertions).to include(:assert_that_gear_reply_texts_are_valid)
+      expect(assertions).not_to include(:check_gear_reply)
+    end
+  end
 end
