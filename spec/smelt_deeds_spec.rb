@@ -49,6 +49,10 @@ RSpec.describe SmeltDeeds do
     it 'reads merge as a flag, not the material' do
       expect(SmeltDeeds.read_args(%w[merge kadepa from=7])).to include(material: 'kadepa', merge: true, from: '7')
     end
+
+    it 'reads roll as a flag, not the material' do
+      expect(SmeltDeeds.read_args(%w[haralun roll])).to include(material: 'haralun', roll: true)
+    end
   end
 
   describe '#check_args (before anything is touched)' do
@@ -494,6 +498,73 @@ RSpec.describe SmeltDeeds do
         expect(displayed_messages).to include(a_string_including('(#72): not read under dry'),
                                               a_string_including('(#73): not read under dry'))
       end
+    end
+  end
+
+  describe '.roll_fits?' do
+    it 'fits while the load stays at or under 210 volumes and under 22 pieces' do
+      expect(SmeltDeeds.roll_fits?(205, 10, 5)).to be true
+      expect(SmeltDeeds.roll_fits?(206, 10, 5)).to be false
+      expect(SmeltDeeds.roll_fits?(100, 22, 1)).to be false
+      expect(SmeltDeeds.roll_fits?(0, 0, 5)).to be true
+    end
+  end
+
+  # The roll loop against a simulated forge: volumes only.
+  describe 'roll mode loop' do
+    def run_roll(smelter, vols)
+      deed_s = Struct.new(:id, :name, :parent_id, keyword_init: true)
+      ing_s = Struct.new(:id, :noun, :name, keyword_init: true)
+      deeds = vols.each_with_index.map { |_v, i| deed_s.new(id: "d#{i}", name: 'a deed', parent_id: 'pack') }
+      vol_of = deeds.zip(vols).to_h { |d, v| [d.id, v] }
+      ingot_vol = {}
+      crucible = 0
+      count = 0
+      hand = nil
+      deeded = []
+      seq = 0
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new, reach_crucible: '#900')
+      %i[check_tools put_away_packet hold_packet ensure_phk echo get_deed put_back].each { |m| allow(smelter).to receive(m) }
+      allow(DRCI).to receive(:stow_hands).and_return(true)
+      allow(smelter).to receive(:read_deed) { |id| "Volume: #{vol_of.fetch(id.to_s)}" }
+      allow(smelter).to receive(:tap_held) { |deed| "p#{deed.id}" }
+      allow(smelter).to receive(:put_in_crucible) do |piece, _c, _n|
+        crucible += piece.start_with?('pd') ? vol_of.fetch(piece.delete_prefix('p')) : ingot_vol.fetch(piece)
+        count += 1
+        true
+      end
+      allow(DRC).to receive(:wait_for_script_to_complete).with('smelt') do
+        raise "crucible at #{crucible} volumes, #{count} pieces" if crucible > 210 || count > 22
+
+        hand = "i#{seq += 1}"
+        ingot_vol[hand] = crucible
+        crucible = 0
+        count = 0
+      end
+      allow(smelter).to receive(:held_items) { hand ? [ing_s.new(id: hand, noun: 'ingot', name: 'ingot')] : [] }
+      allow(DRCI).to receive(:stow_item?) do
+        hand = nil
+        true
+      end
+      allow(DRCI).to receive(:get_item?) { |ref| hand = ref.delete_prefix('#') }
+      allow(smelter).to receive(:deed_ingot) do
+        deeded << ingot_vol.fetch(hand)
+        hand = nil
+      end
+      smelter.send(:smelt_roll, deeds)
+      deeded
+    end
+
+    it 'tops a carried 208-volume ingot up to 210 instead of deeding it short' do
+      # 22 pieces of 189 + 19 = 208 fill the first load; two 1-volume nuggets follow.
+      expect(run_roll(SmeltDeeds.new(%w[kadepa roll]), [9] * 21 + [19, 1, 1, 7])).to eq([210, 7])
+    end
+
+    it 'names the undeeded carried ingot when it stops' do
+      smelter = SmeltDeeds.new(%w[kadepa roll])
+      smelter.instance_variable_get(:@loose)['i1'] = 150
+      expect { smelter.send(:finish, 'Stopping.') }.to raise_error(SystemExit)
+      expect(displayed_messages).to include('Undeeded ingot(s) stowed: #i1 (150 volumes).')
     end
   end
 
