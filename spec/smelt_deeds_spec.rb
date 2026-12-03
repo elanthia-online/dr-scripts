@@ -240,6 +240,14 @@ RSpec.describe SmeltDeeds do
     end
   end
 
+  describe '.crucible_empty?' do
+    it 'is true only for the empty answer' do
+      expect(SmeltDeeds.crucible_empty?('There is nothing in there.')).to be true
+      expect(SmeltDeeds.crucible_empty?('In the granite crucible you see a medium glaes fragment.')).to be false
+      expect(SmeltDeeds.crucible_empty?('')).to be false
+    end
+  end
+
   describe 'round handling' do
     let(:smelter) { SmeltDeeds.new(%w[damite]) }
     let(:pack) { item.new(id: 'pack', noun: 'pack', name: 'a pack', relation: 'worn', parent_id: 'player') }
@@ -447,6 +455,13 @@ RSpec.describe SmeltDeeds do
       allow(DRCC).to receive(:go_to_private_forge).with('Crossing', settings).and_return(true)
       expect(DRCC).not_to receive(:find_empty_crucible)
       expect(smelter.send(:reach_crucible, 'Crossing')).to eq('#900')
+    end
+
+    it 'stops before loading when something is left in the crucible' do
+      allow(DRCC).to receive(:find_empty_crucible)
+      allow(DRC).to receive(:bput).with('look in #900', any_args)
+                                  .and_return('In the granite crucible you see a medium glaes fragment.')
+      expect { smelter.send(:reach_crucible, 'Crossing') }.to raise_error(SystemExit)
     end
   end
 end
