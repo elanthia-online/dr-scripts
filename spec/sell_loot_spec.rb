@@ -612,6 +612,34 @@ RSpec.describe SellLoot do
       instance.has_loot_to_sell?
       expect(checked).to eq(['haversack'])
     end
+
+    context 'with trader selling on' do
+      def trader_seller(**overrides)
+        build_instance(settings: make_settings(sell_loot_bundle: true, **overrides),
+                       sell_loot_trader: true, trader_rooms: [5000], full_pouch_container: 'purse')
+      end
+
+      it 'offers no pouch at the kiosks when sell_loot_trader_pouches is false, but still finds the bundle' do
+        seller = trader_seller(sell_loot_trader_pouches: false)
+        expect(seller).not_to receive(:worn_pouch_sellable?)
+        expect(seller).not_to receive(:stored_pouch_count)
+        allow(seller).to receive(:has_bundle_to_sell?).and_return(true)
+
+        expect(seller.has_loot_to_sell?).to be true
+        expect(seller.instance_variable_get(:@sell_worn_at_kiosk)).to be_falsy
+        expect(seller.instance_variable_get(:@found_stored_pouches)).to be_falsy
+      end
+
+      it 'checks the worn and stored pouches when sell_loot_trader_pouches is unset' do
+        seller = trader_seller
+        expect(seller).to receive(:worn_pouch_sellable?).and_return(true)
+        expect(seller).to receive(:stored_pouch_count).and_return(2)
+        allow(seller).to receive(:has_bundle_to_sell?).and_return(false)
+
+        expect(seller.has_loot_to_sell?).to be true
+        expect(seller.instance_variable_get(:@found_stored_pouches)).to eq(2)
+      end
+    end
   end
 
   # =========================================================================
