@@ -34,6 +34,10 @@ RSpec.describe SmeltDeeds do
       expect(SmeltDeeds.read_args(%w[krakenite settings=task from=5])).to include(material: 'krakenite', settings: 'task')
       expect(SmeltDeeds.read_args(%w[krakenite])[:settings]).to be_nil
     end
+
+    it 'reads merge as a flag, not the material' do
+      expect(SmeltDeeds.read_args(%w[merge kadepa from=7])).to include(material: 'kadepa', merge: true, from: '7')
+    end
   end
 
   describe '.names_material?' do
@@ -275,6 +279,37 @@ RSpec.describe SmeltDeeds do
       allow(DRSpells).to receive(:active_spells).and_return({})
       expect(DRC).to receive(:wait_for_script_to_complete).with('buff', %w[phk force])
       smelter.send(:ensure_phk)
+    end
+  end
+
+  describe '.merge_plan' do
+    it 'packs two part ingots into one crucible (kadepa 92 + 78)' do
+      expect(SmeltDeeds.merge_plan('a' => 92, 'b' => 78)).to eq([%w[a b]])
+    end
+
+    it 'never goes over 210 volumes and packs largest first' do
+      vols = { 'a' => 150, 'b' => 100, 'c' => 60, 'd' => 50, 'e' => 110 }
+      plan = SmeltDeeds.merge_plan(vols)
+      expect(plan.map { |g| g.sum { |id| vols[id] } }).to all(be <= 210)
+      expect(plan).to eq([%w[a c], %w[e b]])
+    end
+
+    it 'leaves full ingots, unread ones and a lone leftover alone' do
+      expect(SmeltDeeds.merge_plan('full' => 210, 'x' => nil, 'solo' => 120, 'big' => 200)).to eq([])
+    end
+
+    it 'caps a crucible at 22 pieces' do
+      plan = SmeltDeeds.merge_plan((1..30).to_h { |i| ["i#{i}", 1] })
+      expect(plan.map(&:size)).to eq([22, 8])
+    end
+  end
+
+  describe '.deed_volume' do
+    it 'reads the volume from a deed, or nil' do
+      text = 'A deed for a damite ingot reads: | --=== Metallurgical Properties ===-- | ' \
+             'Quality:       91 (very pure) | Volume:       210 | Hardness:      40'
+      expect(SmeltDeeds.deed_volume(text)).to eq(210)
+      expect(SmeltDeeds.deed_volume('You see nothing special.')).to be_nil
     end
   end
 
