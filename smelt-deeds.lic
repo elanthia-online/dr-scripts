@@ -9,7 +9,9 @@
     ;smelt-deeds <material>                   every carried raw-piece deed of that metal
     ;smelt-deeds <material> from=<container>  only deeds inside that container (an item id)
     ;smelt-deeds <material> to=<container>    where the new ingot deeds go (an item id)
-    ;smelt-deeds <material> dry               list the deeds, change nothing
+    ;smelt-deeds <material> dry               list the deeds, change nothing (a dry run that reads
+                                              deeds needs a free hand; a deed whose container takes
+                                              nothing back is not read)
     ;smelt-deeds <material> settings=<name>   use get_settings([name]) (e.g. a <char>-<name>.yaml with its
                                               own hometown and use_private_forge) instead of the setup's
                                               for the crucible town, the private forge, the deed shop
@@ -669,9 +671,7 @@ class SmeltDeeds
       end
       break if pieces.zero?
 
-      smelt_crucible
-      ingot = held_items.find { |h| h.noun.to_s == 'ingot' }
-      finish('No ingot in hand after smelting. Stopping.') unless ingot
+      ingot = smelt_crucible
       if queue.empty? || vol >= MAX_INGOT_VOLUME
         echo "Ingot of #{vol} volumes: deeding it."
         deed_ingot
@@ -717,8 +717,8 @@ class SmeltDeeds
   # @return [void]
   def smelt_pack(deeds)
     settings = load_settings
-    check_tools
-    finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
+    check_tools unless @args[:dry]
+    free_hand_for_reading
     pieces = pack_pieces(deeds)
     full, pile = pieces.partition { |p| p[:vol] >= MAX_INGOT_VOLUME }
     total = pile.sum { |p| p[:vol] }
@@ -742,9 +742,7 @@ class SmeltDeeds
         finish("pack: only the #{vol}-volume ingot fits this crucible, so smelting it would change nothing. Stopping.")
       end
 
-      smelt_crucible
-      ingot = held_items.find { |h| h.noun.to_s == 'ingot' }
-      finish('No ingot in hand after smelting. Stopping.') unless ingot
+      ingot = smelt_crucible
       if vol >= MAX_INGOT_VOLUME || pile.empty?
         echo "Ingot of #{vol} volumes: deeding it."
         deed_ingot
@@ -868,7 +866,7 @@ class SmeltDeeds
   def merge_ingots(deeds)
     return echo('Nothing to merge: fewer than two ingot deeds.') if deeds.size < 2
 
-    finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
+    free_hand_for_reading
     volumes = read_deeds(deeds).to_h { |deed, text| [deed.id.to_s, self.class.deed_volume(text)] }
     groups = self.class.merge_plan(volumes)
     echo "Volumes: #{volumes.map { |id, v| "##{id}=#{v.inspect}" }.join(' ')}"
@@ -908,14 +906,19 @@ class SmeltDeeds
   end
 
   # Smelts what is in the crucible (;smelt needs empty hands, so the packet is
-  # put away first).
-  # @return [void]
+  # put away first). The ids of what went in are forgotten only once the new
+  # ingot is in hand: ;smelt can return early ("Pour what", "You can only mix a
+  # crucible") with the metal still in the crucible, and finish then names it.
+  # @return [Object] the ingot in hand
   def smelt_crucible
     put_away_packet
     ensure_phk
     DRC.wait_for_script_to_complete('smelt')
+    ingot = wait_for_held(noun: 'ingot')
+    finish('No ingot in hand after smelting. Stopping.') unless ingot
     @in_crucible.clear
     @counts[:smelted] += 1
+    ingot
   end
 
   # @return [OpenStruct] the settings to smelt with
@@ -1083,14 +1086,27 @@ class SmeltDeeds
     finish("Could not get #{deed.name} (##{deed.id}). Stopping.") unless got
   end
 
-  # Reads each deed (get, read, put back). Under dry a deed loose in the eddy is
-  # not read: the eddy takes nothing back, so reading it would move it.
+  # Frees the hands for reading deeds. A live run stows what is held; dry
+  # changes nothing, so it needs a hand that is already free.
+  # @return [void]
+  def free_hand_for_reading
+    if @args[:dry]
+      return if held_items.size < 2
+
+      finish('dry changes nothing, so it needs a free hand to read the deeds with. Free one and retry. Stopping.')
+    end
+    finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
+  end
+
+  # Reads each deed (get, read, put back). Under dry a deed whose container
+  # takes nothing back (the eddy, an autolooter) is not read: putting it back
+  # would stow it somewhere else.
   # @param deeds [Array<Object>] feed deeds
   # @return [Hash{Object=>String}] deed => its text
   def read_deeds(deeds)
     deeds.each_with_object({}) do |deed, texts|
-      if @args[:dry] && self.class.in_eddy?(deed, @by_id)
-        echo "#{deed.name} (##{deed.id}) is loose in the eddy: not read under dry (the eddy takes nothing back)."
+      if @args[:dry] && !self.class.can_put_in?(@by_id[deed.parent_id.to_s])
+        echo "#{deed.name} (##{deed.id}): not read under dry, since its container takes nothing back."
         next
       end
       get_deed(deed)
@@ -1105,11 +1121,14 @@ class SmeltDeeds
   # @param deed [Object] feed deed
   # @return [String] id of the material in hand
   def tap_waiting(deed)
-    20.times do
+    # 21 taps with 20 waits of 30 s between them: the last tap comes at the
+    # 10-minute mark, not before the last wait.
+    21.times do |i|
       too_new = @counts[:too_new]
       got = tap_deed(deed)
       return got if got
       finish("Could not tap #{deed.name} (##{deed.id}). Stopping.") if @counts[:too_new] == too_new
+      break if i == 20
 
       echo "Waiting 30 seconds for #{deed.name} (##{deed.id}) to be old enough to tap."
       pause 30

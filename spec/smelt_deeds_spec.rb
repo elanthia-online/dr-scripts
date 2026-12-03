@@ -413,6 +413,33 @@ RSpec.describe SmeltDeeds do
       smelter
     end
 
+    def too_new_then(smelter, times, result)
+      calls = 0
+      allow(smelter).to receive(:tap_deed) do
+        calls += 1
+        if calls <= times
+          smelter.instance_variable_get(:@counts)[:too_new] += 1
+          nil
+        else
+          result
+        end
+      end
+    end
+
+    it 'taps once more at the 10-minute mark, after the last wait' do
+      smelter = smelter_with(%w[kadepa merge])
+      too_new_then(smelter, 20, '88')
+      expect(smelter).to receive(:pause).with(30).exactly(20).times
+      expect(smelter.send(:tap_waiting, young)).to eq('88')
+    end
+
+    it 'stops after the tap at the 10-minute mark is still too soon' do
+      smelter = smelter_with(%w[kadepa merge])
+      too_new_then(smelter, 21, '88')
+      expect(smelter).to receive(:pause).with(30).exactly(20).times
+      expect { smelter.send(:tap_waiting, young) }.to raise_error(SystemExit)
+    end
+
     it 'waits out a deed too new to tap instead of leaving the group half loaded' do
       smelter = smelter_with(%w[kadepa merge])
       calls = 0
@@ -437,16 +464,44 @@ RSpec.describe SmeltDeeds do
       expect(displayed_messages).to include(a_string_starting_with('Already in the crucible, not smelted: #61.'))
     end
 
-    it 'does not read (or move) a deed loose in the eddy under dry' do
-      smelter = smelter_with(%w[kadepa merge dry])
-      allow(smelter).to receive(:read_deed).and_return('Volume: 90')
-      allow(DRCI).to receive(:stow_hands).and_return(true)
-      expect(DRCI).to receive(:get_item?).with('#71').and_return(true)
-      expect(DRCI).not_to receive(:get_item?).with('#72', 'portal')
-      expect(DRCI).not_to receive(:stow_item?)
-      allow(DRC).to receive(:bput).with('put #71 in #pack', any_args).and_return('You put your deed in your pack.')
-      smelter.send(:merge_ingots, [young, loose])
-      expect(displayed_messages).to include(a_string_including('(#72) is loose in the eddy: not read under dry'))
+    context 'with dry' do
+      let(:smelter) { smelter_with(%w[kadepa merge dry]) }
+      let(:rod) { obj.new(id: '40', noun: 'rod', name: 'stirring rod') }
+      let(:none) { obj.new(id: nil, noun: nil, name: 'Empty') }
+
+      before do
+        allow(smelter).to receive(:read_deed).and_return('Volume: 90')
+        allow(DRC).to receive(:bput).with('put #71 in #pack', any_args).and_return('You put your deed in your pack.')
+        allow(GameObj).to receive(:right_hand).and_return(rod)
+        allow(GameObj).to receive(:left_hand).and_return(none)
+      end
+
+      it 'keeps what is held and reads with the free hand' do
+        expect(DRCI).not_to receive(:stow_hands)
+        expect(DRCI).to receive(:get_item?).with('#71').twice.and_return(true)
+        allow(smelter).to receive(:echo)
+        smelter.send(:merge_ingots, [young, young])
+      end
+
+      it 'stops before moving anything when both hands are full' do
+        allow(GameObj).to receive(:left_hand).and_return(obj.new(id: '41', noun: 'sword', name: 'sword'))
+        expect(DRCI).not_to receive(:stow_hands)
+        expect(DRCI).not_to receive(:get_item?)
+        expect { smelter.send(:merge_ingots, [young, young]) }.to raise_error(SystemExit)
+      end
+
+      it 'does not read (or move) a deed whose container takes nothing back: the eddy, an autolooter' do
+        sack = item.new(id: 'ls', noun: 'lootsack', name: 'a cloth lootsack', relation: 'worn', parent_id: 'player')
+        looted = item.new(id: '73', noun: 'deed', name: 'an ingot kadepa deed', relation: 'in', parent_id: 'ls')
+        smelter.instance_variable_get(:@by_id)['ls'] = sack
+        expect(DRCI).to receive(:get_item?).with('#71').and_return(true)
+        expect(DRCI).not_to receive(:get_item?).with('#72', 'portal')
+        expect(DRCI).not_to receive(:get_item?).with('#73')
+        expect(DRCI).not_to receive(:stow_item?)
+        smelter.send(:merge_ingots, [young, loose, looted])
+        expect(displayed_messages).to include(a_string_including('(#72): not read under dry'),
+                                              a_string_including('(#73): not read under dry'))
+      end
     end
   end
 
@@ -702,8 +757,8 @@ RSpec.describe SmeltDeeds do
       smelter.instance_variable_set(:@by_id, {})
       $test_data.items = OpenStruct.new(metal_types: %w[niello])
       allow(smelter).to receive(:pack_pieces).and_return([{ vol: 100, cuttable: true }, { vol: 90, cuttable: true }])
-      allow(smelter).to receive(:check_tools)
-      allow(DRCI).to receive(:stow_hands).and_return(true)
+      expect(smelter).not_to receive(:check_tools)
+      expect(DRCI).not_to receive(:stow_hands)
       expect(smelter).not_to receive(:pack_load)
       expect(DRC).not_to receive(:wait_for_script_to_complete)
       smelter.send(:run_material, 'niello')
@@ -785,15 +840,33 @@ RSpec.describe SmeltDeeds do
       smelter.send(:get_deed, deed)
     end
 
-    it 'names what is in the crucible when it stops before the smelt, and forgets it once smelted' do
-      allow(DRC).to receive(:bput).and_return('You put your lump in the crucible.')
-      smelter.send(:put_in_crucible, '55', '#900', 0)
-      smelter.send(:put_in_crucible, '56', '#900', 1)
-      expect { smelter.send(:finish, 'Stopping.') }.to raise_error(SystemExit)
-      expect(displayed_messages).to include(a_string_starting_with('Already in the crucible, not smelted: #55 #56.'))
-      allow(smelter).to receive(:put_away_packet)
-      smelter.send(:smelt_crucible)
-      expect(smelter.instance_variable_get(:@in_crucible)).to be_empty
+    context 'with two pieces in the crucible' do
+      before do
+        allow(DRC).to receive(:bput).and_return('You put your lump in the crucible.')
+        allow(smelter).to receive(:put_away_packet)
+        allow(GameObj).to receive(:left_hand).and_return(empty)
+        smelter.send(:put_in_crucible, '55', '#900', 0)
+        smelter.send(:put_in_crucible, '56', '#900', 1)
+      end
+
+      it 'names them when it stops before the smelt' do
+        expect { smelter.send(:finish, 'Stopping.') }.to raise_error(SystemExit)
+        expect(displayed_messages).to include(a_string_starting_with('Already in the crucible, not smelted: #55 #56.'))
+      end
+
+      it 'still names them when ;smelt returns without an ingot (an early exit)' do
+        allow(GameObj).to receive(:right_hand).and_return(empty)
+        expect { smelter.send(:smelt_crucible) }.to raise_error(SystemExit)
+        expect(displayed_messages).to include('No ingot in hand after smelting. Stopping.',
+                                              a_string_starting_with('Already in the crucible, not smelted: #55 #56.'))
+      end
+
+      it 'forgets them once the new ingot is in hand, and returns it' do
+        ingot = obj.new(id: '70', noun: 'ingot', name: 'damite ingot')
+        allow(GameObj).to receive(:right_hand).and_return(ingot)
+        expect(smelter.send(:smelt_crucible)).to eq(ingot)
+        expect(smelter.instance_variable_get(:@in_crucible)).to be_empty
+      end
     end
 
     it 'never puts a deed into an autolooter: it stows it instead' do
