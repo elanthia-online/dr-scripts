@@ -441,13 +441,18 @@ class SmeltDeeds
   end
 
   # Smelts what is in the crucible (;smelt needs empty hands, so the packet is
-  # put away first).
-  # @return [void]
+  # put away first). The ids of what went in are forgotten only once the new
+  # ingot is in hand: ;smelt can return early ("Pour what", "You can only mix a
+  # crucible") with the metal still in the crucible, and finish then names it.
+  # @return [Object] the ingot in hand
   def smelt_crucible
     put_away_packet
     DRC.wait_for_script_to_complete('smelt')
+    ingot = wait_for_held(noun: 'ingot')
+    finish('No ingot in hand after smelting. Stopping.') unless ingot
     @in_crucible.clear
     @counts[:smelted] += 1
+    ingot
   end
 
   # @return [OpenStruct] the settings to smelt with
