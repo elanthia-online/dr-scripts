@@ -587,6 +587,12 @@ class SmeltDeeds
 
   # Picks up what a TAP left at the feet (too heavy to come into the hand):
   # the new room object of that noun, by id.
+  # In a private forge the piece at the feet is not a room object ("The ingot
+  # rests safely at your feet" and nothing new in GameObj.loot), so then it is
+  # LIFTed: LIFT takes only from the ground or the feet, never from a container,
+  # so it cannot pick up a carried ingot of another metal. It is not tried when
+  # another piece of that noun lies here as a room object (someone else's, in a
+  # society hall whose room list lags): LIFT could take that one instead.
   # @return [String] id of the piece in hand
   def pick_up_at_feet(deed, noun, loot_before)
     obj = nil
@@ -596,11 +602,20 @@ class SmeltDeeds
 
       pause 0.1
     end
-    finish("Tapped #{deed.name} (##{deed.id}); the #{noun} is at your feet but was not seen. Stopping.") unless obj
-    finish("Could not pick up the #{noun} ##{obj.id} at your feet. Stopping.") unless DRCI.get_item?("##{obj.id}")
+    if obj
+      finish("Could not pick up the #{noun} ##{obj.id} at your feet. Stopping.") unless DRCI.get_item?("##{obj.id}")
+    else
+      others = Array(GameObj.loot).count { |o| o.noun.to_s == noun }
+      finish("Tapped #{deed.name} (##{deed.id}); the #{noun} at your feet was not seen, and #{others} other #{noun}(s) " \
+             "lie here, so LIFT could take the wrong one. Pick yours up by hand. Stopping.") if others.positive?
+      finish("Tapped #{deed.name} (##{deed.id}); LIFT #{noun} did not pick up the #{noun} at your feet. Stopping.") \
+        unless DRCI.lift?(noun)
+    end
     waitrt?
     DRC.fix_standing
-    obj.id.to_s
+    held = wait_for_held(noun: noun, except: [deed.id.to_s])
+    finish("Tapped #{deed.name} (##{deed.id}); no #{noun} in hand after picking it up. Stopping.") unless held
+    held.id.to_s
   end
 
   # Deeds the ingot ;smelt left in hand and puts the deed away.

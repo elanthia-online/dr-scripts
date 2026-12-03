@@ -424,8 +424,33 @@ RSpec.describe SmeltDeeds do
         expect(smelter.send(:tap_deed, deed)).to eq('88')
       end
 
-      it 'stops when it is not seen as a room object' do
+      # A private forge: nothing new in GameObj.loot.
+      it 'lifts it when it is not a room object' do
         allow(GameObj).to receive(:loot).and_return([])
+        expect(DRCI).to receive(:lift?).with('ingot').and_return(true)
+        allow(GameObj).to receive(:right_hand).and_return(empty)
+        allow(GameObj).to receive(:left_hand).and_return(ingot)
+        expect(smelter.send(:tap_deed, deed)).to eq('88')
+      end
+
+      it 'stops when LIFT does not pick it up' do
+        allow(GameObj).to receive(:loot).and_return([])
+        allow(DRCI).to receive(:lift?).and_return(false)
+        expect { smelter.send(:tap_deed, deed) }.to raise_error(SystemExit)
+      end
+
+      it 'does not LIFT while another ingot lies here as a room object (it could be taken instead)' do
+        other = obj.new(id: '60', noun: 'ingot', name: 'damite ingot')
+        allow(GameObj).to receive(:loot).and_return([other])
+        expect(DRCI).not_to receive(:lift?)
+        expect { smelter.send(:tap_deed, deed) }.to raise_error(SystemExit)
+      end
+
+      it 'stops when no ingot is in hand after the lift' do
+        allow(GameObj).to receive(:loot).and_return([])
+        allow(DRCI).to receive(:lift?).and_return(true)
+        allow(GameObj).to receive(:right_hand).and_return(empty)
+        allow(GameObj).to receive(:left_hand).and_return(empty)
         expect { smelter.send(:tap_deed, deed) }.to raise_error(SystemExit)
       end
     end
