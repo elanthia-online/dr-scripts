@@ -25,6 +25,14 @@
                                               group is never left half loaded
     ;smelt-deeds <material> roll              rolling ingot: keep one undeeded ingot and put it back in the
                                               next load until it reaches 210 volumes; deed it only then
+    ;smelt-deeds <material> pack              needs a private forge (its ingot cutter): every deed of the
+                                              metal, raw and ingot, packed into full 210-volume ingots plus
+                                              one remainder. Each crucible is filled to exactly 210: raw
+                                              pieces that fit whole first (only an ingot can be cut), then
+                                              ingots, then an ingot cut to the volume still needed; the
+                                              offcut goes into a later crucible. 210 deeds are left alone;
+                                              alloy deeds are skipped (add alloys to include); add dry to
+                                              see the volumes
 
   e.g. ;smelt-deeds damite from=123456789 to=987654321
 
@@ -115,12 +123,24 @@ class SmeltDeeds
     dry
     merge
     roll
+    pack
+    alloys
   ].freeze
 
   TAP_IN_HAND = /^You pick up/
   TAP_TOO_NEW = /^The worker explains/
   TAP_AT_FEET = /^The ingot rests safely at your feet/
   TAP_REPLIES = [TAP_IN_HAND, TAP_TOO_NEW, TAP_AT_FEET, /^What were you referring to/, /^I could not find/].freeze
+
+  # Ingot cutter (private forge): TURN CUTTER TO N ("You dial the device to N
+  # and ready it for cutting."), then PUSH #ingot WITH CUTTER; both pieces end in
+  # the hands, the original id keeping N volumes. COUNT #id: "About N volumes of
+  # material make up the silversteel ingot."
+  CUTTER_DIAL = /^You dial the device to \d+/
+  COUNT_VOLUME = /^About (\d+) volumes? of material make up/
+  # An alloy deed lists its metals with shares ("67.00% Damite, 33.00% Gold");
+  # a pure ingot is "certified pure by the MAMAS Company".
+  ALLOY_SHARE = /\d+(?:\.\d+)?% [A-Z]/
 
   PUT_FULL = /at once would be dangerous/
   PUT_FAILS = [/What were you referring to/, /I could not find/, /too heavy/, /any more room/, /can't fit/,
@@ -364,6 +384,38 @@ class SmeltDeeds
     vol + v <= MAX_INGOT_VOLUME && pieces < MAX_CRUCIBLE_PIECES
   end
 
+  # Pack mode's next piece for a crucible that still needs `need` volumes: the
+  # largest raw piece that fits whole, else the largest ingot that fits whole,
+  # else the largest ingot bigger than the need, to be cut down to it; nil when
+  # none. Raw pieces go first because only an ingot can be cut: an ingot kept
+  # for last can still fill the gap exactly. For the crucible's last slot only
+  # an ingot is taken while there is one, for the same reason.
+  # @param pieces [Array<Hash>] :vol and :cuttable, largest first
+  # @param need [Integer]
+  # @param last_slot [Boolean] the crucible has room for one more piece only
+  # @return [Array(Symbol, Hash), nil] [:whole, piece] or [:cut, piece]
+  def self.pack_pick(pieces, need, last_slot: false)
+    ingots = pieces.select { |p| p[:cuttable] }
+    raws = last_slot && !ingots.empty? ? [] : pieces.reject { |p| p[:cuttable] }
+    whole = raws.find { |p| p[:vol] <= need } || ingots.find { |p| p[:vol] <= need }
+    return [:whole, whole] if whole
+
+    cut = ingots.find { |p| p[:vol] > need }
+    cut && [:cut, cut]
+  end
+
+  # @param text [String] the deed's text (read_deed)
+  # @return [Boolean] the deed is for an alloy (its metals listed with shares)
+  def self.alloy?(text)
+    text.to_s.match?(ALLOY_SHARE)
+  end
+
+  # @param reply [String] COUNT reply
+  # @return [Integer, nil] the volume it names
+  def self.count_volume(reply)
+    reply.to_s[COUNT_VOLUME, 1]&.to_i
+  end
+
   # The crucible among room objects.
   # @param objs [Array] GameObj room objects
   # @return [Object, nil]
@@ -484,6 +536,11 @@ class SmeltDeeds
     kind = @args[:merge] ? 'ingot deed(s)' : 'deed(s)'
     echo "#{deeds.size} #{material} #{kind}#{where}; new deeds go to #{destination_label}"
     return merge_ingots(deeds) if @args[:merge]
+    if @args[:pack]
+      ingots = self.class.select_deeds(@items, @by_id, material, from: @args[:from], ingots: true, metals: metals)
+      echo "pack: plus #{ingots.size} #{material} ingot deed(s)" unless ingots.empty?
+      return smelt_pack(deeds + ingots)
+    end
     return echo("Nothing to smelt: #{deeds.size} deed(s).") if @args[:dry] || deeds.empty?
 
     @args[:roll] ? smelt_roll(deeds) : smelt_all(deeds)
@@ -643,6 +700,163 @@ class SmeltDeeds
     @loose.delete(carry.to_s)
     echo "Ingot of #{carry_vol} volumes: deeding it."
     deed_ingot
+  end
+
+  # Pack mode: every deed of the metal (raw and ingot) into full 210-volume
+  # ingots plus one remainder, with the private forge's ingot cutter. The deeds'
+  # volumes are read first (with dry it stops there); 210 deeds are left alone
+  # and alloy deeds skipped (unless alloys). Each crucible is then filled to
+  # exactly 210 (pack_pick): raw pieces that fit whole, then ingots, else an
+  # ingot cut to the volume still needed, its offcut stowed and kept as a loose
+  # piece. A crucible that cannot reach 210 (nothing cuttable left, or the piece
+  # limit) is smelted anyway and its ingot goes back in the pile as a cuttable
+  # piece; each such round uses up a raw piece or shrinks the pile, and one that
+  # would only remelt a lone ingot stops the run. The final remainder is deeded,
+  # so every deed made is 210 but the last.
+  # @param deeds [Array<Object>] deeds of the material (raw and ingot)
+  # @return [void]
+  def smelt_pack(deeds)
+    settings = load_settings
+    check_tools unless @args[:dry]
+    free_hand_for_reading
+    pieces = pack_pieces(deeds)
+    full, pile = pieces.partition { |p| p[:vol] >= MAX_INGOT_VOLUME }
+    total = pile.sum { |p| p[:vol] }
+    echo "pack: #{pieces.size} deed(s), #{full.size} already full; #{total} volumes -> " \
+         "#{total / MAX_INGOT_VOLUME} x 210 + #{total % MAX_INGOT_VOLUME}"
+    return echo('pack: dry, nothing smelted.') if @args[:dry]
+    return echo('pack: nothing to do.') if pile.size <= 1
+
+    Flags.add(PACKET_FLAG, PACKET_OUT)
+    before_dying { Flags.delete(PACKET_FLAG) }
+    town = self.class.crafting_town(settings)
+    pile.sort_by! { |p| -p[:vol] }
+    while pile.size > 1
+      crucible = reach_crucible(town)
+      finish('No crucible here (no room object and none in the room description). Stopping.') unless crucible
+      finish('pack needs the ingot cutter of a private forge, and there is none here. Stopping.') unless cutter_here?
+      target = [total, MAX_INGOT_VOLUME].min
+      vol, used = pack_load(pile, crucible, target)
+      finish('Nothing went into the crucible. Stopping.') if vol.zero?
+      if vol < target && used.size == 1 && used.first[:cuttable]
+        finish("pack: only the #{vol}-volume ingot fits this crucible, so smelting it would change nothing. Stopping.")
+      end
+
+      ingot = smelt_crucible
+      if vol >= MAX_INGOT_VOLUME || pile.empty?
+        echo "Ingot of #{vol} volumes: deeding it."
+        deed_ingot
+        total -= vol
+      else
+        finish("Could not stow the #{vol}-volume ingot ##{ingot.id}. Stopping.") unless DRCI.stow_item?("##{ingot.id}")
+        echo "Ingot of #{vol} volumes (short of #{target}) goes back in the pile."
+        @loose[ingot.id.to_s] = vol
+        pile << { id: ingot.id.to_s, vol: vol, cuttable: true }
+        pile.sort_by! { |p| -p[:vol] }
+      end
+    end
+    last = pile.first
+    deed_carry(last[:id], last[:vol]) if last && !last[:deed]
+    put_away_packet
+    Flags.delete(PACKET_FLAG)
+    echo "smelt-deeds pack: #{@counts[:smelted]} crucible(s) from #{@counts[:tapped]} deed(s), " \
+         "#{@counts[:deeded]} ingot deed(s) made"
+  end
+
+  # Reads each deed's volume (and skips alloy deeds unless alloys).
+  # @return [Array<Hash>] :deed, :vol, :cuttable (an ingot)
+  def pack_pieces(deeds)
+    read_deeds(deeds).filter_map do |deed, text|
+      if self.class.alloy?(text) && !@args[:alloys]
+        echo "#{deed.name} (##{deed.id}) is an alloy; skipped (add alloys to include alloys)."
+        next
+      end
+      vol = self.class.deed_volume(text) || finish("No volume on #{deed.name} (##{deed.id}). Stopping.")
+      inside = self.class.deeded_item(deed, @items)
+      cuttable = inside ? inside.noun.to_s == 'ingot' : self.class.ingot_deed?(deed, nil)
+      { deed: deed, vol: vol, cuttable: cuttable }
+    end
+  end
+
+  # Fills the crucible towards `target` from the pile (pack_pick), cutting an
+  # ingot to the exact volume still needed when no piece fits whole.
+  # @return [Array(Integer, Array<Hash>)] volume put in, the pile pieces used
+  def pack_load(pile, crucible, target)
+    vol = 0
+    pieces = 0
+    used = []
+    while vol < target && pieces < MAX_CRUCIBLE_PIECES
+      kind, piece = self.class.pack_pick(pile, target - vol, last_slot: pieces == MAX_CRUCIBLE_PIECES - 1)
+      break unless kind
+
+      pile.delete(piece)
+      used << piece
+      put_away_packet
+      in_hand = pack_to_hand(piece)
+      if kind == :cut
+        need = target - vol
+        in_id, rest_id, rest_vol = cut_ingot(in_hand, piece[:vol], need)
+        finish("The cut ingot ##{in_id} did not go in the crucible. Stopping.") unless put_in_crucible(in_id, crucible, pieces)
+        finish("Could not stow the cut-off ingot ##{rest_id}. Stopping.") unless DRCI.stow_item?("##{rest_id}")
+        @loose[rest_id.to_s] = rest_vol
+        pile << { id: rest_id, vol: rest_vol, cuttable: true }
+        pile.sort_by! { |p| -p[:vol] }
+        vol += need
+      else
+        finish("##{in_hand} did not go in the crucible. Stopping.") unless put_in_crucible(in_hand, crucible, pieces)
+        vol += piece[:vol]
+      end
+      pieces += 1
+    end
+    [vol, used]
+  end
+
+  # Brings a pile piece into a hand: taps its deed (tap_waiting), or gets the
+  # loose ingot.
+  # @return [String] id of the piece in hand
+  def pack_to_hand(piece)
+    return tap_waiting(piece[:deed]) if piece[:deed]
+
+    finish("Could not get ##{piece[:id]}. Stopping.") unless DRCI.get_item?("##{piece[:id]}")
+    @loose.delete(piece[:id].to_s)
+    piece[:id]
+  end
+
+  # @return [Boolean] the room has an ingot cutter (a private forge)
+  def cutter_here?
+    Array(GameObj.loot).any? { |o| o.noun.to_s == 'cutter' }
+  end
+
+  # Cuts an ingot so `need` volumes can go in the crucible. Both pieces end in
+  # the hands; each is COUNTed, and the one of `need` volumes is returned first
+  # (the original id, but the count decides).
+  # @return [Array(String, String, Integer)] id to put in, id carried on, its volume
+  def cut_ingot(id, vol, need)
+    finish("Could not get the ingot ##{id}. Stopping.") \
+      unless held_items.any? { |h| h.id.to_s == id.to_s } || DRCI.get_item?("##{id}")
+    reply = DRC.bput("turn cutter to #{need}", CUTTER_DIAL, /^What were you/, /^I could not/, /^You can't/)
+    finish("TURN CUTTER TO #{need} got: #{reply.empty? ? 'no reply' : reply}. Stopping.") unless reply.match?(CUTTER_DIAL)
+    waitrt?
+    DRC.bput("push ##{id} with cutter", /./)
+    waitrt?
+    ingots = []
+    50.times do
+      ingots = held_items.select { |h| h.noun.to_s == 'ingot' }
+      break if ingots.size == 2
+
+      pause 0.1
+    end
+    finish("Cutting ##{id} (#{vol}) to #{need} left #{ingots.size} ingot(s) in hand. Stopping.") unless ingots.size == 2
+    vols = ingots.to_h { |h| [h.id.to_s, count_ingot(h.id)] }
+    in_id = vols.key(need)
+    finish("Cutting ##{id} (#{vol}) to #{need} gave #{vols.inspect}. Stopping.") unless in_id && vols.values.sum == vol
+    rest_id = (vols.keys - [in_id]).first
+    [in_id, rest_id, vols[rest_id]]
+  end
+
+  # @return [Integer, nil] the volume COUNT reports for an ingot
+  def count_ingot(id)
+    self.class.count_volume(DRC.bput("count ##{id}", COUNT_VOLUME, /^What were you/, /^I could not/))
   end
 
   # Merge mode: reads each ingot deed's volume, plans the fewest ingots
