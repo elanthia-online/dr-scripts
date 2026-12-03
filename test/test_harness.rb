@@ -1551,6 +1551,42 @@ module Harness
       def count_item_parts(*_args); 0; end
       def count_all_boxes(*_args); 0; end
       def count_lockpick_container(*_args); 0; end
+
+      # The ids of the items in hand, right hand first, as lich-5's
+      # DRCI.held_ids (5.24.0+) reads them from the GameObj hands: an empty
+      # hand (nil id) is skipped.
+      #
+      # @return [Array<String>]
+      def held_ids
+        [GameObj.right_hand, GameObj.left_hand].filter_map { |obj| obj.id&.to_s }.reject(&:empty?).uniq
+      end
+
+      # lich-5's DRCI.id_into_hand (5.24.0+): runs the block, then gives the
+      # id of the one item in hand that was not held before it. Looks once:
+      # the harness hands change as the block runs, so there is nothing to
+      # wait for (a spec models a late hand update by not changing the hands).
+      # name: matches the new item's noun to the name's last word only; the
+      # real rule also checks the name's other words.
+      #
+      # @param name [String, nil] the new item must match it; nil for any
+      # @param except [String, Array<String>] ids never returned
+      # @param timeout [Numeric] accepted for the real signature; unused
+      # @return [String, nil] the new id; nil when the block was falsy, nothing
+      #   new arrived, or two new items did
+      def id_into_hand(name: nil, except: [], timeout: 1)
+        raise ArgumentError, 'DRCI.id_into_hand needs a block' unless block_given?
+
+        _ = timeout
+        skip = held_ids + Array(except).map { |id| id.to_s.delete_prefix('#') }
+        return nil unless yield
+
+        found = [GameObj.right_hand, GameObj.left_hand].select do |obj|
+          id = obj.id&.to_s
+          id && !id.empty? && !skip.include?(id) && (name.nil? || obj.noun.to_s.casecmp?(name.to_s.split.last.to_s))
+        end
+        ids = found.map { |obj| obj.id.to_s }.uniq
+        ids.size == 1 ? ids.first : nil
+      end
     end
   end
 

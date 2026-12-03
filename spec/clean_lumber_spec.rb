@@ -1,0 +1,592 @@
+# frozen_string_literal: true
+
+require 'ostruct'
+
+require_relative 'spec_helper'
+
+load_lic_class('clean-lumber.lic', 'CleanLumber')
+
+# These specs run the real CleanLumber#initialize with the world stubbed: a
+# small model of the game answers every command clean-lumber sends, from the
+# real replies of Saelia's 17-deed run (2026-12-03) and the real refusal
+# lines seen in other logs. DRC.bput replies are matched the way lich-5's
+# DRC.bput matches them, and the hands carry the game's ids the way the XML
+# hand tags do: the deed (6129901) becomes a branch with a new id (6129902)
+# in the LEFT hand, the branch keeps its id through every cut and scrape, and
+# the last scrape turns it into lumber with a new id (6156457) in the right
+# hand.
+RSpec.describe CleanLumber do
+  let(:lumber) { CleanLumber.allocate }
+
+  # Raised by the command guard so a script that would loop forever ends the
+  # example instead.
+  let(:stuck) { Class.new(StandardError) }
+
+  let(:what_line) { 'What were you referring to?' }
+  let(:attendant_line) do
+    'An attendant arrives, takes your deed and motions to two burly workers.  ' \
+      'The workers carefully load a silverwood branch onto a sled and drag it over in front of you.'
+  end
+  let(:not_a_hall_line) { 'The deed appears to be redeemable only in one of the Crafting Society Halls.' }
+  let(:depot_line) { "The worker explains that item should be available in the Society's depot any moment now." }
+  let(:raw_only_line) { 'You stop, realizing that should only be used on raw wood.' }
+  let(:cut_lines) do
+    ['You begin sawing the ends of the branch, removing the jagged edges from where it was chopped down.',
+     'The blade vanishes as it cuts deeper into the wood.',
+     'Finally you complete sawing through the branch, sending the jagged stub tumbling away.']
+  end
+  let(:scrape_lines) do
+    ['You begin scraping the edge of the drawknife along the branch, peeling off the bark in large strips.',
+     "With most of the bark removed you begin focusing on smoothing the wood's surface using the drawknife.",
+     'At last your work completes and the branch is ready to be stacked with other lumber.']
+  end
+
+  # The world: what each container word holds, what each hand holds
+  # ({ name:, noun:, id: }), and how the next tap is answered.
+  let(:containers) { { 'rucksack' => [], 'duffel.bag' => [] } }
+  let(:hands) { { right: nil, left: nil } }
+  let(:tap_answers) { [] }
+  let(:steps) { Hash.new(0) }
+  let(:next_lumber_ids) { %w[6156457 6156458 6156459] }
+  # Nouns whose GET the game never answers (bput times out on them).
+  let(:unanswered_gets) { [] }
+  # Hands a swap leaves as they were (the game answered, the hands never changed).
+  let(:swaps_that_move_nothing) { [] }
+  # For each swap in turn: how many of clean-lumber's sleeps go by before
+  # the swapped hands show (nil or missing: they show at once).
+  let(:late_swap_sleeps) { [] }
+  # For each lumber PUT in turn: how many of clean-lumber's sleeps go by
+  # before the emptied hand shows. fput returns on the first game line, which
+  # can be a late reply or a room line, so the PUT's hand update can land
+  # after fput has returned (Saelia 2026-12-03, twice in 17 deeds).
+  let(:late_put_sleeps) { [] }
+  let(:pending_sync) { { sleeps: nil } }
+  # For each at-your-feet tap in turn: how many of clean-lumber's sleeps go
+  # by before the dropped wood shows in the room's objects (nil or missing:
+  # it shows at once).
+  let(:late_floor_sleeps) { [] }
+  let(:pending_floor) { { sleeps: nil, items: [] } }
+  # PUT targets the game refuses ('What were you referring to?').
+  let(:refused_puts) { [] }
+  # The room's objects as GameObj.loot lists them.
+  let(:floor) { [] }
+
+  # Everything clean-lumber did, in order: each command sent (bput or fput)
+  # and :pause for each fixed pause.
+  let(:events) { [] }
+  let(:messages) { [] }
+
+  def sent
+    events.grep(String)
+  end
+
+  def deed(material_noun, id:)
+    { name: 'silverwood deed', noun: 'deed', id: id,
+      material: { name: "silverwood #{material_noun}", noun: material_noun, id: (id.to_i + 1).to_s } }
+  end
+
+  def raw(noun, id:)
+    { name: "silverwood #{noun}", noun: noun, id: id }
+  end
+
+  def held(name, noun:, id:)
+    { name: name, noun: noun, id: id }
+  end
+
+  # Put items in hands before the run, e.g. hold(right: held(...)).
+  def hold(**items)
+    hands.merge!(items)
+    sync_hands
+  end
+
+  # Publish the hands the way GameObj shows them.
+  def sync_hands
+    $right_hand = hands[:right]&.fetch(:name)
+    $left_hand = hands[:left]&.fetch(:name)
+    $hand_item_ids = hands.compact.transform_values { |item| [item[:name], item[:id]] }
+    $hand_nouns = hands.values.compact.to_h { |item| [item[:name], item[:noun]] }
+  end
+
+  def free_hand(prefer = :right)
+    ([prefer] + (%i[right left] - [prefer])).find { |hand| hands[hand].nil? }
+  end
+
+  def hand_holding(target)
+    id = target.delete_prefix('#') if target.start_with?('#')
+    noun = target.delete_prefix('my ')
+    %i[right left].find { |hand| hands[hand] && (id ? hands[hand][:id] == id : hands[hand][:noun] == noun) }
+  end
+
+  def take_into_hand(item)
+    hand = free_hand
+    raise stuck, "no free hand for #{item[:name]}" unless hand
+
+    hands[hand] = item
+    sync_hands
+  end
+
+  # The game's answer to one command, as the lines it sends.
+  def game(command)
+    case command
+    when /\Aget (\w+) (\w+) from my (\S+)\z/ then get_from(Regexp.last_match(2), Regexp.last_match(3))
+    when /\Aget #(\d+)\z/ then get_from_floor(Regexp.last_match(1))
+    when /\Atap (.+)\z/ then tap_deed(Regexp.last_match(1))
+    when 'swap' then swap_hands
+    when /\Acut (.+) with my saw\z/ then work(Regexp.last_match(1), 'saw', cut_lines, 'Roundtime: 10 sec.')
+    when /\Ascrape (.+) with my drawknife\z/ then work(Regexp.last_match(1), 'drawknife', scrape_lines, 'Roundtime: 12 sec.')
+    when 'combine' then combine
+    when /\Aput (.+) in my (\S+)\z/ then put_in(Regexp.last_match(1), Regexp.last_match(2))
+    else []
+    end
+  end
+
+  def get_from(noun, word)
+    return [] if unanswered_gets.include?(noun)
+
+    bag = containers[word] || []
+    index = bag.index { |item| item[:noun] == noun }
+    return [what_line] unless index
+
+    item = bag.delete_at(index)
+    take_into_hand(item)
+    ["You get a #{item[:noun] == 'deed' ? "deed for a #{item[:material][:name]}" : item[:name]} from inside your bag."]
+  end
+
+  def get_from_floor(id)
+    index = floor.index { |obj| obj.id == id }
+    return [what_line] unless index
+
+    obj = floor.delete_at(index)
+    take_into_hand(held(obj.name, noun: obj.noun, id: obj.id))
+    ["You pick up the #{obj.noun}."]
+  end
+
+  # Leave item on the floor, as the room's object list shows it.
+  def drop_on_floor(item)
+    floor << OpenStruct.new(name: item[:name], noun: item[:noun], id: item[:id])
+  end
+
+  def tap_deed(target)
+    hand = hand_holding(target)
+    return ['I could not find what you were referring to.'] unless hand && hands[hand][:noun] == 'deed'
+
+    answer = tap_answers.shift || :hall
+    deed = hands[hand]
+    case answer
+    when :hall
+      hands[hand] = nil
+      hands[free_hand(:left)] = deed[:material]
+      sync_hands
+      [attendant_line, "You pick up the #{deed[:material][:noun]}."]
+    when :hall_hand_late
+      hands[hand] = nil
+      sync_hands
+      [attendant_line, "You pick up the #{deed[:material][:noun]}."]
+    when :not_a_hall then [not_a_hall_line]
+    when :depot_keeps_deed then [depot_line]
+    when :unknown then ['A reply clean-lumber has never seen.']
+    when :depot_takes_deed
+      hands[hand] = nil
+      sync_hands
+      [depot_line]
+    when Array # [:feet, line, what lands on the floor: an item or an Array of them (the deed's wood unless given)]
+      _, line, item = answer
+      hands[hand] = nil
+      sync_hands
+      items = item.is_a?(Array) ? item : [item || deed[:material]]
+      late = late_floor_sleeps.shift
+      late ? pending_floor.merge!(sleeps: late, items: items) : items.each { |dropped| drop_on_floor(dropped) }
+      [line]
+    end
+  end
+
+  def swap_hands
+    return [] if swaps_that_move_nothing.shift
+
+    hands[:right], hands[:left] = hands[:left], hands[:right]
+    late = late_swap_sleeps.shift
+    late ? pending_sync[:sleeps] = late : sync_hands
+    hands[:right] ? ["You move a #{hands[:right][:name]} to your right hand."] : []
+  end
+
+  def work(target, tool, lines, roundtime)
+    raise stuck, "#{tool} not held" unless hands.values.compact.any? { |item| item[:noun] == tool }
+
+    hand = hand_holding(target)
+    return [raw_only_line] unless hand && %w[stick log branch limb].include?(hands[hand][:noun])
+
+    step = steps[[tool, hands[hand][:id]]]
+    steps[[tool, hands[hand][:id]]] += 1
+    if tool == 'drawknife' && step >= 2
+      hands[hand] = held('silverwood lumber', noun: 'lumber', id: next_lumber_ids.shift)
+      sync_hands
+    end
+    [lines[[step, 2].min], roundtime]
+  end
+
+  def combine
+    return ['You must be holding both substances to combine them.  For more information, see HELP VERB COMBINE.'] unless hands.values.all? { |item| item && item[:noun] == 'lumber' }
+
+    hands[:right] = nil
+    hands[:left] = held('silverwood lumber', noun: 'lumber', id: '6164713')
+    sync_hands
+    ['You combine the stacks of lumber together.']
+  end
+
+  def put_in(target, word)
+    hand = target == 'my lumber' ? %i[right left].find { |h| hands[h]&.fetch(:noun) == 'lumber' } : hand_holding(target)
+    return [what_line] if refused_puts.delete(target)
+    return [what_line] unless hand && containers.key?(word)
+
+    containers[word] << hands[hand]
+    hands[hand] = nil
+    late = target == 'my lumber' ? late_put_sleeps.shift : nil
+    late ? pending_sync[:sleeps] = late : sync_hands
+    ["You put your #{containers[word].last[:noun]} in your bag."]
+  end
+
+  # lich-5 DRC.bput matching: Strings compile to /x/i, each line is tried
+  # against every pattern in order, and the first match's text is returned.
+  def model_bput(lines, patterns)
+    regexes = patterns.flatten.map { |item| item.is_a?(Regexp) ? item : /#{item}/i }
+    lines.each do |line|
+      regexes.each do |regex|
+        match = line.match(regex)
+        return match.to_a.first if match
+      end
+    end
+    ''
+  end
+
+  def send_command(command)
+    events << command
+    raise stuck, "sent #{command.inspect} 30 times" if sent.count(command) > 30
+
+    game(command)
+  end
+
+  before do
+    $test_settings = OpenStruct.new(crafting_container: 'duffel bag', crafting_items_in_container: %w[saw],
+                                    shaping_belt: nil, engineering_belt: { 'name' => 'odaj', 'items' => ['drawknife'] })
+    $parsed_args = OpenStruct.new(type: 'silverwood', source: 'rucksack', storage: 'duffel.bag')
+    $room_loot = floor
+    sync_hands
+    allow(DRC).to receive(:bput) { |command, *patterns| model_bput(send_command(command), patterns) }
+    allow(lumber).to receive(:fput) { |command| send_command(command) }
+    allow(lumber).to receive(:pause) { events << :pause }
+    allow(lumber).to receive(:waitrt?)
+    allow(lumber).to receive(:sleep) do
+      if pending_floor[:sleeps]
+        pending_floor[:sleeps] -= 1
+        if pending_floor[:sleeps].zero?
+          pending_floor[:sleeps] = nil
+          pending_floor[:items].each { |dropped| drop_on_floor(dropped) }
+        end
+      end
+      next unless pending_sync[:sleeps]
+
+      pending_sync[:sleeps] -= 1
+      next unless pending_sync[:sleeps].zero?
+
+      pending_sync[:sleeps] = nil
+      sync_hands
+    end
+    allow(DRC).to receive(:message) { |text, *| messages << text }
+    allow(DRCC).to receive(:get_crafting_item) do |tool, *|
+      take_into_hand(held("steel #{tool}", noun: tool, id: tool == 'saw' ? '5642059' : '5641918'))
+      true
+    end
+    allow(DRCC).to receive(:stow_crafting_item) do |tool, *|
+      hand = %i[right left].find { |h| hands[h]&.fetch(:noun) == tool }
+      hands[hand] = nil if hand
+      sync_hands
+      true
+    end
+  end
+
+  def run_clean_lumber
+    lumber.send(:initialize)
+  end
+
+  let(:misses) do
+    %w[stick log branch limb].map { |size| "get silverwood #{size} from my rucksack" }
+  end
+
+  describe 'hands at the start (R-03)' do
+    it 'stops before any command and names the weapon when the right hand holds one' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      hold(right: held('steel broadsword', noun: 'broadsword', id: '700001'))
+
+      run_clean_lumber
+
+      expect(sent).to be_empty
+      expect(messages.join).to include('empty your hands first: you are holding steel broadsword. Nothing was moved.')
+      expect(containers['rucksack'].map { |item| item[:id] }).to eq(['6129901'])
+    end
+
+    it 'stops before any command when the saw is already in the right hand' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      hold(right: held('steel serrated wood saw', noun: 'saw', id: '5642059'))
+
+      run_clean_lumber
+
+      expect(sent).to be_empty
+      expect(messages.join).to include('steel serrated wood saw')
+    end
+
+    it 'stops before any command and names both items when both hands are busy' do
+      containers['rucksack'] << raw('log', id: '800001')
+      hold(right: held('steel drawknife', noun: 'drawknife', id: '5641918'),
+           left: held('silverwood lumber', noun: 'lumber', id: '6156457'))
+
+      run_clean_lumber
+
+      expect(sent).to be_empty
+      expect(messages.join).to include('steel drawknife').and include('silverwood lumber')
+    end
+  end
+
+  describe 'hands before each GET and tap (R-03, D9)' do
+    it 'does not get the next deed while a hand still holds the last stack' do
+      containers['rucksack'] << deed('branch', id: '6129901') << deed('log', id: '6129903')
+      containers.delete('duffel.bag') # the storage word names no container, so the stack stays in hand
+
+      run_clean_lumber
+
+      expect(sent.grep(/\Aget silverwood deed/).size).to eq(1)
+      expect(sent.grep(/\Atap/)).to eq(['tap #6129901'])
+      expect(hands.values.compact.map { |item| item[:id] }).to eq(['6156457'])
+      expect(containers['rucksack'].map { |item| item[:id] }).to eq(['6129903'])
+      expect(messages.join).to include('before getting another silverwood deed').and include('still holding silverwood lumber')
+    end
+
+    it 'gets the next deed when the stored stack leaves the hand only after fput returns' do
+      containers['rucksack'] << deed('branch', id: '6129901') << deed('log', id: '6129903')
+      late_put_sleeps << 3 << 3
+
+      run_clean_lumber
+
+      expect(sent.grep(/\Atap/)).to eq(['tap #6129901', 'tap #6129903'])
+      expect(sent.grep(/\Aget silverwood deed/).size).to eq(3)
+      expect(containers['duffel.bag'].map { |item| item[:id] }).to eq(['6164713'])
+      expect(messages).to be_empty
+    end
+
+    it 'tries no later size once a GET stops the run' do
+      containers['rucksack'] << raw('stick', id: '800001') << raw('log', id: '800002') << deed('branch', id: '6129901')
+      unanswered_gets << 'stick'
+
+      run_clean_lumber
+
+      expect(sent).to eq(['get silverwood stick from my rucksack'])
+      expect(containers['rucksack'].map { |item| item[:id] }).to eq(%w[800001 800002 6129901])
+      expect(messages.join).to include("'get silverwood stick from my rucksack' got no reply")
+    end
+
+    it 'sends no tap when the deed GET puts nothing new in hand' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      unanswered_gets << 'deed'
+
+      run_clean_lumber
+
+      expect(sent.grep(/\Atap/)).to be_empty
+      expect(sent.grep(/\Acut|\Ascrape/)).to be_empty
+      expect(messages.join).to include('get silverwood deed from my rucksack')
+    end
+  end
+
+  describe 'the tap reply (R-01)' do
+    it 'puts the deed back by id and stops when the room is not a Crafting Society hall' do
+      containers['rucksack'] << deed('branch', id: '6129901') << deed('log', id: '6129903')
+      tap_answers << :not_a_hall
+
+      run_clean_lumber
+
+      expect(sent).to eq(misses + ['get silverwood deed from my rucksack', 'tap #6129901', 'put #6129901 in my rucksack'])
+      expect(containers['rucksack'].map { |item| item[:id] }).to contain_exactly('6129901', '6129903')
+      expect(messages.join).to include('redeemable only in one of the Crafting Society Halls').and include('back in your rucksack')
+    end
+
+    it 'stops and says the deed is still in hand when it cannot be put back' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      tap_answers << :not_a_hall
+      refused_puts << '#6129901'
+
+      run_clean_lumber
+
+      expect(sent.last(2)).to eq(['tap #6129901', 'put #6129901 in my rucksack'])
+      expect(hands.values.compact.map { |item| item[:id] }).to eq(['6129901'])
+      expect(messages.join).to include('could not be put back in your rucksack, so it is still in your hands')
+    end
+
+    it 'puts the deed back by id and stops when the worker says the wood is not in the depot yet' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      tap_answers << :depot_keeps_deed
+
+      run_clean_lumber
+
+      expect(sent.last(2)).to eq(['tap #6129901', 'put #6129901 in my rucksack'])
+      expect(hands.values.compact).to be_empty
+      expect(messages.join).to include("available in the Society's depot any moment now")
+    end
+
+    it 'stops without a put when the worker takes the deed and the wood is not in the depot yet' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      tap_answers << :depot_takes_deed
+
+      run_clean_lumber
+
+      expect(sent.last).to eq('tap #6129901')
+      expect(messages.join).to include("available in the Society's depot any moment now").and include('no longer in your hands')
+    end
+
+    # The real at-your-feet lines are for lumber (Kurtus, Fidon) and ingots
+    # (smelt-deeds.lic). Neither is raw wood, so clean-lumber leaves it there.
+    { 'The lumber rests safely at your feet.' => %w[lumber 6129902],
+      'The ingot rests safely at your feet.'  => %w[ingot 6129902] }.each do |feet_line, (noun, id)|
+      it "leaves the #{noun} on the floor and stops on '#{feet_line}'" do
+        containers['rucksack'] << deed('branch', id: '6129901')
+        tap_answers << [:feet, feet_line, held("silverwood #{noun}", noun: noun, id: id)]
+
+        run_clean_lumber
+
+        expect(sent.last).to eq('tap #6129901')
+        expect(floor.map(&:id)).to eq([id])
+        expect(messages.join).to include(feet_line.chomp('.')).and include('pick it up and put it away')
+      end
+    end
+
+    # Modelled on the real lumber line: the regex takes any noun.
+    it 'picks the branch up from the floor by its id and saws it when the tap leaves it at your feet' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      floor << OpenStruct.new(name: 'silverwood branch', noun: 'branch', id: '9000001') # someone else's, there before the tap
+      tap_answers << [:feet, 'The branch rests safely at your feet.']
+
+      run_clean_lumber
+
+      expect(sent).to include('tap #6129901', 'get #6129902', 'cut #6129902 with my saw', 'scrape #6129902 with my drawknife')
+      expect(sent).not_to include('get #9000001')
+      expect(floor.map(&:id)).to eq(['9000001'])
+      expect(containers['duffel.bag'].map { |item| item[:id] }).to eq(['6156457'])
+      expect(messages).to be_empty
+    end
+
+    it 'waits for the branch to show in the room when the room update lands after the at-your-feet line' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      tap_answers << [:feet, 'The branch rests safely at your feet.']
+      late_floor_sleeps << 3
+
+      run_clean_lumber
+
+      expect(sent).to include('tap #6129901', 'get #6129902', 'cut #6129902 with my saw')
+      expect(containers['duffel.bag'].map { |item| item[:id] }).to eq(['6156457'])
+      expect(messages).to be_empty
+    end
+
+    it 'picks up nothing and says so when two new raw wood items land at your feet' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      tap_answers << [:feet, 'The branch rests safely at your feet.', [raw('branch', id: '6129902'), raw('branch', id: '9000002')]]
+
+      run_clean_lumber
+
+      expect(sent.last).to eq('tap #6129901')
+      expect(floor.map(&:id)).to eq(%w[6129902 9000002])
+      expect(messages.join).to include('found 2 new raw wood items there and cannot tell which is yours')
+      expect(messages.join).not_to include('found no raw wood')
+    end
+
+    it 'puts the deed back by id and stops when the tap reply is one clean-lumber does not know' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      tap_answers << :unknown
+
+      run_clean_lumber
+
+      expect(sent.last(2)).to eq(['tap #6129901', 'put #6129901 in my rucksack'])
+      expect(containers['rucksack'].map { |item| item[:id] }).to eq(['6129901'])
+      expect(messages.join).to include("'tap #6129901' got no reply clean-lumber knows").and include('back in your rucksack')
+    end
+
+    it 'stops instead of cutting when the pickup reply comes but no new item shows in hand' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      tap_answers << :hall_hand_late
+
+      run_clean_lumber
+
+      expect(sent.last).to eq('tap #6129901')
+      expect(sent.grep(/\Aswap|\Acut/)).to be_empty
+      expect(messages.join).to include("'tap #6129901': the game said you picked up the wood, but no new item showed in your hands within 1 s")
+    end
+  end
+
+  describe 'working the wood by id (R-11)' do
+    it 'taps the deed and saws and scrapes the branch by their ids, as in the real run' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+
+      run_clean_lumber
+
+      expect(sent).to eq(misses + [
+        'get silverwood deed from my rucksack',
+        'tap #6129901',
+        'swap',
+        'cut #6129902 with my saw', 'cut #6129902 with my saw', 'cut #6129902 with my saw',
+        'scrape #6129902 with my drawknife', 'scrape #6129902 with my drawknife', 'scrape #6129902 with my drawknife',
+        'get silverwood lumber from my duffel.bag', 'combine', 'put my lumber in my duffel.bag',
+        'get silverwood deed from my rucksack'
+      ])
+      expect(containers['duffel.bag'].map { |item| item[:id] }).to eq(['6156457'])
+      expect(messages).to be_empty
+    end
+
+    it 'combines the second deed into the stack and leaves both hands empty' do
+      containers['rucksack'] << deed('branch', id: '6129901') << deed('log', id: '6129903')
+
+      run_clean_lumber
+
+      expect(sent).to include('tap #6129903', 'cut #6129904 with my saw', 'scrape #6129904 with my drawknife')
+      expect(containers['duffel.bag'].map { |item| item[:id] }).to eq(['6164713'])
+      expect(hands.values.compact).to be_empty
+    end
+
+    it 'saws raw wood from the source by its id, with no tap and no swap' do
+      containers['rucksack'] << raw('log', id: '800001')
+
+      run_clean_lumber
+
+      expect(sent).to include('cut #800001 with my saw', 'scrape #800001 with my drawknife')
+      expect(sent.grep(/\Atap|\Aswap/)).to be_empty
+      expect(containers['duffel.bag'].map { |item| item[:id] }).to eq(['6156457'])
+    end
+
+    it 'stops instead of sawing when the swap leaves the branch out of the right hand' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      swaps_that_move_nothing << true
+
+      run_clean_lumber
+
+      expect(sent.last).to eq('swap')
+      expect(sent.grep(/\Acut/)).to be_empty
+      expect(messages.join).to include('silverwood branch')
+    end
+  end
+
+  describe 'waiting on the hands, not the clock (R-17)' do
+    it 'sends the next command straight after the tap and after the swap, with no fixed pause' do
+      containers['rucksack'] << deed('branch', id: '6129901') << deed('log', id: '6129903')
+
+      run_clean_lumber
+
+      after_tap_or_swap = events.each_cons(2).select { |first, _| first.is_a?(String) && first.match?(/\A(tap|swap)\b/) }
+      expect(after_tap_or_swap.map(&:last)).to eq(['swap', 'cut #6129902 with my saw', 'swap', 'cut #6129904 with my saw'])
+    end
+
+    it 'keeps looking for the branch in the right hand when the swap shows late' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      late_swap_sleeps << 3
+
+      run_clean_lumber
+
+      expect(sent).to include('swap', 'cut #6129902 with my saw')
+      expect(messages).to be_empty
+    end
+  end
+end
