@@ -26,6 +26,9 @@ class CleanLumber
   # The nouns of raw wood, the only wood the saw and drawknife work.
   RAW_NOUNS = %w[stick log branch limb].freeze
 
+  # The nouns fetched from the source, in order: raw wood, then deeds.
+  SIZES = (RAW_NOUNS + %w[deed]).freeze
+
   # The reply to a GET that brought a lumber deed: 'You get a deed for some
   # mistwood lumber from inside your ...' (18 in the logs). A raw wood deed
   # names its wood with 'a': 'You get a deed for a silverwood branch from
@@ -110,9 +113,11 @@ class CleanLumber
   def initialize
     arg_definitions = [
       [
-        { name: 'type', regex: /\w+/, description: 'wood type to process' },
-        { name: 'source', regex: /\w+/, description: 'container' },
-        { name: 'storage', regex: /\w+/, description: 'container to put lumber in' }
+        { name: 'type', regex: /\w+/, description: 'Wood type to clean, e.g. silverwood.' },
+        { name: 'source', regex: /\w+/, description: "Container holding the raw wood or wood deeds: its noun, or adjective.noun such as duffel.bag ('duffel' alone is not the bag's noun)." },
+        { name: 'storage', regex: /\w+/, description: 'Container for the finished lumber; it is added to the <type> lumber stack already there, and a new stack starts when the next piece would pass 75.' },
+        { name: 'script_summary', optional: true,
+          description: 'Saws and scrapes every stick, log, branch and limb of a wood type, and the raw wood from its deeds (tapped in a Crafting Society hall), into lumber added to the stack in the storage container; a new stack starts when the next piece would pass 75. A deed whose GET reply names lumber stays deeded.' }
       ]
     ]
     args = parse_args(arg_definitions)
@@ -124,10 +129,12 @@ class CleanLumber
     @storage_ref = container_ref(args.storage)
     @storage = args.storage
     @stack_id = nil
+    @cleaned = 0
+    @lumber_deeds_left = 0
 
     return unless hands_empty? { |held| "empty your hands first: you are holding #{held}. Nothing was moved." }
 
-    %w[stick log branch limb deed].all? { |size| process_size(args, size) }
+    report(args, SIZES.all? { |size| process_size(args, size) })
   end
 
   # Fetches every <type> <size> from the source bag in turn and works each
@@ -167,9 +174,14 @@ class CleanLumber
       material_id = size == 'deed' ? redeem_deed(item_id, args.source) : item_id
       return false unless material_id && material_in_right_hand?(material_id)
 
+      wood = GameObj.right_hand.name
+
       return false unless work_wood(material_id, 'saw', 'cut', CUT_DONE) && work_wood(material_id, 'drawknife', 'scrape', SCRAPE_DONE)
 
       return false unless store_lumber(args.type)
+
+      @cleaned += 1
+      DRC.message("clean-lumber: cleaned the #{wood} into lumber (#{@cleaned} so far).")
     end
   end
 
@@ -226,6 +238,7 @@ class CleanLumber
     return stop("the GET brought back the #{deed.delete_prefix('a ')} it had put back, so clean-lumber cannot tell which deeds it has not tried yet. It is back in your #{source}; no lumber deed was tapped.") if skipped.include?(deed_id)
 
     skipped << deed_id
+    @lumber_deeds_left += 1
     DRC.message("clean-lumber: left #{deed} in your #{source}: its wood is already lumber, so it stays deeded.")
     true
   end
@@ -493,6 +506,25 @@ class CleanLumber
     end
     DRCC.stow_crafting_item(tool, @bag, @belt)
     stop("'#{command}' did not finish after #{WORK_STEPS} tries, so clean-lumber stopped; the wood is still in your hands.")
+  end
+
+  # Says how the run ended: how much was cleaned; when the only deeds were
+  # lumber deeds, that; or, when nothing of the type was found, which
+  # container word was searched and how to name it.
+  #
+  # @param args [OpenStruct] the parsed arguments: type, source and storage
+  # @param finished [Boolean] true when every size ran out; false when
+  #   clean-lumber stopped (it has already said why)
+  # @return [void]
+  def report(args, finished)
+    pieces = "#{@cleaned} piece#{'s' unless @cleaned == 1} of #{args.type}"
+    return DRC.message("clean-lumber: cleaned #{pieces} before stopping.") if !finished && @cleaned.positive?
+    return unless finished
+    return DRC.message("clean-lumber: done. Cleaned #{pieces} into lumber, in your #{@storage}.") if @cleaned.positive?
+    return DRC.message("clean-lumber: nothing to clean: the only #{args.type} deeds in your #{args.source} are lumber deeds, left deeded.") if @lumber_deeds_left.positive?
+
+    hint = @source_ref.start_with?('#') ? '' : " No worn container matches '#{args.source}': it must be the container's noun, or adjective.noun such as duffel.bag."
+    DRC.message("clean-lumber: found no #{args.type} #{SIZES.join(', ')} in your #{args.source}, so nothing was done.#{hint}")
   end
 
   # Says why clean-lumber stopped.

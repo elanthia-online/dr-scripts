@@ -102,6 +102,12 @@ RSpec.describe CleanLumber do
     events.grep(String)
   end
 
+  # The messages other than the per-piece progress and the closing summary:
+  # every stop, skip and warning.
+  def problems
+    messages.grep_v(/\Aclean-lumber: (cleaned the .* so far|done\. Cleaned )/)
+  end
+
   def deed(material_noun, id:)
     { name: 'silverwood deed', noun: 'deed', id: id,
       material: { name: "silverwood #{material_noun}", noun: material_noun, id: (id.to_i + 1).to_s } }
@@ -427,7 +433,7 @@ RSpec.describe CleanLumber do
       expect(sent.grep(/\Atap/)).to eq(['tap #6129901', 'tap #6129903'])
       expect(sent.grep(/\Aget silverwood deed/).size).to eq(3)
       expect(containers['duffel.bag'].map { |item| item[:id] }).to eq(['6164713'])
-      expect(messages).to be_empty
+      expect(problems).to be_empty
     end
 
     it 'tries no later size once a GET stops the run' do
@@ -526,7 +532,7 @@ RSpec.describe CleanLumber do
       expect(sent).not_to include('get #9000001')
       expect(floor.map(&:id)).to eq(['9000001'])
       expect(containers['duffel.bag'].map { |item| item[:id] }).to eq(['6156457'])
-      expect(messages).to be_empty
+      expect(problems).to be_empty
     end
 
     it 'waits for the branch to show in the room when the room update lands after the at-your-feet line' do
@@ -538,7 +544,7 @@ RSpec.describe CleanLumber do
 
       expect(sent).to include('tap #6129901', 'get #6129902', 'cut #6129902 with my saw')
       expect(containers['duffel.bag'].map { |item| item[:id] }).to eq(['6156457'])
-      expect(messages).to be_empty
+      expect(problems).to be_empty
     end
 
     it 'picks up nothing and says so when two new raw wood items land at your feet' do
@@ -592,7 +598,7 @@ RSpec.describe CleanLumber do
         'get silverwood deed from my rucksack'
       ])
       expect(containers['duffel.bag'].map { |item| item[:id] }).to eq(['6156457'])
-      expect(messages).to be_empty
+      expect(problems).to be_empty
     end
 
     it 'combines the second deed into the stack and leaves both hands empty' do
@@ -783,7 +789,7 @@ RSpec.describe CleanLumber do
       run_clean_lumber
 
       expect(sent.grep(/\Acut #6129902/).size).to eq(4)
-      expect(messages).to be_empty
+      expect(problems).to be_empty
     end
 
     it 'sends no cut and stops when the saw cannot be got' do
@@ -929,6 +935,95 @@ RSpec.describe CleanLumber do
     end
   end
 
+  describe 'telling the user what happened (R-06, R-21)' do
+    it 'says it found nothing, and how to name the container, when the source word matches no worn container (real run 1)' do
+      $parsed_args = OpenStruct.new(type: 'silverwood', source: 'duffel', storage: 'duffel')
+
+      run_clean_lumber
+
+      expect(messages).to eq(["clean-lumber: found no silverwood stick, log, branch, limb, deed in your duffel, so nothing was done. No worn container matches 'duffel': it must be the container's noun, or adjective.noun such as duffel.bag."])
+    end
+
+    it 'says it found nothing, without the naming hint, when the source is a worn container' do
+      $worn_items = [OpenStruct.new(name: 'heavy silk duffel bag', noun: 'bag', id: '5642046')]
+      $parsed_args = OpenStruct.new(type: 'silverwood', source: 'duffel.bag', storage: 'duffel.bag')
+
+      run_clean_lumber
+
+      expect(sent.first).to eq('get silverwood stick from #5642046')
+      expect(messages).to eq(['clean-lumber: found no silverwood stick, log, branch, limb, deed in your duffel.bag, so nothing was done.'])
+    end
+
+    it 'reports each piece and closes with the count' do
+      containers['rucksack'] << deed('branch', id: '6129901') << deed('log', id: '6129903')
+
+      run_clean_lumber
+
+      expect(messages).to eq(['clean-lumber: cleaned the silverwood branch into lumber (1 so far).',
+                              'clean-lumber: cleaned the silverwood log into lumber (2 so far).',
+                              'clean-lumber: done. Cleaned 2 pieces of silverwood into lumber, in your duffel.bag.'])
+    end
+
+    it 'says how much was cleaned when it stops partway' do
+      containers['rucksack'] << deed('branch', id: '6129901') << deed('log', id: '6129903')
+      tap_answers.push(:hall, :not_a_hall)
+
+      run_clean_lumber
+
+      expect(messages.last).to eq('clean-lumber: cleaned 1 piece of silverwood before stopping.')
+    end
+
+    it 'does not say the lumber is stored when a store step stopped with it in hand' do
+      containers['rucksack'] << deed('branch', id: '6129901') << deed('log', id: '6129903')
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        lines = command == 'put #6164713 in my duffel.bag' ? [what_line] : send_command(command)
+        events << command if command == 'put #6164713 in my duffel.bag'
+        model_bput(lines, patterns)
+      end
+
+      run_clean_lumber
+
+      expect(messages.last).to eq('clean-lumber: cleaned 1 piece of silverwood before stopping.')
+      expect(hands.values.compact.map { |item| item[:id] }).to eq(['6164713'])
+    end
+
+    it 'says the only deeds were lumber deeds, not that the container word is wrong' do
+      containers['rucksack'] << deed('lumber', id: '6200001') << deed('lumber', id: '6200003')
+
+      run_clean_lumber
+
+      expect(messages.last).to eq('clean-lumber: nothing to clean: the only silverwood deeds in your rucksack are lumber deeds, left deeded.')
+      expect(messages.join).not_to include('found no')
+    end
+
+    it 'adds no summary when it stops before cleaning anything' do
+      containers['rucksack'] << deed('branch', id: '6129901')
+      tap_answers << :not_a_hall
+
+      run_clean_lumber
+
+      expect(messages.size).to eq(1)
+      expect(messages.first).to include('the deed was not redeemed')
+    end
+
+    it 'gives help a summary and says what the container words must be' do
+      definitions = nil
+      allow(lumber).to receive(:parse_args) do |defs|
+        definitions = defs
+        $parsed_args
+      end
+
+      run_clean_lumber
+
+      args = definitions.first.to_h { |arg| [arg[:name], arg] }
+      expect(args['script_summary']).to include(optional: true)
+      expect(args['script_summary'][:description]).to include('A deed whose GET reply names lumber stays deeded')
+        .and include('a new stack starts when the next piece would pass 75')
+      expect(args['storage'][:description]).to include('a new stack starts when the next piece would pass 75')
+      expect(args['source'][:description]).to include('duffel.bag')
+    end
+  end
+
   describe 'waiting on the hands, not the clock (R-17)' do
     it 'sends the next command straight after the tap and after the swap, with no fixed pause' do
       containers['rucksack'] << deed('branch', id: '6129901') << deed('log', id: '6129903')
@@ -946,7 +1041,7 @@ RSpec.describe CleanLumber do
       run_clean_lumber
 
       expect(sent).to include('swap', 'cut #6129902 with my saw')
-      expect(messages).to be_empty
+      expect(problems).to be_empty
     end
   end
 end
