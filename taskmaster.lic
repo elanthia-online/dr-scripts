@@ -25,7 +25,7 @@
   task_cancel_foreign_tasks: true/false # a run never works another taskmaster's task; with this it cancels one it finds open, waits out the 10-minute cooldown a cancel brings, then goes back to its own taskmaster. Off: it stops, saying whose task it is and how to finish or cancel it. A cycle run finishes an open task of Poltu, Bradyn or Zasele (the taskmasters it picks from) as its own, whichever it picked
   task_fallback_npc: zasele # when the taskmaster asked says you have done the most tasks it allows today (the game's line naming it; a player saying those words, or a line naming another taskmaster, does not count), work this taskmaster's task instead; the next run asks the first one again (in a cycle run the next taskmaster is picked at random as usual). With task_repair_every entries for both (the first one's more than 0; the default entry does not count, and a run says so at its start), it is also worked, one task, right after the first one's tools are left for repair (unless any of its own is still at repair (matched as its own pickup matches them, the stamp its task marks with under mark_crafted_goods included), however long ago it was left, since its task could wait for it, or stop with the task open on one a pickup could not get back, and the task is not known before the ask; a ready one is collected by the next task whose pickup goes to its repairer, task_get_tools_on_completion or ;taskmaster pickup; or it has given its limit since the daily rollover; Poltu and Bradyn share the forging tools, so a Poltu run never detours to Bradyn, and a Bradyn run detours to Poltu only after a task that left no forging tool (and, with mark_crafted_goods, no stamp: Zasele's, Poltu's, Bradyn's and Dorhum's tasks all mark with it, so a stamp at repair, whichever toolset sent it, holds back a detour to any of them)), so the run does not wait at the repairer; the run after asks the first one again (in a cycle run the next pick is random as usual, and the next task that uses the first one's tools collects them; with task_get_tools_on_completion each run collects its tools at its end, so only repeat and cycle runs detour, and a run right after one whose tools were still out when it ended: one that only finished a task already open, which ends before that pickup, or one whose end-of-run pickup could not reach the repairer or found a tool not ready; only tools whose ticket the game handed over count, as a tool whose confirming give went unanswered may still be carried). A fallback that has given its limit since the rollover is not asked again until the next one: neither for a detour nor when the first one gives its limit (the run then stops, saying the fallback gave its limit earlier this game day). The game resets the limit some seconds after the rollover, so a limit given in the first 5 minutes after it counts as the old day's and does not hold for the new day. Unset: the run stops at the limit, and waits for tools at repair. Ignored by marathon (Zasele only)
   task_cancel_when_instructions_short: true/false # default true. When the task's one replacement set is spent and the instructions carried still have too few uses, cancel the task (losing the items made for it), wait out the 10-minute cooldown and take a new one. False: stop on every run with "Already asked ..." for a person to look at
-  task_remedy_herbs: { mortar: 25, bowl: 25 } # herb pieces one Nezhiri craft takes with each vessel: 25 (one stack, the default), 50 or 75. A craft makes 6 doses per 25 pieces, so 50 plans 12 doses a craft and buys two stacks for it. Only for a vessel that holds that many: the diamondique large mortar carved with delicate flowers holds 50 pieces ("12 remedies per 50 herb batch"); the usual mortars and bowls take 25. Any other value is named and ignored
+  task_remedy_herbs: { mortar: 25, bowl: 25 } # herb pieces one Nezhiri craft takes with each vessel: 25 (one stack, the default), 50 or 75. A craft makes 6 doses per 25 pieces, so 50 plans 12 doses a craft and buys two stacks for it. Only for a vessel that holds that many: the diamondique large mortar carved with delicate flowers holds 50 pieces ("12 remedies per 50 herb batch"); the usual mortars and bowls take 25. Above 25, carry that herb only as whole 25-piece stacks (taskmaster buys it so): remedy needs one stack of 50 or 75, combines stacks in the order they come, and the game combines none past 75, so smaller stacks left from other crafting (46 and 30, say) stop the craft, and the stop says so. Any other value is named and ignored
   alchemy_tools: [bowl, mixing stick, mortar, pestle, sieve] # Nezhiri's tasks use the mortar and pestle or the bowl and mixing stick (whichever her remedy needs) and the sieve; the two used and the sieve go for repair (task_repair_by, task_repair_every) after each task (task_no_repair / task_self_repair as usual)
   alchemy_belt: # the toolbelt the alchemy tools are tied to, if any
   alchemy_room: <room number> # Nezhiri's remedies are crafted here; unset, in the Crossing alchemy supplies (8862), where the herbs are bought
@@ -40,7 +40,7 @@
 
 class TaskMaster
   # Printed (bold) each time taskmaster starts, so a log shows which copy ran.
-  VERSION = '2026.12.04.1'
+  VERSION = '2026.12.05.1'
 
   # Stock base => [stock name, room to order it in]. restock tops up cloth,
   # leather, yarn and thread for marathon runs; thread is the cotton spool
@@ -4400,7 +4400,7 @@ class TaskMaster
   # @return [String] the id of the remedy, held
   # @raise [SystemExit] unless a remedy could be had from the vessel
   def remedy_left_in_vessel(recipe, craft, crafts)
-    why = "remedy did not leave any #{recipe[:product]} in your hands (craft #{craft} of #{crafts}); its Remedy: line says why. "
+    why = "remedy did not leave any #{recipe[:product]} in your hands (craft #{craft} of #{crafts}); its Remedy: line says why. #{herb_stack_hint(recipe)}"
     held = held_vessel(recipe)
     unless held
       DRC.message("#{why}Once that is sorted, run ;taskmaster nezhiri finish. Stopping.")
@@ -4418,6 +4418,28 @@ class TaskMaster
     else
       stop_for_vessel(recipe, held, contents, why)
     end
+  end
+
+  # What to do when remedy could not gather one stack of the herb pieces a
+  # craft takes (task_remedy_herbs above one stack), said after a craft
+  # that left no remedy; '' at one stack. remedy gathers by getting the
+  # herb's stacks in the order they come and combining them, and the game
+  # combines none past 75 ("That stack of herbs is too large to add more
+  # to."), so stacks left from crafting outside tasks (46 and 30, say) stop
+  # it short of 50 ("need 50 pieces ..., have 46; nothing was put in")
+  # however many pieces are carried, and the purchases, which count the
+  # pieces of every stack together (herb_pieces), buy none. At one stack
+  # it cannot happen: two stacks under 25 always combine.
+  #
+  # @param recipe [Hash] the task's recipe; reads :vessel and :stock
+  # @return [String]
+  def herb_stack_hint(recipe)
+    pieces = remedy_herbs(recipe[:vessel])
+    return '' if pieces <= NEZHIRI_HERB_STACK
+
+    "If it needed #{pieces} pieces: task_remedy_herbs has #{recipe[:vessel]} crafts take one stack of #{pieces}, gathered in the order the stacks come, " \
+      "and the game combines none past #{NEZHIRI_MAX_HERBS}, so carry your #{recipe[:stock]} as whole #{NEZHIRI_HERB_STACK}-piece stacks " \
+      "(put smaller ones away, or combine them into a stack of #{pieces} or more). "
   end
 
   # Makes the hand-in ready: every stack of the remedy, held or in the

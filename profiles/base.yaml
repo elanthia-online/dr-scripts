@@ -3101,8 +3101,11 @@ task_cancel_when_instructions_short: true
 # herb stack, the default), 50 or 75. A craft makes up to 6 doses per 25 pieces, so with mortar: 50 each
 # mortar craft buys two stacks and is planned at 12 doses, and her mortar tasks need about half the
 # crafts. Set it only for a vessel that holds that many pieces: the diamondique large mortar carved with
-# delicate flowers holds 50 ("12 remedies per 50 herb batch"); the usual mortars and bowls take 25. Any
-# other value (or a key that is not mortar or bowl) is named and ignored.
+# delicate flowers holds 50 ("12 remedies per 50 herb batch"); the usual mortars and bowls take 25. Above
+# 25, carry that herb only as whole 25-piece stacks (taskmaster buys it so): remedy needs one stack of 50
+# or 75, combines stacks in the order they come, and the game combines none past 75, so smaller stacks
+# left from other crafting (46 and 30, say) stop the craft, and the stop says so. Any other value (or a
+# key that is not mortar or bowl) is named and ignored.
 # Example: { mortar: 50 }
 task_remedy_herbs:
 # Setting for taskmaster - A container (your stow container, say "backpack") to sweep once: before the

@@ -12793,6 +12793,38 @@ RSpec.describe TaskMaster do
                     'if not, empty it or put it away. Then run ;taskmaster nezhiri finish. Stopping, with the mortar left in hand.')
           end
 
+          # task_remedy_herbs mortar: 50 with the red flowers carried as
+          # stacks of 46 and 30 (left from crafting outside tasks): 76 pieces
+          # count as three stacks, so none is bought, and remedy, combining
+          # them in turn, is stopped short at 46 by the game's 75-piece limit
+          # (remedy_spec, "a third stack of 30 is too large"). The stop says
+          # to carry the herb as whole 25-piece stacks.
+          it 'says to carry the herb as whole 25-piece stacks when a 50-piece mortar craft stops with stacks of 46 and 30 carried' do
+            tm = maker(settings: settings.merge(task_remedy_herbs: { 'mortar' => 50 }), task_product: 'scale moisturizer')
+            game, commons = shop_world(kit_ids + [['dried red flowers', 'duffel bag'], ['dried red flowers', 'duffel bag']])
+            runs = remedy_does(commons, 'scale moisturizer', 'mortar', [:stopped])
+            game.script('inventory duffel bag', *bag_listed)
+            supplies_on_hand(game)
+            game.script('count my first red flowers', ReplayGame.code('You count out 46 pieces of material there.', from: '6100:4595, count changed'))
+            game.script('count my second red flowers', ReplayGame.code('You count out 30 pieces of material there.', from: '6100:4595, count changed'))
+            game.script('count my third red flowers', ReplayGame.log('6100:8793'))
+            game.script('look in my mortar', ReplayGame.log('6101:5693'))
+
+            expect { tm.nezhiri('moisturizer', 12, moisturizer) }.to raise_error(SystemExit)
+
+            expect(runs.size).to eq(1)
+            expect(runs.first[5]).to eq('50')
+            expect(game.sent.grep(/\Aorder /)).to be_empty
+            expect(DRC).to have_received(:message).with('12 doses of scale moisturizer owed, 0 on hand: 1 craft to make.')
+            expect(DRC).to have_received(:message)
+              .with('remedy did not leave any scale moisturizer in your hands (craft 1 of 1); its Remedy: line says why. ' \
+                    'If it needed 50 pieces: task_remedy_herbs has mortar crafts take one stack of 50, gathered in the order the stacks come, ' \
+                    'and the game combines none past 75, so carry your red flowers as whole 25-piece stacks (put smaller ones away, or combine them into a stack of 50 or more). ' \
+                    "Your #{mortar} is in your hands, and taskmaster can't carry on what is in it " \
+                    '(the game said "There is nothing in there."). If it holds an unfinished moisturizer, finish it with ;remedy continue na "coal nugget" mortar moisturizer; ' \
+                    'if not, empty it or put it away. Then run ;taskmaster nezhiri finish. Stopping, with the mortar left in hand.')
+          end
+
           it 'takes a finished remedy left in the mortar out as the craft (6101:2017, 2020)' do
             tm = maker(task_product: 'scale moisturizer', remedy_stack: nil, remedy_doses: 0)
             game, commons = shop_world(kit_ids)
