@@ -8,9 +8,22 @@
     ;register label <page>   label one page
     ;register label all      label every page that has no note yet
     ;register label force    relabel every page, replacing existing notes
+    ;register label others   label every page with no note or a note someone else signed
 =end
 
 class Register
+  LABEL_MODE_MESSAGES = {
+    all: 'Labeling all unlabeled pages!',
+    force: 'Refreshing every page, ignoring existing notes!',
+    others: 'Labeling unlabeled pages and pages with notes someone else signed!'
+  }.freeze
+
+  # First line of a page read: the deed's "reads:" header, or the blank-page reply.
+  PAGE_READ_START = /reads:|Page \d+ is blank/
+
+  # Raw XML lines carrying room or status updates rather than reply text.
+  STATUS_LINE = /\A\s*<(?:pushStream|clearStream|popStream|component|dialogData|compass|streamWindow|indicator|nav)\b/
+
   def initialize
     arg_definitions =
       [
@@ -28,6 +41,10 @@ class Register
         [
           { name: 'label', regex: /label/i },
           { name: 'force', regex: /force/i, variable: true, description: 'Relabel every deed page, ignoring any existing notes' }
+        ],
+        [
+          { name: 'label', regex: /label/i },
+          { name: 'others', regex: /others/i, variable: true, description: 'Label unlabeled pages and relabel pages whose note someone else signed' }
         ]
       ]
     args = parse_args(arg_definitions)
@@ -40,26 +57,44 @@ class Register
       exit
     end
 
-    DRCI.stow_hands
-    get_item('deed register')
+    # What the run needs and is already holding stays in hand: no stow-and-get
+    # round trip, and it is still in hand when the run ends.
+    needed = ['deed register']
+    needed << @pen if args.label
+    held_at_start = needed.select { |item| DRCI.in_hands?(item) }
+    stow_hands_except(held_at_start)
+    get_item('deed register') unless held_at_start.include?('deed register')
 
     if args.label
-      get_item(@pen)
+      get_item(@pen) unless held_at_start.include?(@pen)
       if args.page
         DRC.message("Labeling page #{args.page}")
         label_page if turn_register?(args.page)
       else
-        DRC.message(args.force ? "Refreshing every page, ignoring existing notes!" : "Labeling all unlabeled pages!")
+        mode = if args.force
+                 :force
+               elsif args.others
+                 :others
+               else
+                 :all
+               end
+        DRC.message(LABEL_MODE_MESSAGES[mode])
         turn_register?('contents')
-        find_unlabeled(args.force)
+        find_unlabeled(mode)
       end
-      stow_item(@pen)
+      stow_item(@pen) unless held_at_start.include?(@pen)
       turn_register?('contents')
     else
       turn_register?('contents')
       display_results(search(args.query))
     end
-    stow_item('deed register')
+    stow_item('deed register') unless held_at_start.include?('deed register')
+  end
+
+  # Stows each hand unless it holds one of the keep items.
+  def stow_hands_except(keep)
+    DRCI.stow_hand('left') if DRC.left_hand && keep.none? { |item| DRCI.in_left_hand?(item) }
+    DRCI.stow_hand('right') if DRC.right_hand && keep.none? { |item| DRCI.in_right_hand?(item) }
   end
 
   def get_item(item)
@@ -101,11 +136,28 @@ class Register
     return mix
   end
 
-  def label_page
-    quality, volume, pure, mix, type, steel, hardness = nil
-    fput('read my register')
-    loop do
-      line = get
+  # Reads the current page and writes a label built from the deed's properties.
+  # With keep_mine, a page whose note this character signed is left alone.
+  # @return [Boolean] true when a label was written
+  def label_page(keep_mine: false)
+    quality, volume, pure, mix, type, steel, hardness, note = nil
+    reclaim_line_seen = false
+    raw_lines = read_page
+    # A read cut off before the prompt may have lost the note, so nothing is written.
+    unless raw_lines
+      DRC.message("Couldn't read this page, leaving it as it is.")
+      return false
+    end
+    raw_lines.each do |raw|
+      line = strip_tags(raw)
+      # The page's note, signed by its writer, is the first text line after the
+      # reclaim line. Room and status updates can land in the reply too.
+      if reclaim_line_seen
+        next if raw.match?(STATUS_LINE) || line.strip.empty?
+
+        note ||= line.strip
+        next
+      end
       case line
       when /Page \d+ is blank/
         DRC.message("This page is blank!")
@@ -137,8 +189,16 @@ class Register
       when /The metal appears to be composed of: (.*)\.$/
         mix = Regexp.last_match(1)
       when /^(?:You think it will still take|You think the item is ready for reclaiming)/
-        break
+        reclaim_line_seen = true
       end
+    end
+    unless reclaim_line_seen
+      DRC.message("Couldn't read this page, leaving it as it is.")
+      return false
+    end
+    if keep_mine && signed_by_me?(note)
+      DRC.message("Keeping your note: #{note}")
+      return false
     end
     write = "#{volume}V #{quality}Q"
     write << " - pure" if pure
@@ -155,11 +215,41 @@ class Register
     write << " - #{sort_mix(mix)}" if mix
     write << " - unknown mix" if type == 'metal' && !pure && mix.nil?
     fput("write #{write}")
+    true
   end
 
-  def find_unlabeled(force = false)
-    # When forcing, grab every page listed in the contents; otherwise only the unlabeled ones.
-    results = search(force ? '^\|?\s+\d+' : '^\s*.*([A-z]+|\|\s+\|)$')
+  # The page read as raw XML, from its first line up to (not including) the prompt.
+  # @return [Array<String>, nil] nil unless the whole reply arrived
+  def read_page
+    capture = Lich::Util.capture_command('read my register', PAGE_READ_START, include_end: false, timeout: 10)
+    capture&.complete? ? capture.lines : nil
+  end
+
+  def strip_tags(line)
+    line.gsub(/<[^>]*>/, '').gsub('&gt;', '>').gsub('&lt;', '<').gsub('&quot;', '"').gsub('&apos;', "'").gsub('&amp;', '&')
+  end
+
+  # The game signs every note with its writer's name: "5V 99Q --Mahtra".
+  def signed_by_me?(note)
+    note.to_s.match?(/--#{Regexp.escape(checkname)}\s*$/i)
+  end
+
+  # Whether a contents row shows this character's signature in full. The table's
+  # Notes column cuts a long note at its width, leaving one space before the "|",
+  # so "--Sekmeht |" there may be a cut-off "--Sekmehtian"; only a row with room
+  # to spare (two or more spaces) is trusted. Listing rows end "(... --Sekmeht)".
+  def row_signed_by_me?(row)
+    row.to_s.match?(/--#{Regexp.escape(checkname)}(?:\s{2,}\||\))\s*$/i)
+  end
+
+  # @param mode [Symbol] :all labels pages with no note; :force relabels every page;
+  #   :others labels pages with no note or a note someone else signed.
+  def find_unlabeled(mode = :all)
+    # :force and :others start from every page listed in the contents.
+    results = search(mode == :all ? '^\s*.*([A-z]+|\|\s+\|)$' : '^\|?\s+\d+')
+    # A long note is cut off in the contents column, signature and all, so a row
+    # that doesn't show our signature in full is checked again on the page itself.
+    results = results.reject { |line| row_signed_by_me?(line) } if mode == :others
     pages = Array.new
     results.each do |line|
       if line =~ /^\|?\s+(\d+)/
@@ -168,7 +258,7 @@ class Register
     end
     pages.each do |page|
       turn_register?(page)
-      label_page
+      label_page(keep_mine: mode == :others)
     end
   end
 
