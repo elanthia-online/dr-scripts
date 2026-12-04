@@ -54,11 +54,16 @@ class Register
       exit
     end
 
-    DRCI.stow_hands
-    get_item('deed register')
+    # What the run needs and is already holding stays in hand: no stow-and-get
+    # round trip, and it is still in hand when the run ends.
+    needed = ['deed register']
+    needed << @pen if args.label
+    held_at_start = needed.select { |item| DRCI.in_hands?(item) }
+    stow_hands_except(held_at_start)
+    get_item('deed register') unless held_at_start.include?('deed register')
 
     if args.label
-      get_item(@pen)
+      get_item(@pen) unless held_at_start.include?(@pen)
       if args.page
         DRC.message("Labeling page #{args.page}")
         label_page if turn_register?(args.page)
@@ -74,13 +79,19 @@ class Register
         turn_register?('contents')
         find_unlabeled(mode)
       end
-      stow_item(@pen)
+      stow_item(@pen) unless held_at_start.include?(@pen)
       turn_register?('contents')
     else
       turn_register?('contents')
       display_results(search(args.query))
     end
-    stow_item('deed register')
+    stow_item('deed register') unless held_at_start.include?('deed register')
+  end
+
+  # Stows each hand unless it holds one of the keep items.
+  def stow_hands_except(keep)
+    DRCI.stow_hand('left') if DRC.left_hand && keep.none? { |item| DRCI.in_left_hand?(item) }
+    DRCI.stow_hand('right') if DRC.right_hand && keep.none? { |item| DRCI.in_right_hand?(item) }
   end
 
   def get_item(item)

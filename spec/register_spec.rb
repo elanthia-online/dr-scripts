@@ -223,10 +223,15 @@ describe Register do
     before do
       allow(DRC).to receive(:message)
       allow(DRC).to receive(:bput)
-      allow(DRCI).to receive(:stow_hands)
+      allow(DRCI).to receive(:stow_hand)
       allow(register).to receive(:get_item)
       allow(register).to receive(:stow_item)
       allow(register).to receive(:turn_register?).and_return(true)
+    end
+
+    after do
+      $left_hand = nil
+      $right_hand = nil
     end
 
     def start(args, pen)
@@ -235,12 +240,81 @@ describe Register do
       register.send(:initialize)
     end
 
+    # Puts items in the character's hands, as DRC and DRCI's hand checks see them.
+    def hold(left: nil, right: nil)
+      $left_hand = left
+      $right_hand = right
+      allow(DRCI).to receive(:in_left_hand?) { |item| left.to_s.include?(item) }
+      allow(DRCI).to receive(:in_right_hand?) { |item| right.to_s.include?(item) }
+      allow(DRCI).to receive(:in_hands?) { |item| left.to_s.include?(item) || right.to_s.include?(item) }
+    end
+
+    describe 'hands' do
+      before { allow(register).to receive(:find_unlabeled) }
+
+      it 'stows both hands, gets the register and pen, and puts both away when holding neither' do
+        hold(left: 'brass razor', right: 'oily potion')
+
+        start({ label: 'label', others: 'others' }, 'stylus')
+
+        expect(DRCI).to have_received(:stow_hand).with('left')
+        expect(DRCI).to have_received(:stow_hand).with('right')
+        expect(register).to have_received(:get_item).with('deed register')
+        expect(register).to have_received(:get_item).with('stylus')
+        expect(register).to have_received(:stow_item).with('stylus')
+        expect(register).to have_received(:stow_item).with('deed register')
+      end
+
+      it 'keeps a held register in hand: no stow, no get, still held at the end' do
+        hold(right: 'deed register')
+
+        start({ label: 'label', others: 'others' }, 'stylus')
+
+        expect(DRCI).not_to have_received(:stow_hand)
+        expect(register).not_to have_received(:get_item).with('deed register')
+        expect(register).not_to have_received(:stow_item).with('deed register')
+        expect(register).to have_received(:get_item).with('stylus')
+        expect(register).to have_received(:stow_item).with('stylus')
+      end
+
+      it 'stows only the other hand when it holds something else' do
+        hold(left: 'brass razor', right: 'deed register')
+
+        start({ label: 'label', others: 'others' }, 'stylus')
+
+        expect(DRCI).to have_received(:stow_hand).with('left')
+        expect(DRCI).not_to have_received(:stow_hand).with('right')
+      end
+
+      it 'keeps a held register and pen, getting and stowing neither' do
+        hold(left: 'filigree stylus', right: 'deed register')
+
+        start({ label: 'label', others: 'others' }, 'stylus')
+
+        expect(DRCI).not_to have_received(:stow_hand)
+        expect(register).not_to have_received(:get_item)
+        expect(register).not_to have_received(:stow_item)
+      end
+
+      it 'stows a held pen for a search, which needs no pen' do
+        hold(left: 'filigree stylus', right: 'deed register')
+        allow(register).to receive(:search).and_return([])
+        allow(register).to receive(:display_results)
+
+        start({ query: 'bronze' }, 'stylus')
+
+        expect(DRCI).to have_received(:stow_hand).with('left')
+        expect(DRCI).not_to have_received(:stow_hand).with('right')
+        expect(register).not_to have_received(:get_item)
+      end
+    end
+
     [nil, '', '  '].each do |pen|
       it "stops before any game command when labeling with writing_instrument #{pen.inspect}" do
         expect { start({ label: 'label', all: 'all' }, pen) }.to raise_error(SystemExit)
 
         expect(DRC).to have_received(:message).with('Labeling needs writing_instrument set in your YAML: the pen or quill to write deed labels with.')
-        expect(DRCI).not_to have_received(:stow_hands)
+        expect(DRCI).not_to have_received(:stow_hand)
         expect(register).not_to have_received(:get_item)
         expect(DRC).not_to have_received(:bput)
       end
