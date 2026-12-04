@@ -35,6 +35,8 @@
 # @example CLI usage
 #   ;restock
 #   ;restock debug
+#   ;restock wolf_primer          # only the named restock keys
+#   ;restock arrow bolt debug
 #
 # @example Base-consumables item (inherits shop/price/room from base-consumables.yaml)
 #   restock:
@@ -100,13 +102,16 @@ class Restock
   def initialize
     arg_definitions = [
       [
-        { name: 'debug', regex: /debug/, optional: true, description: 'Use this arg to run the script in debug mode.' }
+        { name: 'debug', regex: /^debug$/i, optional: true, description: 'Use this arg to run the script in debug mode.' },
+        { name: 'keys', regex: /\S+/, optional: true, variable: true, display: 'key ...', description: 'Restock only these keys from your restock: settings (default: all).' }
       ]
     ]
 
     args = parse_args(arg_definitions, true)
 
     @debug = args.debug || false
+    # parse_args puts the first key in args.keys (lowercased), the rest in args.flex.
+    @requested_keys = [args.keys, *args.flex].compact.map(&:downcase)
     @settings = get_settings
     @restock = @settings.restock
     @hometown = @settings.fang_cove_override_town || @settings.hometown
@@ -295,8 +300,8 @@ class Restock
   #
   # @return [Array<Hash>] fully populated restock item configurations
   def parse_restockable_items
-    # Get the yaml restock hash
-    item_list = @restock
+    # Get the yaml restock hash, narrowed to any keys named on the command line
+    item_list = select_requested_items(@restock)
     # Get the hometown consumables from base-consumables
     hometown_data = get_data('consumables')[@hometown]
     items = []
@@ -328,6 +333,20 @@ class Restock
     # base-consumables or a combination thereof.
     echo "Items are: #{items}" if @debug
     items
+  end
+
+  # Narrows the restock settings to the keys named on the command line.
+  # Keys match case-insensitively. Unknown keys are reported and skipped.
+  #
+  # @param restock [Hash{String => Hash}] the restock settings
+  # @return [Hash{String => Hash}] all of them when no keys were named
+  def select_requested_items(restock)
+    requested = @requested_keys || []
+    return restock if requested.empty?
+
+    known = restock.keys.map { |key| key.to_s.downcase }
+    (requested - known).each { |key| echo "No restock entry named '#{key}'; known keys: #{restock.keys.join(', ')}" }
+    restock.select { |key, _| requested.include?(key.to_s.downcase) }
   end
 
   # Counts stackable items by iterating through ordinals and

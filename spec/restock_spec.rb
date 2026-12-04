@@ -106,6 +106,8 @@ RSpec.describe Restock do
           sell_loot_money_on_hand: '3 silver', storage_containers: []
         )
         $test_data.consumables = { 'Crossing' => { 'arrow' => make_item('room' => 8263) } }
+        $parse_args_model = true
+        $script_vars = ['']
         instance = Restock.allocate
         allow(instance).to receive(:count_nonstackable_item).and_return(0)
         allow(instance).to receive(:purchase_item).and_return(true)
@@ -724,6 +726,115 @@ RSpec.describe Restock do
       # Should use the user's custom values, not base-consumables
       expect(result.first['price']).to eq(150)
       expect(result.first['room']).to eq(5678)
+    end
+  end
+
+  # ===========================================================================
+  # #initialize -- arguments as typed, parsed like lich-5's ArgParser
+  # ===========================================================================
+  describe '#initialize arguments' do
+    # Runs initialize with the arguments as typed, without restocking.
+    def start_with(*argv)
+      $parse_args_model = true
+      $script_vars = [argv.join(' '), *argv]
+      $test_settings = OpenStruct.new(
+        hometown: 'Crossing', restock: {}, sell_loot_money_on_hand: '3 silver', storage_containers: []
+      )
+      instance = Restock.allocate
+      allow(instance).to receive(:start_restock)
+      instance.send(:initialize)
+      instance
+    end
+
+    it 'requests no keys when run bare' do
+      instance = start_with
+      expect(instance.instance_variable_get(:@requested_keys)).to eq([])
+      expect(instance.instance_variable_get(:@debug)).to be false
+    end
+
+    it 'reads one key' do
+      expect(start_with('wolf_primer').instance_variable_get(:@requested_keys)).to eq(['wolf_primer'])
+    end
+
+    it 'reads several keys, lowercased, with debug in any position' do
+      instance = start_with('Arrow', 'debug', 'BOLT')
+      expect(instance.instance_variable_get(:@requested_keys)).to eq(%w[arrow bolt])
+      expect(instance.instance_variable_get(:@debug)).to eq('debug')
+    end
+
+    it 'treats a key that merely contains "debug" as a key, not the debug flag' do
+      instance = start_with('debug_wand')
+      expect(instance.instance_variable_get(:@requested_keys)).to eq(['debug_wand'])
+      expect(instance.instance_variable_get(:@debug)).to be false
+    end
+  end
+
+  # ===========================================================================
+  # #select_requested_items -- ;restock <key> ...
+  # ===========================================================================
+  describe '#select_requested_items' do
+    let(:restock_config) do
+      {
+        'arrow'       => { 'quantity' => 30 },
+        'wolf_primer' => { 'quantity' => 1 },
+        'Bolt'        => { 'quantity' => 20 }
+      }
+    end
+
+    before { allow_any_instance_of(Restock).to receive(:echo) }
+
+    it 'returns every item when no keys were named' do
+      instance = build_instance(requested_keys: [])
+      expect(instance.send(:select_requested_items, restock_config)).to eq(restock_config)
+    end
+
+    it 'returns every item when requested_keys was never set' do
+      instance = build_instance
+      expect(instance.send(:select_requested_items, restock_config)).to eq(restock_config)
+    end
+
+    it 'keeps only the named keys' do
+      instance = build_instance(requested_keys: ['wolf_primer'])
+      expect(instance.send(:select_requested_items, restock_config).keys).to eq(['wolf_primer'])
+    end
+
+    it 'matches keys case-insensitively (parse_args lowercases the first one)' do
+      instance = build_instance(requested_keys: ['bolt'])
+      expect(instance.send(:select_requested_items, restock_config).keys).to eq(['Bolt'])
+    end
+
+    it 'reports an unknown key and still restocks the known ones' do
+      instance = build_instance(requested_keys: %w[arrow wolfprimer])
+      allow(instance).to receive(:echo)
+
+      result = instance.send(:select_requested_items, restock_config)
+
+      expect(result.keys).to eq(['arrow'])
+      expect(instance).to have_received(:echo).with(/No restock entry named 'wolfprimer'.*wolf_primer/)
+    end
+
+    it 'returns nothing when every named key is unknown' do
+      instance = build_instance(requested_keys: ['nope'])
+      allow(instance).to receive(:echo)
+      expect(instance.send(:select_requested_items, restock_config)).to be_empty
+    end
+
+    it 'does not modify the restock settings' do
+      instance = build_instance(requested_keys: ['arrow'])
+      instance.send(:select_requested_items, restock_config)
+      expect(restock_config.keys).to eq(%w[arrow wolf_primer Bolt])
+    end
+
+    it 'narrows parse_restockable_items to the named keys' do
+      consumables = {
+        'arrow' => { 'name' => 'arrow', 'size' => 10, 'price' => 100, 'room' => 1234, 'stackable' => false, 'quantity' => 20 },
+        'bolt'  => { 'name' => 'bolt', 'size' => 10, 'price' => 100, 'room' => 1234, 'stackable' => false, 'quantity' => 20 }
+      }
+      config = { 'arrow' => { 'quantity' => 30 }, 'bolt' => { 'quantity' => 30 } }
+      instance = build_instance(restock: config, requested_keys: ['bolt'])
+      $test_data = OpenStruct.new(consumables: { 'Crossing' => consumables })
+
+      expect(instance.send(:parse_restockable_items).map { |i| i['name'] }).to eq(['bolt'])
     end
   end
 
