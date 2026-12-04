@@ -25,10 +25,11 @@
   task_cancel_foreign_tasks: true/false # a run never works another taskmaster's task; with this it cancels one it finds open, waits out the 10-minute cooldown a cancel brings, then goes back to its own taskmaster. Off: it stops, saying whose task it is and how to finish or cancel it. A cycle run finishes an open task of Poltu, Bradyn or Zasele (the taskmasters it picks from) as its own, whichever it picked
   task_fallback_npc: zasele # when the taskmaster asked says you have done the most tasks it allows today (the game's line naming it; a player saying those words, or a line naming another taskmaster, does not count), work this taskmaster's task instead; the next run asks the first one again (in a cycle run the next taskmaster is picked at random as usual). With task_repair_every entries for both (the first one's more than 0; the default entry does not count, and a run says so at its start), it is also worked, one task, right after the first one's tools are left for repair (unless any of its own is still at repair (matched as its own pickup matches them, the stamp its task marks with under mark_crafted_goods included), however long ago it was left, since its task could wait for it, or stop with the task open on one a pickup could not get back, and the task is not known before the ask; a ready one is collected by the next task whose pickup goes to its repairer, task_get_tools_on_completion or ;taskmaster pickup; or it has given its limit since the daily rollover; Poltu and Bradyn share the forging tools, so a Poltu run never detours to Bradyn, and a Bradyn run detours to Poltu only after a task that left no forging tool (and, with mark_crafted_goods, no stamp: Zasele's, Poltu's, Bradyn's and Dorhum's tasks all mark with it, so a stamp at repair, whichever toolset sent it, holds back a detour to any of them)), so the run does not wait at the repairer; the run after asks the first one again (in a cycle run the next pick is random as usual, and the next task that uses the first one's tools collects them; with task_get_tools_on_completion each run collects its tools at its end, so only repeat and cycle runs detour, and a run right after one whose tools were still out when it ended: one that only finished a task already open, which ends before that pickup, or one whose end-of-run pickup could not reach the repairer or found a tool not ready; only tools whose ticket the game handed over count, as a tool whose confirming give went unanswered may still be carried). A fallback that has given its limit since the rollover is not asked again until the next one: neither for a detour nor when the first one gives its limit (the run then stops, saying the fallback gave its limit earlier this game day). The game resets the limit some seconds after the rollover, so a limit given in the first 5 minutes after it counts as the old day's and does not hold for the new day. Unset: the run stops at the limit, and waits for tools at repair. Ignored by marathon (Zasele only)
   task_cancel_when_instructions_short: true/false # default true. When the task's one replacement set is spent and the instructions carried still have too few uses, cancel the task (losing the items made for it), wait out the 10-minute cooldown and take a new one. False: stop on every run with "Already asked ..." for a person to look at
+  task_remedy_herbs: { mortar: 25, bowl: 25 } # herb pieces one Nezhiri craft takes with each vessel: 25 (one stack, the default), 50 or 75. A craft makes 6 doses per 25 pieces, so 50 plans 12 doses a craft and buys two stacks for it. Only for a vessel that holds that many: the diamondique large mortar carved with delicate flowers holds 50 pieces ("12 remedies per 50 herb batch"); the usual mortars and bowls take 25. Above 25, carry that herb only as whole 25-piece stacks (taskmaster buys it so): remedy needs one stack of 50 or 75, combines stacks in the order they come, and the game combines none past 75, so smaller stacks left from other crafting (46 and 30, say) stop the craft, and the stop says so. Any other value is named and ignored
   alchemy_tools: [bowl, mixing stick, mortar, pestle, sieve] # Nezhiri's tasks use the mortar and pestle or the bowl and mixing stick (whichever her remedy needs) and the sieve; the two used and the sieve go for repair (task_repair_by, task_repair_every) after each task (task_no_repair / task_self_repair as usual)
   alchemy_belt: # the toolbelt the alchemy tools are tied to, if any
   alchemy_room: <room number> # Nezhiri's remedies are crafted here; unset, in the Crossing alchemy supplies (8862), where the herbs are bought
-  ## Nezhiri's tasks: taskmaster buys brewer's brine on Andreshlew (room 51102), then in Crossing the herbs (one 25-piece stack per craft), a coal nugget when the ones carried have too few rubs left for the crafts (TAP shows the size: tiny lasts one craft, small two, and so on; should one run out all the same, remedy stops with the vessel in hand and the carry-on below buys another here), and water and alcohol when none is on hand (none of her remedies uses them, and her crafts tell remedy the supplies are stocked, so it does not look for loose ones; a water_container or alcohol_container is still got and counted, and remedy tries to refill it when empty (going on with the plain liquid if the refill finds none) (a remedy.lic older than this taskmaster does not take that word: taskmaster says so and crafts without it, and remedy then checks them on every craft); but the carry-on of an unfinished remedy, below, runs without that word, and remedy then buys any that is missing, at your crafting town's shop, in the middle of the task; the wait before the task looks for them, and with no wait the crafting bag's INVENTORY or a TAP does). It looks over the brine, coal, herbs, alchemy tools and copper during that wait, so the task starts sooner after her accept. task_hometown is not needed for her. crafting_container holds the brine, the herbs and her remedies: doses left from earlier tasks count toward the next, every stack is combined into one, and the hand-in cuts it to the doses she asked for, putting the rest back. It plans one craft per 6 doses still owed, but a craft can make fewer, and how many has differed between characters (the cause is unknown): so it remembers, for each remedy, the fewest doses one craft made the last time you crafted it (UserVars.taskmaster_remedy_yields, kept per character across runs; each run whose crafts add doses replaces it, and a finish counts as such a run), and plans the next task's crafts at that many doses each, never more than 6. Crafting stops once the doses owed are made, so crafts planned for a yield since outgrown are not made: the herbs, brine and coal bought for them stay in crafting_container and the next task's purchases count them. Extra doses made are not lost either: they stay in crafting_container and count toward the next task. When the crafts planned fall short it makes enough more crafts for the doses still owed, counting each at the fewest doses one craft made this run (never more than 6), buying their supplies first, up to 2 such rounds. To forget the remembered yields, ;e UserVars.taskmaster_remedy_yields = nil. It stops when a round adds no doses, or when the instruction sets carried (all of them, read again) have too few uses left for the extra crafts (ask Nezhiri for another copy, then ;taskmaster nezhiri finish); still short after that, it stops and ;taskmaster nezhiri finish makes the rest. Another item with the remedy's noun in crafting_container (another potion, say) is named once and left there: taskmaster gets its own stacks out by id, or by the remedy's whole name ("get my deep-sea draught from my duffel bag"); the game matches the start of each word, so anything else that brings (a "scaled ... moisturizer" for "scale moisturizer") is put back and the second, third and so on is asked for, up to the twentieth (lich-5's ordinals); it stops when a get brings nothing, or after the twentieth, so a stack behind twenty such items stays in the bag and the run stops, saying what the gets brought. After each remedy run taskmaster checks your hands for the remedy (its held-product check). A run that ends without it, stopping part way (a stocked craft that can't get its catalyst, say) or crashing, leaves the mortar or bowl in hand: a run or a finish looks in it, and carries an unfinished remedy on once with remedy's continue form (buying brine or a coal nugget first when none is left, then crafting where it crafts), takes a finished one out as a made stack, puts a herb back in crafting_container, and puts an empty vessel away; anything else, or a continue run that again ends without the remedy, stops with the vessel in hand. A vessel left on the ground is not looked for. remedy.lic must handle the brine prompt (with a remedy that does not, each craft stops part way, the continue run stops at the same prompt, and the task stops) ##
+  ## Nezhiri's tasks: taskmaster buys brewer's brine on Andreshlew (room 51102), then in Crossing the herbs (one 25-piece stack per craft, or as many as task_remedy_herbs says), a coal nugget when the ones carried have too few rubs left for the crafts (TAP shows the size: tiny lasts one craft, small two, and so on; should one run out all the same, remedy stops with the vessel in hand and the carry-on below buys another here), and water and alcohol when none is on hand (none of her remedies uses them, and her crafts tell remedy the supplies are stocked, so it does not look for loose ones; a water_container or alcohol_container is still got and counted, and remedy tries to refill it when empty (going on with the plain liquid if the refill finds none) (a remedy.lic older than this taskmaster does not take that word: taskmaster says so and crafts without it, and remedy then checks them on every craft); but the carry-on of an unfinished remedy, below, runs without that word, and remedy then buys any that is missing, at your crafting town's shop, in the middle of the task; the wait before the task looks for them, and with no wait the crafting bag's INVENTORY or a TAP does). It looks over the brine, coal, herbs, alchemy tools and copper during that wait, so the task starts sooner after her accept. task_hometown is not needed for her. crafting_container holds the brine, the herbs and her remedies: doses left from earlier tasks count toward the next, every stack is combined into one, and the hand-in cuts it to the doses she asked for, putting the rest back. It plans one craft per 6 doses still owed (12 with task_remedy_herbs at 50 for that vessel), but a craft can make fewer, and how many has differed between characters (the cause is unknown): so it remembers, for each remedy, the fewest doses one craft made the last time you crafted it (UserVars.taskmaster_remedy_yields, kept per character across runs; each run whose crafts add doses replaces it, and a finish counts as such a run), and plans the next task's crafts at that many doses each, never more than 6 (or task_remedy_herbs' share). Crafting stops once the doses owed are made, so crafts planned for a yield since outgrown are not made: the herbs, brine and coal bought for them stay in crafting_container and the next task's purchases count them. Extra doses made are not lost either: they stay in crafting_container and count toward the next task. When the crafts planned fall short it makes enough more crafts for the doses still owed, counting each at the fewest doses one craft made this run (never more than 6, or task_remedy_herbs' share), buying their supplies first, up to 2 such rounds. To forget the remembered yields, ;e UserVars.taskmaster_remedy_yields = nil. It stops when a round adds no doses, or when the instruction sets carried (all of them, read again) have too few uses left for the extra crafts (ask Nezhiri for another copy, then ;taskmaster nezhiri finish); still short after that, it stops and ;taskmaster nezhiri finish makes the rest. Another item with the remedy's noun in crafting_container (another potion, say) is named once and left there: taskmaster gets its own stacks out by id, or by the remedy's whole name ("get my deep-sea draught from my duffel bag"); the game matches the start of each word, so anything else that brings (a "scaled ... moisturizer" for "scale moisturizer") is put back and the second, third and so on is asked for, up to the twentieth (lich-5's ordinals); it stops when a get brings nothing, or after the twentieth, so a stack behind twenty such items stays in the bag and the run stops, saying what the gets brought. After each remedy run taskmaster checks your hands for the remedy (its held-product check). A run that ends without it, stopping part way (a stocked craft that can't get its catalyst, say) or crashing, leaves the mortar or bowl in hand: a run or a finish looks in it, and carries an unfinished remedy on once with remedy's continue form (buying brine or a coal nugget first when none is left, then crafting where it crafts), takes a finished one out as a made stack, puts a herb back in crafting_container, and puts an empty vessel away; anything else, or a continue run that again ends without the remedy, stops with the vessel in hand. A vessel left on the ground is not looked for. remedy.lic must handle the brine prompt (with a remedy that does not, each craft stops part way, the continue run stops at the same prompt, and the task stops) ##
   enchanting_room: <room number> # Dorhum's tasks enchant in task_crafting_room, else here; with neither, where they stand if you carry a brazier, else at a Crossing brazier room. Outside tasks, enchanting uses enchanting_room as before
   ## Dorhum's tasks need task_loot_bag set to a container other than crafting_container: his finished items keep the base item's noun (a spongestone is still a rock) and wait there apart from the unworked ones. A task stops before buying anything if task_loot_bag already holds that noun, since the hand-in would give those first ##
   ## For Dorhum's tasks make task_crafting_room a room of your own (a private forge): each finished item is picked up off the floor by its noun, so another rock or shell lying there could be taken instead. A rented room's notice is read before enchanting and the rental renewed when under ten minutes are left ##
@@ -39,7 +40,7 @@
 
 class TaskMaster
   # Printed (bold) each time taskmaster starts, so a log shows which copy ran.
-  VERSION = '2026.11.28.1'
+  VERSION = '2026.12.05.1'
 
   # Stock base => [stock name, room to order it in]. restock tops up cloth,
   # leather, yarn and thread for marathon runs; thread is the cotton spool
@@ -2956,8 +2957,11 @@ class TaskMaster
   # 6101:3696; the cause is unknown), so each character's fewest
   # doses a craft made the last time it crafted a product is remembered
   # (remember_remedy_yield), and the next task plans by it
-  # (remedy_planned_yield). This stays the most a craft is ever planned at:
-  # no log shows a craft making more.
+  # (remedy_planned_yield). This stays the most a craft of one herb stack is
+  # ever planned at: no log shows a craft making more. A craft that takes
+  # more stacks (task_remedy_herbs) is planned at this many per stack
+  # (remedy_max_yield): Elanthipedia's diamondique large mortar, which holds
+  # 50 pieces, makes "12 remedies per 50 herb batch".
   NEZHIRI_DOSES_PER_CRAFT = 6
   # Rounds of extra crafts a task makes when the crafts planned make fewer
   # doses than owed (top_up_remedies). Each round plans its crafts at the
@@ -3070,10 +3074,15 @@ class TaskMaster
   # (catalyst-room, 8775), where the logs bought them (6100:8887-8902,
   # 6100:4250).
   NEZHIRI_SUPPLY_TOWN = 'Crossing'
-  # Herb pieces one order buys and one craft takes: "hands you (25 pieces)
-  # dried georin" (6100:8890), and every logged craft put one whole stack in
-  # the vessel. remedy is told to gather this many.
+  # Herb pieces one order buys and, unless task_remedy_herbs says otherwise,
+  # one craft takes: "hands you (25 pieces) dried georin" (6100:8890), and
+  # every logged craft put one whole stack in the vessel. remedy is told to
+  # gather this many (remedy_herbs).
   NEZHIRI_HERB_STACK = 25
+  # The most herb pieces task_remedy_herbs can ask a craft to take: remedy.lic
+  # takes 1 to 75 pieces (its herb quantity), and a full herb stack is 75
+  # ("You count out 75 pieces of material there.", 25:30012).
+  NEZHIRI_MAX_HERBS = 75
   # The catalyst every logged craft used, a coal nugget. remedy is given it
   # by name.
   NEZHIRI_CATALYST = 'coal nugget'
@@ -3149,7 +3158,7 @@ class TaskMaster
   # for.
   # With the doses already on hand it buys and crafts nothing. The crafts
   # are planned at the fewest doses one craft made the last time this
-  # character crafted the product, never more than NEZHIRI_DOSES_PER_CRAFT
+  # character crafted the product, never more than remedy_max_yield
   # (remedy_planned_yield), and the plan message says so when that is
   # fewer. Crafts planned for a yield since outgrown are not made
   # (brew_remedies stops once the doses owed are made); their herbs, brine
@@ -3188,7 +3197,7 @@ class TaskMaster
     on_hand = remedy_doses_on_hand(recipe)
     per_craft = remedy_planned_yield(recipe[:product])
     crafts = nezhiri_crafts(doses - on_hand, per_craft)
-    last_time = crafts.positive? && per_craft < NEZHIRI_DOSES_PER_CRAFT ? " (#{per_craft} doses a craft last time)" : ''
+    last_time = crafts.positive? && per_craft < remedy_max_yield(recipe[:product]) ? " (#{per_craft} doses a craft last time)" : ''
     DRC.message("#{doses} doses of #{recipe[:product]} owed, #{on_hand} on hand: #{crafts} craft#{crafts == 1 ? '' : 's'} to make#{last_time}.")
     return if crafts.zero?
 
@@ -3252,8 +3261,8 @@ class TaskMaster
   end
 
   # Extra crafts for a shortfall: planned at the fewest doses one craft
-  # made this run (@remedy_yield), never at more than
-  # NEZHIRI_DOSES_PER_CRAFT. This run's yield is used even when the one
+  # made this run (@remedy_yield), never at more than remedy_max_yield.
+  # This run's yield is used even when the one
   # remembered from the last task is smaller: it was made this run, by the
   # character as it is now, so it is the fresher of the two, and the
   # remembered one is replaced by it anyway (remember_remedy_yield). With no craft seen this run (a top-up only
@@ -3264,24 +3273,111 @@ class TaskMaster
   # @param product [String] the remedy's whole name, e.g. 'scale moisturizer'
   # @return [Integer] crafts
   def remedy_top_up_crafts(short, product)
-    per_craft = @remedy_yield ? [@remedy_yield, NEZHIRI_DOSES_PER_CRAFT].min : remedy_planned_yield(product)
+    per_craft = @remedy_yield ? [@remedy_yield, remedy_max_yield(product)].min : remedy_planned_yield(product)
     nezhiri_crafts(short, per_craft)
   end
 
   # Doses one craft of a product is planned to make: the fewest one craft
   # made the last time this character crafted it (remembered_remedy_yield),
-  # never more than NEZHIRI_DOSES_PER_CRAFT, since no log shows a craft
-  # making more; with nothing remembered, NEZHIRI_DOSES_PER_CRAFT. Planning
-  # at a yield the character has since outgrown buys supplies for crafts
-  # that are not made (brew_remedies stops once the doses owed are made):
-  # the herbs, brine and coal stay in the crafting bag, and the next task's
-  # purchases count them (buy_remedy_supplies; the herbs only for the same
-  # remedy).
+  # never more than remedy_max_yield, since no log shows a craft making
+  # more; with nothing remembered, remedy_max_yield. Planning at a yield the
+  # character has since outgrown buys supplies for crafts that are not made
+  # (brew_remedies stops once the doses owed are made): the herbs, brine and
+  # coal stay in the crafting bag, and the next task's purchases count them
+  # (buy_remedy_supplies; the herbs only for the same remedy). So the first
+  # task after task_remedy_herbs is raised plans by the smaller yield
+  # remembered from before, and buys for a craft or two it does not make;
+  # its crafts then replace what is remembered.
   #
   # @param product [String, nil] the remedy's whole name
-  # @return [Integer] doses a craft, 1 to NEZHIRI_DOSES_PER_CRAFT
+  # @return [Integer] doses a craft, 1 to remedy_max_yield
   def remedy_planned_yield(product)
-    [remembered_remedy_yield(product) || NEZHIRI_DOSES_PER_CRAFT, NEZHIRI_DOSES_PER_CRAFT].min
+    most = remedy_max_yield(product)
+    [remembered_remedy_yield(product) || most, most].min
+  end
+
+  # The most doses one craft of a product is planned at:
+  # NEZHIRI_DOSES_PER_CRAFT for each herb stack its vessel's craft takes
+  # (remedy_herb_stacks), so 6 for the 25 pieces every craft takes unless
+  # task_remedy_herbs says otherwise, and 12 for 50. A product not in
+  # NEZHIRI_ITEMS (nil, say) has no vessel, and is planned at 6.
+  #
+  # @param product [String, nil] the remedy's whole name, any case
+  # @return [Integer]
+  def remedy_max_yield(product)
+    recipe = NEZHIRI_ITEMS[product.to_s.downcase]
+    NEZHIRI_DOSES_PER_CRAFT * remedy_herb_stacks(recipe && recipe[:vessel])
+  end
+
+  # Herb stacks (NEZHIRI_HERB_STACK pieces each, one order each) one craft
+  # with a vessel takes (remedy_herbs).
+  #
+  # @param vessel [String, nil] 'mortar' or 'bowl'
+  # @return [Integer] 1 to 3
+  def remedy_herb_stacks(vessel)
+    remedy_herbs(vessel) / NEZHIRI_HERB_STACK
+  end
+
+  # Herb pieces one craft with a vessel takes: its task_remedy_herbs entry,
+  # else NEZHIRI_HERB_STACK, as every craft took before the setting. remedy
+  # is told to put this many in (remedy_args).
+  #
+  # @param vessel [String, nil] 'mortar' or 'bowl'
+  # @return [Integer] a whole number of herb stacks, 25 to NEZHIRI_MAX_HERBS
+  def remedy_herbs(vessel)
+    remedy_herbs_setting.fetch(vessel.to_s.downcase, NEZHIRI_HERB_STACK)
+  end
+
+  # task_remedy_herbs as a Hash of vessel ('mortar', 'bowl') to herb pieces
+  # a craft takes; empty when unset. A vessel's entry must be a whole number
+  # of herb stacks (25, 50 or 75: herbs are bought 25 pieces an order, and a
+  # craft makes NEZHIRI_DOSES_PER_CRAFT doses a stack), as an Integer or
+  # base-10 digits. Anything else, an entry for something not a vessel, or a
+  # setting that is not a mapping, is named once and ignored, so that vessel
+  # takes NEZHIRI_HERB_STACK. Entries left blank are dropped.
+  #
+  # @return [Hash{String => Integer}]
+  def remedy_herbs_setting
+    @remedy_herbs_setting ||= begin
+      # get_settings wraps only the top level in an OpenStruct, so a mapping
+      # arrives as a Hash.
+      setting = @settings.task_remedy_herbs
+      unless setting.nil? || setting.is_a?(Hash)
+        DRC.message("task_remedy_herbs should map a vessel to the herb pieces one craft takes ({ mortar: 50 }), not '#{setting}'; ignoring it.")
+        setting = {}
+      end
+      vessels = NEZHIRI_ITEMS.values.map { |recipe| recipe[:vessel] }.uniq
+      (setting || {}).each_with_object({}) do |(key, value), herbs|
+        next if value.nil? || value.to_s.strip.empty?
+
+        vessel = key.to_s.strip.downcase
+        unless vessels.include?(vessel)
+          DRC.message("task_remedy_herbs #{key}: not a vessel Nezhiri's remedies use (#{vessels.join(' or ')}); ignoring it.")
+          next
+        end
+        pieces = remedy_herb_pieces(value)
+        if pieces.nil?
+          DRC.message("task_remedy_herbs #{key}: '#{value}' is not #{NEZHIRI_HERB_STACK}, #{NEZHIRI_HERB_STACK * 2} or #{NEZHIRI_MAX_HERBS} herb pieces; " \
+                      "#{vessel} crafts take #{NEZHIRI_HERB_STACK}.")
+          next
+        end
+        herbs[vessel] = pieces
+      end
+    end
+  end
+
+  # A task_remedy_herbs value as herb pieces: an Integer, or a String of
+  # base-10 digits, that is a whole number of herb stacks from one stack to
+  # NEZHIRI_MAX_HERBS; nil for anything else (0, 30, 100, 'fifty', 50.5).
+  #
+  # @param value [Object]
+  # @return [Integer, nil]
+  def remedy_herb_pieces(value)
+    pieces = case value
+             when Integer then value
+             else value.to_s.strip.match?(/\A\d+\z/) ? Integer(value.to_s.strip, 10) : nil
+             end
+    pieces if pieces && pieces.between?(NEZHIRI_HERB_STACK, NEZHIRI_MAX_HERBS) && (pieces % NEZHIRI_HERB_STACK).zero?
   end
 
   # The fewest doses one craft of a product made in the last run that
@@ -3925,8 +4021,9 @@ class TaskMaster
   # money is there: brine on Andreshlew, until its parts cover a splash per
   # craft; then in Crossing a coal nugget when the ones carried have too
   # few rubs left for the crafts, water and alcohol when none is on hand
-  # (missing_remedy_supplies), and one 25-piece herb
-  # stack per craft, less the full stacks carried. Each goes in the
+  # (missing_remedy_supplies), and the 25-piece herb
+  # stacks each craft takes (remedy_herb_stacks: one unless
+  # task_remedy_herbs says more), less the full stacks carried. Each goes in the
   # crafting bag. The first round reads what the wait found (surveyed) and
   # the INVENTORY taken for the doses on hand (@bag_listing, used once)
   # where it can; the copper check is left out when the copper the wait
@@ -3946,7 +4043,7 @@ class TaskMaster
     copper = surveyed(:copper) { nil }
     brines = brines_to_buy(crafts)
     supplies = missing_remedy_supplies(crafts, listed)
-    stacks = herbs ? [crafts - (herb_pieces(recipe[:stock]) / NEZHIRI_HERB_STACK), 0].max : 0
+    stacks = herbs ? [(crafts * remedy_herb_stacks(recipe[:vessel])) - (herb_pieces(recipe[:stock]) / NEZHIRI_HERB_STACK), 0].max : 0
     cost = (brines * BRINE_PRICE) + (stacks * recipe[:price].to_i) + supplies.sum { |supply| supply[:price] }
     note = kept_vessel_note(recipe) unless keep.empty?
     afford(cost + NEZHIRI_SPARE_COPPER, keep_hands: !keep.empty?, note: note) if cost.positive? && !(copper && copper - NEZHIRI_TASK_FEE >= cost + NEZHIRI_SPARE_COPPER)
@@ -4202,7 +4299,8 @@ class TaskMaster
   end
 
   # What remedy is run with: its instructions form, the herb, the coal
-  # nugget, the vessel, the noun, a 25-piece herb stack and the word
+  # nugget, the vessel, the noun, the herb pieces a craft with the vessel
+  # takes (remedy_herbs: 25 unless task_remedy_herbs says more) and the word
   # stocked. Every craft follows buy_remedy_supplies for its round (or
   # continue_remedy's, for the crafts after a carry-on), which checked the
   # water, the alcohol and the coal nugget's rubs for every craft of it, so
@@ -4218,7 +4316,7 @@ class TaskMaster
   # @param recipe [Hash] the task's recipe
   # @return [Array<String>]
   def remedy_args(recipe)
-    args = ['instructions', recipe[:herb], NEZHIRI_CATALYST, recipe[:vessel], recipe[:noun], NEZHIRI_HERB_STACK.to_s]
+    args = ['instructions', recipe[:herb], NEZHIRI_CATALYST, recipe[:vessel], recipe[:noun], remedy_herbs(recipe[:vessel]).to_s]
     remedy_takes_stocked? ? args + ['stocked'] : args
   end
 
@@ -4302,7 +4400,7 @@ class TaskMaster
   # @return [String] the id of the remedy, held
   # @raise [SystemExit] unless a remedy could be had from the vessel
   def remedy_left_in_vessel(recipe, craft, crafts)
-    why = "remedy did not leave any #{recipe[:product]} in your hands (craft #{craft} of #{crafts}); its Remedy: line says why. "
+    why = "remedy did not leave any #{recipe[:product]} in your hands (craft #{craft} of #{crafts}); its Remedy: line says why. #{herb_stack_hint(recipe)}"
     held = held_vessel(recipe)
     unless held
       DRC.message("#{why}Once that is sorted, run ;taskmaster nezhiri finish. Stopping.")
@@ -4320,6 +4418,28 @@ class TaskMaster
     else
       stop_for_vessel(recipe, held, contents, why)
     end
+  end
+
+  # What to do when remedy could not gather one stack of the herb pieces a
+  # craft takes (task_remedy_herbs above one stack), said after a craft
+  # that left no remedy; '' at one stack. remedy gathers by getting the
+  # herb's stacks in the order they come and combining them, and the game
+  # combines none past 75 ("That stack of herbs is too large to add more
+  # to."), so stacks left from crafting outside tasks (46 and 30, say) stop
+  # it short of 50 ("need 50 pieces ..., have 46; nothing was put in")
+  # however many pieces are carried, and the purchases, which count the
+  # pieces of every stack together (herb_pieces), buy none. At one stack
+  # it cannot happen: two stacks under 25 always combine.
+  #
+  # @param recipe [Hash] the task's recipe; reads :vessel and :stock
+  # @return [String]
+  def herb_stack_hint(recipe)
+    pieces = remedy_herbs(recipe[:vessel])
+    return '' if pieces <= NEZHIRI_HERB_STACK
+
+    "If it needed #{pieces} pieces: task_remedy_herbs has #{recipe[:vessel]} crafts take one stack of #{pieces}, gathered in the order the stacks come, " \
+      "and the game combines none past #{NEZHIRI_MAX_HERBS}, so carry your #{recipe[:stock]} as whole #{NEZHIRI_HERB_STACK}-piece stacks " \
+      "(put smaller ones away, or combine them into a stack of #{pieces} or more). "
   end
 
   # Makes the hand-in ready: every stack of the remedy, held or in the
@@ -4757,7 +4877,7 @@ class TaskMaster
   # asked", 2026-11-07). Sets written for someone else are thrown away on
   # the way.
   #
-  # Nezhiri counts doses, and one study makes up to NEZHIRI_DOSES_PER_CRAFT
+  # Nezhiri counts doses, and one study makes up to remedy_max_yield
   # of them, so her sets need a use per craft still to make, not per dose.
   # The crafts are counted as nezhiri will plan them, at the doses a craft
   # this character made last time for the journal's product

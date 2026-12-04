@@ -9490,6 +9490,112 @@ RSpec.describe TaskMaster do
         end
       end
 
+      # task_remedy_herbs: herb pieces one craft takes with each vessel. Unset,
+      # every craft takes one 25-piece stack and is planned at 6 doses, as
+      # before the setting.
+      describe 'task_remedy_herbs' do
+        let(:messages) { [] }
+
+        before { allow(DRC).to receive(:message) { |text| messages << text } }
+
+        # @param herbs [Object] the task_remedy_herbs value
+        # @return [TaskMaster]
+        def herbs_maker(herbs, **ivars)
+          maker(settings: settings.merge(task_remedy_herbs: herbs), **ivars)
+        end
+
+        # @param args [Array<String>]
+        # @return [Remedy::Order]
+        def order_from(args)
+          Remedy::Order.from_args(ArgParserModel.parse(Remedy::ARG_DEFINITIONS, ArgParserModel.caller_vars(args).drop(1)))
+        end
+
+        it 'takes 25 pieces and plans 6 doses a craft for every vessel when unset' do
+          tm = maker
+          expect([tm.remedy_herbs('mortar'), tm.remedy_herbs('bowl'), tm.remedy_herbs(nil)]).to eq([25, 25, 25])
+          expect([tm.remedy_max_yield('gill glop'), tm.remedy_max_yield('deep-sea draught'), tm.remedy_max_yield(nil)]).to eq([6, 6, 6])
+          expect(messages).to be_empty
+        end
+
+        it 'gives the mortar 50 pieces and 12 doses a craft with { mortar: 50 }, and leaves the bowl at 25 and 6' do
+          tm = herbs_maker({ 'mortar' => 50 })
+          expect([tm.remedy_herbs('mortar'), tm.remedy_herbs('Mortar'), tm.remedy_herbs('bowl')]).to eq([50, 50, 25])
+          expect(['gill glop', 'scale moisturizer', 'deep-sea draught', 'landsickness potion'].map { |product| tm.remedy_max_yield(product) }).to eq([12, 12, 6, 6])
+          expect(tm.remedy_max_yield('Gill Glop')).to eq(12)
+          expect(tm.remedy_max_yield(nil)).to eq(6)
+        end
+
+        it "tells remedy to put in the vessel's pieces, which remedy.lic reads as its herb quantity" do
+          tm = herbs_maker({ 'mortar' => 50, 'bowl' => 75 })
+          expect(order_from(tm.remedy_args(glop_recipe)).herb_quantity).to eq(50)
+          expect(order_from(tm.remedy_args(moisturizer_recipe)).herb_quantity).to eq(50)
+          expect(order_from(tm.remedy_args(draught_recipe)).herb_quantity).to eq(75)
+          expect(order_from(maker.remedy_args(glop_recipe)).herb_quantity).to eq(25)
+        end
+
+        it 'plans by the remembered yield up to the 12 a 50-piece craft makes, and extra crafts by this run\'s fewest up to 12' do
+          tm = herbs_maker({ 'mortar' => 50 })
+          plans = [nil, { 'gill glop' => 6 }, { 'gill glop' => 10 }, { 'gill glop' => 12 }, { 'gill glop' => 14 }].map do |stored|
+            UserVars.taskmaster_remedy_yields = stored
+            tm.remedy_planned_yield('gill glop')
+          end
+          expect(plans).to eq([12, 6, 10, 12, 12])
+          # A remembered 12 plans at no more than 6 without the setting.
+          expect(maker.remedy_planned_yield('gill glop')).to eq(6)
+          tm.instance_variable_set(:@remedy_yield, 14)
+          expect(tm.remedy_top_up_crafts(13, 'gill glop')).to eq(2)
+          tm.instance_variable_set(:@remedy_yield, 11)
+          expect(tm.remedy_top_up_crafts(13, 'gill glop')).to eq(2)
+          expect(tm.remedy_top_up_crafts(11, 'gill glop')).to eq(1)
+        end
+
+        it 'buys two herb stacks a craft for a 50-piece mortar, less the full stacks carried, and one for the bowl' do
+          ordered = []
+          buy = lambda do |tm, recipe, crafts|
+            allow(tm).to receive(:brines_to_buy).and_return(0)
+            allow(tm).to receive(:missing_remedy_supplies).and_return([])
+            allow(tm).to receive(:order_remedy_supply) { |_room, number, *| ordered << number }
+            allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+            tm.buy_remedy_supplies(recipe, crafts)
+          end
+
+          # 2 crafts take 100 pieces; 60 carried are two full stacks.
+          buy.call(herbs_maker({ 'mortar' => 50 }, stock_survey: { herb_parts: { 'georin' => 60 } }), glop_recipe, 2)
+          expect(ordered).to eq([7, 7])
+          ordered.clear
+          buy.call(herbs_maker({ 'mortar' => 50 }, stock_survey: { herb_parts: { 'junliar' => 0 } }), draught_recipe, 2)
+          expect(ordered).to eq([9, 9])
+          ordered.clear
+          buy.call(herbs_maker({ 'mortar' => 50 }, stock_survey: { herb_parts: { 'georin' => 125 } }), glop_recipe, 2)
+          expect(ordered).to eq([])
+        end
+
+        it 'reads digits given as a String, drops blank entries, and names each value it ignores once, leaving that vessel at 25' do
+          tm = herbs_maker({ 'mortar' => '50', 'bowl' => nil })
+          expect([tm.remedy_herbs('mortar'), tm.remedy_herbs('bowl')]).to eq([50, 25])
+          expect(messages).to be_empty
+
+          bad = [0, 30, 100, 'fifty', 50.5, -25, '0x32']
+          bad.each do |value|
+            messages.clear
+            tm = herbs_maker({ 'mortar' => value })
+            2.times { expect(tm.remedy_herbs('mortar')).to eq(25) }
+            expect(messages).to eq(["task_remedy_herbs mortar: '#{value}' is not 25, 50 or 75 herb pieces; mortar crafts take 25."])
+          end
+        end
+
+        it 'ignores, by name, a key that is not a vessel and a setting that is not a mapping' do
+          tm = herbs_maker({ 'pot' => 50, 'mortar' => 50 })
+          expect([tm.remedy_herbs('mortar'), tm.remedy_herbs('pot')]).to eq([50, 25])
+          expect(messages).to eq(["task_remedy_herbs pot: not a vessel Nezhiri's remedies use (mortar or bowl); ignoring it."])
+
+          messages.clear
+          tm = herbs_maker(50)
+          expect(tm.remedy_herbs('mortar')).to eq(25)
+          expect(messages).to eq(["task_remedy_herbs should map a vessel to the herb pieces one craft takes ({ mortar: 50 }), not '50'; ignoring it."])
+        end
+      end
+
       # The game, the commons model with shops answered through the game,
       # and Nezhiri in the room.
       def shop_world(inventory, shop: :game)
@@ -10952,6 +11058,47 @@ RSpec.describe TaskMaster do
               expect(DRC).to have_received(:message).with('12 doses of gill glop owed, 0 on hand: 2 crafts to make.')
               expect(bought).to eq([2])
               expect(UserVars.taskmaster_remedy_yields).to eq('gill glop' => 6)
+            end
+
+            # task_remedy_herbs: a mortar that holds 50 pieces (the
+            # diamondique large mortar, "12 remedies per 50 herb batch")
+            # makes 12 a craft, so 15 owed take two crafts, each told to put
+            # 50 pieces in.
+            it 'plans mortar crafts at 12 doses with task_remedy_herbs mortar: 50, and tells remedy to put in 50 pieces' do
+              tm = maker(settings: settings.merge(task_remedy_herbs: { 'mortar' => 50 }), task_product: 'gill glop')
+              game, commons = shop_world(kit)
+              game.script('inventory duffel bag', *bag_listed)
+              bought = bought_crafts(tm)
+              runs = crafts_adding(game, commons, [12, 12])
+              allow(tm).to receive(:repair)
+
+              tm.nezhiri('glop', 15, glop)
+
+              expect(DRC).to have_received(:message).with('15 doses of gill glop owed, 0 on hand: 2 crafts to make.')
+              expect(bought).to eq([2])
+              expect(runs.select { |name, _| name == 'remedy' }.map { |_, args| args[5] }).to eq(%w[50 50])
+              expect(UserVars.taskmaster_remedy_yields).to eq('gill glop' => 12)
+            end
+
+            # The 6 remembered from before the setting plans the first task
+            # at 6 a craft; the crafts stop once the doses are made, and the
+            # 12 they made is remembered for the next.
+            it 'plans the first task after task_remedy_herbs is raised by the yield remembered from before, then remembers 12' do
+              UserVars.taskmaster_remedy_yields = { 'gill glop' => 6 }
+              tm = maker(settings: settings.merge(task_remedy_herbs: { 'mortar' => 50 }), task_product: 'gill glop')
+              game, commons = shop_world(kit)
+              game.script('inventory duffel bag', *bag_listed)
+              bought = bought_crafts(tm)
+              runs = crafts_adding(game, commons, [12, 12])
+              allow(tm).to receive(:repair)
+
+              tm.nezhiri('glop', 15, glop)
+
+              expect(DRC).to have_received(:message).with('15 doses of gill glop owed, 0 on hand: 3 crafts to make (6 doses a craft last time).')
+              expect(bought).to eq([3])
+              expect(remedy_runs(runs)).to eq(2)
+              expect(UserVars.taskmaster_remedy_yields).to eq('gill glop' => 12)
+              expect(tm.remedy_planned_yield('gill glop')).to eq(12)
             end
 
             it 'plans at 6 when nothing usable is remembered: unset, not a Hash, another product, or not a positive whole number' do
@@ -12642,6 +12789,38 @@ RSpec.describe TaskMaster do
             expect(commons.location_of('#6001')).to eq('right')
             expect(DRC).to have_received(:message)
               .with("remedy did not leave any scale moisturizer in your hands (craft 1 of 2); its Remedy: line says why. Your #{mortar} is in your hands, and taskmaster can't carry on what is in it " \
+                    '(the game said "There is nothing in there."). If it holds an unfinished moisturizer, finish it with ;remedy continue na "coal nugget" mortar moisturizer; ' \
+                    'if not, empty it or put it away. Then run ;taskmaster nezhiri finish. Stopping, with the mortar left in hand.')
+          end
+
+          # task_remedy_herbs mortar: 50 with the red flowers carried as
+          # stacks of 46 and 30 (left from crafting outside tasks): 76 pieces
+          # count as three stacks, so none is bought, and remedy, combining
+          # them in turn, is stopped short at 46 by the game's 75-piece limit
+          # (remedy_spec, "a third stack of 30 is too large"). The stop says
+          # to carry the herb as whole 25-piece stacks.
+          it 'says to carry the herb as whole 25-piece stacks when a 50-piece mortar craft stops with stacks of 46 and 30 carried' do
+            tm = maker(settings: settings.merge(task_remedy_herbs: { 'mortar' => 50 }), task_product: 'scale moisturizer')
+            game, commons = shop_world(kit_ids + [['dried red flowers', 'duffel bag'], ['dried red flowers', 'duffel bag']])
+            runs = remedy_does(commons, 'scale moisturizer', 'mortar', [:stopped])
+            game.script('inventory duffel bag', *bag_listed)
+            supplies_on_hand(game)
+            game.script('count my first red flowers', ReplayGame.code('You count out 46 pieces of material there.', from: '6100:4595, count changed'))
+            game.script('count my second red flowers', ReplayGame.code('You count out 30 pieces of material there.', from: '6100:4595, count changed'))
+            game.script('count my third red flowers', ReplayGame.log('6100:8793'))
+            game.script('look in my mortar', ReplayGame.log('6101:5693'))
+
+            expect { tm.nezhiri('moisturizer', 12, moisturizer) }.to raise_error(SystemExit)
+
+            expect(runs.size).to eq(1)
+            expect(runs.first[5]).to eq('50')
+            expect(game.sent.grep(/\Aorder /)).to be_empty
+            expect(DRC).to have_received(:message).with('12 doses of scale moisturizer owed, 0 on hand: 1 craft to make.')
+            expect(DRC).to have_received(:message)
+              .with('remedy did not leave any scale moisturizer in your hands (craft 1 of 1); its Remedy: line says why. ' \
+                    'If it needed 50 pieces: task_remedy_herbs has mortar crafts take one stack of 50, gathered in the order the stacks come, ' \
+                    'and the game combines none past 75, so carry your red flowers as whole 25-piece stacks (put smaller ones away, or combine them into a stack of 50 or more). ' \
+                    "Your #{mortar} is in your hands, and taskmaster can't carry on what is in it " \
                     '(the game said "There is nothing in there."). If it holds an unfinished moisturizer, finish it with ;remedy continue na "coal nugget" mortar moisturizer; ' \
                     'if not, empty it or put it away. Then run ;taskmaster nezhiri finish. Stopping, with the mortar left in hand.')
           end
