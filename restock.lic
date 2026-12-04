@@ -220,6 +220,9 @@ class Restock
   #
   # The NPC can walk off between find finishing and the ORDER. When the
   # ORDER gets no known reply and the NPC is gone, it searches once more.
+  # A new item in hand after an unmatched reply, or before the second
+  # ORDER, counts as the sale, so a late or unfamiliar sale reply is never
+  # bought twice.
   # When the NPC is still there it gives up rather than risk a second
   # purchase.
   #
@@ -228,8 +231,12 @@ class Restock
   # @return [Boolean] true when the NPC sold the item
   def order_from_wandering_npc?(item, town)
     npc = item['wandering_npc']
-    2.times do
+    held_before = DRCI.held_ids
+    2.times do |attempt|
       DRC.wait_for_script_to_complete('find', find_args(town, npc))
+      # A sale whose reply came after the last ORDER timed out: don't buy again.
+      return true if attempt.positive? && new_item_in_hand?(held_before)
+
       unless npc_in_room?(npc)
         DRC.message("***STATUS*** Could not find #{npc} in #{town}; not buying #{item['name']}")
         return false
@@ -244,6 +251,8 @@ class Restock
         DRC.message("***STATUS*** Not enough coin to buy #{item['name']} from #{npc}")
         return false
       end
+      # No known reply: a sale in other wording still hands the item over.
+      return true if new_item_in_hand?(held_before)
       next unless npc_in_room?(npc)
 
       DRC.message("***STATUS*** No reply from #{npc} to the order for #{item['name']}; not buying more")
@@ -251,6 +260,15 @@ class Restock
     end
     DRC.message("***STATUS*** #{npc} kept moving away; not buying #{item['name']}")
     false
+  end
+
+  # Whether a hand holds an item that wasn't there before the first ORDER:
+  # the sign a sale went through even when its reply wasn't matched.
+  #
+  # @param held_before [Array<String>] DRCI.held_ids before the first ORDER
+  # @return [Boolean]
+  def new_item_in_hand?(held_before)
+    (DRCI.held_ids - held_before).any?
   end
 
   # Arguments for find.lic: the town when find knows it, then the NPC.

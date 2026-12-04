@@ -434,6 +434,55 @@ RSpec.describe Restock do
       expect(DRC).to have_received(:bput).once
     end
 
+    # A sale whose reply goes unmatched (late, or in other wording) still
+    # hands the item over; it must not be bought again (OSXLich-Doug's Q1 on
+    # lich-5#2537, same retry as here).
+    context 'when the sale shows up only as a new item in hand' do
+      it 'returns true without a second ORDER when the NPC walks off after an unmatched reply' do
+        held = []
+        allow(DRCI).to receive(:held_ids) { held.dup }
+        allow(DRC).to receive(:bput) do
+          held << '7766554'
+          DRRoom.npcs = []
+          'The theurgist hands you a parchment wolf primer.'
+        end
+        allow(DRC).to receive(:wait_for_script_to_complete) { DRRoom.npcs = [theurgist] }
+
+        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be true
+        expect(DRC).to have_received(:bput).once
+      end
+
+      it 'returns true without a second ORDER when the item arrives during the second search' do
+        held = []
+        finds = 0
+        allow(DRCI).to receive(:held_ids) { held.dup }
+        allow(DRC).to receive(:bput) do
+          DRRoom.npcs = []
+          ''
+        end
+        allow(DRC).to receive(:wait_for_script_to_complete) do
+          finds += 1
+          held << '7766554' if finds == 2
+          DRRoom.npcs = [theurgist]
+        end
+
+        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be true
+        expect(DRC).to have_received(:bput).once
+      end
+
+      it 'does not count an item already in hand before the ORDER' do
+        allow(DRCI).to receive(:held_ids).and_return(['5550001'])
+        allow(DRC).to receive(:bput) do
+          DRRoom.npcs = []
+          ''
+        end
+        allow(DRC).to receive(:wait_for_script_to_complete) { DRRoom.npcs = [theurgist] }
+
+        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
+        expect(DRC).to have_received(:bput).twice
+      end
+    end
+
     it 'gives up after two searches when the NPC keeps walking off' do
       allow(DRC).to receive(:bput) do
         DRRoom.npcs = []
