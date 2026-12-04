@@ -21,6 +21,9 @@ class Register
   # First line of a page read: the deed's "reads:" header, or the blank-page reply.
   PAGE_READ_START = /reads:|Page \d+ is blank/
 
+  # Raw XML lines carrying room or status updates rather than reply text.
+  STATUS_LINE = /\A\s*<(?:pushStream|clearStream|popStream|component|dialogData|compass|streamWindow|indicator|nav)\b/
+
   def initialize
     arg_definitions =
       [
@@ -139,10 +142,20 @@ class Register
   def label_page(keep_mine: false)
     quality, volume, pure, mix, type, steel, hardness, note = nil
     reclaim_line_seen = false
-    read_page.each do |line|
-      # The page's note, signed by its writer, is the line after the reclaim line.
+    raw_lines = read_page
+    # A read cut off before the prompt may have lost the note, so nothing is written.
+    unless raw_lines
+      DRC.message("Couldn't read this page, leaving it as it is.")
+      return false
+    end
+    raw_lines.each do |raw|
+      line = strip_tags(raw)
+      # The page's note, signed by its writer, is the first text line after the
+      # reclaim line. Room and status updates can land in the reply too.
       if reclaim_line_seen
-        note = line.strip unless line.strip.empty?
+        next if raw.match?(STATUS_LINE) || line.strip.empty?
+
+        note ||= line.strip
         next
       end
       case line
@@ -205,22 +218,28 @@ class Register
     true
   end
 
-  # The page read, from its first line up to the prompt, as plain text.
-  # Empty when the read times out.
-  # @return [Array<String>]
+  # The page read as raw XML, from its first line up to (not including) the prompt.
+  # @return [Array<String>, nil] nil unless the whole reply arrived
   def read_page
-    lines = Lich::Util.issue_command('read my register', PAGE_READ_START, include_end: false, timeout: 10) || []
-    lines.map { |line| strip_tags(line) }
+    capture = Lich::Util.capture_command('read my register', PAGE_READ_START, include_end: false, timeout: 10)
+    capture&.complete? ? capture.lines : nil
   end
 
   def strip_tags(line)
     line.gsub(/<[^>]*>/, '').gsub('&gt;', '>').gsub('&lt;', '<').gsub('&quot;', '"').gsub('&apos;', "'").gsub('&amp;', '&')
   end
 
-  # The game signs every note with its writer's name: "5V 99Q --Mahtra". Matches
-  # a bare note, a table row ("... --Mahtra |") and a listing row ("(... --Mahtra)").
-  def signed_by_me?(text)
-    text.to_s.match?(/--#{Regexp.escape(checkname)}\s*[)|]?\s*$/i)
+  # The game signs every note with its writer's name: "5V 99Q --Mahtra".
+  def signed_by_me?(note)
+    note.to_s.match?(/--#{Regexp.escape(checkname)}\s*$/i)
+  end
+
+  # Whether a contents row shows this character's signature in full. The table's
+  # Notes column cuts a long note at its width, leaving one space before the "|",
+  # so "--Sekmeht |" there may be a cut-off "--Sekmehtian"; only a row with room
+  # to spare (two or more spaces) is trusted. Listing rows end "(... --Sekmeht)".
+  def row_signed_by_me?(row)
+    row.to_s.match?(/--#{Regexp.escape(checkname)}(?:\s{2,}\||\))\s*$/i)
   end
 
   # @param mode [Symbol] :all labels pages with no note; :force relabels every page;
@@ -229,8 +248,8 @@ class Register
     # :force and :others start from every page listed in the contents.
     results = search(mode == :all ? '^\s*.*([A-z]+|\|\s+\|)$' : '^\|?\s+\d+')
     # A long note is cut off in the contents column, signature and all, so a row
-    # that doesn't show our signature is checked again on the page itself.
-    results = results.reject { |line| signed_by_me?(line) } if mode == :others
+    # that doesn't show our signature in full is checked again on the page itself.
+    results = results.reject { |line| row_signed_by_me?(line) } if mode == :others
     pages = Array.new
     results.each do |line|
       if line =~ /^\|?\s+(\d+)/

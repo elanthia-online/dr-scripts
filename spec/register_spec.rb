@@ -140,14 +140,27 @@ describe Register do
       expect(run_find_unlabeled(table, :others)).to eq([5])
     end
 
+    # The Notes column is 51 characters wide with one pad space before the "|".
+    it 'rereads a full-width row whose visible signature may be cut off mid-name' do
+      table = ['|    6 | Weap  | a haralun greatsword  | 18V 91Q - 67.00% Haralun, 17.00% Acenite, --Sekmeht |', 'Maximum:  250']
+      expect(table.first[/\| ([^|]*) \|$/, 1].length).to eq(51)
+      expect(run_find_unlabeled(table, :others)).to eq([6])
+    end
+
+    it 'trusts a signature with room to spare in the Notes column' do
+      table = ['|    7 | Metal | an agonite ingot      | 3V 98Q - pure --Sekmeht                            |', 'Maximum:  250']
+      expect(run_find_unlabeled(table, :others)).to be_empty
+    end
+
     it 'leaves keep_mine off for label all and label force' do
       run_find_unlabeled(mixed_table, :force)
       expect(register).to have_received(:label_page).with(keep_mine: false).exactly(4).times
     end
   end
 
-  # Page reads as Lich::Util.issue_command returns them: raw XML from the
-  # "reads:" line up to (not including) the prompt. Text from a live register read.
+  # Page reads as Lich::Util.capture_command returns them: raw XML lines from the
+  # "reads:" line up to (not including) the prompt. page_read is a live page read
+  # from a DR log, line for line, with the property lines trimmed.
   describe '#label_page' do
     before do
       $charname = 'Mahtra'
@@ -163,20 +176,31 @@ describe Register do
         '"The bearer of this deed may tap it while inside of a crafting hall to have it traded for the material indicated."',
         '',
         "A detailed report of the item's properties are listed on the deed:",
+        '<output class="mono"/>',
+        '',
         '   --=== Crafted Item Properties ===--',
+        '',
         '      Quality:       99 (masterfully-crafted)',
+        '',
         '   --=== Leather Properties ===--',
+        '',
         '      Quality:       99 (perfect quality (8/8))',
         '        Yards:       5',
-        '    Workability:      40 (challenging to work with (5/10))',
-        'You think the item is ready for reclaiming in any Society Hall by now.'
+        '   Workability:      40 (challenging to work with (5/10))',
+        '',
+        '<output class=""/>',
+        '',
+        'You think the item is ready for reclaiming in any Society Hall by now.',
+        ''
       ]
-      lines += ['', note] if note
+      lines << note if note
       lines
     end
 
-    def label(lines, **opts)
-      allow(Lich::Util).to receive(:issue_command).and_return(lines)
+    let(:room_players) { "<component id='room players'>Also here: Kurtus.</component>" }
+
+    def label(lines, status: :complete, **opts)
+      allow(Lich::Util).to receive(:capture_command).and_return(Lich::Util::CommandCapture.new(lines: lines, status: status))
       register.label_page(**opts)
     end
 
@@ -187,7 +211,7 @@ describe Register do
 
     it 'reads the page up to the prompt, so the note after the reclaim line is seen' do
       label(page_read)
-      expect(Lich::Util).to have_received(:issue_command).with('read my register', Register::PAGE_READ_START, hash_including(include_end: false))
+      expect(Lich::Util).to have_received(:capture_command).with('read my register', Register::PAGE_READ_START, hash_including(include_end: false))
     end
 
     it 'overwrites a note someone else signed under keep_mine' do
@@ -201,6 +225,21 @@ describe Register do
       expect(DRC).to have_received(:message).with('Keeping your note: 7V 89Q - 67.00% Lumium, 33.00% Tin --Mahtra')
     end
 
+    it 'keeps our own note when a room update with text lands after it in the reply' do
+      expect(label(page_read('5V 99Q --Mahtra') + [room_players, 'Kurtus just arrived.'], keep_mine: true)).to be(false)
+      expect(register).not_to have_received(:fput)
+    end
+
+    it 'keeps our own note when a room update lands between the reclaim line and the note' do
+      expect(label(page_read + [room_players, '5V 99Q --Mahtra'], keep_mine: true)).to be(false)
+      expect(register).not_to have_received(:fput)
+    end
+
+    it 'treats a page with only a room update after the reclaim line as having no note' do
+      expect(label(page_read + [room_players], keep_mine: true)).to be(true)
+      expect(register).to have_received(:fput).with('write 5V 99Q')
+    end
+
     it 'overwrites our own note without keep_mine (label force, label <page>)' do
       expect(label(page_read('5V 99Q --Mahtra'))).to be(true)
       expect(register).to have_received(:fput).with('write 5V 99Q')
@@ -212,10 +251,16 @@ describe Register do
     end
 
     it 'writes nothing when the read timed out before the reclaim line' do
-      expect(label(page_read.first(5))).to be(false)
-      expect(label([])).to be(false)
+      expect(label(page_read.first(5), status: :no_end)).to be(false)
+      expect(label([], status: :no_start)).to be(false)
       expect(register).not_to have_received(:fput)
       expect(DRC).to have_received(:message).with("Couldn't read this page, leaving it as it is.").twice
+    end
+
+    it 'writes nothing when the read timed out after the reclaim line, where the note may be missing' do
+      expect(label(page_read, status: :no_end, keep_mine: true)).to be(false)
+      expect(register).not_to have_received(:fput)
+      expect(DRC).to have_received(:message).with("Couldn't read this page, leaving it as it is.")
     end
   end
 

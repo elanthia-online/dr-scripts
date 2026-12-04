@@ -1919,7 +1919,18 @@ module Harness
     end
 
     module Util
+      # lich-5's Lich::Util::CommandCapture (5.25.1+): the lines of a reply and
+      # whether it arrived whole (:complete) or not (:no_start, :no_end).
+      unless const_defined?(:CommandCapture)
+        CommandCapture = Struct.new(:lines, :status, keyword_init: true) do
+          def complete?
+            status == :complete
+          end
+        end
+      end
+
       def self.issue_command(*_args); []; end
+      def self.capture_command(*_args, **_opts); CommandCapture.new(lines: [], status: :no_start); end
     end
 
     module DragonRealms
