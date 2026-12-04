@@ -108,7 +108,7 @@ RSpec.describe Restock do
         $test_data.consumables = { 'Crossing' => { 'arrow' => make_item('room' => 8263) } }
         instance = Restock.allocate
         allow(instance).to receive(:count_nonstackable_item).and_return(0)
-        allow(instance).to receive(:purchase_item)
+        allow(instance).to receive(:purchase_item).and_return(true)
         allow(instance).to receive(:handle_encumbrance)
         allow(instance).to receive(:stow_item)
         allow(DRCM).to receive(:ensure_copper_on_hand)
@@ -116,7 +116,7 @@ RSpec.describe Restock do
 
         instance.send(:initialize)
 
-        expect(instance).to have_received(:purchase_item).with(hash_including('room' => 8263)).exactly(3).times
+        expect(instance).to have_received(:purchase_item).with(hash_including('room' => 8263), 'Crossing').exactly(3).times
         expect(DRCM).to have_received(:ensure_copper_on_hand).with(anything, $test_settings, 'Crossing')
         expect(DRCM).to have_received(:deposit_coins).with(anything, $test_settings, 'Crossing')
       end
@@ -149,7 +149,7 @@ RSpec.describe Restock do
         allow(DRCI).to receive(:stow_hands)
         allow(DRCM).to receive(:ensure_copper_on_hand)
         allow(DRCM).to receive(:deposit_coins)
-        allow(instance).to receive(:purchase_item)
+        allow(instance).to receive(:purchase_item).and_return(true)
         allow(instance).to receive(:handle_encumbrance)
         allow(instance).to receive(:stow_item)
 
@@ -167,7 +167,7 @@ RSpec.describe Restock do
         allow(DRCI).to receive(:stow_hands)
         allow(DRCM).to receive(:ensure_copper_on_hand)
         allow(DRCM).to receive(:deposit_coins)
-        allow(instance).to receive(:purchase_item)
+        allow(instance).to receive(:purchase_item).and_return(true)
         allow(instance).to receive(:handle_encumbrance)
         allow(instance).to receive(:stow_item)
 
@@ -192,7 +192,7 @@ RSpec.describe Restock do
 
         allow(DRCI).to receive(:stow_hands)
         allow(DRCM).to receive(:deposit_coins)
-        allow(instance).to receive(:purchase_item)
+        allow(instance).to receive(:purchase_item).and_return(true)
         allow(instance).to receive(:handle_encumbrance)
         allow(instance).to receive(:stow_item)
 
@@ -213,7 +213,7 @@ RSpec.describe Restock do
         allow(DRCI).to receive(:stow_hands)
         allow(DRCM).to receive(:ensure_copper_on_hand)
         allow(DRCM).to receive(:deposit_coins)
-        allow(instance).to receive(:purchase_item)
+        allow(instance).to receive(:purchase_item).and_return(true)
         allow(instance).to receive(:handle_encumbrance)
         allow(instance).to receive(:stow_item)
 
@@ -231,13 +231,36 @@ RSpec.describe Restock do
         allow(DRCI).to receive(:stow_hands)
         allow(DRCM).to receive(:ensure_copper_on_hand)
         allow(DRCM).to receive(:deposit_coins)
-        allow(instance).to receive(:purchase_item)
+        allow(instance).to receive(:purchase_item).and_return(true)
         allow(instance).to receive(:handle_encumbrance)
         allow(instance).to receive(:stow_item)
 
         instance.send(:restock_items, [item], 'Crossing')
 
         expect(instance).to have_received(:purchase_item).exactly(3).times
+      end
+    end
+
+    context 'when a purchase fails' do
+      it 'stops buying that item but still buys the next one' do
+        failing = make_item('name' => 'wolf primer', 'quantity' => 3, 'size' => 1)
+        working = make_item('name' => 'arrow', 'quantity' => 2, 'size' => 1)
+        instance = build_instance
+
+        allow(instance).to receive(:count_nonstackable_item).and_return(0)
+        allow(DRCI).to receive(:stow_hands)
+        allow(DRCM).to receive(:ensure_copper_on_hand)
+        allow(DRCM).to receive(:deposit_coins)
+        allow(instance).to receive(:purchase_item) { |item, _town| item['name'] == 'arrow' }
+        allow(instance).to receive(:handle_encumbrance)
+        allow(instance).to receive(:stow_item)
+
+        instance.send(:restock_items, [failing, working], 'Shard')
+
+        expect(instance).to have_received(:purchase_item).with(failing, 'Shard').once
+        expect(instance).to have_received(:purchase_item).with(working, 'Shard').twice
+        expect(instance).to have_received(:stow_item).twice
+        expect(DRCM).to have_received(:deposit_coins)
       end
     end
 
@@ -271,7 +294,7 @@ RSpec.describe Restock do
       allow(DRCT).to receive(:walk_to)
       allow(DRCT).to receive(:buy_item)
 
-      instance.send(:purchase_item, item)
+      expect(instance.send(:purchase_item, item, 'Crossing')).to be true
 
       expect(DRCT).to have_received(:walk_to).with(5678)
       expect(DRCT).not_to have_received(:buy_item)
@@ -284,10 +307,121 @@ RSpec.describe Restock do
       allow(DRCT).to receive(:buy_item)
       allow(DRCT).to receive(:walk_to)
 
-      instance.send(:purchase_item, item)
+      expect(instance.send(:purchase_item, item, 'Crossing')).to be true
 
       expect(DRCT).to have_received(:buy_item).with(5678, 'arrow')
       expect(DRCT).not_to have_received(:walk_to)
+    end
+  end
+
+  # ===========================================================================
+  # #order_from_wandering_npc? -- find the NPC, then ORDER from it
+  # Replies from Emeshest's 2026-12-04 log (theurgist, Shard):
+  #   "You decide to purchase the primer and pay the black-robed theurgist 250 Dokoras."
+  #   "You realize you don't have that much."
+  # ===========================================================================
+  describe '#order_from_wandering_npc?' do
+    let(:item) do
+      make_item('name' => 'wolf primer', 'wandering_npc' => 'theurgist', 'order_number' => 103, 'size' => 1, 'price' => 250)
+    end
+    let(:instance) { build_instance }
+    let(:theurgist) { 'pale black-robed theurgist' }
+
+    before do
+      DRRoom.npcs = [theurgist]
+      allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(DRC).to receive(:message)
+    end
+
+    after { DRRoom.npcs = [] }
+
+    it 'is the purchase flow purchase_item uses for a wandering_npc item' do
+      allow(instance).to receive(:order_from_wandering_npc?).and_return(false)
+      allow(DRCT).to receive(:buy_item)
+
+      expect(instance.send(:purchase_item, item, 'Shard')).to be false
+      expect(instance).to have_received(:order_from_wandering_npc?).with(item, 'Shard')
+      expect(DRCT).not_to have_received(:buy_item)
+    end
+
+    it 'runs find with the town and NPC, then orders the menu number' do
+      allow(DRC).to receive(:bput)
+        .and_return('You decide to purchase the primer and pay the black-robed theurgist 250 Dokoras.')
+
+      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be true
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('find', %w[shard theurgist])
+      expect(DRC).to have_received(:bput).with('order 103 from theurgist', anything, anything)
+    end
+
+    it 'passes "boar" for Boar Clan, the form find accepts' do
+      allow(DRC).to receive(:bput).and_return('You decide to purchase the primer')
+
+      instance.send(:order_from_wandering_npc?, item, 'Boar Clan')
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('find', %w[boar theurgist])
+    end
+
+    it 'leaves the town out for a town find does not know' do
+      allow(DRC).to receive(:bput).and_return('You decide to purchase the primer')
+
+      instance.send(:order_from_wandering_npc?, item, 'Hibarnhvidar')
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('find', ['theurgist'])
+    end
+
+    it 'does not order when find did not put the NPC in the room' do
+      DRRoom.npcs = ['Sentinel Janeros']
+      allow(DRC).to receive(:bput)
+
+      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
+      expect(DRC).not_to have_received(:bput)
+    end
+
+    it 'does not match a longer word that contains the NPC noun' do
+      DRRoom.npcs = ['theurgists']
+      allow(DRC).to receive(:bput)
+
+      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
+      expect(DRC).not_to have_received(:bput)
+    end
+
+    it 'returns false without retrying when short of coin' do
+      allow(DRC).to receive(:bput).and_return("You realize you don't have that much.")
+
+      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
+      expect(DRC).to have_received(:bput).once
+    end
+
+    it 'searches again when the order times out because the NPC walked off' do
+      replies = ['', 'You decide to purchase the primer']
+      allow(DRC).to receive(:bput) do
+        reply = replies.shift
+        DRRoom.npcs = [] if reply.empty? # walked away mid-order
+        reply
+      end
+      allow(DRC).to receive(:wait_for_script_to_complete) { DRRoom.npcs = [theurgist] }
+
+      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be true
+      expect(DRC).to have_received(:wait_for_script_to_complete).twice
+      expect(DRC).to have_received(:bput).twice
+    end
+
+    it 'does not order again when the order times out with the NPC still present' do
+      allow(DRC).to receive(:bput).and_return('')
+
+      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
+      expect(DRC).to have_received(:bput).once
+    end
+
+    it 'gives up after two searches when the NPC keeps walking off' do
+      allow(DRC).to receive(:bput) do
+        DRRoom.npcs = []
+        ''
+      end
+      allow(DRC).to receive(:wait_for_script_to_complete) { DRRoom.npcs = [theurgist] }
+
+      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
+      expect(DRC).to have_received(:bput).twice
     end
   end
 
@@ -587,6 +721,26 @@ RSpec.describe Restock do
       it "returns false when '#{field}' is missing" do
         item = make_item
         item.delete(field)
+        instance = build_instance
+        expect(instance.send(:valid_item_data?, item)).to be false
+      end
+    end
+
+    context 'with a wandering_npc' do
+      def wandering_item
+        item = make_item('wandering_npc' => 'theurgist', 'order_number' => 103)
+        item.delete('room')
+        item
+      end
+
+      it 'returns true without a room' do
+        instance = build_instance
+        expect(instance.send(:valid_item_data?, wandering_item)).to be true
+      end
+
+      it 'returns false without an order_number' do
+        item = wandering_item
+        item.delete('order_number')
         instance = build_instance
         expect(instance.send(:valid_item_data?, item)).to be false
       end
