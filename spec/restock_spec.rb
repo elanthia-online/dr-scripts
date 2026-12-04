@@ -413,77 +413,19 @@ RSpec.describe Restock do
       expect(DRC).to have_received(:bput).once
     end
 
-    it 'searches again when the order times out because the NPC walked off' do
-      replies = ['', 'You decide to purchase the primer']
-      allow(DRC).to receive(:bput) do
-        reply = replies.shift
-        DRRoom.npcs = [] if reply.empty? # walked away mid-order
-        reply
-      end
-      allow(DRC).to receive(:wait_for_script_to_complete) { DRRoom.npcs = [theurgist] }
+    # One ORDER per item purchase: any reply the patterns don't settle stops
+    # buying, never a second ORDER and never inferred from the hands
+    # (OSXLich-Doug on lich-5#2537: Q1 on the retry, F4 on hand inference).
+    context 'when the outcome is unknown' do
+      it 'stops after one ORDER when it times out with the NPC still present' do
+        allow(DRC).to receive(:bput).and_return('')
 
-      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be true
-      expect(DRC).to have_received(:wait_for_script_to_complete).twice
-      expect(DRC).to have_received(:bput).twice
-    end
-
-    it 'does not order again when the order times out with the NPC still present' do
-      allow(DRC).to receive(:bput).and_return('')
-
-      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
-      expect(DRC).to have_received(:bput).once
-    end
-
-    # A sale whose reply goes unmatched (late, or in other wording) still
-    # hands the item over; it must not be bought again (OSXLich-Doug's Q1 on
-    # lich-5#2537, same retry as here).
-    context 'when the sale shows up only as a new item in hand' do
-      it 'returns true without a second ORDER when the NPC walks off after an unmatched reply' do
-        held = []
-        allow(DRCI).to receive(:held_ids) { held.dup }
-        allow(DRC).to receive(:bput) do
-          held << '7766554'
-          DRRoom.npcs = []
-          'The theurgist hands you a parchment wolf primer.'
-        end
-        allow(DRC).to receive(:wait_for_script_to_complete) { DRRoom.npcs = [theurgist] }
-
-        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be true
+        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
         expect(DRC).to have_received(:bput).once
+        expect(DRC).to have_received(:message).with(/No known reply from theurgist/)
       end
 
-      it 'returns true, not "No reply", when an unmatched reply hands the item over and the NPC stays' do
-        held = []
-        allow(DRCI).to receive(:held_ids) { held.dup }
-        allow(DRC).to receive(:bput) do
-          held << '7766554'
-          'The theurgist hands you a parchment wolf primer.'
-        end
-
-        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be true
-        expect(DRC).not_to have_received(:message).with(/No reply/)
-      end
-
-      it 'returns true without a second ORDER when the item arrives during the second search' do
-        held = []
-        finds = 0
-        allow(DRCI).to receive(:held_ids) { held.dup }
-        allow(DRC).to receive(:bput) do
-          DRRoom.npcs = []
-          ''
-        end
-        allow(DRC).to receive(:wait_for_script_to_complete) do
-          finds += 1
-          held << '7766554' if finds == 2
-          DRRoom.npcs = [theurgist]
-        end
-
-        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be true
-        expect(DRC).to have_received(:bput).once
-      end
-
-      it 'does not count an item already in hand before the ORDER' do
-        allow(DRCI).to receive(:held_ids).and_return(['5550001'])
+      it 'stops after one ORDER and one search when the NPC walked off during the order' do
         allow(DRC).to receive(:bput) do
           DRRoom.npcs = []
           ''
@@ -491,19 +433,21 @@ RSpec.describe Restock do
         allow(DRC).to receive(:wait_for_script_to_complete) { DRRoom.npcs = [theurgist] }
 
         expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
-        expect(DRC).to have_received(:bput).twice
+        expect(DRC).to have_received(:wait_for_script_to_complete).once
+        expect(DRC).to have_received(:bput).once
       end
-    end
 
-    it 'gives up after two searches when the NPC keeps walking off' do
-      allow(DRC).to receive(:bput) do
-        DRRoom.npcs = []
-        ''
+      it 'returns false for an unmatched reply even when an item is now in hand' do
+        held = []
+        allow(DRCI).to receive(:held_ids) { held.dup }
+        allow(DRC).to receive(:bput) do
+          held << '4400001' # an unrelated GET, or a sale in wording we don't know
+          'Sorry, you may only type ahead 1 command.'
+        end
+
+        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
+        expect(DRC).to have_received(:bput).once
       end
-      allow(DRC).to receive(:wait_for_script_to_complete) { DRRoom.npcs = [theurgist] }
-
-      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
-      expect(DRC).to have_received(:bput).twice
     end
   end
 
