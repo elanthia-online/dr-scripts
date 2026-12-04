@@ -33,6 +33,9 @@
                                               offcut goes into a later crucible. 210 deeds are left alone;
                                               alloy deeds are skipped (add alloys to include); add dry to
                                               see the volumes
+    ;smelt-deeds <material> pack refine       first refine (;smelt refine, one flux use a pass) every
+                                              piece below quality 99, then pack; a piece at 99 is never
+                                              refined. Refining loses some volume (8% from Q86 to Q99)
 
   e.g. ;smelt-deeds damite from=123456789 to=987654321
 
@@ -125,6 +128,7 @@ class SmeltDeeds
     roll
     pack
     alloys
+    refine
   ].freeze
 
   TAP_IN_HAND = /^You pick up/
@@ -144,6 +148,10 @@ class SmeltDeeds
   # register notes capitalised, so both count.
   ALLOY_SHARE = /\d+(?:\.\d+)?% [a-z]/i
   PURE_INGOT = /certified pure/i
+  # Refining stops here: a piece at this quality is never refined (it would only
+  # lose volume).
+  TOP_QUALITY = 99
+  FLUX_ORDER = 9 # borax flux at the crafting town's finisher-room
 
   PUT_FULL = /at once would be dangerous/
   PUT_FAILS = [/What were you referring to/, /I could not find/, /too heavy/, /any more room/, /can't fit/,
@@ -422,6 +430,27 @@ class SmeltDeeds
     alloy?(text) || (ingot && !text.to_s.match?(PURE_INGOT))
   end
 
+  # The quality printed on a deed ("Quality:       86 (...)"), or nil.
+  # @param text [String]
+  # @return [Integer, nil]
+  def self.deed_quality(text)
+    text.to_s[/\bQuality:\s*(\d+)/, 1]&.to_i
+  end
+
+  # The pieces to refine, in crucibles: those below TOP_QUALITY (or of unknown
+  # quality), grouped first-fit decreasing at most 210 volumes and 21 pieces a
+  # crucible. A piece at TOP_QUALITY is never refined.
+  # @param pieces [Array<Hash>] :vol and :quality
+  # @return [Array<Array<Hash>>]
+  def self.refine_plan(pieces)
+    bins = []
+    pieces.reject { |p| p[:quality].to_i >= TOP_QUALITY && p[:quality] }.sort_by { |p| -p[:vol] }.each do |p|
+      bin = bins.find { |b| b.sum { |x| x[:vol] } + p[:vol] <= MAX_INGOT_VOLUME && b.size < MAX_CRUCIBLE_PIECES - 1 }
+      bin ? bin << p : bins << [p]
+    end
+    bins
+  end
+
   # @param reply [String] COUNT reply
   # @return [Integer, nil] the volume it names
   def self.count_volume(reply)
@@ -525,6 +554,7 @@ class SmeltDeeds
   def check_args
     material = @args[:material]
     @args[:error] ||= "Could not read #{material}" if material&.include?(' ') && !metals.include?(material)
+    @args[:error] ||= 'refine works only with pack (;smelt-deeds <material> pack refine)' if @args[:refine] && !@args[:pack]
     return unless @args[:error]
 
     echo self.class.usage
@@ -701,6 +731,17 @@ class SmeltDeeds
          "#{@counts[:deeded]} ingot deed(s) made"
   end
 
+  # Refining can leave a lone piece: a loose ingot. It is deeded here, or it
+  # would be left undeeded when the run ends. A lone deed is left as it is.
+  # @param lone [Hash, nil] the only pile piece
+  # @return [void]
+  def deed_lone_piece(lone)
+    return if lone.nil? || lone[:deed]
+
+    deed_carry(lone[:id], lone[:vol])
+    put_away_packet
+  end
+
   # Deeds the carried ingot (gets it back into an empty hand first; the packet
   # is put away so the ingot is the only thing held, as deed_ingot needs).
   # @return [void]
@@ -730,12 +771,25 @@ class SmeltDeeds
     check_tools unless @args[:dry]
     free_hand_for_reading
     pieces = pack_pieces(deeds)
+    if @args[:refine]
+      plan = self.class.refine_plan(pieces)
+      echo "refine: #{plan.size} crucible(s): " + plan.map { |g| g.map { |p| "#{p[:vol]}V Q#{p[:quality]}" }.join(' + ') }.join(' | ')
+      skipped = pieces.select { |p| p[:quality].to_i >= TOP_QUALITY }
+      echo "refine: left as they are (Q#{TOP_QUALITY}): #{skipped.map { |p| "#{p[:vol]}V" }.join(', ')}" unless skipped.empty?
+      return echo('pack refine: dry, nothing smelted.') if @args[:dry]
+
+      refine_groups(plan, pieces, settings)
+    end
     full, pile = pieces.partition { |p| p[:vol] >= MAX_INGOT_VOLUME }
     total = pile.sum { |p| p[:vol] }
     echo "pack: #{pieces.size} deed(s), #{full.size} already full; #{total} volumes -> " \
          "#{total / MAX_INGOT_VOLUME} x 210 + #{total % MAX_INGOT_VOLUME}"
     return echo('pack: dry, nothing smelted.') if @args[:dry]
-    return echo('pack: nothing to do.') if pile.size <= 1
+
+    if pile.size <= 1
+      deed_lone_piece(pile.first)
+      return echo('pack: nothing to do.')
+    end
 
     Flags.add(PACKET_FLAG, PACKET_OUT)
     before_dying { Flags.delete(PACKET_FLAG) }
@@ -773,10 +827,72 @@ class SmeltDeeds
          "#{@counts[:deeded]} ingot deed(s) made"
   end
 
-  # Reads each deed's volume, and skips alloy deeds (unless alloys): metal
-  # shares in the text, or an ingot deed that is not "certified pure". A deed
-  # with no volume (READ got no answer) stops the run before the purity check.
-  # @return [Array<Hash>] :deed, :vol, :cuttable (an ingot)
+  # Refines each planned crucible (;smelt refine) and puts its ingot back among
+  # the pieces in place of the group, with its counted volume and TOP_QUALITY.
+  # @param plan [Array<Array<Hash>>] refine_plan
+  # @param pieces [Array<Hash>] pack_pieces; changed in place
+  # @param settings [OpenStruct]
+  # @return [void]
+  def refine_groups(plan, pieces, settings)
+    town = self.class.crafting_town(settings)
+    # All the flux first, before any refined ingot is kept loose.
+    ensure_flux(town, settings, plan.size)
+    plan.each do |group|
+      crucible = reach_crucible(town)
+      finish('No crucible here (no room object and none in the room description). Stopping.') unless crucible
+      # pack needs the cutter afterwards: stop before refining anything.
+      finish('pack needs the ingot cutter of a private forge, and there is none here. Stopping.') unless cutter_here?
+      group.each_with_index do |piece, n|
+        put_away_packet
+        in_hand = pack_to_hand(piece, full_ok: true)
+        finish("##{in_hand} did not go in the crucible. Stopping.") unless put_in_crucible(in_hand, crucible, n)
+      end
+      ingot = smelt_crucible(refine: true)
+      vol = count_ingot(ingot.id) || finish("Could not COUNT the refined ingot ##{ingot.id}. Stopping.")
+      echo "Refined #{group.map { |p| p[:vol] }.join(' + ')} = #{group.sum { |p| p[:vol] }} volumes into ##{ingot.id}: #{vol} volumes."
+      finish("Could not stow the refined #{vol}-volume ingot ##{ingot.id}. Stopping.") unless DRCI.stow_item?("##{ingot.id}")
+      @loose[ingot.id.to_s] = vol
+      group.each { |p| pieces.delete(p) }
+      pieces << { id: ingot.id.to_s, vol: vol, cuttable: true, quality: TOP_QUALITY }
+    end
+  end
+
+  # Makes sure a flux with enough uses is carried; buys one at the crafting
+  # town's finisher-room (order FLUX_ORDER) otherwise. ;smelt refine stops with
+  # "Missing Flux" and the crucible unsmelted when there is none.
+  # @param town [String] the crafting town
+  # @param settings [OpenStruct]
+  # @param need [Integer] flux uses needed (one a refine pass)
+  # @return [void]
+  def ensure_flux(town, settings, need = 1)
+    uses = flux_uses(settings)
+    return if uses >= need
+
+    room = get_data('crafting')['blacksmithing'][town]&.[]('finisher-room') || finish("No flux and no finisher-room known for #{town}. Stopping.")
+    echo "Flux has #{uses} use(s) for #{need} refine(s); ordering borax flux."
+    DRCT.order_item(room, FLUX_ORDER)
+    flux = held_items.find { |h| h.noun.to_s == 'flux' } || finish('Could not order flux (no coins or shop unreachable). Stopping.')
+    DRCC.stow_crafting_item(flux.name, settings.crafting_container, settings.forging_belt) || DRCI.stow_item?("##{flux.id}")
+  end
+
+  # @param settings [OpenStruct]
+  # @return [Integer] the uses COUNT reports for the carried flux (0 for none)
+  def flux_uses(settings)
+    # skip_exit: with no flux, DRCC says so and returns false instead of
+    # stopping the script, and the caller orders some.
+    return 0 unless DRCC.get_crafting_item('flux', settings.crafting_container, settings.crafting_items_in_container, settings.forging_belt, true)
+
+    uses = DRC.bput('count my flux', /(\d+) uses?/, /^What were you/, /^I could not/)[/(\d+) uses?/, 1].to_i
+    DRCC.stow_crafting_item('flux', settings.crafting_container, settings.forging_belt)
+    uses
+  end
+
+  # Reads each deed's volume and quality, and skips alloy deeds (unless
+  # alloys): metal shares in the text, or an ingot deed that is not "certified
+  # pure".
+  # A deed with no volume (READ got no answer) stops the run before the
+  # purity check.
+  # @return [Array<Hash>] :deed, :vol, :cuttable (an ingot), :quality
   def pack_pieces(deeds)
     read_deeds(deeds).filter_map do |deed, text|
       inside = self.class.deeded_item(deed, @items)
@@ -788,7 +904,7 @@ class SmeltDeeds
         echo "#{deed.name} (##{deed.id}) is an alloy or not certified pure; skipped (add alloys to include alloys)."
         next
       end
-      { deed: deed, vol: vol, cuttable: cuttable }
+      { deed: deed, vol: vol, cuttable: cuttable, quality: self.class.deed_quality(text) }
     end
   end
 
@@ -828,8 +944,9 @@ class SmeltDeeds
   # Brings a pile piece into a hand: taps its deed (tap_waiting), or gets the
   # loose ingot.
   # @return [String] id of the piece in hand
-  def pack_to_hand(piece)
-    return tap_waiting(piece[:deed]) if piece[:deed]
+  # @param full_ok [Boolean] tap a full (210) ingot deed too (refining one)
+  def pack_to_hand(piece, full_ok: false)
+    return tap_waiting(piece[:deed], full_ok: full_ok) if piece[:deed]
 
     finish("Could not get ##{piece[:id]}. Stopping.") unless DRCI.get_item?("##{piece[:id]}")
     @loose.delete(piece[:id].to_s)
@@ -920,14 +1037,16 @@ class SmeltDeeds
   end
 
   # Smelts what is in the crucible (;smelt needs empty hands, so the packet is
-  # put away first). The ids of what went in are forgotten only once the new
-  # ingot is in hand: ;smelt can return early ("Pour what", "You can only mix a
-  # crucible") with the metal still in the crucible, and finish then names it.
+  # put away first); with refine, ;smelt refine pours flux in first. The ids of
+  # what went in are forgotten only once the new ingot is in hand: ;smelt can
+  # return early ("Pour what", "You can only mix a crucible", "Missing Flux")
+  # with the metal still in the crucible, and finish then names it.
+  # @param refine [Boolean]
   # @return [Object] the ingot in hand
-  def smelt_crucible
+  def smelt_crucible(refine: false)
     put_away_packet
     ensure_phk
-    DRC.wait_for_script_to_complete('smelt')
+    refine ? DRC.wait_for_script_to_complete('smelt', ['refine']) : DRC.wait_for_script_to_complete('smelt')
     ingot = wait_for_held(noun: 'ingot')
     finish('No ingot in hand after smelting. Stopping.') unless ingot
     @in_crucible.clear
@@ -1052,17 +1171,22 @@ class SmeltDeeds
 
   # Gets and taps a deed.
   # @param deed [Object] feed deed
+  # @param full_ok [Boolean] tap a full (210) ingot deed too
   # @return [String, nil] id of the material in hand, nil when the deed was skipped
-  def tap_deed(deed)
+  def tap_deed(deed, full_ok: false)
     get_deed(deed)
-    tap_held(deed)
+    tap_held(deed, full_ok: full_ok)
   end
 
-  # Taps a deed already in hand (see tap_deed).
+  # Taps a deed already in hand (see tap_deed). A full (210) ingot deed is
+  # skipped (nothing to gain from smelting it) unless full_ok: refining one is
+  # the point of pack refine.
+  # @param deed [Object] feed deed
+  # @param full_ok [Boolean] tap a full (210) ingot deed too
   # @return [String, nil] id of the material in hand, nil when the deed was skipped
-  def tap_held(deed)
+  def tap_held(deed, full_ok: false)
     inside = self.class.deeded_item(deed, @items)
-    return nil if inside&.noun.to_s == 'ingot' && full_ingot?(deed)
+    return nil if !full_ok && inside&.noun.to_s == 'ingot' && full_ingot?(deed)
 
     loot_before = Array(GameObj.loot).map { |o| o.id.to_s }
     reply = DRC.bput("tap ##{deed.id}", *TAP_REPLIES)
@@ -1133,13 +1257,14 @@ class SmeltDeeds
   # tapped yet (a merge or pack crucible already holds pieces, so skipping it
   # would leave them there).
   # @param deed [Object] feed deed
+  # @param full_ok [Boolean] tap a full (210) ingot deed too
   # @return [String] id of the material in hand
-  def tap_waiting(deed)
+  def tap_waiting(deed, full_ok: false)
     # 21 taps with 20 waits of 30 s between them: the last tap comes at the
     # 10-minute mark, not before the last wait.
     21.times do |i|
       too_new = @counts[:too_new]
-      got = tap_deed(deed)
+      got = tap_deed(deed, full_ok: full_ok)
       return got if got
       finish("Could not tap #{deed.name} (##{deed.id}). Stopping.") if @counts[:too_new] == too_new
       break if i == 20

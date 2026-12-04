@@ -84,6 +84,15 @@ RSpec.describe SmeltDeeds do
       smelter = SmeltDeeds.new(%w[yellow gold])
       expect { smelter.send(:check_args) }.not_to raise_error
     end
+
+    it 'stops on refine without pack instead of smelting the plain way' do
+      run_with(%w[damite refine])
+      expect(displayed_messages).to include('refine works only with pack (;smelt-deeds <material> pack refine). Stopping.')
+    end
+
+    it 'takes refine with pack' do
+      expect { SmeltDeeds.new(%w[damite pack refine]).send(:check_args) }.not_to raise_error
+    end
   end
 
   describe '.names_material?' do
@@ -648,14 +657,14 @@ RSpec.describe SmeltDeeds do
         'This ingot is certified pure by the MAMAS Company.'
     end
 
-    it 'skips a deed whose text shows metal shares in lower case' do
+    it 'skips a deed whose text shows metal shares in lower case, and reads quality' do
       smelter = SmeltDeeds.new(%w[platinum pack])
       deeds = [OpenStruct.new(id: '1', name: 'a ingot platinum deed'), OpenStruct.new(id: '2', name: 'a ingot platinum deed')]
       texts = { '1' => alloy_deed, '2' => pure_deed }
       smelter.instance_variable_set(:@items, [])
       allow(smelter).to receive(:read_deeds).and_return(deeds.map { |d| [d, texts[d.id]] })
       allow(SmeltDeeds).to receive(:ingot_deed?).and_return(true)
-      expect(smelter.send(:pack_pieces, deeds).map { |p| p[:vol] }).to eq([26])
+      expect(smelter.send(:pack_pieces, deeds).map { |p| [p[:vol], p[:quality]] }).to eq([[26, 90]])
       expect(displayed_messages).to include(a_string_starting_with('a ingot platinum deed (#1) is an alloy or not certified pure'))
     end
 
@@ -681,6 +690,208 @@ RSpec.describe SmeltDeeds do
       allow(smelter).to receive(:read_deeds).and_return([[deed, alloy_deed]])
       allow(SmeltDeeds).to receive(:ingot_deed?).and_return(true)
       expect(smelter.send(:pack_pieces, [deed]).map { |p| p[:vol] }).to eq([44])
+    end
+  end
+
+  describe '.deed_quality' do
+    it 'reads the quality printed on a deed' do
+      # DR-Saelia/2026/12/2026-12-02_11-46-41.xml:37338-37345, as read_deed joins it.
+      expect(SmeltDeeds.deed_quality('--=== Crafted Item Properties ===-- | Quality:       90 (of exceptional quality) | ' \
+                                     '--=== Metallurgical Properties ===-- | Quality:       90 (somewhat pure) | Volume:       26')).to eq(90)
+      expect(SmeltDeeds.deed_quality('nothing')).to be_nil
+    end
+  end
+
+  describe '.refine_plan' do
+    it 'never puts a piece at quality 99 in a refine crucible' do
+      pieces = [{ vol: 210, quality: 87 }, { vol: 88, quality: 99 }, { vol: 129, quality: 90 }]
+      plan = SmeltDeeds.refine_plan(pieces)
+      expect(plan.flatten.map { |p| p[:quality] }).not_to include(99)
+      expect(plan.flatten.size).to eq(2)
+    end
+
+    it 'groups below-99 pieces into crucibles of at most 210 volumes, largest first' do
+      pieces = [100, 96, 200, 129, 210].map { |v| { vol: v, quality: 88 } }
+      plan = SmeltDeeds.refine_plan(pieces)
+      expect(plan.map { |g| g.sum { |p| p[:vol] } }).to all(be <= 210)
+      expect(plan.map { |g| g.map { |p| p[:vol] } }).to eq([[210], [200], [129], [100, 96]])
+    end
+
+    it 'keeps a crucible under 22 pieces, and refines a piece of unknown quality' do
+      plan = SmeltDeeds.refine_plan(Array.new(30) { { vol: 1, quality: 50 } })
+      expect(plan.map(&:size)).to eq([21, 9])
+      expect(SmeltDeeds.refine_plan([{ vol: 5, quality: nil }]).size).to eq(1)
+    end
+  end
+
+  describe '#refine_groups' do
+    let(:smelter) { SmeltDeeds.new(%w[platinum pack refine]) }
+    let(:settings) { OpenStruct.new(crafting_container: 'duffel bag') }
+
+    before { smelter.instance_variable_set(:@loose, {}) }
+
+    it 'refines each group into one ingot that takes the group\'s place, with its counted volume and quality 99' do
+      pieces = [{ deed: :a, vol: 100, quality: 89 }, { deed: :b, vol: 96, quality: 86 }, { deed: :c, vol: 88, quality: 99 }]
+      plan = SmeltDeeds.refine_plan(pieces)
+      ingot = obj.new(id: '900', noun: 'ingot', name: 'platinum ingot')
+      allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, pack_to_hand: '5', put_in_crucible: true, held_items: [ingot])
+      %i[ensure_flux put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
+      expect(DRC).to receive(:wait_for_script_to_complete).with('smelt', ['refine']).once
+      allow(smelter).to receive(:count_ingot).with('900').and_return(181)
+      expect(DRCI).to receive(:stow_item?).with('#900').and_return(true)
+      expect(smelter).not_to receive(:deed_ingot)
+      smelter.send(:refine_groups, plan, pieces, settings)
+      expect(pieces.map { |p| [p[:vol], p[:quality]] }).to contain_exactly([88, 99], [181, 99])
+      expect(pieces.find { |p| p[:vol] == 181 }[:id]).to eq('900')
+      expect(smelter.instance_variable_get(:@loose)).to eq('900' => 181)
+      expect(smelter).to have_received(:ensure_flux).with(anything, settings, 1).once
+    end
+
+    it 'stops when the refined ingot cannot be stowed' do
+      pieces = [{ deed: :a, vol: 100, quality: 89 }]
+      ingot = obj.new(id: '900', noun: 'ingot', name: 'platinum ingot')
+      allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, pack_to_hand: '5', put_in_crucible: true, held_items: [ingot], count_ingot: 92)
+      %i[ensure_flux put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
+      allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(DRCI).to receive(:stow_item?).and_return(false)
+      expect { smelter.send(:refine_groups, SmeltDeeds.refine_plan(pieces), pieces, settings) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include(a_string_starting_with('Could not stow the refined 92-volume ingot #900'))
+    end
+  end
+
+  describe 'pack refine without the ingot cutter' do
+    it 'stops before refining anything' do
+      smelter = SmeltDeeds.new(%w[platinum pack refine])
+      pieces = [{ deed: :a, vol: 100, quality: 89 }]
+      allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: false)
+      allow(smelter).to receive(:ensure_flux)
+      expect(smelter).not_to receive(:pack_to_hand)
+      expect(DRC).not_to receive(:wait_for_script_to_complete)
+      expect { smelter.send(:refine_groups, SmeltDeeds.refine_plan(pieces), pieces, OpenStruct.new) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include(a_string_starting_with('pack needs the ingot cutter'))
+    end
+  end
+
+  describe 'pack refine dry' do
+    it 'shows the refine crucibles and stops before tapping or refining anything' do
+      smelter = SmeltDeeds.new(%w[platinum pack refine dry])
+      pieces = [{ deed: :a, vol: 210, quality: 87 }, { deed: :b, vol: 88, quality: 99 }]
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new, pack_pieces: pieces)
+      allow(smelter).to receive(:check_tools)
+      allow(DRCI).to receive(:stow_hands).and_return(true)
+      expect(smelter).not_to receive(:refine_groups)
+      expect(smelter).not_to receive(:pack_to_hand)
+      smelter.send(:smelt_pack, [])
+      expect(displayed_messages).to include(a_string_matching(/refine: 1 crucible\(s\): 210V Q87/))
+      expect(displayed_messages).to include(a_string_matching(/left as they are \(Q99\): 88V/))
+    end
+  end
+
+  describe 'pack refine with a single piece' do
+    let(:smelter) { SmeltDeeds.new(%w[bronze pack refine]) }
+
+    before do
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new,
+                                         pack_pieces: [{ deed: :a, vol: 50, quality: 70, cuttable: true }])
+      allow(smelter).to receive(:check_tools)
+      allow(smelter).to receive(:put_away_packet)
+      allow(DRCI).to receive(:stow_hands).and_return(true)
+    end
+
+    it 'deeds the refined ingot instead of leaving it undeeded' do
+      refined = { id: '777', vol: 40, cuttable: true, quality: 99 }
+      allow(smelter).to receive(:refine_groups) { |_plan, pieces, _s| pieces.replace([refined]) }
+      expect(smelter).to receive(:deed_carry).with('777', 40)
+      smelter.send(:smelt_pack, [])
+    end
+
+    it 'leaves a lone piece that is still a deed alone' do
+      allow(smelter).to receive(:refine_groups)
+      allow(SmeltDeeds).to receive(:refine_plan).and_return([])
+      expect(smelter).not_to receive(:deed_carry)
+      smelter.send(:smelt_pack, [])
+    end
+  end
+
+  describe 'tapping a full ingot deed' do
+    let(:smelter) { SmeltDeeds.new(%w[platinum pack refine]) }
+    let(:deed) { item.new(id: '77', noun: 'deed', name: 'a ingot platinum deed', relation: 'in', parent_id: 'pack') }
+
+    before do
+      ingot_inside = item.new(id: '78', noun: 'ingot', name: 'platinum ingot', parent_id: '77')
+      smelter.instance_variable_set(:@items, [ingot_inside])
+      smelter.instance_variable_set(:@by_id, {})
+      smelter.instance_variable_set(:@loose, {})
+    end
+
+    it 'skips a full 210 ingot deed in a merge or plain pack' do
+      allow(smelter).to receive(:full_ingot?).and_return(true)
+      expect(DRC).not_to receive(:bput)
+      expect(smelter.send(:tap_held, deed)).to be_nil
+    end
+
+    it 'taps it when refining (full_ok), never asking whether it is full' do
+      expect(smelter).not_to receive(:full_ingot?)
+      allow(DRC).to receive(:bput).with('tap #77', any_args).and_return('You pick up the ingot.')
+      allow(smelter).to receive(:wait_for_held).and_return(obj.new(id: '88', noun: 'ingot', name: 'platinum ingot'))
+      expect(smelter.send(:tap_held, deed, full_ok: true)).to eq('88')
+    end
+
+    it 'passes full_ok from pack_to_hand down to the tap' do
+      allow(smelter).to receive(:get_deed)
+      expect(smelter).to receive(:tap_held).with(deed, full_ok: true).and_return('88')
+      expect(smelter.send(:pack_to_hand, { deed: deed, vol: 210 }, full_ok: true)).to eq('88')
+    end
+
+    it 'refine_groups taps with full_ok' do
+      ingot = obj.new(id: '900', noun: 'ingot', name: 'platinum ingot')
+      pieces = [{ deed: deed, vol: 210, quality: 87 }]
+      allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, put_in_crucible: true, held_items: [ingot], count_ingot: 193)
+      %i[ensure_flux put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
+      allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(DRCI).to receive(:stow_item?).and_return(true)
+      expect(smelter).to receive(:pack_to_hand).with(pieces.first, full_ok: true).and_return('5')
+      smelter.send(:refine_groups, SmeltDeeds.refine_plan(pieces), pieces, OpenStruct.new)
+    end
+  end
+
+  describe '#ensure_flux' do
+    let(:smelter) { SmeltDeeds.new(%w[platinum pack refine]) }
+    let(:settings) { OpenStruct.new(crafting_container: 'duffel bag') }
+
+    it 'counts no flux when DRCC finds none, asking it not to stop the script (skip_exit)' do
+      expect(DRCC).to receive(:get_crafting_item).with('flux', 'duffel bag', nil, nil, true).and_return(false)
+      expect(DRC).not_to receive(:bput)
+      expect(smelter.send(:flux_uses, settings)).to eq(0)
+    end
+
+    it 'counts the uses of the carried flux and puts it back' do
+      allow(DRCC).to receive(:get_crafting_item).and_return(true)
+      allow(DRC).to receive(:bput).with('count my flux', any_args).and_return('The borax flux has 47 uses remaining.')
+      expect(DRCC).to receive(:stow_crafting_item).with('flux', 'duffel bag', nil)
+      expect(smelter.send(:flux_uses, settings)).to eq(47)
+    end
+
+    it 'buys nothing while the flux has the uses needed' do
+      allow(smelter).to receive(:flux_uses).and_return(2)
+      expect(DRCT).not_to receive(:order_item)
+      smelter.send(:ensure_flux, 'Crossing', settings, 2)
+    end
+
+    it 'orders borax flux at the finisher-room when too few uses are left' do
+      allow(smelter).to receive(:flux_uses).and_return(1)
+      $test_data.crafting = { 'blacksmithing' => { 'Crossing' => { 'finisher-room' => 8775 } } }
+      flux = obj.new(id: '77', noun: 'flux', name: 'borax flux')
+      expect(DRCT).to receive(:order_item).with(8775, 9)
+      allow(smelter).to receive(:held_items).and_return([flux])
+      expect(DRCC).to receive(:stow_crafting_item).with('borax flux', 'duffel bag', nil).and_return(true)
+      smelter.send(:ensure_flux, 'Crossing', settings, 2)
+    end
+
+    it 'stops when no flux can be had' do
+      allow(smelter).to receive(:flux_uses).and_return(0)
+      $test_data.crafting = { 'blacksmithing' => {} }
+      expect { smelter.send(:ensure_flux, 'Nowhere', settings) }.to raise_error(SystemExit)
     end
   end
 
