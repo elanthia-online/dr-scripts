@@ -26,6 +26,11 @@
 #   - `clerk` [String] NPC name; triggers "ask <clerk> for <item>" instead of buy
 #   - `container` [String] specific container to stow into
 #   - `hometown` [String] buy from this town instead of your hometown
+#   - `wandering_npc` [String] NPC that walks around town (e.g. theurgist).
+#     restock runs `;find <town> <npc>`, then `order <order_number> from <npc>`.
+#     Replaces `room`. Needs `order_number`. Set `hometown` to the NPC's town so
+#     the coin comes out of that town's bank.
+#   - `order_number` [Integer] menu number to ORDER from a `wandering_npc`
 #
 # @example CLI usage
 #   ;restock
@@ -72,7 +77,26 @@
 #       price: 150
 #       stackable: false
 #       quantity: 30
+#
+# @example Wandering NPC (theurgist primers in Shard; ASK THEURGIST ABOUT PRIMER lists them)
+#   restock:
+#     wolf_primer:
+#       hometown: Shard
+#       name: wolf primer
+#       wandering_npc: theurgist
+#       order_number: 103
+#       size: 1
+#       price: 250
+#       stackable: false
+#       quantity: 1
 class Restock
+  # Towns find.lic accepts as its first argument.
+  FIND_TOWNS = %w[crossing dirge shard boar riverhaven].freeze
+
+  ORDER_SUCCESS_PATTERN = /^You decide to purchase/.freeze
+  # "that much": the Shard theurgist; "enough": what theurgy.lic expects from the monk.
+  ORDER_NO_COIN_PATTERN = /^You realize you don't have (?:that much|enough)/.freeze
+
   def initialize
     arg_definitions = [
       [
@@ -156,7 +180,7 @@ class Restock
 
     items_to_restock.each do |item|
       item['buy_num'].times do
-        purchase_item(item)
+        break unless purchase_item(item, town)
         handle_encumbrance(item)
         stow_item(item)
       end
@@ -166,18 +190,78 @@ class Restock
 
   private
 
-  # Purchases a single item. Uses ask-for flow when item specifies
-  # a clerk, otherwise uses standard buy.
+  # Purchases a single item. Orders from a wandering NPC when the item
+  # names one, uses the ask-for flow when it names a clerk, otherwise
+  # uses standard buy.
   #
-  # @param item [Hash] item configuration with 'name', 'room', optional 'clerk'
-  # @return [void]
-  def purchase_item(item)
-    if item['clerk']
+  # @param item [Hash] item configuration with 'name', 'room', optional
+  #   'clerk', or 'wandering_npc' + 'order_number'
+  # @param town [String] town being restocked (where to search for a wandering NPC)
+  # @return [Boolean] false when the rest of this item's purchases should
+  #   be skipped (only the wandering-NPC flow reports failure)
+  def purchase_item(item, town)
+    if item['wandering_npc']
+      return order_from_wandering_npc?(item, town)
+    elsif item['clerk']
       DRCT.walk_to(item['room'])
       fput("ask #{item['clerk']} for #{item['name']}")
     else
       DRCT.buy_item(item['room'], item['name'])
     end
+    true
+  end
+
+  # Finds a wandering NPC with find.lic and orders one item from it.
+  #
+  # The NPC can walk off between find finishing and the ORDER. When the
+  # ORDER gets no known reply and the NPC is gone, it searches once more.
+  # When the NPC is still there it gives up rather than risk a second
+  # purchase.
+  #
+  # @param item [Hash] item configuration with 'name', 'wandering_npc', 'order_number'
+  # @param town [String] town to search
+  # @return [Boolean] true when the NPC sold the item
+  def order_from_wandering_npc?(item, town)
+    npc = item['wandering_npc']
+    2.times do
+      DRC.wait_for_script_to_complete('find', find_args(town, npc))
+      unless npc_in_room?(npc)
+        DRC.message("***STATUS*** Could not find #{npc} in #{town}; not buying #{item['name']}")
+        return false
+      end
+
+      # Each ORDER pays: no_resend stops bput sending it again on a type-ahead,
+      # ...wait or stun line (Lich releases without the option ignore it).
+      case DRC.bput("order #{item['order_number']} from #{npc}", { 'no_resend' => true }, ORDER_SUCCESS_PATTERN, ORDER_NO_COIN_PATTERN)
+      when ORDER_SUCCESS_PATTERN
+        return true
+      when ORDER_NO_COIN_PATTERN
+        DRC.message("***STATUS*** Not enough coin to buy #{item['name']} from #{npc}")
+        return false
+      end
+      next unless npc_in_room?(npc)
+
+      DRC.message("***STATUS*** No reply from #{npc} to the order for #{item['name']}; not buying more")
+      return false
+    end
+    DRC.message("***STATUS*** #{npc} kept moving away; not buying #{item['name']}")
+    false
+  end
+
+  # Arguments for find.lic: the town when find knows it, then the NPC.
+  #
+  # @param town [String] town being restocked (e.g. "Shard", "Boar Clan")
+  # @param npc [String] NPC noun
+  # @return [Array<String>]
+  def find_args(town, npc)
+    find_town = town.to_s.split.first.to_s.downcase
+    FIND_TOWNS.include?(find_town) ? [find_town, npc] : [npc]
+  end
+
+  # @param npc [String] NPC noun
+  # @return [Boolean] true when an NPC matching the noun is in the room
+  def npc_in_room?(npc)
+    DRRoom.npcs.any? { |room_npc| room_npc =~ /\b#{Regexp.escape(npc)}\b/i }
   end
 
   # Picks up item from counter when too encumbered to receive it.
@@ -305,13 +389,15 @@ class Restock
   end
 
   # Validates that custom restock item data contains all required fields.
+  # A wandering-NPC item needs 'order_number' in place of 'room'.
   #
   # @param item_data [Hash] item configuration to validate
   # @return [Boolean] true if all required fields are present
   def valid_item_data?(item_data)
     echo "Validating custom item data: #{item_data}" if @debug
 
-    %w[name size room price stackable quantity].all? { |x| item_data.key?(x) }
+    location = item_data.key?('wandering_npc') ? 'order_number' : 'room'
+    (%w[name size price stackable quantity] << location).all? { |x| item_data.key?(x) }
   end
 end
 
