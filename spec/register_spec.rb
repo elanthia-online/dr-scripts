@@ -12,9 +12,15 @@ require_relative 'spec_helper'
 #   toggle off: "   7 -- [Metal]  a deed for an agonite ingot (3V 98Q - pure --Sekmeht)"
 # The table layout also has a header row whose page column reads "Page".
 #
-# Covered: which pages `label all` (unlabeled only) and `label force` (every page)
+# The game signs every note with its writer's name ("--Sekmeht"). A note longer
+# than the table's Notes column is cut off there, signature included.
+#
+# Covered: which pages `label all` (unlabeled only), `label force` (every page)
+# and `label others` (no note, or a note not visibly signed by this character)
 # turn to and label, in both layouts, and that header and totals lines never
-# become a page. Also that labeling without writing_instrument stops before any
+# become a page. #label_page against real page reads: it writes the label,
+# keeps this character's own note under keep_mine, and writes nothing on a blank
+# page or a read that timed out. Also that labeling without writing_instrument stops before any
 # game command, while a search needs none.
 load_lic_class('register.lic', 'Register')
 
@@ -58,35 +64,158 @@ describe Register do
 
   describe '#find_unlabeled with force' do
     it 'labels every page of the table layout, notes or not' do
-      expect(run_find_unlabeled(table_layout, true)).to eq([3, 7, 12, 104])
+      expect(run_find_unlabeled(table_layout, :force)).to eq([3, 7, 12, 104])
       expect(register).to have_received(:label_page).exactly(4).times
     end
 
     it 'labels every page of the listing layout, notes or not' do
-      expect(run_find_unlabeled(listing_layout, true)).to eq([3, 7, 12, 104])
+      expect(run_find_unlabeled(listing_layout, :force)).to eq([3, 7, 12, 104])
       expect(register).to have_received(:label_page).exactly(4).times
     end
 
     it 'never treats the table header row as a page' do
-      expect(run_find_unlabeled(table_layout.first(1) + table_layout.last(1), true)).to be_empty
+      expect(run_find_unlabeled(table_layout.first(1) + table_layout.last(1), :force)).to be_empty
     end
 
     it 'never treats the totals lines as pages' do
-      expect(run_find_unlabeled(['Currently Stored: 4', 'Currently stored: 4', 'Maximum:  250'], true)).to be_empty
+      expect(run_find_unlabeled(['Currently Stored: 4', 'Currently stored: 4', 'Maximum:  250'], :force)).to be_empty
     end
   end
 
   describe '#find_unlabeled without force (label all)' do
     it 'labels only the unlabeled pages of the table layout' do
-      expect(run_find_unlabeled(table_layout, false)).to eq([3, 12])
+      expect(run_find_unlabeled(table_layout, :all)).to eq([3, 12])
     end
 
     it 'labels only the unlabeled pages of the listing layout' do
-      expect(run_find_unlabeled(listing_layout, false)).to eq([3, 12])
+      expect(run_find_unlabeled(listing_layout, :all)).to eq([3, 12])
     end
 
     it 'defaults to unlabeled-only when called without an argument' do
       expect(run_find_unlabeled(listing_layout)).to eq([3, 12])
+    end
+  end
+
+  describe '#find_unlabeled with others' do
+    before { $charname = 'Sekmeht' }
+    after { $charname = nil }
+
+    let(:mixed_table) do
+      [
+        '| Page | Type  | Deed                  | Notes                                               |',
+        '|    1 | Skin  | some shadowleaf leath |                                                     |',
+        '|    2 | Metal | an agonite ingot      | 3V 98Q - pure --Sekmeht                             |',
+        '|    3 | Metal | a bronze ingot        | 5V 80Q --Kurtus                                     |',
+        '|    4 | Weap  | a haralun greatsword  | 18V 91Q - 67.00% Haralun, 17.00% Acenite, 16.00% Co |',
+        'Currently Stored: 4',
+        'Maximum:  250'
+      ]
+    end
+
+    let(:mixed_listing) do
+      [
+        '   1 -- [Skin]  a deed for some shadowleaf leather',
+        '   2 -- [Metal]  a deed for an agonite ingot (3V 98Q - pure --Sekmeht)',
+        '   3 -- [Metal]  a deed for a bronze ingot (5V 80Q --Kurtus)',
+        'Currently stored: 3',
+        'Maximum:  250'
+      ]
+    end
+
+    it 'turns to unlabeled pages and pages someone else signed, skipping our own, in the table layout' do
+      expect(run_find_unlabeled(mixed_table, :others)).to eq([1, 3, 4])
+    end
+
+    it 'turns to unlabeled pages and pages someone else signed, skipping our own, in the listing layout' do
+      expect(run_find_unlabeled(mixed_listing, :others)).to eq([1, 3])
+    end
+
+    it 'has each page check the full note, since a long note hides its signature in the table' do
+      run_find_unlabeled(mixed_table, :others)
+      expect(register).to have_received(:label_page).with(keep_mine: true).exactly(3).times
+    end
+
+    it 'treats a note signed by someone whose name starts with ours as theirs' do
+      table = ['|    5 | Metal | a tin ingot | 2V 50Q --Sekmehtian |', 'Maximum:  250']
+      expect(run_find_unlabeled(table, :others)).to eq([5])
+    end
+
+    it 'leaves keep_mine off for label all and label force' do
+      run_find_unlabeled(mixed_table, :force)
+      expect(register).to have_received(:label_page).with(keep_mine: false).exactly(4).times
+    end
+  end
+
+  # Page reads as Lich::Util.issue_command returns them: raw XML from the
+  # "reads:" line up to (not including) the prompt. Text from a live register read.
+  describe '#label_page' do
+    before do
+      $charname = 'Mahtra'
+      allow(DRC).to receive(:message)
+      allow(register).to receive(:fput)
+    end
+
+    after { $charname = nil }
+
+    def page_read(note = nil)
+      lines = [
+        'A <a exist="11265759" noun="deed">deed for some thick onyx-hide gloves with fitted seams</a> reads:',
+        '"The bearer of this deed may tap it while inside of a crafting hall to have it traded for the material indicated."',
+        '',
+        "A detailed report of the item's properties are listed on the deed:",
+        '   --=== Crafted Item Properties ===--',
+        '      Quality:       99 (masterfully-crafted)',
+        '   --=== Leather Properties ===--',
+        '      Quality:       99 (perfect quality (8/8))',
+        '        Yards:       5',
+        '    Workability:      40 (challenging to work with (5/10))',
+        'You think the item is ready for reclaiming in any Society Hall by now.'
+      ]
+      lines += ['', note] if note
+      lines
+    end
+
+    def label(lines, **opts)
+      allow(Lich::Util).to receive(:issue_command).and_return(lines)
+      register.label_page(**opts)
+    end
+
+    it 'writes the label for a page with no note' do
+      expect(label(page_read)).to be(true)
+      expect(register).to have_received(:fput).with('write 5V 99Q')
+    end
+
+    it 'reads the page up to the prompt, so the note after the reclaim line is seen' do
+      label(page_read)
+      expect(Lich::Util).to have_received(:issue_command).with('read my register', Register::PAGE_READ_START, hash_including(include_end: false))
+    end
+
+    it 'overwrites a note someone else signed under keep_mine' do
+      expect(label(page_read('5V 99Q --Kurtus'), keep_mine: true)).to be(true)
+      expect(register).to have_received(:fput).with('write 5V 99Q')
+    end
+
+    it 'keeps our own note under keep_mine' do
+      expect(label(page_read('7V 89Q - 67.00% Lumium, 33.00% Tin --Mahtra'), keep_mine: true)).to be(false)
+      expect(register).not_to have_received(:fput)
+      expect(DRC).to have_received(:message).with('Keeping your note: 7V 89Q - 67.00% Lumium, 33.00% Tin --Mahtra')
+    end
+
+    it 'overwrites our own note without keep_mine (label force, label <page>)' do
+      expect(label(page_read('5V 99Q --Mahtra'))).to be(true)
+      expect(register).to have_received(:fput).with('write 5V 99Q')
+    end
+
+    it 'writes nothing on a blank page' do
+      expect(label(['Page 4 is blank.'])).to be(false)
+      expect(register).not_to have_received(:fput)
+    end
+
+    it 'writes nothing when the read timed out before the reclaim line' do
+      expect(label(page_read.first(5))).to be(false)
+      expect(label([])).to be(false)
+      expect(register).not_to have_received(:fput)
+      expect(DRC).to have_received(:message).with("Couldn't read this page, leaving it as it is.").twice
     end
   end
 
@@ -124,6 +253,17 @@ describe Register do
 
       expect(register).to have_received(:get_item).with('quill')
       expect(register).to have_received(:find_unlabeled)
+    end
+
+    { { all: 'all' } => :all, { force: 'force' } => :force, { others: 'others' } => :others }.each do |arg, mode|
+      it "labels in #{mode} mode for label #{arg.values.first}" do
+        allow(register).to receive(:find_unlabeled)
+
+        start({ label: 'label' }.merge(arg), 'quill')
+
+        expect(register).to have_received(:find_unlabeled).with(mode)
+        expect(DRC).to have_received(:message).with(Register::LABEL_MODE_MESSAGES[mode])
+      end
     end
 
     it 'searches without a writing instrument' do
