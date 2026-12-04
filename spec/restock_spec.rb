@@ -352,7 +352,7 @@ RSpec.describe Restock do
 
       expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be true
       expect(DRC).to have_received(:wait_for_script_to_complete).with('find', %w[shard theurgist])
-      expect(DRC).to have_received(:bput).with('order 103 from theurgist', anything, anything)
+      expect(DRC).to have_received(:bput).with('order 103 from theurgist', { 'no_resend' => true }, anything, anything)
     end
 
     it 'passes "boar" for Boar Clan, the form find accepts' do
@@ -385,6 +385,25 @@ RSpec.describe Restock do
 
       expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
       expect(DRC).not_to have_received(:bput)
+    end
+
+    it 'sends the paid ORDER with no_resend, so a type-ahead or wait line never buys twice' do
+      allow(DRC).to receive(:bput).and_return('You decide to purchase the primer')
+
+      instance.send(:order_from_wandering_npc?, item, 'Shard')
+
+      expect(DRC).to have_received(:bput).with('order 103 from theurgist', { 'no_resend' => true }, anything, anything)
+    end
+
+    it "treats the monk's \"don't have enough\" reply as short of coin" do
+      DRRoom.npcs = ['monk']
+      monk_item = item.merge('wandering_npc' => 'monk', 'order_number' => 4)
+      allow(DRC).to receive(:bput) do |_command, _options, *patterns|
+        "You realize you don't have enough coins." if patterns.any? { |p| p.match?("You realize you don't have enough coins.") }
+      end
+
+      expect(instance.send(:order_from_wandering_npc?, monk_item, 'Boar Clan')).to be false
+      expect(DRC).to have_received(:message).with(/Not enough coin/)
     end
 
     it 'returns false without retrying when short of coin' do

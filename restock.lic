@@ -96,7 +96,8 @@ class Restock
   FIND_TOWNS = %w[crossing dirge shard boar riverhaven].freeze
 
   ORDER_SUCCESS_PATTERN = /^You decide to purchase/.freeze
-  ORDER_NO_COIN_PATTERN = /^You realize you don't have that much/.freeze
+  # "that much": the Shard theurgist; "enough": what theurgy.lic expects from the monk.
+  ORDER_NO_COIN_PATTERN = /^You realize you don't have (?:that much|enough)/.freeze
 
   def initialize
     arg_definitions = [
@@ -234,7 +235,9 @@ class Restock
         return false
       end
 
-      case DRC.bput("order #{item['order_number']} from #{npc}", ORDER_SUCCESS_PATTERN, ORDER_NO_COIN_PATTERN)
+      # Each ORDER pays: no_resend stops bput sending it again on a type-ahead,
+      # ...wait or stun line (Lich releases without the option ignore it).
+      case DRC.bput("order #{item['order_number']} from #{npc}", { 'no_resend' => true }, ORDER_SUCCESS_PATTERN, ORDER_NO_COIN_PATTERN)
       when ORDER_SUCCESS_PATTERN
         return true
       when ORDER_NO_COIN_PATTERN
