@@ -452,6 +452,18 @@ RSpec.describe Restock do
         expect(DRC).to have_received(:bput).once
       end
 
+      it 'returns true, not "No reply", when an unmatched reply hands the item over and the NPC stays' do
+        held = []
+        allow(DRCI).to receive(:held_ids) { held.dup }
+        allow(DRC).to receive(:bput) do
+          held << '7766554'
+          'The theurgist hands you a parchment wolf primer.'
+        end
+
+        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be true
+        expect(DRC).not_to have_received(:message).with(/No reply/)
+      end
+
       it 'returns true without a second ORDER when the item arrives during the second search' do
         held = []
         finds = 0
