@@ -162,6 +162,10 @@ class SmeltDeeds
   # be had (else one), for the rent and the hourly renewals ;smelt makes with
   # MARK NOTICE when the rental runs low.
   RENTAL_FEES_ON_HAND = 10
+  # In a private forge (the character's own room) loose ingots waiting for a
+  # later crucible are lowered to the feet and got back by id. The game holds
+  # about this many items at the feet.
+  FEET_MAX = 12
 
   PUT_FULL = /at once would be dangerous/
   PUT_FAILS = [/What were you referring to/, /I could not find/, /too heavy/, /any more room/, /can't fit/,
@@ -548,6 +552,8 @@ class SmeltDeeds
     @moved = {}
     # Loose undeeded ingots stowed between loads (id => volume), for finish.
     @loose = {}
+    # Loose undeeded ingots lowered to the feet in the private forge (id => volume).
+    @at_feet = {}
     @packet_id = nil
     @spares = []
     @counts = Hash.new(0)
@@ -772,6 +778,7 @@ class SmeltDeeds
     put_away_packet
     finish("Could not get the carried ingot ##{carry}. Stopping.") unless DRCI.get_item?("##{carry}")
     @loose.delete(carry.to_s)
+    @at_feet.delete(carry.to_s)
     echo "Ingot of #{carry_vol} volumes: deeding it."
     deed_ingot
   end
@@ -801,9 +808,10 @@ class SmeltDeeds
       echo "refine: left as they are (Q#{TOP_QUALITY}): #{skipped.map { |p| "#{p[:vol]}V" }.join(', ')}" unless skipped.empty?
       return echo('pack refine: dry, nothing smelted.') if @args[:dry]
 
-      # Nothing to refine: no coin, flux or forge needed for it.
+      # Nothing to refine: no coin, flux, packet or forge needed for it.
       unless plan.empty?
         forge_preflight
+        carry_packet
         refine_groups(plan, pieces, settings)
       end
     end
@@ -821,9 +829,7 @@ class SmeltDeeds
     end
 
     forge_preflight
-
-    Flags.add(PACKET_FLAG, PACKET_OUT)
-    before_dying { Flags.delete(PACKET_FLAG) }
+    carry_packet
     town = self.class.crafting_town(settings)
     pile.sort_by! { |p| -p[:vol] }
     while pile.size > 1
@@ -864,7 +870,8 @@ class SmeltDeeds
   # @return [void]
   def refine_groups(plan, pieces, settings)
     town = self.class.crafting_town(settings)
-    # All the flux first, before any refined ingot is kept loose.
+    # All the flux first: buying it means leaving the forge, which ingots at the
+    # feet rule out.
     ensure_flux(town, plan.size)
     plan.each do |group|
       crucible = reach_crucible(town)
@@ -988,6 +995,7 @@ class SmeltDeeds
 
     finish("Could not get ##{piece[:id]}. Stopping.") unless DRCI.get_item?("##{piece[:id]}")
     @loose.delete(piece[:id].to_s)
+    @at_feet.delete(piece[:id].to_s)
     piece[:id]
   end
 
@@ -1127,8 +1135,16 @@ class SmeltDeeds
   def reach_crucible(town)
     ref = nil
     settings = load_settings
-    if DRCC.use_private_forge?(settings) && self.class.town_currency?(town) && DRCC.go_to_private_forge(town, settings)
+    # Still in the private forge from the last crucible: stay. Ingots may be
+    # waiting at the feet, and going to the forge again could walk to the bank
+    # (DRCC.go_to_private_forge gets the rent on hand first).
+    if in_forge_room?
       ref = self.class.crucible_ref(Array(GameObj.loot) + Array(GameObj.room_desc), XMLData.room_description)
+      finish('The private forge crucible is not seen, and ingots wait at your feet, so the run does not leave for a ' \
+             'society crucible. Stopping.') unless ref || @at_feet.empty?
+    elsif DRCC.use_private_forge?(settings) && self.class.town_currency?(town) && DRCC.go_to_private_forge(town, settings)
+      ref = self.class.crucible_ref(Array(GameObj.loot) + Array(GameObj.room_desc), XMLData.room_description)
+      @forge_room = Room.current.id if ref
       echo 'The private forge has no crucible; using a society crucible.' unless ref
     end
     unless ref
@@ -1356,14 +1372,37 @@ class SmeltDeeds
       others = Array(GameObj.loot).count { |o| o.noun.to_s == noun }
       finish("Tapped #{deed.name} (##{deed.id}); the #{noun} at your feet was not seen, and #{others} other #{noun}(s) " \
              "lie here, so LIFT could take the wrong one. Pick yours up by hand. Stopping.") if others.positive?
-      finish("Tapped #{deed.name} (##{deed.id}); LIFT #{noun} did not pick up the #{noun} at your feet. Stopping.") \
-        unless DRCI.lift?(noun)
+      return lift_tapped(deed, noun).id.to_s
     end
     waitrt?
     DRC.fix_standing
     held = wait_for_held(noun: noun, except: [deed.id.to_s])
     finish("Tapped #{deed.name} (##{deed.id}); no #{noun} in hand after picking it up. Stopping.") unless held
     held.id.to_s
+  end
+
+  # LIFTs the piece a TAP left at the feet. LIFT takes the first piece of that
+  # noun lying there, which can be an ingot this run lowered (@at_feet; the
+  # room list does not show those): one of those is lowered again and LIFT
+  # tried again, at most once for each.
+  # @param deed [Object] the deed tapped
+  # @param noun [String]
+  # @return [Object] the tapped piece, in hand
+  def lift_tapped(deed, noun)
+    (@at_feet.size + 1).times do
+      finish("Tapped #{deed.name} (##{deed.id}); LIFT #{noun} did not pick up the #{noun} at your feet. Stopping.") \
+        unless DRCI.lift?(noun)
+      waitrt?
+      DRC.fix_standing
+      held = wait_for_held(noun: noun, except: [deed.id.to_s])
+      finish("Tapped #{deed.name} (##{deed.id}); no #{noun} in hand after picking it up. Stopping.") unless held
+      return held unless @at_feet.key?(held.id.to_s)
+
+      echo "LIFT picked up ##{held.id}, an ingot already waiting at your feet; lowering it again."
+      finish("Could not lower ##{held.id} again; it is in your hands. Stopping.") unless DRCI.lower_item?("##{held.id}")
+    end
+    finish("Tapped #{deed.name} (##{deed.id}); LIFT kept picking up ingots already at your feet, so the new #{noun} " \
+           'is still there: pick it up by hand. Stopping.')
   end
 
   # Deeds the ingot ;smelt left in hand and puts the deed away.
@@ -1397,13 +1436,19 @@ class SmeltDeeds
       quality: quality }.compact
   end
 
-  # Keeps a loose ingot for a later crucible: stowed; else, too heavy to carry,
-  # deeded (a deed weighs next to nothing).
+  # Keeps a loose ingot for a later crucible: in the private forge, lowered to
+  # the feet and got back by id (FEET_MAX at most); else stowed; else, too heavy
+  # to carry, deeded (a deed weighs next to nothing). Nothing is lowered in any
+  # other room, where someone else could pick it up.
   # @param id [String] the ingot in hand
   # @param vol [Integer]
   # @param quality [Integer, nil]
   # @return [Hash] the pile piece
   def keep_piece(id, vol, quality: nil)
+    if in_forge_room? && @at_feet.size < FEET_MAX && DRCI.lower_item?("##{id}")
+      @at_feet[id.to_s] = vol
+      return { id: id.to_s, vol: vol, cuttable: true, quality: quality }.compact
+    end
     if DRCI.stow_item?("##{id}")
       @loose[id.to_s] = vol
       return { id: id.to_s, vol: vol, cuttable: true, quality: quality }.compact
@@ -1413,13 +1458,19 @@ class SmeltDeeds
     deeded_piece(deed_ingot, vol, quality: quality)
   end
 
+  # @return [Boolean] standing in the private forge this run found a crucible in
+  def in_forge_room?
+    !@forge_room.nil? && Room.current.id == @forge_room
+  end
+
   # Once a run, before the first smelt, in a private forge: RENTAL_FEES_ON_HAND
   # rental fees on hand (DRCM, from the bank when short). ;smelt renews the
   # rental as it runs low, and the coin must already be carried by then: ;smelt
-  # does not go to the bank. When that much can't be had, one fee pays the rent
-  # and the run goes ahead with a warning: a short run may never renew. A town
-  # with no currency in the town data gets none: the run uses a society
-  # crucible, and pack (which needs the forge) stops.
+  # does not go to the bank, and with ingots at the feet the run stays in the
+  # forge. When that much can't be had, one fee pays the rent and the run goes
+  # ahead with a warning: a short run may never renew. A town with no currency
+  # in the town data gets none: the run uses a society crucible, and pack
+  # (which needs the forge) stops.
   # @return [void]
   def forge_preflight
     return if @preflight_done
@@ -1469,9 +1520,26 @@ class SmeltDeeds
     order_packet
   end
 
-  # Orders a large packet at the crafting town's deed shop and walks back.
+  # Makes sure a deed packet is carried before any ingot is lowered to the
+  # feet: ordering one later means walking to the deed shop.
+  # @return [void]
+  def carry_packet
+    return if @packet_carried
+
+    @packet_carried = true
+    Flags.add(PACKET_FLAG, PACKET_OUT)
+    before_dying { Flags.delete(PACKET_FLAG) }
+    hold_packet
+    put_away_packet
+  end
+
+  # Orders a large packet at the crafting town's deed shop and walks back. Not
+  # with ingots waiting at the feet: the run does not leave the forge then.
   # @return [void]
   def order_packet
+    finish('No deed packet left, and ingots wait at your feet, so the run does not leave the forge to buy one. Stopping.') \
+      unless @at_feet.empty?
+
     start = Room.current.id
     shop = get_data('crafting')['deeds'][self.class.crafting_town(load_settings)]
     finish('No deed packet left and no deed shop known for the crafting town. Stopping.') unless shop
@@ -1538,6 +1606,10 @@ class SmeltDeeds
            'by hand before the next run (a society crucible is cleared, and its contents thrown away, by the next search).'
     end
     echo "Undeeded ingot(s) stowed: #{@loose.map { |id, v| "##{id} (#{v} volumes)" }.join(', ')}." unless @loose.empty?
+    unless @at_feet.empty?
+      echo "Undeeded ingot(s) at your feet: #{@at_feet.map { |id, v| "##{id} (#{v} volumes)" }.join(', ')}. " \
+           'Get them by id (GET #id) before leaving the room.'
+    end
     exit
   end
 end
