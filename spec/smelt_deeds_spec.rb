@@ -742,6 +742,7 @@ RSpec.describe SmeltDeeds do
       ingot = obj.new(id: '900', noun: 'ingot', name: 'platinum ingot')
       allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, pack_to_hand: '5', put_in_crucible: true, held_items: [ingot])
       %i[ensure_flux put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
+      allow(smelter).to receive(:analyze_ingot).and_return(['This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).'])
       expect(DRC).to receive(:wait_for_script_to_complete).with('smelt', ['refine']).once
       allow(smelter).to receive(:count_ingot).with('900').and_return(181)
       expect(DRCI).to receive(:stow_item?).with('#900').and_return(true)
@@ -750,7 +751,7 @@ RSpec.describe SmeltDeeds do
       expect(pieces.map { |p| [p[:vol], p[:quality]] }).to contain_exactly([88, 99], [181, 99])
       expect(pieces.find { |p| p[:vol] == 181 }[:id]).to eq('900')
       expect(smelter.instance_variable_get(:@loose)).to eq('900' => 181)
-      expect(smelter).to have_received(:ensure_flux).with(anything, 1).once
+      expect(smelter).to have_received(:ensure_flux).with(anything, 2).once
     end
 
     it 'deeds a refined ingot too heavy to stow, and keeps the deed as the piece' do
@@ -758,6 +759,7 @@ RSpec.describe SmeltDeeds do
       ingot = obj.new(id: '900', noun: 'ingot', name: 'platinum ingot')
       allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, pack_to_hand: '5', put_in_crucible: true, held_items: [ingot], count_ingot: 92)
       %i[ensure_flux put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
+      allow(smelter).to receive(:analyze_ingot).and_return(['This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).'])
       allow(DRC).to receive(:wait_for_script_to_complete)
       allow(DRCI).to receive(:stow_item?).and_return(false)
       expect(smelter).to receive(:deed_ingot).and_return('D1')
@@ -1124,6 +1126,85 @@ RSpec.describe SmeltDeeds do
     end
   end
 
+  describe 'refine_groups checks every refined ingot' do
+    it 'sends each refined ingot through refine_to_top before keeping it' do
+      smelter = SmeltDeeds.new(%w[haralun pack refine])
+      ingot = obj.new(id: '900', noun: 'ingot', name: 'haralun ingot')
+      better = obj.new(id: '901', noun: 'ingot', name: 'haralun ingot')
+      pieces = [{ deed: :a, vol: 210, quality: 61 }]
+      allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, pack_to_hand: '5', put_in_crucible: true, smelt_crucible: ingot)
+      %i[ensure_flux put_away_packet].each { |m| allow(smelter).to receive(m) }
+      expect(smelter).to receive(:refine_to_top).with(ingot, '#1').and_return(better)
+      allow(smelter).to receive(:count_ingot).with('901').and_return(160)
+      allow(smelter).to receive(:keep_piece).with('901', 160, quality: 99).and_return({ id: '901', vol: 160 })
+      smelter.send(:refine_groups, SmeltDeeds.refine_plan(pieces), pieces, OpenStruct.new)
+      expect(pieces).to eq([{ id: '901', vol: 160 }])
+    end
+  end
+
+  describe '.analyze_tier' do
+    it 'reads the quality tier and the top tier from an ANALYZE of a refined ingot' do
+      top = ['You analyze every minute detail of the platinum ingot and smile knowingly to yourself (6/6).',
+             'This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).',
+             'The ingot is a very easy piece to make (2/12).']
+      expect(SmeltDeeds.analyze_tier(top)).to eq([13, 13])
+      expect(SmeltDeeds.analyze_tier(['This appears to be a type of refined metal ingot that is of outstanding quality (12/13).'])).to eq([12, 13])
+      expect(SmeltDeeds.analyze_tier(['You analyze every minute detail of the platinum ingot and smile knowingly to yourself (6/6).'])).to be_nil
+    end
+  end
+
+  describe '#refine_to_top' do
+    let(:smelter) { SmeltDeeds.new(%w[haralun pack refine]) }
+    let(:ingot) { obj.new(id: '900', noun: 'ingot', name: 'haralun ingot') }
+    let(:tier12) { ['This appears to be a type of refined metal ingot that is of outstanding quality (12/13).'] }
+    let(:tier13) { ['This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).'] }
+
+    it 'refines again while ANALYZE shows it under the top tier (a Q61 ingot came out Q95, 12/13)' do
+      second = obj.new(id: '901', noun: 'ingot', name: 'haralun ingot')
+      allow(smelter).to receive(:analyze_ingot).and_return(tier12, tier13)
+      expect(smelter).to receive(:put_in_crucible).with('900', '#1', 0).and_return(true)
+      expect(smelter).to receive(:smelt_crucible).with(refine: true).once.and_return(second)
+      expect(smelter.send(:refine_to_top, ingot, '#1')).to eq(second)
+    end
+
+    it 'adds no pass to an ingot already in the top tier' do
+      allow(smelter).to receive(:analyze_ingot).and_return(tier13)
+      expect(smelter).not_to receive(:smelt_crucible)
+      expect(smelter.send(:refine_to_top, ingot, '#1')).to eq(ingot)
+    end
+
+    it 'stops after the most passes allowed still under the top tier' do
+      allow(smelter).to receive(:analyze_ingot).and_return(tier12)
+      allow(smelter).to receive(:put_in_crucible).and_return(true)
+      allow(smelter).to receive(:smelt_crucible).and_return(ingot)
+      expect { smelter.send(:refine_to_top, ingot, '#1') }.to raise_error(SystemExit)
+      expect(smelter).to have_received(:smelt_crucible).exactly(3).times
+    end
+
+    it 'stops when ANALYZE gives no tier' do
+      allow(smelter).to receive(:analyze_ingot).and_return(['You analyze every minute detail of the platinum ingot and smile knowingly to yourself (6/6).'])
+      expect(smelter).not_to receive(:smelt_crucible)
+      expect { smelter.send(:refine_to_top, ingot, '#1') }.to raise_error(SystemExit)
+    end
+
+    it 'stops when the ingot will not go back in the crucible' do
+      allow(smelter).to receive(:analyze_ingot).and_return(tier12)
+      allow(smelter).to receive(:put_in_crucible).and_return(false)
+      expect(smelter).not_to receive(:smelt_crucible)
+      expect { smelter.send(:refine_to_top, ingot, '#1') }.to raise_error(SystemExit)
+    end
+  end
+
+  describe '#analyze_ingot' do
+    it 'returns the ANALYZE lines without their XML' do
+      smelter = SmeltDeeds.new(%w[haralun pack refine])
+      allow(Lich::Util).to receive(:issue_command).with('analyze #900', any_args)
+                                                  .and_return(['<pushBold/>This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).<popBold/> '])
+      allow(smelter).to receive(:waitrt?)
+      expect(smelter.send(:analyze_ingot, '900')).to eq(['This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).'])
+    end
+  end
+
   describe 'pack refine dry' do
     it 'shows the refine crucibles and stops before tapping or refining anything' do
       smelter = SmeltDeeds.new(%w[platinum pack refine dry])
@@ -1212,6 +1293,7 @@ RSpec.describe SmeltDeeds do
       pieces = [{ deed: deed, vol: 210, quality: 87 }]
       allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, put_in_crucible: true, held_items: [ingot], count_ingot: 193)
       %i[ensure_flux put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
+      allow(smelter).to receive(:analyze_ingot).and_return(['This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).'])
       allow(DRC).to receive(:wait_for_script_to_complete)
       allow(DRCI).to receive(:stow_item?).and_return(true)
       expect(smelter).to receive(:pack_to_hand).with(pieces.first, full_ok: true).and_return('5')

@@ -35,8 +35,9 @@
                                               alloy deeds are skipped (add alloys to include); add dry to
                                               see the volumes
     ;smelt-deeds <material> pack refine       first refine (;smelt refine, one flux use a pass) every
-                                              piece below quality 99, then pack; a piece at 99 is never
-                                              refined. Refining loses some volume (8% from Q86 to Q99)
+                                              piece below quality 99, again until ANALYZE shows the top
+                                              tier, then pack; a piece at 99 is never refined. Refining
+                                              loses some volume (8% from Q86 to Q99)
 
   e.g. ;smelt-deeds damite from=123456789 to=987654321
 
@@ -158,6 +159,12 @@ class SmeltDeeds
   # lose volume).
   TOP_QUALITY = 99
   FLUX_ORDER = 9 # borax flux at the crafting town's finisher-room
+  # ANALYZE of a refined ingot: "This appears to be a type of refined metal ingot
+  # that is masterfully-crafted (13/13)." A Q99 ingot reads 13/13; a Q61 ingot
+  # refined once read "of outstanding quality (12/13)" and deeded Q95, so an
+  # ingot under the top tier is refined again.
+  ANALYZE_TIER = %r{This appears to be a type of .* that is .*\((\d+)/(\d+)\)}
+  MAX_REFINE_PASSES = 4
   # Before a run in a private forge: this many rental fees on hand if they can
   # be had (else one), for the rent and the hourly renewals ;smelt makes with
   # MARK NOTICE when the rental runs low.
@@ -442,6 +449,13 @@ class SmeltDeeds
   # @return [Boolean]
   def self.impure?(text, ingot)
     alloy?(text) || (ingot && !text.to_s.match?(PURE_INGOT))
+  end
+
+  # @param lines [Array<String>, String] an ANALYZE of an ingot
+  # @return [Array(Integer, Integer), nil] its quality tier and the top tier (12, 13)
+  def self.analyze_tier(lines)
+    m = Array(lines).join("\n").match(ANALYZE_TIER)
+    m && [m[1].to_i, m[2].to_i]
   end
 
   # The quality printed on a deed ("Quality:       86 (...)"), or nil.
@@ -874,8 +888,8 @@ class SmeltDeeds
   def refine_groups(plan, pieces, settings)
     town = self.class.crafting_town(settings)
     # All the flux first: buying it means leaving the forge, which ingots at the
-    # feet rule out.
-    ensure_flux(town, plan.size)
+    # feet rule out. A low-quality piece can need more than one pass.
+    ensure_flux(town, plan.size * 2)
     plan.each do |group|
       crucible = reach_crucible(town)
       finish('No crucible here (no room object and none in the room description). Stopping.') unless crucible
@@ -886,12 +900,42 @@ class SmeltDeeds
         in_hand = pack_to_hand(piece, full_ok: true)
         finish("##{in_hand} did not go in the crucible. Stopping.") unless put_in_crucible(in_hand, crucible, n)
       end
-      ingot = smelt_crucible(refine: true)
+      ingot = refine_to_top(smelt_crucible(refine: true), crucible)
       vol = count_ingot(ingot.id) || finish("Could not COUNT the refined ingot ##{ingot.id}. Stopping.")
       echo "Refined #{group.map { |p| p[:vol] }.join(' + ')} = #{group.sum { |p| p[:vol] }} volumes into ##{ingot.id}: #{vol} volumes."
       group.each { |p| pieces.delete(p) }
       pieces << keep_piece(ingot.id, vol, quality: TOP_QUALITY)
     end
+  end
+
+  # Refines the ingot again (back into the empty crucible) until ANALYZE puts it
+  # in the top quality tier, at most MAX_REFINE_PASSES in all. Each pass loses
+  # volume, so it stops as soon as the tier is reached.
+  # @param ingot [Object] the refined ingot in hand
+  # @param crucible [String] reach_crucible
+  # @return [Object] the ingot in hand
+  def refine_to_top(ingot, crucible)
+    passes = 1
+    loop do
+      finish('No ingot in hand after refining. Stopping.') unless ingot
+      tier, top = self.class.analyze_tier(analyze_ingot(ingot.id))
+      finish("Could not read the quality of the refined ingot ##{ingot.id} (ANALYZE). Stopping.") unless tier
+      echo "Refined ingot ##{ingot.id}: quality tier #{tier}/#{top} after #{passes} pass(es)."
+      return ingot if tier >= top
+
+      finish("Ingot ##{ingot.id} is still at tier #{tier}/#{top} after #{passes} refines. Stopping.") if passes >= MAX_REFINE_PASSES
+      finish("The ingot ##{ingot.id} did not go back in the crucible. Stopping.") unless put_in_crucible(ingot.id, crucible, 0)
+      ingot = smelt_crucible(refine: true)
+      passes += 1
+    end
+  end
+
+  # @param id [String] the ingot
+  # @return [Array<String>] the lines of an ANALYZE of the ingot
+  def analyze_ingot(id)
+    lines = Lich::Util.issue_command("analyze ##{id}", /You analyze|This appears to be/, /Roundtime/, timeout: 15, usexml: false) || []
+    waitrt?
+    lines.map { |l| l.to_s.gsub(/<[^>]*>/, '').strip }
   end
 
   # Makes sure a flux with enough uses is carried; buys one at the crafting
