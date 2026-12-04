@@ -155,6 +155,10 @@ class SmeltDeeds
   # lose volume).
   TOP_QUALITY = 99
   FLUX_ORDER = 9 # borax flux at the crafting town's finisher-room
+  # Before a run in a private forge: this many rental fees on hand, for the
+  # rent and the hourly renewals ;smelt makes with MARK NOTICE when the rental
+  # runs low.
+  RENTAL_FEES_ON_HAND = 10
 
   PUT_FULL = /at once would be dangerous/
   PUT_FAILS = [/What were you referring to/, /I could not find/, /too heavy/, /any more room/, /can't fit/,
@@ -627,6 +631,7 @@ class SmeltDeeds
   def smelt_all(deeds)
     settings = load_settings
     check_tools
+    forge_preflight
     finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
     Flags.add(PACKET_FLAG, PACKET_OUT)
     before_dying { Flags.delete(PACKET_FLAG) }
@@ -660,6 +665,7 @@ class SmeltDeeds
   def smelt_roll(deeds)
     settings = load_settings
     check_tools
+    forge_preflight
     finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
     Flags.add(PACKET_FLAG, PACKET_OUT)
     before_dying { Flags.delete(PACKET_FLAG) }
@@ -782,6 +788,7 @@ class SmeltDeeds
       echo "refine: left as they are (Q#{TOP_QUALITY}): #{skipped.map { |p| "#{p[:vol]}V" }.join(', ')}" unless skipped.empty?
       return echo('pack refine: dry, nothing smelted.') if @args[:dry]
 
+      forge_preflight
       refine_groups(plan, pieces, settings)
     end
     full, pile = pieces.partition { |p| p[:vol] >= MAX_INGOT_VOLUME }
@@ -796,6 +803,8 @@ class SmeltDeeds
       put_away_packet
       return echo('pack: nothing to do.')
     end
+
+    forge_preflight
 
     Flags.add(PACKET_FLAG, PACKET_OUT)
     before_dying { Flags.delete(PACKET_FLAG) }
@@ -1027,6 +1036,7 @@ class SmeltDeeds
   def smelt_merge(groups)
     settings = load_settings
     check_tools
+    forge_preflight
     Flags.add(PACKET_FLAG, PACKET_OUT)
     before_dying { Flags.delete(PACKET_FLAG) }
     hold_packet
@@ -1385,6 +1395,28 @@ class SmeltDeeds
 
     echo "Could not stow the #{vol}-volume ingot ##{id} (too heavy?); deeding it instead."
     deeded_piece(deed_ingot, vol, quality: quality)
+  end
+
+  # Once a run, before the first smelt, in a private forge: RENTAL_FEES_ON_HAND
+  # rental fees on hand (DRCM, from the bank when short). ;smelt renews the
+  # rental as it runs low, and the coin must already be carried by then: ;smelt
+  # does not go to the bank.
+  # @return [void]
+  def forge_preflight
+    return if @preflight_done
+
+    @preflight_done = true
+    settings = load_settings
+    return unless DRCC.use_private_forge?(settings)
+
+    town = self.class.crafting_town(settings)
+    # No private forge in the crafting town: the run uses a society crucible.
+    return unless DRCC.private_forge_room(town)
+
+    coins = DRCC.private_forge_cost(settings) * RENTAL_FEES_ON_HAND
+    return if DRCM.ensure_copper_on_hand(coins, settings, town)
+
+    finish("Could not get #{coins} copper on hand for the private forge rent and its renewals. Stopping.")
   end
 
   # Holds a deed packet: the one in use, the next carried one, or a large one
