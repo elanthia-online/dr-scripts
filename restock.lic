@@ -218,39 +218,35 @@ class Restock
 
   # Finds a wandering NPC with find.lic and orders one item from it.
   #
-  # The NPC can walk off between find finishing and the ORDER. When the
-  # ORDER gets no known reply and the NPC is gone, it searches once more.
-  # When the NPC is still there it gives up rather than risk a second
-  # purchase.
+  # Sends at most one ORDER (each ORDER pays). Only the sale and no-coin
+  # replies decide the result. Anything else, including silence, may or may
+  # not have bought the item (a late reply, other wording, a refusal, or an
+  # NPC that walked off), so restock stops buying this item rather than
+  # order again.
   #
   # @param item [Hash] item configuration with 'name', 'wandering_npc', 'order_number'
   # @param town [String] town to search
   # @return [Boolean] true when the NPC sold the item
   def order_from_wandering_npc?(item, town)
     npc = item['wandering_npc']
-    2.times do
-      DRC.wait_for_script_to_complete('find', find_args(town, npc))
-      unless npc_in_room?(npc)
-        DRC.message("***STATUS*** Could not find #{npc} in #{town}; not buying #{item['name']}")
-        return false
-      end
-
-      # Each ORDER pays: no_resend stops bput sending it again on a type-ahead,
-      # ...wait or stun line (Lich releases without the option ignore it).
-      case DRC.bput("order #{item['order_number']} from #{npc}", { 'no_resend' => true }, ORDER_SUCCESS_PATTERN, ORDER_NO_COIN_PATTERN)
-      when ORDER_SUCCESS_PATTERN
-        return true
-      when ORDER_NO_COIN_PATTERN
-        DRC.message("***STATUS*** Not enough coin to buy #{item['name']} from #{npc}")
-        return false
-      end
-      next unless npc_in_room?(npc)
-
-      DRC.message("***STATUS*** No reply from #{npc} to the order for #{item['name']}; not buying more")
+    DRC.wait_for_script_to_complete('find', find_args(town, npc))
+    unless npc_in_room?(npc)
+      DRC.message("***STATUS*** Could not find #{npc} in #{town}; not buying #{item['name']}")
       return false
     end
-    DRC.message("***STATUS*** #{npc} kept moving away; not buying #{item['name']}")
-    false
+
+    # Each ORDER pays: no_resend stops bput sending it again on a type-ahead,
+    # ...wait or stun line (Lich releases without the option ignore it).
+    case DRC.bput("order #{item['order_number']} from #{npc}", { 'no_resend' => true }, ORDER_SUCCESS_PATTERN, ORDER_NO_COIN_PATTERN)
+    when ORDER_SUCCESS_PATTERN
+      true
+    when ORDER_NO_COIN_PATTERN
+      DRC.message("***STATUS*** Not enough coin to buy #{item['name']} from #{npc}")
+      false
+    else
+      DRC.message("***STATUS*** No known reply from #{npc} to the order for #{item['name']}; not buying more")
+      false
+    end
   end
 
   # Arguments for find.lic: the town when find knows it, then the NPC.
