@@ -175,7 +175,9 @@ class ScrollSorter
     DRCI.get_item_safe?("#{ord} #{@stacker}", @stacker_container)
     spells = Array.new
 
-    capture = Lich::Util.issue_command("flip my #{@stacker}", /^You flip through the .+, checking each section before closing it\.$/)
+    # Matched as plain text: the raw XML of the flip reply carries markup that
+    # breaks the ^/$ anchors, so the XML capture never found its start line.
+    capture = Lich::Util.issue_command("flip my #{@stacker}", /^You flip through the .+, checking each section before closing it\.$/, usexml: false)
     capture.each do |line|
       case line
       when /The (.+) section/
