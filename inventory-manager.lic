@@ -200,10 +200,10 @@ class InventoryManager
         .gsub(/&(amp|lt|gt|quot|apos|#39);/) { XML_ENTITIES[Regexp.last_match(1)] }
   end
 
-  def capture_command(command, end_pattern, timeout: 3)
+  def capture_command(command, end_pattern, timeout: 3, usexml: true)
     CAPTURE_ATTEMPTS.times do
       waitrt?
-      capture = Lich::Util.issue_command(command, end_pattern, timeout: timeout)
+      capture = Lich::Util.issue_command(command, end_pattern, timeout: timeout, usexml: usexml)
       return capture if capture && !capture.empty?
     end
     DRC.message("inventory-manager: gave up on \"#{command}\" after #{CAPTURE_ATTEMPTS} tries.")
@@ -745,7 +745,9 @@ class InventoryManager
   def check_scroll_stacker(stacker)
     spells = []
     noun = stacker.split.last
-    capture = capture_command("flip my #{noun}", /^You flip through the #{noun}, checking each section before closing it.$/)
+    # Matched as plain text: the raw XML of the flip reply carries markup that
+    # breaks the ^/$ anchors, so the XML capture never found its start line.
+    capture = capture_command("flip my #{noun}", /^You flip through the #{noun}, checking each section before closing it\.$/, usexml: false)
     capture.each do |line|
       if line =~ /The (.+) section has (\d+)/
         spell = "#{Regexp.last_match(1)} (#{Regexp.last_match(2)})"
