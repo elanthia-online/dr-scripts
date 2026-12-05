@@ -1788,6 +1788,15 @@ spell_data:
     mana_type: lunar
     prep: prepare
     guild: Moon Mage
+  Aureate Anamnesis:
+    skill: Utility
+    abbrev: AUA
+    mana: 150
+    ritual: true
+    mana_type: lunar
+    prep: prepare
+    recast: 2
+    guild: Moon Mage
   Braun's Conjecture:
     skill: Utility
     abbrev: BC
