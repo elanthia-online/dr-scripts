@@ -1508,6 +1508,46 @@ RSpec.describe LootProcess do
       it('does not tie') { expect(DRC).not_to have_received(:bput).with('tie my bundle', anything, anything) }
     end
   end
+
+  # @necro_heal gates check_necro_heal and the consume ritual's prepare_consume.
+  # It needs thanatology heal plus a healing spell under necromancer_healing,
+  # keyed by the spell's name in base-spells.yaml: 'Consume Flesh' or 'Devour'.
+  describe '#initialize @necro_heal' do
+    before(:each) do
+      $test_data = OpenStruct.new(
+        spells: OpenStruct.new(rituals: {}),
+        items: OpenStruct.new(gem_nouns: [])
+      )
+    end
+
+    def loot_process(heal:, necromancer_healing:)
+      settings = OpenStruct.new(
+        skinning: {}, thanatology: { 'ritual_type' => 'cycle', 'heal' => heal },
+        zombie: {}, bonebug: {}, necromancer_healing: necromancer_healing, loot_delay: 0
+      )
+      LootProcess.new(settings, double('EquipmentManager'))
+    end
+
+    def necro_heal(**args)
+      loot_process(**args).instance_variable_get(:@necro_heal)
+    end
+
+    it 'is on with heal and Consume Flesh alone' do
+      expect(necro_heal(heal: true, necromancer_healing: { 'Consume Flesh' => { 'mana' => 5 } })).to be_truthy
+    end
+
+    it 'is on with heal and Devour alone' do
+      expect(necro_heal(heal: true, necromancer_healing: { 'Devour' => { 'mana' => 5 } })).to be_truthy
+    end
+
+    it 'is off without a healing spell' do
+      expect(necro_heal(heal: true, necromancer_healing: { 'wound_level_threshold' => 1 })).to be(false)
+    end
+
+    it 'is off when thanatology heal is off' do
+      expect(necro_heal(heal: false, necromancer_healing: { 'Consume Flesh' => { 'mana' => 5 } })).to be(false)
+    end
+  end
 end
 
 # ===================================================================
