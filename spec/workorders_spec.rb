@@ -290,6 +290,18 @@ RSpec.describe WorkOrders do
       end
     end
 
+    context 'when remedy_items gave the order up on quality' do
+      it 'does not look for the master or give the logbook' do
+        workorders.instance_variable_set(:@remedy_order_abandoned, true)
+        allow(DRC).to receive(:bput)
+
+        workorders.send(:complete_work_order, info)
+
+        expect(workorders).not_to have_received(:find_npc)
+        expect(DRC).not_to have_received(:bput)
+      end
+    end
+
     context 'when NPC walks away (bug fix scenario)' do
       it 'retries finding NPC and giving again' do
         call_count = 0
@@ -635,10 +647,38 @@ RSpec.describe WorkOrders do
         allow(DRCI).to receive(:in_hands?).with('salve').and_return(true)
       end
 
-      it 'still disposes and stops on the game line' do
+      let(:notated) { 'You notate the salve in the logbook then bundle it up for delivery.' }
+
+      it 'disposes each refused remedy and gives the order up after REMEDY_QUALITY_RETRIES remakes' do
         reply('bundle', [failure_text])
         expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
-        expect(DRCI).to have_received(:dispose_trash).with('salve', nil, nil)
+
+        tries = described_class::REMEDY_QUALITY_RETRIES + 1
+        expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).exactly(tries).times
+        expect(DRCI).to have_received(:dispose_trash).with('salve', nil, nil).exactly(tries).times
+        expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be(true)
+        expect(Lich::Messaging).to have_received(:msg)
+          .with('bold', /#{tries} remedies came out below the quality this order needs, so giving it up with 0 of 1 bundled/)
+      end
+
+      it 'remakes a refused remedy with herbs topped up for what is left, then bundles' do
+        reply('bundle', [failure_text], [notated], [notated], [notated])
+        expect { workorders.send(:remedy_items, info, {}, recipe, 3) }.not_to raise_error
+
+        expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).exactly(4).times
+        expect(DRCI).to have_received(:dispose_trash).with('salve', nil, nil).once
+        # Once for the order, once after the refusal: still 3 to make.
+        expect(workorders).to have_received(:count_combine_rem).with(100, 3, 'jadice flower', nil).twice
+        expect(DRCI).to have_received(:put_away_item?).with('logbook').exactly(3).times
+        expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be_nil
+      end
+
+      it 'ends after one remedy per item when the bundle reply matches nothing' do
+        reply('bundle', [''])
+        expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+        expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).twice
+        expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be_nil
       end
 
       it 'notates and stows the logbook when another player says the failure text or "you put"' do
