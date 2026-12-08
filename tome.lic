@@ -139,6 +139,11 @@ class Tome
       pause_scripts if @passive
       unless DRCI.get_item?(@@tome)
         DRC.safe_unpause_list @scripts_to_unpause if @passive
+        unless DRCI.exists?(@@tome)
+          DRC.message("Could not find your tome (tome_settings: tome_name: #{@@tome}). Check that you are carrying it and that tome_name matches it. The script will now exit.")
+          exit
+        end
+        pause 10
         next
       end
       result = DRC.bput("study my #{@@tome}",
