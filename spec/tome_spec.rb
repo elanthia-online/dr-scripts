@@ -31,31 +31,44 @@ RSpec.describe 'Tome#monitor_routine' do
     allow(DRCI).to receive(:get_item?).and_return(false)
   end
 
-  context 'when the tome cannot be found' do
-    before { allow(DRCI).to receive(:exists?).with('kuwinite codex').and_return(false) }
+  context 'when TAP says the tome is not there' do
+    [
+      'What were you referring to?',
+      'I could not find what you were referring to.',
+      "I don't know what you are referring to."
+    ].each do |reply|
+      it "unpauses the scripts, names the tome and exits on #{reply.inspect}" do
+        allow(DRCI).to receive(:tap).with('kuwinite codex').and_return(reply)
+        allow(tome).to receive(:pause)
 
-    it 'unpauses the scripts, names the tome and exits without studying' do
-      allow(tome).to receive(:pause)
+        expect { tome.monitor_routine }.to raise_error(SystemExit)
 
-      expect { tome.monitor_routine }.to raise_error(SystemExit)
-
-      expect(DRC).to have_received(:safe_unpause_list).with(['play'])
-      expect(DRC).to have_received(:message).with(/Could not find your tome.*kuwinite codex/)
-      expect(DRCI).to have_received(:get_item?).once
-      expect(DRC).not_to have_received(:bput).with(/^study/, any_args)
+        expect(DRC).to have_received(:safe_unpause_list).with(['play'])
+        expect(DRC).to have_received(:message).with(/Could not find your tome.*kuwinite codex/)
+        expect(DRCI).to have_received(:get_item?).once
+        expect(DRCI).to have_received(:tap).once
+        expect(DRC).not_to have_received(:bput).with(/^study/, any_args)
+      end
     end
   end
 
-  context 'when the tome exists but the GET fails' do
-    before { allow(DRCI).to receive(:exists?).with('kuwinite codex').and_return(true) }
+  # GET and TAP both fail while webbed or rooted, and DRCI.exists? reads that
+  # (or a timed-out TAP) as "not there". That is temporary: wait, don't exit.
+  context 'when the GET fails but TAP does not say the tome is missing' do
+    {
+      'the tome is stowed'        => 'You tap a kuwinite codex inside your satchel.',
+      'the character is immobile' => "You don't seem to be able to move to do that.",
+      'the TAP times out'         => nil
+    }.each do |situation, reply|
+      it "waits 10 seconds before trying again when #{situation}" do
+        allow(DRCI).to receive(:tap).with('kuwinite codex').and_return(reply)
+        allow(tome).to receive(:pause).with(10).and_raise(stop_loop)
 
-    it 'waits 10 seconds before trying again instead of exiting' do
-      allow(tome).to receive(:pause).with(10).and_raise(stop_loop)
+        expect { tome.monitor_routine }.to raise_error(stop_loop)
 
-      expect { tome.monitor_routine }.to raise_error(stop_loop)
-
-      expect(DRC).to have_received(:safe_unpause_list).with(['play'])
-      expect(DRC).not_to have_received(:message)
+        expect(DRC).to have_received(:safe_unpause_list).with(['play'])
+        expect(DRC).not_to have_received(:message)
+      end
     end
   end
 end
