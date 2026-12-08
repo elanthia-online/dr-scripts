@@ -71,4 +71,26 @@ RSpec.describe 'Tome#monitor_routine' do
       end
     end
   end
+
+  # bput reads every game line after its command, so a resumed script's own
+  # "What were you referring to?" could answer TAP and end tome.
+  context 'when the GET fails' do
+    {
+      'TAP says the tome is not there' => ['What were you referring to?', SystemExit],
+      'TAP finds the tome'             => ['You tap a kuwinite codex inside your satchel.', :stop_loop]
+    }.each do |situation, (reply, outcome)|
+      it "taps the tome before unpausing the scripts when #{situation}" do
+        allow(DRCI).to receive(:tap).with('kuwinite codex') do
+          expect(DRC).not_to have_received(:safe_unpause_list)
+          reply
+        end
+        allow(tome).to receive(:pause).with(10).and_raise(stop_loop)
+        error = outcome == :stop_loop ? stop_loop : outcome
+
+        expect { tome.monitor_routine }.to raise_error(error)
+
+        expect(DRC).to have_received(:safe_unpause_list).with(['play'])
+      end
+    end
+  end
 end

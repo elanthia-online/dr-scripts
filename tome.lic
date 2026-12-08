@@ -146,8 +146,10 @@ class Tome
 
       pause_scripts if @passive
       unless DRCI.get_item?(@@tome)
-        DRC.safe_unpause_list @scripts_to_unpause if @passive
+        # TAP before unpausing: a resumed script's own "What were you
+        # referring to?" would otherwise look like the tome is gone.
         tap_reply = DRCI.tap(@@tome).to_s
+        DRC.safe_unpause_list @scripts_to_unpause if @passive
         if TOME_NOT_FOUND_PATTERNS.any? { |pattern| pattern.match?(tap_reply) }
           DRC.message("Could not find your tome (tome_settings: tome_name: #{@@tome}). Check that you are carrying it and that tome_name matches it. The script will now exit.")
           exit
