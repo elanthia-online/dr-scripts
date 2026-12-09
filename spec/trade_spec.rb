@@ -175,6 +175,16 @@ RSpec.describe Trade do
     end
   end
 
+  describe '#reset_caravan_state' do
+    it 'forgets where the caravan was left, says what to do next, and stops' do
+      UserVars.last_seen_caravan = { 'room' => 1234, 'stabled' => true }
+      allow(DRC).to receive(:message)
+      expect { trade.reset_caravan_state }.to raise_error(SystemExit)
+      expect(UserVars.last_seen_caravan).to be_nil
+      expect(DRC).to have_received(:message).with(/Walk to your caravan/)
+    end
+  end
+
   describe 'trade_town' do
     describe '#trade_town_from' do
       it 'uses trade_town first' do

@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.4.0'.freeze
+  VERSION = '1.5.0'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -34,6 +34,9 @@ class Trade
       ],
       [
         { name: 'hunt', regex: /hunt/i, optional: false, description: 'If Trading xp is above half, hunt occasionally using hunting_info: defined in <name>-caravanhunt.yaml' }
+      ],
+      [
+        { name: 'reset', regex: /^reset$/i, optional: false, description: "Forget where your caravan was left. Use it when the script can't find your caravan after a crash, then walk to the caravan and start trade again." }
       ]
     ]
 
@@ -44,6 +47,7 @@ class Trade
     DRC.message("trade version #{VERSION}")
 
     args = parse_args(arg_definitions)
+    reset_caravan_state if args.reset
     @closeup = args.closeup
     @exit = args.exit
     @hunt = args.hunt
@@ -172,6 +176,14 @@ class Trade
     else
       start_up
     end
+  end
+
+  # Forgets everything saved between runs about where the caravan is, then
+  # stops, so the next run starts from the caravan you're standing with.
+  def reset_caravan_state
+    UserVars.last_seen_caravan = nil
+    DRC.message('Forgot where your caravan was left. Walk to your caravan, then start trade again.')
+    exit
   end
 
   # The town you trade from: it must be in the province you trade in, and its
