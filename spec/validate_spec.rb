@@ -589,6 +589,18 @@ RSpec.describe DRYamlValidator do
       expect($error_msgs.grep(/instance of String/)).to be_empty
     end
 
+    it 'keeps the deprecation warning for a deprecated setting in the wrong shape' do
+      instance.send(:run_assertions, assertions, lich_settings('lockpick_buffs' => ['Hasten']), false)
+      expect($error_msgs).to include(a_string_including('lockpick_buffs should be a set of name: value entries'))
+      expect($warn_msgs).to include(a_string_including('THE SETTING lockpick_buffs IS NO LONGER USED'))
+    end
+
+    it 'runs a deprecation check on the corrected copy when the raw value crashes it' do
+      instance.send(:run_assertions, assertions, lich_settings('crossing_training' => 5), false)
+      expect($error_msgs).to include(a_string_including('crossing_training should be a list, not 5'))
+      expect($error_msgs.grep(/assert_that_mech_lore_is_deprecated/)).to be_empty
+    end
+
     it 'reports a check that crashes and still runs the checks after it' do
       ran = []
       instance.define_singleton_method(:assert_that_crashes) { |_s| raise NoMethodError, 'boom' }

@@ -1393,12 +1393,31 @@ class DRYamlValidator
         @test_symbol = symbol
       end
       begin
-        send(symbol, checked)
+        run_assertion(symbol, settings, checked)
       rescue StandardError => e
         error("Could not finish the #{symbol} check (#{e.class}: #{e.message}). A setting it reads is probably laid out wrongly; compare it with the example in base.yaml.")
       end
     end
     checked
+  end
+
+  # Runs one assertion on the corrected copy. A deprecation check asks only
+  # whether an old setting is still there, so it gets the player's own
+  # settings: the copy would hide one in the wrong shape (lockpick_buffs:
+  # [Hasten] becomes {}). If the player's value crashes it, it runs on the
+  # copy instead.
+  #
+  # @param symbol [Symbol]
+  # @param settings [OpenStruct] the player's settings
+  # @param checked [OpenStruct] the corrected copy
+  def run_assertion(symbol, settings, checked)
+    return send(symbol, checked) unless symbol.to_s.end_with?('_deprecated')
+
+    begin
+      send(symbol, settings)
+    rescue StandardError
+      send(symbol, checked)
+    end
   end
 
   # Reports each list or hash setting holding the wrong kind of value, and
