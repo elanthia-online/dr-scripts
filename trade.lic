@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.6'.freeze
+  VERSION = '1.11.7'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -36,6 +36,9 @@ class Trade
   # How long check mode watches for the caravan guide giving up on a lead
   # before it leaves the caravan.
   LEAD_FAIL_WATCH = 5
+  # How long check mode waits for a caravan it is leaving to set off, so it
+  # can step away from it.
+  CARAVAN_DEPART_WAIT = 30
   # How long track_caravan waits for the caravan to turn up in your room
   # before it stops the script.
   CARAVAN_FIND_WAIT = 120
@@ -366,15 +369,34 @@ class Trade
     trip_seconds = caravan_trip_seconds(stop)
     trip_home = trip_home_seconds
     return unless worth_leaving_for?(trip_seconds, trip_home)
+    origin = current_room_id
     # The guide can give up at once; then lead_caravan_to? carries on as it
     # would without check mode.
     return if lead_failed_within?(LEAD_FAIL_WATCH)
 
     UserVars.trade_check = { 'room' => stop, 'left_at' => Time.now.to_i, 'trip_seconds' => trip_seconds }
+    step_away_from_caravan(origin)
     training_cleanup
     run_scripts(@settings.trade_after_scripts)
     DRC.message("Your caravan is leading itself to #{town_name} and should arrive in about #{(trip_seconds / 60.0).ceil} minutes. Run ;trade check again after that.")
     exit
+  end
+
+  # A caravan pulls along anyone standing in its room ("You follow your
+  # caravan.", once a room) until they walk off. Waits for it to set off,
+  # then walks back to +origin+, where the lead started, so the after-scripts
+  # and your training loop start away from it rather than being dragged to
+  # its stop.
+  def step_away_from_caravan(origin)
+    return unless origin
+
+    give_up_at = Time.now.to_f + CARAVAN_DEPART_WAIT
+    pause 0.5 while current_room_id == origin && caravan_present? && Time.now.to_f < give_up_at
+    if current_room_id != origin
+      DRCT.walk_to(origin)
+    elsif caravan_present?
+      DRC.message("Your caravan hasn't set off yet. Walk away from it, or you'll follow it to its stop.")
+    end
   end
 
   # True when a lead of +trip_seconds+ is long enough to leave the caravan

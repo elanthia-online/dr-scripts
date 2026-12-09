@@ -1247,7 +1247,7 @@ touch_self_spells:
     - touch
 
 trade_after_scripts:
-  description: For ;trade check. Scripts to run, in order, each time it leaves the caravan leading itself to an outpost. Each entry is a script name followed by its arguments.
+  description: For ;trade check. Scripts to run, in order, each time it leaves the caravan leading itself to an outpost. They start at the outpost the lead left from, once you have stepped away from the caravan. Each entry is a script name followed by its arguments.
   example:
     - magzon task once
   referenced_by:
