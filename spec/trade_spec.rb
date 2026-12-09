@@ -1099,6 +1099,61 @@ RSpec.describe Trade do
     end
   end
 
+  describe '#recall_caravan?' do
+    # The game's replies when the caravan isn't in your room, as seen in our
+    # logs. "located in..." is followed by the caravan's room title and
+    # description, and came once with a trailing carriage return.
+    let(:located) { 'You recall that your cherry-red caravan should be located in...' }
+    let(:nearby) { 'You seem to recall your cherry-red caravan should be somewhere to the west.' }
+    let(:here) { 'You seem to recall that you left your cherry-red caravan right behind you.' }
+
+    before do
+      trade.instance_variable_set(:@caravan, OpenStruct.new)
+      trade.instance_variable_set(:@last_seen_caravan, [])
+      allow(trade).to receive(:debugging?).and_return(false)
+      allow(Room).to receive(:current).and_return(double('room', id: 7))
+    end
+
+    def replies(*lines)
+      allow(DRC).to receive(:bput) { |_command, *patterns| model_bput([lines.shift], patterns) }
+    end
+
+    def caravan
+      trade.instance_variable_get(:@caravan).to_h
+    end
+
+    it 'learns the caravan from "should be located in..."' do
+      replies(located)
+      expect(trade.recall_caravan?).to be(false)
+      expect(caravan).to eq(adjective: 'cherry-red', noun: 'caravan')
+    end
+
+    it 'learns the caravan from "should be located in..." ending in a carriage return' do
+      replies("#{located}\r")
+      expect(trade.recall_caravan?).to be(false)
+      expect(caravan).to eq(adjective: 'cherry-red', noun: 'caravan')
+    end
+
+    it 'learns the caravan from "should be somewhere to the <direction>"' do
+      replies(nearby)
+      expect(trade.recall_caravan?).to be(false)
+      expect(caravan).to eq(adjective: 'cherry-red', noun: 'caravan')
+    end
+
+    it 'keeps the right noun when the caravan arrives after "located in..."' do
+      replies(located, here)
+      trade.recall_caravan?
+      expect(trade.recall_caravan?).to be(true)
+      expect(caravan).to eq(adjective: 'cherry-red', noun: 'caravan')
+    end
+
+    it 'learns nothing from a reply without "should"' do
+      replies('You recall that your cherry-red caravan is to the west.')
+      expect(trade.recall_caravan?).to be(false)
+      expect(caravan).to eq({})
+    end
+  end
+
   describe '#find_crates' do
     let(:dumped) { [] }
     let(:report) do
@@ -1631,7 +1686,7 @@ RSpec.describe Trade do
             if world[:caravan] == world[:player]
               'You seem to recall that you left your ox-drawn caravan right behind you.'
             else
-              'You recall that your ox-drawn caravan is to the west.'
+              'You seem to recall your ox-drawn caravan should be somewhere to the west.'
             end
           when /to follow/
             world[:follow_told_from] << world[:player]

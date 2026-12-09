@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.3'.freeze
+  VERSION = '1.11.4'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -1088,10 +1088,13 @@ class Trade
       @caravan.adjective ||= description.split.first
       @last_seen_caravan = [current_room_id, Time.now]
       true
-    when /You (?:seem to )?recall that your (?<description>.*) (?<name>.*)/
-      /You recall that your (?<description>.*) (?<name>.*)/ =~ response
-      @caravan.noun ||= name
-      @caravan.adjective ||= description.split.first
+    # The caravan is elsewhere: "You recall that your <caravan> should be
+    # located in..." (with its room after it) or "You seem to recall your
+    # <caravan> should be somewhere to the west." The noun is the word before
+    # "should"; a reply without it teaches nothing rather than a wrong noun.
+    when /You (?:seem to )?recall (?:that )?your (?<description>.*) (?<name>\S+) should/
+      @caravan.noun ||= Regexp.last_match[:name]
+      @caravan.adjective ||= Regexp.last_match[:description].split.first
       false
     when /You are far too occupied/
       DRC.retreat
