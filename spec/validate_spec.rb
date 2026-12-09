@@ -505,53 +505,104 @@ RSpec.describe DRYamlValidator do
     end
   end
 
-  # #7303 stopped pick.lic reading pick_blind and always_pick_blind; ulfhara
-  # still reads pick_blind.
-  describe '#assert_that_priority_weapons_are_skills' do
-    let(:instance) do
-      build.tap { |i| i.instance_variable_set(:@valid_weapon_skills, ['Bow', 'Small Edged', 'Targeted Magic']) }
+  describe 'setting shapes' do
+    let(:repo) { File.expand_path('..', __dir__) }
+    let(:instance) { build.tap { |i| i.send(:setup_data) } }
+    let(:empty_values) { YAML.unsafe_load_file(File.join(repo, 'profiles/base-empty.yaml'))['empty_values'] }
+    let(:base) { YAML.unsafe_load_file(File.join(repo, 'profiles/base.yaml')) }
+
+    before { stub_const('SCRIPT_DIR', repo) }
+
+    # Settings as Lich builds them: base.yaml, the overrides, then
+    # empty_values for anything still unset.
+    def lich_settings(overrides = {})
+      merged = base.merge(overrides)
+      empty_values.each { |key, value| merged[key] = value if merged[key].nil? }
+      OpenStruct.new(merged)
     end
 
-    def check(value)
-      instance.assert_that_priority_weapons_are_skills(OpenStruct.new(priority_weapons: value))
+    def assertions
+      DRYamlValidator.instance_methods.select { |x| x.to_s =~ /^assert_that_/ && DRYamlValidator.instance_method(x).arity == 1 }
     end
 
-    it 'accepts a list of valid weapon skills' do
-      check(['Bow', 'Small Edged'])
+    it 'warns about a lone string in a list setting with an example, and still checks it as a one-entry list' do
+      checked = instance.send(:check_setting_shapes, OpenStruct.new(priority_weapons: 'Bows'))
+      expect($warn_msgs.first).to include('priority_weapons is a single entry, "Bows"')
       expect($error_msgs).to be_empty
+      expect(displayed_messages).to include("priority_weapons:\n  - first entry\n  - second entry")
+      expect(checked.priority_weapons).to eq(['Bows'])
     end
 
-    it 'does nothing when priority_weapons is unset' do
-      check(nil)
+    it 'flags the misspelt skill name in that one-entry list too (the reported priority_weapons: Bows crash)' do
+      instance.send(:run_assertions, assertions, lich_settings('priority_weapons' => 'Bows'), false)
+      expect($warn_msgs).to include(a_string_including('priority_weapons is a single entry'))
+      expect($error_msgs).to include(a_string_including("Invalid priority_weapons: skill name 'Bows'"))
+    end
+
+    it 'replaces a list where a hash belongs with the empty default' do
+      checked = instance.send(:check_setting_shapes, OpenStruct.new(weapon_training: ['Bow']))
+      expect($error_msgs.first).to include('weapon_training should be a set of name: value entries')
+      expect(checked.weapon_training).to eq({})
+    end
+
+    it 'errors on a number where a list belongs, rather than treating it as one entry' do
+      checked = instance.send(:check_setting_shapes, OpenStruct.new(crossing_training: 5))
+      expect($error_msgs.first).to include('crossing_training should be a list, not 5')
+      expect(checked.crossing_training).to eq([])
+    end
+
+    it 'replaces a hash where a list belongs with the empty default' do
+      checked = instance.send(:check_setting_shapes, OpenStruct.new(crossing_training: { 'Athletics' => 1 }))
+      expect($error_msgs.first).to include('crossing_training should be a list')
+      expect(checked.crossing_training).to eq([])
+    end
+
+    it 'leaves a setting with no empty default unset when it is the wrong shape' do
+      checked = instance.send(:check_setting_shapes, OpenStruct.new(cycle_armors: ['Light Armor']))
+      expect($error_msgs.first).to include('cycle_armors should be a set of name: value entries')
+      expect(checked.cycle_armors).to be_nil
+    end
+
+    it 'accepts settings of the right shape, and unset ones' do
+      instance.send(:check_setting_shapes, OpenStruct.new(priority_weapons: ['Bow'], weapon_training: { 'Bow' => 'bow' }, hunting_info: nil))
       expect($error_msgs).to be_empty
+      expect($warn_msgs).to be_empty
     end
 
-    it 'errors with a list example, rather than crashing, when given a single string' do
-      expect { check('Bow') }.not_to raise_error
-      expect($error_msgs.size).to eq(1)
-      expect($error_msgs.first).to include('priority_weapons should be a list of weapon skills, not "Bow"')
-      expect(displayed_messages).to include(a_string_including("priority_weapons:\n", '- Bow'))
+    it "does not change the caller's settings" do
+      settings = OpenStruct.new(priority_weapons: 'Bows')
+      instance.send(:check_setting_shapes, settings)
+      expect(settings.priority_weapons).to eq('Bows')
     end
 
-    it 'also flags an invalid skill name given as a single string' do
-      check('Bows')
-      expect($error_msgs.size).to eq(2)
-      expect($error_msgs.last).to include("Invalid priority_weapons: skill name 'Bows'")
+    it 'runs every check without a String crash when any list or hash setting is a string' do
+      instance.send(:setting_shapes).each_key do |key|
+        instance.send(:run_assertions, assertions, lich_settings(key => 'Bows'), false)
+      end
+      expect($error_msgs.grep(/instance of String/)).to be_empty
     end
 
-    it 'errors without crashing when given a hash' do
-      expect { check('Bow' => true) }.not_to raise_error
-      expect($error_msgs.size).to eq(1)
-      expect($error_msgs.first).to include('priority_weapons should be a list')
+    it 'reports a check that crashes and still runs the checks after it' do
+      ran = []
+      instance.define_singleton_method(:assert_that_crashes) { |_s| raise NoMethodError, 'boom' }
+      instance.define_singleton_method(:assert_that_runs) { |_s| ran << :runs }
+      instance.send(:run_assertions, %i[assert_that_crashes assert_that_runs], OpenStruct.new, false)
+      expect($error_msgs.first).to include('Could not finish the assert_that_crashes check (NoMethodError: boom)')
+      expect(ran).to eq([:runs])
     end
 
-    it 'still flags invalid names inside a list' do
-      check(%w[Bows])
-      expect($error_msgs.size).to eq(1)
-      expect($error_msgs.first).to include("Invalid priority_weapons: skill name 'Bows'")
+    it 'gives every empty_values entry the same shape as the base.yaml default, where base.yaml sets one' do
+      mismatched = empty_values.reject { |key, value| base[key].nil? || base[key].instance_of?(value.class) }
+      expect(mismatched.keys).to be_empty
+    end
+
+    it 'lists no EXTRA_SETTING_SHAPES key that empty_values already covers' do
+      expect(DRYamlValidator::EXTRA_SETTING_SHAPES.keys & empty_values.keys).to be_empty
     end
   end
 
+  # #7303 stopped pick.lic reading pick_blind and always_pick_blind; ulfhara
+  # still reads pick_blind.
   describe '#assert_that_pick_blind_is_deprecated' do
     it 'points at pick_quick_threshold, not the retired always_pick_blind' do
       build.assert_that_pick_blind_is_deprecated(OpenStruct.new(pick_blind: true))
