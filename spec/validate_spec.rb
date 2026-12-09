@@ -507,6 +507,51 @@ RSpec.describe DRYamlValidator do
 
   # #7303 stopped pick.lic reading pick_blind and always_pick_blind; ulfhara
   # still reads pick_blind.
+  describe '#assert_that_priority_weapons_are_skills' do
+    let(:instance) do
+      build.tap { |i| i.instance_variable_set(:@valid_weapon_skills, ['Bow', 'Small Edged', 'Targeted Magic']) }
+    end
+
+    def check(value)
+      instance.assert_that_priority_weapons_are_skills(OpenStruct.new(priority_weapons: value))
+    end
+
+    it 'accepts a list of valid weapon skills' do
+      check(['Bow', 'Small Edged'])
+      expect($error_msgs).to be_empty
+    end
+
+    it 'does nothing when priority_weapons is unset' do
+      check(nil)
+      expect($error_msgs).to be_empty
+    end
+
+    it 'errors with a list example, rather than crashing, when given a single string' do
+      expect { check('Bow') }.not_to raise_error
+      expect($error_msgs.size).to eq(1)
+      expect($error_msgs.first).to include('priority_weapons should be a list of weapon skills, not "Bow"')
+      expect(displayed_messages).to include(a_string_including("priority_weapons:\n", '- Bow'))
+    end
+
+    it 'also flags an invalid skill name given as a single string' do
+      check('Bows')
+      expect($error_msgs.size).to eq(2)
+      expect($error_msgs.last).to include("Invalid priority_weapons: skill name 'Bows'")
+    end
+
+    it 'errors without crashing when given a hash' do
+      expect { check('Bow' => true) }.not_to raise_error
+      expect($error_msgs.size).to eq(1)
+      expect($error_msgs.first).to include('priority_weapons should be a list')
+    end
+
+    it 'still flags invalid names inside a list' do
+      check(%w[Bows])
+      expect($error_msgs.size).to eq(1)
+      expect($error_msgs.first).to include("Invalid priority_weapons: skill name 'Bows'")
+    end
+  end
+
   describe '#assert_that_pick_blind_is_deprecated' do
     it 'points at pick_quick_threshold, not the retired always_pick_blind' do
       build.assert_that_pick_blind_is_deprecated(OpenStruct.new(pick_blind: true))
