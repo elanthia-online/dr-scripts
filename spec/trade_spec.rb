@@ -51,6 +51,13 @@ RSpec.describe Trade do
      %(Mallory whispers, "#{text}")]
   end
 
+  describe 'VERSION' do
+    it 'is a frozen semantic version' do
+      expect(Trade::VERSION).to be_frozen
+      expect(Trade::VERSION).to match(/\A\d+\.\d+\.\d+\z/)
+    end
+  end
+
   # Issue #4201: the container is rummaged and each entry kept only if it is
   # actually a contract. The bug was a substring match (item.include?('contract'))
   # that also matched a "contract case", so the fix matches on the item noun.
