@@ -175,6 +175,47 @@ RSpec.describe Trade do
     end
   end
 
+  # find_contracts numbers the contracts in the contract container, and
+  # parse_contract reads them by that number, so both must look in the same
+  # place. A contract carried anywhere else used to be read in its place.
+  describe 'contracts are read from the contract container only' do
+    before do
+      trade.instance_variable_set(:@contract_container, 'satchel')
+      trade.instance_variable_set(:@town_data, {
+        'Crossing'   => { 'trader_outpost' => { 'id' => 1 }, 'shipment_clerk' => { 'id' => 2 }, 'trade_minister' => { 'id' => 3 } },
+        'Arthe Dale' => { 'trader_outpost' => { 'id' => 4 }, 'shipment_clerk' => { 'id' => 5 }, 'trade_minister' => { 'id' => 6 } }
+      })
+    end
+
+    describe '#parse_contract' do
+      it 'reads the numbered contract in the contract container' do
+        sent = []
+        allow(trade).to receive(:fput) { |command| sent << command }
+        allow(trade).to receive(:get).and_return(
+          ' Trading Contract Issued by:  The Crossing',
+          ' The guild office at Arthe Dale requires delivery of these goods.',
+          'You estimate these goods are currently worth 900 Kronars on delivery.'
+        )
+        contract = trade.parse_contract('second')
+        expect(sent).to eq(['read my second contract in my satchel'])
+        expect(contract.origin_town).to eq('Crossing')
+        expect(contract.destination_town).to eq('Arthe Dale')
+      end
+    end
+
+    describe '#holding_contracts?' do
+      it 'is true when the contract container holds a contract' do
+        allow(trade).to receive(:find_contracts).with('satchel').and_return(['a Trading contract'])
+        expect(trade.holding_contracts?).to be(true)
+      end
+
+      it 'is false when the contract container holds none' do
+        allow(trade).to receive(:find_contracts).with('satchel').and_return([])
+        expect(trade.holding_contracts?).to be(false)
+      end
+    end
+  end
+
   describe '#feed_caravan' do
     let(:messages) { [] }
 
