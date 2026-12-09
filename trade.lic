@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.9.0'.freeze
+  VERSION = '1.10.0'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -296,16 +296,31 @@ class Trade
   end
 
   # The caravan's lead time is only an estimate, so allow it to run late. If
-  # it still isn't here, the lead is marked lost and the script stops: find
-  # the caravan and use ;trade reset.
+  # it still isn't here, look for it at the other trade outposts. If it isn't
+  # at any of them, the lead is marked lost and the script stops: find the
+  # caravan and use ;trade reset.
   def wait_for_caravan_at_stop(trip)
     give_up_at = [Time.now.to_i + CARAVAN_MIN_WAIT, trip['left_at'].to_i + trip['trip_seconds'].to_i + CARAVAN_LATE_GRACE].max
     until recall_caravan?
       if Time.now.to_i >= give_up_at
+        return if search_outposts_for_caravan(trip['room'].to_i)
+
         UserVars.trade_check = trip.merge('lost' => true)
         exit_if_caravan_lost(UserVars.trade_check)
       end
       pause 5
+    end
+  end
+
+  # Visits each trade outpost in the province, nearest first, and stops at
+  # the one where the caravan is waiting. Leads end at outposts, so that is
+  # where a caravan that missed its stop is found. True when found.
+  def search_outposts_for_caravan(checked_room)
+    DRC.message("Your caravan isn't at room #{checked_room}. Looking for it at the trade outposts.")
+    outposts = @trading_towns.values.map { |data| data['trader_outpost']['id'].to_i } - [checked_room]
+    DRCT.sort_destinations(outposts).any? do |outpost|
+      DRCT.walk_to(outpost)
+      recall_caravan?
     end
   end
 

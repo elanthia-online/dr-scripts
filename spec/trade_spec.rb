@@ -394,6 +394,12 @@ RSpec.describe Trade do
       let(:steps) { [] }
 
       before do
+        trade.instance_variable_set(:@trading_towns, {
+          'Crossing'   => { 'trader_outpost' => { 'id' => '2000' } },
+          'Arthe Dale' => { 'trader_outpost' => { 'id' => '4' } },
+          'Dirge'      => { 'trader_outpost' => { 'id' => '7' } }
+        })
+        allow(DRCT).to receive(:sort_destinations) { |rooms| rooms.sort }
         allow(trade).to receive(:pause) { |secs| clock[:now] += secs }
         allow(DRCT).to receive(:walk_to) { |room| steps << [:walk_to, room] }
         %i[track_caravan speed_up_caravan mark_towns dump_expired deliver_contract pay_dues close_out].each do |step|
@@ -422,8 +428,18 @@ RSpec.describe Trade do
         allow(trade).to receive(:recall_caravan?).and_return(false)
         expect { trade.resume_at_caravan }.to raise_error(SystemExit)
         expect(messages).to include(a_string_matching(/not where it was leading itself \(room 2000\).*;trade reset/))
+        expect(steps).to include([:walk_to, 4], [:walk_to, 7])
         expect(UserVars.trade_check).to include('room' => 2000, 'lost' => true)
         expect(clock[:now].to_i).to be >= 1_000_000 + Trade::CARAVAN_LATE_GRACE
+      end
+
+      it 'looks for a caravan that missed its stop at the other outposts, nearest first' do
+        save_trip(left_ago: 600, trip_seconds: 600)
+        allow(trade).to receive(:recall_caravan?) { steps.last == [:walk_to, 7] }
+        trade.resume_at_caravan
+        expect(steps.take(2)).to eq([[:walk_to, 4], [:walk_to, 7]])
+        expect(steps).to include(:deliver_contract)
+        expect(UserVars.trade_check).to be_nil
       end
 
       it 'stables at once when closing up with expire' do
