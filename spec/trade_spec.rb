@@ -58,6 +58,54 @@ RSpec.describe Trade do
     end
   end
 
+  # Whether the caravan was left in a stable decides, on the next start, whether
+  # the script fetches it from that stable or rents a new one. The old check
+  # called include? with a Regexp on the room title, which is an Array of
+  # Strings, so it was always false.
+  describe '#save_caravan_position' do
+    before do
+      UserVars.last_seen_caravan = nil
+      allow(trade).to receive(:caravan_check?).and_return(true)
+    end
+
+    after { UserVars.last_seen_caravan = nil }
+
+    def stand_in(tags:, title: ['[Somewhere]'])
+      allow(Room).to receive(:current).and_return(double('room', id: 42, tags: tags, title: title))
+    end
+
+    it 'records the caravan as stabled in a room tagged caravan_stable' do
+      stand_in(tags: %w[caravan_stable], title: ['[Crossing, Caravan Stable]'])
+      trade.save_caravan_position(42)
+      expect(UserVars.last_seen_caravan).to include('room' => 42, 'stabled' => true)
+    end
+
+    it 'records the caravan as stabled in a room tagged stable or stables' do
+      stand_in(tags: %w[stables])
+      trade.save_caravan_position(42)
+      expect(UserVars.last_seen_caravan['stabled']).to be(true)
+    end
+
+    it 'does not count a room whose title says Barn but is not tagged as a stable' do
+      stand_in(tags: %w[outdoors], title: ['[Farmlands, Old Barn]'])
+      trade.save_caravan_position(42)
+      expect(UserVars.last_seen_caravan['stabled']).to be(false)
+    end
+
+    it 'records not stabled when Lich does not know the room' do
+      allow(Room).to receive(:current).and_return(nil)
+      trade.save_caravan_position(42)
+      expect(UserVars.last_seen_caravan['stabled']).to be(false)
+    end
+
+    it 'records nothing when the caravan is not with you' do
+      stand_in(tags: %w[caravan_stable])
+      allow(trade).to receive(:caravan_check?).and_return(false)
+      trade.save_caravan_position(42)
+      expect(UserVars.last_seen_caravan).to be_nil
+    end
+  end
+
   # Issue #4201: the container is rummaged and each entry kept only if it is
   # actually a contract. The bug was a substring match (item.include?('contract'))
   # that also matched a "contract case", so the fix matches on the item noun.
@@ -673,7 +721,7 @@ RSpec.describe Trade do
           next nil if world[:unknown].include?(world[:player])
 
           here = world[:player]
-          double('room', id: here, title: ['[Road]'], wayto: { (here + 1).to_s => 'east', (here - 1).to_s => 'west' })
+          double('room', id: here, title: ['[Road]'], tags: [], wayto: { (here + 1).to_s => 'east', (here - 1).to_s => 'west' })
         end
         allow(Map).to receive(:dijkstra) do |from, _to|
           [(8..14).to_h { |id| [id, id == from ? nil : id - (id <=> from)] }, {}]
