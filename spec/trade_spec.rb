@@ -175,6 +175,58 @@ RSpec.describe Trade do
     end
   end
 
+  describe 'closing up with expire' do
+    describe '#start_up' do
+      before do
+        trade.instance_variable_set(:@trade_town, 'Crossing')
+        trade.instance_variable_set(:@caravan_coins_on_hand, 0)
+        allow(DRCM).to receive(:wealth).and_return(100)
+        allow(trade).to receive(:caravan_exists?).and_return(true)
+        allow(trade).to receive(:track_caravan)
+        allow(trade).to receive(:speed_up_caravan)
+        allow(trade).to receive(:close_out) { raise SystemExit }
+        allow(trade).to receive(:holding_contracts?).and_return(true)
+      end
+
+      it 'stables the caravan before looking at contracts or leading anywhere' do
+        trade.instance_variable_set(:@closeup, true)
+        trade.instance_variable_set(:@allow_expire, true)
+        expect(trade).not_to receive(:mark_towns)
+        expect { trade.start_up }.to raise_error(SystemExit)
+        expect(trade).to have_received(:close_out)
+      end
+
+      it 'carries on to the contracts when closing up without expire (unchanged)' do
+        trade.instance_variable_set(:@closeup, true)
+        allow(trade).to receive(:mark_towns) { raise 'reached the contracts' }
+        expect { trade.start_up }.to raise_error('reached the contracts')
+        expect(trade).not_to have_received(:close_out)
+      end
+    end
+
+    describe '#validate_requirements' do
+      before do
+        trade.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crossing', storage_containers: [], have_climbing_rope: true))
+        trade.instance_variable_set(:@trading_towns, { 'Crossing' => {} })
+        trade.instance_variable_set(:@trade_town, 'Crossing')
+        trade.instance_variable_set(:@caravan_training_skills, {})
+        trade.instance_variable_set(:@allow_expire, true)
+        allow(XMLData).to receive(:room_title).and_return('[Crossing, Trader Outpost]')
+        allow(DRCI).to receive(:exists?).and_return(true)
+      end
+
+      it 'stops when expire is asked for without stables' do
+        trade.instance_variable_set(:@use_stable, false)
+        expect { trade.validate_requirements(OpenStruct.new) }.to raise_error(SystemExit)
+      end
+
+      it 'allows expire with stables' do
+        trade.instance_variable_set(:@use_stable, true)
+        expect { trade.validate_requirements(OpenStruct.new) }.not_to raise_error
+      end
+    end
+  end
+
   describe '#reset_caravan_state' do
     it 'forgets where the caravan was left, says what to do next, and stops' do
       UserVars.last_seen_caravan = { 'room' => 1234, 'stabled' => true }
