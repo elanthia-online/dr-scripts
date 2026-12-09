@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.10.2'.freeze
+  VERSION = '1.10.3'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -615,7 +615,8 @@ class Trade
     # DESPITE DEDICATED TRAINING, OXEN PERSIST IN FALLING OFF ROPE BRIDGES
     [8637, 8650, nil], [8650, 8637, nil],
     # AIRSHIP EXISTENCE CAUSING PROBLEMS WITH THE TIMETOS
-    [989, 247, nil], [247, 989, nil], [3766, 6872, 600.0], [6872, 6872, 600.0],
+    # The Hvaral <-> Muspar'i sand barge, both ways.
+    [989, 247, nil], [247, 989, nil], [3766, 6872, 600.0], [6872, 3766, 600.0],
     # Shard ladders
     [2525, 9588, nil], [2516, 2950, nil],
     # Segoltha
