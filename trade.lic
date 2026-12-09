@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.2'.freeze
+  VERSION = '1.11.3'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -30,6 +30,9 @@ class Trade
   # its stop yet, and the least time to wait for it in any case.
   CARAVAN_LATE_GRACE = 120
   CARAVAN_MIN_WAIT = 30
+  # Check mode leaves the caravan only on a lead at least this long, and at
+  # least as long as walking back to where you train and back again.
+  CHECK_MIN_LEAD = 300
   # How long check mode watches for the caravan guide giving up on a lead
   # before it leaves the caravan.
   LEAD_FAIL_WATCH = 5
@@ -359,7 +362,7 @@ class Trade
     stop = lead_stop(town_name)
     trip_seconds = caravan_trip_seconds(stop)
     trip_home = trip_home_seconds
-    return unless trip_seconds.positive? && trip_home && trip_home <= trip_seconds
+    return unless worth_leaving_for?(trip_seconds, trip_home)
     # The guide can give up at once; then lead_caravan_to? carries on as it
     # would without check mode.
     return if lead_failed_within?(LEAD_FAIL_WATCH)
@@ -369,6 +372,15 @@ class Trade
     run_scripts(@settings.trade_after_scripts)
     DRC.message("Your caravan is leading itself to #{town_name} and should arrive in about #{(trip_seconds / 60.0).ceil} minutes. Run ;trade check again after that.")
     exit
+  end
+
+  # True when a lead of +trip_seconds+ is long enough to leave the caravan
+  # for: at least CHECK_MIN_LEAD, and at least the walk to where you train and
+  # back (+trip_home+ each way). False when either time is unknown.
+  def worth_leaving_for?(trip_seconds, trip_home)
+    return false unless trip_seconds.positive? && trip_home
+
+    trip_seconds >= [CHECK_MIN_LEAD, 2 * trip_home].max
   end
 
   # True if the caravan guide gives up on the lead within +seconds+.
@@ -405,8 +417,8 @@ class Trade
 
   # Roughly how long it takes you to get back to where you train, measured
   # to your trade town's bank, or its trade outpost if it has no bank.
-  # Leaving the caravan only pays when its lead takes longer than that. nil
-  # when there's no way to tell.
+  # Leaving the caravan only pays when its lead takes longer than the walk
+  # there and back (worth_leaving_for?). nil when there's no way to tell.
   def trip_home_seconds
     town = @town_data[@trade_town] || {}
     target = town.dig('deposit', 'id') || town.dig('trader_outpost', 'id')

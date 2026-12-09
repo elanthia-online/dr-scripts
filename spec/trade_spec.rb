@@ -539,15 +539,15 @@ RSpec.describe Trade do
         allow(Trade).to receive(:restore_certain_transport)
         allow(trade).to receive(:training_cleanup)
         allow(trade).to receive(:lead_failed_within?).and_return(false)
-        # 51 rooms to Arthe Dale's outpost: about 200 seconds of caravan lead.
-        allow(trade).to receive(:compute_path).with(4).and_return([1] + Array.new(49) { |i| 100 + i } + [4])
+        # 101 rooms to Arthe Dale's outpost: about 400 seconds of caravan lead.
+        allow(trade).to receive(:compute_path).with(4).and_return([1] + Array.new(99) { |i| 100 + i } + [4])
         allow(trade).to receive(:time_to_room).with(1, 9).and_return(30.0)
       end
 
       it "saves the lead and stops when it is the leg's last and worth leaving for" do
         expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
-        expect(UserVars.trade_check).to eq('room' => 4, 'left_at' => 1_000_000, 'trip_seconds' => 200)
-        expect(messages).to include(a_string_matching(/leading itself to Arthe Dale.*about 4 minutes/))
+        expect(UserVars.trade_check).to eq('room' => 4, 'left_at' => 1_000_000, 'trip_seconds' => 400)
+        expect(messages).to include(a_string_matching(/leading itself to Arthe Dale.*about 7 minutes/))
       end
 
       it 'runs trade_after_scripts before it stops' do
@@ -588,6 +588,25 @@ RSpec.describe Trade do
 
       it 'rides along when the lead is quicker than getting back to train' do
         allow(trade).to receive(:time_to_room).with(1, 9).and_return(500.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'rides along when the lead is quicker than walking to train and back again' do
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(250.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'leaves on a lead exactly as long as the walk there and back' do
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(200.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
+      end
+
+      it 'rides along on a lead shorter than CHECK_MIN_LEAD, however close home is' do
+        # 51 rooms: about 200 seconds of caravan lead.
+        allow(trade).to receive(:compute_path).with(4).and_return([1] + Array.new(49) { |i| 100 + i } + [4])
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(2.6)
         expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
         expect(UserVars.trade_check).to be_nil
       end
