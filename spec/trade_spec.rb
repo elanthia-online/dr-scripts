@@ -175,6 +175,29 @@ RSpec.describe Trade do
     end
   end
 
+  describe '#forage_grass' do
+    before do
+      trade.instance_variable_set(:@training_token, nil)
+      trade.instance_variable_set(:@no_forage_rooms, [])
+      trade.instance_variable_set(:@cooldown_timers, {})
+      allow(XMLData).to receive(:room_title).and_return('[Northern Trade Road]')
+      allow(trade).to receive(:be_outside_caravan)
+      allow(trade).to receive(:forage?).and_return(false)
+    end
+
+    it 'leaves the road alone while the feedbag holds more than 30 grass' do
+      trade.instance_variable_set(:@current_grass_count, 31)
+      trade.forage_grass
+      expect(trade).not_to have_received(:forage?)
+    end
+
+    it 'forages once the feedbag is down to 30 grass' do
+      trade.instance_variable_set(:@current_grass_count, 30)
+      trade.forage_grass
+      expect(trade).to have_received(:forage?).with('grass')
+    end
+  end
+
   describe 'magic training while the caravan leads you' do
     it 'keeps only Forging off the lead training list' do
       expect(Trade::NOT_TRAINED_WHILE_LEADING).to eq(%w[Forging])
