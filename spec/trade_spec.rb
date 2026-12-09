@@ -11,6 +11,10 @@ RSpec.describe Trade do
   # so a bare allocated instance keeps the parse/filter logic isolated.
   let(:trade) { Trade.allocate }
 
+  # The edges forbid_certain_transport overrides are remembered on the class
+  # until restore_certain_transport puts them back. Start each example clean.
+  before { Trade.instance_variable_set(:@saved_transport, nil) }
+
   # Game-reply matchers must match only the game's own line, not another
   # player's speech, ESP or whisper carrying the same words. These helpers
   # model lich-5: DRC.bput compiles Strings to /x/i, tries each incoming line
@@ -217,6 +221,51 @@ RSpec.describe Trade do
     it "still records a town's own outpost for an ordinary lead (unchanged)" do
       trade.lead_caravan_to?('Leth Deriel')
       expect(trade).to have_received(:save_caravan_position).with(1960)
+    end
+  end
+
+  describe 'forbidding and restoring caravan transport' do
+    let(:rooms) { Hash.new { |all, id| all[id] = OpenStruct.new(id: id, timeto: {}) } }
+    let(:thief_only) { ";e (DRStats.guild == 'Thief') ? 0.2 : nil" }
+
+    before { allow(Room).to receive(:[]) { |id| rooms[id.to_i] } }
+
+    it 'puts a StringProc travel time back as it was, not as a number' do
+      rooms[2525].timeto['9588'] = thief_only
+      trade.forbid_certain_transport
+      expect(rooms[2525].timeto).not_to have_key('9588')
+      Trade.restore_certain_transport
+      expect(rooms[2525].timeto['9588']).to eq(thief_only)
+    end
+
+    it 'leaves an edge the map lacks absent after restoring' do
+      trade.forbid_certain_transport
+      Trade.restore_certain_transport
+      expect(rooms[8637].timeto).not_to have_key('8650')
+      expect(rooms[6872].timeto).not_to have_key('6872')
+    end
+
+    it 'puts back the original time of an edge it only slowed' do
+      rooms[3766].timeto['6872'] = 799
+      trade.forbid_certain_transport
+      expect(rooms[3766].timeto['6872']).to eq(600.0)
+      Trade.restore_certain_transport
+      expect(rooms[3766].timeto['6872']).to eq(799)
+    end
+
+    it 'restores the originals even after forbidding twice' do
+      rooms[472].timeto['473'] = 0.2
+      trade.forbid_certain_transport
+      trade.forbid_certain_transport
+      Trade.restore_certain_transport
+      expect(rooms[472].timeto['473']).to eq(0.2)
+    end
+
+    it 'changes nothing when restoring without forbidding first' do
+      rooms[472].timeto['473'] = 0.2
+      Trade.restore_certain_transport
+      expect(rooms[8637].timeto).to be_empty
+      expect(rooms[472].timeto['473']).to eq(0.2)
     end
   end
 

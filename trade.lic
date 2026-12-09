@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.10.1'.freeze
+  VERSION = '1.10.2'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -608,60 +608,56 @@ class Trade
     end
   end
 
-  def forbid_certain_transport # No-go areas.  Restored on script-end and when not leading caravans
+  # Map edges a caravan can't take, as [from, to, time while leading]. A nil
+  # time removes the edge; a number replaces its travel time. Applied while
+  # planning and leading, then put back exactly as they were.
+  CARAVAN_TRANSPORT_OVERRIDES = [
     # DESPITE DEDICATED TRAINING, OXEN PERSIST IN FALLING OFF ROPE BRIDGES
-    Room[8637].timeto.delete('8650')
-    Room[8650].timeto.delete('8637')
+    [8637, 8650, nil], [8650, 8637, nil],
     # AIRSHIP EXISTENCE CAUSING PROBLEMS WITH THE TIMETOS
-    Room[989].timeto.delete('247')
-    Room[247].timeto.delete('989')
-    Room[3766].timeto['6872'] = 600.0
-    Room[6872].timeto['6872'] = 600.0
+    [989, 247, nil], [247, 989, nil], [3766, 6872, 600.0], [6872, 6872, 600.0],
     # Shard ladders
-    Room[2525].timeto.delete('9588')
-    Room[2516].timeto.delete('2950')
+    [2525, 9588, nil], [2516, 2950, nil],
     # Segoltha
-    Room[1891].timeto.delete('1894')
-    Room[15885].timeto.delete('15886')
-    Room[19458].timeto.delete('1894')
-    Room[19074].timeto.delete('19075')
+    [1891, 1894, nil], [15_885, 15_886, nil], [19_458, 1894, nil], [19_074, 19_075, nil],
     # Faldesu
-    Room[1369].timeto.delete('1370')
-    Room[472].timeto.delete('473')
+    [1369, 1370, nil], [472, 473, nil],
     # Ker'Leor fallen tree and trunk: you climb over, the caravan can't follow.
     # They were the only way between Therengia's east and west outposts, so the
     # two halves can't reach each other.
-    Room[3640].timeto.delete('3641')
-    Room[3641].timeto.delete('3640')
-    Room[3647].timeto.delete('3648')
-    Room[3648].timeto.delete('3647')
+    [3640, 3641, nil], [3641, 3640, nil], [3647, 3648, nil], [3648, 3647, nil]
+  ].freeze
+
+  def forbid_certain_transport # No-go areas.  Restored on script-end and when not leading caravans
+    Trade.remember_transport
+    CARAVAN_TRANSPORT_OVERRIDES.each do |from, to, time|
+      next unless (room = Room[from])
+
+      time.nil? ? room.timeto.delete(to.to_s) : room.timeto[to.to_s] = time
+    end
+  end
+
+  # Records each overridden edge's travel time as the map has it, once per
+  # forbid/restore cycle, so restore_certain_transport can put back exactly
+  # that: an edge the map lacks stays absent, and a StringProc stays a
+  # StringProc instead of becoming a time every character can use.
+  def self.remember_transport
+    @saved_transport ||= CARAVAN_TRANSPORT_OVERRIDES.each_with_object({}) do |(from, to, _time), saved|
+      next unless (room = Room[from])
+
+      saved[[from, to]] = room.timeto.key?(to.to_s) ? room.timeto[to.to_s] : :absent
+    end
   end
 
   def self.restore_certain_transport
-    # THEREN ROPE BRIDGE
-    Room[8637].timeto['8650'] = 180.0
-    Room[8650].timeto['8637'] = 180.0
-    # AIRSHIP
-    Room[989].timeto['247'] = 600.0
-    Room[247].timeto['989'] = 600.0
-    Room[3766].timeto['6872'] = 799.0
-    Room[6872].timeto['6872'] = 799.0
-    # Shard ladders
-    Room[2525].timeto['9588'] = 0.2
-    Room[2516].timeto['2950'] = 0.2
-    # Segoltha
-    Room[15885].timeto['15886'] = 0.2
-    Room[19458].timeto['1894'] = 0.2
-    Room[19074].timeto['19075'] = 0.2
-    Room[1891].timeto['1894'] = 0.2
-    # Faldesu
-    Room[1369].timeto['1370'] = 0.2
-    Room[472].timeto['473'] = 0.2
-    # Ker'Leor fallen tree and trunk
-    Room[3640].timeto['3641'] = 0.2
-    Room[3641].timeto['3640'] = 0.2
-    Room[3647].timeto['3648'] = 0.2
-    Room[3648].timeto['3647'] = 0.2
+    return unless @saved_transport
+
+    @saved_transport.each do |(from, to), time|
+      next unless (room = Room[from])
+
+      time == :absent ? room.timeto.delete(to.to_s) : room.timeto[to.to_s] = time
+    end
+    @saved_transport = nil
   end
 
   def setup_town_data # builds @trading_towns from town_data
