@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.1'.freeze
+  VERSION = '1.11.2'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -333,12 +333,14 @@ class Trade
 
   # Visits each trade outpost in the province, nearest first, and stops at
   # the one where the caravan is waiting. Leads end at outposts, so that is
-  # where a caravan that missed its stop is found. True when found.
+  # where a caravan that missed its stop is found. The lead's own stop is
+  # checked again last, for a caravan that was only running late and arrived
+  # while you searched. True when found.
   def search_outposts_for_caravan(checked_room)
     DRC.message("Your caravan isn't at room #{checked_room}. Looking for it at the trade outposts.")
     outposts = @trading_towns.values.map { |data| data['trader_outpost']['id'].to_i } - [checked_room]
-    DRCT.sort_destinations(outposts).any? do |outpost|
-      DRCT.walk_to(outpost)
+    (DRCT.sort_destinations(outposts) + [checked_room]).any? do |room|
+      DRCT.walk_to(room)
       recall_caravan?
     end
   end

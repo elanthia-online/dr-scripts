@@ -659,9 +659,18 @@ RSpec.describe Trade do
         allow(trade).to receive(:recall_caravan?).and_return(false)
         expect { trade.resume_at_caravan }.to raise_error(SystemExit)
         expect(messages).to include(a_string_matching(/not where it was leading itself \(room 2000\).*;trade reset/))
-        expect(steps).to include([:walk_to, 4], [:walk_to, 7])
+        expect(steps.select { |step| step.is_a?(Array) }.last(3)).to eq([[:walk_to, 4], [:walk_to, 7], [:walk_to, 2000]])
         expect(UserVars.trade_check).to include('room' => 2000, 'lost' => true)
         expect(clock[:now].to_i).to be >= 1_000_000 + Trade::CARAVAN_LATE_GRACE
+      end
+
+      it 'checks the stop again after the search, for a caravan that was only running late' do
+        save_trip(left_ago: 600, trip_seconds: 600)
+        allow(trade).to receive(:recall_caravan?) { steps.last == [:walk_to, 2000] && steps.include?([:walk_to, 7]) }
+        trade.resume_at_caravan
+        expect(steps.select { |step| step.is_a?(Array) }.last(3)).to eq([[:walk_to, 4], [:walk_to, 7], [:walk_to, 2000]])
+        expect(steps).to include(:deliver_contract)
+        expect(UserVars.trade_check).to be_nil
       end
 
       it 'looks for a caravan that missed its stop at the other outposts, nearest first' do
