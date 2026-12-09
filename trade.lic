@@ -5,13 +5,18 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.8.0'.freeze
+  VERSION = '1.9.0'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
 
   # Forage for grass on the road only once the feedbag holds this much or less.
   FORAGE_GRASS_AT = 30
+  # Check mode seldom walks the road with the caravan, so it tops the feedbag
+  # up to this much at each feeding instead, giving up after this many
+  # forages in a row find nothing.
+  FEEDBAG_TOP_UP = 70
+  FORAGE_MISSES_ALLOWED = 5
 
   # Leads that stop somewhere other than a town's trade outpost. Leading to
   # Crossing from Leth Deriel stops at the Leth ferry dock, since a caravan
@@ -1712,6 +1717,29 @@ class Trade
       DRC.message('Your feedbag is out of grass, so the caravan was not fed. Foraging for more along the way.')
     end
     @worn_feedbag ? DRC.bput('wear feedbag', 'You attach') : DRC.bput('stow my feedbag', 'You put')
+    top_up_grass if @check_mode
+  end
+
+  # Forages here until the feedbag holds FEEDBAG_TOP_UP grass. Each run of
+  # check mode is a fresh script, so it counts the bag first.
+  def top_up_grass
+    count_grass
+    unless @no_forage_rooms.any? { |name| XMLData.room_title.include?(name) }
+      misses = 0
+      while @current_grass_count < FEEDBAG_TOP_UP && misses < FORAGE_MISSES_ALLOWED
+        be_outside_caravan
+        if forage?('grass')
+          DRC.bput('put my grass in my feedbag', 'You put', 'What were you')
+          @current_grass_count += 6
+          misses = 0
+        else
+          misses += 1
+        end
+      end
+    end
+    return if @current_grass_count >= 10
+
+    DRC.message("Your feedbag is down to #{@current_grass_count} grass. Refill it before the caravan goes hungry.")
   end
 
   def load_caravan

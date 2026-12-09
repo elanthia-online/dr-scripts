@@ -436,6 +436,44 @@ RSpec.describe Trade do
       end
     end
 
+    describe '#top_up_grass' do
+      before do
+        trade.instance_variable_set(:@no_forage_rooms, ['Crossing'])
+        allow(trade).to receive(:be_outside_caravan)
+        allow(DRC).to receive(:bput).and_return('You put')
+      end
+
+      def bag_holds(count)
+        allow(trade).to receive(:count_grass) { trade.instance_variable_set(:@current_grass_count, count) }
+      end
+
+      it 'counts the bag, then forages until it holds 70' do
+        bag_holds(60)
+        allow(XMLData).to receive(:room_title).and_return('[Arthe Dale, Trader Outpost]')
+        allow(trade).to receive(:forage?).and_return(true)
+        trade.top_up_grass
+        expect(trade).to have_received(:forage?).twice
+        expect(trade.instance_variable_get(:@current_grass_count)).to eq(72)
+      end
+
+      it 'gives up after five forages in a row find nothing, and warns when the bag is nearly empty' do
+        bag_holds(4)
+        allow(XMLData).to receive(:room_title).and_return('[Arthe Dale, Trader Outpost]')
+        allow(trade).to receive(:forage?).and_return(false)
+        trade.top_up_grass
+        expect(trade).to have_received(:forage?).exactly(5).times
+        expect(messages).to include(a_string_matching(/down to 4 grass/))
+      end
+
+      it 'does not forage where foraging is futile' do
+        bag_holds(50)
+        allow(XMLData).to receive(:room_title).and_return('[The Crossing, Trader Outpost]')
+        expect(trade).not_to receive(:forage?)
+        trade.top_up_grass
+        expect(messages).to be_empty
+      end
+    end
+
     describe '#run_scripts' do
       it 'runs each entry in order with its arguments' do
         calls = []
