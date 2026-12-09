@@ -271,6 +271,21 @@ RSpec.describe Trade do
       expect(rooms[472].timeto['473']).to eq(0.2)
     end
 
+    it "keeps the caravan off skill-gated edges and gives them back their StringProcs" do
+      boulder = ";e (DRStats.guild == 'Thief' &&  DRSkill.getmodrank('Athletics') >= 25) ? 0.2 : nil"
+      branch = ";e unless DRSkill.getmodrank('Athletics') >= 540 then nil else 0.2 end"
+      rooms[1907].timeto['9969'] = boulder
+      rooms[9969].timeto['1907'] = boulder
+      rooms[19_459].timeto['2245'] = branch
+      trade.forbid_certain_transport
+      expect([rooms[1907], rooms[9969], rooms[19_459]].map { |room| room.timeto.size }).to eq([0, 0, 0])
+      Trade.restore_certain_transport
+      expect(rooms[1907].timeto['9969']).to eq(boulder)
+      expect(rooms[9969].timeto['1907']).to eq(boulder)
+      expect(rooms[19_459].timeto['2245']).to eq(branch)
+      expect(rooms[2245].timeto).not_to have_key('19459')
+    end
+
     it 'changes nothing when restoring without forbidding first' do
       rooms[472].timeto['473'] = 0.2
       Trade.restore_certain_transport

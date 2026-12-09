@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.10.3'.freeze
+  VERSION = '1.10.4'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -626,7 +626,12 @@ class Trade
     # Ker'Leor fallen tree and trunk: you climb over, the caravan can't follow.
     # They were the only way between Therengia's east and west outposts, so the
     # two halves can't reach each other.
-    [3640, 3641, nil], [3641, 3640, nil], [3647, 3648, nil], [3648, 3647, nil]
+    [3640, 3641, nil], [3641, 3640, nil], [3647, 3648, nil], [3648, 3647, nil],
+    # Edges the map opens by skill, which a caravan can't take whatever yours:
+    # the boulder passage between the Leth road and the Crossing (Thieves with
+    # 25+ Athletics), on the way from the Leth ferry dock to the Crossing's
+    # outpost; and the Obsidian Pass branch climb (540+ Athletics).
+    [1907, 9969, nil], [9969, 1907, nil], [19_459, 2245, nil], [2245, 19_459, nil]
   ].freeze
 
   def forbid_certain_transport # No-go areas.  Restored on script-end and when not leading caravans
