@@ -1,7 +1,7 @@
 ---
 empty_values:
   aim_fillers_stealth: {}
-  aim_fillers: []
+  aim_fillers: {}
   aiming_trainables: []
   alchemy_tools: []
   almanac_no_use_rooms: []
@@ -12,7 +12,7 @@ empty_values:
   athletics_outdoorsmanship_rooms: []
   attack_overrides: {}
   attunement_rooms: []
-  avtalia_array: {}
+  avtalia_array: []
   barb_famine_healing: {}
   base_wayto_overrides: {}
   battle_cries: []
@@ -29,7 +29,7 @@ empty_values:
   classes_to_teach: []
   combat_spell_training: {}
   consumable_lockboxes: []
-  cornmaze_containers: {}
+  cornmaze_containers: []
   craft_overrides: {}
   crafting_training_spells: {}
   crossing_training: []
@@ -70,7 +70,7 @@ empty_values:
   loot_specials: []
   loot_subtractions: []
   magic_training: {}
-  maze_junk: {}
+  maze_junk: []
   mining_buddy_vein_list: []
   necromancer_healing: {}
   noheal_empathylink: []
@@ -124,7 +124,7 @@ empty_values:
   walkingastro_no_use_scripts: []
   wand_watcher_no_use_rooms: []
   wand_watcher_no_use_scripts: []
-  wands: []
+  wands: {}
   weapon_training: {}
   whirlwind_trainables: []
   zombie: {}

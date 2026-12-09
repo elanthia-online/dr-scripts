@@ -29,6 +29,25 @@ class DRYamlValidator
     'picking_box_storage' => 'pick: too_hard_container and/or pick: blacklist_container'
   }.freeze
 
+  # List settings whose every reader copes with a single string (include? or
+  # Array()), so one written as a string is a warning, not an error:
+  # backstab and priority_weapons in combat-trainer; hunting_buddies in
+  # hunting-buddy, droughtmans and empathylink. Check every reader before
+  # adding a key; a missing key only means an error where a warning would do.
+  SINGLE_ENTRY_LIST_SETTINGS = %w[backstab hunting_buddies priority_weapons].freeze
+
+  # Shapes of the list/hash settings the checks read that have no entry in
+  # base-empty.yaml's empty_values. These default to nil, and scripts test for
+  # nil, so they can't be given an empty default there.
+  EXTRA_SETTING_SHAPES = {
+    'backstab'                            => Array,
+    'crossing_training_requires_movement' => Array,
+    'cycle_armors'                        => Hash,
+    'cycle_armors_regalia'                => Array,
+    'cyclic_cycle_skills'                 => Array,
+    'mines_to_mine'                       => Array
+  }.freeze
+
   def initialize
     arg_definitions = [[
       { name: 'verbose', regex: /verbose/i, optional: true }
@@ -85,13 +104,7 @@ class DRYamlValidator
 
     respond("")
     respond("  CHECKING: #{assertions.size} different potential errors in [#{checkname}-setup.yaml]")
-    assertions.each do |symbol|
-      if args.verbose
-        respond("  #{symbol}")
-        @test_symbol = symbol
-      end
-      send(symbol, settings)
-    end
+    settings = run_assertions(assertions, settings, args.verbose)
 
     if !settings.hunting_file_list.empty?
       respond("")
@@ -108,13 +121,7 @@ class DRYamlValidator
         end
         respond("  CHECKING: #{assertions.size} different potential errors in file [#{checkname}-#{file}.yaml]")
         settings_set = file == 'setup' ? get_settings : get_settings([file])
-        assertions.each do |symbol|
-          if args.verbose
-            respond("  #{symbol}")
-            @test_symbol = symbol
-          end
-          send(symbol, settings_set)
-        end
+        run_assertions(assertions, settings_set, args.verbose)
         respond("")
       end
     end
@@ -1088,20 +1095,6 @@ class DRYamlValidator
     end
   end
 
-  def assert_that_cornmaze_containers_is_an_array(settings)
-    return if settings.cornmaze_containers.empty? or settings.cornmaze_containers.is_a?(Array)
-
-    list = <<~LIST
-      cornmaze_containers:
-                 - haversack
-                 - portal
-                 - hip pouch
-    LIST
-
-    error("cornmaze_containers should be a list of containers like this works:")
-    echo("#{list}")
-  end
-
   def assert_that_crossing_training_config_is_valid(settings)
     return unless settings.crossing_training
 
@@ -1139,12 +1132,6 @@ class DRYamlValidator
       error("You do not have an activation message for #{wand_name}.  This means it will not be possible to detect when the wand was activated successfully.") if wand_settings['activation message'] == nil
       error("You do not have a container set for #{wand_name} in wands:.  This will prevent it from working.") if wand_settings['container'] == nil
     end
-  end
-
-  def assert_that_backstab_is_not_an_array(settings)
-    return unless settings.backstab && !settings.backstab.is_a?(Array)
-
-    error("setting backstab is defined as \"#{settings.backstab}\" which is not correct. A correct setting is a list of weapons to use when backstabbing, see base.yaml for an example.")
   end
 
   def assert_that_prehunt_buffs_is_deprecated(settings)
@@ -1385,6 +1372,104 @@ class DRYamlValidator
     data.is_a?(Hash) ? data : {}
   rescue Psych::Exception, SystemCallError
     {}
+  end
+
+  # Runs every assertion against one settings file. Settings of the wrong
+  # shape are reported first, and the assertions see a corrected copy, so a
+  # string where a list belongs is reported instead of crashing the run. An
+  # assertion that still crashes (a malformed entry inside a list, say) is
+  # reported as an error, and the rest still run.
+  #
+  # @param assertions [Array<Symbol>]
+  # @param settings [OpenStruct]
+  # @param verbose [Boolean] print each assertion's name as it runs
+  # @return [OpenStruct] the corrected copy of settings
+  def run_assertions(assertions, settings, verbose)
+    @test_symbol = nil
+    checked = check_setting_shapes(settings)
+    assertions.each do |symbol|
+      if verbose
+        respond("  #{symbol}")
+        @test_symbol = symbol
+      end
+      begin
+        run_assertion(symbol, settings, checked)
+      rescue StandardError => e
+        error("Could not finish the #{symbol} check (#{e.class}: #{e.message}). A setting it reads is probably laid out wrongly; compare it with the example in base.yaml.")
+      end
+    end
+    checked
+  end
+
+  # Runs one assertion on the corrected copy. A deprecation check asks only
+  # whether an old setting is still there, so it gets the player's own
+  # settings: the copy would hide one in the wrong shape (lockpick_buffs:
+  # [Hasten] becomes {}). If the player's value crashes it, it runs on the
+  # copy instead.
+  #
+  # @param symbol [Symbol]
+  # @param settings [OpenStruct] the player's settings
+  # @param checked [OpenStruct] the corrected copy
+  def run_assertion(symbol, settings, checked)
+    return send(symbol, checked) unless symbol.to_s.end_with?('_deprecated')
+
+    begin
+      send(symbol, settings)
+    rescue StandardError
+      send(symbol, checked)
+    end
+  end
+
+  # Reports each list or hash setting holding the wrong kind of value, and
+  # returns a copy of settings with those values replaced. A lone string in a
+  # list setting becomes a one-entry list, so its name is still checked; it is
+  # a warning for SINGLE_ENTRY_LIST_SETTINGS, whose readers cope with one, and
+  # an error elsewhere (corn-maze crashes on cornmaze_containers: haversack).
+  # Any other mismatch is an error, and becomes the setting's empty default.
+  #
+  # @param settings [OpenStruct]
+  # @return [OpenStruct]
+  def check_setting_shapes(settings)
+    checked = settings.dup
+    setting_shapes.each do |key, shape|
+      value = settings[key]
+      next if value.nil? || value.is_a?(shape)
+
+      if shape == Array && value.is_a?(String) && SINGLE_ENTRY_LIST_SETTINGS.include?(key)
+        warn("#{key} is a single entry, #{value.inspect}. It works, but write it as a list. For example:")
+      else
+        error("#{key} should be #{shape == Array ? 'a list' : 'a set of name: value entries'}, not #{value.inspect[0, 60]}. For example:")
+      end
+      checked[key] = shape == Array && value.is_a?(String) ? [value] : empty_values[key]&.dup
+      respond(shape_example(key, shape))
+    end
+    checked
+  end
+
+  # @return [Hash{String => Class}] Array or Hash for each list/hash setting
+  def setting_shapes
+    @setting_shapes ||= empty_values.transform_values(&:class)
+                                    .select { |_key, shape| [Array, Hash].include?(shape) }
+                                    .merge(EXTRA_SETTING_SHAPES)
+  end
+
+  # The defaults Lich gives unset settings (base-empty.yaml empty_values).
+  #
+  # @return [Hash{String => Object}]
+  def empty_values
+    @empty_values ||= begin
+      values = profile_data(File.join(SCRIPT_DIR, 'profiles', 'base-empty.yaml'))['empty_values']
+      values.is_a?(Hash) ? values : {}
+    end
+  end
+
+  # @param key [String]
+  # @param shape [Class] Array or Hash
+  # @return [String] a YAML snippet of the right shape
+  def shape_example(key, shape)
+    return "#{key}:\n  - first entry\n  - second entry" if shape == Array
+
+    "#{key}:\n  first name: value\n  second name: value\n(see base.yaml for what #{key} takes)"
   end
 
   def warn(message)
