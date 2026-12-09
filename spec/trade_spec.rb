@@ -220,6 +220,34 @@ RSpec.describe Trade do
     end
   end
 
+  # Expired contracts used to stay in the counts the next leg was planned
+  # from, so the caravan could set off for a dead contract's town and only
+  # drop its crate on arrival.
+  describe '#drop_expired_contracts' do
+    before do
+      trade.instance_variable_set(:@contract_container, 'satchel')
+      allow(trade).to receive(:find_crates)
+      allow(DRC).to receive(:bput)
+      allow(trade).to receive(:mark_towns)
+    end
+
+    it 'drops an expired contract and its crate, then counts the contracts again' do
+      trade.instance_variable_set(:@held_contracts, [OpenStruct.new(expired: false), OpenStruct.new(expired: true, origin_town: 'Dirge')])
+      allow(trade).to receive(:gather_contracts) { trade.instance_variable_set(:@held_contracts, [OpenStruct.new(expired: false)]) }
+      trade.drop_expired_contracts
+      expect(trade).to have_received(:find_crates).with('Dirge')
+      expect(DRC).to have_received(:bput).with('get my second contract from satchel', 'You get')
+      expect(trade).to have_received(:mark_towns)
+    end
+
+    it 'leaves the counts alone when nothing has expired' do
+      trade.instance_variable_set(:@held_contracts, [OpenStruct.new(expired: false)])
+      trade.drop_expired_contracts
+      expect(trade).not_to have_received(:mark_towns)
+      expect(DRC).not_to have_received(:bput)
+    end
+  end
+
   describe 'check mode' do
     let(:messages) { [] }
     let(:clock) { { now: Time.at(1_000_000) } }

@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.10.0'.freeze
+  VERSION = '1.10.1'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -475,7 +475,7 @@ class Trade
     close_out if @closeup && @allow_expire
     if holding_contracts?
       mark_towns
-      dump_expired
+      drop_expired_contracts
       check_for_emergency_delivery
       set_next_outpost
     else
@@ -573,6 +573,7 @@ class Trade
       DRCT.walk_to(find_closest_id('trader_outpost'))
       feed_caravan
       mark_towns
+      drop_expired_contracts
       check_for_emergency_delivery unless @closeup
       set_next_outpost
       echo "Destination town is #{find_town(@current_caravan_destination)}"
@@ -1786,8 +1787,17 @@ class Trade
     @caravan.adjective && @caravan.noun
   end
 
-  def dump_expired # checks for expired contracts, and gets rid of them and the matching crate. TODO: recheck contracts before tossing them.  Hasn't broken yet, but...
-    return unless @held_contracts
+  # Drops expired contracts and their crates, then counts the contracts
+  # again, so the next leg is planned without them.
+  def drop_expired_contracts
+    mark_towns if dump_expired
+  end
+
+  # Checks for expired contracts, and gets rid of them and the matching crate.
+  # TODO: recheck contracts before tossing them. Hasn't broken yet, but...
+  # @return [Boolean] true when it dropped any
+  def dump_expired
+    return false unless @held_contracts
 
     @held_contracts.each_with_index do |contract, index|
       next unless contract['expired']
@@ -1796,8 +1806,10 @@ class Trade
       DRC.bput("get my #{$ORDINALS[index]} contract from #{@contract_container}", 'You get')
       DRC.bput('drop my contract', 'You drop')
       gather_contracts
-      return dump_expired
+      dump_expired
+      return true
     end
+    false
   end
 
   def dump_crate(ordinal) # removes a crate
