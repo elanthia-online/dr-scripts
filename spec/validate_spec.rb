@@ -545,6 +545,13 @@ RSpec.describe DRYamlValidator do
       expect(checked.weapon_training).to eq({})
     end
 
+    it 'errors on a lone string in a list setting whose readers crash on one, and still checks it as one entry' do
+      checked = instance.send(:check_setting_shapes, OpenStruct.new(cornmaze_containers: 'haversack'))
+      expect($error_msgs.first).to include('cornmaze_containers should be a list, not "haversack"')
+      expect($warn_msgs).to be_empty
+      expect(checked.cornmaze_containers).to eq(['haversack'])
+    end
+
     it 'errors on a number where a list belongs, rather than treating it as one entry' do
       checked = instance.send(:check_setting_shapes, OpenStruct.new(crossing_training: 5))
       expect($error_msgs.first).to include('crossing_training should be a list, not 5')
@@ -598,6 +605,11 @@ RSpec.describe DRYamlValidator do
 
     it 'lists no EXTRA_SETTING_SHAPES key that empty_values already covers' do
       expect(DRYamlValidator::EXTRA_SETTING_SHAPES.keys & empty_values.keys).to be_empty
+    end
+
+    it 'lists only list settings in SINGLE_ENTRY_LIST_SETTINGS' do
+      shapes = instance.send(:setting_shapes)
+      expect(DRYamlValidator::SINGLE_ENTRY_LIST_SETTINGS.map { |key| shapes[key] }.uniq).to eq([Array])
     end
   end
 

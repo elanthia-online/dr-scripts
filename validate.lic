@@ -29,6 +29,13 @@ class DRYamlValidator
     'picking_box_storage' => 'pick: too_hard_container and/or pick: blacklist_container'
   }.freeze
 
+  # List settings whose every reader copes with a single string (include? or
+  # Array()), so one written as a string is a warning, not an error:
+  # backstab and priority_weapons in combat-trainer; hunting_buddies in
+  # hunting-buddy, droughtmans and empathylink. Check every reader before
+  # adding a key; a missing key only means an error where a warning would do.
+  SINGLE_ENTRY_LIST_SETTINGS = %w[backstab hunting_buddies priority_weapons].freeze
+
   # Shapes of the list/hash settings the checks read that have no entry in
   # base-empty.yaml's empty_values. These default to nil, and scripts test for
   # nil, so they can't be given an empty default there.
@@ -1396,10 +1403,10 @@ class DRYamlValidator
 
   # Reports each list or hash setting holding the wrong kind of value, and
   # returns a copy of settings with those values replaced. A lone string in a
-  # list setting is a warning, since some scripts cope with one (combat-trainer
-  # with priority_weapons: Small Edged) and others crash; it becomes a
-  # one-entry list, so its name is still checked. Anything else is an error,
-  # and becomes the setting's empty default.
+  # list setting becomes a one-entry list, so its name is still checked; it is
+  # a warning for SINGLE_ENTRY_LIST_SETTINGS, whose readers cope with one, and
+  # an error elsewhere (corn-maze crashes on cornmaze_containers: haversack).
+  # Any other mismatch is an error, and becomes the setting's empty default.
   #
   # @param settings [OpenStruct]
   # @return [OpenStruct]
@@ -1409,13 +1416,12 @@ class DRYamlValidator
       value = settings[key]
       next if value.nil? || value.is_a?(shape)
 
-      if shape == Array && value.is_a?(String)
-        warn("#{key} is a single entry, #{value.inspect}. Write it as a list: some scripts cope with a single entry, others crash on one. For example:")
-        checked[key] = [value]
+      if shape == Array && value.is_a?(String) && SINGLE_ENTRY_LIST_SETTINGS.include?(key)
+        warn("#{key} is a single entry, #{value.inspect}. It works, but write it as a list. For example:")
       else
         error("#{key} should be #{shape == Array ? 'a list' : 'a set of name: value entries'}, not #{value.inspect[0, 60]}. For example:")
-        checked[key] = empty_values[key]&.dup
       end
+      checked[key] = shape == Array && value.is_a?(String) ? [value] : empty_values[key]&.dup
       respond(shape_example(key, shape))
     end
     checked
