@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.0'.freeze
+  VERSION = '1.11.1'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -34,14 +34,17 @@ class Trade
   # before it leaves the caravan.
   LEAD_FAIL_WATCH = 5
 
-  # A contract reads "to be delivered within (about|a bit over) <n> <unit>".
+  # A contract reads "to be delivered within <span>.", where the span is one
+  # or two "(about|a bit over) <n> <unit>" parts joined by "and", for example
+  # "1 andu and about 3 anlaen". The deadline is the sum of the parts.
   # Seconds per unit, from the TIME INFO conversions on Elanthipedia's
   # Elanthian time page. A unit not listed gives the contract no deadline.
-  CONTRACT_DEADLINE = /^\s*to be delivered within (?:about |a bit over )?(?<count>\d+|an?) (?<unit>[a-z]+)/i
+  CONTRACT_DEADLINE = /^\s*to be delivered within (?<span>.+?)\.?\s*$/i
+  CONTRACT_DEADLINE_PART = /\A(?:about |a bit over )?(?<count>\d+|an?) (?<unit>[a-z]+)\z/i
   CONTRACT_TIME_UNITS = {
     'roisan' => 60, 'roisaen' => 60,
     'hour' => 900, 'hours' => 900,
-    'anlas' => 1800, 'anlaen' => 1800,
+    'anlas' => 1800, 'anlaen' => 1800, 'anlasaen' => 1800,
     'day' => 21_600, 'days' => 21_600,
     'andu' => 86_400, 'andaen' => 86_400
   }.freeze
@@ -1137,7 +1140,7 @@ class Trade
         contract.origin_minister = @town_data[contract.origin_town]['trade_minister']['id']
         contract.origin_outpost = @town_data[contract.origin_town]['trader_outpost']['id']
       elsif (due = line.match(CONTRACT_DEADLINE))
-        contract.deadline = contract_deadline(due[:count], due[:unit])
+        contract.deadline = contract_deadline(due[:span])
       elsif line =~ /This contract has yet to be/
         contract.presented = false
       elsif line =~ /The contract is now useless since it has expired\./
@@ -1156,13 +1159,19 @@ class Trade
     contract
   end
 
-  # When a contract read now is due, from its "<count> <unit>" (count may be
-  # "a" or "an"), or nil for a unit not in CONTRACT_TIME_UNITS.
-  def contract_deadline(count, unit)
-    seconds = CONTRACT_TIME_UNITS[unit.downcase]
-    return nil unless seconds
+  # When a contract read now is due, from the span after "delivered within":
+  # one or more "<count> <unit>" parts joined by "and" (count may be "a" or
+  # "an"), summed. Nil if any part doesn't parse or has a unit not in
+  # CONTRACT_TIME_UNITS, so a misread never makes a contract look due sooner.
+  def contract_deadline(span)
+    seconds = span.split(/\s+and\s+/i).sum do |part|
+      parsed = part.strip.match(CONTRACT_DEADLINE_PART)
+      per_unit = parsed && CONTRACT_TIME_UNITS[parsed[:unit].downcase]
+      return nil unless per_unit
 
-    Time.now + (count =~ /\A\d+\z/ ? count.to_i : 1) * seconds
+      (parsed[:count] =~ /\A\d+\z/ ? parsed[:count].to_i : 1) * per_unit
+    end
+    Time.now + seconds
   end
 
   # True when your contract container holds at least one contract. Contracts

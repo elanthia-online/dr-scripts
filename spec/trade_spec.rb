@@ -322,8 +322,8 @@ RSpec.describe Trade do
     end
   end
 
-  # The deadline wording comes from urbaj-dr's trade-check fork and has not
-  # been checked against a contract read in game; the units come from
+  # The deadline lines below marked "seen in game" are copied from contracts
+  # read in game (our logs, and issue #4180); the units come from
   # Elanthipedia's Elanthian time page.
   describe 'contract deadlines' do
     let(:now) { Time.at(1_000_000) }
@@ -351,11 +351,20 @@ RSpec.describe Trade do
       end
 
       {
-        '  to be delivered within about 3 anlaen.'      => 3 * 1800,
-        '  to be delivered within a bit over 2 andaen.' => 2 * 86_400,
-        '  to be delivered within about an hour.'       => 900,
-        '  to be delivered within 1 day.'               => 21_600,
-        '  to be delivered within about 40 roisaen.'    => 40 * 60
+        # Seen in game.
+        '  to be delivered within about 4 anlaen.'                  => 4 * 1800,
+        '  to be delivered within a bit over 10 anlaen.'            => 10 * 1800,
+        '  to be delivered within about 2 andaen.'                  => 2 * 86_400,
+        '  to be delivered within about 1 andu.'                    => 86_400,
+        '  to be delivered within 1 andu and 8 anlaen.'             => 86_400 + 8 * 1800,
+        '  to be delivered within 1 andu and about 3 anlaen.'       => 86_400 + 3 * 1800,
+        '  to be delivered within 2 andaen and a bit over 1 anlas.' => 2 * 86_400 + 1800,
+        # Units from the Elanthian time page, not yet seen on a contract.
+        '  to be delivered within about an hour.'                   => 900,
+        '  to be delivered within 1 day.'                           => 21_600,
+        '  to be delivered within about 40 roisaen.'                => 40 * 60,
+        '  to be delivered within about 3 anlasaen.'                => 3 * 1800,
+        '  to be delivered within 2 anlaen and 10 roisaen.'         => 2 * 1800 + 10 * 60
       }.each do |line, seconds|
         it "reads #{line.strip.inspect} as due in #{seconds} seconds" do
           expect(deadline_from(line)).to eq(now + seconds)
@@ -364,6 +373,10 @@ RSpec.describe Trade do
 
       it 'gives no deadline for a unit it does not know' do
         expect(deadline_from('  to be delivered within about 2 fortnights.')).to be_nil
+      end
+
+      it 'gives no deadline when any part of a compound deadline has a unit it does not know' do
+        expect(deadline_from('  to be delivered within 1 andu and about 2 fortnights.')).to be_nil
       end
 
       it "ignores another player's speech about a deadline" do
