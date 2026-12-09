@@ -175,6 +175,58 @@ RSpec.describe Trade do
     end
   end
 
+  describe '#feed_caravan' do
+    let(:messages) { [] }
+
+    before do
+      trade.instance_variable_set(:@caravan, OpenStruct.new(adjective: 'ox-drawn', noun: 'caravan'))
+      trade.instance_variable_set(:@equipment_manager, double('equipment manager', empty_hands: nil))
+      trade.instance_variable_set(:@worn_feedbag, true)
+      trade.instance_variable_set(:@current_grass_count, 40)
+      allow(DRC).to receive(:message) { |text| messages << text }
+    end
+
+    def give_reply(line)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        case command
+        when 'remove my feedbag' then 'You remove'
+        when /^give /            then model_bput([line], patterns)
+        else ''
+        end
+      end
+    end
+
+    def grass
+      trade.instance_variable_get(:@current_grass_count)
+    end
+
+    it 'uses one grass when the driver takes the feedbag (unchanged)' do
+      give_reply('The driver takes the feedbag from you and feeds the oxen.')
+      trade.feed_caravan
+      expect(grass).to eq(39)
+    end
+
+    it 'uses one grass when the animals eat from the feedbag' do
+      give_reply('The ox sticks its nose into your feedbag and munches away happily.')
+      trade.feed_caravan
+      expect(grass).to eq(39)
+    end
+
+    it 'zeroes the count and says so when the driver finds the feedbag empty' do
+      give_reply('The driver takes a look into the feedbag and shakes his head.')
+      trade.feed_caravan
+      expect(grass).to eq(0)
+      expect(messages).to include(a_string_matching(/out of grass/))
+    end
+
+    it "ignores another player's speech about an empty feedbag" do
+      give_reply(player_lines('The driver takes a look into the feedbag and shakes his head').first)
+      trade.feed_caravan
+      expect(grass).to eq(40)
+      expect(messages).to be_empty
+    end
+  end
+
   describe '#count_grass' do
     let(:real_look) { 'In the feedbag you see some grass, some grass and some grass.' }
 

@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.0.1'.freeze
+  VERSION = '1.0.2'.freeze
 
   def initialize
     arg_definitions = [
@@ -1449,12 +1449,21 @@ class Trade
       'The driver takes the feedbag from you',
       'You offer the .* feedbag to the caravan driver',
       'The .* sniffs disinterestedly at your .* feedbag',
-      'The .* sticks its nose into your feedbag and munches away happily'
+      'The .* sticks its nose into your feedbag and munches away happily',
+      '^The driver takes a look into the feedbag and shakes his head'
     ]
     @equipment_manager.empty_hands
     @worn_feedbag = DRC.bput('remove my feedbag', 'You remove', 'You aren.t wearing that', 'Remove what') == 'You remove' if @worn_feedbag
     DRC.bput('get my feedbag', 'You get') unless @worn_feedbag
-    @current_grass_count -= 1 if ['The driver takes the feedbag from you', 'The .* sticks its nose into your feedbag and munches away happily'].include?(DRC.bput("give #{@caravan.adjective} #{@caravan.noun}", feed_messages))
+    case DRC.bput("give #{@caravan.adjective} #{@caravan.noun}", feed_messages)
+    when 'The driver takes the feedbag from you', /sticks its nose into your feedbag/
+      @current_grass_count -= 1
+    when /takes a look into the feedbag and shakes his head/
+      # The feedbag is empty. A zero count makes forage_grass refill it on
+      # the next stretch of road.
+      @current_grass_count = 0
+      DRC.message('Your feedbag is out of grass, so the caravan was not fed. Foraging for more along the way.')
+    end
     @worn_feedbag ? DRC.bput('wear feedbag', 'You attach') : DRC.bput('stow my feedbag', 'You put')
   end
 
