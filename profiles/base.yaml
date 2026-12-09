@@ -1323,6 +1323,10 @@ caravan_training_skills:
 caravan_recipes:
 # Do you want to use Trading tasks while delivering contracts?
 trade_tasks: true
+# ;trade check only: scripts to run before it walks back to a caravan it left on a lead, and after it leaves one,
+# for example "- magzon task once". Each entry is a script name and its arguments.
+trade_before_scripts: []
+trade_after_scripts: []
 
 # Lumber settings
 forests_to_chop:

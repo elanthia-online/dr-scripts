@@ -279,6 +279,17 @@ RSpec.describe Trade do
         expect(DRCT).to have_received(:walk_to).with(2000)
       end
 
+      it 'runs trade_before_scripts in check mode before walking back' do
+        save_trip(left_ago: 700, trip_seconds: 600)
+        trade.instance_variable_set(:@check_mode, true)
+        trade.instance_variable_set(:@settings, OpenStruct.new(trade_before_scripts: ['gosafe']))
+        order = []
+        allow(DRC).to receive(:wait_for_script_to_complete) { |name, _args| order << name }
+        allow(DRCT).to receive(:walk_to) { |room| order << room }
+        trade.go_to_saved_trip
+        expect(order).to eq(['gosafe', 2000])
+      end
+
       it 'stops without walking while the caravan is lost' do
         UserVars.trade_check = { 'room' => 2000, 'left_at' => 0, 'trip_seconds' => 600, 'lost' => true }
         expect { trade.go_to_saved_trip }.to raise_error(SystemExit)
@@ -290,6 +301,7 @@ RSpec.describe Trade do
       before do
         trade.instance_variable_set(:@check_mode, true)
         trade.instance_variable_set(:@closeup, nil)
+        trade.instance_variable_set(:@settings, OpenStruct.new)
         trade.instance_variable_set(:@current_caravan_destination, 4)
         trade.instance_variable_set(:@trade_town, 'Crossing')
         trade.instance_variable_set(:@trading_towns, { 'Arthe Dale' => { 'trader_outpost' => { 'id' => '4' } } })
@@ -311,6 +323,12 @@ RSpec.describe Trade do
         expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
         expect(UserVars.trade_check).to eq('room' => 4, 'left_at' => 1_000_000, 'trip_seconds' => 200)
         expect(messages).to include(a_string_matching(/leading itself to Arthe Dale.*about 4 minutes/))
+      end
+
+      it 'runs trade_after_scripts before it stops' do
+        trade.instance_variable_set(:@settings, OpenStruct.new(trade_after_scripts: ['magzon task once']))
+        expect(DRC).to receive(:wait_for_script_to_complete).with('magzon', %w[task once])
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
       end
 
       it 'rides along outside check mode (unchanged)' do
@@ -415,6 +433,20 @@ RSpec.describe Trade do
         trade.instance_variable_set(:@allow_expire, true)
         trade.resume_at_caravan
         expect(steps.last).to eq(:close_out)
+      end
+    end
+
+    describe '#run_scripts' do
+      it 'runs each entry in order with its arguments' do
+        calls = []
+        allow(DRC).to receive(:wait_for_script_to_complete) { |name, args| calls << [name, args] }
+        trade.run_scripts(['gosafe', 'magzon task once'])
+        expect(calls).to eq([['gosafe', []], ['magzon', %w[task once]]])
+      end
+
+      it 'does nothing for an unset list' do
+        expect(DRC).not_to receive(:wait_for_script_to_complete)
+        trade.run_scripts(nil)
       end
     end
 

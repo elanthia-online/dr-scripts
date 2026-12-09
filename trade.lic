@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.7.0'.freeze
+  VERSION = '1.8.0'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -270,6 +270,7 @@ class Trade
       DRC.message("Waiting about #{(remaining / 60.0).ceil} minutes for your caravan to reach room #{trip['room']}.")
       pause remaining
     end
+    run_scripts(@settings.trade_before_scripts) if @check_mode
     DRCT.walk_to(trip['room'].to_i)
   end
 
@@ -322,6 +323,7 @@ class Trade
 
     UserVars.trade_check = { 'room' => stop, 'left_at' => Time.now.to_i, 'trip_seconds' => trip_seconds }
     training_cleanup
+    run_scripts(@settings.trade_after_scripts)
     DRC.message("Your caravan is leading itself to #{town_name} and should arrive in about #{(trip_seconds / 60.0).ceil} minutes. Run ;trade check again after that.")
     exit
   end
@@ -335,6 +337,16 @@ class Trade
       pause 0.5
     end
     true
+  end
+
+  # Runs each entry ("script arg arg") in turn, waiting for each to finish.
+  # Same shape as burgle's and hunting-buddy's before/after lists.
+  def run_scripts(entries)
+    Array(entries).each do |entry|
+      DRC.message("***STATUS*** EXECUTE #{entry}")
+      script_args = entry.split
+      DRC.wait_for_script_to_complete(script_args.shift, script_args)
+    end
   end
 
   # Estimated length of a lead from here to +room_id+, or 0 when the caravan
