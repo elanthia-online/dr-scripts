@@ -13,6 +13,7 @@ fang_cove_override_town:
 favor_town:
 burgle_town:
 athletics_town:
+trade_town:
 
 # Cap on time crossing-training runs
 training_manager_town_duration:

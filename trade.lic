@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.3.0'.freeze
+  VERSION = '1.4.0'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -55,6 +55,7 @@ class Trade
     @recipe_data = get_data('recipes')
     @equipment_manager = EquipmentManager.new
     @settings = get_settings
+    @trade_town = trade_town_from(@settings)
     @worn_trashcan = @settings.worn_trashcan
     @worn_trashcan_verb = @settings.worn_trashcan_verb
     @contract_container = @settings.trade_contract_container
@@ -173,6 +174,16 @@ class Trade
     end
   end
 
+  # The town you trade from: it must be in the province you trade in, and its
+  # bank and currency pay for the run. fang_cove_override_town stands in only
+  # for a Fang Cove hometown, which has no trade outpost.
+  def trade_town_from(settings)
+    return settings.trade_town if settings.trade_town
+    return settings.fang_cove_override_town if settings.hometown == 'Fang Cove' && settings.fang_cove_override_town
+
+    settings.hometown
+  end
+
   def find_town_from_arg(town_arg)
     all_towns = ['Wolf Clan', 'Tiger Clan', 'Crossing', 'Arthe Dale', 'Stone Clan', 'Dirge', 'Leth Deriel',
                  'Shard', "Fayrin's Rest", 'Steelclaw Clan', 'Darkling Wood',
@@ -182,8 +193,8 @@ class Trade
   end
 
   def validate_requirements(args) # warnings and errors for items you may be missing
-    unless @trading_towns.any? { |town, _data| town == @settings.hometown } || XMLData.room_title.include?('Interior')
-      echo 'Make sure you set your hometown to a town in-province!'
+    unless @trading_towns.any? { |town, _data| town == @trade_town } || XMLData.room_title.include?('Interior')
+      echo 'Make sure you set your hometown (or trade_town) to a town in-province!'
       echo 'This will also determine where you check to go hunting!'
       exit
     end
@@ -223,7 +234,7 @@ class Trade
   end
 
   def start_up # should parse contracts, check mats, handle expireds, get the caravan to a useful outpost, deliver any contracts, then begin the loop.
-    if DRCM.wealth(@settings.hometown) < @caravan_coins_on_hand
+    if DRCM.wealth(@trade_town) < @caravan_coins_on_hand
       room = Room.current.id
       command_caravan?('wait') if caravan_exists?
       withdraw_coins(@caravan_coins_on_hand)
@@ -1383,10 +1394,10 @@ class Trade
     when /The minister reminds you/
       /The minister reminds you that you still owe (?<dues_amt>.*) (?<dues_currency>Kronars|Lirums|Dokoras) in dues to (?:The )?(?<outpost>.*) and asks that you pay the clerk before s?he issues you a new contract\./ =~ response
       echo "Need to pay #{dues_amt} #{dues_currency} to #{outpost}" if debugging?
-      if DRCM.wealth(@settings.hometown) < dues_amt.to_i
+      if DRCM.wealth(@trade_town) < dues_amt.to_i
         # If you've run out of money, it will run to your hometown to get more.  Potential to pull from drinfomon for nearest savings account?
         room = Room.current.id
-        DRCM.ensure_copper_on_hand(@caravan_coins_on_hand + dues_amt.to_i, @settings)
+        DRCM.ensure_copper_on_hand(@caravan_coins_on_hand + dues_amt.to_i, @settings, @trade_town)
         DRCT.walk_to(room)
       end
       pay_dues
@@ -1566,7 +1577,7 @@ class Trade
   end
 
   def deposit_coins(withdraw_amt)
-    return if DRCM.wealth(@settings.hometown) < withdraw_amt
+    return if DRCM.wealth(@trade_town) < withdraw_amt
 
     near_town = closest_town
 
@@ -1582,7 +1593,7 @@ class Trade
   end
 
   def withdraw_coins(withdraw_amt)
-    return unless DRCM.wealth(@settings.hometown) < withdraw_amt
+    return unless DRCM.wealth(@trade_town) < withdraw_amt
 
     near_town = closest_town
     return unless @bank_towns.include?(near_town)
@@ -1950,7 +1961,7 @@ class Trade
     crafting_data = get_data('crafting')
     DRCI.stow_hands
     shift_hometown(town)
-    DRCM.ensure_copper_on_hand(3000, @settings) unless skipcoin
+    DRCM.ensure_copper_on_hand(3000, @settings, @trade_town) unless skipcoin
     DRCT.walk_to(crafting_data['shaping'][town]['stock-room'])
     DRC.bput('get my balsa lumber', 'You get', 'You are already', 'What were you')
     DRCT.order_item(crafting_data['shaping'][town]['stock-room'], 11)
@@ -1972,7 +1983,7 @@ class Trade
     shift_hometown(town)
     crafting_data = get_data('crafting')['tailoring'][town]
     DRCI.stow_hands
-    DRCM.ensure_copper_on_hand(5000, @settings)
+    DRCM.ensure_copper_on_hand(5000, @settings, @trade_town)
 
     should_knit? ? buy_yarn(crafting_data) : buy_cloth(crafting_data)
     clear_hometown
@@ -2020,7 +2031,7 @@ class Trade
   def check_thread(crafting_data)
     return if count_materials('cotton thread') > 20
 
-    DRCM.ensure_copper_on_hand(1000, @settings)
+    DRCM.ensure_copper_on_hand(1000, @settings, @trade_town)
     DRCT.walk_to(crafting_data['stock-room'])
     get_item('cotton thread') if DRCI.exists?('cotton thread')
     DRCT.order_item(crafting_data['stock-room'], 6)
@@ -2034,7 +2045,7 @@ class Trade
   def check_pins(crafting_data)
     return if count_materials('straight pins') > 20 # adjust
 
-    DRCM.ensure_copper_on_hand(1000, @settings)
+    DRCM.ensure_copper_on_hand(1000, @settings, @trade_town)
     DRCT.walk_to(crafting_data['tool-room'])
     get_item('straight pins') if DRCI.exists?('straight pins')
     DRCI.dispose_trash('straight pins', @worn_trashcan, @worn_trashcan_verb)
@@ -2389,7 +2400,7 @@ class Trade
     return unless @hunt
 
     @cooldown_timers['Hunting'] ||= Time.now - 600
-    return unless closest_town == @settings.hometown # right now it only runs hunt when you reach your hometown
+    return unless closest_town == @trade_town # right now it only runs hunt when you reach your hometown
     return unless DRSkill.getxp('Trading') > 12
     return unless Time.now - @cooldown_timers['Hunting'] >= 1200
 
@@ -2407,7 +2418,7 @@ class Trade
   end
 
   def sell_loot
-    return unless closest_town == @settings.hometown
+    return unless closest_town == @trade_town
 
     DRC.wait_for_script_to_complete('sell-loot')
   end
