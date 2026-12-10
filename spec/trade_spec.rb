@@ -84,10 +84,11 @@ RSpec.describe Trade do
       expect(UserVars.last_seen_caravan).to include('room' => 42, 'stabled' => true)
     end
 
-    it 'records the caravan as stabled in a room tagged stable or stables' do
-      stand_in(tags: %w[stables])
+    it 'does not count a horse stable, tagged only stable' do
+      # Room 7623, the Zoluren Royal Mews, as tagged in the map.
+      stand_in(tags: %w[stable], title: ['[Zoluren Royal Mews, Stables]'])
       trade.save_caravan_position(42)
-      expect(UserVars.last_seen_caravan['stabled']).to be(true)
+      expect(UserVars.last_seen_caravan['stabled']).to be(false)
     end
 
     it 'does not count a room whose title says Barn but is not tagged as a stable' do
@@ -107,6 +108,45 @@ RSpec.describe Trade do
       allow(trade).to receive(:caravan_check?).and_return(false)
       trade.save_caravan_position(42)
       expect(UserVars.last_seen_caravan).to be_nil
+    end
+  end
+
+  describe '#get_caravan_stable' do
+    let(:walks) { [] }
+    let(:messages) { [] }
+    let(:fetched) { 'Haldofurd motions to a stableboy who hurries off to a stall, returning shortly with a cherry-red caravan.' }
+
+    before do
+      UserVars.last_seen_caravan = { 'room' => 7878, 'stabled' => true }
+      allow(DRCT).to receive(:walk_to) { |room| walks << room }
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(DRC).to receive(:beep)
+    end
+
+    after { UserVars.last_seen_caravan = nil }
+
+    def replies(*lines)
+      allow(DRC).to receive(:bput) { |_command, *patterns| model_bput([lines.shift].compact, patterns) }
+    end
+
+    it 'fetches the caravan from the stable it was last seen in (unchanged)' do
+      replies(fetched)
+      trade.get_caravan_stable
+      expect(walks).to eq([7878])
+    end
+
+    it 'tries the nearest caravan stable, never a horse stable, when the last one does not know you' do
+      replies('Please rephrase that command.', fetched)
+      trade.get_caravan_stable
+      expect(walks).to eq([7878, 'caravan_stable'])
+      expect(UserVars.last_seen_caravan['stabled']).to be(false)
+    end
+
+    it 'stops after the nearest caravan stable does not know you either' do
+      replies('Please rephrase that command.', 'Please rephrase that command.', fetched)
+      expect { trade.get_caravan_stable }.to raise_error(SystemExit)
+      expect(walks).to eq([7878, 'caravan_stable'])
+      expect(messages.last).to include('caravan_stable')
     end
   end
 
