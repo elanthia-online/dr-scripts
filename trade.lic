@@ -5,10 +5,13 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.1.0'.freeze
+  VERSION = '1.2.0'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
+
+  # Forage for grass on the road only once the feedbag holds this much or less.
+  FORAGE_GRASS_AT = 30
 
   def initialize
     arg_definitions = [
@@ -899,8 +902,8 @@ class Trade
     @current_grass_count = DRC.list_to_array(text).select { |item| item.include?('some grass') }.length
   end
 
-  def forage_grass # periodically forages for grass if below 70
-    return if @current_grass_count > 70 || @training_token
+  def forage_grass # forages for grass on the road once the feedbag runs low
+    return if @current_grass_count > FORAGE_GRASS_AT || @training_token
     return if @no_forage_rooms.any? { |roomcheck| XMLData.room_title.include?(roomcheck) }
 
     @cooldown_timers['Grass'] ||= Time.now - 10
