@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.0.2'.freeze
+  VERSION = '1.0.3'.freeze
 
   def initialize
     arg_definitions = [
@@ -220,7 +220,7 @@ class Trade
     end
     track_caravan
     speed_up_caravan
-    if DRCI.exists?('contract')
+    if holding_contracts?
       mark_towns
       dump_expired
       check_for_emergency_delivery
@@ -309,7 +309,7 @@ class Trade
     loop do
       DRCT.walk_to(find_closest_id('trader_outpost'))
       if @closeup
-        close_out unless DRCI.exists?('contract')
+        close_out unless holding_contracts?
       else
         magic_cleanup
         town_business
@@ -824,7 +824,7 @@ class Trade
     contract = OpenStruct.new
     contract.presented = true
     contract.expired = false
-    fput("read my #{ordinal} contract")
+    fput("read my #{ordinal} contract in my #{@contract_container}")
     while (line = get)
       if line =~ destination_re
         contract.destination_town = line.match(destination_re).captures.first
@@ -855,6 +855,13 @@ class Trade
       echo "Contracted presented to clerk? #{contract.presented}"
     end
     contract
+  end
+
+  # True when your contract container holds at least one contract. Contracts
+  # anywhere else don't count: gather_contracts reads them by their place in
+  # the container.
+  def holding_contracts?
+    find_contracts(@contract_container).any?
   end
 
   # Reads the contract container and returns only actual contracts. Matches on
