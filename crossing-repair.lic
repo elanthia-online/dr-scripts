@@ -19,6 +19,42 @@ class CrossingRepair
   TICKET_ITEM = /it is for (?:an? |some |the )?(?<item>.+?)\.(?:\s\s|\s*\z)/
   NO_TICKET = [/^I could not find/, /^What were you referring to/].freeze
 
+  # The repairer's price for an item, in one of two wordings. Most repairers
+  # (Catrox, Granzer, Ylono, the clerks): "Catrox looks over the hauberk and
+  # says, "That will cost 243909 Kronars to repair.  Just give it to me again
+  # if you want, and I'll have it ready in 10 roisaen."" (Evro, 2026-12-09).
+  # Verrys: "...and it would cost 243909 Kronars to do so.  If you agree, give
+  # it to me again." The cost is in the repair town's copper (Kronars, Lirums
+  # or Dokoras). No logged price has a comma; one is allowed and dropped.
+  #
+  # The price sends the character to the bank for that amount, so it is read
+  # only from the game's own "<repairer> looks over the <item> and says, ""
+  # frame. A player can't put text before the first quote mark of a line
+  # others see (Mahtra, 2026-12-11), so room speech ("Bob says, "That will
+  # cost 9999999 ..."") can't set it. A quote in some other frame falls
+  # through to the bare prompts below: the item is still handed in, and only
+  # the bank trip is lost.
+  REPAIR_QUOTE = /^[^"]* looks over the [^"]+ and says, "[^"]*?cost (?<cost>[\d,]+) \w+ to (?:do so|repair)\..*give it to me again/
+
+  # The repairer turning down the second give for want of coin (Evro,
+  # 2026-12-11: "Crafty Lady Verrys shakes her head with a sigh.  "Sorry, sir,
+  # but you don't have the coin for that.""), and the other repairers' wording
+  # (Evro, 2026-12-09: "Catrox mutters, "You will need more coin if I am to be
+  # repairing that!""; Granzer says it too).
+  NO_COIN = /you don't have the coin for that|You will need more coin if I am to be repairing that/
+
+  # Every reply to a GIVE at the repairer the script acts on. Anything else
+  # times out and the item is put away. DRC.bput tries them in order and
+  # returns what the first match matched, so REPAIR_QUOTE stays ahead of the
+  # bare prompts, or a quote would come back without its cost.
+  REPAIR_REPLIES = [
+    "There isn't a scratch on that", "I don't work on those here", "I don't repair those here",
+    REPAIR_QUOTE, 'Just give it to me again', 'If you agree, give it to me again',
+    "You don't need to specify the object", "I will not repair something that isn't broken",
+    "Please don't lose this ticket!", "Lucky for you!  That isn't damaged!", NO_COIN,
+    "You can't hand this weapon to another person!"
+  ].freeze
+
   def initialize
     arg_definitions = [
       [
@@ -101,6 +137,8 @@ class CrossingRepair
 
   # Handler method to do our repairs.
   def repair_handler(town, settings)
+    # Kept for fetching coin mid-run (repair_short_of_coin).
+    @settings = settings
     # Where each item was got from (its noun => container), so one the gear
     # container will not take back can go back there (put_back).
     @origins = {}
@@ -231,12 +269,24 @@ class CrossingRepair
     return true if items.nil? || items.empty?
     return true unless DRCT.walk_to(target_room)
 
+    # Where to come back to after fetching coin (repair_short_of_coin).
+    @repair_room = target_room
+
     # A failed put-away that left the hands empty anyway is no reason to stop.
     items.all? { |item| repair(repairer, item) || hands_empty? }
   end
 
   # Returns false when our hands could not be emptied afterwards.
-  def repair(repairer, item, repeat = false)
+  #
+  # @param repairer [String] the repairer's name
+  # @param item [Object] the gear item (EquipmentManager)
+  # @param repeat [Boolean] give again what is in hand ("give <repairer>")
+  # @param coin_fetched [Boolean] coin was already fetched for this item, so a
+  #   second refusal for coin puts it away instead of going to the bank again
+  # @param held [Boolean] the item is already in hand (back from the bank): give
+  #   it by name without getting it first
+  # @return [Boolean]
+  def repair(repairer, item, repeat = false, coin_fetched: false, held: false)
     return true unless repairer
     return true unless item
 
@@ -245,26 +295,72 @@ class CrossingRepair
       fput('swap') unless DRC.right_hand
       command = "give #{repairer}"
     else
-      Flags.reset(GOT_FROM_FLAG)
-      return true unless @equipment_manager.get_item?(item)
+      @quoted_cost = nil
+      unless held
+        Flags.reset(GOT_FROM_FLAG)
+        return true unless @equipment_manager.get_item?(item)
 
-      note_origin(item.name)
+        note_origin(item.name)
+      end
       command = "give my #{item.short_name} to #{repairer}"
     end
 
-    case DRC.bput(command, "There isn't a scratch on that", "I don't work on those here", "I don't repair those here", 'Just give it to me again', "If you agree, give it to me again", "You don't need to specify the object", "I will not repair something that isn't broken", "Please don't lose this ticket!", "You hand.*#{repairer}", "Lucky for you!  That isn't damaged!", 'You will need more coin if I am to be repairing that!', "You can't hand this weapon to another person!")
-    when "There isn't a scratch on that", "I will not repair something that isn't broken", "Lucky for you!  That isn't damaged!", 'You will need more coin if I am to be repairing that!', "I don't repair those here", "You can't hand this weapon to another person!"
+    reply = DRC.bput(command, *REPAIR_REPLIES, "You hand.*#{repairer}")
+    case reply
+    when NO_COIN
+      repair_short_of_coin(repairer, item, coin_fetched)
+    when "There isn't a scratch on that", "I will not repair something that isn't broken", "Lucky for you!  That isn't damaged!", "I don't repair those here", "You can't hand this weapon to another person!"
       put_away_item(item.name)
     when "I don't work on those here"
       echo "*** ITEM HAS IMPROPER is_leather FLAG: #{item.short_name} ***"
       put_away_item(item.name)
+    when REPAIR_QUOTE
+      @quoted_cost = reply[REPAIR_QUOTE, :cost].delete(',').to_i
+      repair(repairer, item, true, coin_fetched: coin_fetched)
     when "You don't need to specify the object", 'Just give it to me again', 'If you agree, give it to me again'
-      repair(repairer, item, true)
+      repair(repairer, item, true, coin_fetched: coin_fetched)
     when "Please don't lose this ticket!", "You hand.*#{repairer}"
       DRCI.stow_item?('ticket')
     else
       put_away_item(item.name)
     end
+  end
+
+  # The repairer wants more coin than is on hand. Fetch the quoted cost from
+  # the repair town's bank, walk back and hand the item in again, once. When
+  # that can't be done -- no price was quoted, the town has no bank, the bank
+  # can't cover it, or the repairer still says no after the fetch -- put the
+  # item away (worn gear is worn again) with a message saying why, and carry on
+  # with the rest of the gear.
+  #
+  # @param repairer [String]
+  # @param item [Object] the gear item in hand
+  # @param coin_fetched [Boolean] coin was fetched for this item already
+  # @return [Boolean] false when our hands could not be emptied afterwards
+  def repair_short_of_coin(repairer, item, coin_fetched)
+    cost = @quoted_cost
+    why =
+      if coin_fetched
+        "#{repairer} still says there isn't enough coin after the bank trip"
+      elsif cost.nil? || cost <= 0
+        "#{repairer} wants more coin and quoted no price"
+      elsif !(@hometown_data && @hometown_data['deposit'])
+        "#{repairer} asks #{cost} copper and this town has no bank listed in base-town"
+      elsif !DRCM.ensure_copper_on_hand(cost, @settings)
+        "#{repairer} asks #{cost} copper and the bank couldn't cover it"
+      end
+
+    if why
+      DRC.message("*** Could not repair your #{item.short_name}: #{why}. Putting it back, unrepaired. ***")
+      return put_away_item(item.name)
+    end
+
+    DRC.message("Fetched #{cost} copper to repair your #{item.short_name}; going back to #{repairer}.")
+    unless DRCT.walk_to(@repair_room)
+      DRC.message("*** Could not walk back to #{repairer} to repair your #{item.short_name}. Putting it back, unrepaired. ***")
+      return put_away_item(item.name)
+    end
+    repair(repairer, item, coin_fetched: true, held: true)
   end
 
   # Remembers where the item just got came from, when the game said ("from
