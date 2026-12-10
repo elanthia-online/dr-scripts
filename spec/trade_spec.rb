@@ -1341,6 +1341,44 @@ RSpec.describe Trade do
     end
   end
 
+  describe '#lead_caravan_to? when the guide gives up' do
+    let(:moves) { [] }
+
+    before do
+      trade.instance_variable_set(:@no_lead_towns, [])
+      trade.instance_variable_set(:@trading_towns, { 'Arthe Dale' => { 'trader_outpost' => { 'id' => '4' } } })
+      allow(Room).to receive(:current).and_return(double('room', id: 1, tags: []))
+      allow(trade).to receive(:track_caravan)
+      allow(trade).to receive(:in_stable?).and_return(false)
+      allow(trade).to receive(:command_caravan?).and_return(true)
+      allow(trade).to receive(:save_caravan_position)
+      allow(trade).to receive(:leave_caravan_on_lead)
+      allow(trade).to receive(:be_inside_caravan)
+      allow(trade).to receive(:training_cleanup)
+      allow(trade).to receive(:pause)
+      allow(trade).to receive(:waitrt?)
+      allow(trade).to receive(:move) { |dir| moves << dir }
+      Flags['lead-failed'] = true
+    end
+
+    after do
+      Flags['lead-failed'] = nil
+      XMLData.room_title = nil
+    end
+
+    it 'steps out of the interior so the next lead or walk starts beside the caravan' do
+      XMLData.room_title = '[Ox-drawn Caravan, Interior]'
+      expect(trade.lead_caravan_to?('Arthe Dale')).to be(false)
+      expect(moves).to eq(['go door'])
+    end
+
+    it 'stays put when you were outside it (unchanged)' do
+      XMLData.room_title = '[Northern Trade Road, Forest]'
+      expect(trade.lead_caravan_to?('Arthe Dale')).to be(false)
+      expect(moves).to be_empty
+    end
+  end
+
   describe '#command_caravan? with the caravan in another room' do
     let(:wrong_room) { 'You have to be in the same room as your cherry-red caravan to command it.' }
     let(:matched) { [] }
