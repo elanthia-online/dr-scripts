@@ -1341,6 +1341,40 @@ RSpec.describe Trade do
     end
   end
 
+  describe '#command_caravan? with the caravan in another room' do
+    let(:wrong_room) { 'You have to be in the same room as your cherry-red caravan to command it.' }
+    let(:matched) { [] }
+
+    before do
+      trade.instance_variable_set(:@caravan, OpenStruct.new(adjective: 'cherry-red', noun: 'caravan'))
+      allow(trade).to receive(:pause)
+      # model_bput returns '' (a full bput timeout) when no pattern matches.
+      allow(DRC).to receive(:bput) do |_command, *patterns|
+        model_bput([wrong_room], patterns).tap { |reply| matched << reply }
+      end
+    end
+
+    %w[follow wait].each do |order|
+      it "takes the wrong-room reply to #{order} instead of waiting out the timeout" do
+        trade.command_caravan?(order)
+        expect(matched).to eq([wrong_room.chomp('.')])
+      end
+    end
+
+    it 'reads the wrong-room reply to a lead as a failed lead' do
+      expect(trade.command_caravan?('lead to Crossing')).to be(false)
+      expect(matched).to eq([wrong_room.chomp('.')])
+    end
+
+    it "ignores another player's speech with the same words" do
+      allow(DRC).to receive(:bput) do |_command, *patterns|
+        model_bput(player_lines(wrong_room), patterns).tap { |reply| matched << reply }
+      end
+      trade.command_caravan?('wait')
+      expect(matched).to eq([''])
+    end
+  end
+
   describe "#command_caravan?('go faster')" do
     let(:sent) { [] }
 
