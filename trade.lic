@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.0.0'.freeze
+  VERSION = '1.0.1'.freeze
 
   def initialize
     arg_definitions = [
@@ -679,7 +679,7 @@ class Trade
     # Edge case where user starts the script with an already-rented caravan within a stable
     # When this happens, we need to walk the caravan to the target outpost,
     # because TELL CARAVAN TO LEAD will keep us in the stable.
-    if ((Room.current&.tags || []) & %w[caravan_stable stable stables]).any?
+    if in_stable?
       return false if town_name == 'LethFerry'
       take_caravan_to(outpost_from_name(town_name))
     end
@@ -1093,7 +1093,13 @@ class Trade
     return unless caravan_check?
 
     @last_seen_caravan = [room, Time.now]
-    UserVars.last_seen_caravan = { 'room' => room, 'last_seen' => Time.now, 'stabled' => Room.current.title.include?(/Stable|Barn/) }
+    UserVars.last_seen_caravan = { 'room' => room, 'last_seen' => Time.now, 'stabled' => in_stable? }
+  end
+
+  # True when the room you're in is tagged as a stable. Room titles are an
+  # Array, so the old title.include?(/Stable|Barn/) never matched.
+  def in_stable?
+    ((Room.current&.tags || []) & %w[caravan_stable stable stables]).any?
   end
 
   def return_to_caravan
