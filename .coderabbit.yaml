@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# PRs here are reviewed by maintainers; CodeRabbit stays off and silent.
+# inheritance keeps the organization settings as the base layer.
+
+inheritance: true
+
+reviews:
+  auto_review:
+    enabled: false
+  # Stop the "Review skipped" comment on every PR.
+  review_status: false
