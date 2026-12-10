@@ -253,6 +253,16 @@ RSpec.describe Trade do
       expect(rooms[3766].timeto['6872']).to eq(799)
     end
 
+    it "sets the sand barge's time both ways, not on a Muspar'i self-loop" do
+      rooms[3766].timeto['6872'] = 799
+      rooms[6872].timeto['3766'] = 799
+      trade.forbid_certain_transport
+      expect(rooms[6872].timeto['3766']).to eq(600.0)
+      expect(rooms[6872].timeto).not_to have_key('6872')
+      Trade.restore_certain_transport
+      expect(rooms[6872].timeto['3766']).to eq(799)
+    end
+
     it 'restores the originals even after forbidding twice' do
       rooms[472].timeto['473'] = 0.2
       trade.forbid_certain_transport
