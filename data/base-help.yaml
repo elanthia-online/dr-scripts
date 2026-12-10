@@ -1246,6 +1246,20 @@ touch_self_spells:
   referenced_by:
     - touch
 
+trade_after_scripts:
+  description: For ;trade check. Scripts to run, in order, each time it leaves the caravan leading itself to an outpost. Each entry is a script name followed by its arguments.
+  example:
+    - magzon task once
+  referenced_by:
+    - trade
+
+trade_before_scripts:
+  description: For ;trade check. Scripts to run, in order, each time it goes back to a caravan it left leading itself, before it walks there. Each entry is a script name followed by its arguments.
+  example:
+    - gosafe
+  referenced_by:
+    - trade
+
 trade_town:
   description: By default, trade runs from hometown, or from fang_cove_override_town if your hometown is Fang Cove. This sets the town to trade from instead. It must be in the province you start trading in, and its bank and currency pay for the run.
   example: Shard
