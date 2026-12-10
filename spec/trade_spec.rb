@@ -1318,6 +1318,45 @@ RSpec.describe Trade do
       expect(checks).to be > 2
     end
 
+    context 'in check mode' do
+      before do
+        trade.instance_variable_set(:@check_mode, true)
+        allow(trade).to receive(:caravan_check?).and_return(false)
+        allow(trade).to receive(:current_room_id).and_return(1904)
+        UserVars.trade_check = nil
+      end
+
+      after { UserVars.trade_check = nil }
+
+      it 'marks the caravan lost and says to reset' do
+        expect { trade.track_caravan }.to raise_error(SystemExit)
+        expect(UserVars.trade_check).to eq('room' => 1904, 'lost' => true, 'missing' => true)
+        expect(messages.last).to include(';trade reset')
+      end
+
+      it 'makes the next check run stop at once, before any game command' do
+        expect { trade.track_caravan }.to raise_error(SystemExit)
+        messages.clear
+        expect(DRC).not_to receive(:bput)
+        expect { trade.exit_while_caravan_travels }.to raise_error(SystemExit)
+        expect(messages).to eq(['Your caravan was not with you (room 1904). Find it, then run ;trade reset and start trade with the caravan.'])
+      end
+
+      it 'remembers an unplaced room as unknown' do
+        allow(trade).to receive(:current_room_id).and_return(nil)
+        expect { trade.track_caravan }.to raise_error(SystemExit)
+        expect(trade.saved_trip).to include('room' => 'unknown', 'lost' => true)
+      end
+    end
+
+    it 'remembers nothing outside check mode' do
+      UserVars.trade_check = nil
+      allow(trade).to receive(:caravan_check?).and_return(false)
+      expect { trade.track_caravan }.to raise_error(SystemExit)
+      expect(UserVars.trade_check).to be_nil
+      expect(messages.last).not_to include(';trade reset')
+    end
+
     it 'carries on when the caravan turns up during the wait' do
       found_at = Time.at(1_000_000) + 60
       allow(trade).to receive(:caravan_check?) { clock[:now] >= found_at }
