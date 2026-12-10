@@ -207,6 +207,51 @@ class DRYamlValidator
     end
   end
 
+  # Checks the optional :remove_text: / :wear_text: replies on gear entries,
+  # by the rules Lich applies when it reads them (Lich::DragonRealms::GearMessages):
+  # each is one reply or a list of replies. A value that is not text, or is
+  # blank, is an error because Lich skips it. A reply with non-ASCII characters
+  # (a curly apostrophe pasted from a browser) is a warning: game text is ASCII,
+  # so it can never match. A reply that does not name its item is a warning:
+  # Lich still uses it, but checks it against every REMOVE or WEAR reply, not
+  # only this item's.
+  def assert_that_gear_reply_texts_are_valid(settings)
+    return unless settings.gear.is_a?(Array)
+
+    settings.gear.each do |entry|
+      next unless entry.is_a?(Hash)
+
+      %i[remove_text wear_text].each do |key|
+        value = entry.key?(key) ? entry[key] : entry[key.to_s]
+        next if value.nil?
+
+        replies = value.is_a?(Array) ? value : [value]
+        replies.each { |reply| check_gear_reply(entry, key, reply) }
+      end
+    end
+  end
+
+  def check_gear_reply(entry, key, reply)
+    name = entry.key?(:name) ? entry[:name] : entry['name']
+    adjective = entry.key?(:adjective) ? entry[:adjective] : entry['adjective']
+    item = [adjective, name].compact.join(' ')
+    unless reply.is_a?(String) && !reply.strip.empty?
+      error("Gear entry #{item} has a #{key} that is not the reply text: #{reply.inspect}. Lich ignores it.")
+      return
+    end
+
+    unless reply.ascii_only?
+      warn("Gear entry #{item} has a #{key} with non-ASCII characters: #{reply.strip.inspect}. " \
+           'Game text is ASCII, so it can never match; retype it (a curly apostrophe is the usual cause).')
+    end
+
+    noun = name.to_s.strip
+    return if noun.empty? || reply.match?(/\b#{Regexp.escape(noun)}\b/i)
+
+    warn("Gear entry #{item} has a #{key} that does not mention #{noun}: #{reply.strip.inspect}. " \
+         "Lich checks it against every #{key == :remove_text ? 'REMOVE' : 'WEAR'} reply, so use the exact reply.")
+  end
+
   def assert_that_sorcery_is_dangerous(settings)
     return unless settings.crafting_training_spells_enable_sorcery
     return if settings.crafting_training_spells_enable_sorcery_squelch_warning
