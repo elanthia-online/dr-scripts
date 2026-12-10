@@ -220,6 +220,229 @@ RSpec.describe Trade do
     end
   end
 
+  describe 'check mode' do
+    let(:messages) { [] }
+    let(:clock) { { now: Time.at(1_000_000) } }
+
+    before do
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(Time).to receive(:now) { clock[:now] }
+      UserVars.trade_check = nil
+    end
+
+    after { UserVars.trade_check = nil }
+
+    def save_trip(room: 2000, left_ago: 60, trip_seconds: 600)
+      UserVars.trade_check = { 'room' => room, 'left_at' => clock[:now].to_i - left_ago, 'trip_seconds' => trip_seconds }
+    end
+
+    describe '#exit_while_caravan_travels' do
+      it 'stops at once, saying how long is left, while the caravan is on its way' do
+        save_trip(left_ago: 60, trip_seconds: 600)
+        expect { trade.exit_while_caravan_travels }.to raise_error(SystemExit)
+        expect(messages).to include(a_string_matching(/room 2000, about 9 more minutes/))
+      end
+
+      it 'carries on once the caravan should have arrived' do
+        save_trip(left_ago: 700, trip_seconds: 600)
+        expect { trade.exit_while_caravan_travels }.not_to raise_error
+      end
+
+      it 'carries on when no lead was saved' do
+        expect { trade.exit_while_caravan_travels }.not_to raise_error
+      end
+
+      it 'stops at once, without searching again, while the caravan is lost' do
+        UserVars.trade_check = { 'room' => 2000, 'left_at' => 0, 'trip_seconds' => 600, 'lost' => true }
+        expect { trade.exit_while_caravan_travels }.to raise_error(SystemExit)
+        expect(messages).to include(a_string_matching(/not where it was leading itself.*;trade reset/))
+      end
+    end
+
+    describe '#go_to_saved_trip' do
+      before do
+        allow(trade).to receive(:pause) { |secs| clock[:now] += secs }
+        allow(DRCT).to receive(:walk_to)
+      end
+
+      it 'walks to the stop of a caravan that should have arrived' do
+        save_trip(left_ago: 700, trip_seconds: 600)
+        trade.go_to_saved_trip
+        expect(trade).not_to have_received(:pause)
+        expect(DRCT).to have_received(:walk_to).with(2000)
+      end
+
+      it 'waits for an early arrival first outside check mode' do
+        save_trip(left_ago: 60, trip_seconds: 600)
+        trade.go_to_saved_trip
+        expect(trade).to have_received(:pause).with(540)
+        expect(DRCT).to have_received(:walk_to).with(2000)
+      end
+
+      it 'stops without walking while the caravan is lost' do
+        UserVars.trade_check = { 'room' => 2000, 'left_at' => 0, 'trip_seconds' => 600, 'lost' => true }
+        expect { trade.go_to_saved_trip }.to raise_error(SystemExit)
+        expect(DRCT).not_to have_received(:walk_to)
+      end
+    end
+
+    describe '#leave_caravan_on_lead' do
+      before do
+        trade.instance_variable_set(:@check_mode, true)
+        trade.instance_variable_set(:@closeup, nil)
+        trade.instance_variable_set(:@current_caravan_destination, 4)
+        trade.instance_variable_set(:@trade_town, 'Crossing')
+        trade.instance_variable_set(:@trading_towns, { 'Arthe Dale' => { 'trader_outpost' => { 'id' => '4' } } })
+        trade.instance_variable_set(:@town_data, {
+          'Crossing'   => { 'trader_outpost' => { 'id' => 1 }, 'shipment_clerk' => { 'id' => 2 }, 'trade_minister' => { 'id' => 3 }, 'deposit' => { 'id' => 9 } },
+          'Arthe Dale' => { 'trader_outpost' => { 'id' => 4 }, 'shipment_clerk' => { 'id' => 5 }, 'trade_minister' => { 'id' => 6 } }
+        })
+        allow(Room).to receive(:current).and_return(double('room', id: 1))
+        allow(trade).to receive(:forbid_certain_transport)
+        allow(Trade).to receive(:restore_certain_transport)
+        allow(trade).to receive(:training_cleanup)
+        allow(trade).to receive(:lead_failed_within?).and_return(false)
+        # 51 rooms to Arthe Dale's outpost: about 200 seconds of caravan lead.
+        allow(trade).to receive(:compute_path).with(4).and_return([1] + Array.new(49) { |i| 100 + i } + [4])
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(30.0)
+      end
+
+      it "saves the lead and stops when it is the leg's last and worth leaving for" do
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
+        expect(UserVars.trade_check).to eq('room' => 4, 'left_at' => 1_000_000, 'trip_seconds' => 200)
+        expect(messages).to include(a_string_matching(/leading itself to Arthe Dale.*about 4 minutes/))
+      end
+
+      it 'rides along outside check mode (unchanged)' do
+        trade.instance_variable_set(:@check_mode, nil)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'rides along when the guide gives up on the lead at once' do
+        allow(trade).to receive(:lead_failed_within?).with(Trade::LEAD_FAIL_WATCH).and_return(true)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it "measures the way home to the trade town's outpost when it has no bank" do
+        trade.instance_variable_set(:@trade_town, 'Arthe Dale')
+        allow(trade).to receive(:time_to_room).with(1, 4).and_return(30.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
+      end
+
+      it 'rides along on a hop part-way to the outpost' do
+        trade.instance_variable_set(:@current_caravan_destination, 1)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'rides along when the lead is quicker than getting back to train' do
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(500.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'rides along when the caravan has no way there' do
+        allow(trade).to receive(:compute_path).with(4).and_return([4])
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+    end
+
+    describe '#lead_failed_within?' do
+      before do
+        Flags.add('lead-failed', 'caravan guide comes to you')
+        allow(trade).to receive(:pause) { |secs| clock[:now] += secs }
+      end
+
+      after { Flags.delete('lead-failed') }
+
+      it 'is true once the guide gives up within the window' do
+        allow(trade).to receive(:pause) do |secs|
+          clock[:now] += secs
+          Flags['lead-failed'] = true if clock[:now] - Time.at(1_000_000) >= 2
+        end
+        expect(trade.lead_failed_within?(5)).to be(true)
+      end
+
+      it 'is false when the window passes quietly' do
+        expect(trade.lead_failed_within?(5)).to be(false)
+        expect(clock[:now] - Time.at(1_000_000)).to be >= 5
+      end
+    end
+
+    describe '#resume_at_caravan' do
+      let(:steps) { [] }
+
+      before do
+        allow(trade).to receive(:pause) { |secs| clock[:now] += secs }
+        allow(DRCT).to receive(:walk_to) { |room| steps << [:walk_to, room] }
+        %i[track_caravan speed_up_caravan mark_towns dump_expired deliver_contract pay_dues close_out].each do |step|
+          allow(trade).to receive(step) { steps << step }
+        end
+      end
+
+      it 'forgets the lead and finishes the arrival before the loop' do
+        save_trip(left_ago: 700, trip_seconds: 600)
+        allow(trade).to receive(:recall_caravan?).and_return(true)
+        trade.resume_at_caravan
+        expect(steps).to eq(%i[track_caravan speed_up_caravan mark_towns dump_expired deliver_contract pay_dues])
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'waits for a caravan running late' do
+        save_trip(left_ago: 600, trip_seconds: 600)
+        answers = [false, false, true]
+        allow(trade).to receive(:recall_caravan?) { answers.shift }
+        trade.resume_at_caravan
+        expect(steps).to include(:deliver_contract)
+      end
+
+      it 'marks the lead lost and stops when the caravan never shows up' do
+        save_trip(left_ago: 600, trip_seconds: 600)
+        allow(trade).to receive(:recall_caravan?).and_return(false)
+        expect { trade.resume_at_caravan }.to raise_error(SystemExit)
+        expect(messages).to include(a_string_matching(/not where it was leading itself \(room 2000\).*;trade reset/))
+        expect(UserVars.trade_check).to include('room' => 2000, 'lost' => true)
+        expect(clock[:now].to_i).to be >= 1_000_000 + Trade::CARAVAN_LATE_GRACE
+      end
+
+      it 'stables at once when closing up with expire' do
+        save_trip(left_ago: 700, trip_seconds: 600)
+        allow(trade).to receive(:recall_caravan?).and_return(true)
+        trade.instance_variable_set(:@closeup, true)
+        trade.instance_variable_set(:@allow_expire, true)
+        trade.resume_at_caravan
+        expect(steps.last).to eq(:close_out)
+      end
+    end
+
+    it 'reset forgets the saved lead' do
+      save_trip
+      expect { trade.reset_caravan_state }.to raise_error(SystemExit)
+      expect(UserVars.trade_check).to be_nil
+    end
+
+    it 'runs town errands only in your trade town' do
+      trade.instance_variable_set(:@check_mode, true)
+      trade.instance_variable_set(:@trade_town, 'Crossing')
+      trade.instance_variable_set(:@caravan_training_skills, {})
+      allow(Room).to receive(:current).and_return(double('room', id: 4))
+      allow(trade).to receive(:find_closest_id).with('trader_outpost').and_return(4)
+      allow(trade).to receive(:time_to_room).and_return(0.0)
+      allow(trade).to receive(:closest_town).and_return('Arthe Dale')
+      expect(trade).not_to receive(:turn_in_items)
+      trade.town_business
+    end
+
+    it 'leaves health to your training loop' do
+      trade.instance_variable_set(:@check_mode, true)
+      expect(DRC).not_to receive(:wait_for_script_to_complete)
+      trade.check_wounds
+    end
+  end
+
   describe 'closing up with expire' do
     describe '#start_up' do
       before do

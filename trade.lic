@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.6.1'.freeze
+  VERSION = '1.7.0'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -17,6 +17,17 @@ class Trade
   # Crossing from Leth Deriel stops at the Leth ferry dock, since a caravan
   # can't be led across the ferry (do_lead_from walks it over afterwards).
   LEAD_STOPS = { 'LethFerry' => 1904 }.freeze
+
+  # Check mode estimates a lead's length from the rooms on the way. A caravan
+  # told to go faster takes about this many seconds a room.
+  CARAVAN_SECONDS_PER_ROOM = 4
+  # How long past its estimated arrival to wait for a caravan that isn't at
+  # its stop yet, and the least time to wait for it in any case.
+  CARAVAN_LATE_GRACE = 120
+  CARAVAN_MIN_WAIT = 30
+  # How long check mode watches for the caravan guide giving up on a lead
+  # before it leaves the caravan.
+  LEAD_FAIL_WATCH = 5
 
   def initialize
     arg_definitions = [
@@ -42,6 +53,9 @@ class Trade
         { name: 'hunt', regex: /hunt/i, optional: false, description: 'If Trading xp is above half, hunt occasionally using hunting_info: defined in <name>-caravanhunt.yaml' }
       ],
       [
+        { name: 'check', regex: /^check$/i, optional: false, description: 'Leave the caravan while it leads itself to its next outpost, so you can train elsewhere (from t2, say). Run it again later: it exits at once until the caravan should have arrived, then walks you to it and carries on.' }
+      ],
+      [
         { name: 'reset', regex: /^reset$/i, optional: false, description: "Forget where your caravan was left. Use it when the script can't find your caravan after a crash, then walk to the caravan and start trade again." }
       ]
     ]
@@ -56,6 +70,8 @@ class Trade
     reset_caravan_state if args.reset
     @closeup = args.closeup
     @allow_expire = args.expire
+    @check_mode = args.check
+    exit_while_caravan_travels if @check_mode
     @exit = args.exit
     @hunt = args.hunt
     @caravan = OpenStruct.new
@@ -147,6 +163,9 @@ class Trade
     end
 
     wait_for_known_room
+    # A caravan left on a lead: get to it before anything that depends on
+    # where you stand (the province check, the nearest outpost).
+    go_to_saved_trip if saved_trip && !args.destination && !args.outpost
 
     setup_town_data
     validate_requirements(args)
@@ -180,6 +199,8 @@ class Trade
       do_lead_to
       take_caravan_to(@current_caravan_destination)
       exit
+    elsif saved_trip
+      resume_at_caravan
     else
       start_up
     end
@@ -189,8 +210,154 @@ class Trade
   # stops, so the next run starts from the caravan you're standing with.
   def reset_caravan_state
     UserVars.last_seen_caravan = nil
+    clear_saved_trip
     DRC.message('Forgot where your caravan was left. Walk to your caravan, then start trade again.')
     exit
+  end
+
+  # CHECK MODE: the caravan leads itself while you train elsewhere. The lead
+  # you left it on is saved in UserVars.trade_check between runs:
+  #   'room'         the room the lead ends in
+  #   'left_at'      when you left the caravan (epoch seconds)
+  #   'trip_seconds' the estimated length of the lead
+
+  # The lead the caravan was left on, or nil if it wasn't left on one.
+  def saved_trip
+    trip = UserVars.trade_check
+    trip.is_a?(Hash) && trip['room'] ? trip : nil
+  end
+
+  def clear_saved_trip
+    UserVars.trade_check = nil
+  end
+
+  # Seconds until the saved lead should have arrived (zero or less once due).
+  def seconds_until_arrival(trip)
+    trip['left_at'].to_i + trip['trip_seconds'].to_i - Time.now.to_i
+  end
+
+  # Check mode exits at once, before any game command, while the caravan is
+  # still on its way, so a training loop can call it every block.
+  def exit_while_caravan_travels
+    trip = saved_trip
+    return unless trip
+
+    exit_if_caravan_lost(trip)
+    remaining = seconds_until_arrival(trip)
+    return unless remaining.positive?
+
+    DRC.message("Your caravan is still on its way to room #{trip['room']}, about #{(remaining / 60.0).ceil} more minutes. Go train!")
+    exit
+  end
+
+  # A caravan that wasn't found where its lead ended stays lost until you find
+  # it and run ;trade reset, so a training loop calling check mode doesn't
+  # search for it again every time.
+  def exit_if_caravan_lost(trip)
+    return unless trip['lost']
+
+    DRC.message("Your caravan was not where it was leading itself (room #{trip['room']}). Find it, then run ;trade reset and start trade with the caravan.")
+    exit
+  end
+
+  # Gets you to the stop of the lead the caravan was left on: waits until it
+  # should have arrived (in check mode it already has), then walks there.
+  def go_to_saved_trip
+    trip = saved_trip
+    exit_if_caravan_lost(trip)
+    remaining = seconds_until_arrival(trip)
+    if remaining.positive?
+      DRC.message("Waiting about #{(remaining / 60.0).ceil} minutes for your caravan to reach room #{trip['room']}.")
+      pause remaining
+    end
+    DRCT.walk_to(trip['room'].to_i)
+  end
+
+  # Picks up the caravan at its stop (go_to_saved_trip brought you there),
+  # then hands over to run after the arrival steps run would have done had
+  # you ridden along.
+  def resume_at_caravan
+    trip = saved_trip
+    wait_for_caravan_at_stop(trip)
+    clear_saved_trip
+    track_caravan
+    speed_up_caravan
+    mark_towns
+    dump_expired
+    deliver_contract
+    pay_dues
+    close_out if @closeup && @allow_expire
+  end
+
+  # The caravan's lead time is only an estimate, so allow it to run late. If
+  # it still isn't here, the lead is marked lost and the script stops: find
+  # the caravan and use ;trade reset.
+  def wait_for_caravan_at_stop(trip)
+    give_up_at = [Time.now.to_i + CARAVAN_MIN_WAIT, trip['left_at'].to_i + trip['trip_seconds'].to_i + CARAVAN_LATE_GRACE].max
+    until recall_caravan?
+      if Time.now.to_i >= give_up_at
+        UserVars.trade_check = trip.merge('lost' => true)
+        exit_if_caravan_lost(UserVars.trade_check)
+      end
+      pause 5
+    end
+  end
+
+  # Called once a lead to +town_name+ has started. In check mode, when it is
+  # the last lead to this leg's outpost and long enough to be worth leaving
+  # for, saves the lead and exits so you can train elsewhere.
+  def leave_caravan_on_lead(town_name)
+    return unless @check_mode
+    # Only the lead to this leg's outpost: resuming after a hop part-way
+    # there (a ferry, a detour) would skip the steps that finish the leg.
+    return unless find_town(@current_caravan_destination) == town_name
+
+    stop = lead_stop(town_name)
+    trip_seconds = caravan_trip_seconds(stop)
+    trip_home = trip_home_seconds
+    return unless trip_seconds.positive? && trip_home && trip_home <= trip_seconds
+    # The guide can give up at once; then lead_caravan_to? carries on as it
+    # would without check mode.
+    return if lead_failed_within?(LEAD_FAIL_WATCH)
+
+    UserVars.trade_check = { 'room' => stop, 'left_at' => Time.now.to_i, 'trip_seconds' => trip_seconds }
+    training_cleanup
+    DRC.message("Your caravan is leading itself to #{town_name} and should arrive in about #{(trip_seconds / 60.0).ceil} minutes. Run ;trade check again after that.")
+    exit
+  end
+
+  # True if the caravan guide gives up on the lead within +seconds+.
+  def lead_failed_within?(seconds)
+    watch_until = Time.now.to_f + seconds
+    until Flags['lead-failed']
+      return false if Time.now.to_f >= watch_until
+
+      pause 0.5
+    end
+    true
+  end
+
+  # Estimated length of a lead from here to +room_id+, or 0 when the caravan
+  # has no way there.
+  def caravan_trip_seconds(room_id)
+    forbid_certain_transport
+    path = compute_path(room_id)
+    Trade.restore_certain_transport
+    return 0 unless path.first == current_room_id
+
+    (path.length - 1) * CARAVAN_SECONDS_PER_ROOM
+  end
+
+  # Roughly how long it takes you to get back to where you train, measured
+  # to your trade town's bank, or its trade outpost if it has no bank.
+  # Leaving the caravan only pays when its lead takes longer than that. nil
+  # when there's no way to tell.
+  def trip_home_seconds
+    town = @town_data[@trade_town] || {}
+    target = town.dig('deposit', 'id') || town.dig('trader_outpost', 'id')
+    return nil unless target && current_room_id
+
+    time_to_room(current_room_id, target.to_i)
   end
 
   # The town you trade from: it must be in the province you trade in, and its
@@ -216,6 +383,9 @@ class Trade
       echo 'Make sure you set your hometown (or trade_town) to a town in-province!'
       echo 'This will also determine where you check to go hunting!'
       exit
+    end
+    if @check_mode && !%w[Zoluren Ilithi].include?(@province)
+      DRC.message("Check mode has only been tested in Zoluren and Ilithi. Routes that need you to lead the caravan by hand, as in Therengia, gain little from it.")
     end
     if @allow_expire && !@use_stable
       echo 'Closing up with expire stables the caravan, so it needs trade_use_stable: true.'
@@ -740,6 +910,7 @@ class Trade
     return false unless command_caravan?("lead to #{town_lead_name(town_name)}")
 
     save_caravan_position(lead_stop(town_name))
+    leave_caravan_on_lead(town_name)
     be_inside_caravan
     pause 2
     until Flags['lead-arrived'] || Flags['lead-failed'] # main wait loop while training happens
@@ -2383,6 +2554,9 @@ class Trade
   end
 
   def check_wounds
+    # In check mode your training loop sees to your health.
+    return if @check_mode
+
     room = Room.current.id
     shift_hometown(closest_town)
     DRC.wait_for_script_to_complete('safe-room')
@@ -2395,6 +2569,8 @@ class Trade
     count_materials(@outfitting_material_type) if @caravan_training_skills.include?('Outfitting')
     count_materials('balsa lumber') if @caravan_training_skills.include?('Engineering')
     return if time_to_room(Room.current.id, find_closest_id('trader_outpost')) > 5.0
+    # Check mode keeps each visit short: errands only in your trade town.
+    return if @check_mode && closest_town != @trade_town
 
     save_caravan_position(current_room_id)
     command_caravan?('wait')
