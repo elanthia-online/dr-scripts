@@ -566,6 +566,23 @@ RSpec.describe Trade do
         expect(UserVars.trade_check).to include('room' => 4)
       end
 
+      it 'steps back to where the lead started when the order reply already pulled you on' do
+        here = { id: 1 }
+        trade.instance_variable_set(:@no_lead_towns, [])
+        allow(Room).to receive(:current) { double('room', id: here[:id], tags: []) }
+        allow(trade).to receive(:track_caravan)
+        allow(trade).to receive(:save_caravan_position)
+        # "The caravan moves west." and "You follow your caravan." come with the order's reply.
+        allow(trade).to receive(:command_caravan?) do
+          here[:id] = 100
+          true
+        end
+        allow(trade).to receive(:compute_path).with(4).and_return(Array.new(100) { |i| 100 + i } + [4])
+        allow(trade).to receive(:time_to_room).with(100, 9).and_return(30.0)
+        expect(trade).to receive(:step_away_from_caravan).with(1)
+        expect { trade.lead_caravan_to?('Arthe Dale') }.to raise_error(SystemExit)
+      end
+
       it 'stays by the caravan when it rides along' do
         allow(trade).to receive(:lead_failed_within?).with(Trade::LEAD_FAIL_WATCH).and_return(true)
         expect(trade).not_to receive(:step_away_from_caravan)
@@ -675,6 +692,33 @@ RSpec.describe Trade do
         trade.step_away_from_caravan(1)
         expect(clock[:now].to_f).to be >= 1_000_000 + Trade::CARAVAN_DEPART_WAIT
         expect(messages).to include(a_string_matching(/hasn't set off yet/))
+      end
+
+      it 'waits out a room Lich cannot place after the pull, then walks back' do
+        unplaced = { left: 3 }
+        allow(trade).to receive(:current_room_id) do
+          next world[:player] if world[:player] == 1 || unplaced[:left].zero?
+
+          unplaced[:left] -= 1
+          nil
+        end
+        expect(DRCT).to receive(:walk_to).with(1)
+        trade.step_away_from_caravan(1)
+        expect(world[:player]).to eq(1)
+        expect(messages).to be_empty
+      end
+
+      it 'says so when the room stays unplaceable for CARAVAN_DEPART_WAIT' do
+        allow(trade).to receive(:current_room_id) { world[:player] == 1 ? 1 : nil }
+        expect(DRCT).not_to receive(:walk_to)
+        trade.step_away_from_caravan(1)
+        expect(messages).to include(a_string_matching(/Couldn't walk back from your caravan/))
+      end
+
+      it 'says so when the walk back fails' do
+        allow(DRCT).to receive(:walk_to).and_return(false)
+        trade.step_away_from_caravan(1)
+        expect(messages).to include(a_string_matching(/Couldn't walk back from your caravan/))
       end
 
       it 'does nothing from an unknown room' do

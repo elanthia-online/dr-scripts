@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.7'.freeze
+  VERSION = '1.11.8'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -356,8 +356,9 @@ class Trade
 
   # Called once a lead to +town_name+ has started. In check mode, when it is
   # the last lead to this leg's outpost and long enough to be worth leaving
-  # for, saves the lead and exits so you can train elsewhere.
-  def leave_caravan_on_lead(town_name)
+  # for, saves the lead and exits so you can train elsewhere. +origin+ is the
+  # room the lead started from, where stepping away walks back to.
+  def leave_caravan_on_lead(town_name, origin = current_room_id)
     return unless @check_mode
     # Only the lead to this leg's outpost: resuming after a hop part-way
     # there (a ferry, a detour) would skip the steps that finish the leg.
@@ -369,7 +370,6 @@ class Trade
     trip_seconds = caravan_trip_seconds(stop)
     trip_home = trip_home_seconds
     return unless worth_leaving_for?(trip_seconds, trip_home)
-    origin = current_room_id
     # The guide can give up at once; then lead_caravan_to? carries on as it
     # would without check mode.
     return if lead_failed_within?(LEAD_FAIL_WATCH)
@@ -391,10 +391,13 @@ class Trade
     return unless origin
 
     give_up_at = Time.now.to_f + CARAVAN_DEPART_WAIT
-    pause 0.5 while current_room_id == origin && caravan_present? && Time.now.to_f < give_up_at
-    if current_room_id != origin
-      DRCT.walk_to(origin)
-    elsif caravan_present?
+    # A room Lich can't place yet counts as still waiting: walking from it
+    # would fail, and you'd follow the caravan with no word why.
+    pause 0.5 while (current_room_id.nil? || (current_room_id == origin && caravan_present?)) && Time.now.to_f < give_up_at
+    here = current_room_id
+    if here.nil? || (here != origin && !DRCT.walk_to(origin))
+      DRC.message("Couldn't walk back from your caravan. Walk away from it, or you'll follow it to its stop.")
+    elsif here == origin && caravan_present?
       DRC.message("Your caravan hasn't set off yet. Walk away from it, or you'll follow it to its stop.")
     end
   end
@@ -1017,10 +1020,13 @@ class Trade
     return true if Room.current.id == lead_stop(town_name)
 
     @caravan_being_led = true
+    # Read before the order: the caravan's first move, which pulls you along,
+    # often comes with the order's reply.
+    origin = current_room_id
     return false unless command_caravan?("lead to #{town_lead_name(town_name)}")
 
     save_caravan_position(lead_stop(town_name))
-    leave_caravan_on_lead(town_name)
+    leave_caravan_on_lead(town_name, origin)
     be_inside_caravan
     pause 2
     until Flags['lead-arrived'] || Flags['lead-failed'] # main wait loop while training happens
