@@ -175,10 +175,69 @@ RSpec.describe Trade do
     end
   end
 
+  describe 'trade_town' do
+    describe '#trade_town_from' do
+      it 'uses trade_town first' do
+        settings = OpenStruct.new(trade_town: 'Shard', fang_cove_override_town: 'Crossing', hometown: 'Fang Cove')
+        expect(trade.trade_town_from(settings)).to eq('Shard')
+      end
+
+      it 'uses fang_cove_override_town for a Fang Cove hometown' do
+        settings = OpenStruct.new(fang_cove_override_town: 'Crossing', hometown: 'Fang Cove')
+        expect(trade.trade_town_from(settings)).to eq('Crossing')
+      end
+
+      it 'keeps a real hometown even when fang_cove_override_town is set for other scripts' do
+        settings = OpenStruct.new(fang_cove_override_town: 'Crossing', hometown: 'Shard')
+        expect(trade.trade_town_from(settings)).to eq('Shard')
+      end
+
+      it 'falls back to hometown (unchanged)' do
+        expect(trade.trade_town_from(OpenStruct.new(hometown: 'Crossing'))).to eq('Crossing')
+      end
+    end
+
+    describe '#validate_requirements' do
+      before do
+        trade.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crossing', storage_containers: [], have_climbing_rope: true))
+        trade.instance_variable_set(:@trading_towns, { 'Shard' => {}, 'Steelclaw Clan' => {} })
+        trade.instance_variable_set(:@caravan_training_skills, {})
+        allow(XMLData).to receive(:room_title).and_return('[Shard, Trader Outpost]')
+        allow(DRCI).to receive(:exists?).and_return(true)
+      end
+
+      it 'accepts a trade_town in the province even when hometown is not' do
+        trade.instance_variable_set(:@trade_town, 'Shard')
+        expect { trade.validate_requirements(OpenStruct.new) }.not_to raise_error
+      end
+
+      it 'stops when the trade town is outside the province' do
+        trade.instance_variable_set(:@trade_town, 'Crossing')
+        expect { trade.validate_requirements(OpenStruct.new) }.to raise_error(SystemExit)
+      end
+    end
+
+    it 'fetches coins from the trade town, not the hometown' do
+      settings = OpenStruct.new(hometown: 'Crossing')
+      trade.instance_variable_set(:@settings, settings)
+      trade.instance_variable_set(:@trade_town, 'Shard')
+      allow(trade).to receive(:count_materials).and_return(0)
+      allow(trade).to receive(:get_item)
+      allow(trade).to receive(:stow_item)
+      allow(DRCT).to receive(:walk_to)
+      allow(DRCT).to receive(:order_item)
+      allow(DRCI).to receive(:exists?).and_return(false)
+      allow(DRCI).to receive(:dispose_trash)
+      expect(DRCM).to receive(:ensure_copper_on_hand).with(1000, settings, 'Shard')
+      trade.check_pins({ 'tool-room' => 99 })
+    end
+  end
+
   describe '#validate_requirements and the climbing rope' do
     def validate_with(have_climbing_rope:)
       trade.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crossing', storage_containers: [], have_climbing_rope: have_climbing_rope))
       trade.instance_variable_set(:@trading_towns, { 'Crossing' => {} })
+      trade.instance_variable_set(:@trade_town, 'Crossing')
       trade.instance_variable_set(:@caravan_training_skills, { 'Athletics' => 60, 'Appraisal' => 60 })
       trade.instance_variable_set(:@lead_training_skills, { 'Athletics' => 60, 'Appraisal' => 60 })
       trade.instance_variable_set(:@walk_training_skills, { 'Appraisal' => 60 })

@@ -581,7 +581,7 @@ engineering_room:
 fang_cove_override_town:
   description: Multiple scripts won't run with Fang Cove as hometown, or require addtional settings to do so. This sets an alternate hometown for several such scripts, all at once. Individual script settings (like favor_town) are unnecessary with this, but if entered, they override this setting.
   example: Crossing
-  referenced by:
+  referenced_by:
     - athletics
     - attunement
     - burgle
@@ -591,6 +591,7 @@ fang_cove_override_town:
     - levelup
     - pick
     - restock
+    - trade
 
 exp_timers:
   description: Map of skill timers / cooldowns.
@@ -1244,6 +1245,12 @@ touch_self_spells:
       prep_time: 4
   referenced_by:
     - touch
+
+trade_town:
+  description: By default, trade runs from hometown, or from fang_cove_override_town if your hometown is Fang Cove. This sets the town to trade from instead. It must be in the province you start trading in, and its bank and currency pay for the run.
+  example: Shard
+  referenced_by:
+    - trade
 
 training_box_list:
   description: Array of daily use training boxes for use with locksmithing
