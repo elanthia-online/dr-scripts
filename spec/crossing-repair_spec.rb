@@ -208,6 +208,20 @@ RSpec.describe CrossingRepair do
         expect(DRC).not_to have_received(:message).with(/quoted no price/)
       end
 
+      # Room speech arriving ahead of Catrox's own replies: a fake quote, then
+      # a fake refusal. The price must not come from speech.
+      it 'does not take a price from room speech' do
+        speech_quote = %(Bob says, "That will cost 9999999 Kronars to repair.  Just give it to me again if you want, and I'll have it ready in 1 roisaen.")
+        speech_no_coin = %(Bob says, "You will need more coin if I am to be repairing that!")
+        game_says("give my ka'hurst.hauberk to Catrox" => [speech_quote], 'give Catrox' => [speech_no_coin])
+        allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+
+        expect(repair.repair('Catrox', hauberk)).to be true
+        expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+        expect(DRC).to have_received(:message).with(/quoted no price/)
+        expect(equipment_manager).to have_received(:empty_hands)
+      end
+
       it 'reads a price written with commas' do
         quote = catrox_quote.sub('243909', '243,909')
         game_says("give my ka'hurst.hauberk to Catrox" => [quote], 'give Catrox' => [catrox_no_coin])
