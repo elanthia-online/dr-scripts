@@ -148,6 +148,14 @@ RSpec.describe Trade do
       expect(walks).to eq([7878, 'caravan_stable'])
       expect(messages.last).to include('caravan_stable')
     end
+
+    it 'asks the nearest caravan stable only once when the caravan was not recorded as stabled' do
+      UserVars.last_seen_caravan = { 'room' => 7878, 'stabled' => false }
+      replies('Please rephrase that command.', fetched)
+      expect { trade.get_caravan_stable }.to raise_error(SystemExit)
+      expect(walks).to eq(['caravan_stable'])
+      expect(DRC).to have_received(:bput).with('RETURN CARAVAN', any_args).once
+    end
   end
 
   # Issue #4201: the container is rummaged and each entry kept only if it is

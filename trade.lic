@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.13'.freeze
+  VERSION = '1.11.14'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -1837,20 +1837,19 @@ class Trade
   end
 
   # Fetches the caravan from the stable it was last seen in, or else from the
-  # nearest caravan stable. +nearest+ is the one retry at the nearest stable,
-  # so a stable that doesn't know you can't loop forever.
+  # nearest caravan stable. A last-seen stable that doesn't know you gets one
+  # retry at the nearest stable. A try that already went to the nearest stable
+  # (+nearest+, or no caravan recorded as stabled) gets no retry, so the same
+  # stable isn't asked twice and a stable that doesn't know you can't loop.
   def get_caravan_stable(nearest: false)
     DRC.message('Going to find your caravan in the last-seen or nearest stable.')
     # make sure you have the money
-    if UserVars.last_seen_caravan['stabled'] && !nearest
-      DRCT.walk_to(UserVars.last_seen_caravan['room'])
-    else
-      DRCT.walk_to('caravan_stable')
-    end
+    last_seen_stable = !nearest && UserVars.last_seen_caravan['stabled']
+    DRCT.walk_to(last_seen_stable ? UserVars.last_seen_caravan['room'] : 'caravan_stable')
     case DRC.bput('RETURN CARAVAN', 'The clerk looks at you funny', 'Please rephrase', 'stable.+ who hurries off to a stall', 'You don\'t have anything', 'Your caravan is not at this')
     when 'Please rephrase', 'The clerk looks at you funny'
       UserVars.last_seen_caravan['stabled'] = false
-      return get_caravan_stable(nearest: true) unless nearest
+      return get_caravan_stable(nearest: true) if last_seen_stable
 
       could_not_find_stabled_caravan
     when /stable.+ who hurries off to a stall/
