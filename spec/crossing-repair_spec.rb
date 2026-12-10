@@ -181,6 +181,42 @@ RSpec.describe CrossingRepair do
       expect(DRC).to have_received(:message).with(/Could not walk back to Verrys/)
       expect(equipment_manager).to have_received(:empty_hands)
     end
+
+    # Catrox, Crossing's metal and leather repairer, quotes in the wording most
+    # repairers use, and refuses for coin in the other wording (Evro,
+    # 2026-12-09 23:50:38, the same hauberk).
+    context 'at Catrox' do
+      let(:catrox_quote) do
+        %(Catrox looks over the hauberk and says, "That will cost 243909 Kronars to repair.  ) +
+          %(Just give it to me again if you want, and I'll have it ready in 10 roisaen.")
+      end
+      let(:catrox_no_coin) { %(Catrox mutters, "You will need more coin if I am to be repairing that!") }
+      let(:catrox_ticket) do
+        %(You hand Catrox 243909 Kronars and he gives you back a repair ticket.  Catrox says, ) +
+          %("I will complete this work for you in about 10 roisaen.  Please don't lose this ticket!  You must have it to reclaim your hauberk.")
+      end
+
+      it 'reads the price from his quote, fetches it and hands the item in again' do
+        lines = { "give my ka'hurst.hauberk to Catrox" => [catrox_quote, catrox_quote], 'give Catrox' => [catrox_no_coin, catrox_ticket] }
+        game_says(lines)
+        allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+
+        expect(repair.repair('Catrox', hauberk)).to be true
+        expect(DRCM).to have_received(:ensure_copper_on_hand).with(243_909, settings).once
+        expect(DRCT).to have_received(:walk_to).with(19_073)
+        expect(DRCI).to have_received(:stow_item?).with('ticket')
+        expect(DRC).not_to have_received(:message).with(/quoted no price/)
+      end
+
+      it 'reads a price written with commas' do
+        quote = catrox_quote.sub('243909', '243,909')
+        game_says("give my ka'hurst.hauberk to Catrox" => [quote], 'give Catrox' => [catrox_no_coin])
+        allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+
+        repair.repair('Catrox', hauberk)
+        expect(DRCM).to have_received(:ensure_copper_on_hand).with(243_909, settings)
+      end
+    end
   end
 
   describe '#repair_at' do

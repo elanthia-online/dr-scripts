@@ -19,22 +19,29 @@ class CrossingRepair
   TICKET_ITEM = /it is for (?:an? |some |the )?(?<item>.+?)\.(?:\s\s|\s*\z)/
   NO_TICKET = [/^I could not find/, /^What were you referring to/].freeze
 
-  # The repairer's price for an item: "The Crafty Lady Verrys looks over the
-  # hauberk and says, "I could repair that in about 10 roisaen, and it would
-  # cost 243909 Kronars to do so.  If you agree, give it to me again."" The
-  # cost is in the repair town's copper (Kronars, Lirums or Dokoras).
-  REPAIR_QUOTE = /it would cost (?<cost>\d+) \w+ to do so\.\s+If you agree, give it to me again/
+  # The repairer's price for an item, in one of two wordings. Most repairers
+  # (Catrox, Granzer, Ylono, the clerks): "Catrox looks over the hauberk and
+  # says, "That will cost 243909 Kronars to repair.  Just give it to me again
+  # if you want, and I'll have it ready in 10 roisaen."" (Evro, 2026-12-09).
+  # Verrys: "...and it would cost 243909 Kronars to do so.  If you agree, give
+  # it to me again." The cost is in the repair town's copper (Kronars, Lirums
+  # or Dokoras). No logged price has a comma; one is allowed and dropped.
+  REPAIR_QUOTE = /cost (?<cost>[\d,]+) \w+ to (?:do so|repair)\..*give it to me again/
 
   # The repairer turning down the second give for want of coin (Evro,
   # 2026-12-11: "Crafty Lady Verrys shakes her head with a sigh.  "Sorry, sir,
-  # but you don't have the coin for that.""), and the older wording.
+  # but you don't have the coin for that.""), and the other repairers' wording
+  # (Evro, 2026-12-09: "Catrox mutters, "You will need more coin if I am to be
+  # repairing that!""; Granzer says it too).
   NO_COIN = /you don't have the coin for that|You will need more coin if I am to be repairing that/
 
   # Every reply to a GIVE at the repairer the script acts on. Anything else
-  # times out and the item is put away.
+  # times out and the item is put away. DRC.bput tries them in order and
+  # returns what the first match matched, so REPAIR_QUOTE stays ahead of the
+  # bare prompts, or a quote would come back without its cost.
   REPAIR_REPLIES = [
     "There isn't a scratch on that", "I don't work on those here", "I don't repair those here",
-    'Just give it to me again', REPAIR_QUOTE, 'If you agree, give it to me again',
+    REPAIR_QUOTE, 'Just give it to me again', 'If you agree, give it to me again',
     "You don't need to specify the object", "I will not repair something that isn't broken",
     "Please don't lose this ticket!", "Lucky for you!  That isn't damaged!", NO_COIN,
     "You can't hand this weapon to another person!"
@@ -300,7 +307,7 @@ class CrossingRepair
       echo "*** ITEM HAS IMPROPER is_leather FLAG: #{item.short_name} ***"
       put_away_item(item.name)
     when REPAIR_QUOTE
-      @quoted_cost = reply[REPAIR_QUOTE, :cost].to_i
+      @quoted_cost = reply[REPAIR_QUOTE, :cost].delete(',').to_i
       repair(repairer, item, true, coin_fetched: coin_fetched)
     when "You don't need to specify the object", 'Just give it to me again', 'If you agree, give it to me again'
       repair(repairer, item, true, coin_fetched: coin_fetched)
