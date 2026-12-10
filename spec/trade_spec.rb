@@ -175,6 +175,51 @@ RSpec.describe Trade do
     end
   end
 
+  # LethFerry is a lead, not a town: no data file has an outpost for it. The
+  # old outpost_from_name('LethFerry') was nil under Lich's NilClass patch, so
+  # every lead from Leth toward Crossing saved the caravan in room 0.
+  describe '#lead_caravan_to? for the Leth ferry' do
+    let(:here) { { id: 957 } }
+
+    before do
+      trade.instance_variable_set(:@no_lead_towns, [])
+      trade.instance_variable_set(:@trading_towns, { 'Leth Deriel' => { 'trader_outpost' => { 'id' => '1960' } } })
+      trade.instance_variable_set(:@outside_exits, {})
+      allow(Room).to receive(:current) { double('room', id: here[:id], tags: []) }
+      allow(trade).to receive(:track_caravan)
+      allow(trade).to receive(:command_caravan?).and_return(true)
+      allow(trade).to receive(:save_caravan_position)
+      allow(trade).to receive(:be_inside_caravan)
+      allow(trade).to receive(:pause)
+      allow(trade).to receive(:training_cleanup)
+      allow(trade).to receive(:lead_training)
+      Flags.add('lead-arrived', 'stops and waits')
+      Flags.add('lead-failed', 'caravan guide comes to you')
+      Flags['lead-arrived'] = true
+    end
+
+    after do
+      Flags.delete('lead-arrived')
+      Flags.delete('lead-failed')
+    end
+
+    it 'records the caravan at the Leth ferry dock' do
+      expect(trade.lead_caravan_to?('LethFerry')).to be(true)
+      expect(trade).to have_received(:save_caravan_position).with(1904)
+    end
+
+    it 'does not lead again when you are already at the dock' do
+      here[:id] = 1904
+      expect(trade.lead_caravan_to?('LethFerry')).to be(true)
+      expect(trade).not_to have_received(:command_caravan?)
+    end
+
+    it "still records a town's own outpost for an ordinary lead (unchanged)" do
+      trade.lead_caravan_to?('Leth Deriel')
+      expect(trade).to have_received(:save_caravan_position).with(1960)
+    end
+  end
+
   describe 'closing up with expire' do
     describe '#start_up' do
       before do

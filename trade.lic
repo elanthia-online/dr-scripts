@@ -5,13 +5,18 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.6.0'.freeze
+  VERSION = '1.6.1'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
 
   # Forage for grass on the road only once the feedbag holds this much or less.
   FORAGE_GRASS_AT = 30
+
+  # Leads that stop somewhere other than a town's trade outpost. Leading to
+  # Crossing from Leth Deriel stops at the Leth ferry dock, since a caravan
+  # can't be led across the ferry (do_lead_from walks it over afterwards).
+  LEAD_STOPS = { 'LethFerry' => 1904 }.freeze
 
   def initialize
     arg_definitions = [
@@ -729,12 +734,12 @@ class Trade
       return false if town_name == 'LethFerry'
       take_caravan_to(outpost_from_name(town_name))
     end
-    return true if Room.current.id == outpost_from_name(town_name)
+    return true if Room.current.id == lead_stop(town_name)
 
     @caravan_being_led = true
     return false unless command_caravan?("lead to #{town_lead_name(town_name)}")
 
-    save_caravan_position(outpost_from_name(town_name))
+    save_caravan_position(lead_stop(town_name))
     be_inside_caravan
     pause 2
     until Flags['lead-arrived'] || Flags['lead-failed'] # main wait loop while training happens
@@ -852,6 +857,12 @@ class Trade
 
   def outpost_from_name(town_name) # gives the trader_outpost room_id from a specific town name
     @trading_towns[town_name]['trader_outpost']['id'].to_i
+  end
+
+  # The room a lead to +town_name+ ends in: the town's trade outpost, or its
+  # entry in LEAD_STOPS for a lead that isn't to a town's outpost.
+  def lead_stop(town_name)
+    LEAD_STOPS.fetch(town_name) { outpost_from_name(town_name) }
   end
 
   def gather_contracts # reads every contract you have and adds their data to @held_contracts for use elsewhere
