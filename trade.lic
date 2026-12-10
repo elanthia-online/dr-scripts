@@ -3,6 +3,10 @@
 =end
 
 class Trade
+  # Semantic version, printed at startup so you can tell which build is
+  # running. Bump it with every change: minor for a feature, patch for a fix.
+  VERSION = '1.0.0'.freeze
+
   def initialize
     arg_definitions = [
       [
@@ -31,6 +35,7 @@ class Trade
     echo '**** DETAILS ON SCRIPT USAGE AND CONFIGURATION CAN BE FOUND ON    ****'
     echo '**** https://github.com/elanthia-online/dr-scripts/wiki/Trader-Tutorials ****'
     echo '**********************************************************************'
+    DRC.message("trade version #{VERSION}")
 
     args = parse_args(arg_definitions)
     @closeup = args.closeup
