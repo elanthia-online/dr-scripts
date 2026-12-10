@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.10'.freeze
+  VERSION = '1.11.11'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -256,6 +256,8 @@ class Trade
   #   'room'         the room the lead ends in
   #   'left_at'      when you left the caravan (epoch seconds)
   #   'trip_seconds' the estimated length of the lead
+  #   'lost'         set when the caravan wasn't found; later runs stop at once
+  #   'missing'      with 'lost': it wasn't with you, rather than at a lead's end
 
   # The lead the caravan was left on, or nil if it wasn't left on one.
   def saved_trip
@@ -292,8 +294,16 @@ class Trade
   def exit_if_caravan_lost(trip)
     return unless trip['lost']
 
-    DRC.message("Your caravan was not where it was leading itself (room #{trip['room']}). Find it, then run ;trade reset and start trade with the caravan.")
+    where = trip['missing'] ? "with you (room #{trip['room']})" : "where it was leading itself (room #{trip['room']})"
+    DRC.message("Your caravan was not #{where}. Find it, then run ;trade reset and start trade with the caravan.")
     exit
+  end
+
+  # Check mode runs again every training block. Marks the caravan lost when
+  # track_caravan gives up on it, so later runs stop at once, as for a lost
+  # lead, rather than each look for it for CARAVAN_FIND_WAIT and stop again.
+  def remember_caravan_missing
+    UserVars.trade_check = { 'room' => current_room_id || 'unknown', 'lost' => true, 'missing' => true }
   end
 
   # Gets you to the stop of the lead the caravan was left on: waits until it
@@ -1103,7 +1113,12 @@ class Trade
       unless found
         # Every order needs the caravan in your room, so carrying on would
         # only loop on "You have to be in the same room".
-        DRC.message("Your caravan still isn't here, so trade is stopping. Go to it (RECALL CARAVAN says where) and start trade again.")
+        if @check_mode
+          remember_caravan_missing
+          DRC.message("Your caravan still isn't here, so trade is stopping. Go to it (RECALL CARAVAN says where), run ;trade reset, and start trade again.")
+        else
+          DRC.message("Your caravan still isn't here, so trade is stopping. Go to it (RECALL CARAVAN says where) and start trade again.")
+        end
         exit
       end
     end
