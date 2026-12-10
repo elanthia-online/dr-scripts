@@ -175,6 +175,22 @@ RSpec.describe Trade do
     end
   end
 
+  describe 'magic training while the caravan leads you' do
+    it 'keeps only Forging off the lead training list' do
+      expect(Trade::NOT_TRAINED_WHILE_LEADING).to eq(%w[Forging])
+    end
+
+    it 'casts from lead_training when a magic skill is picked' do
+      trade.instance_variable_set(:@lead_training_skills, { 'Augmentation' => 60 })
+      trade.instance_variable_set(:@training_token, 'Augmentation')
+      %i[check_training_token forage_grass attunement_routine locksmithing_routine outdoorsmanship_routine
+         performance_routine appraisal_routine first_aid_routine athletics_routine outfitting_routine
+         engineering_routine].each { |routine| allow(trade).to receive(routine) }
+      expect(trade).to receive(:magic_routine)
+      trade.lead_training
+    end
+  end
+
   # find_contracts numbers the contracts in the contract container, and
   # parse_contract reads them by that number, so both must look in the same
   # place. A contract carried anywhere else used to be read in its place.

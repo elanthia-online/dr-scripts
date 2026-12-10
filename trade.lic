@@ -5,7 +5,10 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.0.3'.freeze
+  VERSION = '1.1.0'.freeze
+
+  # Skills never trained while the caravan leads you. Forging needs a forge.
+  NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
 
   def initialize
     arg_definitions = [
@@ -100,7 +103,7 @@ class Trade
     @all_skills = ['Attunement', 'Warding', 'Augmentation', 'Utility', 'Appraisal', 'Forging',
                    'Perception', 'Locksmithing', 'First Aid', 'Outfitting', 'Engineering', 'Performance', 'Outdoorsmanship', 'Athletics']
     @caravan_training_skills.select! { |skill, _cooldown| @all_skills.include?(skill) }
-    @lead_training_skills = @caravan_training_skills.reject { |skill, _cooldown| %w[Forging Augmentation Utility Warding].include?(skill) }
+    @lead_training_skills = @caravan_training_skills.reject { |skill, _cooldown| NOT_TRAINED_WHILE_LEADING.include?(skill) }
     @walk_training_skills = @caravan_training_skills.select { |skill, _cooldown| %w[Augmentation Utility Warding Attunement Performance Appraisal].include?(skill) }
     @craft_bag = @settings.crafting_container
     @craft_belt = nil
@@ -1697,6 +1700,7 @@ class Trade
     check_training_token
     forage_grass
     @training_token ||= select_ability(training_skills)
+    magic_routine
     attunement_routine
     locksmithing_routine
     outdoorsmanship_routine
