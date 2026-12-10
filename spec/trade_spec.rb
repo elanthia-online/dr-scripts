@@ -445,6 +445,26 @@ RSpec.describe Trade do
     end
   end
 
+  describe 'starting check mode while the caravan travels' do
+    let(:echoes) { [] }
+    let(:messages) { [] }
+
+    before do
+      UserVars.trade_check = { 'room' => 4, 'left_at' => Time.now.to_i, 'trip_seconds' => 600 }
+      allow_any_instance_of(Trade).to receive(:parse_args).and_return(OpenStruct.new(check: true))
+      allow_any_instance_of(Trade).to receive(:echo) { |_trade, text| echoes << text }
+      allow(DRC).to receive(:message) { |text| messages << text }
+    end
+
+    after { UserVars.trade_check = nil }
+
+    it 'prints only the travel line, not the banner and version' do
+      expect { Trade.new }.to raise_error(SystemExit)
+      expect(echoes).to be_empty
+      expect(messages).to contain_exactly(a_string_matching(/still on its way to room 4/))
+    end
+  end
+
   describe 'check mode' do
     let(:messages) { [] }
     let(:clock) { { now: Time.at(1_000_000) } }

@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.11'.freeze
+  VERSION = '1.11.12'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -96,18 +96,21 @@ class Trade
       ]
     ]
 
+    args = parse_args(arg_definitions)
+    reset_caravan_state if args.reset
+    @closeup = args.closeup
+    @allow_expire = args.expire
+    @check_mode = args.check
+    # Before the banner: a training loop calls check mode every block, and
+    # while the caravan travels each run is just one line.
+    exit_while_caravan_travels if @check_mode
+
     echo '**********************************************************************'
     echo '**** DETAILS ON SCRIPT USAGE AND CONFIGURATION CAN BE FOUND ON    ****'
     echo '**** https://github.com/elanthia-online/dr-scripts/wiki/Trader-Tutorials ****'
     echo '**********************************************************************'
     DRC.message("trade version #{VERSION}")
 
-    args = parse_args(arg_definitions)
-    reset_caravan_state if args.reset
-    @closeup = args.closeup
-    @allow_expire = args.expire
-    @check_mode = args.check
-    exit_while_caravan_travels if @check_mode
     @exit = args.exit
     @hunt = args.hunt
     @caravan = OpenStruct.new
