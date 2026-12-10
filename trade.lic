@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.4'.freeze
+  VERSION = '1.11.5'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -36,6 +36,9 @@ class Trade
   # How long check mode watches for the caravan guide giving up on a lead
   # before it leaves the caravan.
   LEAD_FAIL_WATCH = 5
+  # How long track_caravan waits for the caravan to turn up in your room
+  # before it stops the script.
+  CARAVAN_FIND_WAIT = 120
 
   # A contract reads "to be delivered within <span>.", where the span is one
   # or two "(about|a bit over) <n> <unit>" parts joined by "and", for example
@@ -1060,8 +1063,14 @@ class Trade
     unless caravan_check?
       pause 2
       find_timer = Time.now
-      echo 'CARAVAN NOT PRESENT IN THE ROOM.  SCRIPT WILL EXIT IN 2 MINUTES UNLESS YOU FIND THE CARAVAN' unless caravan_check?
-      pause 5 until caravan_check? || Time.now - find_timer > 120
+      echo 'CARAVAN NOT PRESENT IN THE ROOM.  SCRIPT WILL EXIT IN 2 MINUTES UNLESS YOU FIND THE CARAVAN' unless (found = caravan_check?)
+      pause 5 until found || (found = caravan_check?) || Time.now - find_timer > CARAVAN_FIND_WAIT
+      unless found
+        # Every order needs the caravan in your room, so carrying on would
+        # only loop on "You have to be in the same room".
+        DRC.message("Your caravan still isn't here, so trade is stopping. Go to it (RECALL CARAVAN says where) and start trade again.")
+        exit
+      end
     end
     Flags.reset('caravan-arrived')
   end
@@ -1636,7 +1645,11 @@ class Trade
       ]
       DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to #{command}", lead_success + lead_fail) == 'You pass on the order to lead to your driver' ? true : false
     when 'go faster'
-      pause 0.5 until DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to #{command}", 'speed up the pace,', 'speed up the pace\.') == 'speed up the pace,'
+      # "speed up the pace." is one step faster, "speed up the pace, but ...
+      # as fast as it can go already!" is top speed. Stop on anything but a
+      # step, such as "You have to be in the same room", or a timeout.
+      faster_replies = ['speed up the pace,', 'speed up the pace\.', 'You have to be in the same room']
+      pause 0.5 while DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to #{command}", faster_replies) == 'speed up the pace.'
       true
     else
       false

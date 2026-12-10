@@ -1154,6 +1154,88 @@ RSpec.describe Trade do
     end
   end
 
+  describe '#track_caravan' do
+    let(:clock) { { now: Time.at(1_000_000) } }
+    let(:messages) { [] }
+
+    before do
+      allow(Time).to receive(:now) { clock[:now] }
+      allow(trade).to receive(:pause) { |secs| clock[:now] += secs }
+      allow(trade).to receive(:echo)
+      allow(trade).to receive(:caravan_exists?).and_return(true)
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(Flags).to receive(:reset)
+    end
+
+    it 'stops the script once the caravan has been missing for CARAVAN_FIND_WAIT' do
+      checks = 0
+      allow(trade).to receive(:caravan_check?) { checks += 1; false }
+      expect { trade.track_caravan }.to raise_error(SystemExit)
+      expect(clock[:now] - Time.at(1_000_000)).to be > Trade::CARAVAN_FIND_WAIT
+      expect(messages.last).to include("Your caravan still isn't here")
+      expect(checks).to be > 2
+    end
+
+    it 'carries on when the caravan turns up during the wait' do
+      found_at = Time.at(1_000_000) + 60
+      allow(trade).to receive(:caravan_check?) { clock[:now] >= found_at }
+      expect { trade.track_caravan }.not_to raise_error
+      expect(messages).to be_empty
+      expect(clock[:now]).to be < Time.at(1_000_000) + Trade::CARAVAN_FIND_WAIT
+    end
+
+    it 'looks once more before giving up, so a caravan arriving on the last tick is found' do
+      # find_timer starts after the first 2 s pause; true only on the check
+      # made after CARAVAN_FIND_WAIT has run out.
+      allow(trade).to receive(:caravan_check?) { clock[:now] - Time.at(1_000_000) > Trade::CARAVAN_FIND_WAIT + 2 }
+      expect { trade.track_caravan }.not_to raise_error
+      expect(messages).to be_empty
+    end
+
+    it 'does not wait when the caravan is already here (unchanged)' do
+      allow(trade).to receive(:caravan_check?).and_return(true)
+      expect(trade).not_to receive(:pause)
+      trade.track_caravan
+    end
+  end
+
+  describe "#command_caravan?('go faster')" do
+    let(:sent) { [] }
+
+    before do
+      trade.instance_variable_set(:@caravan, OpenStruct.new(adjective: 'cherry-red', noun: 'caravan'))
+      allow(trade).to receive(:pause)
+    end
+
+    def replies(*lines)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        model_bput([lines.shift].compact, patterns)
+      end
+    end
+
+    let(:step) { 'You tell your driver to speed up the pace.' }
+    let(:top) { 'You tell your driver to speed up the pace, but he looks at you and says, "But your cherry-red caravan is going as fast as it can go already!"' }
+
+    it 'asks again after each step and stops at top speed (unchanged)' do
+      replies(step, step, top)
+      expect(trade.command_caravan?('go faster')).to be(true)
+      expect(sent.length).to eq(3)
+    end
+
+    it 'stops when the caravan is not in your room' do
+      replies('You have to be in the same room as your cherry-red caravan to command it.')
+      expect(trade.command_caravan?('go faster')).to be(true)
+      expect(sent.length).to eq(1)
+    end
+
+    it 'stops when the game gives no matching reply' do
+      replies
+      expect(trade.command_caravan?('go faster')).to be(true)
+      expect(sent.length).to eq(1)
+    end
+  end
+
   describe '#find_crates' do
     let(:dumped) { [] }
     let(:report) do
