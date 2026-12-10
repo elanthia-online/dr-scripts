@@ -322,6 +322,129 @@ RSpec.describe Trade do
     end
   end
 
+  # The deadline lines below marked "seen in game" are copied from contracts
+  # read in game (our logs, and issue #4180); the units come from
+  # Elanthipedia's Elanthian time page.
+  describe 'contract deadlines' do
+    let(:now) { Time.at(1_000_000) }
+
+    before { allow(Time).to receive(:now) { now } }
+
+    describe '#parse_contract' do
+      before do
+        trade.instance_variable_set(:@contract_container, 'satchel')
+        trade.instance_variable_set(:@town_data, {
+          'Crossing'   => { 'trader_outpost' => { 'id' => 1 }, 'shipment_clerk' => { 'id' => 2 }, 'trade_minister' => { 'id' => 3 } },
+          'Arthe Dale' => { 'trader_outpost' => { 'id' => 4 }, 'shipment_clerk' => { 'id' => 5 }, 'trade_minister' => { 'id' => 6 } }
+        })
+        allow(trade).to receive(:fput)
+      end
+
+      def deadline_from(line)
+        allow(trade).to receive(:get).and_return(
+          ' Trading Contract Issued by:  The Crossing',
+          ' The guild office at Arthe Dale requires delivery of these goods',
+          line,
+          'You estimate these goods are currently worth 900 Kronars on delivery.'
+        )
+        trade.parse_contract('first').deadline
+      end
+
+      {
+        # Seen in game.
+        '  to be delivered within about 4 anlaen.'                  => 4 * 1800,
+        '  to be delivered within a bit over 10 anlaen.'            => 10 * 1800,
+        '  to be delivered within about 2 andaen.'                  => 2 * 86_400,
+        '  to be delivered within about 1 andu.'                    => 86_400,
+        '  to be delivered within 1 andu and 8 anlaen.'             => 86_400 + 8 * 1800,
+        '  to be delivered within 1 andu and about 3 anlaen.'       => 86_400 + 3 * 1800,
+        '  to be delivered within 2 andaen and a bit over 1 anlas.' => 2 * 86_400 + 1800,
+        # Units from the Elanthian time page, not yet seen on a contract.
+        '  to be delivered within about an hour.'                   => 900,
+        '  to be delivered within 1 day.'                           => 21_600,
+        '  to be delivered within about 40 roisaen.'                => 40 * 60,
+        '  to be delivered within about 3 anlasaen.'                => 3 * 1800,
+        '  to be delivered within 2 anlaen and 10 roisaen.'         => 2 * 1800 + 10 * 60
+      }.each do |line, seconds|
+        it "reads #{line.strip.inspect} as due in #{seconds} seconds" do
+          expect(deadline_from(line)).to eq(now + seconds)
+        end
+      end
+
+      it 'gives no deadline for a unit it does not know' do
+        expect(deadline_from('  to be delivered within about 2 fortnights.')).to be_nil
+      end
+
+      it 'gives no deadline when any part of a compound deadline has a unit it does not know' do
+        expect(deadline_from('  to be delivered within 1 andu and about 2 fortnights.')).to be_nil
+      end
+
+      it "ignores another player's speech about a deadline" do
+        expect(deadline_from('Mallory says, "to be delivered within about an hour"')).to be_nil
+      end
+    end
+
+    describe '#urgent_contract' do
+      def held(*contracts)
+        trade.instance_variable_set(:@held_contracts, contracts)
+      end
+
+      def contract(due_in:, presented: true, expired: false, to: 'Dirge')
+        OpenStruct.new(presented: presented, expired: expired, destination_town: to, deadline: due_in && now + due_in)
+      end
+
+      it 'is the contract due soonest when it is due within the hour' do
+        held(contract(due_in: 3000, to: 'Dirge'), contract(due_in: 1200, to: 'Arthe Dale'))
+        expect(trade.urgent_contract.destination_town).to eq('Arthe Dale')
+      end
+
+      it 'is nil when nothing is due within the hour' do
+        held(contract(due_in: 4000))
+        expect(trade.urgent_contract).to be_nil
+      end
+
+      it 'skips contracts not yet loaded, already expired, or with no readable deadline' do
+        held(contract(due_in: 60, presented: false), contract(due_in: 60, expired: true), contract(due_in: nil))
+        expect(trade.urgent_contract).to be_nil
+      end
+
+      it 'is nil when you chose to let contracts expire' do
+        trade.instance_variable_set(:@allow_expire, true)
+        held(contract(due_in: 60))
+        expect(trade.urgent_contract).to be_nil
+      end
+    end
+
+    describe '#check_for_emergency_delivery' do
+      before do
+        trade.instance_variable_set(:@inconvenient_towns, [])
+        trade.instance_variable_set(:@inconvenient_contract_threshold, 4)
+        trade.instance_variable_set(:@trading_towns, {
+          'Dirge'      => { 'trader_outpost' => { 'id' => '7' }, 'contracts_to' => 1, 'contracts_from' => 1, 'contract_threshold' => 2 },
+          'Arthe Dale' => { 'trader_outpost' => { 'id' => '4' }, 'contracts_to' => 0, 'contracts_from' => 0, 'contract_threshold' => 2 }
+        })
+        allow(Room).to receive(:current).and_return(double('room', id: 1))
+        allow(trade).to receive(:forbid_certain_transport)
+        allow(Trade).to receive(:restore_certain_transport)
+        allow(trade).to receive(:echo)
+      end
+
+      it 'heads for the town of a nearly due contract' do
+        allow(Map).to receive(:dijkstra).and_return([{}, { 7 => 50.0, 4 => 10.0 }])
+        trade.instance_variable_set(:@held_contracts, [OpenStruct.new(presented: true, expired: false, destination_town: 'Dirge', deadline: now + 600)])
+        trade.check_for_emergency_delivery
+        expect(trade.instance_variable_get(:@emergency_delivery_town)).to eq('Dirge')
+      end
+
+      it "doesn't chase a nearly due contract the caravan can't reach" do
+        allow(Map).to receive(:dijkstra).and_return([{}, { 4 => 10.0 }])
+        trade.instance_variable_set(:@held_contracts, [OpenStruct.new(presented: true, expired: false, destination_town: 'Dirge', deadline: now + 600)])
+        trade.check_for_emergency_delivery
+        expect(trade.instance_variable_get(:@emergency_delivery_town)).to be_nil
+      end
+    end
+  end
+
   describe 'check mode' do
     let(:messages) { [] }
     let(:clock) { { now: Time.at(1_000_000) } }
@@ -416,15 +539,15 @@ RSpec.describe Trade do
         allow(Trade).to receive(:restore_certain_transport)
         allow(trade).to receive(:training_cleanup)
         allow(trade).to receive(:lead_failed_within?).and_return(false)
-        # 51 rooms to Arthe Dale's outpost: about 200 seconds of caravan lead.
-        allow(trade).to receive(:compute_path).with(4).and_return([1] + Array.new(49) { |i| 100 + i } + [4])
+        # 101 rooms to Arthe Dale's outpost: about 400 seconds of caravan lead.
+        allow(trade).to receive(:compute_path).with(4).and_return([1] + Array.new(99) { |i| 100 + i } + [4])
         allow(trade).to receive(:time_to_room).with(1, 9).and_return(30.0)
       end
 
       it "saves the lead and stops when it is the leg's last and worth leaving for" do
         expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
-        expect(UserVars.trade_check).to eq('room' => 4, 'left_at' => 1_000_000, 'trip_seconds' => 200)
-        expect(messages).to include(a_string_matching(/leading itself to Arthe Dale.*about 4 minutes/))
+        expect(UserVars.trade_check).to eq('room' => 4, 'left_at' => 1_000_000, 'trip_seconds' => 400)
+        expect(messages).to include(a_string_matching(/leading itself to Arthe Dale.*about 7 minutes/))
       end
 
       it 'runs trade_after_scripts before it stops' do
@@ -435,6 +558,12 @@ RSpec.describe Trade do
 
       it 'rides along outside check mode (unchanged)' do
         trade.instance_variable_set(:@check_mode, nil)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'rides along while a contract is nearly due' do
+        allow(trade).to receive(:urgent_contract).and_return(OpenStruct.new(destination_town: 'Arthe Dale'))
         expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
         expect(UserVars.trade_check).to be_nil
       end
@@ -459,6 +588,25 @@ RSpec.describe Trade do
 
       it 'rides along when the lead is quicker than getting back to train' do
         allow(trade).to receive(:time_to_room).with(1, 9).and_return(500.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'rides along when the lead is quicker than walking to train and back again' do
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(250.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'leaves on a lead exactly as long as the walk there and back' do
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(200.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
+      end
+
+      it 'rides along on a lead shorter than CHECK_MIN_LEAD, however close home is' do
+        # 51 rooms: about 200 seconds of caravan lead.
+        allow(trade).to receive(:compute_path).with(4).and_return([1] + Array.new(49) { |i| 100 + i } + [4])
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(2.6)
         expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
         expect(UserVars.trade_check).to be_nil
       end
@@ -530,9 +678,18 @@ RSpec.describe Trade do
         allow(trade).to receive(:recall_caravan?).and_return(false)
         expect { trade.resume_at_caravan }.to raise_error(SystemExit)
         expect(messages).to include(a_string_matching(/not where it was leading itself \(room 2000\).*;trade reset/))
-        expect(steps).to include([:walk_to, 4], [:walk_to, 7])
+        expect(steps.select { |step| step.is_a?(Array) }.last(3)).to eq([[:walk_to, 4], [:walk_to, 7], [:walk_to, 2000]])
         expect(UserVars.trade_check).to include('room' => 2000, 'lost' => true)
         expect(clock[:now].to_i).to be >= 1_000_000 + Trade::CARAVAN_LATE_GRACE
+      end
+
+      it 'checks the stop again after the search, for a caravan that was only running late' do
+        save_trip(left_ago: 600, trip_seconds: 600)
+        allow(trade).to receive(:recall_caravan?) { steps.last == [:walk_to, 2000] && steps.include?([:walk_to, 7]) }
+        trade.resume_at_caravan
+        expect(steps.select { |step| step.is_a?(Array) }.last(3)).to eq([[:walk_to, 4], [:walk_to, 7], [:walk_to, 2000]])
+        expect(steps).to include(:deliver_contract)
+        expect(UserVars.trade_check).to be_nil
       end
 
       it 'looks for a caravan that missed its stop at the other outposts, nearest first' do
@@ -671,9 +828,17 @@ RSpec.describe Trade do
         allow(DRCI).to receive(:exists?).and_return(true)
       end
 
-      it 'stops when expire is asked for without stables' do
+      it 'stops when closing up with expire without stables' do
+        trade.instance_variable_set(:@closeup, true)
         trade.instance_variable_set(:@use_stable, false)
         expect { trade.validate_requirements(OpenStruct.new) }.to raise_error(SystemExit)
+      end
+
+      it 'allows check mode with expire without stables, since it only turns off emergency runs' do
+        trade.instance_variable_set(:@check_mode, true)
+        trade.instance_variable_set(:@province, 'Zoluren')
+        trade.instance_variable_set(:@use_stable, false)
+        expect { trade.validate_requirements(OpenStruct.new) }.not_to raise_error
       end
 
       it 'allows expire with stables' do

@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.10.4'.freeze
+  VERSION = '1.11.3'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -30,9 +30,30 @@ class Trade
   # its stop yet, and the least time to wait for it in any case.
   CARAVAN_LATE_GRACE = 120
   CARAVAN_MIN_WAIT = 30
+  # Check mode leaves the caravan only on a lead at least this long, and at
+  # least as long as walking back to where you train and back again.
+  CHECK_MIN_LEAD = 300
   # How long check mode watches for the caravan guide giving up on a lead
   # before it leaves the caravan.
   LEAD_FAIL_WATCH = 5
+
+  # A contract reads "to be delivered within <span>.", where the span is one
+  # or two "(about|a bit over) <n> <unit>" parts joined by "and", for example
+  # "1 andu and about 3 anlaen". The deadline is the sum of the parts.
+  # Seconds per unit, from the TIME INFO conversions on Elanthipedia's
+  # Elanthian time page. A unit not listed gives the contract no deadline.
+  CONTRACT_DEADLINE = /^\s*to be delivered within (?<span>.+?)\.?\s*$/i
+  CONTRACT_DEADLINE_PART = /\A(?:about |a bit over )?(?<count>\d+|an?) (?<unit>[a-z]+)\z/i
+  CONTRACT_TIME_UNITS = {
+    'roisan' => 60, 'roisaen' => 60,
+    'hour' => 900, 'hours' => 900,
+    'anlas' => 1800, 'anlaen' => 1800, 'anlasaen' => 1800,
+    'day' => 21_600, 'days' => 21_600,
+    'andu' => 86_400, 'andaen' => 86_400
+  }.freeze
+  # A contract due within this many seconds is delivered first, and check
+  # mode rides along rather than leave the caravan.
+  DEADLINE_EMERGENCY = 3600
 
   def initialize
     arg_definitions = [
@@ -58,7 +79,8 @@ class Trade
         { name: 'hunt', regex: /hunt/i, optional: false, description: 'If Trading xp is above half, hunt occasionally using hunting_info: defined in <name>-caravanhunt.yaml' }
       ],
       [
-        { name: 'check', regex: /^check$/i, optional: false, description: 'Leave the caravan while it leads itself to its next outpost, so you can train elsewhere (from t2, say). Run it again later: it exits at once until the caravan should have arrived, then walks you to it and carries on.' }
+        { name: 'check', regex: /^check$/i, optional: false, description: 'Leave the caravan while it leads itself to its next outpost, so you can train elsewhere (from t2, say). Run it again later: it exits at once until the caravan should have arrived, then walks you to it and carries on.' },
+        { name: 'expire', regex: /^expire$/i, optional: true, description: 'Let contracts expire rather than make an emergency run when one is nearly due.' }
       ],
       [
         { name: 'reset', regex: /^reset$/i, optional: false, description: "Forget where your caravan was left. Use it when the script can't find your caravan after a crash, then walk to the caravan and start trade again." }
@@ -314,12 +336,14 @@ class Trade
 
   # Visits each trade outpost in the province, nearest first, and stops at
   # the one where the caravan is waiting. Leads end at outposts, so that is
-  # where a caravan that missed its stop is found. True when found.
+  # where a caravan that missed its stop is found. The lead's own stop is
+  # checked again last, for a caravan that was only running late and arrived
+  # while you searched. True when found.
   def search_outposts_for_caravan(checked_room)
     DRC.message("Your caravan isn't at room #{checked_room}. Looking for it at the trade outposts.")
     outposts = @trading_towns.values.map { |data| data['trader_outpost']['id'].to_i } - [checked_room]
-    DRCT.sort_destinations(outposts).any? do |outpost|
-      DRCT.walk_to(outpost)
+    (DRCT.sort_destinations(outposts) + [checked_room]).any? do |room|
+      DRCT.walk_to(room)
       recall_caravan?
     end
   end
@@ -332,11 +356,13 @@ class Trade
     # Only the lead to this leg's outpost: resuming after a hop part-way
     # there (a ferry, a detour) would skip the steps that finish the leg.
     return unless find_town(@current_caravan_destination) == town_name
+    # A nearly due contract is ridden in, so it's delivered on arrival.
+    return if urgent_contract
 
     stop = lead_stop(town_name)
     trip_seconds = caravan_trip_seconds(stop)
     trip_home = trip_home_seconds
-    return unless trip_seconds.positive? && trip_home && trip_home <= trip_seconds
+    return unless worth_leaving_for?(trip_seconds, trip_home)
     # The guide can give up at once; then lead_caravan_to? carries on as it
     # would without check mode.
     return if lead_failed_within?(LEAD_FAIL_WATCH)
@@ -346,6 +372,15 @@ class Trade
     run_scripts(@settings.trade_after_scripts)
     DRC.message("Your caravan is leading itself to #{town_name} and should arrive in about #{(trip_seconds / 60.0).ceil} minutes. Run ;trade check again after that.")
     exit
+  end
+
+  # True when a lead of +trip_seconds+ is long enough to leave the caravan
+  # for: at least CHECK_MIN_LEAD, and at least the walk to where you train and
+  # back (+trip_home+ each way). False when either time is unknown.
+  def worth_leaving_for?(trip_seconds, trip_home)
+    return false unless trip_seconds.positive? && trip_home
+
+    trip_seconds >= [CHECK_MIN_LEAD, 2 * trip_home].max
   end
 
   # True if the caravan guide gives up on the lead within +seconds+.
@@ -382,8 +417,8 @@ class Trade
 
   # Roughly how long it takes you to get back to where you train, measured
   # to your trade town's bank, or its trade outpost if it has no bank.
-  # Leaving the caravan only pays when its lead takes longer than that. nil
-  # when there's no way to tell.
+  # Leaving the caravan only pays when its lead takes longer than the walk
+  # there and back (worth_leaving_for?). nil when there's no way to tell.
   def trip_home_seconds
     town = @town_data[@trade_town] || {}
     target = town.dig('deposit', 'id') || town.dig('trader_outpost', 'id')
@@ -419,7 +454,7 @@ class Trade
     if @check_mode && !%w[Zoluren Ilithi].include?(@province)
       DRC.message("Check mode has only been tested in Zoluren and Ilithi. Routes that need you to lead the caravan by hand, as in Therengia, gain little from it.")
     end
-    if @allow_expire && !@use_stable
+    if @allow_expire && @closeup && !@use_stable
       echo 'Closing up with expire stables the caravan, so it needs trade_use_stable: true.'
       exit
     end
@@ -763,7 +798,11 @@ class Trade
     reachable_towns.select { |name, _info| @inconvenient_towns.include?(name) }
                    .each   { |_name, info| amount += info['contracts_to'] }
 
-    if amount >= @inconvenient_contract_threshold
+    urgent = urgent_contract
+    if urgent && reachable_towns.key?(urgent.destination_town)
+      @emergency_delivery_town = urgent.destination_town
+      echo "A contract to #{@emergency_delivery_town} is nearly due. Emergency delivery."
+    elsif amount >= @inconvenient_contract_threshold
       @emergency_delivery_town = reachable_towns.sort_by { |_name, info| distances[info['trader_outpost']['id'].to_i] }
                                                 .max_by  { |_name, info| info['contracts_to'] }.first
       echo "Emergency delivery needed to #{@emergency_delivery_town}"
@@ -776,6 +815,17 @@ class Trade
       end
     end
     Trade.restore_certain_transport
+  end
+
+  # The held contract due soonest, if it is due within DEADLINE_EMERGENCY and
+  # you haven't chosen to let contracts expire. Only contracts whose crate
+  # is loaded (presented) and whose deadline could be read count.
+  def urgent_contract
+    return nil if @allow_expire
+
+    soonest = @held_contracts.to_a.select { |contract| contract.presented && !contract.expired && contract.deadline }
+                             .min_by(&:deadline)
+    soonest if soonest && soonest.deadline - Time.now <= DEADLINE_EMERGENCY
   end
 
   def closer_to_emergency_town # from the set of all outposts closer than you to the emergency_town, return the one closest to you that you have business in
@@ -1103,6 +1153,8 @@ class Trade
         contract.origin_clerk = @town_data[contract.origin_town]['shipment_clerk']['id']
         contract.origin_minister = @town_data[contract.origin_town]['trade_minister']['id']
         contract.origin_outpost = @town_data[contract.origin_town]['trader_outpost']['id']
+      elsif (due = line.match(CONTRACT_DEADLINE))
+        contract.deadline = contract_deadline(due[:span])
       elsif line =~ /This contract has yet to be/
         contract.presented = false
       elsif line =~ /The contract is now useless since it has expired\./
@@ -1116,8 +1168,24 @@ class Trade
       echo "Contract origin minister room: #{contract.origin_minister}"
       echo "Contract destination town: #{contract.destination_town}"
       echo "Contracted presented to clerk? #{contract.presented}"
+      echo "Contract deadline: #{contract.deadline}"
     end
     contract
+  end
+
+  # When a contract read now is due, from the span after "delivered within":
+  # one or more "<count> <unit>" parts joined by "and" (count may be "a" or
+  # "an"), summed. Nil if any part doesn't parse or has a unit not in
+  # CONTRACT_TIME_UNITS, so a misread never makes a contract look due sooner.
+  def contract_deadline(span)
+    seconds = span.split(/\s+and\s+/i).sum do |part|
+      parsed = part.strip.match(CONTRACT_DEADLINE_PART)
+      per_unit = parsed && CONTRACT_TIME_UNITS[parsed[:unit].downcase]
+      return nil unless per_unit
+
+      (parsed[:count] =~ /\A\d+\z/ ? parsed[:count].to_i : 1) * per_unit
+    end
+    Time.now + seconds
   end
 
   # True when your contract container holds at least one contract. Contracts
