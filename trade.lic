@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.5'.freeze
+  VERSION = '1.11.6'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -1227,7 +1227,7 @@ class Trade
   def count_grass # sets @current_grass_count of grass in feedbag
     result = DRC.bput('look in my feedbag', '^That is closed', /^[^"]*?you see .*/i, '^While it\'s closed', '^I could not find', '^There is nothing', '^Maybe if you')
     case result
-    when 'That is closed', 'Maybe if you'
+    when 'That is closed', 'Maybe if you', "While it's closed"
       fput('open my feedbag')
       return count_grass
     when 'I could not find'
@@ -1235,8 +1235,9 @@ class Trade
       exit
     end
 
+    # "There is nothing in there." (an empty bag) has no list to read.
     text = result.match(/you see (.*)\.$/).to_a[1]
-    @current_grass_count = DRC.list_to_array(text).select { |item| item.include?('some grass') }.length
+    @current_grass_count = text ? DRC.list_to_array(text).count { |item| item.include?('some grass') } : 0
   end
 
   def forage_grass # forages for grass on the road once the feedbag runs low
@@ -1809,17 +1810,15 @@ class Trade
     @equipment_manager.empty_hands
     @worn_feedbag = DRC.bput('remove my feedbag', 'You remove', 'You aren.t wearing that', 'Remove what') == 'You remove' if @worn_feedbag
     DRC.bput('get my feedbag', 'You get') unless @worn_feedbag
-    case DRC.bput("give #{@caravan.adjective} #{@caravan.noun}", feed_messages)
-    when 'The driver takes the feedbag from you', /sticks its nose into your feedbag/
-      @current_grass_count -= 1
-    when /takes a look into the feedbag and shakes his head/
-      # The feedbag is empty. A zero count makes forage_grass refill it on
-      # the next stretch of road.
-      @current_grass_count = 0
+    if DRC.bput("give #{@caravan.adjective} #{@caravan.noun}", feed_messages) =~ /takes a look into the feedbag and shakes his head/
+      # The feedbag is empty, so forage_grass refills it on the next stretch
+      # of road.
       DRC.message('Your feedbag is out of grass, so the caravan was not fed. Foraging for more along the way.')
     end
     @worn_feedbag ? DRC.bput('wear feedbag', 'You attach') : DRC.bput('stow my feedbag', 'You put')
-    top_up_grass if @check_mode
+    # A feeding eats anywhere from one to five grass, so count the bag
+    # rather than guess. top_up_grass counts it itself.
+    @check_mode ? top_up_grass : count_grass
   end
 
   # Forages here until the feedbag holds FEEDBAG_TOP_UP grass. Each run of

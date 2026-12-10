@@ -1023,6 +1023,8 @@ RSpec.describe Trade do
 
   describe '#feed_caravan' do
     let(:messages) { [] }
+    let(:looks) { [] }
+    let(:three_grass) { 'In the feedbag you see some grass, some grass and some grass.' }
 
     before do
       trade.instance_variable_set(:@caravan, OpenStruct.new(adjective: 'ox-drawn', noun: 'caravan'))
@@ -1032,11 +1034,12 @@ RSpec.describe Trade do
       allow(DRC).to receive(:message) { |text| messages << text }
     end
 
-    def give_reply(line)
+    def give_reply(line, look: three_grass)
       allow(DRC).to receive(:bput) do |command, *patterns|
         case command
-        when 'remove my feedbag' then 'You remove'
-        when /^give /            then model_bput([line], patterns)
+        when 'remove my feedbag'  then 'You remove'
+        when /^give /             then model_bput([line], patterns)
+        when 'look in my feedbag' then looks << command && model_bput([look], patterns)
         else ''
         end
       end
@@ -1046,20 +1049,27 @@ RSpec.describe Trade do
       trade.instance_variable_get(:@current_grass_count)
     end
 
-    it 'uses one grass when the driver takes the feedbag (unchanged)' do
+    it 'counts the bag after the driver feeds, since a feeding eats one to five grass' do
       give_reply('The driver takes the feedbag from you and feeds the oxen.')
       trade.feed_caravan
-      expect(grass).to eq(39)
+      expect(grass).to eq(3)
+      expect(looks.length).to eq(1)
     end
 
-    it 'uses one grass when the animals eat from the feedbag' do
+    it 'counts the bag after the animals eat from it' do
       give_reply('The ox sticks its nose into your feedbag and munches away happily.')
       trade.feed_caravan
-      expect(grass).to eq(39)
+      expect(grass).to eq(3)
     end
 
-    it 'zeroes the count and says so when the driver finds the feedbag empty' do
-      give_reply('The driver takes a look into the feedbag and shakes his head.')
+    it 'counts the bag even when the animals are not hungry' do
+      give_reply('The ox sniffs disinterestedly at your canvas feedbag.')
+      trade.feed_caravan
+      expect(grass).to eq(3)
+    end
+
+    it 'says so, and counts zero, when the driver finds the feedbag empty' do
+      give_reply('The driver takes a look into the feedbag and shakes his head.', look: 'There is nothing in there.')
       trade.feed_caravan
       expect(grass).to eq(0)
       expect(messages).to include(a_string_matching(/out of grass/))
@@ -1068,8 +1078,16 @@ RSpec.describe Trade do
     it "ignores another player's speech about an empty feedbag" do
       give_reply(player_lines('The driver takes a look into the feedbag and shakes his head').first)
       trade.feed_caravan
-      expect(grass).to eq(40)
+      expect(grass).to eq(3)
       expect(messages).to be_empty
+    end
+
+    it 'leaves the counting to top_up_grass in check mode, so the bag is looked at once' do
+      trade.instance_variable_set(:@check_mode, true)
+      give_reply('The driver takes the feedbag from you and feeds the oxen.')
+      expect(trade).to receive(:top_up_grass)
+      expect(trade).not_to receive(:count_grass)
+      trade.feed_caravan
     end
   end
 
@@ -1088,6 +1106,20 @@ RSpec.describe Trade do
 
     it 'ignores ESP, say and whisper lines that say "you see"' do
       reply_with(player_lines('you see me hungry.') + [real_look])
+      trade.count_grass
+      expect(trade.instance_variable_get(:@current_grass_count)).to eq(3)
+    end
+
+    it 'counts zero in an empty feedbag' do
+      reply_with(['There is nothing in there.'])
+      trade.count_grass
+      expect(trade.instance_variable_get(:@current_grass_count)).to eq(0)
+    end
+
+    it "opens the feedbag and looks again on \"While it's closed\"" do
+      replies = ["While it's closed, you can't see inside.", real_look]
+      allow(DRC).to receive(:bput) { |_command, *patterns| model_bput([replies.shift], patterns) }
+      expect(trade).to receive(:fput).with('open my feedbag')
       trade.count_grass
       expect(trade.instance_variable_get(:@current_grass_count)).to eq(3)
     end
