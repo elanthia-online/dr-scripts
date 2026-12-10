@@ -762,6 +762,13 @@ RSpec.describe Trade do
           unplaced[:left] -= 1
           nil
         end
+        # As in Lich, a walk from a room it can't place fails (walk_to_unresolved_failure).
+        allow(DRCT).to receive(:walk_to) do |room|
+          next false if unplaced[:left].positive?
+
+          world[:player] = room
+          true
+        end
         expect(DRCT).to receive(:walk_to).with(1)
         trade.step_away_from_caravan(1)
         expect(world[:player]).to eq(1)
