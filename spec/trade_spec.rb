@@ -119,6 +119,9 @@ RSpec.describe Trade do
     before do
       UserVars.last_seen_caravan = { 'room' => 7878, 'stabled' => true }
       allow(DRCT).to receive(:walk_to) { |room| walks << room }
+      # As in a record made before #8274, when horse stables counted: the
+      # last-seen room isn't tagged caravan_stable, so it gets a retry.
+      allow(trade).to receive(:in_stable?).and_return(false)
       allow(DRC).to receive(:message) { |text| messages << text }
       allow(DRC).to receive(:beep)
     end
@@ -154,6 +157,14 @@ RSpec.describe Trade do
       replies('Please rephrase that command.', fetched)
       expect { trade.get_caravan_stable }.to raise_error(SystemExit)
       expect(walks).to eq(['caravan_stable'])
+      expect(DRC).to have_received(:bput).with('RETURN CARAVAN', any_args).once
+    end
+
+    it 'asks a last-seen caravan stable only once, since it is also the nearest one' do
+      allow(trade).to receive(:in_stable?).and_return(true)
+      replies('Please rephrase that command.', fetched)
+      expect { trade.get_caravan_stable }.to raise_error(SystemExit)
+      expect(walks).to eq([7878])
       expect(DRC).to have_received(:bput).with('RETURN CARAVAN', any_args).once
     end
   end
