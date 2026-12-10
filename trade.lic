@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.2.0'.freeze
+  VERSION = '1.3.0'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -205,6 +205,14 @@ class Trade
       echo 'NO WORN_INSTRUMENT FOUND.  REMOVING PERFORMANCE FROM TRAINING LIST.'
       wipe_skill('Performance', @walk_training_skills)
       wipe_skill('Performance', @lead_training_skills)
+    end
+    if @caravan_training_skills.include?('Athletics') && !@settings.have_climbing_rope
+      # ;athletics stationary climbs a rope in place; without one there is
+      # nothing to train while the caravan leads you. Dropping it from the
+      # base list too keeps restore_bescort_skills from adding it back.
+      echo 'NO CLIMBING ROPE (have_climbing_rope). REMOVING ATHLETICS FROM TRAINING LIST.'
+      wipe_skill('Athletics', @lead_training_skills)
+      wipe_skill('Athletics', @caravan_training_skills)
     end
     if @caravan_training_skills.include?('First Aid')
       unless DRCI.exists?(@settings.textbook_type) || DRCI.exists?(@settings.compendium_type)

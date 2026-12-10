@@ -175,6 +175,30 @@ RSpec.describe Trade do
     end
   end
 
+  describe '#validate_requirements and the climbing rope' do
+    def validate_with(have_climbing_rope:)
+      trade.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crossing', storage_containers: [], have_climbing_rope: have_climbing_rope))
+      trade.instance_variable_set(:@trading_towns, { 'Crossing' => {} })
+      trade.instance_variable_set(:@caravan_training_skills, { 'Athletics' => 60, 'Appraisal' => 60 })
+      trade.instance_variable_set(:@lead_training_skills, { 'Athletics' => 60, 'Appraisal' => 60 })
+      trade.instance_variable_set(:@walk_training_skills, { 'Appraisal' => 60 })
+      allow(XMLData).to receive(:room_title).and_return('[Crossing, Trader Outpost]')
+      allow(DRCI).to receive(:exists?).and_return(true)
+      trade.validate_requirements(OpenStruct.new)
+    end
+
+    it 'drops Athletics from every training list without a climbing rope' do
+      validate_with(have_climbing_rope: false)
+      expect(trade.instance_variable_get(:@lead_training_skills).keys).to eq(['Appraisal'])
+      expect(trade.instance_variable_get(:@caravan_training_skills).keys).to eq(['Appraisal'])
+    end
+
+    it 'keeps Athletics with a climbing rope' do
+      validate_with(have_climbing_rope: true)
+      expect(trade.instance_variable_get(:@lead_training_skills)).to include('Athletics')
+    end
+  end
+
   describe '#forage_grass' do
     before do
       trade.instance_variable_set(:@training_token, nil)
