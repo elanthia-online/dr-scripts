@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.9'.freeze
+  VERSION = '1.11.10'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -1042,6 +1042,10 @@ class Trade
     if Flags['lead-failed']
       Flags.reset('lead-failed')
       Flags.reset('lead-arrived')
+      # Every caller goes on to another lead or walks the caravan, and both
+      # need you beside it, not in its interior. A failed lead has stopped,
+      # so stepping out is safe.
+      be_outside_caravan
       false
     else
       perform_outside_move(@outside_exits[town_name]) if @outside_exits[town_name]
