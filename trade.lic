@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.12'.freeze
+  VERSION = '1.11.15'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -1500,10 +1500,13 @@ class Trade
     UserVars.last_seen_caravan = { 'room' => room, 'last_seen' => Time.now, 'stabled' => in_stable? }
   end
 
-  # True when the room you're in is tagged as a stable. Room titles are an
-  # Array, so the old title.include?(/Stable|Barn/) never matched.
+  # True when the room you're in is a caravan stable. Every caravan stable in
+  # the map is tagged caravan_stable; the plain stable tag is on horse
+  # stables too (the Royal Mews, Hibarnhvidar, Boar Clan, Zaldi Taipa). Room
+  # titles are an Array, so the old title.include?(/Stable|Barn/) never
+  # matched.
   def in_stable?
-    ((Room.current&.tags || []) & %w[caravan_stable stable stables]).any?
+    (Room.current&.tags || []).include?('caravan_stable')
   end
 
   def return_to_caravan
@@ -1833,25 +1836,33 @@ class Trade
     recall_caravan?
   end
 
-  def get_caravan_stable
+  # Fetches the caravan from the stable it was last seen in, or else from the
+  # nearest caravan stable. A last-seen room that isn't a caravan stable gets
+  # one retry at the nearest one. A caravan stable gets none: from a room
+  # tagged caravan_stable, walk_to('caravan_stable') stays put, so the retry
+  # would ask the same stable again.
+  def get_caravan_stable(nearest: false)
     DRC.message('Going to find your caravan in the last-seen or nearest stable.')
     # make sure you have the money
-    if UserVars.last_seen_caravan['stabled']
-      DRCT.walk_to(UserVars.last_seen_caravan['room'])
-    else
-      DRCT.walk_to('stable')
-    end
+    last_seen_stable = !nearest && UserVars.last_seen_caravan['stabled']
+    DRCT.walk_to(last_seen_stable ? UserVars.last_seen_caravan['room'] : 'caravan_stable')
     case DRC.bput('RETURN CARAVAN', 'The clerk looks at you funny', 'Please rephrase', 'stable.+ who hurries off to a stall', 'You don\'t have anything', 'Your caravan is not at this')
     when 'Please rephrase', 'The clerk looks at you funny'
       UserVars.last_seen_caravan['stabled'] = false
-      get_caravan_stable
+      return get_caravan_stable(nearest: true) if last_seen_stable && !in_stable?
+
+      could_not_find_stabled_caravan
     when /stable.+ who hurries off to a stall/
-      return
+      nil
     else
-      DRC.beep
-      DRC.message('Could not find your stabled caravan.  Most caravan stables should be tagged so that ;go2 stable will go to the nearest one, but you\'ll have to find it on your own and restart the script.')
-      exit
+      could_not_find_stabled_caravan
     end
+  end
+
+  def could_not_find_stabled_caravan
+    DRC.beep
+    DRC.message('Could not find your stabled caravan.  Caravan stables are tagged caravan_stable, so ;go2 caravan_stable goes to the nearest one, but you\'ll have to find yours on your own and restart the script.')
+    exit
   end
 
   def feed_caravan # feeds your caravan from a feedbag.

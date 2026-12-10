@@ -84,10 +84,11 @@ RSpec.describe Trade do
       expect(UserVars.last_seen_caravan).to include('room' => 42, 'stabled' => true)
     end
 
-    it 'records the caravan as stabled in a room tagged stable or stables' do
-      stand_in(tags: %w[stables])
+    it 'does not count a horse stable, tagged only stable' do
+      # Room 7623, the Zoluren Royal Mews, as tagged in the map.
+      stand_in(tags: %w[stable], title: ['[Zoluren Royal Mews, Stables]'])
       trade.save_caravan_position(42)
-      expect(UserVars.last_seen_caravan['stabled']).to be(true)
+      expect(UserVars.last_seen_caravan['stabled']).to be(false)
     end
 
     it 'does not count a room whose title says Barn but is not tagged as a stable' do
@@ -107,6 +108,64 @@ RSpec.describe Trade do
       allow(trade).to receive(:caravan_check?).and_return(false)
       trade.save_caravan_position(42)
       expect(UserVars.last_seen_caravan).to be_nil
+    end
+  end
+
+  describe '#get_caravan_stable' do
+    let(:walks) { [] }
+    let(:messages) { [] }
+    let(:fetched) { 'Haldofurd motions to a stableboy who hurries off to a stall, returning shortly with a cherry-red caravan.' }
+
+    before do
+      UserVars.last_seen_caravan = { 'room' => 7878, 'stabled' => true }
+      allow(DRCT).to receive(:walk_to) { |room| walks << room }
+      # As in a record made before #8274, when horse stables counted: the
+      # last-seen room isn't tagged caravan_stable, so it gets a retry.
+      allow(trade).to receive(:in_stable?).and_return(false)
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(DRC).to receive(:beep)
+    end
+
+    after { UserVars.last_seen_caravan = nil }
+
+    def replies(*lines)
+      allow(DRC).to receive(:bput) { |_command, *patterns| model_bput([lines.shift].compact, patterns) }
+    end
+
+    it 'fetches the caravan from the stable it was last seen in (unchanged)' do
+      replies(fetched)
+      trade.get_caravan_stable
+      expect(walks).to eq([7878])
+    end
+
+    it 'tries the nearest caravan stable, never a horse stable, when the last one does not know you' do
+      replies('Please rephrase that command.', fetched)
+      trade.get_caravan_stable
+      expect(walks).to eq([7878, 'caravan_stable'])
+      expect(UserVars.last_seen_caravan['stabled']).to be(false)
+    end
+
+    it 'stops after the nearest caravan stable does not know you either' do
+      replies('Please rephrase that command.', 'Please rephrase that command.', fetched)
+      expect { trade.get_caravan_stable }.to raise_error(SystemExit)
+      expect(walks).to eq([7878, 'caravan_stable'])
+      expect(messages.last).to include('caravan_stable')
+    end
+
+    it 'asks the nearest caravan stable only once when the caravan was not recorded as stabled' do
+      UserVars.last_seen_caravan = { 'room' => 7878, 'stabled' => false }
+      replies('Please rephrase that command.', fetched)
+      expect { trade.get_caravan_stable }.to raise_error(SystemExit)
+      expect(walks).to eq(['caravan_stable'])
+      expect(DRC).to have_received(:bput).with('RETURN CARAVAN', any_args).once
+    end
+
+    it 'asks a last-seen caravan stable only once, since it is also the nearest one' do
+      allow(trade).to receive(:in_stable?).and_return(true)
+      replies('Please rephrase that command.', fetched)
+      expect { trade.get_caravan_stable }.to raise_error(SystemExit)
+      expect(walks).to eq([7878])
+      expect(DRC).to have_received(:bput).with('RETURN CARAVAN', any_args).once
     end
   end
 
@@ -721,6 +780,13 @@ RSpec.describe Trade do
 
           unplaced[:left] -= 1
           nil
+        end
+        # As in Lich, a walk from a room it can't place fails (walk_to_unresolved_failure).
+        allow(DRCT).to receive(:walk_to) do |room|
+          next false if unplaced[:left].positive?
+
+          world[:player] = room
+          true
         end
         expect(DRCT).to receive(:walk_to).with(1)
         trade.step_away_from_caravan(1)
