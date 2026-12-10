@@ -1715,6 +1715,20 @@ sell_pouches_trading_limit: 30
 
 # Misc settings
 storage_containers:
+# A gear entry may also list the item's own replies to REMOVE and WEAR, as the
+# game prints them, for when Lich does not know them yet and reports "No match
+# was found after 15 seconds" (needs the Lich release with lich-5#2397):
+#   - :adjective: spidersilk
+#     :name: sling
+#     :is_worn: true
+#     :remove_text: You yank your sling off your belt
+# :wear_text: works the same way for WEAR. Each key holds one reply or a list.
+# A reply is matched as written, at the start of a line, ignoring case and
+# spacing, and Lich's own patterns still win. It is checked on every REMOVE or
+# WEAR, not only this item's, so use the exact reply; Lich warns about one that
+# does not name the item. Lich reads these two keys from the gear: in your setup
+# file (or a file it includes), and picks up edits to them the next time you log
+# in.
 gear:
 gear_sets:
 
