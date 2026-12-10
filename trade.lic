@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.5.0'.freeze
+  VERSION = '1.6.0'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -20,6 +20,7 @@ class Trade
       ],
       [
         { name: 'closeup', regex: /closeup/i, optional: false, description: 'Close up by delivering all remaining crates and accepting no new contracts' },
+        { name: 'expire', regex: /^expire$/i, optional: true, description: 'Stable the caravan now instead of delivering the remaining crates, and let their contracts expire. Needs trade_use_stable: true.' },
         { name: 'exit', regex: /exit/i, optional: true, description: 'Exits the game after delivering all crates and returning the caravan' }
       ],
       [
@@ -49,6 +50,7 @@ class Trade
     args = parse_args(arg_definitions)
     reset_caravan_state if args.reset
     @closeup = args.closeup
+    @allow_expire = args.expire
     @exit = args.exit
     @hunt = args.hunt
     @caravan = OpenStruct.new
@@ -210,6 +212,10 @@ class Trade
       echo 'This will also determine where you check to go hunting!'
       exit
     end
+    if @allow_expire && !@use_stable
+      echo 'Closing up with expire stables the caravan, so it needs trade_use_stable: true.'
+      exit
+    end
     unless DRCI.exists?('feedbag') || args.destination
       echo 'You need a feedbag to use this script. Buy it from the Trader Shop in the guild, or ask another Trader for access'
       exit
@@ -257,6 +263,9 @@ class Trade
     end
     track_caravan
     speed_up_caravan
+    # Closing up with expire: stable the caravan now, crates and all. On a
+    # later run, dump_expired drops each crate once its contract has expired.
+    close_out if @closeup && @allow_expire
     if holding_contracts?
       mark_towns
       dump_expired
