@@ -72,6 +72,117 @@ RSpec.describe CrossingRepair do
     end
   end
 
+  # Evro 2026-12-11: Verrys quoted 243,909 Kronars for a hauberk, the second
+  # give was refused for coin, and the run waited out a 15 s timeout before
+  # wearing it again unrepaired.
+  describe '#repair when the repairer wants more coin than is on hand' do
+    let(:hauberk) { OpenStruct.new(short_name: "ka'hurst.hauberk", name: 'hauberk') }
+    let(:quote) do
+      %(The Crafty Lady Verrys looks over the hauberk and says, "I could repair that in about 10 roisaen, ) +
+        %(and it would cost 243909 Kronars to do so.  If you agree, give it to me again.")
+    end
+    let(:no_coin) { %(Crafty Lady Verrys shakes her head with a sigh.  "Sorry, sir, but you don't have the coin for that.") }
+    let(:ticket) do
+      %(You hand the Crafty Lady Verrys 243909 Kronars, and she gives you back a repair ticket.  ) +
+        %(She says, "This should be ready in about 10 roisaen.  Please don't lose this ticket!")
+    end
+    let(:settings) { OpenStruct.new(hometown: 'Crossing') }
+
+    # Each command answers with the next game line, matched against the script's
+    # own match list the way bput does: the matched text, or '' (a timeout).
+    def game_says(lines_by_command)
+      allow(DRC).to receive(:bput) do |command, *matches|
+        line = Array(lines_by_command[command]).shift.to_s
+        hit = matches.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }.lazy.map { |m| line.match(m) }.find(&:itself)
+        hit ? hit[0] : ''
+      end
+    end
+
+    before do
+      repair.instance_variable_set(:@settings, settings)
+      repair.instance_variable_set(:@hometown_data, { 'deposit' => { 'id' => 1 } })
+      repair.instance_variable_set(:@repair_room, 19_073)
+      allow(repair).to receive(:fput)
+      allow(DRCI).to receive(:stow_item?).with('ticket').and_return(true)
+      $right_hand = "ka'hurst hauberk"
+    end
+
+    it 'fetches the quoted cost, walks back and hands the item in again' do
+      lines = { "give my ka'hurst.hauberk to Verrys" => [quote, quote], 'give Verrys' => [no_coin, ticket] }
+      game_says(lines)
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRCM).to have_received(:ensure_copper_on_hand).with(243_909, settings).once
+      expect(DRCT).to have_received(:walk_to).with(19_073)
+      expect(equipment_manager).to have_received(:get_item?).once
+      expect(DRCI).to have_received(:stow_item?).with('ticket')
+      expect(equipment_manager).not_to have_received(:empty_hands)
+    end
+
+    it 'recognises the refusal, so no reply waits out the bput timeout' do
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+
+      repair.repair('Verrys', hauberk)
+      expect(DRC).to have_received(:bput).with('give Verrys', any_args) do |_command, *matches|
+        expect(matches.flatten.any? { |m| no_coin.match?(m.is_a?(Regexp) ? m : /#{m}/i) }).to be true
+      end
+    end
+
+    it "puts the item back on with a clear message when the bank can't cover it" do
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRC).to have_received(:message).with(/Could not repair your ka'hurst.hauberk: Verrys asks 243909 copper and the bank couldn't cover it/)
+      expect(equipment_manager).to have_received(:empty_hands)
+      expect(DRCT).not_to have_received(:walk_to)
+      expect(DRC).to have_received(:bput).with("give my ka'hurst.hauberk to Verrys", any_args).once
+    end
+
+    it 'goes to the bank only once: a second refusal puts the item back' do
+      lines = { "give my ka'hurst.hauberk to Verrys" => [quote, quote], 'give Verrys' => [no_coin, no_coin] }
+      game_says(lines)
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRCM).to have_received(:ensure_copper_on_hand).once
+      expect(DRC).to have_received(:message).with(/still says there isn't enough coin after the bank trip/)
+      expect(equipment_manager).to have_received(:empty_hands)
+    end
+
+    it 'does not go to the bank when no price was quoted' do
+      game_says("give my ka'hurst.hauberk to Verrys" => ['You will need more coin if I am to be repairing that!'])
+      allow(DRCM).to receive(:ensure_copper_on_hand)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+      expect(DRC).to have_received(:message).with(/quoted no price/)
+      expect(equipment_manager).to have_received(:empty_hands)
+    end
+
+    it 'does not go to the bank in a town with no bank' do
+      repair.instance_variable_set(:@hometown_data, {})
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+      expect(DRC).to have_received(:message).with(/no bank listed/)
+    end
+
+    it 'puts the item back when it cannot walk back to the repairer' do
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+      allow(DRCT).to receive(:walk_to).and_return(false)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRC).to have_received(:message).with(/Could not walk back to Verrys/)
+      expect(equipment_manager).to have_received(:empty_hands)
+    end
+  end
+
   describe '#repair_at' do
     it 'stops handing in items after the first one that cannot be put away' do
       responses['give my mortar to Granzer'] = "I will not repair something that isn't broken"
