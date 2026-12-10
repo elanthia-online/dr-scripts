@@ -55,6 +55,16 @@ class Athletics
   # Runs the training routine picked by the arguments and settings. A routine
   # stops early, through WALK_FAILED, when it can't reach one of its rooms.
   def train(args, have_climbing_rope, athletics_location)
+    # Stationary means standing still with the rope. ;trade runs it while a
+    # caravan leads you, so falling through to a routine that walks would
+    # take you away from the caravan.
+    if args.stationary
+      return train_with_rope(true) if have_climbing_rope
+
+      DRC.message('Stationary training needs a climbing rope. Set have_climbing_rope: true if you have one.')
+      return
+    end
+
     if args.wyvern || (@settings.climbing_target == 'wyvern')
       climb_wyvern
     elsif args.undergondola || (@settings.climbing_target == 'undergondola')
