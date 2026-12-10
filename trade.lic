@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.8'.freeze
+  VERSION = '1.11.9'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -39,6 +39,9 @@ class Trade
   # How long check mode waits for a caravan it is leaving to set off, so it
   # can step away from it.
   CARAVAN_DEPART_WAIT = 30
+  # The reply to any order given to a caravan that isn't in your room. Every
+  # order waits for it, so none waits out a full bput timeout instead.
+  WRONG_ROOM_REPLY = /^You have to be in the same room as your .* to command it/
   # How long track_caravan waits for the caravan to turn up in your room
   # before it stops the script.
   CARAVAN_FIND_WAIT = 120
@@ -1653,14 +1656,16 @@ class Trade
     when 'follow'
       follow_messages = [
         'You grab hold of your .* harness and make it follow.',
-        'You pass on the order to follow to your driver, who makes sure your .* does your bidding.'
+        'You pass on the order to follow to your driver, who makes sure your .* does your bidding.',
+        WRONG_ROOM_REPLY
       ]
       DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to follow", follow_messages)
       return true
     when 'wait'
       wait_messages = [
         'You pass on the order to wait to your driver, who makes sure your .* does your bidding',
-        'You grab hold of your .* harness and make it wait.'
+        'You grab hold of your .* harness and make it wait.',
+        WRONG_ROOM_REPLY
       ]
       DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to wait", wait_messages)
       return true
@@ -1670,14 +1675,15 @@ class Trade
       ]
       lead_fail = [
         'but turns back and says',
-        'The driver of the .* looks at you confused and says'
+        'The driver of the .* looks at you confused and says',
+        WRONG_ROOM_REPLY
       ]
       DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to #{command}", lead_success + lead_fail) == 'You pass on the order to lead to your driver' ? true : false
     when 'go faster'
       # "speed up the pace." is one step faster, "speed up the pace, but ...
       # as fast as it can go already!" is top speed. Stop on anything but a
       # step, such as "You have to be in the same room", or a timeout.
-      faster_replies = ['speed up the pace,', 'speed up the pace\.', 'You have to be in the same room']
+      faster_replies = ['speed up the pace,', 'speed up the pace\.', WRONG_ROOM_REPLY]
       pause 0.5 while DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to #{command}", faster_replies) == 'speed up the pace.'
       true
     else
