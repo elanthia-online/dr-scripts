@@ -29,6 +29,13 @@ class WorkOrders
   # Extra forge attempts beyond asked quantity to cover quality rejects / failed crafts
   FORGE_ATTEMPT_BUFFER = 5
 
+  # How many remedies a work order may have refused for quality ("The work
+  # order requires items of a higher quality") before it is given up. Each
+  # refusal is remade with a fresh herb stack, so a character just under the
+  # order's quality line gets another roll, but one well under it doesn't
+  # keep buying herbs.
+  REMEDY_QUALITY_RETRIES = 2
+
   # Stock ingots this size and larger are sold at the town's bulk materials
   # shop (bingots-room), not its stock shop. smith.lic has the same constant.
   BULK_INGOT_VOLUME = 50
@@ -270,6 +277,10 @@ class WorkOrders
   end
 
   def complete_work_order(info)
+    # remedy_items gave the order up on quality: the logbook can't be
+    # complete, so don't walk it to the master to be told so.
+    return if @remedy_order_abandoned
+
     DRCI.stow_hands
     loop do
       unless find_npc(info['npc-rooms'], info['npc_last_name'])
@@ -1232,6 +1243,11 @@ class WorkOrders
   # gathers the herbs, then runs remedy.lic once per item and bundles each
   # product with the logbook.
   #
+  # A remedy the logbook refuses for quality is thrown away and made again
+  # with fresh herbs, up to REMEDY_QUALITY_RETRIES times. Past that the order
+  # is given up and @remedy_order_abandoned is set, so work_order doesn't try
+  # to turn in a logbook it knows is short.
+  #
   # @param info [Hash] the hometown's alchemy work order data (stock-room,
   #   logbook, catalyst)
   # @param _materials_info [Hash] unused
@@ -1243,27 +1259,18 @@ class WorkOrders
   #   (remedy.lic header)
   def remedy_items(info, _materials_info, recipe, quantity)
     DRCM.ensure_copper_on_hand(@cash_on_hand || 5000, @settings, @hometown)
-    herb2_needed = ''
-
-    # Herb #1
-    count_combine_rem(info['stock-room'], quantity, recipe['herb1'], recipe['herb1_stock'])
-
-    # Herb #2
-    if recipe['herb2'].nil?
-      herb2_needed = 'na'
-    else
-      count_combine_rem(info['stock-room'], quantity, recipe['herb2'], recipe['herb2_stock'], true)
-    end
-
+    buy_remedy_herbs(info, recipe, quantity)
     DRCT.walk_to(@alchemy_room)
 
     leftovers = 0
-    quantity.times do
-      if herb2_needed == 'na'
-        DRC.wait_for_script_to_complete('remedy', ['remedies', recipe['chapter'], recipe['name'], recipe['herb1'], herb2_needed, info['catalyst'], recipe['container'], recipe['noun']])
-      else
-        DRC.wait_for_script_to_complete('remedy', ['remedies', recipe['chapter'], recipe['name'], recipe['herb1'], recipe['herb2'], info['catalyst'], recipe['container'], recipe['noun']])
-      end
+    bundled = 0
+    refused = 0
+    attempts = 0
+    # One remedy per item, plus one more for each refusal: a bundle reply
+    # that matches nothing still uses up its attempt, so this always ends.
+    while attempts < quantity + refused
+      attempts += 1
+      DRC.wait_for_script_to_complete('remedy', ['remedies', recipe['chapter'], recipe['name'], recipe['herb1'], recipe['herb2'] || 'na', info['catalyst'], recipe['container'], recipe['noun']])
       unless DRCI.in_hands?(recipe['noun'])
         Lich::Messaging.msg('bold', "WorkOrders: remedy did not leave #{recipe['name']} (#{recipe['noun']}) in hand. Stopping.")
         exit
@@ -1291,20 +1298,26 @@ class WorkOrders
         end
         leftovers += 1
         bundle_item(recipe['noun'], info['logbook'])
+        bundled += 1
       when 'You notate', 'You put'
         unless DRCI.put_away_item?('logbook')
           Lich::Messaging.msg('bold', 'WorkOrders: Failed to stow logbook after bundling remedy')
         end
+        bundled += 1
       when 'The work order requires items of a higher quality'
-        Lich::Messaging.msg('bold', 'WorkOrders: Work order requires higher quality items. Disposing and stopping.')
+        refused += 1
         DRCI.dispose_trash(recipe['noun'], @worn_trashcan, @worn_trashcan_verb)
-        unless @retain_crafting_materials
-          DRCI.dispose_trash(recipe['herb1'], @worn_trashcan, @worn_trashcan_verb) while recipe['herb1'] && DRCI.exists?(recipe['herb1'])
-          DRCI.dispose_trash(recipe['herb2'], @worn_trashcan, @worn_trashcan_verb) while recipe['herb2'] && DRCI.exists?(recipe['herb2'])
-        end
         stow_tool(DRC.left_hand)
         stow_tool(DRC.right_hand)
-        break
+        if refused > REMEDY_QUALITY_RETRIES
+          @remedy_order_abandoned = true
+          Lich::Messaging.msg('bold', "WorkOrders: #{refused} remedies came out below the quality this order needs, so giving it up with #{bundled} of #{quantity} bundled (not turned in). Better tools, your own herbs, or an easier workorder_diff for remedies would help.")
+          break
+        end
+        Lich::Messaging.msg('bold', "WorkOrders: The logbook refused that remedy for quality; making it again (retry #{refused} of #{REMEDY_QUALITY_RETRIES}).")
+        # The refused remedy used up its herbs: top them up for what is left.
+        buy_remedy_herbs(info, recipe, quantity + refused - attempts)
+        DRCT.walk_to(@alchemy_room)
       end
     end
     leftovers.times { |_| DRCI.dispose_trash(recipe['noun'], @worn_trashcan, @worn_trashcan_verb) }
@@ -1312,6 +1325,17 @@ class WorkOrders
 
     DRCI.dispose_trash(recipe['herb1'], @worn_trashcan, @worn_trashcan_verb) while recipe['herb1'] && DRCI.exists?(recipe['herb1'])
     DRCI.dispose_trash(recipe['herb2'], @worn_trashcan, @worn_trashcan_verb) while recipe['herb2'] && DRCI.exists?(recipe['herb2'])
+  end
+
+  # Makes sure the herbs for +quantity+ remedies are on hand, buying or
+  # gathering what is short (count_combine_rem counts what is carried first).
+  # @param info [Hash] the hometown's alchemy work order data (stock-room)
+  # @param recipe [Hash] the base-recipes.yaml remedies entry
+  # @param quantity [Integer] remedies still to make
+  # @return [void]
+  def buy_remedy_herbs(info, recipe, quantity)
+    count_combine_rem(info['stock-room'], quantity, recipe['herb1'], recipe['herb1_stock'])
+    count_combine_rem(info['stock-room'], quantity, recipe['herb2'], recipe['herb2_stock'], true) if recipe['herb2']
   end
 
   def forge_items(info, materials_info, item, quantity)
