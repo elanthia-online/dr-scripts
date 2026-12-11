@@ -269,6 +269,10 @@ class InventoryManager
   # so retrying is as pointless as for unpaid rent.
   VAULT_NOT_RENTED = /You currently do not have a vault rented\./
 
+  # VAULT STANDARD summons an urchin, which the game refuses beside a vault
+  # carousel. The player has to step away first, so retrying is pointless.
+  VAULT_NEAR_CAROUSEL = /It seems silly to summon an urchin while you.re this close to a carousel\./
+
   # The character has no family vault access. The game points at VAULT PAY
   # CONVERT; until then there is nothing to list, so retrying is pointless.
   FAMILY_VAULT_NO_ACCESS = /You currently do not have access to VAULT FAMILY\./
@@ -569,11 +573,12 @@ class InventoryManager
   end
 
   def add_vault_standard
-    check_inventory("vault standard", Regexp.union(/^Vault Inventory:/, VAULT_RENT_DUE, VAULT_IN_TRANSIT, VAULT_NOT_RENTED), 'vault',
+    check_inventory("vault standard", Regexp.union(/^Vault Inventory:/, VAULT_RENT_DUE, VAULT_IN_TRANSIT, VAULT_NOT_RENTED, VAULT_NEAR_CAROUSEL), 'vault',
                     refusals: {
-                      VAULT_RENT_DUE   => 'Pay yer rent, ya slob!',
-                      VAULT_IN_TRANSIT => 'inventory-manager: your vault is being moved between branch offices. Try again later.',
-                      VAULT_NOT_RENTED => 'inventory-manager: you do not have a vault rented, so there is nothing to save.'
+                      VAULT_RENT_DUE      => 'Pay yer rent, ya slob!',
+                      VAULT_IN_TRANSIT    => 'inventory-manager: your vault is being moved between branch offices. Try again later.',
+                      VAULT_NOT_RENTED    => 'inventory-manager: you do not have a vault rented, so there is nothing to save.',
+                      VAULT_NEAR_CAROUSEL => 'inventory-manager: VAULT STANDARD does not work this close to a vault carousel. Move away from the carousel and try again.'
                     })
   end
 
