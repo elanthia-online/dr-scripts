@@ -386,6 +386,42 @@ RSpec.describe InventoryManager do
       end
     end
 
+    context 'when the character stands next to a vault carousel' do
+      let(:near_carousel) do
+        "It seems silly to summon an urchin while you're this close to a carousel.  " \
+          'You can speak to the Rundmolen Dwarves to resolve this yourself.'
+      end
+      let(:carousel_note) { 'inventory-manager: VAULT STANDARD does not work this close to a vault carousel. Move away from the carousel and try again.' }
+
+      it 'waits for the carousel refusal too, so it is not retried as a timeout' do
+        sent = nil
+        allow(Lich::Util).to receive(:issue_command) do |_command, start_pattern, **|
+          sent = start_pattern
+          [near_carousel]
+        end
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(Lich::Util).to have_received(:issue_command).once
+        expect(near_carousel).to match(sent)
+      end
+
+      it 'exits with the carousel note and saves nothing' do
+        allow(manager).to receive(:capture_command).and_return([near_carousel])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(messages).to eq([carousel_note])
+        expect(manager).not_to have_received(:save_item_data)
+        expect(manager.instance_variable_get(:@item_data)[:Alpha]).to eq(['a sack of rocks (vault)'])
+      end
+
+      it 'spots the refusal when the line carries XML' do
+        allow(manager).to receive(:capture_command).and_return(["<pushBold/>#{near_carousel}<popBold/>"])
+
+        expect { manager.add_vault_standard }.to raise_error(SystemExit)
+        expect(messages).to eq([carousel_note])
+      end
+    end
+
     it 'restarts sorter before exiting' do
       $running_scripts << 'sorter'
       allow(manager).to receive(:stop_script) { $running_scripts.delete('sorter') }
