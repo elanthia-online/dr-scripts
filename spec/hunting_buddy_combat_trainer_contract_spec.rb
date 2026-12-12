@@ -38,7 +38,10 @@ require_relative 'support/hunt_loop_harness'
 #   $HUNTING_BUDDY.stop_hunting;
 # - $COMBAT_TRAINER.hidden_after_vanish?, read after the script has ended,
 #   says a safety Vanish left the character unseen, and hunting-buddy then
-#   leaves its after-hunt retreat out.
+#   leaves its after-hunt retreat out;
+# - a combat-trainer already running as a hunt starts (Lich would refuse a
+#   second start) is stopped through $COMBAT_TRAINER.stop and the same
+#   bounded wait, and a fresh one is started with the hunt's args.
 #
 # Later layers that change this contract extend this file fail-first.
 #
@@ -52,7 +55,10 @@ require_relative 'support/hunt_loop_harness'
 #   are doubles; one of them finishes each cleanup step in one tick, as the
 #   real processes do once no creature is left.
 # - Lich runs combat-trainer on its own thread. Here the script is a Fiber:
-#   start_script('combat-trainer', args) creates it, and each hunting-buddy
+#   start_script('combat-trainer', args) creates it (and, as Lich does,
+#   refuses with nil while the script is already running, and for one step
+#   after it ends, while lich-5 still has it on its stopping list with its
+#   cleanup unfinished), and each hunting-buddy
 #   pause (one fake second) runs it until its next `pause @loop_tick`. On its
 #   first run it runs combat-trainer.lic's real entry point (run_lic_entry:
 #   the before_dying registration, the plugin glob, `$COMBAT_TRAINER =
@@ -189,6 +195,7 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
   def kill_combat_trainer_script
     run_combat_trainer_at_exit_blocks
     @combat_trainer_script_killed = true
+    @combat_trainer_script_stopping = true
   end
 
   # Runs the script's before_dying blocks as lich-5 does at the end of a
@@ -204,9 +211,26 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
     end
   end
 
-  # Runs the combat-trainer script until its next pause.
+  # Runs the combat-trainer script until its next pause. A script that has
+  # ended stays on Lich's stopping list until the next step: lich-5
+  # Script#__complete_stop takes it off the running list (Script.running?
+  # turns false) before it joins the script's threads and finalizes, and
+  # Script.start refuses the name until then (Script.__active_named_script
+  # also checks the stopping list). Modelled at its worst, one whole step.
   def run_combat_trainer_script
-    @combat_trainer_script.resume if combat_trainer_script_running?
+    unless combat_trainer_script_running?
+      @combat_trainer_script_stopping = false
+      return
+    end
+
+    @combat_trainer_script.resume
+    @combat_trainer_script_stopping = true unless combat_trainer_script_running?
+  end
+
+  # What lich-5 Script.start checks before it starts combat-trainer: a copy
+  # on the running list, or one still on the stopping list.
+  def combat_trainer_start_refused?
+    combat_trainer_script_running? || @combat_trainer_script_stopping || false
   end
 
   # Ends the hunt on its first tick (the plugin :break) and records, for that
@@ -246,7 +270,10 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
     end
     allow(DRStats).to receive_messages(health: 100, concentration: 100)
     allow(buddy).to receive_messages(fput: nil, encumbered?: false)
-    allow(buddy).to receive(:start_script) { |_name, args| start_combat_trainer_script(args) }
+    # lich-5 Script.start answers nil, starting nothing, while a script of
+    # that name is running or still stopping ("combat-trainer is already
+    # running").
+    allow(buddy).to receive(:start_script) { |_name, args| start_combat_trainer_script(args) unless combat_trainer_start_refused? }
     allow(Script).to receive(:running?).and_return(false)
     allow(Script).to receive(:running?).with('combat-trainer') { combat_trainer_script_running? }
 
@@ -365,6 +392,33 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
       expect(previous.instance_variable_get(:@stop)).to be(false)
       expect(trainers.last.running).to be(false)
       expect(clock.ticks).to eq(61)
+    end
+  end
+
+  # a combat-trainer already running as the
+  # hunt started made Lich refuse hunting-buddy's start; the hunt cleared the
+  # handle, hunted with the old copy's args and never sent it a stop.
+  describe 'when combat-trainer is already running at hunt start' do
+    it "stops the running CombatTrainer through every cleanup step, waits for its script to end, then starts a fresh one with the hunt's args" do
+      start_combat_trainer_script(%w[d2]) # `;combat-trainer d2`, typed before hunting-buddy
+      run_combat_trainer_script # built and published; now in its first `pause @loop_tick`
+      old_copy = trainers.first
+      clock = bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
+      first_tick = record_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: %w[r3], duration: 30))
+
+      expect(trainers.size).to eq(2)
+      expect(trainer_settings.first).to have_attributes(dance_threshold: 2)
+      expect(trainer_settings.last).to have_attributes(retreat_threshold: 3)
+      expect(old_copy.running).to be(false)
+      expect(cleanup_steps).to eq(%w[kill clear_magic dismiss_pet stow] * 2) # the old copy's, then the fresh one's at the end
+      # The old copy ends at +6; Lich refuses the start made that step (its
+      # cleanup still finishing) and the retry a second later starts it.
+      expect(buddy).to have_received(:start_script).twice
+      expect(first_tick).to eq(at: 8, newest_trainer: true, running: true)
+      expect(DRC).to have_received(:message).with("***STATUS*** combat-trainer is already running; stopping it to start this hunt's own")
+      expect(retreats).to eq([{ running: false, script_running: false }])
     end
   end
 

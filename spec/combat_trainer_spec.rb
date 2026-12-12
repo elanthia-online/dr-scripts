@@ -106,6 +106,21 @@ def ct_setup
   $left_hand = nil
 end
 
+# ct_setup's $HUNTING_BUDDY and $COMBAT_TRAINER doubles expire with their
+# example, so clear both after every example in this file. Left set, they
+# reach later spec files: hunting-buddy's #hunt sends a stop through
+# $COMBAT_TRAINER when its Script.running? stub reports combat-trainer
+# running, and touching an expired double fails that example (seed 40917 on
+# hunting_buddy_spec). An after hook filtered to this file, so neither its
+# order nor other files' examples are affected (unlike a config.before; see
+# spec_helper).
+RSpec.configure do |config|
+  config.after(:each, file_path: %r{/combat_trainer_spec\.rb\z}) do
+    $HUNTING_BUDDY = nil
+    $COMBAT_TRAINER = nil
+  end
+end
+
 # -- Top-level helpers from the merged warhorn/egg spec --
 # These are used by the warhorn AbilityProcess describe block below.
 # Other describe blocks shadow build_game_state with their own scoped
