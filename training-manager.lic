@@ -18,7 +18,7 @@ class TrainingManager
     @hometown = town_data[@settings.hometown]
     @skip_repair = @settings.skip_repair
     @sell_loot = @settings.sell_loot
-    @repair_every = @settings.repair_every
+    @repair_every = repair_every_setting(@settings.repair_every)
     @use_favor_altars = @settings.use_favor_altars
     UserVars.repair_every_counter ||= 0
 
@@ -87,22 +87,49 @@ class TrainingManager
     end
   end
 
-  # Designed to be called after every hunt to check if should repair or not.
-  # Increments a counter and when it meets or exceeds the repair every hunt threshold
-  # then forces crossing-repair script to run.
-  # Otherwise, lets crossing-repair decide if it should run or not.
+  # Reads the repair_every setting once, at start. A number is the hunt count
+  # (0 or less forces a repair every hunt); a quoted number (YAML '3') counts as
+  # that number (whole numbers are read as decimal, so '010' is 10; the Float
+  # fallback also reads hex, so '0x10' is 16). .inf never forces, so it is kept
+  # as off and the hunt count does not grow without end. Anything else is off
+  # too, with one message, instead of ending training-manager at the first
+  # compare after a hunt.
+  def repair_every_setting(value)
+    return nil if value.nil? || value == false
+
+    value = Integer(value, 10, exception: false) || Float(value, exception: false) || value if value.is_a?(String)
+    return value if value.is_a?(Integer) || (value.is_a?(Float) && value.finite?)
+    return nil if value.is_a?(Float) && value.infinite?
+
+    DRC.message("training-manager: repair_every #{value.inspect} is not a number, so repairs are not forced by hunt count.")
+    nil
+  end
+
+  # Called after every hunt. With repair_every set, counts the hunts and forces
+  # the repair run once the count reaches repair_every; otherwise the repair
+  # script decides by its own timer and heuristic.
+  #
+  # The count starts again only when the forced run finished. That is read from
+  # UserVars.repair_timer_snap changing across the call: the repair script sets
+  # it as the last step of a finished run (crossing-repair.lic:175). A forced
+  # run that stopped early, was killed, never started, or was already running
+  # (started elsewhere) is forced again after the next hunt, and every hunt
+  # after that until one finishes. An unforced run that finishes does not
+  # restart the count. Two known edges: a character's first-ever run seeds the
+  # snapshot before deciding (crossing-repair.lic:113), so it counts as
+  # finished even if it stops; and a forced run started by hand between hunts
+  # finishes outside this window, so the next hunt forces once more.
   def check_repair
     return false if @skip_repair
 
-    repair_args = []
+    force = false
     if @repair_every
       UserVars.repair_every_counter += 1
-      if UserVars.repair_every_counter >= @repair_every
-        UserVars.repair_every_counter = 0
-        repair_args << 'force'
-      end
+      force = UserVars.repair_every_counter >= @repair_every
     end
-    DRC.wait_for_script_to_complete('crossing-repair', repair_args)
+    snap_before = UserVars.repair_timer_snap
+    DRC.wait_for_script_to_complete('crossing-repair', force ? ['force'] : [])
+    UserVars.repair_every_counter = 0 if force && UserVars.repair_timer_snap != snap_before
   end
 
   def hunting_combo
