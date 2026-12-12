@@ -676,4 +676,36 @@ RSpec.describe DRYamlValidator do
       expect($warn_msgs.join).not_to include('always_pick_blind')
     end
   end
+
+  # Every repairer repairs every item, so no script splits gear by is_leather
+  # any more (crossing-repair.lic's own comment says so at its leather/metal
+  # split). The warning says the line is ignored and can go.
+  describe '#assert_that_gear_has_deprecated_is_leather_entry' do
+    let(:instance) { build }
+
+    it 'says a gear entry with is_leather set is ignored and the line can be removed' do
+      instance.assert_that_gear_has_deprecated_is_leather_entry(
+        OpenStruct.new(gear: [{ adjective: 'leather', name: 'shield', is_leather: true }])
+      )
+      expect($warn_msgs.size).to eq(1)
+      expect($warn_msgs.first).to include('shield')
+        .and include('is_leather is ignored')
+        .and include('every repairer repairs every item')
+        .and include('remove the is_leather line')
+    end
+
+    it 'warns once for each gear entry with is_leather set' do
+      instance.assert_that_gear_has_deprecated_is_leather_entry(
+        OpenStruct.new(gear: [{ name: 'shield', is_leather: true }, { name: 'gloves', is_leather: true }])
+      )
+      expect($warn_msgs.size).to eq(2)
+    end
+
+    it 'says nothing for gear without is_leather, or with it set to false' do
+      instance.assert_that_gear_has_deprecated_is_leather_entry(
+        OpenStruct.new(gear: [{ name: 'shield' }, { name: 'gloves', is_leather: false }])
+      )
+      expect($warn_msgs).to be_empty
+    end
+  end
 end

@@ -209,12 +209,14 @@ class SetupConfig
     respond
     print_solid_line ' Edit Item, hold the item in your right hand then pick an option '
     if item[:name]
-      respond "Editing: #{item[:adjective]} #{item[:name]} #{item[:is_leather] ? 'Leather' : 'Metallic'} #{item[:swappable] ? 'Swappable' : ''} #{item[:is_worn] ? 'Wearable' : ''} #{item[:hinders_lockpicking] ? 'Hinders locks' : ''} #{item[:tie_to] ? 'Tied to ' + item[:tie_to] : ''}".gsub(/\s+/, ' ')
+      respond "Editing: #{item[:adjective]} #{item[:name]} #{item[:swappable] ? 'Swappable' : ''} #{item[:is_worn] ? 'Wearable' : ''} #{item[:hinders_lockpicking] ? 'Hinders locks' : ''} #{item[:tie_to] ? 'Tied to ' + item[:tie_to] : ''}".gsub(/\s+/, ' ').strip
     else
       respond 'New Item'
     end
+    # Every repairer repairs every item, so is_leather is no longer shown or
+    # toggled. 2 stays unused so the other options keep their numbers; an
+    # is_leather key already in a gear entry is saved as it is.
     respond('1. Set Adjective/Name')
-    respond('2. Toggle Leather/Metallic for repair')
     respond('3. Toggle Worn')
     respond('4. Toggle Hinders Locksmithing')
     respond('5. Set tie_to (hold tie item in left hand, or empty to clear)')
@@ -243,9 +245,6 @@ class SetupConfig
           item[:name] = parts.find { |name| /You tap/ =~ DRC.bput("tap my #{name}", 'I could not find', 'You tap .* that you are holding') }
         end
       end
-      display_item_creation_menu(item)
-    when 2
-      item[:is_leather] = !item[:is_leather]
       display_item_creation_menu(item)
     when 3
       item[:is_worn] = !item[:is_worn]
@@ -290,7 +289,7 @@ class SetupConfig
     respond('1. Add new item')
 
     @gearlist.each_with_index do |item, index|
-      respond "#{index + 2}. Edit: #{item[:adjective]} #{item[:name]} #{item[:is_leather] ? 'leather' : 'metallic'} #{item[:swappable] ? 'swappable' : ''} #{item[:is_worn] ? 'wearable' : ''} #{item[:hinders_lockpicking] ? 'hinders locks' : ''} #{item[:tie_to] ? 'tied to ' + item[:tie_to] : ''}".gsub(/\s+/, ' ')
+      respond "#{index + 2}. Edit: #{item[:adjective]} #{item[:name]} #{item[:swappable] ? 'swappable' : ''} #{item[:is_worn] ? 'wearable' : ''} #{item[:hinders_lockpicking] ? 'hinders locks' : ''} #{item[:tie_to] ? 'tied to ' + item[:tie_to] : ''}".gsub(/\s+/, ' ').strip
     end
     respond "#{@gearlist.size + 2}. Return to previous menu"
     respond
