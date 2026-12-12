@@ -1529,6 +1529,18 @@ module Harness
       def text2num(text); text; end
       def message(*_args); end
       def wait_for_script_to_complete(*_args); end
+
+      # Behaves like lich-5 DRC.verify_script (common.rb): true when every
+      # named script exists (Script.exists?), otherwise reports each missing
+      # one through Lich::Messaging.msg('bold', ...), as lich-5 does, and
+      # returns false.
+      def verify_script(script_names)
+        Array(script_names)
+          .reject { |name| Script.exists?(name) }
+          .each { |name| Lich::Messaging.msg('bold', "DRC: Failed to find a script named '#{name}'") }
+          .empty?
+      end
+
       def fix_standing; end
       def play_song?(*_args); true; end
       def stop_playing; end

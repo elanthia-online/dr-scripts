@@ -2,6 +2,7 @@
 
 require 'ostruct'
 require_relative 'spec_helper'
+require_relative 'support/hand_model'
 
 HealRemedyMethods = load_lic_methods(
   'heal-remedy.lic',
@@ -13,7 +14,9 @@ HealRemedyMethods = load_lic_methods(
   'herb_apply_scars',
   'drink_remedy?',
   'eat_remedy?',
-  'inhale_remedy?'
+  'inhale_remedy?',
+  'put_held_remedy_away',
+  'pick_up_lowered_item'
 )
 
 RSpec.describe 'heal-remedy.lic' do
@@ -183,6 +186,121 @@ RSpec.describe 'heal-remedy.lic' do
 
         expect(runner.wounds_applied).to be(true)
       end
+    end
+  end
+
+  # combat-trainer runs heal-remedy as its child (CTChildScript.run), so a
+  # ;kill of combat-trainer stops heal-remedy wherever it is. Lich kills the
+  # script's threads with Thread#kill (nothing after the blocked call runs),
+  # then runs its before_dying blocks (lich-5 script.rb __run_kill_cleanup).
+  # An item inhale_remedy? lowered to free a hand must be picked up from
+  # there, or it stays on the floor. The hands follow the game
+  # (spec/support/hand_model.rb): a GET fails when both are full, and the kill
+  # comes while the remedy is in the hand the LOWER freed, so the remedy must
+  # be put away first.
+  describe 'a kill partway through #inhale_remedy?' do
+    include HandModel
+
+    before { model_hands(left: 'target shield', right: 'broadsword') }
+
+    # The real column-0 `before_dying do ... end` block from heal-remedy.lic,
+    # evaluated on the runner with before_dying stubbed to capture it.
+    let(:teardown) do
+      path = lic_path('heal-remedy.lic')
+      lines = File.readlines(path)
+      start_idx = lines.index { |l| l =~ /^before_dying\s+do\s*$/ }
+      raise "Could not find top-level 'before_dying do' in heal-remedy.lic" unless start_idx
+
+      end_idx = start_idx + 1 + lines[(start_idx + 1)..].index { |l| l =~ /^end\s*$/ }
+      captured = nil
+      runner.define_singleton_method(:before_dying) { |&block| captured = block }
+      runner.instance_eval(lines[start_idx..end_idx].join, path, start_idx + 1)
+      captured
+    end
+
+    def kill_while_inhaling
+      reached = Queue.new
+      allow(DRC).to receive(:bput).with('inhale my jadice salve', any_args) do
+        reached << true
+        sleep
+      end
+      worker = Thread.new { runner.inhale_remedy?('jadice salve') }
+      reached.pop
+      worker.kill
+      worker.join
+    end
+
+    it 'leaves the lowered item for before_dying' do
+      kill_while_inhaling
+
+      expect(DRCI).to have_received(:lower_item?).with('target shield')
+      expect(DRCI).not_to have_received(:get_item?).with('target shield')
+    end
+
+    it 'puts the remedy away, then picks the lowered item back up, from before_dying' do
+      kill_while_inhaling
+      expect(hands).to eq(['jadice salve', 'broadsword'])
+
+      teardown.call
+
+      expect(DRCI).to have_received(:put_away_item?).with('jadice salve', 'apron')
+      expect(hands).to eq(['target shield', 'broadsword'])
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'says the item is still on the ground when the remedy cannot be put away' do
+      kill_while_inhaling
+      allow(DRCI).to receive(:put_away_item?).and_return(false)
+
+      teardown.call
+
+      expect(hands).to eq(['jadice salve', 'broadsword'])
+      expect(DRC).to have_received(:message).with(/could not pick up your target shield, it is still on the ground/)
+    end
+
+    it 'puts away nothing when the kill came before the remedy was in hand' do
+      reached = Queue.new
+      allow(DRCI).to receive(:get_item?).with('jadice salve', 'apron') do
+        reached << true
+        sleep
+      end
+      worker = Thread.new { runner.inhale_remedy?('jadice salve') }
+      reached.pop
+      worker.kill
+      worker.join
+
+      teardown.call
+
+      expect(DRCI).not_to have_received(:put_away_item?)
+      expect(hands).to eq(['target shield', 'broadsword'])
+    end
+
+    it 'reports nothing when the kill came before the LOWER landed' do
+      reached = Queue.new
+      allow(DRCI).to receive(:lower_item?) do
+        reached << true
+        sleep
+      end
+      worker = Thread.new { runner.inhale_remedy?('jadice salve') }
+      reached.pop
+      worker.kill
+      worker.join
+
+      teardown.call
+
+      expect(hands).to eq(['target shield', 'broadsword'])
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'puts away and picks up nothing a finished inhale already did' do
+      allow(DRC).to receive(:bput).and_return('You inhale')
+      runner.inhale_remedy?('jadice salve')
+
+      teardown.call
+
+      expect(DRCI).to have_received(:put_away_item?).once
+      expect(DRCI).to have_received(:get_item?).with('target shield').once
+      expect(hands).to eq(['target shield', 'broadsword'])
     end
   end
 

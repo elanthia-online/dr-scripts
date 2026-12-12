@@ -48,6 +48,58 @@ module CTTargets
   end
 end
 
+# Scripts combat-trainer runs and waits on mid-hunt (tendme, locksmithing,
+# heal-remedy, yiamura). Each is started as combat-trainer's child, so Lich
+# stops it when combat-trainer dies instead of leaving it running on its own.
+module CTChildScript
+  # Runs a script and waits for it to end, the way
+  # DRC.wait_for_script_to_complete does (two seconds, then half a second at
+  # a time), but starts it with Script.start_child (lich-5 5.20.0+), so it is
+  # combat-trainer's child: when combat-trainer is killed, Lich kills the
+  # child's threads and waits up to one second for it to end (script.rb
+  # __stop_children, CHILD_JOIN_TIMEOUT), then goes on. The child's own
+  # before_dying (each put-back is a game round trip) may therefore still be
+  # running alongside combat-trainer's teardown, or after combat-trainer has
+  # ended and hunting-buddy has moved on.
+  # DRC.wait_for_script_to_complete starts it with start_script, which leaves
+  # it unparented, so a tendme or heal-remedy carried on after combat-trainer
+  # was killed.
+  #
+  # It waits on the script itself rather than on Script.running, which leaves
+  # out hidden scripts: a child of a hidden combat-trainer is hidden too.
+  # It does not use Script.run_child, which starts and joins a child the same
+  # way, so the timing stays that of DRC.wait_for_script_to_complete (the
+  # two-second settle, then half-second checks through pause) and a script
+  # Lich does not start returns nil, as before, rather than raising
+  # Script::StartError. hunting-buddy's run_blocking_script is the same
+  # helper; both go once lich-5 has a DRC.wait_for_script_to_complete that
+  # starts the script as a child.
+  #
+  # A child is not paused with combat-trainer: Lich does not pass a pause on
+  # to children. A killed child gets no chance to finish: tendme,
+  # heal-remedy and locksmithing put back what they paused or lowered from
+  # before_dying.
+  #
+  # @param script_name [String] the script, e.g. "tendme"
+  # @param script_args [Array<#to_s>] its arguments; one holding whitespace is
+  #   passed in double quotes so it stays one argument
+  # @return [Script, nil] the script, ended, or nil when Lich did not start it
+  #   (Lich says why; a script it cannot find is also reported by
+  #   DRC.verify_script)
+  # @example
+  #   CTChildScript.run('heal-remedy', %w[quick nohands]) # ;heal-remedy quick nohands, waits
+  def self.run(script_name, script_args = [])
+    DRC.verify_script(script_name)
+    quoted_args = script_args.map { |arg| arg.to_s.match?(/\s/) ? "\"#{arg}\"" : arg.to_s }
+    script = Script.start_child(script_name, quoted_args.join(' '))
+    return nil unless script
+
+    pause 2
+    pause 0.5 while script.running?
+    script
+  end
+end
+
 class SetupProcess
   def initialize(settings, equipment_manager)
     @equipment_manager = equipment_manager
@@ -1704,7 +1756,7 @@ class SafetyProcess
       # No stop warranted: if no heal-over-time is tending the bleed, tend it via ;tendme.
       elsif tend_bleeders?
         echo('Checking for tendable bleeders...') if $debug_mode_ct
-        DRC.wait_for_script_to_complete('tendme') if DRCH.has_tendable_bleeders?
+        CTChildScript.run('tendme') if DRCH.has_tendable_bleeders?
       end
     end
 
@@ -1938,7 +1990,7 @@ class SafetyProcess
   def tend_parasite
     return unless Flags['ct-parasite']
 
-    DRC.wait_for_script_to_complete('tendme')
+    CTChildScript.run('tendme')
     Flags.reset('ct-parasite')
   end
 
@@ -3436,7 +3488,7 @@ class AbilityProcess
       @yiamura_exists = false
       return
     end
-    DRC.wait_for_script_to_complete('yiamura', ['raise'])
+    CTChildScript.run('yiamura', ['raise'])
   end
 
   # Discovers warhorn and egg items by game ID at startup for reliable targeting.
@@ -4243,7 +4295,7 @@ class TrainerProcess
       UserVars.almanac_last_use ||= Time.now - 600
       use_almanac(game_state)
     when /^Locksmithing$/i
-      DRC.wait_for_script_to_complete('locksmithing', ['once'])
+      CTChildScript.run('locksmithing', ['once'])
     when /^Smite$/i
       smite(game_state)
     when /^Herbs$/i
@@ -4251,10 +4303,10 @@ class TrainerProcess
       remedy_args << 'override' if @combat_trainer_use_remedies
       if game_state.npcs.empty? || @combat_trainer_herbs_allowhands
         game_state.sheath_whirlwind_offhand
-        DRC.wait_for_script_to_complete('heal-remedy', remedy_args)
+        CTChildScript.run('heal-remedy', remedy_args)
         game_state.wield_whirlwind_offhand
       else
-        DRC.wait_for_script_to_complete('heal-remedy', remedy_args + ['nohands'])
+        CTChildScript.run('heal-remedy', remedy_args + ['nohands'])
       end
     when /^Tessera$/i
       invest_in_tessera(game_state)

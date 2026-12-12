@@ -285,5 +285,125 @@ RSpec.describe TendMe do
 
       tend_me.bind_open_wounds?
     end
+
+    # combat-trainer runs tendme as its child (CTChildScript.run), so a ;kill of
+    # combat-trainer stops tendme wherever it is. Lich kills the script's worker
+    # threads with Thread#kill (nothing after the blocked call runs, and no
+    # rescue sees it), then runs its before_dying blocks on a cleanup thread
+    # that does not hold $safe_pause_lock (lich-5 script.rb
+    # __run_kill_cleanup). Whatever tendme paused or lowered must be put back
+    # from there, or hunting-buddy stays paused and the item stays on the floor.
+    context 'when tendme is killed partway through' do
+      let(:hunting_buddy) { double('hunting-buddy', name: 'hunting-buddy') }
+
+      before(:each) do
+        $left_hand = 'target shield'
+        $right_hand = 'broadsword'
+        allow(DRC).to receive(:safe_pause_list).and_return([hunting_buddy])
+        allow(DRC).to receive(:safe_unpause_list)
+        allow(DRCI).to receive(:lower_item?).with('target shield').and_return(true)
+        allow(DRCI).to receive(:lift?).and_return(true)
+        allow(hunting_buddy).to receive(:paused?).and_return(true)
+        allow(hunting_buddy).to receive(:unpause)
+      end
+
+      # Runs bind_open_wounds? on a thread, blocks it in DRCH.check_health and
+      # kills it there, as Lich kills a child's worker threads.
+      def kill_while_checking_health
+        reached = Queue.new
+        allow(DRCH).to receive(:check_health) do
+          reached << true
+          sleep
+        end
+        worker = Thread.new { tend_me.bind_open_wounds? }
+        reached.pop
+        worker.kill
+        worker.join
+      end
+
+      it 'leaves the paused scripts and the lowered item for before_dying' do
+        kill_while_checking_health
+
+        expect(DRCI).to have_received(:lower_item?).with('target shield')
+        expect(DRCI).not_to have_received(:lift?)
+        expect(DRC).not_to have_received(:safe_unpause_list)
+      end
+
+      it 'lifts the lowered item and unpauses the paused scripts from before_dying' do
+        kill_while_checking_health
+
+        tend_me.put_back_after_kill
+
+        expect(DRCI).to have_received(:lift?).with('target shield')
+        expect(hunting_buddy).to have_received(:unpause)
+      end
+
+      it 'lifts before it unpauses, as a finished tend does' do
+        kill_while_checking_health
+
+        tend_me.put_back_after_kill
+
+        expect(DRCI).to have_received(:lift?).ordered
+        expect(hunting_buddy).to have_received(:unpause).ordered
+      end
+
+      it 'unpauses the paused scripts even when the lift raises' do
+        kill_while_checking_health
+        allow(DRCI).to receive(:lift?).and_raise(StandardError, 'lift failed')
+
+        expect { tend_me.put_back_after_kill }.to raise_error(StandardError, 'lift failed')
+
+        expect(hunting_buddy).to have_received(:unpause)
+      end
+
+      it 'leaves a script alone that something else has unpaused already' do
+        kill_while_checking_health
+        allow(hunting_buddy).to receive(:paused?).and_return(false)
+
+        tend_me.put_back_after_kill
+
+        expect(hunting_buddy).not_to have_received(:unpause)
+      end
+
+      it 'goes through DRC.safe_unpause_list when before_dying runs on the thread holding the lock' do
+        kill_while_checking_health
+        $safe_pause_lock = Mutex.new
+        $safe_pause_lock.lock
+
+        tend_me.put_back_after_kill
+
+        expect(DRC).to have_received(:safe_unpause_list).with([hunting_buddy])
+        expect(hunting_buddy).not_to have_received(:unpause)
+      ensure
+        $safe_pause_lock = nil
+      end
+
+      it 'puts back nothing a finished tend already put back' do
+        allow(DRCH).to receive(:check_health).and_return(tendme_health_result)
+        tend_me.bind_open_wounds?
+
+        tend_me.put_back_after_kill
+
+        expect(DRCI).to have_received(:lift?).once
+        expect(DRC).to have_received(:safe_unpause_list).once
+        expect(hunting_buddy).not_to have_received(:unpause)
+      end
+    end
+  end
+
+  describe '#initialize' do
+    subject(:tend_me) { TendMe.allocate }
+
+    it 'registers before_dying to put back what a kill left behind' do
+      hook = nil
+      allow(tend_me).to receive(:before_dying) { |&block| hook = block }
+      allow(tend_me).to receive(:bind_open_wounds?).and_return(false)
+      allow(tend_me).to receive(:put_back_after_kill)
+
+      tend_me.send(:initialize)
+      hook.call
+
+      expect(tend_me).to have_received(:put_back_after_kill)
+    end
   end
 end

@@ -66,6 +66,11 @@ end
 @wounds_applied = false
 @remedy_container = @settings.remedy_container
 
+before_dying do
+  put_held_remedy_away
+  pick_up_lowered_item
+end
+
 def wounds
   wounds = DRCH.check_health['wounds']
   pause 1
@@ -275,15 +280,50 @@ def inhale_remedy?(remedy)
   # return false if $nohands_mode #working around this
   inhaled = false
   if DRC.left_hand && DRC.right_hand
-    temp_left_item = DRC.left_hand
-    temp_left_item = nil unless DRCI.lower_item?(DRC.left_hand)
+    @lowered_left_item = DRC.left_hand
+    @lowered_left_item = nil unless DRCI.lower_item?(DRC.left_hand)
   end
+  # Kept before the GET is sent, so a kill while it is on its way still puts
+  # the remedy away (put_held_remedy_away checks the hands first).
+  @held_remedy = remedy
   if DRCI.get_item?(remedy, @remedy_container)
     inhaled = DRC.bput("inhale my #{remedy}", /You inhale/, /You might/, /Inhale while in water/) =~ /You inhale/
     DRCI.put_away_item?(remedy, @remedy_container)
   end
-  DRCI.get_item?(temp_left_item) if temp_left_item
+  @held_remedy = nil
+  pick_up_lowered_item
   inhaled
+end
+
+# Puts away the remedy inhale_remedy? took out, if it is still in hand.
+# Called from before_dying ahead of pick_up_lowered_item: combat-trainer runs
+# heal-remedy as its child, so a ;kill of combat-trainer stops heal-remedy
+# wherever it is, usually with the remedy in the hand the LOWER freed, and
+# the GET of the lowered item then finds no free hand.
+#
+# @return [void]
+def put_held_remedy_away
+  return unless @held_remedy
+
+  DRCI.put_away_item?(@held_remedy, @remedy_container) if DRCI.in_hands?(@held_remedy)
+  @held_remedy = nil
+end
+
+# Picks up the item inhale_remedy? lowered to free a hand, if it has not
+# picked it up itself. It is forgotten only after the GET, so a kill before
+# then leaves it for before_dying (after put_held_remedy_away has freed the
+# hand). A GET that fails with the item not in hand (both hands still full)
+# is reported, as the item is still on the ground.
+#
+# @return [void]
+def pick_up_lowered_item
+  return unless @lowered_left_item
+
+  # Still held: a kill came while the LOWER was on its way and it never landed.
+  unless DRCI.get_item?(@lowered_left_item) || DRCI.in_hands?(@lowered_left_item)
+    DRC.message("heal-remedy: could not pick up your #{@lowered_left_item}, it is still on the ground.")
+  end
+  @lowered_left_item = nil
 end
 
 wounds

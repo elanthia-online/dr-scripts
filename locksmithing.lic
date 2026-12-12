@@ -18,6 +18,7 @@
 
 class Locksmithing
   def initialize
+    before_dying { put_back_after_stop }
     arg_definitions = [
       [
         { name: 'once', regex: /once/i, optional: true, description: 'Pick a trainer once, for use with CT' }
@@ -69,12 +70,53 @@ class Locksmithing
   def pick_once
     exit if checkright =~ /bow|sling|arbalest/
     if checkright && checkleft
-      temp = checkleft
-      DRCI.lower_item?(temp)
+      # Kept before the LOWER is sent, so a kill while it is on its way still
+      # lifts the item. If it was not lowered, both hands are still full and
+      # the LIFT fails.
+      @lowered_item = checkleft
+      @lowered_item = nil unless DRCI.lower_item?(@lowered_item)
     end
     lock_box_trainers(@box_list)
-    DRCI.lift? if temp
+    lift_lowered_item
     exit
+  end
+
+  # Puts back what a stop partway through left: puts away the trainer box
+  # still in hand, then lifts the item pick_once lowered. Registered with
+  # before_dying. combat-trainer runs locksmithing as its child, so a ;kill of
+  # combat-trainer stops it wherever it is, and an exit partway through (no
+  # lockpicks) skips the rest of pick_once. Both usually happen while the box
+  # is in the hand the LOWER freed, so the box goes first or the LIFT finds
+  # no free hand.
+  #
+  # @return [void]
+  def put_back_after_stop
+    put_held_box_away
+    lift_lowered_item
+  end
+
+  # Lifts the item pick_once lowered, if it has not lifted it itself. It is
+  # forgotten only after the LIFT, so a kill before then leaves it for
+  # before_dying. A LIFT that fails with the item not in hand (both hands
+  # still full) is reported, as the item is still on the ground.
+  #
+  # @return [void]
+  def lift_lowered_item
+    return unless @lowered_item
+
+    # Still held: a kill came while the LOWER was on its way and it never landed.
+    unless DRCI.lift?(@lowered_item) || DRCI.in_hands?(@lowered_item)
+      DRC.message("locksmithing: could not lift your #{@lowered_item}, it is still on the ground.")
+    end
+    @lowered_item = nil
+  end
+
+  # Puts away the trainer box get_box took out, if it is still in hand
+  # (a stop came before lock_box_trainers put it away).
+  #
+  # @return [void]
+  def put_held_box_away
+    put_box_away(@held_box) if @held_box && DRCI.in_hands?(@held_box)
   end
 
   def live_boxes
@@ -91,13 +133,26 @@ class Locksmithing
       @ords = $ORDINALS.dup
       while DRSkill.getxp('Locksmithing') < 34 && !@once_picked_twice_shy && get_box(box)
         pick_box(box)
-        DRCI.wear_item?(box) if @worn_lockbox && get_settings.training_box_list.include?(box)
-        DRCI.put_away_item?(box, @consumable_container) if DRCI.in_hands?(box)
+        put_box_away(box)
       end
     end
   end
 
+  # Wears a worn daily trainer again, and puts any other box still in hand in
+  # the burgle loot container.
+  #
+  # @param box [String] the box, as named in the settings
+  # @return [void]
+  def put_box_away(box)
+    DRCI.wear_item?(box) if @worn_lockbox && get_settings.training_box_list.include?(box)
+    DRCI.put_away_item?(box, @consumable_container) if DRCI.in_hands?(box)
+    @held_box = nil
+  end
+
   def get_box(box)
+    # Kept before the REMOVE or GET is sent, so a stop while it is on its way
+    # still puts the box away (put_held_box_away checks the hands first).
+    @held_box = box
     if get_settings.training_box_list.include?(box)
       box = "#{@ords.shift} #{box}"
       if @worn_lockbox
