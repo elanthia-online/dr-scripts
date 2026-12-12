@@ -82,13 +82,25 @@ class SetupProcess
     validate_regalia(settings)
   end
 
+  # Runs one tick of weapon, stance and armor selection, or the clean-up's 'stow' step:
+  # retreats (left out while still unseen after a safety Vanish, see
+  # GameState#hidden_after_vanish?), puts the weapon away and moves the clean-up to
+  # 'done'.
+  #
+  # @param game_state [GameState] this run's state.
+  # @return [Boolean] true once the clean-up is at or past 'stow' (the combat loop runs no
+  #   later process this tick); false otherwise.
   def execute(game_state)
     waitrt?
     return true if game_state.done_cleaning_up?
 
     if game_state.stowing?
       echo('SetupProcess::clean_up') if $debug_mode_ct
-      DRC.retreat
+      if game_state.hidden_after_vanish?
+        echo('Still unseen after Vanish: not retreating.')
+      else
+        DRC.retreat
+      end
       if game_state.summoned_info(game_state.weapon_skill)
         if DRStats.moon_mage?
           DRCMM.wear_moon_weapon?
@@ -1604,30 +1616,45 @@ class SafetyProcess
     echo("  @safety_escape_health_threshold: #{@safety_escape_health_threshold}") if $debug_mode_ct
   end
 
+  # Runs once at the start of every combat tick, before the combat processes: decides
+  # whether to stop (the bail-out chain), then the housekeeping that runs every tick, and
+  # last the danger retreats, which are left out while still unseen after a safety Vanish
+  # (GameState#hidden_after_vanish?).
+  #
+  # @param game_state [GameState] this run's state.
+  # @return [void]
   def execute(game_state)
     # Once a stop has been decided the combat loop runs a multi-tick cleanup; skip the
     # bail-out chain during it so we do not re-echo, re-stop, or (for thieves) re-Vanish on
-    # every cleanup tick. The housekeeping below still runs.
-    unless game_state.cleaning_up?
+    # every cleanup tick. The one exception is the last kill (the 'kill' step a bare stop
+    # or the concentration halt starts): it keeps attacking, so an escape that comes up
+    # during it still goes out and ends it (escape_from_last_kill). The housekeeping below
+    # still runs.
+    if game_state.finish_killing?
+      escape_from_last_kill(game_state)
+    elsif !game_state.cleaning_up?
       # Vanish is a Thief escape (it hides, not merely halts), so for a thief it outranks the
       # plain concentration/bleed/stun stops -- someone in danger should get out, not just stop.
       # should_vanish? already requires an escape-worthy state (bleeding/stunned/low health),
       # so a thief who is merely low on concentration still falls through to the halt below.
+      # Vanish, the stun exit and the bleed stops are escapes (emergency: true): combat-trainer
+      # sends no further attack and skips the last kill. Low concentration is a halt and keeps
+      # the last kill.
       if should_vanish?
-        vanish_and_stop
+        vanish_and_stop(game_state)
       elsif concentration_too_low?
         stop_hunt("Concentration below #{@safety_concentration_minimum}. Stopping hunt.")
       # safety_exit_on_bleeding additionally exits when stunned at low health. That is a
       # stun escape, not a bleed, so it stays separate from the shared bleed handling below.
       elsif stunned_at_low_health?
-        stop_hunt("Stunned with low health. Stopping hunt.")
+        stop_hunt("Stunned with low health. Stopping hunt.", emergency: true)
       # Shared bleed handling for BOTH stop_hunting_if_bleeding and safety_exit_on_bleeding.
       # The bug: stop_hunting_if_bleeding was gated behind an unreliable tend-failure counter
       # and effectively never stopped the hunt. A heal-over-time spell tends the bleed for us
       # (see bleeding_stop_reason), so bleeding alone stops the hunt only when no such spell is
       # active or vitality has fallen below the floor it can no longer keep up with.
       elsif (reason = bleeding_stop_reason)
-        stop_hunt(reason)
+        stop_hunt(reason, emergency: true)
       # No stop warranted: if no heal-over-time is tending the bleed, tend it via ;tendme.
       elsif tend_bleeders?
         echo('Checking for tendable bleeders...') if $debug_mode_ct
@@ -1641,6 +1668,11 @@ class SafetyProcess
     tend_lodged
     tend_parasite
     active_mitigation
+    # Still unseen after a safety Vanish: no danger retreat, and danger is left as it was,
+    # so the first tick the thief is seen again at low health retreats as usual
+    # (GameState#hidden_after_vanish?).
+    return if game_state.hidden_after_vanish?
+
     game_state.danger = in_danger?(game_state.danger)
     keep_away if !game_state.danger && game_state.retreating?
   end
@@ -1668,12 +1700,36 @@ class SafetyProcess
 
   # --- bail-out decision and actions (see #execute) ---
 
-  # Stop both the parent hunt loop (if any) and combat-trainer itself. Pass the reason to
-  # log; omit it when the caller has already echoed (e.g. the multi-line Vanish path).
-  def stop_hunt(message = nil)
+  # Stops both the parent hunt loop (if any) and combat-trainer itself.
+  #
+  # @param message [String, nil] the reason to echo; nil when the caller has already
+  #   echoed (the multi-line Vanish path).
+  # @param emergency [Boolean] true for an escape stop (Vanish, stunned at low health,
+  #   bleeding): combat-trainer sends no further attack and skips the last kill (see
+  #   CombatTrainer#stop). False for a halt (low concentration), which keeps the last kill.
+  # @return [void]
+  def stop_hunt(message = nil, emergency: false)
     echo(message) if message
     $HUNTING_BUDDY&.stop_hunting
-    $COMBAT_TRAINER.stop
+    $COMBAT_TRAINER.stop(emergency: emergency)
+  end
+
+  # The escape stops of #execute's bail-out chain (Vanish, stunned at low health,
+  # bleeding), run during the last kill. The concentration halt and the ;tendme fallback
+  # are left out: the stop they would send is already in, and the kill they would keep
+  # is the one running. An escape here is an emergency stop, which ends the kill
+  # (CombatTrainer#stop).
+  #
+  # @param game_state [GameState] this run's state, in its 'kill' clean-up step.
+  # @return [void]
+  def escape_from_last_kill(game_state)
+    if should_vanish?
+      vanish_and_stop(game_state)
+    elsif stunned_at_low_health?
+      stop_hunt("Stunned with low health. Stopping hunt.", emergency: true)
+    elsif (reason = bleeding_stop_reason)
+      stop_hunt(reason, emergency: true)
+    end
   end
 
   def concentration_too_low?
@@ -1685,7 +1741,14 @@ class SafetyProcess
       (bleeding? || stunned? || DRStats.health < @safety_escape_health_threshold)
   end
 
-  def vanish_and_stop
+  # Escapes with Khri Vanish, then stops the hunt as an emergency (stop_hunt). When the
+  # Vanish goes through, tells the GameState, so the clean-up leaves out its retreat and
+  # 'release spell' while the thief is still unseen (GameState#hidden_after_vanish?). A
+  # failed Vanish stops the same way, and the clean-up then retreats as usual.
+  #
+  # @param game_state [GameState] this run's state, told when the Vanish goes through.
+  # @return [void]
+  def vanish_and_stop(game_state)
     # Vanish (a khri) can't be used while stunned, so announce the wait up front (the old
     # "Stunned. Activating Vanish" echo fired after the pause, when stunned? was already
     # false, so it never actually printed), then wait out the stun before vanishing.
@@ -1693,8 +1756,8 @@ class SafetyProcess
     pause 0.1 while stunned?
     echo("Bleeding. Activating Vanish and stopping hunt.") if bleeding?
     echo("Health below #{@safety_escape_health_threshold}. Activating Vanish and stopping hunt.") if DRStats.health < @safety_escape_health_threshold
-    DRCA.activate_khri?(false, "Vanish")
-    stop_hunt
+    game_state.note_vanish_escape if DRCA.activate_khri?(false, "Vanish")
+    stop_hunt(emergency: true)
   end
 
   # safety_exit_when_stunned (or the deprecated safety_exit_on_bleeding) stops the hunt when
@@ -5274,9 +5337,32 @@ class CombatTrainer
 
   attr_reader :running
 
-  def stop
+  # Asks combat-trainer to stop: the combat loop works through its clean-up steps
+  # (GameState#next_clean_up_step) and ends. A bare stop, as hunting-buddy, ulfhara and
+  # a fleet manager send it, keeps the last kill (unless skip_last_kill is set, or bleeding with
+  # stop_hunting_if_bleeding).
+  #
+  # @param emergency [Boolean] true for an escape stop (SafetyProcess: Vanish, stunned at
+  #   low health, bleeding): the clean-up skips the 'kill' step and starts at once, before
+  #   the processes of the tick SafetyProcess sent it in, so no attack follows the escape;
+  #   sent from elsewhere, it starts at the end of the current tick. Sent during the
+  #   'kill' step, it ends that step the same way. It holds for the rest of the run: a
+  #   later bare stop does not bring the kill back.
+  # @return [true]
+  def stop(emergency: false)
     echo 'Received stop signal' if $debug_mode_ct
+    @emergency_stop = true if emergency
     @stop = true
+  end
+
+  # Whether the character is still unseen after a safety stop's Khri Vanish (see
+  # GameState#hidden_after_vanish?). The before_dying block reads it to leave
+  # 'release spell' unsent while the thief is still hidden, and hunting-buddy
+  # reads it after this script has ended to leave its after-hunt retreat out.
+  #
+  # @return [Boolean] false before the GameState is built.
+  def hidden_after_vanish?
+    @game_state&.hidden_after_vanish? || false
   end
 
   def set_args
@@ -5341,6 +5427,7 @@ class CombatTrainer
     DRC.bput("stance set #{settings.default_stance}", 'Setting your')
 
     @stop = false
+    @emergency_stop = false
     @running = true
     @loop_tick = settings.combat_trainer_loop_tick || 0.1
     $debug_mode_ct = UserVars.combat_trainer_debug || settings.debug_mode
@@ -5366,6 +5453,14 @@ class CombatTrainer
     @process_map[process]
   end
 
+  # The combat loop: each tick runs SafetyProcess, then the combat processes in order
+  # until one returns true. After a stop (#stop) it works through the clean-up steps
+  # (GameState#next_clean_up_step) and returns once they are done or a combat_tick plugin
+  # returns :break. An emergency stop starts the clean-up (skipping the 'kill' step), or
+  # ends a running 'kill' step, before the processes of the tick it came in; a bare stop
+  # starts the clean-up at the end of the tick. The 'kill' step is capped at 120 s.
+  #
+  # @return [void]
   def start_combat
     @equipment_manager.empty_hands
     self.class.notify_hook(:before_combat, self, @game_state)
@@ -5373,6 +5468,15 @@ class CombatTrainer
     loop do
       waitrt?
       @safety_process.execute(@game_state)
+      # An emergency stop (SafetyProcess's escape stops) starts the clean-up, or ends its
+      # 'kill' step, before this tick's processes run, so none of them attacks after it.
+      if @emergency_stop
+        if !@game_state.cleaning_up?
+          begin_clean_up
+        elsif @game_state.finish_killing?
+          @game_state.force_cleanup
+        end
+      end
       @combat_processes.each do |process|
         break if process.execute(@game_state)
       end
@@ -5393,10 +5497,7 @@ class CombatTrainer
       end
       next unless @stop && !@game_state.cleaning_up?
 
-      @game_state.next_clean_up_step
-      @kill_phase_start = Time.now if @game_state.finish_killing?
-      @game_state.stop_weak_attacks
-      @game_state.stop_analyze_combo
+      begin_clean_up
     end
     self.class.notify_hook(:after_combat, self, @game_state)
   end
@@ -5424,6 +5525,21 @@ class CombatTrainer
   # @return [Boolean] +true+ if any registered plugin responds to the method.
   def respond_to_missing?(method_name, include_private = false)
     self.class.registered_plugins.any? { |plugin| plugin.respond_to?(method_name) } || super
+  end
+
+  private
+
+  # Starts the clean-up: moves it to its first step, 'kill', or straight to 'clear_magic'
+  # after an emergency stop (#stop) and in the cases GameState#next_clean_up_step skips the
+  # kill itself. Starts the kill step's 120 s timer and drops weak attacks and analyze
+  # combos.
+  #
+  # @return [void]
+  def begin_clean_up
+    @game_state.next_clean_up_step(skip_kill: @emergency_stop || false)
+    @kill_phase_start = Time.now if @game_state.finish_killing?
+    @game_state.stop_weak_attacks
+    @game_state.stop_analyze_combo
   end
 end
 
@@ -5804,11 +5920,22 @@ class GameState
     echo("  @undeads: #{@undeads}") if $debug_mode_ct
   end
 
-  def next_clean_up_step
+  # Moves the clean-up on one step: nil (not cleaning up) -> 'kill' -> 'clear_magic' ->
+  # 'dismiss_pet' -> 'stow' -> 'done'. The first step skips 'kill' and goes straight to
+  # 'clear_magic' when told to (an emergency stop), when bleeding with
+  # stop_hunting_if_bleeding, or with skip_last_kill. Does nothing once 'done'.
+  #
+  # @param skip_kill [Boolean] true to skip the 'kill' step when the clean-up starts
+  #   (CombatTrainer passes it for an emergency stop); ignored once it has started (an
+  #   emergency stop during the 'kill' step ends it through #force_cleanup).
+  # @return [String, nil] the new step ('done' after 'stow'); nil when already 'done'.
+  def next_clean_up_step(skip_kill: false)
     echo("  Changing from clean up step #{@clean_up_step}") if $debug_mode_ct
     case @clean_up_step
     when nil
-      @clean_up_step = if @stop_on_bleeding && bleeding?
+      @clean_up_step = if skip_kill
+                         'clear_magic'
+                       elsif @stop_on_bleeding && bleeding?
                          'clear_magic'
                        elsif @skip_last_kill
                          'clear_magic'
@@ -5828,6 +5955,28 @@ class GameState
 
   def cleaning_up?
     !@clean_up_step.nil?
+  end
+
+  # Records that a safety stop's Khri Vanish went through (DRCA.activate_khri? answered
+  # true). See #hidden_after_vanish?.
+  #
+  # @return [true]
+  def note_vanish_escape
+    @vanish_escape = true
+  end
+
+  # Whether the character is still unseen after a safety stop's Khri Vanish went through.
+  # Vanish makes a thief invisible (Elanthipedia: "Instant invisibility and retreat";
+  # lich-5 DRC.release_invisibility keys 'khri stop vanish' on invisible?); hidden? counts
+  # too. While this holds the clean-up leaves out its retreat and 'release spell', since
+  # whether they end the hiding is untested in game. Once the character is seen again, or
+  # when the Vanish failed, the clean-up retreats as usual.
+  #
+  # @return [Boolean]
+  def hidden_after_vanish?
+    return false unless @vanish_escape
+
+    invisible? || hidden?
   end
 
   def can_engage?
@@ -7138,7 +7287,8 @@ before_dying do
   DRCA.release_cyclics(get_settings.cyclic_no_release)
   DRCA.shatter_regalia?
   fput('close fissure') if DRStats.warrior_mage? && DRRoom.room_objs.any? { |x| /fissure/ =~x }
-  fput("release spell") if XMLData.prepared_spell
+  # Still unseen after a safety Vanish: leave it out (GameState#hidden_after_vanish?).
+  fput("release spell") if XMLData.prepared_spell && !$COMBAT_TRAINER&.hidden_after_vanish?
   Flags.delete('using-corpse')
   Flags.delete('pouch-full')
   Flags.delete('pouch-needs-tie')

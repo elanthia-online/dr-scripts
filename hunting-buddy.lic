@@ -874,12 +874,31 @@ class HuntingBuddy
     $COMBAT_TRAINER.get_process('loot').at_box_limit?
   end
 
+  # Should the hunt end without its retreat? True while combat-trainer reports
+  # the character still unseen after a safety stop's Khri Vanish
+  # (CombatTrainer#hidden_after_vanish?): retreating could end the hiding the
+  # Vanish bought, so combat-trainer leaves its own retreat out too. False when
+  # the Vanish failed, once the character is seen again, when no combat-trainer
+  # handle is left (it died in setup), and for an older combat-trainer without
+  # the method (a partial update or a custom/ copy), so those stops still
+  # retreat.
+  #
+  # @return [Boolean]
+  def hidden_after_vanish?
+    trainer = $COMBAT_TRAINER
+    return false unless trainer.respond_to?(:hidden_after_vanish?)
+
+    trainer.hidden_after_vanish? ? true : false
+  end
+  private :hidden_after_vanish?
+
   # ------------------------------------------------------------
 
   # Runs one hunt: starts combat-trainer and checks once a second for a
   # reason to stop (bleeding, boxes, moons, skills, time, burgle cooldown,
   # familiar drag, encumbrance, manual stop or a plugin's :break), then stops
-  # combat-trainer and retreats. If your health drops below health_threshold
+  # combat-trainer and retreats, unless a safety Vanish left you unseen
+  # (#hidden_after_vanish?). If your health drops below health_threshold
   # it sends AVOID ALL and EXIT, logging you out. Sets hunt_stop_reason and fires before_hunt,
   # hunt_tick, hunt_status and after_hunt.
   #
@@ -1023,7 +1042,11 @@ class HuntingBuddy
     $COMBAT_TRAINER.stop
     pause 1 while $COMBAT_TRAINER.running || Script.running?('combat-trainer')
     fput('flag description on') if @disable_room_descriptions
-    DRC.retreat
+    if hidden_after_vanish?
+      DRC.message('Not retreating: still unseen after a Vanish.')
+    else
+      DRC.retreat
+    end
   end
 
   # Ends the current hunt and skips the rest (combat-trainer and coordinator

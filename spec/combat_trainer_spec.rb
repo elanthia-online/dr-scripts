@@ -2347,10 +2347,13 @@ RSpec.describe SafetyProcess do
     defaults = {
       danger: false,
       retreating?: false,
-      cleaning_up?: false
+      cleaning_up?: false,
+      finish_killing?: false,
+      hidden_after_vanish?: false
     }
     state = double('GameState', defaults.merge(attrs))
     allow(state).to receive(:danger=)
+    allow(state).to receive(:note_vanish_escape)
     state
   end
 
@@ -3035,6 +3038,22 @@ RSpec.describe SafetyProcess do
           instance = build_safety_process
           expect { instance.send(:stop_hunt, 'x') }.not_to raise_error
           expect($COMBAT_TRAINER).to have_received(:stop)
+        end
+
+        it 'stops combat-trainer as a halt by default, stop(emergency: false), which keeps the last kill' do
+          instance = build_safety_process
+
+          instance.send(:stop_hunt, 'Concentration below 50. Stopping hunt.')
+
+          expect($COMBAT_TRAINER).to have_received(:stop).with(emergency: false)
+        end
+
+        it 'passes emergency: true through to combat-trainer for an escape stop' do
+          instance = build_safety_process
+
+          instance.send(:stop_hunt, 'Stunned with low health. Stopping hunt.', emergency: true)
+
+          expect($COMBAT_TRAINER).to have_received(:stop).with(emergency: true)
         end
       end
     end
@@ -7902,6 +7921,492 @@ RSpec.describe CombatTrainer do
       CombatTrainer.register_plugin(InertPlugin.new)
 
       expect { trainer.totally_unknown_method }.to raise_error(NoMethodError)
+    end
+  end
+end
+
+# ===========================================================================
+# CombatTrainer after a SafetyProcess stop
+#
+# A safety escape stop (Vanish, stunned at low health, bleeding) used to only
+# set @stop: the rest of that tick still ran every process, and the clean-up
+# then went into its 'kill' step, attacking for up to 120 s. Real case:
+# Rhodium 2026-11-17 02:07:24-28 UTC, Khri Vanish at health 87 < 90, then
+# 'maneuver doublestrike', 'slap' and 'engage' before hunting-buddy stopped
+# combat-trainer, then 'retreat' (the stow step) and 'release spell' (the
+# before_dying block) while the thief was meant to be unseen.
+#
+# The combat-loop examples drive the real CombatTrainer#start_combat, the real
+# SafetyProcess and the real GameState clean-up steps. The combat processes
+# are two stand-ins, in the real process order:
+# - the cleaner, first, in SpellProcess, PetProcess and SetupProcess's place:
+#   at 'clear_magic', 'dismiss_pet' and 'stow' it finishes the step and ends
+#   the tick, as each of them does (they return true there), so nothing
+#   behind it runs once the kill is over;
+# - the attacker, last, in AttackProcess's place: each run of the real one
+#   can send an attack, so it records every run. While nothing has stopped,
+#   its second run's reply changes the character's state (second_attack_reply);
+#   in the 'kill' step its second run ends the step, as LootProcess does once
+#   the last creature has died.
+# ===========================================================================
+RSpec.describe 'CombatTrainer after a SafetyProcess stop' do
+  before(:each) do
+    ct_setup
+    CombatTrainer.registered_plugins.clear
+    allow(Script).to receive(:running?).and_return(false)
+    DRStats.health = 100
+    DRStats.concentration = 100
+  end
+
+  # A real SafetyProcess at base.yaml's safety settings (stop_hunting_if_bleeding
+  # true, every other stop off) with the given ones changed. Its housekeeping
+  # after the stop decision (item recovery, lodged and parasite tending, dodges)
+  # is stubbed: none of it decides a stop. Its danger retreats (in_danger?,
+  # keep_away) are stubbed too unless `real_retreats`.
+  def safety_process(real_retreats: false, **settings)
+    process = SafetyProcess.allocate
+    { equipment_manager: double('EquipmentManager'), health_threshold: 0, stop_on_bleeding: true,
+      safety_exit_on_bleeding: false, safety_exit_when_stunned: false,
+      safety_concentration_minimum: 0, safety_escape_health_threshold: nil }
+      .merge(settings).each { |name, value| process.instance_variable_set(:"@#{name}", value) }
+    %i[check_item_recovery tend_lodged tend_parasite active_mitigation].each { |name| allow(process).to receive(name) }
+    unless real_retreats
+      allow(process).to receive(:keep_away)
+      allow(process).to receive(:in_danger?).and_return(false)
+    end
+    process
+  end
+
+  # A real GameState holding only what its clean-up steps read, at base.yaml's
+  # skip_last_kill: false.
+  def game_state(stop_on_bleeding: true)
+    state = GameState.allocate
+    state.instance_variable_set(:@stop_on_bleeding, stop_on_bleeding)
+    state.instance_variable_set(:@skip_last_kill, false)
+    state.instance_variable_set(:@clean_up_step, nil)
+    state.instance_variable_set(:@retreating, false)
+    state
+  end
+
+  # Runs the real CombatTrainer#start_combat until its clean-up is done and
+  # returns, in order, [:step, <clean-up step>] for each tick's first process
+  # run (the cleaner's), [:attack, <clean-up step>] for each attacker run,
+  # [:reply] when the second attack's reply comes in and [:echo, <text>] for
+  # each SafetyProcess message.
+  def run_combat(safety, state, second_attack_reply:)
+    events = []
+    cleaner = Object.new
+    cleaner.define_singleton_method(:execute) do |game_state|
+      events << [:step, game_state.clean_up_step]
+      next false unless %w[clear_magic dismiss_pet stow].include?(game_state.clean_up_step)
+
+      game_state.next_clean_up_step
+      true
+    end
+    attacker = Object.new
+    runs_in_step = Hash.new(0)
+    attacker.define_singleton_method(:execute) do |game_state|
+      events << [:attack, game_state.clean_up_step]
+      runs_in_step[game_state.clean_up_step] += 1
+      if game_state.clean_up_step.nil? && runs_in_step[nil] == 2
+        events << [:reply]
+        second_attack_reply.call
+      end
+      game_state.next_clean_up_step if game_state.finish_killing? && runs_in_step['kill'] == 2
+      false
+    end
+    trainer = CombatTrainer.allocate
+    { stop: false, equipment_manager: double('EquipmentManager', empty_hands: nil), safety_process: safety,
+      combat_processes: [cleaner, attacker], game_state: state, loop_tick: 0 }
+      .each { |name, value| trainer.instance_variable_set(:"@#{name}", value) }
+    ticks = 0
+    allow(trainer).to receive(:pause) { raise 'the combat loop never finished its clean-up' if (ticks += 1) > 50 }
+    allow(trainer).to receive(:waitrt?)
+    allow(safety).to receive(:echo) { |text| events << [:echo, text] }
+    $COMBAT_TRAINER = trainer
+    trainer.start_combat
+    events
+  end
+
+  def after_reply(events) = events.drop_while { |kind, _| kind != :reply }.drop(1)
+  def attacks_after_reply(events) = after_reply(events).select { |kind, _| kind == :attack }.map(&:last)
+  def steps_after_reply(events) = after_reply(events).select { |kind, _| kind == :step }.map(&:last)
+
+  describe 'an escape stop' do
+    it 'sends no attack after a Thief Vanish at health 87 < 90, and cleans up without the kill' do
+      DRStats.guild = 'Thief'
+      DRSpells._set_known_spells({ 'Vanish' => true })
+      allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish').and_return(true)
+      safety = safety_process(safety_escape_health_threshold: 90)
+
+      events = run_combat(safety, game_state, second_attack_reply: -> { DRStats.health = 87 })
+
+      expect(after_reply(events)).to include([:echo, 'Health below 90. Activating Vanish and stopping hunt.'])
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting)
+    end
+
+    it 'sends no attack after a failed Vanish either (activate_khri? false), and cleans up without the kill' do
+      DRStats.guild = 'Thief'
+      DRSpells._set_known_spells({ 'Vanish' => true })
+      allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish').and_return(false)
+      safety = safety_process(safety_escape_health_threshold: 90)
+
+      events = run_combat(safety, game_state, second_attack_reply: -> { DRStats.health = 87 })
+
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+    end
+
+    it 'sends no attack after a stun at health 89 < 90 with safety_exit_when_stunned, and cleans up without the kill' do
+      DRStats.guild = 'Warrior Mage'
+      safety = safety_process(safety_exit_when_stunned: true, safety_escape_health_threshold: 90)
+
+      events = run_combat(safety, game_state, second_attack_reply: lambda {
+        DRStats.health = 89
+        $stunned = true
+      })
+
+      expect(after_reply(events)).to include([:echo, 'Stunned with low health. Stopping hunt.'])
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+    end
+
+    it 'Vanishes, not the stun exit, when a Thief is stunned at health 70 < 90 with safety_exit_when_stunned: Vanish outranks the plain stops' do
+      DRStats.guild = 'Thief'
+      DRSpells._set_known_spells({ 'Vanish' => true })
+      allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish').and_return(true)
+      safety = safety_process(safety_exit_when_stunned: true, safety_escape_health_threshold: 90)
+      allow(safety).to receive(:pause) { $stunned = false } # the stun wears off before Vanish
+
+      events = run_combat(safety, game_state, second_attack_reply: lambda {
+        DRStats.health = 70
+        $stunned = true
+      })
+
+      expect(DRCA).to have_received(:activate_khri?).once
+      expect(after_reply(events)).not_to include([:echo, 'Stunned with low health. Stopping hunt.'])
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+    end
+
+    it 'sends no attack on the tick of a bleed stop (stop_hunting_if_bleeding, no heal-over-time), which already skipped the kill' do
+      safety = safety_process(stop_on_bleeding: true)
+
+      events = run_combat(safety, game_state(stop_on_bleeding: true), second_attack_reply: -> { $bleeding = true })
+
+      expect(after_reply(events)).to include([:echo, 'Bleeding. Stopping hunt.'])
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+    end
+
+    it 'sends no attack after a bleed stop from the deprecated safety_exit_on_bleeding with stop_hunting_if_bleeding off, and cleans up without the kill' do
+      safety = safety_process(stop_on_bleeding: false, safety_exit_on_bleeding: true)
+
+      events = run_combat(safety, game_state(stop_on_bleeding: false), second_attack_reply: -> { $bleeding = true })
+
+      expect(after_reply(events)).to include([:echo, 'Bleeding. Stopping hunt.'])
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+    end
+  end
+
+  describe 'a halt' do
+    it 'keeps the last kill after a concentration stop (10 < safety_concentration_minimum 50): attacks that tick and through the kill step' do
+      safety = safety_process(safety_concentration_minimum: 50)
+
+      events = run_combat(safety, game_state, second_attack_reply: -> { DRStats.concentration = 10 })
+
+      expect(after_reply(events)).to include([:echo, 'Concentration below 50. Stopping hunt.'])
+      expect(attacks_after_reply(events)).to eq([nil, 'kill', 'kill'])
+      expect(steps_after_reply(events)).to eq([nil, 'kill', 'kill', 'clear_magic', 'dismiss_pet', 'stow'])
+    end
+  end
+
+  describe 'CombatTrainer#stop' do
+    it 'keeps the last kill on a bare stop, as hunting-buddy, ulfhara and fleet managers send it' do
+      events = run_combat(safety_process, game_state, second_attack_reply: -> { $COMBAT_TRAINER.stop })
+
+      expect(attacks_after_reply(events)).to eq(%w[kill kill])
+      expect(steps_after_reply(events)).to eq(%w[kill kill clear_magic dismiss_pet stow])
+    end
+
+    it 'skips the kill on stop(emergency: true) sent partway through a tick, from the end of that tick' do
+      events = run_combat(safety_process, game_state, second_attack_reply: -> { $COMBAT_TRAINER.stop(emergency: true) })
+
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+    end
+
+    it 'still skips the kill when a bare stop follows stop(emergency: true), as hunting-buddy sends one after a safety stop' do
+      events = run_combat(safety_process, game_state, second_attack_reply: lambda {
+        $COMBAT_TRAINER.stop(emergency: true)
+        $COMBAT_TRAINER.stop
+      })
+
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+    end
+
+    it 'skips the kill when stop(emergency: true) follows a bare stop before the clean-up starts' do
+      events = run_combat(safety_process, game_state, second_attack_reply: lambda {
+        $COMBAT_TRAINER.stop
+        $COMBAT_TRAINER.stop(emergency: true)
+      })
+
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+    end
+  end
+
+  describe 'CombatTrainer#hidden_after_vanish?' do
+    it 'is false before the GameState is built (the before_dying block can run that early)' do
+      expect(CombatTrainer.allocate.hidden_after_vanish?).to be(false)
+    end
+  end
+
+  # After Vanish the clean-up leaves out its own retreat while the thief is
+  # still unseen: combat-trainer can run alone or under
+  # ulfhara/arenawatch, where nothing else retreats for it, and whether a
+  # retreat ends Vanish's hiding is untested in game.
+  describe "SetupProcess's stow step after a safety Vanish" do
+    # Runs one real SafetyProcess tick in which a Thief at health 87 < 90 uses
+    # Khri Vanish, which goes through when `vanish_works`, and returns the
+    # GameState it ran on.
+    def game_state_after_vanish(vanish_works:)
+      DRStats.guild = 'Thief'
+      DRSpells._set_known_spells({ 'Vanish' => true })
+      DRStats.health = 87
+      allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish').and_return(vanish_works)
+      state = game_state
+      safety_process(safety_escape_health_threshold: 90).execute(state)
+      state
+    end
+
+    # Runs the real SetupProcess#execute in the 'stow' step with a scimitar in
+    # hand; returns the EquipmentManager double it stowed through.
+    def run_stow_step(state)
+      state.instance_variable_set(:@clean_up_step, 'stow')
+      allow(state).to receive_messages(summoned_info: nil, weapon_name: 'scimitar')
+      allow(state).to receive(:sheath_whirlwind_offhand)
+      equipment = double('EquipmentManager', stow_weapon: nil)
+      setup = SetupProcess.allocate
+      setup.instance_variable_set(:@equipment_manager, equipment)
+      allow(setup).to receive(:waitrt?)
+      allow(DRC).to receive(:retreat)
+      setup.execute(state)
+      equipment
+    end
+
+    it 'stows the weapon without retreating while still invisible after a Vanish that went through' do
+      state = game_state_after_vanish(vanish_works: true)
+      $invisible = true
+
+      equipment = run_stow_step(state)
+
+      expect(DRC).not_to have_received(:retreat)
+      expect(equipment).to have_received(:stow_weapon).with('scimitar')
+      expect(state.clean_up_step).to eq('done')
+    end
+
+    it 'does not retreat while hidden (not invisible) after a Vanish that went through' do
+      state = game_state_after_vanish(vanish_works: true)
+      $hidden = true
+
+      run_stow_step(state)
+
+      expect(DRC).not_to have_received(:retreat)
+    end
+
+    it 'retreats once neither hidden nor invisible any more after a Vanish that went through' do
+      state = game_state_after_vanish(vanish_works: true)
+      $invisible = false
+      $hidden = false
+
+      run_stow_step(state)
+
+      expect(DRC).to have_received(:retreat)
+    end
+
+    it 'retreats after a Vanish that failed (activate_khri? false), even while hidden' do
+      state = game_state_after_vanish(vanish_works: false)
+      $hidden = true
+
+      run_stow_step(state)
+
+      expect(DRC).to have_received(:retreat)
+    end
+
+    it 'retreats while hidden when no safety Vanish happened (a hidden hunter at the normal end of a hunt)' do
+      state = game_state
+      $hidden = true
+
+      run_stow_step(state)
+
+      expect(DRC).to have_received(:retreat)
+    end
+  end
+
+  # The same rule for SafetyProcess's own danger retreats: in_danger? (health
+  # below 75) and keep_away (a creature closed to melee or pole range, while
+  # retreating) send no retreat while the thief is still unseen after Vanish.
+  describe "SafetyProcess's danger retreats after a safety Vanish" do
+    before(:each) do
+      DRStats.guild = 'Thief'
+      DRSpells._set_known_spells({ 'Vanish' => true })
+      allow(DRC).to receive(:retreat)
+    end
+
+    # A real SafetyProcess, danger retreats included, for a Thief at
+    # safety_escape_health_threshold 90 whose Khri Vanish goes through when
+    # `vanish_works` and then shows the character invisible.
+    def vanishing_safety(vanish_works:)
+      allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish') do
+        $invisible = vanish_works
+        vanish_works
+      end
+      safety_process(real_retreats: true, safety_escape_health_threshold: 90)
+    end
+
+    it 'sends no retreat on the tick of a Vanish at health 60 (< 75) that went through' do
+      DRStats.health = 60
+      state = game_state
+
+      vanishing_safety(vanish_works: true).execute(state)
+
+      expect(state.hidden_after_vanish?).to be(true)
+      expect(DRC).not_to have_received(:retreat)
+    end
+
+    it 'sends no retreat during the clean-up when a creature closes to melee range while still invisible after Vanish' do
+      DRStats.health = 60
+      state = game_state
+      safety = vanishing_safety(vanish_works: true)
+      safety.execute(state)
+      state.instance_variable_set(:@clean_up_step, 'clear_magic') # the emergency stop's clean-up
+      DRStats.health = 100
+      state.instance_variable_set(:@retreating, true)
+      Flags['ct-engaged'] = true
+
+      safety.execute(state)
+
+      expect(DRC).not_to have_received(:retreat)
+    end
+
+    it 'retreats once seen again after a Vanish that went through, health still 60' do
+      DRStats.health = 60
+      state = game_state
+      safety = vanishing_safety(vanish_works: true)
+      safety.execute(state)
+      state.instance_variable_set(:@clean_up_step, 'clear_magic') # the emergency stop's clean-up
+      $invisible = false
+
+      safety.execute(state)
+
+      expect(DRC).to have_received(:retreat).once
+    end
+
+    it 'retreats at health 60 on the tick of a Vanish that failed' do
+      DRStats.health = 60
+
+      vanishing_safety(vanish_works: false).execute(game_state)
+
+      expect(DRC).to have_received(:retreat)
+    end
+
+    it 'still recovers items, tends lodged items and parasites and dodges while still invisible after Vanish' do
+      DRStats.health = 60
+      state = game_state
+      safety = vanishing_safety(vanish_works: true)
+      safety.execute(state)
+      state.instance_variable_set(:@clean_up_step, 'clear_magic') # the emergency stop's clean-up
+
+      safety.execute(state)
+
+      expect(state.hidden_after_vanish?).to be(true)
+      expect(safety).to have_received(:check_item_recovery).with(state).twice
+      %i[tend_lodged tend_parasite active_mitigation].each { |name| expect(safety).to have_received(name).twice }
+    end
+  end
+
+  # A Vanish, stun or bleed escape that comes up during the last kill (the
+  # 'kill' step a bare stop or the concentration halt starts) ends the kill:
+  # the escape goes out and the clean-up moves straight on to 'clear_magic'.
+  describe 'an escape during the last kill' do
+    it 'Vanishes and ends the kill when a Thief falls to health 87 < 90 as a bare stop comes in' do
+      DRStats.guild = 'Thief'
+      DRSpells._set_known_spells({ 'Vanish' => true })
+      allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish').and_return(true)
+      safety = safety_process(safety_escape_health_threshold: 90)
+
+      events = run_combat(safety, game_state, second_attack_reply: lambda {
+        $COMBAT_TRAINER.stop
+        DRStats.health = 87
+      })
+
+      expect(after_reply(events)).to include([:echo, 'Health below 90. Activating Vanish and stopping hunt.'])
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+      expect(DRCA).to have_received(:activate_khri?).once
+    end
+
+    it 'ends the kill when stunned at health 70 < 80 with safety_exit_when_stunned during it' do
+      safety = safety_process(safety_exit_when_stunned: true)
+
+      events = run_combat(safety, game_state, second_attack_reply: lambda {
+        $COMBAT_TRAINER.stop
+        DRStats.health = 70
+        $stunned = true
+      })
+
+      expect(after_reply(events)).to include([:echo, 'Stunned with low health. Stopping hunt.'])
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+    end
+
+    it 'Vanishes, not the stun exit, when a Thief is stunned at health 70 < 90 with safety_exit_when_stunned during it: Vanish outranks the plain stops' do
+      DRStats.guild = 'Thief'
+      DRSpells._set_known_spells({ 'Vanish' => true })
+      allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish').and_return(true)
+      safety = safety_process(safety_exit_when_stunned: true, safety_escape_health_threshold: 90)
+      allow(safety).to receive(:pause) { $stunned = false } # the stun wears off before Vanish
+
+      events = run_combat(safety, game_state, second_attack_reply: lambda {
+        $COMBAT_TRAINER.stop
+        DRStats.health = 70
+        $stunned = true
+      })
+
+      expect(DRCA).to have_received(:activate_khri?).once
+      expect(after_reply(events)).to include([:echo, 'Stunned. Waiting for it to clear, then activating Vanish and stopping hunt.'])
+      expect(after_reply(events)).not_to include([:echo, 'Stunned with low health. Stopping hunt.'])
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+    end
+
+    it 'ends the kill when bleeding starts during it under the deprecated safety_exit_on_bleeding' do
+      safety = safety_process(stop_on_bleeding: false, safety_exit_on_bleeding: true)
+
+      events = run_combat(safety, game_state(stop_on_bleeding: false), second_attack_reply: lambda {
+        $COMBAT_TRAINER.stop
+        $bleeding = true
+      })
+
+      expect(after_reply(events)).to include([:echo, 'Bleeding. Stopping hunt.'])
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+    end
+
+    it 'keeps the kill when concentration falls below the minimum during it: a halt, not an escape' do
+      safety = safety_process(safety_concentration_minimum: 50)
+
+      events = run_combat(safety, game_state, second_attack_reply: lambda {
+        $COMBAT_TRAINER.stop
+        DRStats.concentration = 10
+      })
+
+      expect(after_reply(events).map(&:first)).not_to include(:echo)
+      expect(attacks_after_reply(events)).to eq(%w[kill kill])
     end
   end
 end
