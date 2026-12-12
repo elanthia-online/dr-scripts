@@ -1736,6 +1736,232 @@ RSpec.describe LootProcess do
     end
   end
 
+  # After a tie, 'adjust my bundle' was resent until the game said "so that you
+  # can more easily". A DRC.bput timeout ('') or any other reply resent it
+  # forever inside the loot step, so the hunt hung there. The tie and
+  # adjust lived twice, in #execute and #check_skinning; every case
+  # here runs through both callers.
+  describe 'tying and adjusting the bundle' do
+    # The success line, the only adjust reply seen in the logs.
+    let(:adjusted) { 'You adjust your lumpy bundle so that you can more easily and more quickly fit in additional skins.' }
+    let(:sent) { [] }
+    let(:messages) { [] }
+    let(:lowered) { [] }
+
+    # Answers like DRC.bput: the part of the line the first matching pattern
+    # matched, or '' when nothing matches or nothing came. The real bput
+    # returns '' only after its 15 s timeout, reading on past unmatched lines;
+    # this double returns it at once.
+    def bput_answer(line, patterns)
+      return '' unless line
+
+      patterns.each do |pattern|
+        match = line.match(pattern.is_a?(Regexp) ? pattern : /#{pattern}/i)
+        return match[0] if match
+      end
+      ''
+    end
+
+    # Plays the bundle commands: two tie replies, then each adjust reply in
+    # turn (nil = no reply). Raises past 10 adjusts so an endless loop fails
+    # the example instead of hanging the suite. DRCI.lower_item? returns each
+    # of lower_results in turn (true once they run out); like the real one, a
+    # true return empties the left hand and a false one leaves it full.
+    def play_bundle(lp, adjust_replies, tie_replies: ['TIE the bundle again', 'you tie the bundle'], lower_results: [])
+      adjusts = 0
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        case command
+        when 'tie my bundle' then bput_answer(tie_replies.shift, patterns)
+        when 'adjust my bundle'
+          adjusts += 1
+          raise "runaway: 'adjust my bundle' sent #{adjusts} times" if adjusts > 10
+
+          bput_answer(adjust_replies[adjusts - 1], patterns)
+        when 'tap my bundle' then bput_answer('You tap a lumpy bundle that you are wearing.', patterns)
+        when /\Askin / then bput_answer('The rat has already been skinned.', patterns)
+        else ''
+        end
+      end
+      allow(lp).to receive(:fput) { |command| sent << command }
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(DRCI).to receive(:lower_item?) do |item|
+        lowered << item
+        result = lower_results.empty? ? true : lower_results.shift
+        $left_hand = nil if result
+        result
+      end
+      allow(DRCI).to receive(:get_item?).and_return(true)
+    end
+
+    def tie_bundle_through(via, lp, game_state)
+      if via == '#execute'
+        Flags['ct-successful-skin'] = true
+        allow(lp).to receive(:dispose_body)
+        allow(lp).to receive(:stow_lootables)
+        lp.execute(game_state)
+      else
+        allow(lp).to receive(:corpse_present?).and_return(true)
+        lp.check_skinning('rat', game_state, double('corpse', id: 42))
+      end
+    end
+
+    def bundle_commands = sent.grep(/\A(?:(?:tie|adjust) my bundle|lift|bundle)\z/)
+
+    %w[#execute #check_skinning].each do |via|
+      context "through #{via}" do
+        let(:lp) { build_loot(tie_bundle: true, skinned_corpse_ids: []) }
+        let(:game_state) { gs_double(need_bundle: true) }
+
+        it 'adjusts once and says nothing when the game adjusts the bundle' do
+          $right_hand = 'bastard sword'
+          $left_hand = nil
+          play_bundle(lp, [adjusted])
+
+          tie_bundle_through(via, lp, game_state)
+
+          expect(sent.count('adjust my bundle')).to eq(1)
+          expect(messages).to be_empty
+          expect(game_state).to have_received(:need_bundle=).with(false)
+        end
+
+        it 'stops after 3 adjusts with one message when the game never answers' do
+          $right_hand = 'bastard sword'
+          $left_hand = nil
+          play_bundle(lp, [nil, nil, nil])
+
+          tie_bundle_through(via, lp, game_state)
+
+          expect(sent.count('adjust my bundle')).to eq(3)
+          expect(messages.size).to eq(1)
+          expect(messages.first).to start_with("*** combat-trainer: 'adjust my bundle' did not adjust the bundle after 3 tries")
+          expect(messages.first).to include('(no recognised reply: it timed out or the game said something unknown')
+          expect(game_state).to have_received(:need_bundle=).with(false)
+        end
+
+        # DRC.bput reads on past a line none of its patterns match and returns
+        # '' when its 15 s timeout runs out, printing the unmatched lines in
+        # its no-match dump, so the message must not claim silence.
+        it 'does not claim the game was silent when it answered with an unknown line' do
+          $right_hand = 'bastard sword'
+          $left_hand = nil
+          # Not seen in logs: stands for any line the adjust patterns do not match.
+          play_bundle(lp, Array.new(3, 'Your bundle is already as loose as it will get.'))
+
+          tie_bundle_through(via, lp, game_state)
+
+          expect(sent.count('adjust my bundle')).to eq(3)
+          expect(messages).to eq(["*** combat-trainer: 'adjust my bundle' did not adjust the bundle after 3 tries " \
+                                  '(no recognised reply: it timed out or the game said something unknown; ' \
+                                  'see the DRC no-match lines above); carrying on with it as tied.'])
+        end
+
+        it 'stops after 3 adjusts and quotes the reply when the game says something else' do
+          $right_hand = 'bastard sword'
+          $left_hand = nil
+          # Not seen in logs: stands for any reply other than the success line.
+          play_bundle(lp, Array.new(3, 'You adjust your lumpy bundle.'))
+
+          tie_bundle_through(via, lp, game_state)
+
+          expect(sent.count('adjust my bundle')).to eq(3)
+          expect(messages).to eq(["*** combat-trainer: 'adjust my bundle' did not adjust the bundle after 3 tries " \
+                                  "(last reply: \"You adjust your lumpy bundle.\"); carrying on with it as tied."])
+        end
+
+        it 'stops after 3 adjusts when the game wants a free hand but one hand is already free' do
+          $right_hand = 'bastard sword'
+          $left_hand = nil
+          play_bundle(lp, Array.new(3, "You'll need a free hand for that."))
+
+          tie_bundle_through(via, lp, game_state)
+
+          expect(sent.count('adjust my bundle')).to eq(3)
+          expect(messages.size).to eq(1)
+          expect(lowered).to be_empty
+        end
+
+        it 'adjusts on the last allowed try without a message' do
+          $right_hand = 'bastard sword'
+          $left_hand = nil
+          play_bundle(lp, [nil, nil, adjusted])
+
+          tie_bundle_through(via, lp, game_state)
+
+          expect(sent.count('adjust my bundle')).to eq(3)
+          expect(messages).to be_empty
+        end
+
+        it 'does not adjust and keeps needing a bundle when the game refuses the tie' do
+          $right_hand = 'bastard sword'
+          $left_hand = nil
+          play_bundle(lp, [adjusted], tie_replies: ['TIE the bundle again', "You don't seem to be able to do that right now."])
+
+          tie_bundle_through(via, lp, game_state)
+
+          expect(sent.count('adjust my bundle')).to eq(0)
+          expect(game_state).not_to have_received(:need_bundle=)
+        end
+
+        it 'lowers the left hand for the tie, adjusts with it free, then picks it back up' do
+          $right_hand = 'bastard sword'
+          $left_hand = 'javelin'
+          play_bundle(lp, [adjusted])
+
+          tie_bundle_through(via, lp, game_state)
+
+          expect(bundle_commands).to eq(['tie my bundle', 'tie my bundle', 'adjust my bundle'])
+          expect(lowered).to eq(%w[javelin])
+          expect(messages).to be_empty
+          expect(DRCI).to have_received(:get_item?).with('javelin')
+        end
+
+        it 'lowers the left hand, adjusts, then lifts it and bundles when the tie lower failed and the game wants a free hand' do
+          $right_hand = 'bastard sword'
+          $left_hand = 'javelin'
+          play_bundle(lp, ["You'll need a free hand for that.", adjusted], lower_results: [false, true])
+
+          tie_bundle_through(via, lp, game_state)
+
+          expect(bundle_commands).to eq(['tie my bundle', 'tie my bundle', 'adjust my bundle', 'adjust my bundle', 'lift', 'bundle'])
+          expect(lowered).to eq(%w[javelin javelin])
+          expect(messages).to be_empty
+          expect(DRCI).to have_received(:get_item?).with('javelin')
+        end
+
+        # The parent lowered after any reply that did not adjust, not only the
+        # free-hand line; a timeout with both hands full lowers too.
+        it 'lowers the left hand after a timed-out adjust with both hands full, then lifts it and bundles' do
+          $right_hand = 'bastard sword'
+          $left_hand = 'javelin'
+          play_bundle(lp, [nil, adjusted], lower_results: [false, true])
+
+          tie_bundle_through(via, lp, game_state)
+
+          expect(bundle_commands).to eq(['tie my bundle', 'tie my bundle', 'adjust my bundle', 'adjust my bundle', 'lift', 'bundle'])
+          expect(lowered).to eq(%w[javelin javelin])
+          expect(messages).to be_empty
+          expect(DRCI).to have_received(:get_item?).with('javelin')
+        end
+
+        it 'lowers once, still lifts and bundles, and quotes the free-hand reply when both hands stay full' do
+          $right_hand = 'bastard sword'
+          $left_hand = 'javelin'
+          play_bundle(lp, Array.new(3, "You'll need a free hand for that."), lower_results: [false, false])
+
+          tie_bundle_through(via, lp, game_state)
+
+          expect(bundle_commands).to eq(['tie my bundle', 'tie my bundle', 'adjust my bundle', 'adjust my bundle', 'adjust my bundle', 'lift', 'bundle'])
+          expect(lowered).to eq(%w[javelin javelin])
+          expect(messages).to eq(["*** combat-trainer: 'adjust my bundle' did not adjust the bundle after 3 tries " \
+                                  "(last reply: \"You'll need a free hand for that\"); carrying on with it as tied."])
+          expect(DRCI).to have_received(:get_item?).with('javelin')
+          expect(game_state).to have_received(:need_bundle=).with(false)
+        end
+      end
+    end
+  end
+
   # @necro_heal gates check_necro_heal and the consume ritual's prepare_consume.
   # It needs thanatology heal plus a healing spell under necromancer_healing,
   # keyed by the spell's name in base-spells.yaml: 'Consume Flesh' or 'Devour'.
