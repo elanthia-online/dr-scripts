@@ -238,7 +238,8 @@ RSpec.describe Repair do
       'Langenfirth'   => /^(lang(enfirth)?)$/i,
       "Mer'Kresh"     => /^(mer'?kresh)$/i,
       'Hibarnhvidar'  => /^(hib(arnhvidar)?)$/i,
-      'Fang Cove'     => /^(fang( cove)?)$/i
+      'Fang Cove'     => /^(fang( cove)?)$/i,
+      'Throne City'   => /^(throne( city)?)$/i
     }
   end
 
@@ -365,8 +366,9 @@ RSpec.describe Repair do
     end
 
     # Lich passes a quoted "iron bracer" as one word. Unquoted in the hint, it
-    # would come back as two words, each looked up (and TAPped) on its own.
+    # would come back as two words, each looked up on its own.
     it 'quotes an item of more than one word in the command it says to run' do
+      settings.outfitting_tools = ['iron bracer']
       carried << 'iron bracer'
       allow(DRCT).to receive(:walk_to) do |room|
         step("walk to #{room}")
@@ -783,6 +785,48 @@ RSpec.describe Repair do
                             ])
       end
 
+      # base.yaml's default tome_settings lists repair as a passive script,
+      # so tome may get its tome out with a free hand during a run. self_repair
+      # needs both hands for the tool and the brush or oil: tome waits.
+      context 'while tome is running' do
+        before do
+          $running_scripts << 'tome'
+          allow_any_instance_of(Repair).to receive(:pause_script) { |_repair, name| step("pause #{name}") }
+          allow_any_instance_of(Repair).to receive(:unpause_script) { |_repair, name| step("unpause #{name}") }
+        end
+
+        after { $running_scripts.delete('tome') }
+
+        it 'pauses tome before it takes anything in hand, and unpauses it at the end' do
+          expect { run_repair('forging self_repair') }.not_to raise_error
+          expect(steps.first).to eq('pause tome')
+          expect(steps.last).to eq('unpause tome')
+        end
+
+        it 'unpauses tome when the run stops partway' do
+          game['rub my hammer with my wire brush'] = ['You cannot do that while engaged!']
+
+          expect { run_repair('forging self_repair') }.to raise_error(SystemExit)
+          expect(steps).to include('pause tome')
+          expect(steps.last).to eq('unpause tome')
+        end
+
+        it 'leaves tome studying through a run at the repairer' do
+          carried << 'mortar'
+
+          expect { run_repair('mortar') }.not_to raise_error
+          expect(steps).not_to include('pause tome')
+        end
+      end
+
+      it 'does not pause or unpause tome when tome is not running' do
+        allow_any_instance_of(Repair).to receive(:pause_script) { |_repair, name| step("pause #{name}") }
+        allow_any_instance_of(Repair).to receive(:unpause_script) { |_repair, name| step("unpause #{name}") }
+
+        run_repair('forging self_repair')
+        expect(steps.grep(/pause tome/)).to be_empty
+      end
+
       it 'does not remember a town for pick_up' do
         run_repair('forging self_repair')
         expect(UserVars.last_repair_town).to be_nil
@@ -1075,12 +1119,13 @@ RSpec.describe Repair do
       end
 
       it 'skips an item it cannot get, hands in the rest, and lists what was missing at the end' do
-        carried.push('lantern', 'mortar')
-        missing << 'lantern'
+        settings.forging_tools = ['tongs']
+        carried.push('tongs', 'mortar')
+        missing << 'tongs'
 
-        expect { run_repair('lantern mortar') }.not_to raise_error
+        expect { run_repair('tongs mortar') }.not_to raise_error
         expect(steps.grep(/^give my (?!ticket ).* to Catrox$/)).to eq(['give my mortar to Catrox'])
-        expect(messages).to eq(['Missing lantern, skipping', 'Missing listed gear item: lantern'])
+        expect(messages).to eq(['Missing tongs, skipping', 'Missing listed gear item: tongs'])
       end
 
       # Ledger D1: every item named is looked for (DRCI.exists?: the inventory,
@@ -1103,13 +1148,12 @@ RSpec.describe Repair do
                                 'None of the items named was found on you. Nothing to repair.'])
       end
 
-      # A word the settings do not name is looked for once, to tell an item
-      # from a word that names nothing; it is not TAPped again.
       it 'looks for each item only once' do
-        carried << 'lantern'
+        settings.forging_tools = ['tongs']
+        carried << 'tongs'
 
-        expect { run_repair('lantern') }.not_to raise_error
-        expect(DRCI).to have_received(:exists?).with('lantern').once
+        expect { run_repair('tongs') }.not_to raise_error
+        expect(DRCI).to have_received(:exists?).with('tongs').once
       end
 
       # Whether TAP finds a tool tied to a belt is not on file in any log, so
@@ -1425,9 +1469,10 @@ RSpec.describe Repair do
     end
   end
 
-  # Words that are not arguments: settings files, disciplines, items. A word
-  # that is none of these stops the run before it walks, banks or hands
-  # anything in; the only command sent is DRCI.exists?'s TAP (below).
+  # Words that are not arguments: settings files, disciplines, items the gear
+  # or tool settings name. A word that is none of these stops the run before
+  # anything is sent to the game, as a mistyped settings-file word always
+  # stopped crossing-repair.
   describe 'a word that names nothing' do
     include_context 'a ;repair run'
 
@@ -1435,23 +1480,31 @@ RSpec.describe Repair do
       expect { run_repair('lantern') }.to raise_error(SystemExit)
       expect(steps).to be_empty
       expect(messages).to eq(['Not a town or a settings file: lantern',
-                              'Nor a discipline, or an item your gear or tool settings name or TAP finds.',
+                              'Nor a discipline, or an item your gear or tool settings name.',
                               "To avoid ambiguity, please use the town's full name: https://elanthipedia.play.net/Category:Cities"])
     end
 
-    # lich-5's DRCI.exists? looks in the inventory and then sends
-    # `tap my <word>`: such a word reaches the game before the run stops.
-    # The shared default-use examples cannot see that (exists? is not a step).
-    it 'asks DRCI.exists? (TAP) about a word the settings do not name before it stops' do
+    # lich-5's DRCI.exists? would send `tap my <word>`: a mistyped
+    # settings-file word ('Crossing tsak') must not reach the game, and must
+    # not hand in something the character carries under that name.
+    it 'sends nothing to the game (no TAP) about a word the settings do not name' do
       expect { run_repair('lantern') }.to raise_error(SystemExit)
-      expect(DRCI).to have_received(:exists?).with('lantern')
+      expect(DRCI).not_to have_received(:exists?)
     end
 
-    it 'takes a word TAP finds as an item' do
+    it 'stops even when the character carries something by that name' do
+      carried << 'lantern'
+
+      expect { run_repair('lantern') }.to raise_error(SystemExit)
+      expect(steps).to be_empty
+    end
+
+    it 'takes an item a *_tools setting names' do
+      settings.forging_tools = ['lantern']
       carried << 'lantern'
 
       expect { run_repair('lantern') }.not_to raise_error
-      expect(steps).to include('get lantern', 'give my lantern to Catrox')
+      expect(steps).to include('give my lantern to Catrox')
     end
 
     # Ledger X2: script_summary was an argument nothing read.
@@ -1471,7 +1524,8 @@ RSpec.describe Repair do
         # Hara'jaal is a base-town.yaml key that lich-5's town map does not list.
         catrox = { 'id' => 19_093, 'name' => 'Catrox' }
         $test_data = OpenStruct.new(town: { 'Crossing' => { 'metal_repair' => catrox }, 'Shard' => { 'metal_repair' => catrox },
-                                            'Therenborough' => { 'metal_repair' => catrox }, "Hara'jaal" => {}, 'Knife Clan' => {} })
+                                            'Therenborough' => { 'metal_repair' => catrox }, "Hara'jaal" => {}, 'Knife Clan' => {},
+                                            'Throne City' => {} })
         repair.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crossing'))
       end
 
@@ -1546,6 +1600,23 @@ RSpec.describe Repair do
         repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'Crosing', hometown: 'Shard'))
         expect(repair.resolve_town(nil)).to eq('Shard')
         expect(repair.instance_variable_get(:@town_setting_problem).first).to eq('repair_town Crosing is not a town; repairing in your hometown instead, as before.')
+      end
+
+      # A town only base-town.yaml knows (Knife Clan) was never recognised by
+      # crossing-repair, so the run repaired in the hometown; it still does.
+      it 'repairs in the hometown, saying so, when a town only base-town.yaml knows has no repairer' do
+        repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'Knife Clan', hometown: 'Shard'))
+        expect(repair.resolve_town(nil)).to eq('Shard')
+        expect(repair.instance_variable_get(:@town_setting_problem).first)
+          .to eq('repair_town Knife Clan names Knife Clan, which has no repairer in base-town.yaml; repairing in your hometown instead, as before.')
+      end
+
+      # A town lich-5 knows (Throne City) was used even with no repairer, and
+      # the run stopped at "No repairers found"; it still is, so that stop stays.
+      it 'uses a town lich-5 knows even when it has no repairer, as before' do
+        repair.instance_variable_set(:@settings, OpenStruct.new(force_repair_town: 'Throne City', hometown: 'Shard'))
+        expect(repair.resolve_town(nil)).to eq('Throne City')
+        expect(repair.instance_variable_get(:@town_setting_problem)).to be_nil
       end
 
       # The last drop_off town is read first by pick_up, so a value that is not

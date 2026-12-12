@@ -23,15 +23,16 @@
   ;repair forging                   # the tools in forging_tools now, whatever repair_timer says;
                                     # any discipline: forging tinkering carving shaping outfitting
                                     # alchemy enchanting engineering
-  ;repair shield "iron bracer"      # the items named, now, whatever repair_timer says; quote a
-                                    # name holding a space
+  ;repair shield "iron bracer"      # the items named (gear or tool settings), now, whatever
+                                    # repair_timer says; quote a name holding a space
   ;repair drop_off                  # hand the whole gear in (held to repair_timer like a plain
                                     # run) and keep the tickets; remembers the town
   ;repair forging drop_off shard    # hand the forging tools in at Shard and keep the tickets
   ;repair pick_up                   # collect the tickets of the last drop_off, in its town
   ;repair shard pick_up             # collect your tickets from every repairer in Shard
   ;repair self_repair               # wire brush and oil on the whole gear where you stand (held to
-                                    # repair_timer); LOTS of roundtime, even with techs
+                                    # repair_timer); LOTS of roundtime, even with techs; a running
+                                    # tome is paused while it works (both hands are busy)
   ;repair forging self_repair       # the same on your forging tools, now
   ;repair reset_town                # forget the town of the last drop_off, and end
 
@@ -41,8 +42,9 @@
   with force_repair to repair anyway.
 
   Any other word is, in this order: a settings file (<Character>-<word>.yaml), a discipline, or an
-  item. Every item named is looked for (inventory, then TAP) before the run banks or walks: one not
-  found is skipped, and a word that is none of these stops the run. An item got where TAP may not
+  item your gear or tool settings name (gear, *_tools, *_belt). A word that is none of these stops
+  the run before anything is sent to the game. Every item named is looked for (inventory, then
+  TAP) before the run banks or walks, and one not found is skipped. An item got where TAP may not
   see it (a belt tool, gear with tie_to or transforms_to, anything in an eddy portal) is checked
   when it is got instead. pick_up does not look: the items are at the repairer. Items and tools
   repaired with Proper Forging Tool Care in the last 7000 seconds (UserVars.immune_list) are left
@@ -192,9 +194,10 @@ class Repair
     end
 
     # Stops, before the run banks, walks or hands anything in, when a word is
-    # none of: a settings file, a discipline, an item the gear or tool settings
-    # name, or an item DRCI.exists? finds (the only command sent before the stop
-    # is its `tap my <word>`).
+    # none of: a settings file, a discipline, or an item the gear or tool
+    # settings name. Nothing is sent to the game first, so a mistyped
+    # settings-file word stops as it always did in crossing-repair, and can't
+    # hand in something the character carries under that name.
     #
     # @param words [Array<String>] the words that name no settings file
     # @return [void]
@@ -204,26 +207,24 @@ class Repair
       return if unknown.empty?
 
       exit_with("Not a town or a settings file: #{unknown.join(', ')}",
-                'Nor a discipline, or an item your gear or tool settings name or TAP finds.',
+                'Nor a discipline, or an item your gear or tool settings name.',
                 FULL_TOWN_NAME_HINT)
     end
 
-    # Whether a word names an item: gear, a belt or toolset entry (either way
-    # round, as smart_get_gear matches them), or something TAP finds on the
-    # character.
+    # Whether a word names an item the settings know: gear, or a belt or
+    # toolset entry (either way round, as smart_get_gear matches them). Only
+    # such items can be named on the command line; nothing is asked of the
+    # game here.
     #
     # @param word [String]
     # @return [Boolean]
     def known_item?(word)
-      return true if gear_named(word)
-      return true if belt_names?(word) || toolset_names?(word)
-
-      found?(word)
+      !gear_named(word).nil? || belt_names?(word) || toolset_names?(word)
     end
 
     # Whether lich-5's DRCI.exists? finds the item: in the inventory, else with
-    # `tap my <item>`. Asked once per name, so a word looked up to tell an item
-    # from a word that names nothing is not TAPped again.
+    # `tap my <item>`. Asked once per name, so an item the settings name and the
+    # command line repeats is not TAPped twice.
     #
     # @param item [String]
     # @return [Boolean]
@@ -605,10 +606,13 @@ class Repair
       DRC.get_town_name(text) || town_data.to_h.keys.map(&:to_s).find { |name| name.casecmp?(text) }
     end
 
-    # The repair town a town setting names, or nil when it names no town or a town
-    # with no repairer. Such a setting is not used, and the run repairs in the
-    # hometown; the run says so (@town_setting_problem, printed once the run is
-    # going to repair).
+    # The repair town a town setting names, or nil when it names no town, or a
+    # town only base-town.yaml knows that has no repairer (Chyolvea, Knife
+    # Clan). Such a setting is not used, and the run repairs in the hometown, as
+    # crossing-repair always did; the run says so (@town_setting_problem,
+    # printed once the run is going to repair). A town DRC.get_town_name knows is
+    # used even with no repairer (Throne City), as before, and the run stops at
+    # #no_repairer before any bank trip.
     #
     # @param name [String] the setting, e.g. 'force_repair_town'
     # @param value [String] its value
@@ -618,7 +622,7 @@ class Repair
       problem =
         if town.nil?
           "#{name} #{value} is not a town"
-        elsif !repairer_in?(town)
+        elsif !DRC.get_town_name(value.to_s.strip) && !repairer_in?(town)
           "#{name} #{value} names #{town}, which has no repairer in base-town.yaml"
         end
       return town unless problem
@@ -1543,6 +1547,12 @@ class Repair
     # gives up on it.
     SELF_REPAIR_MAX_PASSES = 20
 
+    # tome studies while a script on its passive_scripts list runs (base.yaml
+    # lists repair), getting the tome out with a free hand and holding it.
+    # self_repair needs both hands for the item and the brush or oil, so tome
+    # is paused while self_repair works and unpaused after.
+    TOME_SCRIPT = 'tome'
+
     # The two consumables, used in this order on each pass: the wire brush.
     WIRE_BRUSH = 'wire brush'
 
@@ -1601,15 +1611,42 @@ class Repair
         return
       end
 
-      @equipment_manager.empty_hands
-      verify_funds(gear)
-      gear.each do |gear_item|
-        next unless get_item?(gear_item)
+      pause_tome
+      begin
+        @equipment_manager.empty_hands
+        verify_funds(gear)
+        gear.each do |gear_item|
+          next unless get_item?(gear_item)
 
-        self_repair(gear_item)
+          self_repair(gear_item)
+        end
+        report_missing
+        finish_run
+      ensure
+        resume_tome
       end
-      report_missing
-      finish_run
+    end
+
+    # Pauses tome while self_repair has its hands full (TOME_SCRIPT). Nothing
+    # happens when tome is not running.
+    #
+    # @return [void]
+    def pause_tome
+      return unless Script.running?(TOME_SCRIPT)
+
+      pause_script(TOME_SCRIPT)
+      @paused_tome = true
+    end
+
+    # Unpauses tome if pause_tome paused it. A tome paused by hand before the
+    # run is unpaused too: Lich keeps no record of who paused it.
+    #
+    # @return [void]
+    def resume_tome
+      return unless @paused_tome
+
+      unpause_script(TOME_SCRIPT)
+      @paused_tome = false
     end
 
     # Repairs one item with a wire brush and oil until the game says it is not
