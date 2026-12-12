@@ -4037,6 +4037,7 @@ class TrainerProcess
     echo("  @forage_item: #{@forage_item}") if $debug_mode_ct
 
     @analyze_retry_count = settings.combat_analyze_retry_count
+    @analyze_nothing_to_face_warned = false
     echo("  @analyze_retry_count: #{@analyze_retry_count}") if $debug_mode_ct
 
     @combat_teaching_skill = settings.combat_teaching_skill
@@ -4431,29 +4432,70 @@ class TrainerProcess
              'dumping some dirt', 'What were you referring')
   end
 
-  def analyze(game_state, fail_count)
+  # Trains Tactics with ANALYZE, retrying a failed analyze up to combat_analyze_retry_count
+  # times within this one call (one tick).
+  #
+  # A failed analyze is "You fail to find any holes", or "Analyze what?" (no target faced),
+  # which tries FACE NEXT first (engaging when there is nothing else to face). Both kinds
+  # count against the same limit, so hidden creatures that answer "Analyze what?" and then
+  # "Face what?" no longer loop until the reply changes, holding SafetyProcess and a stop
+  # request back. The first FACE NEXT in a call that turns to a new target is progress, not
+  # a failed try, so that target is analyzed even with a limit of 0; any later turn in the
+  # same call counts, even after a weakness or "no holes" in between, so turning cannot loop
+  # either. A revealed weakness or opening is the analyze combo: it continues with the same
+  # count until the game reports the massive opening.
+  #
+  # Giving up after "no holes" is routine and silent. Giving up on "Analyze what?" (nothing
+  # to face, or every turn landed on something that cannot be analyzed) says so once per run
+  # (DRC.message), since Tactics then waits until a creature shows itself.
+  #
+  # @param game_state [GameState] the shared combat state (can_engage?, engage)
+  # @param fail_count [Integer] failed analyzes so far in this call; callers pass 0
+  # @param turned [Boolean] whether FACE NEXT already turned to a new target in this call;
+  #   callers leave the default
+  # @return [void]
+  # @note Sends game commands (analyze, face next, engage) and waits for roundtime.
+  def analyze(game_state, fail_count, turned: false)
     return unless game_state.can_engage?
-    return if fail_count > @analyze_retry_count
+    if fail_count > @analyze_retry_count
+      echo("analyze: no target or no holes after #{fail_count} tries, trying again next time") if $debug_mode_ct
+      return
+    end
     return if DRSkill.getxp('Tactics') >= @combat_training_abilities_target
 
     case DRC.bput('analyze', 'roundtime', 'Analyze what', 'Your analysis reveals a massive opening', /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/, 'You fail to find any holes', 'There is nothing else', 'Face what', 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack', 'Bumbling, you slip') # unless
     when 'Analyze what'
-      case DRC.bput('face next', 'There is nothing else', 'You turn', 'What are you trying', 'Face what')
-      when 'There is nothing else', 'What are you trying'
-        game_state.engage
-      end
-      analyze(game_state, fail_count)
+      face_reply = DRC.bput('face next', 'There is nothing else', 'You turn', 'What are you trying', 'Face what')
+      game_state.engage if ['There is nothing else', 'What are you trying'].include?(face_reply)
+      new_target = face_reply == 'You turn'
+      next_count = new_target && !turned ? fail_count : fail_count + 1
+      warn_nothing_to_analyze(next_count) if next_count > @analyze_retry_count
+      analyze(game_state, next_count, turned: turned || new_target)
     when 'You must be closer'
       game_state.engage
     when 'Your analysis reveals a massive opening'
       waitrt?
       return
     when 'You fail to find any holes'
-      analyze(game_state, fail_count + 1)
+      analyze(game_state, fail_count + 1, turned: turned)
     when /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/
-      analyze(game_state, fail_count)
+      analyze(game_state, fail_count, turned: turned)
     end
     waitrt?
+  end
+
+  # Tells the player, once per run, that #analyze gave up on "Analyze what?" because it found
+  # no target it could analyze (nothing to face, usually hidden creatures, or every FACE NEXT
+  # turned to something that still answered "Analyze what?"), so a hunt with no Tactics shows
+  # a reason.
+  #
+  # @param tries [Integer] how many tries the failed call made, for the message
+  # @return [void]
+  def warn_nothing_to_analyze(tries)
+    return if @analyze_nothing_to_face_warned
+
+    @analyze_nothing_to_face_warned = true
+    DRC.message("*** combat-trainer: analyze: found no target it could analyze after #{tries} tries (hidden creatures?); Tactics waits until one shows. This shows once per run.")
   end
 
   def appraise(game_state, modifier)
@@ -4610,8 +4652,15 @@ class TrainerProcess
 end
 
 class AttackProcess
+  # How many times #aim and #shoot_aimed retry, a second apart, on a reply that says
+  # to try again (e.g. "you don't feel like fighting right now") before they give up
+  # for this tick, so SafetyProcess and a stop request get their turn.
+  AIMED_RETRY_LIMIT = 3
+
   def initialize(settings)
     echo('New AttackProcess') if $debug_mode_ct
+
+    @aimed_give_up_warned = false
 
     @fatigue_regen_action = settings.fatigue_regen_action
     echo("  @fatigue_regen_action: #{@fatigue_regen_action}") if $debug_mode_ct
@@ -4839,7 +4888,21 @@ class AttackProcess
     game_state.action_taken
   end
 
-  def shoot_aimed(command, game_state)
+  # Fires the aimed ranged weapon with +command+ and stows the ammo that was shot.
+  #
+  # A refused snipe or poach falls back to a plain shoot; a weapon in the wrong hand is
+  # swapped right and fired again; "you don't feel like fighting" waits a second and fires
+  # again. These retries share one budget of +retries_left+: once it is spent the method
+  # gives up for this tick with a message (the caller then marks the weapon unloaded, and
+  # clears the aim queue after a normal shot), instead of retrying until the reply changes
+  # while SafetyProcess and a stop request wait.
+  #
+  # @param command [String] the fire verb: 'shoot', or the stealth aimed action (snipe/poach)
+  # @param game_state [GameState] the shared combat state (action_taken, dual_load?)
+  # @param retries_left [Integer] retries still allowed in this call; callers leave the default
+  # @return [void]
+  # @note Sends game commands, waits for roundtime and pauses 1 s per wait-and-retry.
+  def shoot_aimed(command, game_state, retries_left = AIMED_RETRY_LIMIT)
     echo("Time now: #{Time.now}") if $debug_mode_ct
     echo("@firing_timer: #{@firing_timer}") if $debug_mode_ct
     echo("@firing_delay: #{@firing_delay}") if $debug_mode_ct
@@ -4855,16 +4918,18 @@ class AttackProcess
 
     case result
     when /How can you (poach|snipe)/i
-      shoot_aimed('shoot', game_state)
+      shoot_aimed('shoot', game_state, retries_left - 1) if aimed_retry_allowed?('shoot', retries_left, result)
     when /That weapon must be in your right hand to fire|But you don't have a ranged weapon in your hand to fire with/i
       # Explicitly say 'swap right' because if you're holding a swappable weapon (e.g. riste)
       # then just 'swap' will try to switch the weapon mode, not move it to other hand.
-      if fput('swap right') =~ /You (swap|move)/i
-        shoot_aimed(command, game_state)
+      if aimed_retry_allowed?('shoot', retries_left, result) && fput('swap right') =~ /You (swap|move)/i
+        shoot_aimed(command, game_state, retries_left - 1)
       end
     when /you don't feel like fighting right now/i
-      pause 1
-      shoot_aimed(command, game_state)
+      if aimed_retry_allowed?('shoot', retries_left, result)
+        pause 1
+        shoot_aimed(command, game_state, retries_left - 1)
+      end
     when /with no effect and falls (to the ground|to your feet)/i
       # If you fired without Bless at an incorporeal undead then it'll have no effect.
       # However, that's still considered an action taken, just you missed.
@@ -5122,7 +5187,40 @@ class AttackProcess
     echo("Check after test - @firing_timer: #{@firing_timer}") if $debug_mode_ct
   end
 
-  def aim(game_state)
+  # Whether #aim or #shoot_aimed may retry once more within this tick. When the budget is
+  # spent it says so (with the game's last reply) so a player can see why the shot waited,
+  # but only once until an aim succeeds, so a long status (Calm, "can't move") does not
+  # repeat the message every tick.
+  #
+  # @param verb [String] the command being retried ('aim' or 'shoot'), for the message
+  # @param retries_left [Integer] retries still allowed in the caller's call chain
+  # @param reply [String] the game reply that asked for the retry
+  # @return [Boolean] true when a retry is allowed; false when spent (message printed the
+  #   first time since the last successful aim)
+  def aimed_retry_allowed?(verb, retries_left, reply)
+    return true if retries_left.positive?
+
+    unless @aimed_give_up_warned
+      @aimed_give_up_warned = true
+      DRC.message("*** combat-trainer: Could not #{verb} after #{AIMED_RETRY_LIMIT + 1} tries (last reply: #{reply}); trying again each round without repeating this until an aim works.")
+    end
+    false
+  end
+
+  # Aims the loaded ranged weapon (AIM) and records the outcome on +game_state+ and the
+  # firing timer.
+  #
+  # A wait-and-retry reply ("you don't feel like fighting", "don't seem to be able to
+  # move") waits a second and aims again, at most +retries_left+ more times. Once they are
+  # spent it gives up for this tick with a message and marks the weapon not loaded, as an
+  # unrecognised reply does, so the next tick reloads ("already loaded" counts as loaded)
+  # and aims again after SafetyProcess and a stop request have had their turn.
+  #
+  # @param game_state [GameState] the shared combat state (loaded=, clear_aim_queue)
+  # @param retries_left [Integer] retries still allowed in this call; callers leave the default
+  # @return [void]
+  # @note Sends AIM and pauses 1 s per retry.
+  def aim(game_state, retries_left = AIMED_RETRY_LIMIT)
     aim_success_messages = [
       /You are already/,
       /You begin to target/,
@@ -5146,9 +5244,11 @@ class AttackProcess
       /You don't seem to be able to move to do that/
     ]
 
-    case DRC.bput("aim", *aim_success_messages, *unloaded_messages, *no_enemy_messages, *wait_and_retry_messages)
+    result = DRC.bput("aim", *aim_success_messages, *unloaded_messages, *no_enemy_messages, *wait_and_retry_messages)
+    case result
     when *aim_success_messages
       game_state.loaded = true
+      @aimed_give_up_warned = false
       check_firing_time
     when *unloaded_messages
       game_state.loaded = false
@@ -5156,8 +5256,13 @@ class AttackProcess
     when *no_enemy_messages
       game_state.clear_aim_queue
     when *wait_and_retry_messages
-      pause 1
-      aim(game_state)
+      if aimed_retry_allowed?('aim', retries_left, result)
+        pause 1
+        aim(game_state, retries_left - 1)
+      else
+        game_state.loaded = false
+        @firing_check = 0
+      end
     else
       game_state.loaded = false
       @firing_check = 0

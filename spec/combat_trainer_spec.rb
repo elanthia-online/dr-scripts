@@ -10998,3 +10998,307 @@ RSpec.describe TrainerProcess, '#observe' do
     expect(DRCMM).to have_received(:store_telescope?).with('telescope', {})
   end
 end
+
+# analyze, aim and shoot_aimed used to retry by recursion with no cap, all
+# inside one tick, so SafetyProcess and a stop request waited until the game reply
+# changed. Each example feeds a reply that never changes; the bput stub raises once
+# 40 commands go out, so an uncapped retry fails fast instead of hanging the suite.
+RSpec.describe 'Retry caps inside one tick' do
+  before(:each) { ct_setup }
+
+  # Stubs DRC.bput with replies keyed by command (or :default). An Array gives the replies
+  # in order and then repeats its last one. Returns the list of commands sent.
+  def record_bput(replies)
+    sent = []
+    allow(DRC).to receive(:bput) do |command, *_patterns|
+      sent << command
+      raise "retry never stopped: #{sent.size} commands, last #{command.inspect}" if sent.size >= 40
+
+      reply = replies.fetch(command) { replies.fetch(:default) }
+      next reply unless reply.is_a?(Array)
+
+      reply.size > 1 ? reply.shift : reply.first
+    end
+    sent
+  end
+
+  describe TrainerProcess, '#analyze' do
+    def build_trainer(analyze_retry_count:)
+      trainer = TrainerProcess.allocate
+      trainer.instance_variable_set(:@analyze_retry_count, analyze_retry_count)
+      trainer.instance_variable_set(:@combat_training_abilities_target, 32)
+      allow(trainer).to receive(:waitrt?)
+      allow(DRSkill).to receive(:getxp).with('Tactics').and_return(0)
+      trainer
+    end
+
+    it 'stops after combat_analyze_retry_count retries when nothing can be faced (hidden creatures)' do
+      trainer = build_trainer(analyze_retry_count: 3)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      sent = record_bput('analyze' => 'Analyze what', 'face next' => 'Face what')
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(sent).to eq(['analyze', 'face next'] * 4)
+      expect(game_state).not_to have_received(:engage)
+    end
+
+    it 'engages and stops after combat_analyze_retry_count retries when face next says there is nothing else' do
+      trainer = build_trainer(analyze_retry_count: 2)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      sent = record_bput('analyze' => 'Analyze what', 'face next' => 'There is nothing else')
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(sent).to eq(['analyze', 'face next'] * 3)
+      expect(game_state).to have_received(:engage).exactly(3).times
+    end
+
+    it 'analyzes the new target once face next turns to one' do
+      trainer = build_trainer(analyze_retry_count: 3)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      sent = record_bput('analyze' => ['Analyze what', 'roundtime'], 'face next' => 'You turn')
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(sent).to eq(['analyze', 'face next', 'analyze'])
+    end
+
+    it 'analyzes the target face next turns to even with combat_analyze_retry_count 0' do
+      trainer = build_trainer(analyze_retry_count: 0)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      sent = record_bput('analyze' => ['Analyze what', 'roundtime'], 'face next' => 'You turn')
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(sent).to eq(['analyze', 'face next', 'analyze'])
+    end
+
+    it 'does not count the first turn to a new target as a failed try' do
+      trainer = build_trainer(analyze_retry_count: 1)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'], 'face next' => 'You turn')
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(sent).to eq(['analyze', 'face next', 'analyze', 'analyze'])
+    end
+
+    it 'counts face-next misses and "no holes" retries against one shared limit' do
+      trainer = build_trainer(analyze_retry_count: 1)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'], 'face next' => 'Face what')
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(sent).to eq(['analyze', 'face next', 'analyze'])
+    end
+
+    it 'still stops when every turn lands on a target that answers "Analyze what?"' do
+      trainer = build_trainer(analyze_retry_count: 3)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      sent = record_bput('analyze' => 'Analyze what', 'face next' => 'You turn')
+
+      trainer.send(:analyze, game_state, 0)
+
+      # The first turn is free; every later turn in the same call counts.
+      expect(sent).to eq(['analyze', 'face next'] * 5)
+    end
+
+    it 'gives only one free turn per call, even when misses come between turns' do
+      trainer = build_trainer(analyze_retry_count: 1)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      sent = record_bput('analyze' => 'Analyze what', 'face next' => ['You turn', 'Face what', 'You turn', 'Face what'])
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(sent).to eq(['analyze', 'face next'] * 3)
+    end
+
+    it 'counts later turns even when a weakness comes between them (no uncapped turn/weakness cycle)' do
+      trainer = build_trainer(analyze_retry_count: 3)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      weakness = 'You reveal a slight weakness'
+      sent = record_bput('analyze' => ['Analyze what', weakness] * 20, 'face next' => 'You turn')
+
+      trainer.send(:analyze, game_state, 0)
+
+      # The first turn is free; the weakness keeps the count, and each later turn adds one.
+      expect(sent).to eq(['analyze', 'face next'] + (['analyze', 'analyze', 'face next'] * 4))
+    end
+
+    it 'counts later turns even when a "no holes" miss comes between them' do
+      trainer = build_trainer(analyze_retry_count: 3)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'] * 20, 'face next' => 'You turn')
+
+      trainer.send(:analyze, game_state, 0)
+
+      # Free turn (0), no holes (1), counted turn (2), no holes (3), counted turn (4): stop.
+      expect(sent).to eq(['analyze', 'face next', 'analyze', 'analyze', 'face next', 'analyze', 'analyze', 'face next'])
+    end
+
+    it 'tells the player once per run when it gives up with nothing to face' do
+      trainer = build_trainer(analyze_retry_count: 1)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      allow(DRC).to receive(:message)
+      record_bput('analyze' => 'Analyze what', 'face next' => 'Face what')
+
+      2.times { trainer.send(:analyze, game_state, 0) }
+
+      expect(DRC).to have_received(:message).with(/\A\*\*\* combat-trainer: analyze: found no target it could analyze after 2 tries/).once
+    end
+
+    it 'words the give-up message to fit when every face next turned to a target that answered "Analyze what?"' do
+      trainer = build_trainer(analyze_retry_count: 0)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      allow(DRC).to receive(:message)
+      sent = record_bput('analyze' => 'Analyze what', 'face next' => 'You turn')
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(sent).to eq(['analyze', 'face next'] * 2)
+      expect(DRC).to have_received(:message).with(/found no target it could analyze/).once
+      expect(DRC).not_to have_received(:message).with(/nothing to face/)
+    end
+
+    it 'gives up quietly when the last try found no holes' do
+      trainer = build_trainer(analyze_retry_count: 1)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      allow(DRC).to receive(:message)
+      record_bput('analyze' => 'You fail to find any holes')
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'keeps a weakness combo going past the retry limit until the massive opening (the intended combo)' do
+      trainer = build_trainer(analyze_retry_count: 1)
+      game_state = double('GameState', can_engage?: true, engage: nil)
+      weakness = 'You reveal a slight weakness'
+      sent = record_bput('analyze' => [weakness, weakness, weakness, weakness, 'Your analysis reveals a massive opening'])
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(sent).to eq(['analyze'] * 5)
+    end
+  end
+
+  describe AttackProcess, 'aimed retries' do
+    def build_attack
+      attack = AttackProcess.allocate
+      attack.instance_variable_set(:@firing_delay, 0)
+      attack.instance_variable_set(:@firing_timer, Time.now)
+      attack.instance_variable_set(:@firing_check, 0)
+      allow(attack).to receive(:waitrt?)
+      allow(attack).to receive(:pause)
+      attack
+    end
+
+    before(:each) do
+      Flags.add('ct-ranged-ammo', 'ammo')
+      allow(DRC).to receive(:message)
+    end
+
+    describe '#aim' do
+      it "gives up after 3 retries a second apart when the game keeps saying you can't move" do
+        attack = build_attack
+        game_state = double('GameState', 'loaded=': nil)
+        sent = record_bput(default: "You don't seem to be able to move to do that")
+
+        attack.send(:aim, game_state)
+
+        expect(sent).to eq(['aim'] * 4)
+        expect(attack).to have_received(:pause).with(1).exactly(3).times
+        expect(DRC).to have_received(:message).with(/Could not aim after 4 tries/)
+      end
+
+      it 'marks the weapon for a reload check on the next tick when it gives up' do
+        attack = build_attack
+        attack.instance_variable_set(:@firing_check, 2)
+        game_state = double('GameState', 'loaded=': nil)
+        record_bput(default: "Strangely, you don't feel like fighting right now")
+
+        attack.send(:aim, game_state)
+
+        expect(game_state).to have_received(:loaded=).with(false)
+        expect(attack.instance_variable_get(:@firing_check)).to eq(0)
+      end
+
+      it 'prints the give-up message once until an aim succeeds' do
+        attack = build_attack
+        game_state = double('GameState', 'loaded=': nil)
+        stuck = "Strangely, you don't feel like fighting right now"
+        record_bput('aim' => [stuck, stuck, stuck, stuck, stuck, stuck, stuck, stuck, 'You begin to target', stuck])
+
+        2.times { attack.send(:aim, game_state) }
+        expect(DRC).to have_received(:message).with(/Could not aim/).once
+
+        2.times { attack.send(:aim, game_state) }
+        expect(DRC).to have_received(:message).with(/Could not aim/).twice
+      end
+
+      it 'aims once the status clears within the retries' do
+        attack = build_attack
+        game_state = double('GameState', 'loaded=': nil)
+        sent = record_bput('aim' => ["Strangely, you don't feel like fighting right now", 'You begin to target'])
+
+        attack.send(:aim, game_state)
+
+        expect(sent).to eq(%w[aim aim])
+        expect(game_state).to have_received(:loaded=).with(true)
+        expect(DRC).not_to have_received(:message)
+      end
+    end
+
+    describe '#shoot_aimed' do
+      it "gives up after 3 retries a second apart when the game keeps saying you don't feel like fighting" do
+        attack = build_attack
+        game_state = double('GameState', action_taken: nil)
+        sent = record_bput(default: "Strangely, you don't feel like fighting right now")
+
+        attack.send(:shoot_aimed, 'shoot', game_state)
+
+        expect(sent).to eq(['shoot'] * 4)
+        expect(attack).to have_received(:pause).with(1).exactly(3).times
+        expect(DRC).to have_received(:message).with(/Could not shoot after 4 tries/)
+        expect(game_state).not_to have_received(:action_taken)
+      end
+
+      it 'stops swapping when the weapon keeps reporting it is not in the right hand' do
+        attack = build_attack
+        game_state = double('GameState', action_taken: nil)
+        allow(attack).to receive(:fput).with('swap right').and_return('You swap')
+        sent = record_bput(default: 'That weapon must be in your right hand to fire')
+
+        attack.send(:shoot_aimed, 'shoot', game_state)
+
+        expect(sent).to eq(['shoot'] * 4)
+        expect(attack).to have_received(:fput).with('swap right').exactly(3).times
+      end
+
+      it 'counts the snipe-to-shoot fallback against the same retry budget' do
+        attack = build_attack
+        game_state = double('GameState', action_taken: nil)
+        sent = record_bput('snipe' => 'How can you snipe', 'shoot' => "Strangely, you don't feel like fighting right now")
+
+        attack.send(:shoot_aimed, 'snipe', game_state)
+
+        expect(sent).to eq(%w[snipe shoot shoot shoot])
+        expect(DRC).to have_received(:message).with(/\A\*\*\* combat-trainer: Could not shoot after 4 tries/).once
+      end
+
+      it 'falls back to a plain shoot once when a snipe is refused' do
+        attack = build_attack
+        game_state = double('GameState', action_taken: nil)
+        sent = record_bput('snipe' => 'How can you snipe', 'shoot' => 'You fire')
+
+        attack.send(:shoot_aimed, 'snipe', game_state)
+
+        expect(sent).to eq(%w[snipe shoot])
+        expect(game_state).to have_received(:action_taken).once
+      end
+    end
+  end
+end
