@@ -149,12 +149,22 @@ class Repair
     gear
   end
 
+  # The items to repair for the words given: each discipline name becomes the
+  # tools in its <discipline>_tools setting, every other word is an item name.
+  # A discipline with no tools set is reported and skipped.
+  # @param selections [Array<String>] the words after the known arguments
+  # @return [Array<String>] item names
   def build_list(selections)
     gear_list = []
     @disciplines.each do |toolset|
-      if selections.include?(toolset)
-        gear_list << @settings.send(toolset + '_tools')
-        selections -= [toolset]
+      next unless selections.include?(toolset)
+
+      selections -= [toolset]
+      tools = @settings.send(toolset + '_tools')
+      if tools
+        gear_list << tools
+      else
+        DRC.message("No #{toolset}_tools in your settings, skipping #{toolset}.")
       end
     end
     (gear_list + selections).flatten
@@ -347,30 +357,112 @@ class Repair
     [toolbelts, toolsets]
   end
 
+  # Gets an item ready to hand in. A name a belt or toolset entry holds goes
+  # through that belt or toolset, then worn gear EquipmentManager knows, then
+  # a belt or toolset entry inside a longer name, else a plain GET. A name
+  # lich-5 cannot match on a belt (see #lich_belt_name?) skips the belts.
+  # @param gear_item [String, nil] the item's name
+  # @return [Boolean] whether it is in hand
   def smart_get_gear(gear_item)
     return false unless gear_item
 
-    if (toolbelt = @toolbelts_list.select { |belt| belt["items"].find { |name| name =~ /\b#{gear_item}\b/i } }.first)
-      DRCC.get_crafting_item(gear_item, @bag, @bag_items, toolbelt)
-    elsif (tool_name = @toolset_list.find { |tools| tools.any? { |name| name =~ /\b#{gear_item}\b/i } }.select { |tool| tool =~ /\b#{gear_item}\b/i }.first)
+    belt_ok = lich_belt_name?(gear_item)
+    if belt_ok && (toolbelt, = belt_entry(gear_item))
+      DRCC.get_crafting_item(gear_item, @bag, @bag_items, toolbelt, true)
+    elsif (tool_name = toolset_entry(gear_item))
       DRCI.get_item?(tool_name, @bag)
-    elsif (item_info = @equipmanager.items.find { |gear| gear.short_regex =~ gear_item || gear.name =~ /\b#{gear_item}\b/i })
+    elsif (item_info = gear_named(gear_item))
       @equipmanager.get_item?(item_info)
+    elsif belt_ok && (toolbelt, = belt_entry(gear_item, inside_name: true))
+      DRCC.get_crafting_item(gear_item, @bag, @bag_items, toolbelt, true)
+    elsif toolset_entry(gear_item, inside_name: true)
+      DRCI.get_item?(gear_item, @bag)
     else
       DRCI.get_item?(gear_item)
     end
   end
 
+  # Puts an item back where it came from, in the same order smart_get_gear
+  # looks. The name may be the full one the item has in hand ('large
+  # purpleheart bowl edged with ivory'); a belt or toolset entry found inside
+  # it ('bowl') is what the tool is tied or put away by. A name lich-5 cannot
+  # match on a belt (see #lich_belt_name?) is tied back only by such an entry.
+  # @param gear_item [String, nil] the item's name
+  # @return [Boolean, nil] whether it was put away
   def smart_stow_gear(gear_item)
     return true unless gear_item
 
-    if (toolbelt = @toolbelts_list.select { |belt| belt["items"].find { |name| name =~ /\b#{gear_item}\b/i } }.first)
+    if lich_belt_name?(gear_item) && (toolbelt, = belt_entry(gear_item))
       DRCC.stow_crafting_item(gear_item, @bag, toolbelt)
-    elsif @toolset_list.any? { |tools| tools.find { |name| name =~ /\b#{gear_item}\b/i } }
+    elsif toolset_entry(gear_item)
       DRCI.put_away_item?(gear_item, @bag)
+    elsif gear_named(gear_item)
+      @equipmanager.return_held_gear
+    elsif (toolbelt, entry = belt_entry(gear_item, inside_name: true))
+      DRCC.stow_crafting_item(entry, @bag, toolbelt)
+    elsif (tool_name = toolset_entry(gear_item, inside_name: true))
+      DRCI.put_away_item?(tool_name, @bag)
     else
       @equipmanager.return_held_gear
     end
+  end
+
+  # Whether the name can go to lich-5's belt lookup. DRCC.get_crafting_item
+  # and stow_crafting_item build a regexp from it unescaped (common-crafting.rb
+  # in v5.25.1), so a name that is not a valid regexp ('rod (blue') would
+  # raise RegexpError there.
+  # @param gear_item [String] the item's name
+  # @return [Boolean]
+  def lich_belt_name?(gear_item)
+    Regexp.new(gear_item.to_s)
+    true
+  rescue RegexpError
+    false
+  end
+
+  # The first belt with an entry naming the item, and that entry.
+  # @param gear_item [String] the item's name
+  # @param inside_name [Boolean] false: the entry holds the name ('carving
+  #   knife' for 'knife'); true: the name holds the entry ('large purpleheart
+  #   bowl edged with ivory' for 'bowl')
+  # @return [Array(Hash, String), nil] the belt and its entry
+  def belt_entry(gear_item, inside_name: false)
+    @toolbelts_list.each do |belt|
+      entry = belt['items'].find { |name| names_tool?(name, gear_item, inside_name) }
+      return [belt, entry] if entry
+    end
+    nil
+  end
+
+  # The first toolset entry naming the item.
+  # @param gear_item [String] the item's name
+  # @param inside_name [Boolean] as for #belt_entry
+  # @return [String, nil]
+  def toolset_entry(gear_item, inside_name: false)
+    @toolset_list.flatten.find { |name| names_tool?(name, gear_item, inside_name) }
+  end
+
+  # The EquipmentManager gear item the name refers to.
+  # @param gear_item [String] the item's name
+  # @return [Object, nil] the gear item
+  def gear_named(gear_item)
+    @equipmanager.items.find { |gear| gear.short_regex =~ gear_item || whole_words?(gear.name, gear_item) }
+  end
+
+  # Whether a belt or toolset entry names the item: the entry holds the name
+  # as whole words or, with inside_name, the name holds the entry.
+  # @return [Boolean]
+  def names_tool?(entry, gear_item, inside_name)
+    inside_name ? whole_words?(gear_item, entry) : whole_words?(entry, gear_item)
+  end
+
+  # Whether text holds words as whole words, ignoring case, with any regexp
+  # characters in words taken literally.
+  # @param text [String]
+  # @param words [String]
+  # @return [Boolean]
+  def whole_words?(text, words)
+    /(?<!\w)#{Regexp.escape(words.to_s)}(?!\w)/i.match?(text.to_s)
   end
 end
 
