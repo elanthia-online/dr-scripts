@@ -3,6 +3,9 @@
 require 'ostruct'
 
 load_lic_class('ulfhara.lic', 'UlfHara')
+# The real class, so the combat-trainer handles below are verifying doubles:
+# a rename of CombatTrainer#last_stop_reason or #stop turns these examples red.
+load_lic_class('combat-trainer.lic', 'CombatTrainer')
 
 RSpec.describe UlfHara do
   let(:creature) { Lich::DragonRealms::Creature }
@@ -671,8 +674,8 @@ RSpec.describe UlfHara do
     # this run's handle a little later (tick 4, still building); it exits on
     # the tick after its handle is told to stop. Until tick 2 the global
     # still holds whatever the previous run left there.
-    let(:previous_run) { double('previous CombatTrainer', running: false) }
-    let(:this_run) { double('CombatTrainer', running: false) }
+    let(:previous_run) { instance_double(CombatTrainer, 'previous CombatTrainer', running: false, last_stop_reason: nil) }
+    let(:this_run) { instance_double(CombatTrainer, 'CombatTrainer', running: false, last_stop_reason: nil) }
     let(:ct) { { ticks: 0, stops: 0, exits_on_stop: true, survives_kill: false } }
     let(:echoes) { [] }
     # $COMBAT_TRAINER as it stood each time start_script was called.
@@ -847,6 +850,231 @@ RSpec.describe UlfHara do
       expect(ulfhara).to have_received(:pause).exactly(1 + 180 + 10).times
       expect(echoes.grep(/still running/)).to be_empty
       expect(walks).to eq([['12873', false], ['12872', false]])
+    end
+
+    context 'when combat-trainer ends its run with a safety stop' do
+      # SafetyProcess stops the run on the tick in ct[:safety_stop_at] (once)
+      # and the script exits. The finished run stays in $COMBAT_TRAINER and
+      # keeps the cause in last_stop_reason: CombatTrainer#stop keeps the first
+      # reason it is given, and ulfhara's own bare stop gives none. The cause
+      # is ct[:cause], :ct_stunned unless an example sets another. Each
+      # start_script begins a new run at tick 0.
+      let(:this_run) { instance_double(CombatTrainer, 'CombatTrainer', running: false) }
+
+      def ct_tick
+        super
+        return unless Script.running?('combat-trainer') && ct[:ticks] == ct[:safety_stop_at]
+
+        ct[:safety_stop_at] = nil
+        ct[:reason] = ct.fetch(:cause, :ct_stunned)
+        $running_scripts.delete('combat-trainer') unless ct[:hangs_after_safety_stop]
+      end
+
+      before do
+        allow(this_run).to receive(:last_stop_reason) { ct[:reason] }
+        allow(ulfhara).to receive(:start_script) do |name, *_args|
+          globals_at_start << $COMBAT_TRAINER if name == 'combat-trainer'
+          ct[:ticks] = 0
+          ct[:stops] = 0
+          $started_scripts << name
+          $running_scripts << name
+        end
+      end
+
+      %i[ct_stunned ct_concentration bleeding].each do |cause|
+        it "ends ulfhara, saying why, instead of restarting combat-trainer while baddies are still in the room (#{cause})" do
+          ct[:cause] = cause
+          ct[:safety_stop_at] = 6
+          allow(DRRoom).to receive(:npcs).and_return(*Array.new(10) { ['ruffian'] }, [])
+
+          expect { ulfhara.hunting }.to raise_error(SystemExit)
+
+          expect($started_scripts).to eq(['combat-trainer'])
+          expect(echoes).to include("combat-trainer made a safety stop (#{cause}); retreating and ending ulfhara instead of fighting on")
+          expect(walks).to be_empty
+        end
+      end
+
+      it 'ends ulfhara before walking on when the safety stop comes while ulfhara waits for combat-trainer to end' do
+        # combat-trainer ignores ulfhara's bare stop (its last kill) and makes
+        # the safety stop two ticks into the wait.
+        ct[:exits_on_stop] = false
+        ct[:safety_stop_at] = 8
+        allow(DRRoom).to receive(:npcs).and_return(*Array.new(5) { ['ruffian'] }, [])
+
+        expect { ulfhara.hunting }.to raise_error(SystemExit)
+
+        expect(this_run).to have_received(:stop).at_least(:once)
+        expect($stopped_scripts).to be_empty
+        expect(echoes).to include('combat-trainer made a safety stop (ct_stunned); retreating and ending ulfhara instead of fighting on')
+        expect(walks).to be_empty
+      end
+
+      it 'ends ulfhara before walking back to Zukir when the safety stop comes as the task completes' do
+        ct[:exits_on_stop] = false
+        ct[:safety_stop_at] = 6
+        allow(DRRoom).to receive(:npcs).and_return(['ruffian'])
+        allow(ulfhara).to receive(:pause) do
+          finish_task
+          ct_tick
+        end
+
+        expect { ulfhara.hunting }.to raise_error(SystemExit)
+
+        expect(echoes).to include('combat-trainer made a safety stop (ct_stunned); retreating and ending ulfhara instead of fighting on')
+        expect(walks).to be_empty
+      end
+
+      it 'ends ulfhara, not walking on, when combat-trainer made a safety stop and then never exited' do
+        ct[:exits_on_stop] = false
+        ct[:survives_kill] = true
+        ct[:hangs_after_safety_stop] = true
+        ct[:safety_stop_at] = 8
+        allow(DRRoom).to receive(:npcs).and_return(*Array.new(5) { ['ruffian'] }, [])
+
+        expect { ulfhara.hunting }.to raise_error(SystemExit)
+
+        expect($stopped_scripts).to eq(['combat-trainer'])
+        expect(echoes).to include('combat-trainer still running 10 seconds after being stopped; walking on anyway')
+        expect(echoes.last).to eq('combat-trainer made a safety stop (ct_stunned); retreating and ending ulfhara instead of fighting on')
+        expect(walks).to be_empty
+      end
+
+      it 'ends ulfhara after a safety stop by a combat-trainer that was already running when ulfhara began' do
+        $running_scripts << 'combat-trainer'
+        $COMBAT_TRAINER = this_run
+        ct[:ticks] = 4
+        ct[:safety_stop_at] = 6
+        allow(DRRoom).to receive(:npcs).and_return(*Array.new(10) { ['ruffian'] }, [])
+
+        expect { ulfhara.hunting }.to raise_error(SystemExit)
+
+        expect($started_scripts).to be_empty
+        expect(echoes).to include('combat-trainer made a safety stop (ct_stunned); retreating and ending ulfhara instead of fighting on')
+        expect(walks).to be_empty
+      end
+
+      context 'when ulfhara ends after the safety stop' do
+        # Records, in order, every retreat and the exit, so an example fails
+        # if ulfhara exits without retreating, retreats after the exit point,
+        # or retreats more than once. The exit is stubbed to raise SystemExit
+        # as Kernel#exit does, so #hunting still stops there.
+        let(:events) { [] }
+
+        before do
+          allow(DRC).to receive(:retreat) { events << [:retreat, walks.dup] }
+          allow(ulfhara).to receive(:exit) do
+            events << [:exit, walks.dup]
+            raise SystemExit
+          end
+        end
+
+        it 'retreats once, then exits, without walking anywhere, when the safety stop comes while baddies are still in the room' do
+          ct[:safety_stop_at] = 6
+          allow(DRRoom).to receive(:npcs).and_return(*Array.new(10) { ['ruffian'] }, [])
+
+          expect { ulfhara.hunting }.to raise_error(SystemExit)
+
+          expect(events).to eq([[:retreat, []], [:exit, []]])
+          expect(walks).to be_empty
+        end
+
+        it 'retreats once, then exits, instead of walking on when the safety stop comes while ulfhara waits for combat-trainer to end' do
+          ct[:exits_on_stop] = false
+          ct[:safety_stop_at] = 8
+          allow(DRRoom).to receive(:npcs).and_return(*Array.new(5) { ['ruffian'] }, [])
+
+          expect { ulfhara.hunting }.to raise_error(SystemExit)
+
+          expect(events).to eq([[:retreat, []], [:exit, []]])
+          expect(walks).to be_empty
+        end
+
+        it 'retreats once, then exits, instead of walking back to Zukir when the safety stop comes as the task completes' do
+          ct[:exits_on_stop] = false
+          ct[:safety_stop_at] = 6
+          allow(DRRoom).to receive(:npcs).and_return(['ruffian'])
+          allow(ulfhara).to receive(:pause) do
+            finish_task
+            ct_tick
+          end
+
+          expect { ulfhara.hunting }.to raise_error(SystemExit)
+
+          expect(events).to eq([[:retreat, []], [:exit, []]])
+          expect(walks).to be_empty
+        end
+
+        it 'says why before retreating' do
+          ct[:safety_stop_at] = 6
+          allow(DRRoom).to receive(:npcs).and_return(*Array.new(10) { ['ruffian'] }, [])
+          allow(DRC).to receive(:retreat) { events << [:retreat, echoes.dup] }
+
+          expect { ulfhara.hunting }.to raise_error(SystemExit)
+
+          retreat = events.assoc(:retreat)
+          expect(retreat.last.last).to eq('combat-trainer made a safety stop (ct_stunned); retreating and ending ulfhara instead of fighting on')
+        end
+
+        it 'neither retreats nor exits after a run that only ulfhara stopped' do
+          allow(DRRoom).to receive(:npcs).and_return(['ruffian'], [], ['ruffian'], [])
+          allow(ulfhara).to receive(:walk_to_special) do |room|
+            walks << [room, Script.running?('combat-trainer')]
+            finish_task if walks.size > 1
+          end
+
+          ulfhara.hunting
+
+          expect(events).to be_empty
+        end
+      end
+
+      it 'starts combat-trainer again in the next room after a run that only ulfhara stopped' do
+        allow(DRRoom).to receive(:npcs).and_return(['ruffian'], [], ['ruffian'], [])
+        allow(ulfhara).to receive(:walk_to_special) do |room|
+          walks << [room, Script.running?('combat-trainer')]
+          finish_task if walks.size > 1
+        end
+
+        ulfhara.hunting
+
+        expect($started_scripts).to eq(%w[combat-trainer combat-trainer])
+        expect(globals_at_start).to eq([nil, nil])
+        expect(walks).to eq([['12873', false], ['12874', false], ['12872', false]])
+      end
+
+      it 'restarts combat-trainer, saying once that it cannot see safety stops, when an older combat-trainer has no last_stop_reason' do
+        # A copy in scripts/custom/ shadows the shipped combat-trainer.
+        older_run = double('older CombatTrainer', running: false)
+        allow(older_run).to receive(:stop) { ct[:stops] += 1 }
+        allow(ulfhara).to receive(:pause) do
+          ct_tick
+          $COMBAT_TRAINER = older_run if $COMBAT_TRAINER.equal?(this_run)
+        end
+        allow(ulfhara).to receive(:walk_to_special) do |room|
+          walks << [room, Script.running?('combat-trainer')]
+          finish_task if walks.size > 1
+        end
+        allow(DRRoom).to receive(:npcs).and_return(['ruffian'], [], ['ruffian'], [])
+
+        ulfhara.hunting
+
+        expect($started_scripts).to eq(%w[combat-trainer combat-trainer])
+        expect(echoes.grep(/too old/).size).to eq(1)
+        expect(echoes.grep(/made a safety stop/)).to be_empty
+        expect(walks).to eq([['12873', false], ['12874', false], ['12872', false]])
+      end
+
+      it 'starts combat-trainer when the run before this ulfhara run made a safety stop' do
+        allow(previous_run).to receive(:last_stop_reason).and_return(:ct_concentration)
+        allow(DRRoom).to receive(:npcs).and_return(['ruffian'], [])
+
+        ulfhara.hunting
+
+        expect($started_scripts).to eq(['combat-trainer'])
+        expect(echoes.grep(/safety stop/)).to be_empty
+        expect(walks).to eq([['12873', false], ['12872', false]])
+      end
     end
 
     context 'when the character is a thief' do
