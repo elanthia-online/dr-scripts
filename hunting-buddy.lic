@@ -48,6 +48,12 @@ class HuntingBuddy
     # this): restores room descriptions, stops the combat-trainer this run
     # started and the current hunt's during scripts, releases cyclics,
     # deletes hunting-buddy's flags and fires the plugins' cleanup hook.
+    # A blocking script it was waiting on (run_blocking_script) is its child:
+    # Lich starts stopping it, and waits up to a second for it, before this
+    # runs (not when Lich itself shuts down, which stops every script). It
+    # stops the go2 of a walk hunting-buddy, or a plugin hook it was running,
+    # was making (see #walking); a go2 that a blocking script or a plugin's
+    # own thread started is not stopped (DRCT.walk_to starts go2 unparented).
     #
     # It stops combat-trainer only while one that a hunt of this run started
     # may still be running (#hunt marks it started, and clears the mark when
@@ -67,6 +73,10 @@ class HuntingBuddy
         buddy.instance_variable_set(:@combat_trainer_started, false)
       end
       buddy&.stop_running_actions
+      if buddy&.instance_variable_get(:@walking)
+        stop_script('go2') if Script.running?('go2')
+        buddy.instance_variable_set(:@walking, false)
+      end
       DRCA.release_cyclics(get_settings.cyclic_no_release)
       Flags.flags.keys
            .select { |flag_name| flag_name.start_with?('hunting-buddy-') }
@@ -347,7 +357,7 @@ class HuntingBuddy
     # bank and shop trip before the first hunt says it is stopping.
     unless @stop_hunting
       check_bundling_rope
-      DRC.wait_for_script_to_complete('restock') unless @settings.sell_loot_skip_bank
+      run_blocking_script('restock') unless @settings.sell_loot_skip_bank
     end
 
     @hunting_info.each_with_index do |info, index|
@@ -429,7 +439,7 @@ class HuntingBuddy
       end
 
       if @exit
-        DRC.wait_for_script_to_complete('bescort', @exit)
+        run_blocking_script('bescort', @exit)
         # Out of the escort zone now; a next hunt that stays put mustn't exit again.
         @exit = nil
       end
@@ -440,7 +450,7 @@ class HuntingBuddy
     end
 
     DRC.message("***STATUS*** Returning to safe room: #{@settings.safe_room}")
-    DRCT.walk_to(@settings.safe_room)
+    walking { DRCT.walk_to(@settings.safe_room) }
     worngear = @settings.combat_trainer_gear_set || "standard"
     EquipmentManager.new(@settings).wear_equipment_set?(worngear)
   end
@@ -483,7 +493,8 @@ class HuntingBuddy
     [script_args.shift, script_args]
   end
 
-  # Runs each action as a script and waits for it to finish.
+  # Runs each action as a script and waits for it to finish (see
+  # run_blocking_script: hunting-buddy dying stops it).
   #
   # @param actions [Array<String>, nil] actions such as "sell-loot" or
   #   "buff prehunt"
@@ -492,8 +503,82 @@ class HuntingBuddy
     (actions.nil? ? [] : actions).each do |action|
       DRC.message("***STATUS*** EXECUTE #{action}")
       script_name, script_args = parse_action(action)
-      DRC.wait_for_script_to_complete(script_name, script_args)
+      run_blocking_script(script_name, script_args)
     end
+  end
+
+  # Runs a script and waits for it to end, the way
+  # DRC.wait_for_script_to_complete does (two seconds, then half a second at
+  # a time), but starts it as hunting-buddy's child (Script.start_child), so
+  # Lich stops it when hunting-buddy dies: a restock, before or after script,
+  # prehunt buff or bescort does not carry on without hunting-buddy (a
+  # surviving bescort could walk into the hunting zone with no
+  # combat-trainer). DRC.wait_for_script_to_complete starts the script with
+  # start_script, which leaves it unparented, and hands its handle back only
+  # after it ended. Lich sends the child a kill and waits up to a second for
+  # it before on_death runs. A go2 the child started itself survives it (see
+  # #walking).
+  #
+  # It waits on the script itself rather than on Script.running, which
+  # leaves out hidden scripts: a child of a hidden hunting-buddy is hidden too.
+  # It does not use Script.run_child, which starts and joins a child the same
+  # way, so the timing stays that of DRC.wait_for_script_to_complete (the
+  # two-second settle, then half-second checks through pause) and a script
+  # Lich does not start returns nil, as before, rather than raising
+  # Script::StartError.
+  #
+  # @param script_name [String] the script, e.g. "sell-loot"
+  # @param script_args [Array<#to_s>] its arguments; one with whitespace is
+  #   passed in double quotes so it stays one argument
+  # @return [Script, nil] the script, ended, or nil when Lich did not start
+  #   it (Lich says why; a script it cannot find is also reported by
+  #   DRC.verify_script)
+  # @example
+  #   run_blocking_script('buff', ['prehunt']) # starts ;buff prehunt, waits
+  def run_blocking_script(script_name, script_args = [])
+    DRC.verify_script(script_name)
+    quoted_args = script_args.map { |arg| arg.to_s.match?(/\s/) ? "\"#{arg}\"" : arg.to_s }
+    script = Script.start_child(script_name, quoted_args.join(' '))
+    return nil unless script
+
+    pause 2
+    pause 0.5 while script.running?
+    script
+  end
+
+  # Runs a walk (DRCT.walk_to, or a DRCT helper that walks with it) and
+  # marks hunting-buddy as walking while it runs, so on_death stops its go2:
+  # DRCT.walk_to starts go2 with start_script, which leaves it unparented, so
+  # Lich does not stop it with hunting-buddy, and a go2 left running could
+  # walk into the hunting zone with no combat-trainer. The plugin hooks that
+  # can walk (find_room, before_hunt, hunt_tick: a relocating plugin walks
+  # between hunting rooms in them, on hunting-buddy's own thread) run inside
+  # it too.
+  #
+  # The mark is cleared only when the walk returns, not in an ensure: Lich
+  # kills hunting-buddy's thread, whose ensure blocks may run before or while
+  # before_dying runs on_death, so an ensure could clear the mark too early.
+  # A walk that raises leaves it set, and hunting-buddy then dies with its
+  # go2 possibly still running, which on_death stops. A walk inside another
+  # (a plugin hook calling one of hunting-buddy's walks) puts the outer mark
+  # back when it returns.
+  #
+  # Not covered (no handle to go2, and its starter is not hunting-buddy): a
+  # go2 started by a blocking script (bescort, restock, sell-loot) or by a
+  # plugin's own thread. Lich stops the blocking script, but not the go2 it
+  # started. The fix for those is DRCT.walk_to starting go2 with
+  # Script.start_child, in lich-5.
+  #
+  # @yield the walk
+  # @return [Object] what the block returns
+  # @example
+  #   walking { DRCT.walk_to(@settings.safe_room) }
+  def walking
+    outer = @walking
+    @walking = true
+    result = yield
+    @walking = outer
+    result
   end
 
   # Starts each action as a background script and remembers it so
@@ -545,11 +630,13 @@ class HuntingBuddy
     return if DRCI.wearing?('bundle')
     return if DRCI.exists?('bundling rope')
 
-    DRCT.ask_for_item?(
-      @town_data['tannery']['id'],
-      @town_data['tannery']['name'],
-      'bundling rope'
-    )
+    walking do
+      DRCT.ask_for_item?(
+        @town_data['tannery']['id'],
+        @town_data['tannery']['name'],
+        'bundling rope'
+      )
+    end
     DRCI.stow_item?('bundling rope')
   end
 
@@ -560,9 +647,9 @@ class HuntingBuddy
   def check_prehunt_buffs
     return unless @settings.waggle_sets[@prehunt_buff_waggle]
 
-    DRCT.walk_to(@prehunt_buffing_room)
+    walking { DRCT.walk_to(@prehunt_buffing_room) }
 
-    DRC.wait_for_script_to_complete('buff', [@prehunt_buff_waggle])
+    run_blocking_script('buff', [@prehunt_buff_waggle])
   end
 
   # ------------------------------------------------------------
@@ -635,8 +722,8 @@ class HuntingBuddy
     # Forget the previous hunt's escort zone, whoever finds this hunt's room.
     @exit = nil
 
-    # Let plugins handle room finding first
-    plugin_result = fire_hook(:find_room, self, zones_to_search, waiting_room)
+    # Let plugins handle room finding first; the hook can walk (#walking).
+    plugin_result = walking { fire_hook(:find_room, self, zones_to_search, waiting_room) }
     return plugin_result unless plugin_result.nil?
 
     return false if zones_to_search.empty?
@@ -688,8 +775,8 @@ class HuntingBuddy
   # @param escort_info [Hash] an escort_zones entry (base, area, enter)
   # @return [void]
   def enter_escort_zone(escort_info)
-    DRCT.walk_to(escort_info['base'])
-    DRC.wait_for_script_to_complete('bescort', [escort_info['area'], escort_info['enter']])
+    walking { DRCT.walk_to(escort_info['base']) }
+    run_blocking_script('bescort', [escort_info['area'], escort_info['enter']])
     @exit = [escort_info['area'], 'exit']
   end
 
@@ -718,6 +805,9 @@ class HuntingBuddy
   def search_rooms_for_hunting?(rooms_to_search, waiting_room, prefer_buddies, avoid_buddies)
     echo "Aggregated hunting room list: #{rooms_to_search}" if $debug_mode_hunting
 
+    # find_empty_room walks the rooms with DRCT.walk_to: mark the walk as
+    # #walking does (set and cleared by hand only because the call is long).
+    @walking = true
     DRCT.find_empty_room(rooms_to_search, waiting_room,
                          lambda do |_search_attempt|
                            # Skip room if has more people than your max limit
@@ -804,6 +894,7 @@ class HuntingBuddy
                          @settings.hunting_room_strict_mana,
                          @settings.hunting_room_max_searches,
                          prefer_buddies)
+        .tap { @walking = false }
   end
 
   # ------------------------------------------------------------
@@ -1028,7 +1119,8 @@ class HuntingBuddy
     @disable_room_descriptions = plan.disable_room_descriptions
     hunting_room = Room.current.id
 
-    notify_hook(:before_hunt, self, hunting_room: hunting_room)
+    # The hook can walk to another hunting room (#walking).
+    walking { notify_hook(:before_hunt, self, hunting_room: hunting_room) }
     hunting_room = Room.current.id # Update in case a plugin relocated us
     if @stop_hunting
       # Keep before_hunt/after_hunt paired for plugins even when the hunt
@@ -1086,8 +1178,9 @@ class HuntingBuddy
     loop do
       clear
 
-      # Let plugins inject checks into the hunt loop
-      plugin_break = fire_hook(:hunt_tick, self, counter: counter)
+      # Let plugins inject checks into the hunt loop; one can walk to another
+      # hunting room (#walking).
+      plugin_break = walking { fire_hook(:hunt_tick, self, counter: counter) }
       break if plugin_break == :break
 
       if DRStats.health < @settings.health_threshold
@@ -1161,7 +1254,7 @@ class HuntingBuddy
       if Flags['hunting-buddy-familiar-drag'] && !@stop_on_familiar_drag
         DRC.message("***STATUS*** Heading back to the hunting room because your familiar dragged you away while stunned")
         pause_script('combat-trainer') if Script.running?('combat-trainer')
-        DRCT.walk_to(hunting_room)
+        walking { DRCT.walk_to(hunting_room) }
         fput('flag description off') if @disable_room_descriptions
         unpause_script('combat-trainer') if Script.running?('combat-trainer')
         Flags.reset('hunting-buddy-familiar-drag')

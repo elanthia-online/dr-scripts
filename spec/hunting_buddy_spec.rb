@@ -1184,6 +1184,29 @@ RSpec.describe HuntingBuddy do
       allow(Script).to receive(:running?).and_return(true)
     end
 
+    after { HuntingBuddy.instance_variable_set(:@registered_plugins, []) }
+
+    # A DRCT walk (walk_to by default) that is killed: it runs on_death the way
+    # Lich does after a kill mid-walk (hunting-buddy's thread is gone, the walk
+    # never returned) and raises.
+    def killed_mid_walk(method = :walk_to)
+      allow(DRCT).to receive(method) do
+        HuntingBuddy.on_death(buddy)
+        raise(Interrupt, 'killed walking')
+      end
+    end
+
+    # A plugin whose hook walks with DRCT.walk_to, as a room-selecting plugin's
+    # find_room, before_hunt and hunt_tick can.
+    def walking_plugin(hook)
+      plugin = Object.new
+      plugin.define_singleton_method(hook) do |*, **|
+        DRCT.walk_to(200)
+        nil
+      end
+      HuntingBuddy.register_plugin(plugin)
+    end
+
     it 'stops the during scripts of a hunt that is still running' do
       buddy.execute_nonblocking_actions(['tendme', 'performance fast'])
 
@@ -1288,9 +1311,47 @@ RSpec.describe HuntingBuddy do
 
         HuntingBuddy.on_death(buddy)
 
-        expect(stopped).to eq(['combat-trainer'])
+        # The kill landed inside a hunt_tick hook, which can walk (#walking),
+        # so a running go2 is stopped too.
+        expect(stopped).to eq(%w[combat-trainer go2])
       ensure
         HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      end
+
+      it 'stops the combat-trainer and go2 when hunting-buddy is killed while a hunt_tick plugin walks to another hunting room' do
+        allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+        walking_plugin(:hunt_tick)
+        killed_mid_walk
+
+        expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(%w[combat-trainer go2])
+      end
+
+      it 'stops go2 when hunting-buddy is killed while a before_hunt plugin walks to another hunting room' do
+        walking_plugin(:before_hunt)
+        killed_mid_walk
+
+        expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops the combat-trainer and go2 when hunting-buddy is killed walking back to the hunting room after a familiar drag' do
+        allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+        allow(buddy).to receive_messages(pause_script: nil, unpause_script: nil)
+        drags = Object.new
+        drags.define_singleton_method(:hunt_tick) do |_buddy, counter:|
+          Flags['hunting-buddy-familiar-drag'] = true if counter == 1
+          nil
+        end
+        HuntingBuddy.register_plugin(drags)
+        killed_mid_walk
+
+        expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }.to raise_error(Interrupt)
+
+        expect(DRCT).to have_received(:walk_to).with(100)
+        expect(stopped).to eq(%w[combat-trainer go2])
       end
 
       it 'stops the combat-trainer when hunting-buddy is killed inside start_script, once the script exists' do
@@ -1338,6 +1399,188 @@ RSpec.describe HuntingBuddy do
       ensure
         HuntingBuddy.instance_variable_set(:@registered_plugins, [])
       end
+    end
+
+    # DRCT.walk_to starts go2 with start_script, unparented, so Lich
+    # leaves it running when hunting-buddy dies; a go2 still walking could
+    # take the character into the hunting zone with no combat-trainer.
+    # hunting-buddy marks its own walks (#walking) and on_death stops go2
+    # while one is marked. The walk stub below runs on_death the way Lich
+    # does after a kill mid-walk: hunting-buddy's thread is gone, the walk
+    # never returned.
+    describe 'a walk hunting-buddy was making' do
+      it 'stops go2 when hunting-buddy is killed inside #walking' do
+        killed_mid_walk
+
+        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      # Lich kills the thread without joining it, so its ensure blocks may run
+      # before on_death; a mark cleared in an ensure would be gone by then.
+      it 'stops go2 when the killed walk has unwound before on_death runs' do
+        allow(DRCT).to receive(:walk_to).and_raise(Interrupt, 'killed walking')
+
+        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'does not stop go2 when none is running, and clears the mark' do
+        allow(Script).to receive(:running?).with('go2').and_return(false)
+        killed_mid_walk
+
+        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
+
+        expect(stopped).to eq([])
+        expect(buddy.instance_variable_get(:@walking)).to be(false)
+      end
+
+      it 'stops go2 once, not again when the same instance reaches on_death later' do
+        killed_mid_walk
+        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
+        expect(stopped).to eq(['go2'])
+        stopped.clear
+
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq([])
+      end
+
+      it 'keeps the mark of an outer walk when a walk inside it returns' do
+        killed_mid_walk
+
+        expect { buddy.walking { buddy.walking { :inner }; DRCT.walk_to(1234) } }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops go2 when hunting-buddy is killed walking back to the safe room at the end of main' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [],
+                                                               skinning: { 'skin' => false }))
+        buddy.instance_variable_set(:@hunting_info, [])
+        killed_mid_walk
+
+        expect { buddy.main }.to raise_error(Interrupt)
+
+        expect(DRCT).to have_received(:walk_to).with(851)
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops go2 when hunting-buddy is killed walking to the prehunt buffing room' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(waggle_sets: { 'prehunt_buffs' => {} }))
+        buddy.instance_variable_set(:@prehunt_buff_waggle, 'prehunt_buffs')
+        buddy.instance_variable_set(:@prehunt_buffing_room, 1234)
+        killed_mid_walk
+
+        expect { buddy.check_prehunt_buffs }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops go2 when hunting-buddy is killed walking to the tannery for a bundling rope' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(skinning: { 'skin' => true }))
+        buddy.instance_variable_set(:@town_data, { 'tannery' => { 'id' => 77, 'name' => 'tanner' } })
+        allow(DRCI).to receive_messages(wearing?: false, exists?: false)
+        killed_mid_walk(:ask_for_item?)
+
+        expect { buddy.check_bundling_rope }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops go2 when hunting-buddy is killed while a find_room plugin walks into the hunting zone' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_buddies: [], hunting_nemesis: []))
+        walking_plugin(:find_room)
+        killed_mid_walk
+
+        expect { buddy.find_hunting_room?(['moradu_best'], 851) }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'leaves go2 alone once a plugin hook that walked has returned' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_buddies: [], hunting_nemesis: []))
+        plugin = Object.new
+        plugin.define_singleton_method(:find_room) { |*| DRCT.walk_to(200) && true }
+        HuntingBuddy.register_plugin(plugin)
+        allow(DRCT).to receive(:walk_to).and_return(true)
+
+        expect(buddy.find_hunting_room?(['moradu_best'], 851)).to be(true)
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq([])
+      end
+
+      it 'stops go2 when hunting-buddy is killed walking to the escort base' do
+        killed_mid_walk
+
+        expect { buddy.enter_escort_zone({ 'base' => 9, 'area' => 'ship_area', 'enter' => 'board' }) }
+          .to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops go2 when hunting-buddy is killed searching the hunting zone for a room' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_room_min_mana: 0, hunting_room_strict_mana: false,
+                                                               hunting_room_max_searches: 3))
+        allow(DRCT).to receive(:find_empty_room) do
+          HuntingBuddy.on_death(buddy)
+          raise(Interrupt, 'killed searching')
+        end
+
+        expect { buddy.search_rooms_for_hunting?([1, 2], 3, false, false) }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'leaves go2 alone once the walk has returned (a go2 started by hand or by another script)' do
+        allow(DRCT).to receive(:walk_to).and_return(true)
+        buddy.walking { DRCT.walk_to(1234) }
+
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq([])
+      end
+
+      it 'leaves go2 alone after the room search has returned' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_room_min_mana: 0, hunting_room_strict_mana: false,
+                                                               hunting_room_max_searches: 3))
+        allow(DRCT).to receive(:find_empty_room).and_return(true)
+
+        expect(buddy.search_rooms_for_hunting?([1, 2], 3, false, false)).to be(true)
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq([])
+      end
+
+      it 'returns what the walk returns' do
+        expect(buddy.walking { :arrived }).to eq(:arrived)
+      end
+    end
+
+    # killed during a blocking script.
+    # The blocking script is hunting-buddy's child (Script.start_child), and
+    # Lich stops a dying script's children itself before before_dying runs
+    # (lich-5 v5.25.1 script.rb __stop_children, covered by lich-5's
+    # script_lifecycle_spec), so on_death has nothing more to stop for it:
+    # it stops neither the blocking script by name nor a go2.
+    it 'is killed during a blocking script it started as its child, and stops nothing else for it' do
+      child = double('Script')
+      allow(buddy).to receive(:pause)
+      allow(DRC).to receive(:verify_script).and_return(true)
+      allow(Script).to receive(:start_child).with('bescort', 'ship_area exit').and_return(child)
+      allow(child).to receive(:running?) do
+        HuntingBuddy.on_death(buddy) # Lich has stopped the child; before_dying runs
+        raise(Interrupt, 'killed waiting on bescort')
+      end
+
+      expect { buddy.run_blocking_script('bescort', %w[ship_area exit]) }.to raise_error(Interrupt)
+
+      expect(Script).to have_received(:start_child).with('bescort', 'ship_area exit')
+      expect(stopped).to eq([])
     end
 
     it 'gives plugins their cleanup hook' do
@@ -1489,9 +1732,9 @@ RSpec.describe HuntingBuddy do
           allow(buddy).to receive(:check_bundling_rope) { events << [:bundling_rope] }
           allow(buddy).to receive(:find_hunting_room?) { events << [:find_room] && true }
           allow(buddy).to receive(:hunt) { events << [:hunt] }
+          allow(buddy).to receive(:run_blocking_script) { |name, args = []| events << [:run, name, args] }
         end
       end
-      allow(DRC).to receive(:wait_for_script_to_complete) { |name, args = []| events << [:run, name, args] }
       allow(DRC).to receive(:message) { |message| events << [:message, message] }
       allow(DRCT).to receive(:walk_to) { |room| events << [:walk_to, room] }
       allow(EquipmentManager).to receive(:new).and_return(double(wear_equipment_set?: true))
@@ -2788,7 +3031,7 @@ RSpec.describe HuntingBuddy do
       allow(buddy).to receive(:echo) { |message| echoes << message }
       allow(DRC).to receive(:message)
       allow(DRCT).to receive(:walk_to)
-      allow(DRC).to receive(:wait_for_script_to_complete) { |name, args| escorted << [name, args] }
+      allow(buddy).to receive(:run_blocking_script) { |name, args| escorted << [name, args] }
     end
 
     it 'pools the ordinary zones into one search, in list order' do
@@ -3019,7 +3262,7 @@ RSpec.describe HuntingBuddy do
 
     it 'does not take the escort out again when the next hunt stays put after an escort hunt' do
       exits = []
-      allow(DRC).to receive(:wait_for_script_to_complete) { |name, args = []| exits << args if name == 'bescort' }
+      allow(buddy).to receive(:run_blocking_script) { |name, args = []| exits << args if name == 'bescort' }
       enter_escort = -> { buddy.instance_variable_set(:@exit, %w[manor exit]) }
 
       expect(searches_for(['my_spot'], 500, { 'my_spot' => [500] }, on_search: enter_escort)).to eq(1)
@@ -3235,7 +3478,7 @@ RSpec.describe HuntingBuddy do
       allow(buddy).to receive(:start_script) { |name, _args| events << [:start, name] && running << name }
       allow(buddy).to receive(:stop_script) { |name| events << [:stop, name] && running.delete(name) }
       allow(Script).to receive(:running?) { |name| running.include?(name) }
-      allow(DRC).to receive(:wait_for_script_to_complete) { |name, args = []| events << [:run, name, args] }
+      allow(buddy).to receive(:run_blocking_script) { |name, args = []| events << [:run, name, args] }
       allow(DRC).to receive(:message) { |message| events << [:message, message] }
       allow(DRC).to receive(:retreat) { events << [:retreat] }
       allow(DRC).to receive(:bput).with('stow feet', any_args).and_return('Stow what?')
@@ -3638,45 +3881,139 @@ RSpec.describe HuntingBuddy do
     end
   end
 
-  describe '#execute_actions' do
+  # ===========================================================================
+  # Blocking scripts (restock, before/after actions, prehunt buffs, bescort)
+  # are hunting-buddy's children, so Lich stops them when it dies
+  # ===========================================================================
+  #
+  # Lich registers a script started with Script.start_child as the starting
+  # script's child and, when that script dies, stops its children before its
+  # before_dying runs (lich-5 v5.25.1 script.rb Script.start_child,
+  # __stop_children; covered by lich-5's script_lifecycle_spec). A script
+  # started any other way (DRC.wait_for_script_to_complete starts it with
+  # start_script and hands the handle back only after it ended) survives the
+  # kill: a bescort or restock could walk into the hunting zone with no
+  # combat-trainer.
+  describe 'blocking scripts' do
     let(:buddy) { HuntingBuddy.allocate }
+    let(:started) { [] }
+    let(:pauses) { [] }
 
-    it 'runs each action as a script name followed by its arguments' do
-      allow(DRC).to receive(:message)
-      allow(DRC).to receive(:wait_for_script_to_complete)
-
-      buddy.execute_actions(['sell-loot', 'buff prehunt now'])
-
-      expect(DRC).to have_received(:wait_for_script_to_complete).with('sell-loot', []).ordered
-      expect(DRC).to have_received(:wait_for_script_to_complete).with('buff', %w[prehunt now]).ordered
+    # A started script that finishes after `checks` running? checks.
+    def child_script(checks = 0)
+      remaining = checks
+      double('Script', running?: false).tap do |script|
+        allow(script).to receive(:running?) { (remaining -= 1) >= 0 }
+      end
     end
-  end
-
-  describe '#check_prehunt_buffs' do
-    let(:buddy) { HuntingBuddy.allocate }
 
     before do
-      buddy.instance_variable_set(:@prehunt_buff_waggle, 'prehunt_buffs')
-      buddy.instance_variable_set(:@prehunt_buffing_room, 1234)
-      allow(DRCT).to receive(:walk_to)
+      allow(DRC).to receive(:message)
+      allow(DRC).to receive(:verify_script).and_return(true)
       allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(DRCT).to receive(:walk_to)
+      allow(buddy).to receive(:pause) { |seconds = 1| pauses << seconds }
+      allow(Script).to receive(:start_child) { |name, args| started << [name, args] && child_script }
     end
 
-    it 'walks to the buffing room and runs buff with the waggle set when it exists' do
-      buddy.instance_variable_set(:@settings, OpenStruct.new(waggle_sets: { 'prehunt_buffs' => {} }))
+    describe '#run_blocking_script' do
+      it 'starts the script as a child of hunting-buddy, quoting an argument that has a space' do
+        buddy.run_blocking_script('buff', ['prehunt', 'two words'])
 
-      buddy.check_prehunt_buffs
+        expect(started).to eq([['buff', 'prehunt "two words"']])
+        expect(DRC).not_to have_received(:wait_for_script_to_complete)
+      end
 
-      expect(DRCT).to have_received(:walk_to).with(1234)
-      expect(DRC).to have_received(:wait_for_script_to_complete).with('buff', ['prehunt_buffs'])
+      it 'starts a script with no arguments with an empty argument string' do
+        buddy.run_blocking_script('restock')
+
+        expect(started).to eq([['restock', '']])
+      end
+
+      it 'waits two seconds, then half a second at a time until the script has ended, and returns it' do
+        script = child_script(3)
+        allow(Script).to receive(:start_child).and_return(script)
+
+        expect(buddy.run_blocking_script('sell-loot')).to be(script)
+        expect(pauses).to eq([2, 0.5, 0.5, 0.5])
+      end
+
+      it 'waits on that script itself, not on the visible script list (a hidden parent hides its children)' do
+        script = child_script(1)
+        allow(Script).to receive(:start_child).and_return(script)
+        allow(Script).to receive(:running).and_return([])
+
+        buddy.run_blocking_script('sell-loot')
+
+        expect(pauses).to eq([2, 0.5])
+      end
+
+      it 'returns nil without waiting when Lich does not start the script' do
+        allow(Script).to receive(:start_child).and_return(nil)
+
+        expect(buddy.run_blocking_script('no-such-script')).to be_nil
+        expect(pauses).to be_empty
+      end
+
+      it 'still tries to start a script verify_script cannot find, as DRC.wait_for_script_to_complete does' do
+        allow(DRC).to receive(:verify_script).and_return(false)
+
+        buddy.run_blocking_script('custom-thing', ['x'])
+
+        expect(DRC).to have_received(:verify_script).with('custom-thing')
+        expect(started).to eq([%w[custom-thing x]])
+      end
     end
 
-    it 'does nothing when the waggle set is missing' do
-      buddy.instance_variable_set(:@settings, OpenStruct.new(waggle_sets: {}))
+    describe '#execute_actions' do
+      it 'runs each action, in order, as a child script with its arguments' do
+        buddy.execute_actions(['sell-loot', 'buff prehunt now'])
 
-      buddy.check_prehunt_buffs
+        expect(started).to eq([['sell-loot', ''], ['buff', 'prehunt now']])
+      end
 
-      expect(DRCT).not_to have_received(:walk_to)
+      it 'waits for each action to end before starting the next' do
+        allow(Script).to receive(:start_child) { |name, _args| started << [name, pauses.size] && child_script(2) }
+
+        buddy.execute_actions(%w[first second])
+
+        expect(started).to eq([['first', 0], ['second', 3]])
+      end
+    end
+
+    describe '#check_prehunt_buffs' do
+      before do
+        buddy.instance_variable_set(:@prehunt_buff_waggle, 'prehunt_buffs')
+        buddy.instance_variable_set(:@prehunt_buffing_room, 1234)
+      end
+
+      it 'walks to the buffing room and runs buff with the waggle set as a child script when the set exists' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(waggle_sets: { 'prehunt_buffs' => {} }))
+
+        buddy.check_prehunt_buffs
+
+        expect(DRCT).to have_received(:walk_to).with(1234)
+        expect(started).to eq([%w[buff prehunt_buffs]])
+      end
+
+      it 'does nothing when the waggle set is missing' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(waggle_sets: {}))
+
+        buddy.check_prehunt_buffs
+
+        expect(DRCT).not_to have_received(:walk_to)
+        expect(started).to be_empty
+      end
+    end
+
+    describe '#enter_escort_zone' do
+      it 'walks to the escort base and takes bescort in as a child script' do
+        buddy.enter_escort_zone({ 'base' => 9, 'area' => 'ship_area', 'enter' => 'board' })
+
+        expect(DRCT).to have_received(:walk_to).with(9)
+        expect(started).to eq([['bescort', 'ship_area board']])
+        expect(buddy.instance_variable_get(:@exit)).to eq(%w[ship_area exit])
+      end
     end
   end
 
