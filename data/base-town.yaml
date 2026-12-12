@@ -16,10 +16,10 @@ Crossing:
     id: 8285
   family_vault:
     id: 15016
-  metal_repair: &catrox
-    id: 19093
-    name: Catrox
-  leather_repair: *catrox
+  repairers:
+    - &catrox
+      id: 19093
+      name: Catrox
   shipment_clerk:
     id: 8916
   stable:
@@ -338,10 +338,10 @@ Leth Deriel:
   nexus: *crossing_nexus # Crossing
   vault:
     id: 4488
-  leather_repair: &verrys
-    id: 51797
-    name: Verrys
-  metal_repair: *verrys
+  repairers:
+    - &verrys
+      id: 51797
+      name: Verrys
   gemshop:
     id: 50268
     name: Ghendil
@@ -415,10 +415,10 @@ Shard:
   tannery:
     id: 19340
     name: Tremagis
-  leather_repair: &ylono
-    id: 19270
-    name: Ylono
-  metal_repair: *ylono
+  repairers:
+    - &ylono
+      id: 19270
+      name: Ylono
   npc_empath:
     id: 8908
   locksmithing:
@@ -670,10 +670,10 @@ Steelclaw Clan:
     id: 19399
   trader_outpost:
     id: 2874
-  metal_repair: &granzer
-    id: 9639
-    name: Granzer
-  leather_repair: *granzer
+  repairers:
+    - &granzer
+      id: 9639
+      name: Granzer
   deposit: *shard_deposit
 Stone Clan:
   currency: kronars
@@ -702,10 +702,10 @@ Wolf Clan:
     id: 8997
   trader_outpost:
     id: 1533
-  leather_repair: &randal
-    id: 1544
-    name: Randal
-  metal_repair: *randal
+  repairers:
+    - &randal
+      id: 1544
+      name: Randal
   deposit: *crossing_deposit
   tannery:
     id: 1542
@@ -735,13 +735,13 @@ Riverhaven:
   tannery:
     id: 7956
     name: Fara
-  leather_repair: &unspiek
-    id: 8737
-    name: Unspiek
+  repairers:
+    - &unspiek
+      id: 8737
+      name: Unspiek
   locksmithing:
     id: 19096
     name: Ss'Thran
-  metal_repair: *unspiek
   npc_empath:
     id: 8720
   exchange:
@@ -854,8 +854,8 @@ Rossman's Landing:
   gemshop:
     id: 12416
     name: Barberry
-  leather_repair: *unspiek
-  metal_repair: *unspiek
+  repairers:
+    - *unspiek
   perceive_health_rooms:
     - 7670
     - 7676
@@ -876,12 +876,13 @@ Therenborough:
     id: 3232
   trader_outpost:
     id: 3155
-  leather_repair: &theren_leather
-    id: 12209
-    name: Kamze
-  metal_repair: &theren_metal
-    id: 12218
-    name: Dagul
+  repairers:
+    - &dagul
+      id: 12218
+      name: Dagul
+    - &kamze
+      id: 12209
+      name: Kamze
   deposit: &theren_deposit
     id: 3226
   exchange: &theren_exchange
@@ -941,8 +942,9 @@ Langenfirth:
     id: 13414
   trader_outpost:
     id: 3407
-  leather_repair: *theren_leather
-  metal_repair: *theren_metal
+  repairers:
+    - *kamze
+    - *dagul
   deposit: *theren_deposit
   exchange:
     << : *theren_exchange
@@ -1001,10 +1003,10 @@ Ratha:
     id: 4947
   vault:
     id: 14433
-  leather_repair: &raven
-    id: 10752
-    name: Raven
-  metal_repair: *raven
+  repairers:
+    - &raven
+      id: 10752
+      name: Raven
   deposit:
     id: 7207
   exchange:
@@ -1104,12 +1106,11 @@ Aesry:
   currency: lirums
   vault:
     id: 14625
-  leather_repair:
-    id: 7229
-    name: Sefu
-  metal_repair:
-    id: 96
-    name: Shh'yris
+  repairers:
+    - id: 96
+      name: Shh'yris
+    - id: 7229
+      name: Sefu
   deposit:
     id: 7224
   exchange:
@@ -1209,10 +1210,10 @@ Mer'Kresh:
   pawnshop:
     id: 11832
     name: Oweede
-  metal_repair: &diwitt
-    id: 11807
-    name: Diwitt
-  leather_repair: *diwitt
+  repairers:
+    - &diwitt
+      id: 11807
+      name: Diwitt
   tannery:
     id: 8827
     name: Scupper
@@ -1278,10 +1279,10 @@ Hibarnhvidar:
     id: 7412
   trader_outpost:
     id: 3903
-  leather_repair: &ladar
-    id: 11206
-    name: Ladar
-  metal_repair: *ladar
+  repairers:
+    - &ladar
+      id: 11206
+      name: Ladar
   deposit: &hib_deposit
     id: 8883
   exchange: &hib_exchange
@@ -1426,10 +1427,10 @@ Boar Clan:
     id: 13675
   trader_outpost:
     id: 4106
-  leather_repair: &tuzra
-    id: 12174
-    name: Tuzra
-  metal_repair: *tuzra
+  repairers:
+    - &tuzra
+      id: 12174
+      name: Tuzra
   deposit: *hib_deposit
   exchange:
     << : *hib_exchange
@@ -1510,12 +1511,11 @@ Fang Cove:
   tannery:
     id: 8394
     name: Gorund
-  leather_repair:
-    id: 8391
-    name: Lakyan
-  metal_repair:
-    id: 8392
-    name: Osmandikar
+  repairers:
+    - id: 8392
+      name: Osmandikar
+    - id: 8391
+      name: Lakyan
   npc_empath:
     id: 8393
 Muspar'i:
@@ -1529,10 +1529,10 @@ Muspar'i:
     id: 14288
   trader_outpost:
     id: 14282
-  metal_repair: &fekoeti
-    id: 11124
-    name: Fekoeti
-  leather_repair: *fekoeti # repairs both per game update; leather NPC was historically "on the Oasis"
+  repairers:
+    - &fekoeti
+      id: 11124
+      name: Fekoeti
   deposit:
     id: 305
   exchange:
@@ -1596,10 +1596,10 @@ Ain Ghazal:
   #Needs attunement_rooms
 Hara'jaal:
   currency: lirums
-  leather_repair: &ushei
-    id: 15313
-    name: Ushei
-  metal_repair: *ushei
+  repairers:
+    - &ushei
+      id: 15313
+      name: Ushei
   deposit:
     id: 15314
   exchange:

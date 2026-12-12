@@ -391,6 +391,134 @@ RSpec.describe Repair do
     end
   end
 
+  # Which repairer the items go to: the town's first in base-town.yaml
+  # `repairers`, or the first town_repairer name that repairs in the repair
+  # town (the contract of lich-5's DRCT.town_repairer, which repair.lic
+  # mirrors until a lich-5 release ships it).
+  describe 'the repairer (town_repairer)' do
+    include_context 'a ;repair run'
+
+    def handed_to
+      steps.grep(/^give my (?!ticket ).* to /).map { |command| command.split.last }.uniq
+    end
+
+    it "goes to Kamze in Langenfirth by default, the first of the town's repairers" do
+      settings.hometown = 'Langenfirth'
+
+      expect { run_repair }.not_to raise_error
+      expect(steps.grep(/^walk to/).uniq).to eq(['walk to 12209'])
+      expect(handed_to).to eq(['Kamze'])
+      expect(messages).to be_empty
+    end
+
+    it 'goes to the repairer town_repairer names, whatever its letter case and spaces' do
+      settings.hometown = 'Therenborough'
+      settings.town_repairer = ' kamze '
+
+      expect { run_repair }.not_to raise_error
+      expect(steps.grep(/^walk to/).uniq).to eq(['walk to 12209'])
+      expect(handed_to).to eq(['Kamze'])
+      expect(messages).to be_empty
+    end
+
+    it 'takes the first name of a list that repairs in the repair town, passing over repairers of other towns quietly' do
+      settings.hometown = 'Langenfirth'
+      settings.town_repairer = %w[Catrox Dagul Kamze]
+
+      expect { run_repair }.not_to raise_error
+      expect(handed_to).to eq(['Dagul'])
+      expect(messages).to be_empty
+    end
+
+    it "uses the town's first repairer when no name in town_repairer repairs there" do
+      settings.town_repairer = 'Kamze'
+
+      expect { run_repair }.not_to raise_error
+      expect(steps).to eq(full_run_at_catrox)
+      expect(messages).to be_empty
+    end
+
+    it 'names a town_repairer name that is no repairer in any town, and still uses a later name that is' do
+      settings.hometown = 'Therenborough'
+      settings.town_repairer = %w[Kamz Kamze]
+
+      expect { run_repair }.not_to raise_error
+      expect(handed_to).to eq(['Kamze'])
+      expect(messages).to eq(['town_repairer Kamz is no repairer in base-town.yaml; using Kamze in Therenborough.'])
+    end
+
+    it 'names every such name, and uses the default when none matches' do
+      settings.town_repairer = %w[Bob Kamz]
+
+      expect { run_repair }.not_to raise_error
+      expect(steps).to eq(full_run_at_catrox)
+      expect(messages).to eq(['town_repairer Bob and Kamz are no repairers in base-town.yaml; using Catrox in Crossing.'])
+    end
+
+    it 'says town_repairer takes names when it is something else, and uses the default' do
+      settings.town_repairer = { 'Therenborough' => 'Kamze' }
+
+      expect { run_repair }.not_to raise_error
+      expect(steps).to eq(full_run_at_catrox)
+      expect(messages).to eq(['town_repairer takes a name or a list of names; using Catrox in Crossing.'])
+    end
+
+    it 'says nothing of a bad town_repairer on a run repair_timer skips' do
+      UserVars.repair_timer_snap = Time.now - 3600
+      settings.town_repairer = 'Bob'
+
+      expect { run_repair }.to raise_error(SystemExit)
+      expect(steps).to be_empty
+      expect(messages).to be_empty
+    end
+
+    # A data/custom/base-town.yaml replaces the shipped file whole, so an older
+    # copy still has the metal_repair / leather_repair keys.
+    context 'with an older data/custom/base-town.yaml (metal_repair and leather_repair, no repairers)' do
+      let(:town_data) do
+        {
+          'Langenfirth' => { 'currency' => 'Lirums', 'deposit' => { 'id' => 1 },
+                             'leather_repair' => { 'id' => 12_209, 'name' => 'Kamze' }, 'metal_repair' => { 'id' => 12_218, 'name' => 'Dagul' } },
+          'Shard'       => { 'currency' => 'Dokoras', 'deposit' => { 'id' => 2 }, 'leather_repair' => { 'id' => 19_270, 'name' => 'Ylono' } }
+        }
+      end
+
+      it 'keeps the metal repairer first (Dagul in Langenfirth)' do
+        settings.hometown = 'Langenfirth'
+
+        expect { run_repair }.not_to raise_error
+        expect(handed_to).to eq(['Dagul'])
+      end
+
+      it 'takes the leather repairer when the town has no metal one' do
+        settings.hometown = 'Shard'
+
+        expect { run_repair }.not_to raise_error
+        expect(handed_to).to eq(['Ylono'])
+      end
+
+      it 'lists a repairer anchored under both old keys once, and takes repairers written as one entry' do
+        reader = Repair.allocate
+        ylono = { 'id' => 19_270, 'name' => 'Ylono' }
+
+        expect(reader.town_repairers('metal_repair' => ylono, 'leather_repair' => ylono)).to eq([ylono])
+        expect(reader.town_repairers('repairers' => ylono)).to eq([ylono])
+        expect(reader.town_repairers('repairers' => [{ 'name' => 'Ylono' }, ylono, 'Ylono'])).to eq([ylono])
+        expect(reader.town_repairers('repairers' => [], 'metal_repair' => ylono)).to eq([ylono])
+        expect(reader.town_repairers(nil)).to eq([])
+      end
+
+      it 'still honours town_repairer among the two' do
+        settings.hometown = 'Langenfirth'
+        settings.town_repairer = 'Kamze'
+
+        expect { run_repair }.not_to raise_error
+        expect(handed_to).to eq(['Kamze'])
+        expect(messages).to be_empty
+      end
+    end
+  end
+
   # ;repair drop_off [words]: hand in only; the tickets are collected later
   # with pick_up.
   describe 'drop_off' do

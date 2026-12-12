@@ -814,6 +814,19 @@ healing_plant_nouns:
 # override the repair location to use instead of hometown
 force_repair_town:
 
+# Used by crossing-repair and repair. Which repairer to hand your gear to, where the repair town has
+# more than one in base-town.yaml (Therenborough and Langenfirth: Dagul and Kamze; Aesry:
+# Shh'yris and Sefu; Fang Cove: Osmandikar and Lakyan). Every repairer repairs every item.
+# A name, or a list of names matched ignoring case: the first that repairs in the repair town
+# is used, else the town's first repairer (Dagul in Therenborough, Kamze in Langenfirth,
+# Shh'yris in Aesry, Osmandikar in Fang Cove). Names of repairers in other towns are passed
+# over, so one list can serve several towns; a name that is no repairer anywhere is reported.
+# town_repairer: Kamze
+# town_repairer:
+#   - Dagul
+#   - Sefu
+town_repairer:
+
 # Set a room for spells training via magic-training script.
 magic_training_room:
 # Spellcasting (and Khri) settings

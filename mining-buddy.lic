@@ -84,7 +84,12 @@ class MiningBuddy
     DRCC.stow_crafting_item(@mining_implement, @bag, @forging_belt)
     return unless /roundtime/i =~ result
 
-    repair = get_data('town')[@hometown]['metal_repair']
+    repair = town_repairer
+    unless repair
+      DRC.message("No repairer for #{@hometown} in base-town.yaml; not repairing your #{@mining_implement}.")
+      return
+    end
+
     DRCT.walk_to(repair['id'])
     DRCC.get_crafting_item(@mining_implement, @bag, @bag_items, @forging_belt)
     DRC.bput("give #{repair['name']}", 'Just give it to me again', "If you agree, give it to me again", "You don't need to specify the object", "Please don't lose this ticket!", "You hand.*")
@@ -92,6 +97,17 @@ class MiningBuddy
     pause 10 until DRC.bput('look at my ticket', 'should be ready by now', 'Looking at the') == 'should be ready by now'
     DRC.bput("give #{repair['name']}", 'You hand', 'takes your ticket')
     DRCC.stow_crafting_item(@mining_implement, @bag, @forging_belt)
+  end
+
+  # The hometown's repairer in base-town.yaml: the first of its `repairers`
+  # list, else its metal_repair, else its leather_repair (the older keys, in
+  # a data/custom/base-town.yaml copied before the list); nil when the town
+  # has none or is not listed.
+  #
+  # @return [Hash, nil] {'id' => room, 'name' => repairer}
+  def town_repairer
+    data = get_data('town')[@hometown]
+    data && (data['repairers']&.first || data['metal_repair'] || data['leather_repair'])
   end
 
   def mine_rooms(rooms)
