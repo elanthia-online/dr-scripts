@@ -14,10 +14,19 @@
   ;repair pick_up                    # collect the tickets of the last drop_off (or of the town named)
   ;repair forging self_repair        # wire brush and oil on your own forging tools, where you stand
   ;repair reset_town                 # forget the town of the last drop_off
-  ;repair debug                      # say what it decides and why
+  ;repair debug                      # say what it decides and why (UserVars.repair_debug, or
+                                     # crossing-repair's UserVars.crossing_repair_debug, for every run)
+
+  Any other word is, in this order: a settings file (<Character>-<word>.yaml), a discipline, or an
+  item. Every item named is looked for (inventory, then TAP) before the run banks or walks: one not
+  found is skipped, and a word that is none of these stops the run. An item got where TAP may not
+  see it (a belt tool, gear with tie_to or transforms_to, anything in an eddy portal) is checked
+  when it is got instead. pick_up does not look: the items are at the repairer.
 
   The repair town: the town named, else (pick_up only) the town of the last drop_off, else
   force_repair_town, repair_town (its older name) or fang_cove_override_town, else hometown.
+  A town setting that names no town, or a town with no repairer, is not used: the run repairs
+  in the hometown and says so.
 =end
 
 class Repair
@@ -118,26 +127,26 @@ class Repair
   DISCIPLINES = %w[forging tinkering carving shaping outfitting alchemy enchanting engineering].freeze
 
   def initialize
+    # Whole words only, so a settings file such as <Character>-workforce.yaml is still read.
     arg_definitions = [
       [
-        { name: 'drop_off', regex: /drop_off/i, optional: true, description: 'Hand gear in and keep the tickets, to collect later with pick_up' },
-        { name: 'pick_up', regex: /pick_up/i, optional: true, description: 'Collect the tickets of the last drop_off' },
-        { name: 'self_repair', regex: /self_repair/i, optional: true, description: 'Use wire brush and oil to repair items yourself. WARNING: LOTS OF RT, even with techs.' },
+        { name: 'drop_off', regex: /^drop_off$/i, optional: true, description: 'Hand gear in and keep the tickets, to collect later with pick_up' },
+        { name: 'pick_up', regex: /^pick_up$/i, optional: true, description: 'Collect the tickets of the last drop_off' },
+        { name: 'self_repair', regex: /^self_repair$/i, optional: true, description: 'Use wire brush and oil to repair items yourself. WARNING: LOTS OF RT, even with techs.' },
         { name: 'town', regex: $HOMETOWN_REGEX, optional: true, description: 'Town to repair in' },
-        { name: 'reset_town', regex: /reset_town/i, optional: true, description: 'Forget the town of the last drop_off' },
-        # Whole words only, so a settings file such as <Character>-workforce.yaml is still read.
+        { name: 'reset_town', regex: /^reset_town$/i, optional: true, description: 'Forget the town of the last drop_off' },
         { name: 'force', regex: /^force(_repair)?$/i, optional: true, description: 'Repair the gear, ignoring repair_timer' },
         { name: 'debug', regex: /^debug$/i, optional: true, description: 'Say what it decides and why' }
       ]
     ]
 
-    # Any other word names a settings file (as in combat-trainer: `repair Crossing task` also
-    # reads <Character>-task.yaml, last, so its repair_timer or any other setting wins), a
-    # discipline, or an item.
+    # Any other word names, in this order, a settings file (as in combat-trainer: `repair
+    # Crossing task` also reads <Character>-task.yaml, last, so its repair_timer or any other
+    # setting wins), a discipline, or an item.
     args = parse_args(arg_definitions, true)
     reset_town(true) if args.reset_town
     Flags.add(PROPER_REPAIR_FLAG, PROPER_REPAIR_PATTERN)
-    @debug = args.debug || UserVars.crossing_repair_debug
+    @debug = args.debug || UserVars.repair_debug || UserVars.crossing_repair_debug
 
     @settings_files = args.flex.select { |word| settings_file_exists?(word) }
     words = args.flex - @settings_files
@@ -156,7 +165,8 @@ class Repair
     # For the re-run command stop_repair prints.
     @town_arg = args.town
     @mode_words = [mode, *words].compact
-    @named_items = named_items(words) unless words.empty?
+    # Every item named is looked for before the run banks or walks; pick_up's are at the repairer.
+    @named_items = named_items(words, look_for: !args.pick_up) unless words.empty?
 
     # nil: the hometown is missing or names no town, said after the timer check.
     town = resolve_town(args.town, pick_up: args.pick_up)
@@ -778,9 +788,10 @@ class Repair
     end
   end
 
-  # Stops, before anything is sent to the game, when a word is none of: a
-  # settings file, a discipline, an item the gear or tool settings name, or
-  # an item TAP finds.
+  # Stops, before the run banks, walks or hands anything in, when a word is
+  # none of: a settings file, a discipline, an item the gear or tool settings
+  # name, or an item DRCI.exists? finds (the only command sent before the stop
+  # is its `tap my <word>`).
   #
   # @param words [Array<String>] the words that name no settings file
   # @return [void]
@@ -805,23 +816,104 @@ class Repair
     return true if belt_entry(word) || belt_entry(word, inside_name: true)
     return true if toolset_entry(word) || toolset_entry(word, inside_name: true)
 
-    DRCI.exists?(word)
+    found?(word)
+  end
+
+  # Whether lich-5's DRCI.exists? finds the item: in the inventory, else with
+  # `tap my <item>`. Asked once per name, so a word looked up to tell an item
+  # from a word that names nothing is not TAPped again.
+  #
+  # @param item [String]
+  # @return [Boolean]
+  def found?(item)
+    @found ||= {}
+    @found[item] = DRCI.exists?(item) unless @found.key?(item)
+    @found[item]
   end
 
   # The items for the words given, less any still immune after Proper Forging
-  # Tool Care. Exits when that leaves none.
+  # Tool Care and, when look_for is set, any not found on the character.
+  # Exits when that leaves none.
   #
   # @param words [Array<String>] discipline and item words
+  # @param look_for [Boolean] whether to look for each item (#items_found)
   # @return [Array<String>] item names
-  def named_items(words)
+  def named_items(words, look_for: true)
     items = build_list(words)
     exit if items.empty?
 
     items.reject! { |item| is_immune?(item) }
-    return items unless items.empty?
+    if items.empty?
+      DRC.message("All items queued for repair remain immune to damage, exiting")
+      exit
+    end
+    look_for ? items_found(items) : items
+  end
 
-    DRC.message("All items queued for repair remain immune to damage, exiting")
+  # The items found on the character, looked for before the run banks or
+  # walks. One not found is reported and skipped, and listed again after the
+  # hand-ins (#report_missing) as one the hand-in could not get is. When none
+  # is found the run stops here.
+  #
+  # An item the hand-in gets where TAP may not see it is not looked for
+  # (#beyond_tap?): lich-5's belt get or EquipmentManager reports one that
+  # is missing at the hand-in, as before.
+  #
+  # @param items [Array<String>] item names
+  # @return [Array<String>] those found
+  def items_found(items)
+    found, gone = items.partition { |item| beyond_tap?(item) || found?(item) }
+    gone.each do |item|
+      DRC.message("Missing #{item}, skipping")
+      (@missing ||= []) << item
+    end
+    return found unless found.empty?
+
+    DRC.message('None of the items named was found on you. Nothing to repair.')
     exit
+  end
+
+  # Whether the hand-in gets the item where TAP may not see it, so it is not
+  # looked for before the run banks:
+  # - a tool tied to a belt (#belt_tool?), or gear with tie_to, which lich-5
+  #   unties at the hand-in (no log on file shows whether TAP finds one);
+  # - gear with transforms_to, which EquipmentManager#get_item? makes from
+  #   its other form, so it is not on the character under its own name;
+  # - an item in an eddy portal (gear whose container is one, or a toolset
+  #   entry when the crafting container is one), which lich-5 gets only
+  #   after a LOOK in the portal (DRCI.get_item_unsafe falls back to
+  #   get_item_from_eddy_portal?); whether TAP finds one is not on file.
+  #
+  # @param item [String]
+  # @return [Boolean]
+  def beyond_tap?(item)
+    return true if belt_tool?(item)
+    return true if portal?(@bag) && (toolset_entry(item) || toolset_entry(item, inside_name: true))
+
+    gear = gear_named(item)
+    return false unless gear
+
+    !gear.tie_to.nil? || !gear.transforms_to.nil? || portal?(gear.container)
+  end
+
+  # Whether a container is an eddy portal, as lich-5's DRCI.get_item_unsafe
+  # tells one (/\bportal\b/i).
+  #
+  # @param container [String, nil]
+  # @return [Boolean]
+  def portal?(container)
+    /\bportal\b/i.match?(container.to_s)
+  end
+
+  # Whether smart_get_gear may untie the item from a belt: a belt entry names
+  # it, either way round, and lich-5's belt lookup can take the name.
+  #
+  # @param item [String]
+  # @return [Boolean]
+  def belt_tool?(item)
+    return false unless lich_belt_name?(item)
+
+    !(belt_entry(item) || belt_entry(item, inside_name: true)).nil?
   end
 
   # The name of every gear item not marked skip_repair, for self_repair.
