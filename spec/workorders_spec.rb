@@ -2111,6 +2111,28 @@ RSpec.describe WorkOrders do
       expect(Lich::Messaging).not_to have_received(:msg).with('bold', anything)
     end
 
+    # Leth Deriel's repairer, should a data/custom copy point workorders at
+    # her: her quote ends "to do so" and her refusal for coin is her own
+    # (log of 2026-12-11). Her price is read from the quote and the bank run
+    # asks for ten times it, as for any repairer short of coin; the
+    # withdrawal fails here, so no ticket wording of hers is needed.
+    it "reads Verrys' price and her refusal for coin, and goes to the bank for ten times it" do
+      verrys_quote = %(The Crafty Lady Verrys looks over the hauberk and says, "I could repair that in about 10 roisaen, ) +
+                     %(and it would cost 243909 Kronars to do so.  If you agree, give it to me again.")
+      verrys_no_coin = %(Crafty Lady Verrys shakes her head with a sigh.  "Sorry, sir, but you don't have the coin for that.")
+      world = repair_world(npc: 'Verrys', room: 300, withdraw: false, answers: { 'hauberk' => [verrys_quote, verrys_no_coin] })
+
+      workorders.send(:repair_items, { 'repair-room' => 300, 'repair-npc' => 'Verrys' }, ['hauberk'])
+
+      gives = world[:log].filter_map { |room, command, line| [room, line] if command == 'give Verrys' }
+      expect(gives).to eq([[300, verrys_quote], [300, verrys_no_coin]])
+      expect(DRCM).to have_received(:ensure_copper_on_hand).with(2_439_090, anything, anything).once
+      expect(Lich::Messaging).to have_received(:msg).with('plain', 'WorkOrders: Short on coin; withdrawing 2439090 for hauberk repair.').once
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: Bank withdrawal failed; skipping hauberk repair.').once
+      expect(Lich::Messaging).not_to have_received(:msg).with('bold', /Unexpected response|Unable to fund/)
+      expect([$right_hand, $left_hand, world[:room]]).to eq([nil, nil, 300])
+    end
+
     # confirm_repair's put-away of the new ticket failed: it is still in the
     # right hand when collection begins, and is handed in, not stopped at.
     it 'hands in the repair ticket confirm_repair could not put away, with no GET for it' do

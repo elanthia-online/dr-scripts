@@ -13185,6 +13185,19 @@ RSpec.describe TaskMaster do
       expect(DRCC).to have_received(:stow_crafting_item).with('mortar', 'duffel bag', 'alchemy belt')
     end
 
+    # Leth Deriel's repairer's quote and refusal for coin (log of
+    # 2026-12-11), her wording read as the other repairers' is: the
+    # refusal is named, not waited out as no answer.
+    it "says so and puts the tool away when Verrys' wording turns the second give down for coin" do
+      verrys_quote = %(The Crafty Lady Verrys looks over the hauberk and says, "I could repair that in about 10 roisaen, ) +
+                     %(and it would cost 243909 Kronars to do so.  If you agree, give it to me again.")
+      drop(verrys_quote, %(Crafty Lady Verrys shakes her head with a sigh.  "Sorry, sir, but you don't have the coin for that."))
+
+      expect(sent).to eq(['give Rangu', 'give Rangu'])
+      expect(DRC).to have_received(:message).with("No repair ticket for the mortar (you don't have the coin for that); putting it away.")
+      expect(DRCC).to have_received(:stow_crafting_item).with('mortar', 'duffel bag', 'alchemy belt')
+    end
+
     it 'takes every reply from the shipped base-crafting.yaml, and says so once, when the data (a stale data/custom copy) has none' do
       ship
       tm = build(repair_replies: nil)
