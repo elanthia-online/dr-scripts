@@ -154,15 +154,25 @@ class CrossingRepair
     @repairers = repair_info.keys
 
     # Run through each item with respective metal or leather repairer, turning in items for repair.
-    # Stop handing in as soon as something can't be put away: carrying on fills the other hand.
+    # Stop handing in as soon as something can't be put away (carrying on fills the other hand),
+    # or a repairer can't be reached (the timer must not be reset as if the items were repaired).
     # The tickets already out are collected first, while a hand is still free, so a stopped
     # run never leaves a repaired item at the repairer with nothing to go back for it.
-    repair_info.each do |repairer, items|
+    repair_info.each_with_index do |(repairer, items), index|
       DRC.message("Repairing at #{repairer}") if $debug_mode_crossing_repair
-      next if repair_at(repairer['name'], repairer['id'], items)
+      next if items.nil? || items.empty?
+
+      problem =
+        if !DRCT.walk_to(repairer['id'])
+          left = repair_info.values.drop(index).flatten.compact.map(&:short_name)
+          "Could not walk to #{repairer['name']} (room #{repairer['id']}); not handed in: #{left.join(', ')}."
+        elsif !repair_at(repairer['name'], repairer['id'], items)
+          "Could not put away #{held_items}."
+        end
+      next unless problem
 
       collect_tickets(repair_info)
-      stop_repair("Could not put away #{held_items}.")
+      stop_repair(problem)
     end
 
     # Deposit remaining coins unless we have setting to skip.
@@ -214,6 +224,16 @@ class CrossingRepair
     leather_repairer = @hometown_data['leather_repair'] || @hometown_data['metal_repair']
     metal_repairer = @hometown_data['metal_repair'] || @hometown_data['leather_repair']
 
+    # If we have no repairers specified for this town, message user to specify a different town.
+    # If they believe a repairer should exist for this town, direct them to submit an issue. Exit.
+    # Checked before the bank, so a town with no repairer doesn't withdraw coin for nothing.
+    unless leather_repairer || metal_repairer
+      DRC.message("No repairers found for #{town || settings['hometown']} in base-town.yaml. Please choose a different town.")
+      DRC.message("To add repairers for this town, please submit an issue on GitHub:")
+      DRC.message("https://github.com/elanthia-online/dr-scripts/issues")
+      exit
+    end
+
     # If we have no currency listed for our target town in base-town, we can't do anything, not even
     # check if we have enough coin to exceed our yaml-specified repair_withdrawl_amount, since
     # we don't know the requisite currency for the repair shop! Otherwise, if we know the currency,
@@ -244,15 +264,6 @@ class CrossingRepair
       end
     end
 
-    # If we have no repairers specified for this town, message user to specify a different town.
-    # If they believe a repairer should exist for this town, direct them to submit an issue. Exit.
-    unless leather_repairer || metal_repairer
-      DRC.message("No repairers found for #{town} in base-town.yaml. Please choose a different town.")
-      DRC.message("To add repairers for this town, please submit an issue on GitHub:")
-      DRC.message("https://github.com/elanthia-online/dr-scripts/issues")
-      exit
-    end
-
     # If we've not exited above, we're validated ready to repair.
     # Populate a hash of items to repair at either leather or metal repairer, or both.
     leather_repair_info = { leather_repairer => leather_items_to_repair }
@@ -263,11 +274,10 @@ class CrossingRepair
     return repair_info
   end
 
-  # Head to the appropriate repair spot. Return if we can't get there. Call the repair method.
+  # Hands in each item at the repairer, who repair_handler has already walked to.
   # Returns false if an item or ticket could not be put away, so the caller stops.
   def repair_at(repairer, target_room, items)
     return true if items.nil? || items.empty?
-    return true unless DRCT.walk_to(target_room)
 
     # Where to come back to after fetching coin (repair_short_of_coin).
     @repair_room = target_room
