@@ -570,23 +570,18 @@ gear:
 #ARMOR
 - :adjective: demonscale
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :name: cowl
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :name: longcoat
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :name: greaves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
@@ -638,15 +633,12 @@ gear:
 - :name: nightstick
   :wield: true
 - :name: sling
-  :is_leather: true
   :wield: true
 - :adjective: cypress
   :name: bow
-  :is_leather: true
   :wield: true
 - :adjective: maple
   :name: stonebow
-  :is_leather: true
   :wield: true
 
 ##################################################################

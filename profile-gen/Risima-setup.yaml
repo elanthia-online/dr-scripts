@@ -8,96 +8,79 @@ gear:
   # ARMOR
   - :adjective: ring
     :name: balaclava
-    :is_leather: false
     :hinders_lockpicking: true
     :is_worn: true
   - :adjective: ring
     :name: robe
-    :is_leather: false
     :hinders_lockpicking: false
     :is_worn: true
   - :adjective: round
     :name: sipar
-    :is_leather: false
     :hinders_lockpicking: true
     :is_worn: true
   # ARMOR: scale swap
   - :adjective: scale
     :name: sleeves
-    :is_leather: false
     :hinders_lockpicking: true
     :is_worn: true
   # ARMOR: light swap 
   - :adjective: padded
     :name: sleeves
-    :is_leather: true
     :hinders_lockpicking: true
     :is_worn: true
   # ARMOR: plate swap
   - :adjective: light
     :name: sleeves
-    :is_leather: false
     :hinders_lockpicking: true
     :is_worn: true
   # BRAWL GEAR
   - :adjective: parry
     :name: stick
-    :is_leather: false
     :hinders_lockpicking: false
     :is_worn: true
   - :adjective: brass
     :name: knuckles
-    :is_leather: false
     :hinders_lockpicking: true
     :is_worn: true
   # WEAPONS
   - :adjective:
     :name: cane
-    :is_leather: false
     :hinders_lockpicking: false
     :is_worn: false
   - :adjective: steel
     :name: scythe
-    :is_leather: false
     :hinders_lockpicking: false
     :is_worn: true
   - :adjective:
     :name: latchbow
-    :is_leather: true
     :hinders_lockpicking: false
     :is_worn: false
   - :adjective:
     :name: cutlass
-    :is_leather: false
     :hinders_lockpicking: false
     :is_worn: false
   - :adjective: throwing
     :name: club
-    :is_leather: false
     :hinders_lockpicking: false
     :is_worn: false
     :lodges: false
   - :adjective: throwing
     :name: hammer
-    :is_leather: false
     :hinders_lockpicking: false
     :is_worn: false
     :lodges: false
   - :adjective: bastard
     :name: sword
-    :is_leather: false
     :hinders_lockpicking: false
     :is_worn: false
     :swappable: true
   - :adjective: bar
     :name: mace
-    :is_leather: false
     :hinders_lockpicking: false
     :is_worn: false
     :swappable: true
   - :adjective:
     :name: sling
-    :is_leather: true
     :hinders_lockpicking: false
     :is_worn: false
 gear_sets:

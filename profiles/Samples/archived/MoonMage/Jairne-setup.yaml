@@ -19,80 +19,68 @@ hunting_info:
 gear:
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: rugged
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: rugged
   :name: cowl
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: quilted
   :name: pants
-  :is_leather: true
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: quilted
   :name: shirt
-  :is_leather: true
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: target
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :adjective: oak
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :adjective: triple-weighted
   :name: bola
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
 - :adjective: bar
   :name: mace
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: true
 - :adjective: boar
   :name: spear
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
 gear_sets:

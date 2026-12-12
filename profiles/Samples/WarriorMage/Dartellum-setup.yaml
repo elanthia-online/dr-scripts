@@ -182,34 +182,29 @@ gear:
 # Armor
 - :name: coat
   :adjective: assassin's
-  #:is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :name: cowl
   :adjective: assassin's
-  #:is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: greaves
   :adjective: assassin's
-  #:is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :name: gauntlets
   :adjective: assassin's
-  #:is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :name: gloves
   :adjective: scale
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
@@ -222,26 +217,22 @@ gear:
   :tie_to:
 - :name: gloves
   :adjective: ring
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: gauntlets
   :adjective: plate
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: wraps
   :adjective: elbow
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
 # Weapons
 - :name: crossbow
   :adjective: repeating
-  #:is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
@@ -250,7 +241,6 @@ gear:
   :container: *thigh_bag
 - :name: longbow
   :adjective: battle
-  #:is_leather: true
   :is_worn: false
   :swappable: false
   :tie_to:
@@ -258,7 +248,6 @@ gear:
   :container: *thigh_bag
 - :name: axe
   :adjective: throwing
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to:
@@ -266,7 +255,6 @@ gear:
   :container: *thigh_bag
 - :name: sling
   :adjective:
-  #:is_leather: true
   :is_worn: false
   :swappable: false
   :tie_to:
@@ -274,13 +262,11 @@ gear:
   :container: *thigh_bag
 #- :name: sword
   #:adjective: bastard
-  #:is_leather: false
   #:is_worn: false
   #:swappable: true
   #:container: *thigh_bag
 - :name: staff # Ritual focus - old one
   :adjective: steel
-  #:is_leather: true
   :is_worn: false
   :swappable: false
   :tie_to:
@@ -288,14 +274,12 @@ gear:
   :container: *thigh_bag
 - :name: stick
   :adjective: parry
-  :is_leather: false
   :is_worn: true
   :swappable: false
   :tie_to:
   :wield:
 - :name: hatchet
   :adjective:
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to:
@@ -303,7 +287,6 @@ gear:
   :container: *thigh_bag
 - :name: zills
   :adjective: melted
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to:
@@ -314,155 +297,130 @@ gear:
 # Forging
 - :name: hammer
   :adjective: forging
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: forger's belt
 - :name: tongs
   :adjective: articulated
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: forger's belt
 - :name: bellow
   :adjective: leather
-  #:is_leather: true
   :is_worn: false
   :swappable: false
   :tie_to: forger's belt
 - :name: rod
   :adjective: stirring
-  #:is_leather: true
   :is_worn: false
   :swappable: false
   :tie_to: forger's belt
 - :name: shovel
   :adjective: glaes-edged
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: forger's belt
 - :name: pliers
   :adjective: plain
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to:
 # Outfitting tools
 - :name: needle
   :adjective: knitting
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: tailor's belt
 - :name: needle
   :adjective: sewing
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: tailor's belt
 - :name: yardstick
   :adjective: detailed
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: tailor's belt
 - :name: awl
   :adjective:
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: tailor's belt
 - :name: scraper
   :adjective: hide
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: tailor's belt
 - :name: scissors
   :adjective: serrated
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :name: slickstone
   :adjective:
-  #:is_leather: true
   :is_worn: false
   :swappable: false
   :tie_to:
 # Shaping tools
 - :name: rasp
   :adjective:
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: engineer's belt
 - :name: rifflers
   :adjective: square
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: engineer's belt
 - :name: saw
   :adjective: bone
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: engineer's belt
 - :name: chisels
   :adjective: sharpened
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: engineer's belt
 - :name: saw
   :adjective: curved
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: engineer's belt
 - :name: drawknife
   :adjective:
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :name: shaper
   :adjective:
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to:
 # Enchanting
 - :name: burin
   :adjective:
-  #:is_leather: true
   :is_worn: false
   :swappable: false
   :tie_to: tailor's belt
 - :name: brazier
   :adjective:
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to: tailor's belt
 - :name: fount
   :adjective:
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :skip_repair: true
   :tie_to: tailor's belt
 - :name: rod
   :adjective: fey-bone
-  #:is_leather: true
   :is_worn: false
   :swappable: false
   :tie_to: tailor's belt
 - :name: loop
   :adjective: augmentation
-  #:is_leather: true
   :is_worn: false
   :swappable: false
   :tie_to: tailor's belt
@@ -470,7 +428,6 @@ gear:
 - :name: stamp
   :adjective: basic
   :bound: false
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :hinders_lockpicking:

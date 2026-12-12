@@ -203,58 +203,47 @@ gear:
 #ARMOR
 - :adjective: small
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: mask
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: shirt
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: pants
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: plate
   :name: gauntlet
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 # BRAWLING
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective:
   :name: knuckles
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 # WEAPONS
@@ -282,15 +271,12 @@ gear:
 - :adjective: reflex
   :name: bow
   :wield: true
-  :is_leather: true
 - :adjective: light
   :name: crossbow
   :wield: true
-  :is_leather: true
 - :adjective:
   :name: sling
   :wield: true
-  :is_leather: true
 
 loot_subtractions:
 # - coffer

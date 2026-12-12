@@ -38,71 +38,57 @@ custom_loot_type: treasure
 # Gear settings
 gear:
 - :name: backplate
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :name: breastplate
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: helm
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: tasset
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: quilted
   :name: mask
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: vambraces
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: small
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: light
   :name: spear
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective: forester
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 gear_sets:

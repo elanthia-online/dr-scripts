@@ -319,7 +319,6 @@ gear:
   :is_worn: true
 - :adjective: morgawr
   :name: legwraps
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 #BRAWLING
@@ -362,13 +361,10 @@ gear:
 - :adjective: nisha
   :name: shortbow
   :wield: true
-  :is_leather: true
 - :name: crossbow
   :wield: true
-  :is_leather: true
 - :name: sling
   :wield: true
-  :is_leather: true
 
 # attack_overrides:
 #   Brawling: jab

@@ -40,7 +40,6 @@ climbing_target: xalas
 gear:
 # - :adjective: example
 #   :name: gear
-#   :is_leather: true
 #   :hinders_lockpicking: false
 #   :is_worn: true
 - :adjective: coarse

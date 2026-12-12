@@ -63,64 +63,51 @@ gear:
 ### ARMOR ###
 - :adjective: chain
   :name: helm
-  :is_leather: false
   :is_worn: true
   :hinders_lockpicking: true
 - :adjective: ring
   :name: vambraces
-  :is_leather: false
   :is_worn: true
   :hinders_lockpicking: true
 - :adjective: ring
   :name: greaves
-  :is_leather: false
   :is_worn: true
   :hinders_lockpicking: true
 - :adjective: ring
   :name: lorica
-  :is_leather: false
   :is_worn: true
   :hinders_lockpicking: true
 - :adjective: mail
   :name: gauntlets
-  :is_leather: false
   :is_worn: true
   :hinders_lockpicking: true
 - :adjective: hunting
   :name: leathers
-  :is_leather: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :is_worn: true
 - :adjective: target
   :name: shield
-  :is_leather: false
   :is_worn: true
   :hinders_lockpicking: true
 ### WEAPONS ###
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :is_worn: true
   :hinders_lockpicking: true
 - :adjective: elbow
   :name: spikes
   :is_worn: true
-  :is_leather: false
   :hinders_lockpicking: true
 - :adjective: hickory
   :name: bow
-  :is_leather: true
   :is_worn: true
 - :adjective: glaes 
   :name: jambiya
-  :is_leather: false
   :is_worn: false
 - :adjective: oak-hafted
   :name: cudgel
-  :is_leather: true
 
 gear_sets:
   standard:

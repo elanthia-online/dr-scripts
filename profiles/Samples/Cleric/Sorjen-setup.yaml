@@ -32,88 +32,71 @@ waggle_sets:
 gear:
 - :adjective: light
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: ring
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: scale
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: quilted
   :name: mask
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: quilted
   :name: shirt
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: plate
   :name: gauntlets
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: small
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective:
   :name: bola
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :lodges: false
 - :adjective: flanged
   :name: mace
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective:
   :name: iltesh
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective: forester's
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 gear_sets:

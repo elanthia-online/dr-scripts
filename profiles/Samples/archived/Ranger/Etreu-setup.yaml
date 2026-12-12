@@ -22,118 +22,94 @@ hunting_info:
 gear:
 - :name: balaclava
   :adjective: chain
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: sallet
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :name: vambraces
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :name: greaves
-  :is_leather: false
   :is_worn: true
 - :name: lorica
-  :is_leather: false
   :is_worn: true
 - :name: gauntlet
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :name: shovel
   :adjective: wide
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 - :name: gloves
   :adjective: mail
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: shield
   :adjective: small
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: hauberk
   :adjective: padded
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: stick
   :adjective: parry
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :name: knuckles
   :adjective: brass
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: spikes
   :adjective: elbow
-  :is_leather: false
   :is_worn: true
   :swappable: false
 - :name: longbow
   :adjective: battle
-  :is_leather: true
   :wield: true
 - :name: scythe
   :adjective: steel
-  :is_leather: false
   :is_worn: true
 - :name: maul
   :adjective: senci
-  :is_leather: true
   :is_worn: false
   :wield: true
 - :name: bola
   :adjective:
-  :is_leather: false
   :is_worn: false
   :lodges: false
   :wield: true
 - :name: sling
   :adjective:
-  :is_leather: true
   :is_worn: false
   :wield: true
 - :name: greatsword
   :adjective:
-  :is_leather: false
   :is_worn: false
   :wield: true
 - :name: star
   :adjective:
-  :is_leather: false
   :is_worn: false
   :wield: true
 - :name: falchion
   :adjective:
-  :is_leather: false
   :is_worn: false
   :wield: true
 - :name: cutlass
   :adjective:
-  :is_leather: false
   :wield: true
 - :name: crossbow
   :adjective:
-  :is_leather: true
   :wield: true
 - :name: spear
   :adjective:
-  :is_leather: true
   :wield: true
 gear_sets:
   standard:

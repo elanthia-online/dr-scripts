@@ -137,7 +137,6 @@ dance_skill: Brawling
 gear:
 - :name: balaclava
   :adjective: ring
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
@@ -146,37 +145,31 @@ gear:
   :is_worn: false
 - :name: knuckles
   :adjective: spiked
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: gloves
   :adjective: lamellar
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: shield
   :adjective: small
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: leathers
   :adjective: garg
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
 - :name: spikes
   :adjective: elbow
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
 - :name: stick
   :adjective: parry
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
@@ -185,49 +178,40 @@ gear:
   :tie_to: braided toolstrap
 - :name: tabard
   :adjective: segmented
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
 - :name: vambraces
   :adjective: plate
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
 - :name: greaves
   :adjective: segmented
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
 - :name: sledgehammer
-  :is_leather: false
   :swappable: false
 - :name: sling
   :adjective: staff
   :swappable: false
 - :name: spear
-  :is_leather: false
   :swappable: false
   :tie_to: studded toolstrap
 - :name: spikes
   :adjective: knee
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
 - :name: footwraps
   :adjective: bone
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
 - :name: greatsword
-  :is_leather: false
   :swappable: false
 - :name: broadsword
-  :is_leather: false
   :swappable: false
 - :name: partisan
   :swappable: false
