@@ -1,15 +1,23 @@
 =begin
-  All in one repair script. Can be run with the listed options or any combination of tools, gear, etc.
-    Only restricted in pickup, the pickup routine will go to the last repair location, or the location you designate,
-    if you have any tickets from that repair person.
-  EXAMPLES:
-  ;repair forging                    # runs to your hometown repair shop, drops off and picks up your forging tools
-  ;repair forging self_repair        # Uses wire brush and oil to repair your own forging tools as defined in yaml
-  ;repair forging crossing           # runs to crossing repair shop, drops off and picks up your forging tools
-  ;repair forging drop_off shard     # runs to shard, drops your forging tools at the repair shop for pickup at a later time.
-  ;repair shield "iron bracer" pilum forging shard drop_off
-                                     # runs to shard, drops off your shield, bracer, pilum, and forging tools for pickup at a later time.
-  (probably works)
+  Documentation: https://elanthipedia.play.net/Lich_script_repository#repair
+
+  Repairs your gear at the repair town's repairer, or tools yourself with a wire brush and oil.
+
+  ;repair                            # every gear item not marked skip_repair, once repair_timer has run out (or
+                                     # repair_heuristic_gear calls for it): bank, hand in, deposit, collect, sort
+  ;repair force                      # the same, ignoring repair_timer (force_repair is the same word)
+  ;repair shard                      # the same, in another town
+  ;repair crossing task              # a word naming <Character>-task.yaml reads that settings file too
+  ;repair forging                    # the tools in forging_tools, whatever repair_timer says
+  ;repair shield "iron bracer"       # the items named, whatever repair_timer says
+  ;repair forging drop_off shard     # hand the forging tools in at Shard and keep the tickets
+  ;repair pick_up                    # collect the tickets of the last drop_off (or of the town named)
+  ;repair forging self_repair        # wire brush and oil on your own forging tools, where you stand
+  ;repair reset_town                 # forget the town of the last drop_off
+  ;repair debug                      # say what it decides and why
+
+  The repair town: the town named, else (pick_up only) the town of the last drop_off, else
+  force_repair_town, repair_town (its older name) or fang_cove_override_town, else hometown.
 =end
 
 class Repair
@@ -31,122 +39,997 @@ class Repair
   # gives up on it.
   SELF_REPAIR_MAX_PASSES = 20
 
+  # Flag that catches where an item was got from: "You get a polished belzune
+  # stone mortar from inside your duffel bag." (logged 2026-11-23). Link tags
+  # are allowed around the container, and tags before "You get", for a Lich
+  # that does not strip them. Anchored at the line start, so a get quoted in
+  # room speech can't choose where an item goes back.
+  GOT_FROM_FLAG = 'repair-got-from'.freeze
+  GOT_FROM = %r{^(?:<[^>]+>)*You get .+ from inside your (?:<a[^>]*>)?(?<container>[^.<>]+?)(?:</a>)?\.}
+
+  # Ordinals for looking at each ticket of one repairer ("look at my second Catrox ticket").
+  TICKET_ORDINALS = %w[first second third fourth fifth sixth seventh eighth ninth tenth].freeze
+
+  # LOOK AT a ticket: "Looking at the Catrox ticket you see it is for a loimic
+  # slender awl.  You recall that your awl should be ready any moment now."
+  # Whole line, since DRC.bput returns only what matched.
+  TICKET_LOOK = /^Looking at the .*/
+  TICKET_ITEM = /it is for (?:an? |some |the )?(?<item>.+?)\.(?:\s\s|\s*\z)/
+  NO_TICKET = [/^I could not find/, /^What were you referring to/].freeze
+
+  # GET's other reply when no ticket is left: "I could not find what you were referring
+  # to." lich-5 lists it among GET's not-found replies (common-crafting.rb,
+  # CONSUMABLE_GET_COULD_NOT_FIND); not yet seen in a log as the reply to this GET.
+  # Anchored, so room speech can't end the ticket collection.
+  GET_NOT_FOUND = /^I could not find what you were referring/
+
+  # The repairer's price for an item, in one of two wordings. Most repairers
+  # (Catrox, Granzer, Ylono, the clerks): "Catrox looks over the hauberk and
+  # says, "That will cost 243909 Kronars to repair.  Just give it to me again
+  # if you want, and I'll have it ready in 10 roisaen."" (logged 2026-12-09).
+  # Verrys: "...and it would cost 243909 Kronars to do so.  If you agree, give
+  # it to me again." The cost is in the repair town's copper (Kronars, Lirums
+  # or Dokoras). No logged price has a comma; one is allowed and dropped.
+  #
+  # The price sends the character to the bank for that amount, so it is read
+  # only from the game's own "<repairer> looks over the <item> and says, ""
+  # frame. A player can't put text before the first quote mark of a line
+  # others see (2026-12-11), so room speech ("Bob says, "That will cost
+  # 9999999 ..."") can't set it. A quote in some other frame falls through to
+  # the bare prompts below: the item is still handed in, and only the bank
+  # trip is lost.
+  REPAIR_QUOTE = /^[^"]* looks over the [^"]+ and says, "[^"]*?cost (?<cost>[\d,]+) \w+ to (?:do so|repair)\..*give it to me again/
+
+  # The repairer turning down the second give for want of coin (logged
+  # 2026-12-11: "Crafty Lady Verrys shakes her head with a sigh.  "Sorry, sir,
+  # but you don't have the coin for that.""), and the other repairers' wording
+  # (logged 2026-12-09: "Catrox mutters, "You will need more coin if I am to be
+  # repairing that!""; Granzer says it too).
+  NO_COIN = /you don't have the coin for that|You will need more coin if I am to be repairing that/
+
+  # Every reply to a GIVE at the repairer the script acts on. Anything else
+  # times out and the item is put away. DRC.bput tries them in order and
+  # returns what the first match matched, so REPAIR_QUOTE stays ahead of the
+  # bare prompts, or a quote would come back without its cost.
+  REPAIR_REPLIES = [
+    "There isn't a scratch on that", "I don't work on those here", "I don't repair those here",
+    REPAIR_QUOTE, 'Just give it to me again', 'If you agree, give it to me again',
+    "You don't need to specify the object", "I will not repair something that isn't broken",
+    "Please don't lose this ticket!", "Lucky for you!  That isn't damaged!", NO_COIN,
+    "You can't hand this weapon to another person!"
+  ].freeze
+
+  # Gives of one item in one hand-in (the first give and each "give it to me again"),
+  # after which it is put back unrepaired. A quote and the ticket take two. Fetching
+  # coin starts a new hand-in, once.
+  MAX_GIVES = 4
+
+  # Tries to hand in a ticket the repairer says is not ready, TICKET_WAIT seconds
+  # apart: 40 tries, 20 minutes, before the run stops.
+  TICKET_WAIT = 30
+  TICKET_WAIT_TRIES = 40
+
+  # Settings that name the town to repair in, in the order they are read.
+  # repair_town is the older name of force_repair_town.
+  TOWN_SETTINGS = %w[force_repair_town repair_town fang_cove_override_town].freeze
+
+  # Words that name a crafting discipline: each stands for the tools in its
+  # <discipline>_tools setting (and its <discipline>_belt).
+  DISCIPLINES = %w[forging tinkering carving shaping outfitting alchemy enchanting engineering].freeze
+
   def initialize
-    UserVars.repair_timer_snap ||= Time.now
     arg_definitions = [
       [
-        { name: 'drop_off', regex: /drop_off/i, optional: true, description: 'Drop off gear only, do not pick up' },
-        { name: 'pick_up', regex: /pick_up/i, optional: true, description: 'Pick up items only' },
+        { name: 'drop_off', regex: /drop_off/i, optional: true, description: 'Hand gear in and keep the tickets, to collect later with pick_up' },
+        { name: 'pick_up', regex: /pick_up/i, optional: true, description: 'Collect the tickets of the last drop_off' },
         { name: 'self_repair', regex: /self_repair/i, optional: true, description: 'Use wire brush and oil to repair items yourself. WARNING: LOTS OF RT, even with techs.' },
         { name: 'town', regex: $HOMETOWN_REGEX, optional: true, description: 'Town to repair in' },
-        { name: 'reset_town', regex: /reset_town/i, optional: true, description: 'Clears last town variable' },
-        { name: 'force_repair', regex: /force_repair/i, optional: true, description: 'Ignore repair_timer' },
-        { name: 'script_summary', regex: /script_summary/i, optional: true, description: 'Repair script with option to split drop and pickup routines' }
+        { name: 'reset_town', regex: /reset_town/i, optional: true, description: 'Forget the town of the last drop_off' },
+        # Whole words only, so a settings file such as <Character>-workforce.yaml is still read.
+        { name: 'force', regex: /^force(_repair)?$/i, optional: true, description: 'Repair the gear, ignoring repair_timer' },
+        { name: 'debug', regex: /^debug$/i, optional: true, description: 'Say what it decides and why' }
       ]
     ]
 
+    # Any other word names a settings file (as in combat-trainer: `repair Crossing task` also
+    # reads <Character>-task.yaml, last, so its repair_timer or any other setting wins), a
+    # discipline, or an item.
     args = parse_args(arg_definitions, true)
     reset_town(true) if args.reset_town
     Flags.add(PROPER_REPAIR_FLAG, PROPER_REPAIR_PATTERN)
+    @debug = args.debug || UserVars.crossing_repair_debug
 
-    @settings       = get_settings
-    @bag            = @settings.crafting_container
-    @bag_items      = @settings.crafting_items_in_container
-    @cash_on_hand   = @settings.repair_withdrawal_amount
-    @town           = resolve_town(args.town)
-    @force_repair   = args.force_repair
-    @repair_timer   = @settings.repair_timer
-    @sort_head      = @settings.sort_auto_head
-    @disciplines    = ['forging', 'tinkering', 'carving', 'shaping', 'outfitting', 'alchemy', 'enchanting', 'engineering']
-    @craft_data     = get_data('crafting')['blacksmithing'][@town]
-    @equipmanager   = EquipmentManager.new
-
+    @settings_files = args.flex.select { |word| settings_file_exists?(word) }
+    words = args.flex - @settings_files
+    settings = get_settings(@settings_files)
+    @settings = settings
+    @bag = settings.crafting_container
+    @bag_items = settings.crafting_items_in_container
+    @disciplines = DISCIPLINES
     @toolbelts_list, @toolset_list = build_tool_lists
+    @equipment_manager = EquipmentManager.new unless words.empty?
+    stop_on_unknown_words(words)
 
-    if @town == 'Fang Cove' && fang_closed?
+    mode = %w[drop_off pick_up self_repair].find { |name| args[name] }
+    @drop_off = args.drop_off
+    @pick_up = args.pick_up
+    # For the re-run command stop_repair prints.
+    @town_arg = args.town
+    @mode_words = [mode, *words].compact
+    @named_items = named_items(words) unless words.empty?
+
+    # nil: the hometown is missing or names no town, said after the timer check.
+    town = resolve_town(args.town, pick_up: args.pick_up)
+
+    # repair_heuristic_gear: items to appraise; when one is at repair_heuristic_threshold
+    # or worse, the whole gear is repaired before repair_timer runs out.
+    @repair_heuristic_gear = settings.repair_heuristic_gear
+    @repair_heuristic_threshold = settings.repair_heuristic_threshold
+
+    # The whole gear (no item words) waits for repair_timer, unless forced. Items and
+    # disciplines named on the command line, and pick_up, do not.
+    @repair_timer = settings.repair_timer
+    UserVars.repair_timer_snap ||= Time.now
+    unless words.any? || args.pick_up || args.force || should_repair?
+      mode ? DRC.message(timer_message) : (DRC.message("Skipping repair") if @debug)
+      exit
+    end
+    # Both said only on a run that repairs, so a timer-skipped run after every hunt stays quiet.
+    # The setting first, so a bad hometown does not hide it.
+    @town_setting_problem&.each { |line| DRC.message(line) }
+    town ||= stop_on_hometown
+    settings['hometown'] = town
+    @town = town
+
+    if town == 'Fang Cove' && fang_closed?
       DRC.message('Fang Cove repair personnel are sleeping off their latest hangover, and are not available for repairs at this hour. Try back between mid-morning and sunset')
       exit
     end
 
-    unless (repair_info = get_data('town')[@town]['metal_repair']) || args.self_repair
-      DRC.message("No repair info found for #{@town}, exiting")
-      reset_town
-      exit
-    end
-
-    @equipmanager.empty_hands
-
-    if args.drop_off # dropping off based on remaining args
-      gear_list = args.flex.empty? ? prep_full_repair : build_list(args.flex)
-      UserVars.last_repair_town = @town
-      repair_gear(gear_list, repair_info)
-    elsif args.pick_up # by default picks up everything at the last place you dropped off, or your hometown.
-      pickup_repaired_items(repair_info)
-      fput('sort auto head') if @sort_head
-    elsif args.flex.empty? # This represents no flex args, so full repair routine.
-      gear_list = prep_full_repair
-      UserVars.last_repair_town = @town unless args.self_repair
-      repair_gear(gear_list, repair_info, args.self_repair)
-      pickup_repaired_items(repair_info) unless args.self_repair
-      fput('sort auto head') if @sort_head
-    else # Here we have flex args, and no drop/pickup specified, so doing a full routine on the specific items from our flex args.
-      gear_list = build_list(args.flex)
-      UserVars.last_repair_town = @town unless args.self_repair
-      repair_gear(gear_list, repair_info, args.self_repair)
-      pickup_repaired_items(repair_info) unless args.self_repair
+    @equipment_manager ||= EquipmentManager.new
+    @cash_on_hand = settings.repair_withdrawal_amount
+    @hometown_data = get_data('town')[town]
+    if args.self_repair
+      self_repair_run(@named_items || gear_names)
+    elsif args.pick_up
+      pick_up(town, settings)
+    else
+      shop_run(town, settings)
     end
   end
 
-  # The town to repair in: the town argument, else the town of the last
-  # drop-off, else the repair_town setting, else hometown. The first one set
-  # is read with DRC.get_town_name, so short forms (leth, theren, fang) and
-  # names like Mer'Kresh find their base-town.yaml entry; a town that lich-5
-  # does not list is still accepted under its base-town.yaml name, in any
-  # letter case (as the old capitalize-based reading accepted 'knife clan').
-  # A value that is neither stops the script rather than walking elsewhere
-  # (clearing it first when it was the last drop-off town).
-  # @param town_arg [String, nil] the town argument, if one was given
-  # @return [String] the base-town.yaml name of the town
-  def resolve_town(town_arg)
-    source, name = [
-      ['town argument', town_arg],
-      ['last_repair_town', UserVars.last_repair_town],
-      ['repair_town', @settings.repair_town],
-      ['hometown', @settings.hometown]
-    ].find { |_source, value| value }
-    unless name
-      DRC.message('No town to repair in: set hometown in your settings, or name a town.')
+  # Wears the standard set, empties the hands, reads the money settings, and
+  # hands the items in (repair_handler).
+  #
+  # @param town [String] the repair town
+  # @param settings [OpenStruct]
+  # @return [void]
+  def shop_run(town, settings)
+    # Wear our standard equipment set. Empty our hands.
+    @equipment_manager.wear_equipment_set?('standard')
+    @equipment_manager.empty_hands
+
+    # Handle some bank and money items.
+    @skip_bank = settings.sell_loot_skip_bank
+    amount, denom = settings.sell_loot_money_on_hand.split(' ')
+    @keep_copper = DRCM.convert_to_copper(amount, denom)
+    @repair_withdrawal_amount = settings.repair_withdrawal_amount
+
+    repair_handler(town, settings)
+  end
+
+  # Hands the items in at the town's repairer, deposits what coin is left, and collects
+  # the tickets (all but drop_off). A run of the whole gear then resets repair_timer.
+  #
+  # @param town [String] the repair town
+  # @param settings [OpenStruct]
+  # @return [void]
+  def repair_handler(town, settings)
+    # Kept for fetching coin mid-run (repair_short_of_coin).
+    @settings = settings
+    # Where each item was got from (its noun => container), so one the gear
+    # container will not take back can go back there (put_back).
+    @origins = {}
+    Flags.add(GOT_FROM_FLAG, GOT_FROM)
+
+    # Something we couldn't put away earlier (e.g. after a stopped run) would fill the other
+    # hand as soon as the first item comes back, so stop before banking or walking anywhere.
+    stop_repair("Could not put away #{held_items} before repairing.") unless hands_empty?
+
+    start_performance(settings)
+
+    # Makes sure we're ready and able to repair: repairer => items.
+    repair_info = repair_prep(town, settings)
+    @repairers = repair_info.keys
+    UserVars.last_repair_town = town if @drop_off
+
+    # Stop handing in as soon as something can't be put away (carrying on fills the other hand),
+    # or a repairer can't be reached (the timer must not be reset as if the items were repaired).
+    # The tickets already out are collected first, while a hand is still free, so a stopped
+    # run never leaves a repaired item at the repairer with nothing to go back for it.
+    # drop_off keeps its tickets, as it always does.
+    repair_info.each_with_index do |(repairer, items), index|
+      DRC.message("Repairing at #{repairer}") if @debug
+      next if items.nil? || items.empty?
+
+      problem =
+        if !DRCT.walk_to(repairer['id'])
+          left = repair_info.values.drop(index).flatten.compact.map { |item| item_label(item) }
+          "Could not walk to #{repairer['name']} (room #{repairer['id']}); not handed in: #{left.join(', ')}."
+        elsif !repair_at(repairer['name'], repairer['id'], items)
+          "Could not put away #{held_items}."
+        end
+      next unless problem
+
+      collect_tickets(repair_info) unless @drop_off
+      stop_repair(problem)
+    end
+    report_missing
+
+    # Deposit remaining coins unless we have setting to skip.
+    DRCM.deposit_coins(@keep_copper, settings) unless @skip_bank
+    return finish_run if @drop_off
+
+    # Handle turning in tickets to get repaired items back.
+    collect_tickets(repair_info)
+    finish_run
+    # don't wear your boots on your head, silly
+    fput('sort auto head') if settings.sort_auto_head
+  ensure
+    Flags.delete(GOT_FROM_FLAG)
+  end
+
+  # The end of a run that handed everything in: a run of the whole gear resets
+  # repair_timer here, and nowhere else (training-manager's repair_every reads it).
+  #
+  # @return [void]
+  def finish_run
+    UserVars.repair_timer_snap = Time.now unless @named_items
+  end
+
+  # Collects the tickets of every repairer the town lists that holds one, then
+  # forgets the drop_off town if this is that town.
+  #
+  # @param town [String] the repair town
+  # @param settings [OpenStruct]
+  # @return [void]
+  def pick_up(town, settings)
+    @settings = settings
+    @origins = {}
+    @equipment_manager.empty_hands
+    stop_repair("Could not put away #{held_items} before collecting.") unless hands_empty?
+
+    repairers = town_repairers(@hometown_data)
+    no_repairer(town) if repairers.empty?
+
+    @repairers = repairers.select { |repairer| DRCI.exists?("#{repairer['name']} ticket") }
+    if @repairers.empty?
+      DRC.message("No #{repairers.map { |repairer| repairer['name'] }.join(' or ')} ticket to collect in #{town}.")
+      forget_drop_off_town(town)
       exit
     end
 
-    town = DRC.get_town_name(name.to_s) || get_data('town').to_h.keys.map(&:to_s).find { |key| key.casecmp?(name.to_s) }
+    collect_tickets(@repairers.to_h { |repairer| [repairer, []] })
+    forget_drop_off_town(town)
+    fput('sort auto head') if settings.sort_auto_head
+  end
+
+  # Forgets the drop_off town when pick_up has just been there. A pick_up in
+  # another town named on the command line leaves it, so the drop_off town's
+  # tickets are still collected by a later plain pick_up.
+  #
+  # @param town [String] the town this pick_up visited
+  # @return [void]
+  def forget_drop_off_town(town)
+    return unless UserVars.last_repair_town
+
+    UserVars.last_repair_town = nil if known_town(UserVars.last_repair_town) == town
+  end
+
+  # Starts the performance script for some sweet TDPs, unless an instrument is set (it
+  # would need a hand) or Performance is capped. It is stopped when this script ends,
+  # but only if this run started it: start_script gives nil for a script already running.
+  #
+  # @param settings [OpenStruct]
+  # @return [void]
+  def start_performance(settings)
+    return if settings.instrument || DRSkill.getrank('Performance') >= 1750
+
+    before_dying { stop_script('performance') if @started_performance && Script.running?('performance') }
+    @started_performance = start_script('performance', ['noclean'])
+  end
+
+  # Hands in every ticket of each repairer, last repairer first, putting each item away.
+  # Stops the run (stop_repair) at the first ticket or item it cannot deal with.
+  #
+  # @param repair_info [Hash{Hash => Array}] repairer => items, from repair_prep
+  # @return [void]
+  def collect_tickets(repair_info)
+    repair_info.to_a.reverse.each do |repairer, _items|
+      while tickets_left?(repairer)
+      end
+    end
+  end
+
+  # The town's repairers: its `repairers` list, else its metal then its leather
+  # repairer (the older keys), each once. The first is the one items go to.
+  #
+  # @param data [Hash, nil] the town's base-town.yaml entry
+  # @return [Array<Hash>] each {'id' => room, 'name' => repairer}
+  def town_repairers(data)
+    return [] unless data
+
+    data['repairers'] || [data['metal_repair'], data['leather_repair']].compact.uniq
+  end
+
+  # Checks that the town has a repairer and a currency, and fetches the coin for the repair
+  # (repair_withdrawal_amount) unless sell_loot_skip_bank is set and that much is on hand.
+  # If base-town.yaml lacks what it needs, says so, points to the issue tracker, and exits.
+  #
+  # @param town [String] the repair town
+  # @param settings [OpenStruct]
+  # @return [Hash{Hash => Array}] the town's first repairer => the items to hand in
+  def repair_prep(town, settings)
+    DRC.message("Validating currency, bank and repairers...") if @debug
+
+    # Every repairer repairs every item, so every item goes to the town's first repairer.
+    items = @named_items || @equipment_manager.items.reject(&:skip_repair)
+
+    # Checked before the bank, so a town with no repairer doesn't withdraw coin for nothing.
+    repairer = town_repairers(@hometown_data).first
+    no_repairer(town || settings['hometown']) unless repairer
+
+    # If we have no currency listed for our target town in base-town, we can't do anything, not even
+    # check if we have enough coin to exceed our yaml-specified repair_withdrawl_amount, since
+    # we don't know the requisite currency for the repair shop! Otherwise, if we know the currency,
+    # check if we have sell_loot_skip_bank set in our yaml AND we have enough coin on hand to exceed
+    # our yaml specifications. If so, don't care whether a bank is specified for this town.
+    # Otherwise we must do banking, and need the appropriate checks.
+    if !@hometown_data['currency']
+      DRC.message("No known currency for target town. Exiting.")
+      DRC.message("To add a currency for this town, please submit an issue on GitHub:")
+      DRC.message("https://github.com/elanthia-online/dr-scripts/issues")
+      exit
+    else
+      if DRCM.wealth(settings['hometown']) >= @repair_withdrawal_amount && @skip_bank
+        DRC.message("We have enough money and our yaml specifies not to deposit coins after repair.") if @debug
+        DRC.message("Continuing...") if @debug
+      else
+        DRC.message("Either we don't have enough money on hand, or we don't specify sell_loot_skip_bank.") if @debug
+        DRC.message("Must bank...") if @debug
+        if @hometown_data['deposit']
+          DRCM.ensure_copper_on_hand(@repair_withdrawal_amount, settings)
+        else
+          DRC.message("No bank specified for this town, AND we don't have enough money on hand,")
+          DRC.message("and/or we have not specified to skip depositing excess coins after repair.")
+          DRC.message("To add a bank for this town, please submit an issue on GitHub:")
+          DRC.message("https://github.com/elanthia-online/dr-scripts/issues")
+          exit
+        end
+      end
+    end
+
+    { repairer => items }
+  end
+
+  # Says the town has no repairer in base-town.yaml, and exits.
+  #
+  # @param town [String]
+  # @return [void]
+  def no_repairer(town)
+    DRC.message("No repairers found for #{town} in base-town.yaml. Please choose a different town.")
+    DRC.message("To add repairers for this town, please submit an issue on GitHub:")
+    DRC.message("https://github.com/elanthia-online/dr-scripts/issues")
+    exit
+  end
+
+  # Hands in each item at the repairer, who repair_handler has already walked to.
+  # Returns false if an item or ticket could not be put away, so the caller stops.
+  def repair_at(repairer, target_room, items)
+    return true if items.nil? || items.empty?
+
+    # Where to come back to after fetching coin (repair_short_of_coin).
+    @repair_room = target_room
+
+    # A failed put-away that left the hands empty anyway is no reason to stop.
+    items.all? { |item| repair(repairer, item) || hands_empty? }
+  end
+
+  # Returns false when our hands could not be emptied afterwards.
+  #
+  # @param repairer [String] the repairer's name
+  # @param item [Object, String] the gear item (EquipmentManager), or an item
+  #   or tool named on the command line
+  # @param repeat [Boolean] give again what is in hand ("give <repairer>")
+  # @param coin_fetched [Boolean] coin was already fetched for this item, so a
+  #   second refusal for coin puts it away instead of going to the bank again
+  # @param held [Boolean] the item is already in hand (back from the bank): give
+  #   it by name without getting it first
+  # @return [Boolean]
+  def repair(repairer, item, repeat = false, coin_fetched: false, held: false)
+    return true unless repairer
+    return true unless item
+
+    DRC.release_invisibility
+    if repeat
+      if @gives >= MAX_GIVES
+        DRC.message("*** #{repairer} still asked for your #{item_label(item)} again after #{MAX_GIVES} gives. Putting it back, unrepaired. ***")
+        return put_away_item(item)
+      end
+
+      fput('swap') unless DRC.right_hand
+      command = "give #{repairer}"
+    else
+      @quoted_cost = nil
+      unless held
+        Flags.reset(GOT_FROM_FLAG)
+        return true unless get_item?(item)
+
+        note_origin(noun_of(item))
+      end
+      command = "give my #{item_label(item)} to #{repairer}"
+    end
+    @gives = repeat ? @gives + 1 : 1
+
+    # The repairer's name is matched literally. No logged reply that reaches this
+    # pattern alone is on file; it is kept from the original match list.
+    handed = /You hand.*#{Regexp.escape(repairer)}/i
+    reply = DRC.bput(command, *REPAIR_REPLIES, handed)
+    case reply
+    when NO_COIN
+      repair_short_of_coin(repairer, item, coin_fetched)
+    when "There isn't a scratch on that", "I will not repair something that isn't broken", "Lucky for you!  That isn't damaged!", "I don't repair those here", "You can't hand this weapon to another person!"
+      put_away_item(item)
+    when "I don't work on those here"
+      DRC.message("*** #{repairer} does not work on your #{item_label(item)}. Putting it back, unrepaired. ***")
+      put_away_item(item)
+    when REPAIR_QUOTE
+      @quoted_cost = reply[REPAIR_QUOTE, :cost].delete(',').to_i
+      repair(repairer, item, true, coin_fetched: coin_fetched)
+    when "You don't need to specify the object", 'Just give it to me again', 'If you agree, give it to me again'
+      repair(repairer, item, true, coin_fetched: coin_fetched)
+    when "Please don't lose this ticket!", handed
+      DRCI.stow_item?('ticket')
+    else
+      put_away_item(item)
+    end
+  end
+
+  # The repairer wants more coin than is on hand. Fetch the quoted cost from
+  # the repair town's bank, walk back and hand the item in again, once. When
+  # that can't be done -- no price was quoted, the town has no bank, the bank
+  # can't cover it, or the repairer still says no after the fetch -- put the
+  # item away (worn gear is worn again) with a message saying why, and carry on
+  # with the rest of the gear.
+  #
+  # @param repairer [String]
+  # @param item [Object, String] the item in hand
+  # @param coin_fetched [Boolean] coin was fetched for this item already
+  # @return [Boolean] false when our hands could not be emptied afterwards
+  def repair_short_of_coin(repairer, item, coin_fetched)
+    cost = @quoted_cost
+    why =
+      if coin_fetched
+        "#{repairer} still says there isn't enough coin after the bank trip"
+      elsif cost.nil? || cost <= 0
+        "#{repairer} wants more coin and quoted no price"
+      elsif !(@hometown_data && @hometown_data['deposit'])
+        "#{repairer} asks #{cost} copper and this town has no bank listed in base-town"
+      elsif !DRCM.ensure_copper_on_hand(cost, @settings)
+        "#{repairer} asks #{cost} copper and the bank couldn't cover it"
+      end
+
+    if why
+      DRC.message("*** Could not repair your #{item_label(item)}: #{why}. Putting it back, unrepaired. ***")
+      return put_away_item(item)
+    end
+
+    DRC.message("Fetched #{cost} copper to repair your #{item_label(item)}; going back to #{repairer}.")
+    unless DRCT.walk_to(@repair_room)
+      DRC.message("*** Could not walk back to #{repairer} to repair your #{item_label(item)}. Putting it back, unrepaired. ***")
+      return put_away_item(item)
+    end
+    repair(repairer, item, coin_fetched: true, held: true)
+  end
+
+  # The name the item is given by: a gear item's short name, or the words
+  # an item was named by on the command line.
+  #
+  # @param item [Object, String]
+  # @return [String]
+  def item_label(item)
+    item.is_a?(String) ? item : item.short_name
+  end
+
+  # What where the item came from is kept under: a gear item's noun, or the
+  # words it was named by.
+  #
+  # @param item [Object, String]
+  # @return [String, nil]
+  def noun_of(item)
+    item.is_a?(String) ? item : item.name
+  end
+
+  # Gets the item into a hand: gear through EquipmentManager; a named item
+  # by belt, toolset, gear or a plain GET (smart_get_gear). A named item it
+  # cannot get is reported and listed again at the end of the hand-ins.
+  #
+  # @param item [Object, String]
+  # @return [Boolean] whether it is in hand
+  def get_item?(item)
+    return @equipment_manager.get_item?(item) unless item.is_a?(String)
+    return true if smart_get_gear(item)
+
+    DRC.message("Missing #{item}, skipping")
+    (@missing ||= []) << item
+    false
+  end
+
+  # Beeps and names each named item it could not get, after the hand-ins.
+  #
+  # @return [void]
+  def report_missing
+    return if @missing.nil? || @missing.empty?
+
+    DRC.beep
+    @missing.each { |item| DRC.message("Missing listed gear item: #{item}") }
+  end
+
+  # Remembers where the item just got came from, when the game said ("from
+  # inside your duffel bag"). An item got from a belt, worn or already in hand
+  # has no such line, and its usual place is the one empty_hands knows. Items
+  # are keyed by noun, so a get with no such line forgets what an earlier item
+  # of that noun left: the last get decides.
+  #
+  # @param noun [String] the item's noun, as in the gear settings
+  # @return [void]
+  def note_origin(noun)
+    match = Flags[GOT_FROM_FLAG]
+    if match.is_a?(MatchData)
+      @origins[noun] = match[:container].strip
+    else
+      @origins&.delete(noun)
+    end
+  end
+
+  # Puts an item in hand away: gear where the gear settings keep it
+  # (empty_hands), a named item where smart_stow_gear puts it; else back
+  # where it was got from. The gear container can be full when the item lives
+  # elsewhere (logged 2026-11-23: the alchemy tools were kept in the duffel
+  # bag, the gear settings named the traveler's pack, and that pack was too
+  # heavy to take them).
+  #
+  # @param item [Object, String]
+  # @return [Boolean] true when it is put away
+  def put_away_item(item)
+    put_away = item.is_a?(String) ? smart_stow_gear(item) : @equipment_manager.empty_hands
+    put_away || put_back(noun_of(item))
+  end
+
+  # @param noun [String]
+  # @return [Boolean] true when the item went back where it was got from
+  def put_back(noun)
+    container = @origins && @origins[noun]
+    return false unless container
+
+    DRCI.put_away_item?(noun, container)
+  end
+
+  # True after a ticket was redeemed and the item put away, false once no tickets are left.
+  # Anything else (no free hand, no response, ticket not taken) stops the run rather than
+  # looping forever or letting the repair timer be reset with tickets still out.
+  # An item already stuck in one hand (a stopped hand-in) does not stop it: the ticket and
+  # the item it brings back use the other hand.
+  def tickets_left?(repairer)
+    name = repairer['name']
+    held_before = held
+    case DRC.bput("get my #{name} ticket", 'What were you referring', GET_NOT_FOUND, 'You get', 'You need a free hand')
+    when 'You get'
+      DRCT.walk_to(repairer['id'])
+      stop_repair("Could not hand in your #{name} ticket (holding #{held_items}).") unless turn_in_ticket(name)
+      stop_repair("Could not put away #{held_items}.") unless put_away_returned?(held_before)
+      true
+    when 'What were you referring', GET_NOT_FOUND
+      false
+    when 'You need a free hand'
+      stop_repair("No free hand to get your #{name} ticket (holding #{held_items}).")
+    else
+      stop_repair("No response getting your #{name} ticket.")
+    end
+  end
+
+  # Exits before the repair timer is reset, so the tickets still out are not forgotten.
+  # Names each ticket still carried and what it is for, so whoever sorts it out knows
+  # what is still at the repairer.
+  def stop_repair(problem)
+    DRC.message("#{problem} Stopping repair.")
+    carried = carried_tickets
+    DRC.message("Still carrying #{carried.join('; ')}.") unless carried.empty?
+    rerun = ['repair', @town_arg, *@mode_words, *@settings_files, 'force'].compact.map { |word| quoted(word) }.join(' ')
+    # A drop_off never collects: pick_up does, in the town this run used.
+    then_what = @drop_off ? "to hand in the rest, and ;repair #{quoted(@town)} pick_up to collect the tickets" : 'to finish repairing and collect any tickets'
+    DRC.message("Once that is sorted out, run ;#{rerun} #{then_what}.")
+    exit
+  end
+
+  # A word for a command to type: Lich splits what is typed at spaces unless
+  # it is quoted, so a word holding a space ("iron bracer", "Leth Deriel")
+  # is quoted to come back as one word.
+  #
+  # @param word [String]
+  # @return [String]
+  def quoted(word)
+    word.to_s.match?(/\s/) ? %("#{word}") : word.to_s
+  end
+
+  # The tickets of this run's repairers still carried, read with LOOK AT, as
+  # "Catrox ticket for polished belzune stone mortar". Empty before the
+  # repairers are known (a stop at the start of the run). Past the last
+  # ordinal it says there may be more rather than seem complete.
+  #
+  # @return [Array<String>]
+  def carried_tickets
+    Array(@repairers).map { |repairer| repairer['name'] }.uniq.flat_map do |name|
+      tickets = []
+      whole = TICKET_ORDINALS.all? do |ordinal|
+        look = DRC.bput("look at my #{ordinal} #{name} ticket", TICKET_LOOK, *NO_TICKET)
+        next false unless look.match?(TICKET_LOOK)
+
+        item = look[TICKET_ITEM, :item]
+        tickets << (item ? "#{name} ticket for #{item}" : "#{name} ticket")
+      end
+      whole ? tickets + ["possibly more #{name} tickets"] : tickets
+    end
+  end
+
+  # After a ticket brought an item back: whether every item now in hand was
+  # already there before the ticket was got, after putting the new ones away
+  # (gear where the gear settings keep it, a named item where smart_stow_gear
+  # puts it), or else where they were got from. pick_up names no items, but
+  # its tickets can be for tools a `;repair forging drop_off` handed in: a
+  # returned item that is not gear goes where smart_stow_gear puts it too,
+  # not to the STOW container empty_hands falls back on.
+  #
+  # @param held_before [Array<Array(String, String)>] held, before the ticket
+  # @return [Boolean]
+  def put_away_returned?(held_before)
+    if @named_items
+      new_items(held_before).each { |name, _noun| smart_stow_gear(name) }
+      return true if new_items(held_before).empty?
+    elsif @pick_up && tools_put_away?(held_before)
+      return true
+    elsif @equipment_manager.empty_hands || hands_empty?
+      return true
+    end
+
+    new_items(held_before).each { |_name, noun| put_back(noun) if noun }
+    new_items(held_before).empty?
+  end
+
+  # Puts each returned item that is not gear away with smart_stow_gear (its
+  # belt or the crafting container).
+  #
+  # @param held_before [Array<Array(String, String)>] held, before the ticket
+  # @return [Boolean] true when no returned item is left in hand
+  def tools_put_away?(held_before)
+    new_items(held_before).each { |name, _noun| smart_stow_gear(name) unless gear_named(name) }
+    new_items(held_before).empty?
+  end
+
+  # Items in hand now that were not in hand before (by name, one for one).
+  #
+  # @param held_before [Array<Array(String, String)>]
+  # @return [Array<Array(String, String)>] name and noun of each
+  def new_items(held_before)
+    remaining = held_before.map(&:first)
+    held.reject { |name, _noun| (index = remaining.index(name)) && remaining.delete_at(index) }
+  end
+
+  # @return [Array<Array(String, String)>] name and noun of each item in hand
+  def held
+    [[DRC.right_hand, DRC.right_hand_noun], [DRC.left_hand, DRC.left_hand_noun]].select(&:first)
+  end
+
+  def held_items
+    names = held.map(&:first).join(' and ')
+    names.empty? ? 'an item' : names
+  end
+
+  def hands_empty?
+    !DRC.right_hand && !DRC.left_hand
+  end
+
+  # A bare GIVE offers the right hand, so the ticket goes there first: it is in the
+  # left hand when an item is stuck in the right one.
+  #
+  # While the repairer says it is not ready, tries again every TICKET_WAIT seconds; still
+  # not ready after TICKET_WAIT_TRIES waits, stops the run (stop_repair), so the timer is
+  # not reset and the ticket is named among those still carried.
+  #
+  # @param repairer [String] the repairer's name
+  # @param failed [Boolean] give with a bare GIVE (the game asked not to name the object)
+  # @return [Boolean] true when the ticket was taken
+  def turn_in_ticket(repairer, failed = false)
+    waits = 0
+    loop do
+      if failed
+        fput('swap') unless DRC.right_hand_noun == 'ticket'
+        command = "give #{repairer}"
+      else
+        command = "give my ticket to #{repairer}"
+      end
+
+      case DRC.bput(command, 'You hand', 'takes your ticket', "You don't need to specify the object", 'almost done', "Well that isn't gonna be done", "That's not ready yet")
+      when 'You hand', 'takes your ticket'
+        return true
+      when "You don't need to specify the object"
+        # Asked again after a bare GIVE: nothing left to try.
+        return false if failed
+
+        failed = true
+      when 'almost done', "Well that isn't gonna be done", "That's not ready yet"
+        stop_repair("Your #{repairer} ticket was still not ready after #{TICKET_WAIT * TICKET_WAIT_TRIES / 60} minutes.") if waits >= TICKET_WAIT_TRIES
+        waits += 1
+        pause TICKET_WAIT
+        failed = false
+      else
+        return false
+      end
+    end
+  end
+
+  # Stops, before anything is sent to the game, when a word is none of: a
+  # settings file, a discipline, an item the gear or tool settings name, or
+  # an item TAP finds.
+  #
+  # @param words [Array<String>] the words that name no settings file
+  # @return [void]
+  def stop_on_unknown_words(words)
+    unknown = (words - DISCIPLINES).reject { |word| known_item?(word) }
+    return if unknown.empty?
+
+    DRC.message("Not a town or a settings file: #{unknown.join(', ')}")
+    DRC.message('Nor a discipline, or an item your gear or tool settings name or TAP finds.')
+    DRC.message("To avoid ambiguity, please use the town's full name: https://elanthipedia.play.net/Category:Cities")
+    exit
+  end
+
+  # Whether a word names an item: gear, a belt or toolset entry (either way
+  # round, as smart_get_gear matches them), or something TAP finds on the
+  # character.
+  #
+  # @param word [String]
+  # @return [Boolean]
+  def known_item?(word)
+    return true if gear_named(word)
+    return true if belt_entry(word) || belt_entry(word, inside_name: true)
+    return true if toolset_entry(word) || toolset_entry(word, inside_name: true)
+
+    DRCI.exists?(word)
+  end
+
+  # The items for the words given, less any still immune after Proper Forging
+  # Tool Care. Exits when that leaves none.
+  #
+  # @param words [Array<String>] discipline and item words
+  # @return [Array<String>] item names
+  def named_items(words)
+    items = build_list(words)
+    exit if items.empty?
+
+    items.reject! { |item| is_immune?(item) }
+    return items unless items.empty?
+
+    DRC.message("All items queued for repair remain immune to damage, exiting")
+    exit
+  end
+
+  # The name of every gear item not marked skip_repair, for self_repair.
+  #
+  # @return [Array<String>]
+  def gear_names
+    @equipment_manager.items.reject(&:skip_repair).map { |item| [item.adjective, item.name].join(' ').strip }
+  end
+
+  # What a drop_off or self_repair of the whole gear says when repair_timer
+  # has not run out.
+  #
+  # @return [String]
+  def timer_message
+    return 'repair_timer is not set, so the whole gear is repaired only when forced or repair_heuristic_gear calls for it. Run with arg force_repair to repair anyways.' unless @repair_timer
+
+    "Last repair was #{(Time.now - UserVars.repair_timer_snap).to_i / 60} minutes ago, which is less than your repair_timer settings\nCurrently set to repair only once every #{@repair_timer / 60} minutes. Run with arg force_repair to repair anyways."
+  end
+
+  # The town to repair in: the town argument, else (pick_up only) the town of
+  # the last drop_off, else the first town setting given (force_repair_town,
+  # repair_town, fang_cove_override_town), else hometown. Each is read with
+  # DRC.get_town_name or as a base-town.yaml name (see #known_town).
+  #
+  # A town argument that names no town stops the script rather than walk
+  # elsewhere; so does a last drop_off town, which is then cleared. A town
+  # setting that names no town, or a town with no repairer, is not used: the
+  # run repairs in the hometown, and says so if it repairs. A missing hometown,
+  # or one that names no town, gives nil: the caller stops with
+  # #stop_on_hometown once the run would repair, so a run repair_timer skips
+  # says nothing, as crossing-repair's does.
+  #
+  # @param town_arg [String, nil] the town argument, if one was given
+  # @param pick_up [Boolean] whether this is a pick_up run
+  # @return [String, nil] the base-town.yaml name of the town
+  def resolve_town(town_arg, pick_up: false)
+    return known_town(town_arg) || unknown_town('argument', town_arg) if town_arg
+    return known_town(UserVars.last_repair_town) || unknown_town('last_repair_town', UserVars.last_repair_town) if pick_up && UserVars.last_repair_town
+
+    town_setting = TOWN_SETTINGS.find { |name| !@settings[name].to_s.strip.empty? }
+    town = town_setting && town_from_setting(town_setting, @settings[town_setting])
     return town if town
 
-    DRC.message("Could not identify town for #{source}: #{name}")
+    known_town(@settings.hometown) if @settings.hometown
+  end
+
+  # Says the hometown is missing or names no town, and exits.
+  #
+  # @return [void]
+  def stop_on_hometown
+    hometown = @settings.hometown
+    unknown_town('hometown', hometown) if hometown
+
+    DRC.message('No town to repair in: set hometown in your settings, or name a town.')
+    exit
+  end
+
+  # Says the town could not be identified, clears it when it was the last
+  # drop_off town (read first by pick_up, so it would stop every later
+  # pick_up too), and exits.
+  #
+  # @param source [String] where the value came from
+  # @param value [String]
+  # @return [void]
+  def unknown_town(source, value)
+    DRC.message("Could not identify town for #{source}: #{value}")
     DRC.message("To avoid ambiguity, please use the town's full name: https://elanthipedia.play.net/Category:Cities")
     if source == 'last_repair_town'
-      # Read before repair_town and hometown, so leaving it would stop every
-      # later run too; the old code cleared it here as well.
       UserVars.last_repair_town = nil
-      DRC.message('Cleared last_repair_town. The next run uses repair_town or hometown.')
+      DRC.message('Cleared last_repair_town. The next run uses your town settings or hometown.')
     end
     exit
   end
 
-  def prep_full_repair
-    unless should_repair?
-      DRC.message("Last repair was #{(Time.now - UserVars.repair_timer_snap).to_i / 60} minutes ago, which is less than your repair_timer settings\nCurrently set to repair only once every #{@repair_timer / 60} minutes. Run with arg force_repair to repair anyways.")
-      exit
+  # The base-town.yaml name of the town a value names: whatever DRC.get_town_name
+  # recognises ("cross", "theren"), or else a base-town.yaml town by its name,
+  # ignoring case (Hara'jaal, Chyolvea, Knife Clan: towns lich-5's town list does
+  # not have yet).
+  #
+  # @param value [String] the setting's value
+  # @return [String, nil] nil when the value names no town
+  def known_town(value)
+    text = value.to_s.strip
+    DRC.get_town_name(text) || get_data('town').to_h.keys.map(&:to_s).find { |name| name.casecmp?(text) }
+  end
+
+  # The repair town a town setting names, or nil when it names no town or a town
+  # with no repairer. Such a setting is not used, and the run repairs in the
+  # hometown; the run says so (@town_setting_problem, printed once the run is
+  # going to repair).
+  #
+  # @param name [String] the setting, e.g. 'force_repair_town'
+  # @param value [String] its value
+  # @return [String, nil]
+  def town_from_setting(name, value)
+    town = known_town(value)
+    problem =
+      if town.nil?
+        "#{name} #{value} is not a town"
+      elsif !repairer_in?(town)
+        "#{name} #{value} names #{town}, which has no repairer in base-town.yaml"
+      end
+    return town unless problem
+
+    @town_setting_problem = [
+      "#{problem}; repairing in your hometown instead, as before.",
+      "To repair elsewhere, set it to a town's full name: https://elanthipedia.play.net/Category:Cities"
+    ]
+    nil
+  end
+
+  # @param town [String] a base-town.yaml town name
+  # @return [Boolean] whether base-town.yaml lists a repairer there
+  def repairer_in?(town)
+    town_repairers(get_data('town')[town]).any?
+  end
+
+  # Determines if you should go repair your gear,
+  # taking into consideration wait timers between visits
+  # and any heuristics to check for gear damage.
+  def should_repair?
+    return should_repair_by_time? || should_repair_by_heuristic?
+  end
+
+  # Whether <Character>-<word>.yaml exists where get_settings looks for profiles: scripts/profiles,
+  # or the game-instance directory (DATA_DIR/<game>) that Lich uses when it has its own setup file.
+  def settings_file_exists?(word)
+    name = "#{checkname}-#{word}.yaml"
+    dirs = [File.join(SCRIPT_DIR, 'profiles')]
+    dirs << File.join(DATA_DIR, XMLData.game) if defined?(DATA_DIR) && XMLData.game
+    dirs.any? { |dir| File.exist?(File.join(dir, name)) }
+  end
+
+  # Returns true if enough time has elapsed since the last time
+  # you went to repair your gear, else false. A blank repair_timer
+  # never runs out: the gear is then repaired only when forced or
+  # when the heuristic calls for it.
+  def should_repair_by_time?
+    return false if @repair_timer.nil?
+
+    last_repair_time = UserVars.repair_timer_snap
+    current_repair_time = Time.now
+    elapsed_time = (current_repair_time - last_repair_time).to_i
+    should_repair = elapsed_time >= @repair_timer
+
+    if @debug
+      DRC.message("last repair time: #{last_repair_time}")
+      DRC.message("current time: #{current_repair_time}")
+      DRC.message("elapsed time (seconds): #{elapsed_time}")
+      DRC.message("repair timer (seconds): #{@repair_timer}")
+      DRC.message("does elapsed time exceed repair timer? #{should_repair}")
     end
 
-    UserVars.repair_timer_snap = Time.now
-    gear = []
-    @equipmanager.items.each do |item|
-      next if item.skip_repair
+    return should_repair
+  end
 
-      gear << [item.adjective, item.name].join(' ').strip
+  # Appraise one or more items and if their conditions
+  # are below a threshold then repair all gear.
+  def should_repair_by_heuristic?
+    return false if @repair_heuristic_threshold.nil?
+
+    # List of damage conditions in order of worst to best.
+    # The index position is important and is compared to the threshold.
+    # https://elanthipedia.play.net/Appraisal_skill#Condition
+    conditions = [
+      'battered and practically destroyed',
+      'badly damaged',
+      'heavily scratched and notched',
+      'several unsightly notches',
+      'a few dents and dings',
+      'some minor scratches',
+      'rather scuffed up',
+      'in good condition',
+      'practically in mint condition',
+      'in pristine condition'
+    ]
+    conditions_regex = /^You [^\.]+ and is (?<condition>#{conditions.join('|')})/
+    @repair_heuristic_gear.any? do |item|
+      result = DRC.bput("appraise my #{item} quick",
+                        # Damage conditions, what we hope to see
+                        conditions_regex,
+                        # Can't find the item to appraise
+                        "Appraise what",
+                        "I could not find",
+                        "What were you referring",
+                        # Item is in a container
+                        "It's hard to appraise",
+                        # You're in combat or otherwise busy
+                        "You cannot appraise that",
+                        # Catchall in case none of the other strings are matched
+                        "Roundtime")
+      waitrt?
+      # Do regex then grab matches for condition details.
+      condition_match = result[conditions_regex, :condition]
+      # Not found, in a container, busy, or no reply. Counted as the worst condition, as it
+      # always was in Lich (its nil patch turned the missing match into condition 1), but
+      # now with a message, and without crashing outside Lich.
+      DRC.message("Could not read the condition of your #{item} from APPRAISE; counting it as #{conditions.first}.") unless condition_match
+      condition_value = condition_match ? conditions.index(condition_match) + 1 : 1
+      should_repair = condition_value <= @repair_heuristic_threshold
+      if @debug
+        DRC.message("item: #{item}")
+        DRC.message("condition: #{condition_value} (#{condition_match})")
+        DRC.message("threshold: #{@repair_heuristic_threshold}")
+        DRC.message("should repair? #{should_repair}")
+      end
+      should_repair
     end
-    gear
   end
 
   # The items to repair for the words given: each discipline name becomes the
@@ -180,56 +1063,46 @@ class Repair
     exit if leave
   end
 
-  def should_repair?
-    return true if @repair_timer.nil? || @force_repair
-
-    @repair_timer <= (Time.now - UserVars.repair_timer_snap).to_i
-  end
-
-  def verify_funds(gear, repair_own)
+  # Fetches the coin repair_withdrawal_amount asks for, comes back, and buys
+  # oil and wire brushes at the town's finisher as needed.
+  # @param gear [Array<String>] the items to repair
+  # @return [void]
+  def verify_funds(gear)
     current = Room.current.id
     DRCM.ensure_copper_on_hand(@cash_on_hand, @settings, @town)
-    if repair_own
-      DRCT.walk_to(current)
-      DRCC.check_consumables('oil', @craft_data['finisher-room'], @craft_data['finisher-number'], @bag, @bag_items, nil, gear.size)
-      DRCC.check_consumables('wire brush', @craft_data['finisher-room'], @craft_data['wire-brush-number'] || 10, @bag, @bag_items, nil, gear.size)
-    end
+    DRCT.walk_to(current)
+    DRCC.check_consumables('oil', @craft_data['finisher-room'], @craft_data['finisher-number'], @bag, @bag_items, nil, gear.size)
+    DRCC.check_consumables('wire brush', @craft_data['finisher-room'], @craft_data['wire-brush-number'] || 10, @bag, @bag_items, nil, gear.size)
   end
 
-  def repair_gear(gear, info, repair_own = false)
-    gear.reject! { |item| is_immune?(item) }
+  # Repairs each item with a wire brush and oil where the character stands.
+  # The town's finisher (base-crafting.yaml) sells the oil and brushes; a town
+  # with no blacksmithing entry stops the run before anything is sent. A run
+  # of the whole gear resets repair_timer at the end.
+  # @param gear [Array<String>] item names
+  # @return [void]
+  def self_repair_run(gear)
+    @craft_data = get_data('crafting')['blacksmithing'][@town]
+    unless @craft_data
+      DRC.message("No blacksmithing finisher for #{@town} in base-crafting.yaml, where self_repair buys its oil and wire brushes. Name another town.")
+      exit
+    end
+
+    gear = gear.reject { |item| is_immune?(item) }
     if gear.empty?
       DRC.message("All items queued for repair remain immune to damage, exiting")
       return
     end
 
-    missing = []
-    verify_funds(gear, repair_own)
-    DRCT.walk_to(info['id']) unless repair_own
-
+    @equipment_manager.empty_hands
+    verify_funds(gear)
     gear.each do |gear_item|
-      unless smart_get_gear(gear_item)
-        DRC.message("Missing #{gear_item}, skipping")
-        missing << gear_item
-        next
-      end
-      repair_own ? self_repair(gear_item) : shop_repair(gear_item, info)
-    end
-    unless missing.empty?
-      DRC.beep
-      missing.each do |item|
-        DRC.message("Missing listed gear item: #{item}")
-      end
-    end
-  end
+      next unless get_item?(gear_item)
 
-  def shop_repair(gear_item, repair_info)
-    DRC.release_invisibility
-    if DRCI.give_item?(repair_info['name'], gear_item)
-      DRCI.stow_item?("#{repair_info['name']} ticket")
-    else
-      smart_stow_gear(gear_item)
+      self_repair(gear_item)
     end
+    report_missing
+    finish_run
   end
 
   # Repairs one item with a wire brush and oil until the game says it is not
@@ -324,20 +1197,6 @@ class Repair
     ['evening', 'night', 'sunrise', 'dawn', 'early morning'].any? { |closed| tod.include?(closed) }
   end
 
-  def pickup_repaired_items(repair_info)
-    reset_town # resets our last repair location for next run
-    exit unless DRCI.exists?("#{repair_info['name']} ticket") # no ticket, nothing to collect
-
-    DRCT.walk_to(repair_info['id'])
-    DRC.release_invisibility
-    while DRCI.get_item?("#{repair_info['name']} ticket")
-      pause 30 until DRC.bput('look at my ticket', /should be ready by now/, /^Looking at the/) == 'should be ready by now'
-      DRC.bput("give #{repair_info['name']}", /^You hand/, /takes your ticket/)
-      pause 0.01 until (item = [DRC.right_hand, DRC.left_hand].compact.first) # waits for repaired item to hit your hand
-      smart_stow_gear(item)
-    end
-  end
-
   # Builds the toolbelt and toolset lists from the per-discipline *_belt and
   # *_tools settings, skipping any discipline that has neither configured.
   # Excluding nils is required so smart_get_gear/smart_stow_gear never call
@@ -372,7 +1231,7 @@ class Repair
     elsif (tool_name = toolset_entry(gear_item))
       DRCI.get_item?(tool_name, @bag)
     elsif (item_info = gear_named(gear_item))
-      @equipmanager.get_item?(item_info)
+      @equipment_manager.get_item?(item_info)
     elsif belt_ok && (toolbelt, = belt_entry(gear_item, inside_name: true))
       DRCC.get_crafting_item(gear_item, @bag, @bag_items, toolbelt, true)
     elsif toolset_entry(gear_item, inside_name: true)
@@ -397,13 +1256,13 @@ class Repair
     elsif toolset_entry(gear_item)
       DRCI.put_away_item?(gear_item, @bag)
     elsif gear_named(gear_item)
-      @equipmanager.return_held_gear
+      @equipment_manager.return_held_gear
     elsif (toolbelt, entry = belt_entry(gear_item, inside_name: true))
       DRCC.stow_crafting_item(entry, @bag, toolbelt)
     elsif (tool_name = toolset_entry(gear_item, inside_name: true))
       DRCI.put_away_item?(tool_name, @bag)
     else
-      @equipmanager.return_held_gear
+      @equipment_manager.return_held_gear
     end
   end
 
@@ -446,7 +1305,7 @@ class Repair
   # @param gear_item [String] the item's name
   # @return [Object, nil] the gear item
   def gear_named(gear_item)
-    @equipmanager.items.find { |gear| gear.short_regex =~ gear_item || whole_words?(gear.name, gear_item) }
+    @equipment_manager.items.find { |gear| gear.short_regex =~ gear_item || whole_words?(gear.name, gear_item) }
   end
 
   # Whether a belt or toolset entry names the item: the entry holds the name

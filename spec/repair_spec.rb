@@ -1,7 +1,10 @@
+require 'fileutils'
 require 'ostruct'
+require 'tmpdir'
 require 'yaml'
 
 require_relative 'spec_helper'
+require_relative 'support/repair_default_use_examples'
 
 # Load the Repair class without executing repair.lic's top-level code. The
 # shared game doubles (DRCC.get_crafting_item / stow_crafting_item, DRCI, etc.)
@@ -15,39 +18,51 @@ load_lic_class('repair.lic', 'Repair')
 # item helpers it calls (DRCI), the gear (EquipmentManager), the settings and
 # data/base-town.yaml. Every step is read back in order.
 #
-# The repairer is modelled as a counter: each item given (DRCI.give_item?)
-# leaves a ticket, and each ticket handed in ("give Catrox") brings that item
-# back into the right hand.
+# The repairers are modelled from the replies the script waits for: an item
+# given ("give my <item> to <repairer>") is quoted a price; given again ("give
+# <repairer>") it stays there and a ticket comes back ("Please don't lose this
+# ticket!"); each ticket handed in ("give my ticket to <repairer>") brings the
+# oldest item back into the right hand. The quote's shape is the logged
+# Catrox quote (2026-12-09) with the item and price changed.
 RSpec.shared_context 'a ;repair run' do
   let(:town_data) { YAML.load_file(File.expand_path('../data/base-town.yaml', __dir__), aliases: true) }
 
   # Gear as EquipmentManager#items gives it. The shield is marked skip_repair.
-  let(:mortar) { OpenStruct.new(adjective: 'stone', name: 'mortar', short_regex: /\bstone.*\bmortar/i, skip_repair: false) }
-  let(:hauberk) { OpenStruct.new(adjective: 'mail', name: 'hauberk', short_regex: /\bmail.*\bhauberk/i, skip_repair: false) }
-  let(:shield) { OpenStruct.new(adjective: 'target', name: 'shield', short_regex: /\btarget.*\bshield/i, skip_repair: true) }
+  let(:mortar) { OpenStruct.new(adjective: 'stone', name: 'mortar', short_name: 'stone.mortar', short_regex: /\bstone.*\bmortar/i, skip_repair: false) }
+  let(:hauberk) { OpenStruct.new(adjective: 'mail', name: 'hauberk', short_name: 'mail.hauberk', short_regex: /\bmail.*\bhauberk/i, skip_repair: false) }
+  let(:shield) { OpenStruct.new(adjective: 'target', name: 'shield', short_name: 'target.shield', short_regex: /\btarget.*\bshield/i, skip_repair: true) }
   let(:gear) { [mortar, hauberk, shield] }
 
-  # <Character>-setup.yaml: a three-hour repair_timer.
+  # <Character>-setup.yaml: a three-hour repair_timer, 20,000 copper to take
+  # to the repairer, 3 copper to keep after the deposit.
   let(:settings) do
-    OpenStruct.new(hometown: 'Crossing', repair_timer: 10_800, repair_withdrawal_amount: 20_000,
+    OpenStruct.new(hometown: 'Crossing', repair_timer: 10_800, repair_withdrawal_amount: 20_000, sell_loot_money_on_hand: '3 copper',
                    crafting_container: 'backpack', crafting_items_in_container: [], sort_auto_head: true)
   end
   let(:last_repair) { Time.now - (4 * 3600) }
 
+  let(:script_dir) { Dir.mktmpdir('repair-spec') }
   let(:steps) { [] }
   let(:snaps) { [] }
   let(:messages) { [] }
-  # Items at the repairer, oldest first: one ticket each.
-  let(:at_repairer) { [] }
-  # Names a plain get does not find.
+  # Items at each repairer, oldest first: one ticket each.
+  let(:at_repairer) { Hash.new { |items, repairer| items[repairer] = [] } }
+  # Names a plain get does not find, and names TAP finds.
   let(:missing) { [] }
-  # Replies per game command, in order; none left is no reply ('').
+  let(:carried) { [] }
+  # Replies per game command, in order; none left is the model's reply.
   let(:game) { {} }
 
   let(:equipment) do
     double('EquipmentManager', items: gear).tap do |manager|
+      allow(manager).to receive(:wear_equipment_set?) do |set|
+        step("wear #{set} set")
+        true
+      end
       allow(manager).to receive(:empty_hands) do
         step('empty hands')
+        $right_hand = nil
+        $left_hand = nil
         true
       end
       allow(manager).to receive(:get_item?) do |item|
@@ -73,6 +88,8 @@ RSpec.shared_context 'a ;repair run' do
 
   before do
     $parse_args_model = true
+    stub_const('SCRIPT_DIR', script_dir)
+    FileUtils.mkdir_p(File.join(script_dir, 'profiles'))
     $test_data = OpenStruct.new(town: town_data,
                                 crafting: { 'blacksmithing' => { 'Crossing' => { 'finisher-room' => 8776, 'finisher-number' => 6 } } })
     UserVars.repair_timer_snap = last_repair
@@ -89,24 +106,28 @@ RSpec.shared_context 'a ;repair run' do
       step("walk to #{room}")
       true
     end
-    allow(DRCM).to receive(:ensure_copper_on_hand) do |copper, _settings, town = nil|
-      step("withdraw #{copper} copper in #{town}")
+    allow(DRCM).to receive(:ensure_copper_on_hand) do |copper, settings, town = nil|
+      step("withdraw #{copper} copper in #{town || settings.hometown}")
       true
     end
-    allow(DRCI).to receive(:give_item?) do |repairer, item|
-      step("give #{item} to #{repairer}")
-      at_repairer << item
-      true
+    allow(DRCM).to receive(:deposit_coins) do |keep, settings|
+      step("deposit all but #{keep} copper in #{settings.hometown}")
     end
     allow(DRCI).to receive(:stow_item?) do |item|
       step("stow #{item}")
       $right_hand = nil
       true
     end
-    allow(DRCI).to receive(:exists?) { |item| item.end_with?(' ticket') && at_repairer.any? }
+    allow(DRCI).to receive(:exists?) do |item|
+      repairer = item[/\A(\S+) ticket\z/, 1]
+      repairer ? at_repairer[repairer].any? : carried.include?(item)
+    end
     allow(DRCI).to receive(:get_item?) do |item, container = nil|
       step(container ? "get #{item} from #{container}" : "get #{item}")
-      item.end_with?(' ticket') ? at_repairer.any? : !missing.include?(item)
+      next false if missing.include?(item)
+
+      $right_hand = item
+      true
     end
     allow(DRCI).to receive(:put_away_item?) do |item, container|
       step("put #{item} in #{container}")
@@ -123,33 +144,74 @@ RSpec.shared_context 'a ;repair run' do
   end
 
   after do
+    FileUtils.rm_rf(script_dir)
     $right_hand = nil
     $left_hand = nil
   end
 
-  # Records a step, and the snap as it stood when the step was taken.
+  # Records a step, and the snap as it stood when the step was taken. A run
+  # that keeps sending commands fails rather than hangs.
   def step(text)
+    raise "still sending commands after 500: #{steps.last(5)}" if steps.size > 500
+
     steps << text
     snaps << UserVars.repair_timer_snap
   end
 
-  # The next reply to the command, matched the way DRC.bput matches. A ticket
-  # LOOK says the item is ready; a bare "give <repairer>" hands the oldest
-  # ticket in and puts its item in the right hand.
+  # The next reply to the command: the one listed in `game`, else the
+  # repairer model's. Matched the way DRC.bput matches: the first pattern
+  # that matches gives back what it matched, none gives ''.
   def answer(command, patterns)
-    line = Array(game[command]).shift
-    line ||= 'Looking at the ticket you see it is for an item.  You recall that it should be ready by now.' if command == 'look at my ticket'
-    if (repairer = command[/\Agive (\w+)\z/, 1]) && at_repairer.any?
-      $right_hand = at_repairer.shift
-      line ||= "#{repairer} takes your ticket"
-    end
+    line = Array(game[command]).shift || model_reply(command)
     hit = patterns.flatten.lazy.map { |pattern| line.to_s.match(pattern.is_a?(Regexp) ? pattern : /#{pattern}/i) }.find(&:itself)
     hit ? hit[0] : ''
+  end
+
+  def model_reply(command)
+    case command
+    when /\Agive my ticket to (\S+)\z/
+      $right_hand = at_repairer[Regexp.last_match(1)].shift
+      $right_hand ? "#{Regexp.last_match(1)} takes your ticket" : ''
+    when /\Agive my (.+) to (\S+)\z/
+      %(#{Regexp.last_match(2)} looks over the #{Regexp.last_match(1)} and says, "That will cost 1250 Kronars to repair.  ) +
+        %(Just give it to me again if you want, and I'll have it ready in 10 roisaen.")
+    when /\Agive (\S+)\z/
+      at_repairer[Regexp.last_match(1)] << $right_hand
+      $right_hand = "#{Regexp.last_match(1)} ticket"
+      "Please don't lose this ticket!"
+    when /\Aget my (\S+) ticket\z/
+      next_ticket(Regexp.last_match(1))
+    else
+      ''
+    end
+  end
+
+  def next_ticket(repairer)
+    return 'What were you referring to?' if at_repairer[repairer].empty?
+
+    $right_hand = "#{repairer} ticket"
+    "You get a #{repairer} ticket from inside your pack."
   end
 
   def run_repair(words = '')
     $script_vars = ArgParserModel.script_vars(words)
     Repair.new
+  end
+
+  # The steps of a full run at Catrox in Crossing, both items repaired.
+  let(:full_run_at_catrox) do
+    [
+      'wear standard set', 'empty hands',
+      'withdraw 20000 copper in Crossing',
+      'walk to 19093',
+      'get stone mortar', 'give my stone.mortar to Catrox', 'give Catrox', 'stow ticket',
+      'get mail hauberk', 'give my mail.hauberk to Catrox', 'give Catrox', 'stow ticket',
+      'deposit all but 3 copper in Crossing',
+      'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'empty hands',
+      'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'empty hands',
+      'get my Catrox ticket',
+      'sort auto head'
+    ]
   end
 end
 
@@ -181,74 +243,151 @@ RSpec.describe Repair do
   end
 
   # ;repair with no words: every gear item not marked skip_repair, handed in
-  # and collected at the repair town's repairer, on repair_timer.
+  # and collected at the repair town's repairer, on repair_timer. The same run
+  # crossing-repair makes (the shared default-use examples at the end hold it
+  # to every step).
   describe 'the full run (;repair)' do
     include_context 'a ;repair run'
 
-    it "hands every gear item not marked skip_repair to the town's repairer, collects them, then sorts" do
+    it "wears the standard set, banks, hands every gear item not marked skip_repair to the town's repairer, deposits, collects, then sorts" do
       expect { run_repair }.not_to raise_error
 
-      expect(steps).to eq([
-                            'empty hands',
-                            'withdraw 20000 copper in Crossing',
-                            'walk to 19093',
-                            'get stone mortar', 'give stone mortar to Catrox', 'stow Catrox ticket',
-                            'get mail hauberk', 'give mail hauberk to Catrox', 'stow Catrox ticket',
-                            'walk to 19093',
-                            'get Catrox ticket', 'look at my ticket', 'give Catrox', 'return held gear',
-                            'get Catrox ticket', 'look at my ticket', 'give Catrox', 'return held gear',
-                            'get Catrox ticket',
-                            'sort auto head'
-                          ])
+      expect(steps).to eq(full_run_at_catrox)
       expect(messages).to be_empty
     end
 
-    it 'stops with a message, sending nothing to the game, while repair_timer has not run out' do
+    it 'sends nothing to the game, and says nothing, while repair_timer has not run out' do
       UserVars.repair_timer_snap = Time.now - 3600
 
       expect { run_repair }.to raise_error(SystemExit)
-      expect(messages).to eq(["Last repair was 60 minutes ago, which is less than your repair_timer settings\n" \
-                              'Currently set to repair only once every 180 minutes. Run with arg force_repair to repair anyways.'])
-      expect(steps).to eq(['empty hands'])
+      expect(messages).to be_empty
+      expect(steps).to be_empty
     end
 
-    it 'runs with force_repair although repair_timer has not run out' do
+    it 'runs with force_repair, or force, although repair_timer has not run out' do
       UserVars.repair_timer_snap = Time.now - 3600
 
       expect { run_repair('force_repair') }.not_to raise_error
-      expect(steps).to include('give stone mortar to Catrox', 'give mail hauberk to Catrox')
+      expect(steps).to eq(full_run_at_catrox)
+      steps.clear
+      at_repairer.clear
+      expect { run_repair('force') }.not_to raise_error
+      expect(steps).to eq(full_run_at_catrox)
     end
 
-    # crossing-repair repairs on a blank repair_timer only when forced (or the
-    # heuristic says so); merging the two scripts settles on that (ledger D6).
-    it 'runs every time when repair_timer is not set' do
+    # Ledger C1/D6: repair.lic repaired on every run when repair_timer was not
+    # set; crossing-repair only when forced or the heuristic called for it.
+    it 'repairs on a blank repair_timer only when forced' do
       settings.repair_timer = nil
-      UserVars.repair_timer_snap = Time.now
+      UserVars.repair_timer_snap = Time.now - (365 * 86_400)
+
+      expect { run_repair }.to raise_error(SystemExit)
+      expect(steps).to be_empty
+      expect { run_repair('force') }.not_to raise_error
+      expect(steps).to eq(full_run_at_catrox)
+    end
+
+    it 'repairs on a blank repair_timer when the heuristic calls for it' do
+      settings.repair_timer = nil
+      settings.repair_heuristic_gear = ['shield']
+      settings.repair_heuristic_threshold = 2
+      game['appraise my shield quick'] = ['You think the shield is worth about 50 kronars and is badly damaged.']
 
       expect { run_repair }.not_to raise_error
-      expect(steps).to include('give stone mortar to Catrox')
+      expect(steps).to eq(['appraise my shield quick'] + full_run_at_catrox)
     end
 
-    it 'remembers the town while the items are out, and forgets it once it collects' do
-      town_while_out = nil
-      allow(DRCI).to receive(:stow_item?) { town_while_out = UserVars.last_repair_town }
+    # The drop_off town is for pick_up; a full run collects its own tickets.
+    it 'leaves the remembered drop_off town alone' do
+      UserVars.last_repair_town = 'Shard'
 
       run_repair
-      expect(town_while_out).to eq('Crossing')
-      expect(UserVars.last_repair_town).to be_nil
+      expect(steps).to include('walk to 19093')
+      expect(UserVars.last_repair_town).to eq('Shard')
     end
 
-    # training-manager (repair_every) counts a forced run as finished only when
-    # UserVars.repair_timer_snap changed during it, so a repair script must
-    # write it at the end of a finished run. repair.lic writes it before the
-    # first item is handed in (ledger B6); spec/support's default-use examples
-    # hold a script that replaces crossing-repair to the rule.
+    # Bug B6: repair.lic wrote the snap as the run started, before anything
+    # was handed in. training-manager (repair_every) counts a forced run as
+    # finished only when UserVars.repair_timer_snap changed during it.
     it 'writes UserVars.repair_timer_snap only at the end of a finished run' do
-      pending 'repair.lic writes it as the run starts (ledger B6)'
       run_repair
 
-      give = steps.index('give stone mortar to Catrox')
-      expect(snaps[give]).to eq(last_repair)
+      expect(snaps[0...-1]).to all(eq(last_repair))
+      expect(UserVars.repair_timer_snap).to be_within(5).of(Time.now)
+    end
+
+    it 'leaves UserVars.repair_timer_snap alone when the run stops' do
+      allow(DRCT).to receive(:walk_to).and_return(false)
+
+      expect { run_repair }.to raise_error(SystemExit)
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
+    # Bug A6: the old pick-up exited when no ticket was carried, before
+    # `sort auto head` and before anything noted the run as done.
+    it 'still deposits, resets the timer and sorts when no item needed repair' do
+      game['give my stone.mortar to Catrox'] = ["I will not repair something that isn't broken"]
+      game['give my mail.hauberk to Catrox'] = ["I will not repair something that isn't broken"]
+
+      expect { run_repair }.not_to raise_error
+      expect(steps.last(3)).to eq(['deposit all but 3 copper in Crossing', 'get my Catrox ticket', 'sort auto head'])
+      expect(UserVars.repair_timer_snap).to be_within(5).of(Time.now)
+    end
+
+    # Bug B10: lich-5's DRCI.give_item? had no reply for want of coin, so the
+    # old hand-in waited out its timeout and put the item back without a word.
+    it 'fetches the coin the repairer asks for, walks back and hands the item in again' do
+      quote = %(Catrox looks over the hauberk and says, "That will cost 243909 Kronars to repair.  ) +
+              %(Just give it to me again if you want, and I'll have it ready in 10 roisaen.")
+      gear.delete(mortar)
+      game['give my mail.hauberk to Catrox'] = [quote, quote]
+      game['give Catrox'] = [%(Catrox mutters, "You will need more coin if I am to be repairing that!")]
+
+      expect { run_repair }.not_to raise_error
+      expect(steps).to include('give my mail.hauberk to Catrox', 'withdraw 243909 copper in Crossing', 'walk to 19093')
+      expect(steps.count('give my mail.hauberk to Catrox')).to eq(2)
+      expect(messages).to eq(['Fetched 243909 copper to repair your mail.hauberk; going back to Catrox.'])
+    end
+
+    # Bug A4: the ticket's stow was not checked, so the next item was got
+    # with the ticket still in hand.
+    it 'stops, collecting the tickets already out, when a ticket cannot be put away' do
+      allow(DRCI).to receive(:stow_item?) do |item|
+        step("stow #{item}")
+        false
+      end
+
+      expect { run_repair }.to raise_error(SystemExit)
+      expect(steps.grep(/^give my (?!ticket ).* to Catrox$/)).to eq(['give my stone.mortar to Catrox'])
+      expect(messages.first).to eq('Could not put away Catrox ticket. Stopping repair.')
+      expect(messages.last).to eq('Once that is sorted out, run ;repair force to finish repairing and collect any tickets.')
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
+    # Lich passes a quoted "iron bracer" as one word. Unquoted in the hint, it
+    # would come back as two words, each looked up (and TAPped) on its own.
+    it 'quotes an item of more than one word in the command it says to run' do
+      carried << 'iron bracer'
+      allow(DRCT).to receive(:walk_to) do |room|
+        step("walk to #{room}")
+        false
+      end
+
+      expect { run_repair('"iron bracer"') }.to raise_error(SystemExit)
+      expect(messages).to eq(['Could not walk to Catrox (room 19093); not handed in: iron bracer. Stopping repair.',
+                              'Once that is sorted out, run ;repair "iron bracer" force to finish repairing and collect any tickets.'])
+      expect(ArgParserModel.script_vars('"iron bracer" force').drop(1)).to eq(['iron bracer', 'force'])
+    end
+
+    # is_leather no longer splits the gear: every repairer repairs every item.
+    it "hands a leather-flagged item to the town's first repairer like the rest (Therenborough: Dagul)" do
+      shield.skip_repair = false
+      shield.leather = true
+      settings.hometown = 'Therenborough'
+
+      expect { run_repair }.not_to raise_error
+      expect(steps.grep(/^walk to/).uniq).to eq(['walk to 12218'])
+      expect(steps.grep(/^give my (?!ticket ).* to /)).to eq(['give my stone.mortar to Dagul', 'give my mail.hauberk to Dagul', 'give my target.shield to Dagul'])
     end
   end
 
@@ -257,71 +396,220 @@ RSpec.describe Repair do
   describe 'drop_off' do
     include_context 'a ;repair run'
 
-    it 'hands the gear in, keeps the tickets, and remembers the town for pick_up' do
+    it 'hands the gear in, deposits, keeps the tickets, and remembers the town for pick_up' do
       expect { run_repair('drop_off') }.not_to raise_error
 
       expect(steps).to eq([
-                            'empty hands',
+                            'wear standard set', 'empty hands',
                             'withdraw 20000 copper in Crossing',
                             'walk to 19093',
-                            'get stone mortar', 'give stone mortar to Catrox', 'stow Catrox ticket',
-                            'get mail hauberk', 'give mail hauberk to Catrox', 'stow Catrox ticket'
+                            'get stone mortar', 'give my stone.mortar to Catrox', 'give Catrox', 'stow ticket',
+                            'get mail hauberk', 'give my mail.hauberk to Catrox', 'give Catrox', 'stow ticket',
+                            'deposit all but 3 copper in Crossing'
                           ])
       expect(UserVars.last_repair_town).to eq('Crossing')
     end
 
-    it 'hands in only the items named' do
-      run_repair('drop_off mortar')
-      expect(steps.grep(/^give /)).to eq(['give mortar to Catrox'])
+    it 'resets repair_timer at the end when it drops off the whole gear' do
+      run_repair('drop_off')
+      expect(snaps).to all(eq(last_repair))
+      expect(UserVars.repair_timer_snap).to be_within(5).of(Time.now)
     end
 
-    it 'is held to repair_timer like the full run when no items are named' do
+    it 'hands in only the items named, and leaves repair_timer alone' do
+      run_repair('drop_off mortar')
+      expect(steps.grep(/^give my /)).to eq(['give my mortar to Catrox'])
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
+    it 'is held to repair_timer like the full run when no items are named, and says so' do
       UserVars.repair_timer_snap = Time.now - 3600
 
       expect { run_repair('drop_off') }.to raise_error(SystemExit)
-      expect(steps.grep(/^give /)).to be_empty
+      expect(steps).to be_empty
+      expect(messages).to eq(["Last repair was 60 minutes ago, which is less than your repair_timer settings\n" \
+                              'Currently set to repair only once every 180 minutes. Run with arg force_repair to repair anyways.'])
+    end
+
+    # A drop_off never collects, so its re-run hint names pick_up for the tickets.
+    it 'keeps its tickets when it stops, and names drop_off to hand in the rest and pick_up to collect' do
+      allow(DRCI).to receive(:stow_item?) { false }
+
+      expect { run_repair('drop_off') }.to raise_error(SystemExit)
+      expect(steps).not_to include('get my Catrox ticket')
+      expect(messages.last).to eq('Once that is sorted out, run ;repair drop_off force to hand in the rest, and ;repair Crossing pick_up to collect the tickets.')
+    end
+
+    # Lich splits an unquoted "Leth Deriel" into two words, and Deriel names
+    # nothing, so the hint quotes a town of more than one word.
+    it 'quotes a town of more than one word in the pick_up it names' do
+      settings.hometown = 'Leth Deriel'
+      allow(DRCI).to receive(:stow_item?) { false }
+
+      expect { run_repair('drop_off') }.to raise_error(SystemExit)
+      expect(messages.last).to eq('Once that is sorted out, run ;repair drop_off force to hand in the rest, and ;repair "Leth Deriel" pick_up to collect the tickets.')
+      expect(ArgParserModel.script_vars('"Leth Deriel" pick_up').drop(1)).to eq(['Leth Deriel', 'pick_up'])
     end
   end
 
-  # ;repair pick_up: collect the tickets of the last drop-off.
+  # ;repair pick_up: collect the tickets of the last drop_off.
   describe 'pick_up' do
     include_context 'a ;repair run'
 
-    it 'goes to the repairer of the town of the last drop-off, collects every ticket, then sorts' do
+    it 'goes to the repairer of the town of the last drop_off, collects every ticket, forgets the town, then sorts' do
       UserVars.last_repair_town = 'Shard'
-      at_repairer.push('stone mortar', 'mail hauberk')
+      at_repairer['Ylono'].push('stone mortar', 'mail hauberk')
 
       expect { run_repair('pick_up') }.not_to raise_error
 
       expect(steps).to eq([
                             'empty hands',
-                            'walk to 19270',
-                            'get Ylono ticket', 'look at my ticket', 'give Ylono', 'return held gear',
-                            'get Ylono ticket', 'look at my ticket', 'give Ylono', 'return held gear',
-                            'get Ylono ticket',
+                            'get my Ylono ticket', 'walk to 19270', 'give my ticket to Ylono', 'empty hands',
+                            'get my Ylono ticket', 'walk to 19270', 'give my ticket to Ylono', 'empty hands',
+                            'get my Ylono ticket',
+                            'sort auto head'
+                          ])
+      expect(UserVars.last_repair_town).to be_nil
+    end
+
+    it "goes to the hometown's repairer when no drop_off town is remembered, whatever repair_timer says" do
+      UserVars.repair_timer_snap = Time.now
+      at_repairer['Catrox'].push('stone mortar')
+
+      run_repair('pick_up')
+      expect(steps).to include('walk to 19093', 'give my ticket to Catrox')
+    end
+
+    # Tickets can sit with either repairer of a town that lists two (one
+    # handed in by crossing-repair's leather/metal split, say).
+    it 'collects at every repairer of the town that holds a ticket, and only those' do
+      settings.hometown = 'Therenborough'
+      at_repairer['Kamze'].push('target shield')
+
+      run_repair('pick_up')
+      expect(steps).to include('get my Kamze ticket', 'walk to 12209', 'give my ticket to Kamze')
+      expect(steps.grep(/Dagul|12218/)).to be_empty
+    end
+
+    it 'says so, forgets the town and stops before walking anywhere when no ticket is carried' do
+      UserVars.last_repair_town = 'Crossing'
+
+      expect { run_repair('pick_up') }.to raise_error(SystemExit)
+      expect(steps).to eq(['empty hands'])
+      expect(messages).to eq(['No Catrox ticket to collect in Crossing.'])
+      expect(UserVars.last_repair_town).to be_nil
+    end
+
+    # Bug B4 by another route: a pick_up in a town named on the command line
+    # forgot the drop_off town, whose tickets it never collected.
+    it 'remembers the drop_off town after collecting in another town named on the command line' do
+      UserVars.last_repair_town = 'Crossing'
+      at_repairer['Ylono'].push('stone mortar')
+
+      expect { run_repair('shard pick_up') }.not_to raise_error
+      expect(steps).to include('walk to 19270', 'give my ticket to Ylono')
+      expect(UserVars.last_repair_town).to eq('Crossing')
+    end
+
+    it 'remembers the drop_off town when another town named on the command line holds no ticket' do
+      UserVars.last_repair_town = 'Crossing'
+
+      expect { run_repair('shard pick_up') }.to raise_error(SystemExit)
+      expect(messages).to eq(['No Ylono ticket to collect in Shard.'])
+      expect(UserVars.last_repair_town).to eq('Crossing')
+    end
+
+    it 'forgets the drop_off town when the town named on the command line is that town' do
+      UserVars.last_repair_town = 'Crossing'
+      at_repairer['Catrox'].push('stone mortar')
+
+      expect { run_repair('cross pick_up') }.not_to raise_error
+      expect(UserVars.last_repair_town).to be_nil
+    end
+
+    it 'waits 30 seconds and hands the ticket in again while the repairer says it is not ready' do
+      at_repairer['Catrox'].push('stone mortar')
+      game['give my ticket to Catrox'] = ["That's not ready yet"]
+
+      run_repair('pick_up')
+      expect(steps).to include('give my ticket to Catrox', 'pause 30', 'give my ticket to Catrox', 'empty hands')
+    end
+
+    # Bug B4: the town was forgotten before anything was collected, so a
+    # stopped pick-up could not be resumed with a plain `;repair pick_up`.
+    it 'remembers the town when it stops before every ticket is collected' do
+      UserVars.last_repair_town = 'Shard'
+      at_repairer['Ylono'].push('stone mortar')
+      game['give my ticket to Ylono'] = ['Ylono shrugs.']
+
+      expect { run_repair('pick_up') }.to raise_error(SystemExit)
+      expect(UserVars.last_repair_town).to eq('Shard')
+      expect(messages.last).to eq('Once that is sorted out, run ;repair pick_up force to finish repairing and collect any tickets.')
+    end
+
+    # Bug B5: a ticket the repairer did not take stayed in hand, was taken for
+    # the repaired item and put away, and the next ticket was got: no end.
+    it 'stops, naming the ticket, when the repairer does not take it' do
+      at_repairer['Catrox'].push('stone mortar')
+      game['give my ticket to Catrox'] = ['Catrox shrugs.']
+
+      expect { run_repair('pick_up') }.to raise_error(SystemExit)
+      expect(steps.count('get my Catrox ticket')).to eq(1)
+      expect(messages.first).to eq('Could not hand in your Catrox ticket (holding Catrox ticket). Stopping repair.')
+    end
+
+    # Bug A2: hands were never checked, so a bare GIVE could offer whatever
+    # was stuck in hand instead of the ticket.
+    it 'stops before walking or giving anything when its hands cannot be emptied' do
+      at_repairer['Catrox'].push('stone mortar')
+      $right_hand = 'grooved pestle'
+      allow(equipment).to receive(:empty_hands) do
+        step('empty hands')
+        false
+      end
+
+      expect { run_repair('pick_up') }.to raise_error(SystemExit)
+      expect(steps).to eq(['empty hands'])
+      expect(messages.first).to eq('Could not put away grooved pestle before collecting. Stopping repair.')
+    end
+
+    # Ledger A1 (layer 07) for pick_up: a tool that is not gear, handed in by
+    # `;repair forging drop_off`, goes back to the crafting container (or its
+    # belt), not to the default STOW container empty_hands would use.
+    it 'puts a returned tool back where the tool settings keep it' do
+      settings.forging_tools = %w[hammer tongs]
+      at_repairer['Catrox'].push('hammer')
+
+      run_repair('pick_up')
+      expect(steps).to eq([
+                            'empty hands',
+                            'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'put hammer in backpack',
+                            'get my Catrox ticket',
                             'sort auto head'
                           ])
     end
 
-    it "goes to the hometown's repairer when no drop-off town is remembered" do
-      at_repairer.push('stone mortar')
+    it 'puts back a tool a forging drop_off handed in, on the pick_up that follows' do
+      settings.forging_tools = %w[hammer tongs]
 
+      run_repair('forging drop_off')
+      steps.clear
       run_repair('pick_up')
-      expect(steps).to include('walk to 19093', 'give Catrox')
+      expect(steps).to include('put hammer in backpack', 'put tongs in backpack')
+      expect(steps.count('empty hands')).to eq(1)
     end
 
-    it 'stops before walking anywhere when no ticket is carried' do
+    # Bug A5: the ticket LOOK was repeated every 30 s with no end, and no reply
+    # counted as not ready.
+    it 'stops after 40 waits (20 minutes) when the ticket is still not ready, keeping the town' do
+      UserVars.last_repair_town = 'Crossing'
+      at_repairer['Catrox'].push('stone mortar')
+      game['give my ticket to Catrox'] = ["That's not ready yet"] * 41
+
       expect { run_repair('pick_up') }.to raise_error(SystemExit)
-      expect(steps).to eq(['empty hands'])
-    end
-
-    it 'waits 30 seconds between looks until the ticket says the item should be ready' do
-      at_repairer.push('stone mortar')
-      game['look at my ticket'] = ['Looking at the Catrox ticket you see it is for a stone mortar.  You recall that your mortar should be ready any moment now.',
-                                   'Looking at the Catrox ticket you see it is for a stone mortar.  You recall that your mortar should be ready by now.']
-
-      run_repair('pick_up')
-      expect(steps).to include('look at my ticket', 'pause 30', 'look at my ticket', 'give Catrox')
+      expect(steps.count('pause 30')).to eq(40)
+      expect(messages.first).to eq('Your Catrox ticket was still not ready after 20 minutes. Stopping repair.')
+      expect(UserVars.last_repair_town).to eq('Crossing')
     end
   end
 
@@ -354,6 +642,23 @@ RSpec.describe Repair do
       it 'does not remember a town for pick_up' do
         run_repair('forging self_repair')
         expect(UserVars.last_repair_town).to be_nil
+      end
+
+      # The finisher in base-crafting.yaml sells the oil and wire brushes;
+      # without one the run would walk to no room.
+      it 'stops before doing anything in a town with no blacksmithing finisher' do
+        expect { run_repair('forging self_repair shard') }.to raise_error(SystemExit)
+        expect(steps).to be_empty
+        expect(messages).to eq(['No blacksmithing finisher for Shard in base-crafting.yaml, where self_repair buys its oil and wire brushes. Name another town.'])
+      end
+
+      it 'resets repair_timer at the end when it repairs the whole gear' do
+        game['rub my stone mortar with my wire brush'] = ['not damaged enough']
+        game['rub my mail hauberk with my wire brush'] = ['not damaged enough']
+
+        expect { run_repair('self_repair') }.not_to raise_error
+        expect(snaps).to all(eq(last_repair))
+        expect(UserVars.repair_timer_snap).to be_within(5).of(Time.now)
       end
     end
 
@@ -472,19 +777,20 @@ RSpec.describe Repair do
 
       before { settings.forging_tools = %w[hammer tongs] }
 
-      it 'hands in the tools of the discipline from the crafting container, and puts them back there' do
+      it 'hands in the tools of the discipline from the crafting container, collects them, and puts them back there' do
         expect { run_repair('forging') }.not_to raise_error
 
         expect(steps).to eq([
-                              'empty hands',
+                              'wear standard set', 'empty hands',
                               'withdraw 20000 copper in Crossing',
                               'walk to 19093',
-                              'get hammer from backpack', 'give hammer to Catrox', 'stow Catrox ticket',
-                              'get tongs from backpack', 'give tongs to Catrox', 'stow Catrox ticket',
-                              'walk to 19093',
-                              'get Catrox ticket', 'look at my ticket', 'give Catrox', 'put hammer in backpack',
-                              'get Catrox ticket', 'look at my ticket', 'give Catrox', 'put tongs in backpack',
-                              'get Catrox ticket'
+                              'get hammer from backpack', 'give my hammer to Catrox', 'give Catrox', 'stow ticket',
+                              'get tongs from backpack', 'give my tongs to Catrox', 'give Catrox', 'stow ticket',
+                              'deposit all but 3 copper in Crossing',
+                              'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'put hammer in backpack',
+                              'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'put tongs in backpack',
+                              'get my Catrox ticket',
+                              'sort auto head'
                             ])
       end
 
@@ -492,7 +798,7 @@ RSpec.describe Repair do
         UserVars.repair_timer_snap = snap = Time.now - 60
 
         expect { run_repair('forging') }.not_to raise_error
-        expect(steps).to include('give hammer to Catrox')
+        expect(steps).to include('give my hammer to Catrox')
         expect(UserVars.repair_timer_snap).to eq(snap)
       end
     end
@@ -569,13 +875,14 @@ RSpec.describe Repair do
         expect { run_repair('mortar') }.not_to raise_error
 
         expect(steps).to eq([
-                              'empty hands',
+                              'wear standard set', 'empty hands',
                               'withdraw 20000 copper in Crossing',
                               'walk to 19093',
-                              'get stone mortar', 'give mortar to Catrox', 'stow Catrox ticket',
-                              'walk to 19093',
-                              'get Catrox ticket', 'look at my ticket', 'give Catrox', 'return held gear',
-                              'get Catrox ticket'
+                              'get stone mortar', 'give my mortar to Catrox', 'give Catrox', 'stow ticket',
+                              'deposit all but 3 copper in Crossing',
+                              'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'return held gear',
+                              'get my Catrox ticket',
+                              'sort auto head'
                             ])
       end
 
@@ -583,15 +890,16 @@ RSpec.describe Repair do
         UserVars.repair_timer_snap = snap = Time.now - 60
 
         run_repair('mortar')
-        expect(steps).to include('give mortar to Catrox')
+        expect(steps).to include('give my mortar to Catrox')
         expect(UserVars.repair_timer_snap).to eq(snap)
       end
 
       it 'skips an item it cannot get, hands in the rest, and lists what was missing at the end' do
+        carried << 'lantern'
         missing << 'lantern'
 
         expect { run_repair('lantern mortar') }.not_to raise_error
-        expect(steps.grep(/^give .* to Catrox$/)).to eq(['give mortar to Catrox'])
+        expect(steps.grep(/^give my (?!ticket ).* to Catrox$/)).to eq(['give my mortar to Catrox'])
         expect(messages).to eq(['Missing lantern, skipping', 'Missing listed gear item: lantern'])
       end
     end
@@ -638,7 +946,7 @@ RSpec.describe Repair do
       it 'finds the belt entry inside a longer item name and gets the tool by the name given' do
         belt = { 'name' => 'apron', 'items' => %w[bowl mortar] }
         repair.instance_variable_set(:@toolbelts_list, [belt])
-        repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+        repair.instance_variable_set(:@equipment_manager, double('EquipmentManager', items: []))
         repair.smart_get_gear('purpleheart bowl')
         expect(DRCC).to have_received(:get_crafting_item).with('purpleheart bowl', 'backpack', [], belt, true)
       end
@@ -646,7 +954,7 @@ RSpec.describe Repair do
       it 'finds the toolset entry inside a longer item name and gets the tool from the crafting container' do
         repair.instance_variable_set(:@toolbelts_list, [])
         repair.instance_variable_set(:@toolset_list, [%w[bowl mortar]])
-        repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+        repair.instance_variable_set(:@equipment_manager, double('EquipmentManager', items: []))
         allow(DRCI).to receive(:get_item?).and_return(true)
         expect(repair.smart_get_gear('purpleheart bowl')).to be true
         expect(DRCI).to have_received(:get_item?).with('purpleheart bowl', 'backpack')
@@ -657,7 +965,7 @@ RSpec.describe Repair do
       # a valid regexp must not be handed to them even when it holds a belt entry.
       it 'does not hand a name lich-5 cannot match to the belt, and gets it plainly' do
         repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['rod'] }])
-        repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+        repair.instance_variable_set(:@equipment_manager, double('EquipmentManager', items: []))
         allow(DRCI).to receive(:get_item?).and_return(true)
         expect(repair.smart_get_gear('rod (blue')).to be true
         expect(DRCC).not_to have_received(:get_crafting_item)
@@ -666,7 +974,7 @@ RSpec.describe Repair do
 
       it 'does not hand a name lich-5 cannot match to a belt whose entry holds it' do
         repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['rod (blue)'] }])
-        repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+        repair.instance_variable_set(:@equipment_manager, double('EquipmentManager', items: []))
         allow(DRCI).to receive(:get_item?).and_return(true)
         expect(repair.smart_get_gear('rod (blue')).to be true
         expect(DRCC).not_to have_received(:get_crafting_item)
@@ -675,7 +983,7 @@ RSpec.describe Repair do
       it 'gets worn gear whose name holds a belt entry from EquipmentManager, not from the belt' do
         hammer = OpenStruct.new(name: 'hammer', short_regex: /\blight.*\bhammer/i)
         equipmanager = double('EquipmentManager', items: [hammer], get_item?: true)
-        repair.instance_variable_set(:@equipmanager, equipmanager)
+        repair.instance_variable_set(:@equipment_manager, equipmanager)
         repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['hammer'] }])
         repair.smart_get_gear('light hammer')
         expect(equipmanager).to have_received(:get_item?).with(hammer)
@@ -687,7 +995,7 @@ RSpec.describe Repair do
       it 'takes an item name holding regexp characters as plain text' do
         repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['hammer'] }])
         repair.instance_variable_set(:@toolset_list, [%w[tongs]])
-        repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+        repair.instance_variable_set(:@equipment_manager, double('EquipmentManager', items: []))
         allow(DRCI).to receive(:get_item?).and_return(true)
         expect(repair.smart_get_gear('rod (blue')).to be true
         expect(DRCI).to have_received(:get_item?).with('rod (blue')
@@ -696,7 +1004,7 @@ RSpec.describe Repair do
       it 'does not read a dot in an item name as any character' do
         repair.instance_variable_set(:@toolbelts_list, [])
         repair.instance_variable_set(:@toolset_list, [%w[rodXblue]])
-        repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+        repair.instance_variable_set(:@equipment_manager, double('EquipmentManager', items: []))
         allow(DRCI).to receive(:get_item?).and_return(true)
         repair.smart_get_gear('rod.blue')
         expect(DRCI).to have_received(:get_item?).with('rod.blue')
@@ -708,7 +1016,7 @@ RSpec.describe Repair do
       it 'gets the toolset entry that holds a shorter name from the crafting container' do
         repair.instance_variable_set(:@toolbelts_list, [])
         repair.instance_variable_set(:@toolset_list, [['carving knife']])
-        repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+        repair.instance_variable_set(:@equipment_manager, double('EquipmentManager', items: []))
         allow(DRCI).to receive(:get_item?).and_return(true)
         repair.smart_get_gear('knife')
         expect(DRCI).to have_received(:get_item?).with('carving knife', 'backpack')
@@ -741,7 +1049,7 @@ RSpec.describe Repair do
         let(:equipmanager) { double('EquipmentManager', items: [], return_held_gear: false) }
 
         before(:each) do
-          repair.instance_variable_set(:@equipmanager, equipmanager)
+          repair.instance_variable_set(:@equipment_manager, equipmanager)
           allow(DRCI).to receive(:put_away_item?).and_return(true)
         end
 
@@ -767,7 +1075,7 @@ RSpec.describe Repair do
       it 'returns worn gear whose name holds a belt entry through EquipmentManager, not to the belt' do
         hammer = OpenStruct.new(name: 'hammer', short_regex: /\blight.*\bhammer/i)
         equipmanager = double('EquipmentManager', items: [hammer], return_held_gear: true)
-        repair.instance_variable_set(:@equipmanager, equipmanager)
+        repair.instance_variable_set(:@equipment_manager, equipmanager)
         repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['hammer'] }])
         repair.smart_stow_gear('light hammer')
         expect(equipmanager).to have_received(:return_held_gear)
@@ -776,7 +1084,7 @@ RSpec.describe Repair do
 
       it 'takes an item name holding regexp characters as plain text' do
         equipmanager = double('EquipmentManager', items: [], return_held_gear: true)
-        repair.instance_variable_set(:@equipmanager, equipmanager)
+        repair.instance_variable_set(:@equipment_manager, equipmanager)
         repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['hammer'] }])
         repair.instance_variable_set(:@toolset_list, [%w[tongs]])
         expect { repair.smart_stow_gear('rod (blue') }.not_to raise_error
@@ -787,7 +1095,7 @@ RSpec.describe Repair do
       # (not a valid regexp) never reaches lich-5's unescaped belt match.
       it 'ties a name lich-5 cannot match back to its belt by the entry the name holds' do
         belt = { 'name' => 'forging belt', 'items' => ['rod'] }
-        repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+        repair.instance_variable_set(:@equipment_manager, double('EquipmentManager', items: []))
         repair.instance_variable_set(:@toolbelts_list, [belt])
         repair.smart_stow_gear('rod (blue')
         expect(DRCC).to have_received(:stow_crafting_item).with('rod', 'backpack', belt)
@@ -795,7 +1103,7 @@ RSpec.describe Repair do
 
       it 'does not hand a name lich-5 cannot match to a belt whose entry holds it' do
         equipmanager = double('EquipmentManager', items: [], return_held_gear: true)
-        repair.instance_variable_set(:@equipmanager, equipmanager)
+        repair.instance_variable_set(:@equipment_manager, equipmanager)
         repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['rod (blue)'] }])
         repair.smart_stow_gear('rod (blue')
         expect(DRCC).not_to have_received(:stow_crafting_item)
@@ -803,35 +1111,70 @@ RSpec.describe Repair do
       end
     end
 
+    # Bug A3: get_crafting_item was called without skip_exit, and lich-5
+    # stops the script when it cannot get the tool unless skip_exit is true.
     describe 'a belt tool it cannot get' do
       let(:belt) { { 'name' => 'apron', 'items' => %w[bowl mortar] } }
-      let(:catrox) { { 'name' => 'Catrox', 'id' => 19_093 } } # base-town.yaml Crossing
 
       before(:each) do
         repair.instance_variable_set(:@toolbelts_list, [belt])
         repair.instance_variable_set(:@toolset_list, [])
         repair.instance_variable_set(:@bag, 'backpack')
         repair.instance_variable_set(:@bag_items, [])
-        allow(repair).to receive(:is_immune?).and_return(false)
-        allow(repair).to receive(:verify_funds)
-        allow(repair).to receive(:shop_repair)
+        repair.instance_variable_set(:@equipment_manager, double('EquipmentManager', items: []))
         allow(DRC).to receive(:message)
-        allow(DRCT).to receive(:walk_to)
-      end
-
-      # Bug A3: get_crafting_item was called without skip_exit, and lich-5
-      # stops the script when it cannot get the tool unless skip_exit is true.
-      it 'reports a tool it cannot get and goes on with the rest' do
+        allow(DRC).to receive(:bput).and_return('')
+        allow(DRCC).to receive(:stow_crafting_item).and_return(true)
         allow(DRCC).to receive(:get_crafting_item) do |name, _bag, _bag_items, _belt, skip_exit|
           raise SystemExit unless skip_exit
 
           name == 'mortar'
         end
-        repair.repair_gear(%w[bowl mortar], catrox)
-        expect(DRC).to have_received(:message).with('Missing bowl, skipping')
-        expect(repair).to have_received(:shop_repair).with('mortar', catrox)
-        expect(repair).not_to have_received(:shop_repair).with('bowl', anything)
       end
+
+      it 'reports a tool it cannot get and goes on with the rest' do
+        expect(repair.repair_at('Catrox', 19_093, %w[bowl mortar])).to be true
+        expect(DRC).to have_received(:message).with('Missing bowl, skipping')
+        expect(DRC).to have_received(:bput).with('give my mortar to Catrox', any_args)
+        expect(DRC).not_to have_received(:bput).with('give my bowl to Catrox', any_args)
+      end
+    end
+  end
+
+  # Words that are not arguments: settings files, disciplines, items. A word
+  # that is none of these stops the run before it walks, banks or hands
+  # anything in; the only command sent is DRCI.exists?'s TAP (below).
+  describe 'a word that names nothing' do
+    include_context 'a ;repair run'
+
+    it 'stops, naming the word, before walking, banking or handing anything in' do
+      expect { run_repair('lantern') }.to raise_error(SystemExit)
+      expect(steps).to be_empty
+      expect(messages).to eq(['Not a town or a settings file: lantern',
+                              'Nor a discipline, or an item your gear or tool settings name or TAP finds.',
+                              "To avoid ambiguity, please use the town's full name: https://elanthipedia.play.net/Category:Cities"])
+    end
+
+    # lich-5's DRCI.exists? looks in the inventory and then sends
+    # `tap my <word>`: such a word reaches the game before the run stops.
+    # The shared default-use examples cannot see that (exists? is not a step).
+    it 'asks DRCI.exists? (TAP) about a word the settings do not name before it stops' do
+      expect { run_repair('lantern') }.to raise_error(SystemExit)
+      expect(DRCI).to have_received(:exists?).with('lantern')
+    end
+
+    it 'takes a word TAP finds as an item' do
+      carried << 'lantern'
+
+      expect { run_repair('lantern') }.not_to raise_error
+      expect(steps).to include('get lantern', 'give my lantern to Catrox')
+    end
+
+    # Ledger X2: script_summary was an argument nothing read.
+    it 'no longer takes script_summary' do
+      expect { run_repair('script_summary') }.to raise_error(SystemExit)
+      expect(messages.first).to eq('Not a town or a settings file: script_summary')
+      expect(steps).to be_empty
     end
   end
 
@@ -842,7 +1185,9 @@ RSpec.describe Repair do
         allow(DRC).to receive(:message)
         allow(DRC).to receive(:get_town_name) { |text| town_patterns.find { |_town, pattern| pattern =~ text }&.first }
         # Hara'jaal is a base-town.yaml key that lich-5's town map does not list.
-        $test_data = OpenStruct.new(town: { 'Crossing' => {}, "Hara'jaal" => {}, 'Knife Clan' => {} })
+        catrox = { 'id' => 19_093, 'name' => 'Catrox' }
+        $test_data = OpenStruct.new(town: { 'Crossing' => { 'metal_repair' => catrox }, 'Shard' => { 'metal_repair' => catrox },
+                                            'Therenborough' => { 'metal_repair' => catrox }, "Hara'jaal" => {}, 'Knife Clan' => {} })
         repair.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crossing'))
       end
 
@@ -881,16 +1226,22 @@ RSpec.describe Repair do
         expect(repair.resolve_town(nil)).to eq('Knife Clan')
       end
 
-      it 'takes the town argument over the last drop-off town, repair_town and hometown' do
+      it 'takes the town argument over the last drop_off town, the town settings and hometown' do
         UserVars.last_repair_town = 'Shard'
-        repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'Riverhaven', hometown: 'Crossing'))
-        expect(repair.resolve_town('leth')).to eq('Leth Deriel')
+        repair.instance_variable_set(:@settings, OpenStruct.new(force_repair_town: 'Therenborough', hometown: 'Crossing'))
+        expect(repair.resolve_town('leth', pick_up: true)).to eq('Leth Deriel')
       end
 
-      it 'takes the last drop-off town over repair_town and hometown' do
+      it 'takes the last drop_off town over the town settings and hometown for pick_up' do
         UserVars.last_repair_town = 'Shard'
-        repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'Riverhaven', hometown: 'Crossing'))
-        expect(repair.resolve_town(nil)).to eq('Shard')
+        repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'Therenborough', hometown: 'Crossing'))
+        expect(repair.resolve_town(nil, pick_up: true)).to eq('Shard')
+      end
+
+      # The drop_off town only steers pick_up now.
+      it 'leaves the last drop_off town out for every other run' do
+        UserVars.last_repair_town = 'Shard'
+        expect(repair.resolve_town(nil)).to eq('Crossing')
       end
 
       it 'takes repair_town over hometown, reading its short form' do
@@ -898,32 +1249,56 @@ RSpec.describe Repair do
         expect(repair.resolve_town(nil)).to eq('Therenborough')
       end
 
-      it 'names the setting and stops when a town setting is not a town' do
-        repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'Crosing', hometown: 'Crossing'))
-        expect { repair.resolve_town(nil) }.to raise_error(SystemExit)
-        expect(DRC).to have_received(:message).with('Could not identify town for repair_town: Crosing')
+      it 'reads force_repair_town ahead of repair_town, and repair_town ahead of fang_cove_override_town' do
+        repair.instance_variable_set(:@settings, OpenStruct.new(force_repair_town: 'shard', repair_town: 'theren', hometown: 'Crossing'))
+        expect(repair.resolve_town(nil)).to eq('Shard')
+        repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'theren', fang_cove_override_town: 'shard', hometown: 'Crossing'))
+        expect(repair.resolve_town(nil)).to eq('Therenborough')
       end
 
-      # The last drop-off town is read before repair_town and hometown, so a
-      # value that is not a town would stop every later run. The old code
-      # cleared it on the way out; this keeps that.
-      it 'clears a last drop-off town that is not a town before stopping, so the next run falls back' do
+      # The town settings all work the way crossing-repair reads them: one that
+      # names no town is not used, and the run says so once it repairs.
+      it 'repairs in the hometown and keeps a message for later when a town setting is not a town' do
+        repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'Crosing', hometown: 'Shard'))
+        expect(repair.resolve_town(nil)).to eq('Shard')
+        expect(repair.instance_variable_get(:@town_setting_problem).first).to eq('repair_town Crosing is not a town; repairing in your hometown instead, as before.')
+      end
+
+      # The last drop_off town is read first by pick_up, so a value that is not
+      # a town would stop every later pick_up. It is cleared on the way out.
+      it 'clears a last drop_off town that is not a town before stopping, so the next pick_up falls back' do
         UserVars.last_repair_town = 'Crosing'
-        expect { repair.resolve_town(nil) }.to raise_error(SystemExit)
+        expect { repair.resolve_town(nil, pick_up: true) }.to raise_error(SystemExit)
         expect(DRC).to have_received(:message).with('Could not identify town for last_repair_town: Crosing')
-        expect(DRC).to have_received(:message).with('Cleared last_repair_town. The next run uses repair_town or hometown.')
+        expect(DRC).to have_received(:message).with('Cleared last_repair_town. The next run uses your town settings or hometown.')
         expect(UserVars.last_repair_town).to be_nil
       end
 
-      it 'keeps the last drop-off town when the bad value came from elsewhere' do
+      it 'keeps the last drop_off town when the bad value came from elsewhere' do
         UserVars.last_repair_town = 'Shard'
         expect { repair.resolve_town('Crosing') }.to raise_error(SystemExit)
+        expect(DRC).to have_received(:message).with('Could not identify town for argument: Crosing')
         expect(UserVars.last_repair_town).to eq('Shard')
+      end
+
+      # The hometown is checked after repair_timer (#stop_on_hometown), so
+      # resolve_town only reports that it found no town.
+      it 'finds no town, and says nothing yet, when the hometown is not a town' do
+        repair.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crosing'))
+        expect(repair.resolve_town(nil)).to be_nil
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'names the hometown and stops when it is not a town' do
+        repair.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crosing'))
+        expect { repair.stop_on_hometown }.to raise_error(SystemExit)
+        expect(DRC).to have_received(:message).with('Could not identify town for hometown: Crosing')
       end
 
       it 'stops when no town is set anywhere' do
         repair.instance_variable_set(:@settings, OpenStruct.new)
-        expect { repair.resolve_town(nil) }.to raise_error(SystemExit)
+        expect(repair.resolve_town(nil)).to be_nil
+        expect { repair.stop_on_hometown }.to raise_error(SystemExit)
         expect(DRC).to have_received(:message).with(/No town to repair in/)
       end
     end
@@ -933,19 +1308,27 @@ RSpec.describe Repair do
 
       it "goes to Leth Deriel's repairer for ';repair leth'" do
         run_repair('leth')
-        expect(steps).to include('withdraw 20000 copper in Leth Deriel', 'walk to 51797', 'give stone mortar to Verrys')
+        expect(steps).to include('withdraw 20000 copper in Leth Deriel', 'walk to 51797', 'give my stone.mortar to Verrys')
       end
 
       it "goes to Mer'Kresh's repairer for a Mer'Kresh hometown" do
         settings.hometown = "Mer'Kresh"
         run_repair
-        expect(steps).to include('walk to 11807', 'give stone mortar to Diwitt')
+        expect(steps).to include('walk to 11807', 'give my stone.mortar to Diwitt')
       end
 
       it 'goes to the repairer of the repair_town setting over the hometown' do
         settings.repair_town = 'Shard'
         run_repair
-        expect(steps).to include('walk to 19270', 'give stone mortar to Ylono')
+        expect(steps).to include('walk to 19270', 'give my stone.mortar to Ylono')
+      end
+
+      it 'says, once it repairs, that a town setting naming no town was not used' do
+        settings.repair_town = 'Crosing'
+        run_repair
+        expect(messages).to eq(['repair_town Crosing is not a town; repairing in your hometown instead, as before.',
+                                "To repair elsewhere, set it to a town's full name: https://elanthipedia.play.net/Category:Cities"])
+        expect(steps).to include('walk to 19093')
       end
 
       it 'stops before doing anything in Fang Cove outside its opening hours' do
@@ -956,7 +1339,46 @@ RSpec.describe Repair do
         expect(messages).to eq(['Fang Cove repair personnel are sleeping off their latest hangover, and are not available for repairs at this hour. Try back between mid-morning and sunset'])
       end
 
-      it "clears the remembered drop-off town with 'reset_town', and does nothing else" do
+      # crossing-repair's timer-skipped run says nothing whatever the
+      # hometown; training-manager runs it after every hunt.
+      it 'says nothing about a hometown that is not a town on a run the timer skips' do
+        settings.hometown = 'Atlantis'
+        UserVars.repair_timer_snap = Time.now - 60
+
+        expect { run_repair }.to raise_error(SystemExit)
+        expect(steps).to be_empty
+        expect(messages).to be_empty
+      end
+
+      it 'names a hometown that is not a town, and stops before sending anything, once it would repair' do
+        settings.hometown = 'Atlantis'
+
+        expect { run_repair('force') }.to raise_error(SystemExit)
+        expect(steps).to be_empty
+        expect(messages).to eq(['Could not identify town for hometown: Atlantis',
+                                "To avoid ambiguity, please use the town's full name: https://elanthipedia.play.net/Category:Cities"])
+      end
+
+      it 'names a town setting it cannot use as well as a bad hometown, before it stops' do
+        settings.repair_town = 'Crosing'
+        settings.hometown = 'Atlantis'
+
+        expect { run_repair('force') }.to raise_error(SystemExit)
+        expect(steps).to be_empty
+        expect(messages).to eq(['repair_town Crosing is not a town; repairing in your hometown instead, as before.',
+                                "To repair elsewhere, set it to a town's full name: https://elanthipedia.play.net/Category:Cities",
+                                'Could not identify town for hometown: Atlantis',
+                                "To avoid ambiguity, please use the town's full name: https://elanthipedia.play.net/Category:Cities"])
+      end
+
+      it 'does not ask the time in Fang Cove on a run the timer skips' do
+        UserVars.repair_timer_snap = Time.now
+
+        expect { run_repair('fang') }.to raise_error(SystemExit)
+        expect(steps).to be_empty
+      end
+
+      it "clears the remembered drop_off town with 'reset_town', and does nothing else" do
         UserVars.last_repair_town = 'Shard'
 
         expect { run_repair('reset_town') }.to raise_error(SystemExit)
@@ -967,8 +1389,6 @@ RSpec.describe Repair do
     end
   end
 
-  # Bug A7: the flag was 'proper-repair', the name workorders and
-  # mining-buddy also use, with an unanchored pattern.
   describe 'the Proper Forging Tool Care flag' do
     context 'while it runs' do
       include_context 'a ;repair run'
@@ -1014,4 +1434,1390 @@ RSpec.describe Repair do
       end
     end
   end
+end
+
+# crossing-repair's hand-in engine, which every shop mode of ;repair now uses:
+# the same examples crossing-repair's spec runs, against Repair.
+RSpec.describe 'Repair hand-in engine' do
+  let(:repair) { Repair.allocate }
+  let(:equipment_manager) { double('EquipmentManager', get_item?: true, empty_hands: true) }
+  let(:granzer) { { 'name' => 'Granzer', 'id' => 2_102_051 } }
+  let(:mortar) { OpenStruct.new(short_name: 'mortar') }
+  let(:bowl) { OpenStruct.new(short_name: 'bowl') }
+
+  # Game responses keyed by command; anything unlisted times out ('').
+  let(:responses) { {} }
+
+  before do
+    repair.instance_variable_set(:@equipment_manager, equipment_manager)
+    allow(DRC).to receive(:bput) { |command, *_matches| responses.fetch(command, '') }
+    allow(DRC).to receive(:message)
+    allow(DRCT).to receive(:walk_to).and_return(true)
+    $right_hand = nil
+    $left_hand = nil
+  end
+
+  after do
+    $right_hand = nil
+    $left_hand = nil
+  end
+
+  # Each command answers with the next game line, matched against the script's
+  # own match list the way bput does: the matched text, or '' (a timeout).
+  def game_says(lines_by_command)
+    allow(DRC).to receive(:bput) do |command, *matches|
+      line = Array(lines_by_command[command]).shift.to_s
+      hit = matches.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }.lazy.map { |m| line.match(m) }.find(&:itself)
+      hit ? hit[0] : ''
+    end
+  end
+
+  describe '#repair' do
+    it 'reports failure when an undamaged item cannot be put back' do
+      responses['give my mortar to Granzer'] = "I will not repair something that isn't broken"
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+
+      expect(repair.repair('Granzer', mortar)).to be false
+    end
+
+    it 'continues past an item the character does not have' do
+      allow(equipment_manager).to receive(:get_item?).and_return(false)
+
+      expect(repair.repair('Granzer', mortar)).to be true
+    end
+
+    it 'reports failure when the repair ticket cannot be stowed' do
+      responses['give my mortar to Granzer'] = 'Just give it to me again'
+      responses['give Granzer'] = "Please don't lose this ticket!"
+      $right_hand = 'marble mortar'
+      allow(DRCI).to receive(:stow_item?).with('ticket').and_return(false)
+
+      expect(repair.repair('Granzer', mortar)).to be false
+    end
+
+    it 'gives the item again when the repairer asks for agreement (Fang Cove wording)' do
+      responses['give my mortar to Granzer'] = 'If you agree, give it to me again'
+      responses['give Granzer'] = "Please don't lose this ticket!"
+      $right_hand = 'marble mortar'
+      allow(DRCI).to receive(:stow_item?).with('ticket').and_return(true)
+      allow(repair).to receive(:fput)
+
+      expect(repair.repair('Granzer', mortar)).to be true
+      expect(DRC).to have_received(:bput).with('give Granzer', any_args)
+      expect(equipment_manager).not_to have_received(:empty_hands)
+    end
+
+    it 'tries to clear its hands when the give gets no recognised response' do
+      expect(equipment_manager).to receive(:empty_hands).and_return(false)
+
+      expect(repair.repair('Granzer', mortar)).to be false
+    end
+
+    # The "You hand ... <repairer>" match was compared as a plain String, ".*"
+    # and all, so it never took its branch. The line is illustrative (no logged
+    # reply of this shape is on file); any reply that reaches only this pattern
+    # now stows the ticket.
+    it "stows the ticket when the reply is a 'You hand <repairer>' line" do
+      game_says('give my mortar to Granzer' => 'You hand Granzer a marble mortar.')
+      allow(DRCI).to receive(:stow_item?).with('ticket').and_return(true)
+
+      expect(repair.repair('Granzer', mortar)).to be true
+      expect(DRCI).to have_received(:stow_item?).with('ticket')
+      expect(equipment_manager).not_to have_received(:empty_hands)
+    end
+
+    it "matches the 'You hand' line on the repairer's name taken literally" do
+      game_says('give my mortar to Shh.yris' => "You hand Shh'yris a marble mortar.")
+      allow(DRCI).to receive(:stow_item?).with('ticket')
+
+      repair.repair('Shh.yris', mortar)
+      expect(DRCI).not_to have_received(:stow_item?)
+    end
+
+    it 'gives at most four times, then puts the item back, while the repairer keeps asking for it again' do
+      game_says('give my mortar to Granzer' => 'Just give it to me again', 'give Granzer' => 'Just give it to me again')
+      $right_hand = 'marble mortar'
+      allow(repair).to receive(:fput)
+
+      expect(repair.repair('Granzer', mortar)).to be true
+      expect(DRC).to have_received(:bput).with('give my mortar to Granzer', any_args).once
+      expect(DRC).to have_received(:bput).with('give Granzer', any_args).exactly(3).times
+      expect(DRC).to have_received(:message).with('*** Granzer still asked for your mortar again after 4 gives. Putting it back, unrepaired. ***')
+      expect(equipment_manager).to have_received(:empty_hands)
+    end
+  end
+
+  # Logged 2026-12-11: Verrys quoted 243,909 Kronars for a hauberk, the second
+  # give was refused for coin, and the run waited out a 15 s timeout before
+  # wearing it again unrepaired.
+  describe '#repair when the repairer wants more coin than is on hand' do
+    let(:hauberk) { OpenStruct.new(short_name: "ka'hurst.hauberk", name: 'hauberk') }
+    let(:quote) do
+      %(The Crafty Lady Verrys looks over the hauberk and says, "I could repair that in about 10 roisaen, ) +
+        %(and it would cost 243909 Kronars to do so.  If you agree, give it to me again.")
+    end
+    let(:no_coin) { %(Crafty Lady Verrys shakes her head with a sigh.  "Sorry, sir, but you don't have the coin for that.") }
+    let(:ticket) do
+      %(You hand the Crafty Lady Verrys 243909 Kronars, and she gives you back a repair ticket.  ) +
+        %(She says, "This should be ready in about 10 roisaen.  Please don't lose this ticket!")
+    end
+    let(:settings) { OpenStruct.new(hometown: 'Crossing') }
+
+    before do
+      repair.instance_variable_set(:@settings, settings)
+      repair.instance_variable_set(:@hometown_data, { 'deposit' => { 'id' => 1 } })
+      repair.instance_variable_set(:@repair_room, 19_073)
+      allow(repair).to receive(:fput)
+      allow(DRCI).to receive(:stow_item?).with('ticket').and_return(true)
+      $right_hand = "ka'hurst hauberk"
+    end
+
+    it 'fetches the quoted cost, walks back and hands the item in again' do
+      lines = { "give my ka'hurst.hauberk to Verrys" => [quote, quote], 'give Verrys' => [no_coin, ticket] }
+      game_says(lines)
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRCM).to have_received(:ensure_copper_on_hand).with(243_909, settings).once
+      expect(DRCT).to have_received(:walk_to).with(19_073)
+      expect(equipment_manager).to have_received(:get_item?).once
+      expect(DRCI).to have_received(:stow_item?).with('ticket')
+      expect(equipment_manager).not_to have_received(:empty_hands)
+    end
+
+    it 'recognises the refusal, so no reply waits out the bput timeout' do
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+
+      repair.repair('Verrys', hauberk)
+      expect(DRC).to have_received(:bput).with('give Verrys', any_args) do |_command, *matches|
+        expect(matches.flatten.any? { |m| no_coin.match?(m.is_a?(Regexp) ? m : /#{m}/i) }).to be true
+      end
+    end
+
+    it "puts the item back on with a clear message when the bank can't cover it" do
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRC).to have_received(:message).with(/Could not repair your ka'hurst.hauberk: Verrys asks 243909 copper and the bank couldn't cover it/)
+      expect(equipment_manager).to have_received(:empty_hands)
+      expect(DRCT).not_to have_received(:walk_to)
+      expect(DRC).to have_received(:bput).with("give my ka'hurst.hauberk to Verrys", any_args).once
+    end
+
+    it 'goes to the bank only once: a second refusal puts the item back' do
+      lines = { "give my ka'hurst.hauberk to Verrys" => [quote, quote], 'give Verrys' => [no_coin, no_coin] }
+      game_says(lines)
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRCM).to have_received(:ensure_copper_on_hand).once
+      expect(DRC).to have_received(:message).with(/still says there isn't enough coin after the bank trip/)
+      expect(equipment_manager).to have_received(:empty_hands)
+    end
+
+    it 'does not go to the bank when no price was quoted' do
+      game_says("give my ka'hurst.hauberk to Verrys" => ['You will need more coin if I am to be repairing that!'])
+      allow(DRCM).to receive(:ensure_copper_on_hand)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+      expect(DRC).to have_received(:message).with(/quoted no price/)
+      expect(equipment_manager).to have_received(:empty_hands)
+    end
+
+    it 'does not go to the bank in a town with no bank' do
+      repair.instance_variable_set(:@hometown_data, {})
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+      expect(DRC).to have_received(:message).with(/no bank listed/)
+    end
+
+    it 'puts the item back when it cannot walk back to the repairer' do
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+      allow(DRCT).to receive(:walk_to).and_return(false)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRC).to have_received(:message).with(/Could not walk back to Verrys/)
+      expect(equipment_manager).to have_received(:empty_hands)
+    end
+
+    # Catrox, Crossing's metal and leather repairer, quotes in the wording most
+    # repairers use, and refuses for coin in the other wording (logged
+    # 2026-12-09 23:50:38, the same hauberk).
+    context 'at Catrox' do
+      let(:catrox_quote) do
+        %(Catrox looks over the hauberk and says, "That will cost 243909 Kronars to repair.  ) +
+          %(Just give it to me again if you want, and I'll have it ready in 10 roisaen.")
+      end
+      let(:catrox_no_coin) { %(Catrox mutters, "You will need more coin if I am to be repairing that!") }
+      let(:catrox_ticket) do
+        %(You hand Catrox 243909 Kronars and he gives you back a repair ticket.  Catrox says, ) +
+          %("I will complete this work for you in about 10 roisaen.  Please don't lose this ticket!  You must have it to reclaim your hauberk.")
+      end
+
+      it 'reads the price from his quote, fetches it and hands the item in again' do
+        lines = { "give my ka'hurst.hauberk to Catrox" => [catrox_quote, catrox_quote], 'give Catrox' => [catrox_no_coin, catrox_ticket] }
+        game_says(lines)
+        allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+
+        expect(repair.repair('Catrox', hauberk)).to be true
+        expect(DRCM).to have_received(:ensure_copper_on_hand).with(243_909, settings).once
+        expect(DRCT).to have_received(:walk_to).with(19_073)
+        expect(DRCI).to have_received(:stow_item?).with('ticket')
+        expect(DRC).not_to have_received(:message).with(/quoted no price/)
+      end
+
+      # Room speech arriving ahead of Catrox's own replies: a fake quote, then
+      # a fake refusal. The price must not come from speech.
+      it 'does not take a price from room speech' do
+        speech_quote = %(Bob says, "That will cost 9999999 Kronars to repair.  Just give it to me again if you want, and I'll have it ready in 1 roisaen.")
+        speech_no_coin = %(Bob says, "You will need more coin if I am to be repairing that!")
+        game_says("give my ka'hurst.hauberk to Catrox" => [speech_quote], 'give Catrox' => [speech_no_coin])
+        allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+
+        expect(repair.repair('Catrox', hauberk)).to be true
+        expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+        expect(DRC).to have_received(:message).with(/quoted no price/)
+        expect(equipment_manager).to have_received(:empty_hands)
+      end
+
+      it 'reads a price written with commas' do
+        quote = catrox_quote.sub('243909', '243,909')
+        game_says("give my ka'hurst.hauberk to Catrox" => [quote], 'give Catrox' => [catrox_no_coin])
+        allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+
+        repair.repair('Catrox', hauberk)
+        expect(DRCM).to have_received(:ensure_copper_on_hand).with(243_909, settings)
+      end
+    end
+  end
+
+  describe '#repair_at' do
+    it 'stops handing in items after the first one that cannot be put away' do
+      responses['give my mortar to Granzer'] = "I will not repair something that isn't broken"
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+      $right_hand = 'marble mortar'
+
+      expect(repair.repair_at('Granzer', 2_102_051, [mortar, bowl])).to be false
+      expect(equipment_manager).not_to have_received(:get_item?).with(bowl)
+    end
+
+    it 'keeps going when the hands are empty although the put-away reported failure' do
+      responses['give my mortar to Granzer'] = "I will not repair something that isn't broken"
+      responses['give my bowl to Granzer'] = "I will not repair something that isn't broken"
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+
+      expect(repair.repair_at('Granzer', 2_102_051, [mortar, bowl])).to be true
+      expect(equipment_manager).to have_received(:get_item?).with(bowl)
+    end
+
+    it 'succeeds when there is nothing to repair' do
+      expect(repair.repair_at('Granzer', 2_102_051, [])).to be true
+    end
+  end
+
+  describe '#repair_handler' do
+    let(:settings) { OpenStruct.new }
+    let(:ragge) { { 'name' => 'Ragge', 'id' => 2_102_052 } }
+    let(:last_repair) { Time.at(0) }
+
+    # repair_at leaving an item in hand, the way a failed put-away does.
+    def stuck_in_hand(item)
+      $right_hand = item
+      false
+    end
+
+    before do
+      allow(repair).to receive(:repair_prep).and_return({ granzer => [mortar], ragge => [bowl] })
+      allow(DRCM).to receive(:deposit_coins)
+      UserVars.repair_timer_snap = last_repair
+    end
+
+    it 'stops before banking or walking when its hands cannot be emptied at the start' do
+      $right_hand = 'marble mortar'
+
+      expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+      expect(repair).not_to have_received(:repair_prep)
+      expect(DRCT).not_to have_received(:walk_to)
+      expect(DRC).to have_received(:message).with(/Could not put away marble mortar before repairing/)
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
+    it 'collects the tickets already out, then stops without banking, once an item is stuck in hand' do
+      allow(repair).to receive(:repair_at) { stuck_in_hand('marble mortar') }
+      allow(repair).to receive(:tickets_left?).and_return(false)
+
+      expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+      expect(DRCM).not_to have_received(:deposit_coins)
+      expect(repair).to have_received(:tickets_left?).with(ragge).ordered
+      expect(repair).to have_received(:tickets_left?).with(granzer).ordered
+      expect(DRC).to have_received(:message).with(/Could not put away marble mortar/)
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
+    it 'stops at the second repairer when only its item is stuck, after collecting the tickets' do
+      allow(repair).to receive(:repair_at).with('Granzer', 2_102_051, [mortar]).and_return(true)
+      allow(repair).to receive(:repair_at).with('Ragge', 2_102_052, [bowl]) { stuck_in_hand('deep bowl') }
+      allow(repair).to receive(:tickets_left?).and_return(false)
+
+      expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+      expect(repair).to have_received(:repair_at).with('Granzer', 2_102_051, [mortar])
+      expect(repair).to have_received(:tickets_left?).with(granzer)
+      expect(DRC).to have_received(:message).with(/Could not put away deep bowl/)
+    end
+
+    # Logged 2026-11-23 03:24: the pestle came back from Catrox and would not go in the
+    # full pack, and the run stopped with the mortar's ticket never handed in.
+    it 'hands in the other tickets with the stuck item in one hand, and names what is still in hand' do
+      allow(repair).to receive(:repair_prep).and_return({ granzer => [mortar] })
+      # The mortar went in for repair from the duffel bag; then the pestle stuck in hand.
+      allow(repair).to receive(:repair_at) do
+        repair.instance_variable_get(:@origins)['mortar'] = 'duffel bag'
+        stuck_in_hand('grooved pestle')
+      end
+      tickets = 1
+      allow(DRC).to receive(:bput) do |command, *_matches|
+        case command
+        when 'get my Granzer ticket'
+          next 'What were you referring' if tickets.zero?
+
+          $left_hand = 'Granzer ticket'
+          'You get'
+        when 'give my ticket to Granzer'
+          tickets -= 1
+          $left_hand = 'stone mortar'
+          'takes your ticket'
+        else
+          ''
+        end
+      end
+      # The full pack takes neither; the mortar goes back where it was got from.
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+      allow(DRCI).to receive(:put_away_item?) do |noun, container|
+        next false unless noun == 'mortar' && container == 'duffel bag'
+
+        $left_hand = nil
+        true
+      end
+
+      expect { repair.repair_handler('Crossing', settings) }.to raise_error(SystemExit)
+      expect(tickets).to eq(0)
+      expect($left_hand).to be_nil
+      expect(DRC).to have_received(:message).with('Could not put away grooved pestle. Stopping repair.')
+      expect(DRC).not_to have_received(:message).with(/Still carrying/)
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
+    it 'adds its flag for where items come from, and deletes it even when it stops' do
+      allow(repair).to receive(:repair_at) { stuck_in_hand('marble mortar') }
+      allow(repair).to receive(:tickets_left?).and_return(false)
+
+      expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+      expect(Flags.matchers).not_to have_key(Repair::GOT_FROM_FLAG)
+      expect(Flags.flags).not_to have_key(Repair::GOT_FROM_FLAG)
+    end
+
+    it 'does not reset the repair timer when tickets cannot be collected' do
+      allow(repair).to receive(:repair_at) do
+        $left_hand = 'deep bowl'
+        stuck_in_hand('marble mortar') || true
+      end
+      responses['get my Ragge ticket'] = 'You need a free hand'
+
+      expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+      expect(DRC).not_to have_received(:bput).with('get my Granzer ticket', any_args)
+    end
+
+    it 'collects every ticket from both repairers and resets the repair timer' do
+      allow(repair).to receive(:repair_at).and_return(true)
+      tickets = { 'Granzer' => 1, 'Ragge' => 2 }
+      allow(DRC).to receive(:bput) do |command, *_matches|
+        name = command[/^get my (\w+) ticket$/, 1]
+        if name
+          tickets[name].positive? ? 'You get' : 'What were you referring'
+        elsif (name = command[/^give my ticket to (\w+)$/, 1])
+          tickets[name] -= 1
+          'takes your ticket'
+        else
+          ''
+        end
+      end
+
+      expect { repair.repair_handler('Shard', settings) }.not_to raise_error
+      expect(tickets).to eq({ 'Granzer' => 0, 'Ragge' => 0 })
+      expect(UserVars.repair_timer_snap).not_to eq(last_repair)
+    end
+
+    # A failed walk used to skip that repairer's items without a word; the run then
+    # deposited, collected and reset the repair timer as if it had repaired.
+    context 'when it cannot walk to a repairer' do
+      before do
+        allow(DRCT).to receive(:walk_to).with(2_102_051).and_return(false)
+        responses['get my Granzer ticket'] = 'What were you referring'
+        responses['get my Ragge ticket'] = 'What were you referring'
+      end
+
+      it 'stops, naming the repairer and every item not handed in' do
+        expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+        expect(DRC).to have_received(:message).with('Could not walk to Granzer (room 2102051); not handed in: mortar, bowl. Stopping repair.')
+        expect(DRC).not_to have_received(:bput).with('give my bowl to Ragge', any_args)
+      end
+
+      it 'collects the tickets already out before it stops' do
+        expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+        expect(DRC).to have_received(:bput).with('get my Ragge ticket', any_args).ordered
+        expect(DRC).to have_received(:bput).with('get my Granzer ticket', any_args).ordered
+      end
+
+      it 'keeps the repair timer and the coin on hand, so the next run tries again' do
+        expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+        expect(UserVars.repair_timer_snap).to eq(last_repair)
+        expect(DRCM).not_to have_received(:deposit_coins)
+        expect(DRC).to have_received(:message).with(/run ;repair force/)
+      end
+    end
+
+    it 'keeps the repair timer when a ticket is still not ready after 20 minutes' do
+      allow(repair).to receive(:repair_prep).and_return({ granzer => [mortar] })
+      allow(repair).to receive(:repair_at).and_return(true)
+      allow(repair).to receive(:pause)
+      responses['get my Granzer ticket'] = 'You get'
+      responses['give my ticket to Granzer'] = "That's not ready yet"
+
+      expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Your Granzer ticket was still not ready after 20 minutes. Stopping repair.')
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
+    it 'names the town in the rerun command when one was given' do
+      repair.instance_variable_set(:@town_arg, 'river')
+      allow(repair).to receive(:repair_at) { stuck_in_hand('marble mortar') }
+
+      expect { repair.repair_handler('Riverhaven', settings) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/;repair river force/)
+    end
+
+    it 'leaves the town out of the rerun command when none was given' do
+      allow(repair).to receive(:repair_at) { stuck_in_hand('marble mortar') }
+
+      expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/;repair force/)
+    end
+  end
+
+  describe '#repair_prep' do
+    let(:settings) { OpenStruct.new(hometown: 'Throne City') }
+
+    before do
+      allow(equipment_manager).to receive(:items).and_return([])
+      repair.instance_variable_set(:@repair_withdrawal_amount, 10_000)
+      repair.instance_variable_set(:@skip_bank, false)
+      allow(DRCM).to receive(:wealth).and_return(0)
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+    end
+
+    # Throne City, Raven's Point, Ain Ghazal, Dirge, Knife Clan and Chyolvea have a
+    # bank and no repairer in base-town.yaml: the run used to withdraw first.
+    it 'stops before the bank in a town with a bank but no repairer' do
+      repair.instance_variable_set(:@hometown_data, { 'currency' => 'Lirums', 'deposit' => { 'id' => 1 } })
+
+      expect { repair.repair_prep('Throne City', settings) }.to raise_error(SystemExit)
+      expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+      expect(DRC).to have_received(:message).with('No repairers found for Throne City in base-town.yaml. Please choose a different town.')
+    end
+
+    it 'names the hometown when no town was given' do
+      repair.instance_variable_set(:@hometown_data, { 'currency' => 'Lirums', 'deposit' => { 'id' => 1 } })
+
+      expect { repair.repair_prep(nil, settings) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/No repairers found for Throne City in/)
+    end
+
+    it 'says there is no repairer, not no bank, in a town with neither' do
+      repair.instance_variable_set(:@hometown_data, { 'currency' => 'Kronars' })
+
+      expect { repair.repair_prep('Arthe Dale', settings) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/No repairers found for Arthe Dale/)
+      expect(DRC).not_to have_received(:message).with(/No bank specified/)
+    end
+
+    it 'withdraws the repair money in a town with a repairer' do
+      repair.instance_variable_set(:@hometown_data, { 'currency' => 'Kronars', 'deposit' => { 'id' => 1 }, 'metal_repair' => granzer })
+
+      expect(repair.repair_prep('Steelclaw Clan', settings)).to eq({ granzer => [] })
+      expect(DRCM).to have_received(:ensure_copper_on_hand).with(10_000, settings)
+    end
+  end
+
+  describe '#tickets_left?' do
+    it 'stops the run when there is no free hand to pick up a ticket' do
+      responses['get my Granzer ticket'] = 'You need a free hand'
+      $right_hand = 'marble mortar'
+      $left_hand = 'deep bowl'
+
+      expect { repair.tickets_left?(granzer) }.to raise_error(SystemExit)
+      expect(DRCT).not_to have_received(:walk_to)
+      expect(DRC).to have_received(:message).with(/holding marble mortar and deep bowl/)
+    end
+
+    it 'stops the run, saying so, when getting a ticket gets no response' do
+      expect { repair.tickets_left?(granzer) }.to raise_error(SystemExit)
+      expect(DRCT).not_to have_received(:walk_to)
+      expect(DRC).to have_received(:message).with(/No response getting your Granzer ticket/)
+    end
+
+    it 'blames the repairer, not the hands, when the ticket is not taken' do
+      responses['get my Granzer ticket'] = 'You get'
+      $right_hand = 'Granzer ticket'
+
+      expect { repair.tickets_left?(granzer) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/Could not hand in your Granzer ticket \(holding Granzer ticket\)/)
+      expect(DRC).not_to have_received(:message).with(/Could not put away/)
+      expect(equipment_manager).not_to have_received(:empty_hands)
+    end
+
+    # The ticket goes into a free hand and the item comes back in its place.
+    def ticket_brings_back(item)
+      allow(DRC).to receive(:bput) do |command, *_matches|
+        case command
+        when 'get my Granzer ticket' then 'You get'
+        when 'give my ticket to Granzer'
+          $right_hand ? ($left_hand = item) : ($right_hand = item)
+          'takes your ticket'
+        else ''
+        end
+      end
+    end
+
+    it 'stops the run when the returned item cannot be put away' do
+      ticket_brings_back('marble mortar')
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+
+      expect { repair.tickets_left?(granzer) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/Could not put away marble mortar/)
+    end
+
+    it 'puts the returned item back where it was got from when the gear container will not take it' do
+      ticket_brings_back('marble mortar')
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+      repair.instance_variable_set(:@origins, { 'mortar' => 'duffel bag' })
+      allow(DRCI).to receive(:put_away_item?).with('mortar', 'duffel bag') do
+        $right_hand = nil
+        true
+      end
+
+      result = nil
+      expect { result = repair.tickets_left?(granzer) }.not_to raise_error
+      expect(result).to be true
+      expect(DRCI).to have_received(:put_away_item?).with('mortar', 'duffel bag')
+    end
+
+    it 'keeps going with an item already stuck in the other hand once the returned item is put away' do
+      $right_hand = 'grooved pestle'
+      ticket_brings_back('marble mortar')
+      # empty_hands fails on the pestle but puts the mortar away.
+      allow(equipment_manager).to receive(:empty_hands) do
+        $left_hand = nil
+        false
+      end
+
+      result = nil
+      expect { result = repair.tickets_left?(granzer) }.not_to raise_error
+      expect(result).to be true
+    end
+
+    it 'stops, naming both, when the returned item stays in hand next to a stuck one' do
+      $right_hand = 'grooved pestle'
+      ticket_brings_back('marble mortar')
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+
+      expect { repair.tickets_left?(granzer) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/Could not put away grooved pestle and marble mortar/)
+    end
+
+    it 'gets a ticket with an item stuck in one hand' do
+      $right_hand = 'grooved pestle'
+      responses['get my Granzer ticket'] = 'What were you referring'
+
+      result = nil
+      expect { result = repair.tickets_left?(granzer) }.not_to raise_error
+      expect(result).to be false
+    end
+
+    it 'keeps going when the returned item is put away although the stow reported failure' do
+      responses['get my Granzer ticket'] = 'You get'
+      responses['give my ticket to Granzer'] = 'takes your ticket'
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+
+      result = nil
+      expect { result = repair.tickets_left?(granzer) }.not_to raise_error
+      expect(result).to be true
+    end
+
+    it 'says "an item" rather than nothing when the hands read empty' do
+      responses['get my Granzer ticket'] = 'You need a free hand'
+
+      expect { repair.tickets_left?(granzer) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/No free hand to get your Granzer ticket \(holding an item\)/)
+    end
+
+    it 'keeps going after a ticket is redeemed and the item put away' do
+      responses['get my Granzer ticket'] = 'You get'
+      responses['give my ticket to Granzer'] = 'takes your ticket'
+
+      result = nil
+      expect { result = repair.tickets_left?(granzer) }.not_to raise_error
+      expect(result).to be true
+      expect(DRCT).to have_received(:walk_to).with(2_102_051)
+    end
+
+    # lich-5 lists "I could not find what you were referring to." among GET's
+    # not-found replies (common-crafting.rb CONSUMABLE_GET_COULD_NOT_FIND); not
+    # seen in a log as the reply to this GET.
+    it "is done, quietly, when GET says it could not find a ticket" do
+      game_says('get my Granzer ticket' => 'I could not find what you were referring to.')
+
+      result = nil
+      expect { result = repair.tickets_left?(granzer) }.not_to raise_error
+      expect(result).to be false
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it "does not take room speech for GET's 'could not find' reply" do
+      game_says('get my Granzer ticket' => 'Bob says, "I could not find what you were referring to."')
+
+      expect { repair.tickets_left?(granzer) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/No response getting your Granzer ticket/)
+    end
+
+    it 'is done, quietly, when there are no tickets left' do
+      responses['get my Granzer ticket'] = 'What were you referring'
+
+      result = nil
+      expect { result = repair.tickets_left?(granzer) }.not_to raise_error
+      expect(result).to be false
+      expect(DRC).not_to have_received(:message)
+    end
+  end
+
+  describe 'where an item was got from' do
+    before { repair.instance_variable_set(:@origins, {}) }
+
+    it 'reads the container from the game line (logged 2026-11-23)' do
+      line = 'You get a polished belzune stone mortar from inside your duffel bag.'
+      expect(line[Repair::GOT_FROM, :container]).to eq('duffel bag')
+    end
+
+    it 'reads it when the line still carries object links' do
+      line = %(You get <a exist="1" noun="mortar">a polished belzune stone mortar</a> from inside your <a exist="2" noun="bag">duffel bag</a>.)
+      expect(line[Repair::GOT_FROM, :container]).to eq('duffel bag')
+    end
+
+    it 'reads a container with an apostrophe' do
+      line = "You get a loimic grooved pestle from inside your traveler's pack."
+      expect(line[Repair::GOT_FROM, :container]).to eq("traveler's pack")
+    end
+
+    it 'reads it when the line starts with a tag' do
+      line = '<pushBold/>You get a polished belzune stone mortar from inside your duffel bag.'
+      expect(line[Repair::GOT_FROM, :container]).to eq('duffel bag')
+    end
+
+    # Room speech used to match anywhere in the line and could choose where an item went back.
+    it 'does not take a get quoted in room speech' do
+      expect('Bob says, "You get a mortar from inside your duffel bag."').not_to match(Repair::GOT_FROM)
+    end
+
+    it 'does not take a line that is not a get from a container' do
+      expect('You get the feeling you are being watched.').not_to match(Repair::GOT_FROM)
+      expect('Bob gets a grey stone mortar from inside his watersilk knapsack.').not_to match(Repair::GOT_FROM)
+    end
+
+    it 'notes the container the get came from' do
+      Flags[Repair::GOT_FROM_FLAG] = 'You get a stick from inside your duffel bag.'.match(Repair::GOT_FROM)
+      repair.note_origin('stick')
+      expect(repair.instance_variable_get(:@origins)).to eq({ 'stick' => 'duffel bag' })
+    end
+
+    it 'notes nothing when the get said nothing about a container' do
+      Flags[Repair::GOT_FROM_FLAG] = false
+      repair.note_origin('stick')
+      expect(repair.instance_variable_get(:@origins)).to eq({})
+    end
+
+    # Logged 2026-11-23: every pass after 03:24 got the mixing stick from the duffel bag,
+    # heard "There isn't a scratch on that", could not put it in the full pack and stopped.
+    it 'puts an undamaged item back where it was got from when the gear container will not take it' do
+      stick = OpenStruct.new(short_name: 'mixing.stick', name: 'stick')
+      allow(equipment_manager).to receive(:get_item?) do
+        Flags[Repair::GOT_FROM_FLAG] = 'You get a grooved agonite mixing stick from inside your duffel bag.'.match(Repair::GOT_FROM)
+        true
+      end
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+      allow(DRCI).to receive(:put_away_item?).and_return(true)
+      responses['give my mixing.stick to Catrox'] = "There isn't a scratch on that"
+
+      expect(repair.repair('Catrox', stick)).to be true
+      expect(DRCI).to have_received(:put_away_item?).with('stick', 'duffel bag')
+    end
+
+    it 'does not guess a container when it does not know where the item came from' do
+      stick = OpenStruct.new(short_name: 'mixing.stick', name: 'stick')
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+      allow(DRCI).to receive(:put_away_item?)
+      responses['give my mixing.stick to Catrox'] = "There isn't a scratch on that"
+
+      expect(repair.repair('Catrox', stick)).to be false
+      expect(DRCI).not_to have_received(:put_away_item?)
+    end
+
+    it 'forgets an earlier container when the next get said nothing' do
+      Flags[Repair::GOT_FROM_FLAG] = 'You get a steel sword from inside your duffel bag.'.match(Repair::GOT_FROM)
+      repair.note_origin('sword')
+      Flags[Repair::GOT_FROM_FLAG] = false
+      repair.note_origin('sword')
+      expect(repair.instance_variable_get(:@origins)).to eq({})
+    end
+
+    # Review of #8146: two gear items share the noun; only the first get named a container.
+    it 'does not put a same-noun item got from a belt into the container the first one came from' do
+      steel = OpenStruct.new(short_name: 'steel.sword', name: 'sword')
+      iron = OpenStruct.new(short_name: 'iron.sword', name: 'sword')
+      gets = ['You get a steel sword from inside your duffel bag.'.match(Repair::GOT_FROM), false]
+      allow(equipment_manager).to receive(:get_item?) do
+        Flags[Repair::GOT_FROM_FLAG] = gets.shift
+        true
+      end
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+      allow(DRCI).to receive(:put_away_item?).and_return(true)
+      responses['give my steel.sword to Catrox'] = "There isn't a scratch on that"
+      responses['give my iron.sword to Catrox'] = "There isn't a scratch on that"
+
+      expect(repair.repair('Catrox', steel)).to be true
+      expect(repair.repair('Catrox', iron)).to be false
+      expect(DRCI).to have_received(:put_away_item?).with('sword', 'duffel bag').once
+    end
+
+    it 'leaves an item the gear container takes where the settings keep it' do
+      stick = OpenStruct.new(short_name: 'mixing.stick', name: 'stick')
+      repair.instance_variable_set(:@origins, { 'stick' => 'duffel bag' })
+      allow(DRCI).to receive(:put_away_item?)
+      responses['give my mixing.stick to Catrox'] = "There isn't a scratch on that"
+
+      expect(repair.repair('Catrox', stick)).to be true
+      expect(DRCI).not_to have_received(:put_away_item?)
+    end
+  end
+
+  describe '#stop_repair' do
+    let(:catrox) { { 'name' => 'Catrox', 'id' => 19_093 } }
+
+    it 'names each ticket still carried and what it is for' do
+      repair.instance_variable_set(:@repairers, [catrox])
+      responses['look at my first Catrox ticket'] = 'Looking at the Catrox ticket you see it is for a polished belzune stone mortar.  You recall that your mortar should be ready by now.'
+      responses['look at my second Catrox ticket'] = 'Looking at the Catrox ticket you see it is for a loimic grooved pestle.  You recall that your pestle should be ready any moment now.'
+      responses['look at my third Catrox ticket'] = 'I could not find what you were referring to.'
+
+      expect { repair.stop_repair('Could not put away grooved pestle.') }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Still carrying Catrox ticket for polished belzune stone mortar; Catrox ticket for loimic grooved pestle.')
+    end
+
+    it 'says nothing about tickets when none is carried' do
+      repair.instance_variable_set(:@repairers, [catrox])
+      responses['look at my first Catrox ticket'] = 'What were you referring to?'
+
+      expect { repair.stop_repair('Could not put away grooved pestle.') }.to raise_error(SystemExit)
+      expect(DRC).not_to have_received(:message).with(/Still carrying/)
+    end
+
+    it 'says there may be more tickets past the last ordinal it looks at' do
+      repair.instance_variable_set(:@repairers, [catrox])
+      Repair::TICKET_ORDINALS.each do |ordinal|
+        responses["look at my #{ordinal} Catrox ticket"] = 'Looking at the Catrox ticket you see it is for a loimic slender awl.  You recall that your awl should be ready by now.'
+      end
+
+      expect { repair.stop_repair('Could not put away grooved pestle.') }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/(Catrox ticket for loimic slender awl; ){10}possibly more Catrox tickets\./)
+    end
+
+    # The re-run used to drop the settings-file words, and so ran on another profile's settings.
+    it 'keeps the town and settings-file words in the re-run command' do
+      repair.instance_variable_set(:@town_arg, 'crossing')
+      repair.instance_variable_set(:@settings_files, ['task'])
+
+      expect { repair.stop_repair('Could not put away grooved pestle.') }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Once that is sorted out, run ;repair crossing task force to finish repairing and collect any tickets.')
+    end
+
+    it 'looks at no tickets before the repairers are known' do
+      expect { repair.stop_repair('Could not put away grooved pestle before repairing.') }.to raise_error(SystemExit)
+      expect(DRC).not_to have_received(:bput)
+    end
+
+    it 'stops looking when a look gets no answer' do
+      repair.instance_variable_set(:@repairers, [catrox])
+
+      expect { repair.stop_repair('Could not put away grooved pestle.') }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:bput).with('look at my first Catrox ticket', any_args).once
+      expect(DRC).not_to have_received(:bput).with('look at my second Catrox ticket', any_args)
+    end
+  end
+
+  describe '#should_repair_by_heuristic?' do
+    before do
+      repair.instance_variable_set(:@repair_heuristic_threshold, 2)
+      repair.instance_variable_set(:@repair_heuristic_gear, %w[shield gloves])
+    end
+
+    # Outside Lich an unreadable appraisal crashed (nil[:condition]). Inside Lich the
+    # nil patch (nil[...] is nil, nil + 1 is 1) made it condition 1, the worst, without
+    # a word: that outcome is kept, and now named.
+    it 'names an item it cannot appraise and counts it as the worst condition' do
+      responses['appraise my shield quick'] = 'Appraise what'
+
+      expect(repair.should_repair_by_heuristic?).to be true
+      expect(DRC).to have_received(:message).with('Could not read the condition of your shield from APPRAISE; counting it as battered and practically destroyed.')
+    end
+
+    it 'treats an appraisal that gets no reply the same way' do
+      expect(repair.should_repair_by_heuristic?).to be true
+      expect(DRC).to have_received(:message).with(/Could not read the condition of your shield/)
+    end
+
+    it 'does not repair for an unreadable item with a threshold of 0, and goes on to the next item' do
+      repair.instance_variable_set(:@repair_heuristic_threshold, 0)
+      responses['appraise my shield quick'] = 'I could not find'
+      responses['appraise my gloves quick'] = 'You think the gloves are worth about 50 kronars and is badly damaged'
+
+      expect(repair.should_repair_by_heuristic?).to be false
+      expect(DRC).to have_received(:bput).with('appraise my gloves quick', any_args)
+    end
+
+    it 'says nothing about an item it can read' do
+      responses['appraise my shield quick'] = 'You think the shield is worth about 50 kronars and is in good condition'
+      responses['appraise my gloves quick'] = 'You think the gloves are worth about 50 kronars and is in pristine condition'
+
+      expect(repair.should_repair_by_heuristic?).to be false
+      expect(DRC).not_to have_received(:message)
+    end
+  end
+
+  describe '#turn_in_ticket' do
+    before do
+      allow(repair).to receive(:fput)
+      allow(repair).to receive(:pause)
+    end
+
+    it 'is taken when the repairer takes the ticket' do
+      responses['give my ticket to Granzer'] = 'takes your ticket'
+
+      expect(repair.turn_in_ticket('Granzer')).to be true
+    end
+
+    it 'gives again without naming the ticket when asked to' do
+      responses['give my ticket to Granzer'] = "You don't need to specify the object"
+      responses['give Granzer'] = 'You hand'
+      $right_hand = 'Granzer ticket'
+
+      expect(repair.turn_in_ticket('Granzer')).to be true
+      expect(repair).not_to have_received(:fput)
+    end
+
+    it 'swaps the ticket to the right hand before giving again' do
+      responses['give my ticket to Granzer'] = "You don't need to specify the object"
+      responses['give Granzer'] = 'You hand'
+      $left_hand = 'Granzer ticket'
+
+      expect(repair.turn_in_ticket('Granzer')).to be true
+      expect(repair).to have_received(:fput).with('swap')
+    end
+
+    # Review of #8146: with an item stuck in the right hand the ticket is got into the
+    # left; a bare GIVE would offer the stuck item instead of the ticket.
+    it 'swaps the ticket to the right hand before giving again when the right hand holds a stuck item' do
+      $right_hand = 'grooved pestle'
+      $left_hand = 'Granzer ticket'
+      responses['give my ticket to Granzer'] = "You don't need to specify the object"
+      allow(DRC).to receive(:bput).with('give Granzer', any_args) do
+        $right_hand == 'Granzer ticket' ? 'You hand' : "There isn't a scratch on that"
+      end
+      allow(repair).to receive(:fput).with('swap') { $right_hand, $left_hand = $left_hand, $right_hand }
+
+      expect(repair.turn_in_ticket('Granzer')).to be true
+      expect(repair).to have_received(:fput).with('swap').once
+    end
+
+    it 'waits and tries again while the repair is not finished' do
+      replies = ['almost done', 'takes your ticket']
+      allow(DRC).to receive(:bput).with('give my ticket to Granzer', any_args) { replies.shift }
+
+      expect(repair.turn_in_ticket('Granzer')).to be true
+      expect(repair).to have_received(:pause).with(30).once
+    end
+
+    it "waits and tries again when Verrys says the repair isn't ready" do
+      # The first reply is Verrys's real game line, matched against the script's own
+      # match list the way bput does; the retry is then handed in.
+      not_ready = %(The Crafty Lady Verrys shakes her head.  "That's not ready yet, sir.  Check your ticket for the estimated time, and please be patient.")
+      replies = [->(matches) { matches.find { |match| not_ready =~ /#{match}/i } || '' }, ->(_matches) { 'You hand' }]
+      allow(DRC).to receive(:bput).with('give my ticket to Verrys', any_args) { |_command, *matches| replies.shift.call(matches) }
+
+      expect(repair.turn_in_ticket('Verrys')).to be true
+      expect(repair).to have_received(:pause).with(30).once
+    end
+
+    it 'is not taken when the give gets no response' do
+      expect(repair.turn_in_ticket('Granzer')).to be false
+    end
+
+    it 'stops, naming the ticket, when it is still not ready after 20 minutes of tries 30 s apart' do
+      responses['give my ticket to Granzer'] = "That's not ready yet"
+
+      expect { repair.turn_in_ticket('Granzer') }.to raise_error(SystemExit)
+      expect(repair).to have_received(:pause).with(30).exactly(40).times
+      expect(DRC).to have_received(:bput).with('give my ticket to Granzer', any_args).exactly(41).times
+      expect(DRC).to have_received(:message).with('Your Granzer ticket was still not ready after 20 minutes. Stopping repair.')
+    end
+
+    it 'counts the wait for each ticket afresh' do
+      replies = (["That's not ready yet"] * 39) + ['takes your ticket'] + (["That's not ready yet"] * 39) + ['takes your ticket']
+      allow(DRC).to receive(:bput).with('give my ticket to Granzer', any_args) { replies.shift }
+
+      expect(repair.turn_in_ticket('Granzer')).to be true
+      expect(repair.turn_in_ticket('Granzer')).to be true
+    end
+
+    it "gives up when the bare give is answered \"You don't need to specify the object\" too" do
+      responses['give my ticket to Granzer'] = "You don't need to specify the object"
+      responses['give Granzer'] = "You don't need to specify the object"
+      $right_hand = 'Granzer ticket'
+
+      expect(repair.turn_in_ticket('Granzer')).to be false
+      expect(DRC).to have_received(:bput).with('give Granzer', any_args).once
+    end
+  end
+end
+
+# Words after the town name settings files (args.flex), as in combat-trainer:
+# `repair Crossing task` reads <Character>-task.yaml as well, so a
+# profile can carry its own repair_timer.
+RSpec.describe 'Repair settings files named on the command line' do
+  # Setup file alone, and setup merged with Testchar-task.yaml, as Lich's
+  # get_settings returns them. The harness get_settings ignores its argument,
+  # so the stub below answers by file list: a spec passes only if the script
+  # asks for the files the command line named.
+  let(:setup_timer) { 10_800 }
+  let(:task_timer) { 43_200 }
+  let(:profiles_dir) { File.join(script_dir, 'profiles') }
+  let(:script_dir) { Dir.mktmpdir('repair-profiles') }
+
+  around do |example|
+    saved = $HOMETOWN_REGEX
+    $HOMETOWN_REGEX = /^(crossing|riverhaven|shard)$/i
+    example.run
+  ensure
+    $HOMETOWN_REGEX = saved
+  end
+
+  before do
+    reset_data
+    $settings_called_with = nil
+    $parse_args_model = true
+    stub_const('SCRIPT_DIR', script_dir)
+    FileUtils.mkdir_p(profiles_dir)
+    File.write(File.join(profiles_dir, 'Testchar-task.yaml'), "repair_timer: #{task_timer}\n")
+    allow(DRC).to receive(:message)
+    allow_any_instance_of(Repair).to receive(:repair_handler)
+    allow_any_instance_of(Repair).to receive(:start_script)
+    allow_any_instance_of(Repair).to receive(:get_settings) do |_repair, files|
+      $settings_called_with = files
+      timer = files == ['task'] ? task_timer : setup_timer
+      OpenStruct.new(repair_timer: timer, sell_loot_money_on_hand: '3 silver', hometown: 'Crossing', instrument: 'zills')
+    end
+    allow(EquipmentManager).to receive(:new).and_return(double('EquipmentManager', items: [], wear_equipment_set?: true, empty_hands: true))
+    $test_data = OpenStruct.new(town: { 'Crossing' => {} })
+    UserVars.repair_timer_snap = Time.now - (4 * 3600)
+  end
+
+  after { FileUtils.rm_rf(script_dir) }
+
+  it 'reads the settings files named after the town' do
+    $script_vars = ArgParserModel.script_vars('Crossing task')
+
+    expect { Repair.new }.to raise_error(SystemExit)
+
+    expect($settings_called_with).to eq(['task'])
+  end
+
+  it 'still takes the town, force and debug words as arguments, not as settings files' do
+    $script_vars = ArgParserModel.script_vars('Crossing force debug task')
+
+    Repair.new
+
+    expect($settings_called_with).to eq(['task'])
+  end
+
+  it 'names the settings files in the re-run command when it stops' do
+    allow_any_instance_of(Repair).to receive(:repair_handler) { |repair, *_args| repair.stop_repair('Could not put away grooved pestle.') }
+    $script_vars = ArgParserModel.script_vars('Crossing force task')
+
+    expect { Repair.new }.to raise_error(SystemExit)
+    expect(DRC).to have_received(:message).with('Once that is sorted out, run ;repair crossing task force to finish repairing and collect any tickets.')
+  end
+
+  it 'reads only the setup file when no settings file is named' do
+    $script_vars = ArgParserModel.script_vars('Crossing')
+
+    Repair.new
+
+    expect($settings_called_with).to eq([])
+  end
+
+  # Same snap time (4 hours ago) in both: the setup file's 3-hour timer has run
+  # out, the task file's 12-hour one has not.
+  it "skips the repair while the named file's repair_timer has not run out" do
+    $script_vars = ArgParserModel.script_vars('Crossing task')
+    expect_any_instance_of(Repair).not_to receive(:repair_handler)
+
+    expect { Repair.new }.to raise_error(SystemExit)
+    expect($settings_called_with).to eq(['task'])
+  end
+
+  it "repairs on the setup file's timer when no settings file is named" do
+    $script_vars = ArgParserModel.script_vars('Crossing')
+
+    repair = Repair.new
+
+    expect(repair).to have_received(:repair_handler)
+  end
+
+  it "repairs once the named file's shorter repair_timer has run out" do
+    allow_any_instance_of(Repair).to receive(:get_settings) do |_repair, files|
+      $settings_called_with = files
+      OpenStruct.new(repair_timer: files == ['task'] ? 3600 : 43_200, sell_loot_money_on_hand: '3 silver', hometown: 'Crossing', instrument: 'zills')
+    end
+    $script_vars = ArgParserModel.script_vars('Crossing task')
+
+    repair = Repair.new
+
+    expect(repair).to have_received(:repair_handler)
+    expect($settings_called_with).to eq(['task'])
+  end
+
+  # The comment above the unrecognized-town check: a player who named a town may
+  # be far from home, and a typo must not walk them off to the default town.
+  # Repair reads the settings (no settings file) before it decides, since a
+  # word may also name a discipline or an item; nothing is sent to the game.
+  describe 'a word that names no settings file' do
+    it 'stops without repairing when the town is mistyped' do
+      $script_vars = ArgParserModel.script_vars('Crosing')
+      expect_any_instance_of(Repair).not_to receive(:repair_handler)
+
+      expect { Repair.new }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Not a town or a settings file: Crosing')
+      expect($settings_called_with).to eq([])
+    end
+
+    it 'stops when the settings file name is mistyped after a town' do
+      $script_vars = ArgParserModel.script_vars('Crossing tsak')
+
+      expect { Repair.new }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Not a town or a settings file: tsak')
+      expect($settings_called_with).to eq([])
+    end
+
+    it 'names every unknown word but not the ones that exist' do
+      $script_vars = ArgParserModel.script_vars('task foo bar')
+
+      expect { Repair.new }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Not a town or a settings file: foo, bar')
+    end
+
+    it 'finds the file in the game-instance profile directory Lich uses' do
+      instance_dir = File.join(script_dir, 'data', 'DRX')
+      FileUtils.mkdir_p(instance_dir)
+      File.write(File.join(instance_dir, 'Testchar-hunt.yaml'), "repair_timer: 3600\n")
+      stub_const('DATA_DIR', File.join(script_dir, 'data'))
+      XMLData.game = 'DRX'
+      $script_vars = ArgParserModel.script_vars('Crossing hunt')
+
+      Repair.new
+
+      expect($settings_called_with).to eq(['hunt'])
+    end
+  end
+end
+
+# force_repair_town and fang_cove_override_town pick the repair town, as the
+# town argument does. A value that is not a town, or names a town with no
+# repairer, was always dropped without a word and the run repaired in the
+# hometown. It still does (default use is unchanged), but now says so, on runs
+# that repair.
+RSpec.describe 'Repair town settings' do
+  let(:script_dir) { Dir.mktmpdir('repair-towns') }
+  let(:handled) { [] }
+
+  # The towns DRC.get_town_name knows here; Hara'jaal is a base-town.yaml key
+  # it does not know (lich-5's $HOMETOWN_REGEX_MAP has no Hara'jaal).
+  let(:town_names) { { 'crossing' => 'Crossing', 'cross' => 'Crossing', 'shard' => 'Shard' } }
+
+  around do |example|
+    saved = $HOMETOWN_REGEX
+    $HOMETOWN_REGEX = /^(crossing|cross|shard)$/i
+    example.run
+  ensure
+    $HOMETOWN_REGEX = saved
+  end
+
+  before do
+    reset_data
+    $parse_args_model = true
+    stub_const('SCRIPT_DIR', script_dir)
+    FileUtils.mkdir_p(File.join(script_dir, 'profiles'))
+    allow(DRC).to receive(:message)
+    allow(DRC).to receive(:get_town_name) { |text| town_names[text.to_s.downcase] }
+    allow_any_instance_of(Repair).to receive(:start_script)
+    allow_any_instance_of(Repair).to receive(:repair_handler) { |_repair, town, settings| handled << [town, settings.hometown] }
+    allow(EquipmentManager).to receive(:new).and_return(double('EquipmentManager', wear_equipment_set?: true, empty_hands: true))
+    $test_data = OpenStruct.new(town: {
+      'Crossing'  => { 'metal_repair' => { 'id' => 19_093, 'name' => 'Catrox' } },
+      'Shard'     => { 'metal_repair' => { 'id' => 19_270, 'name' => 'Ylono' } },
+      "Hara'jaal" => { 'metal_repair' => { 'id' => 15_313, 'name' => 'Ushei' } },
+      'Chyolvea'  => {}
+    })
+    UserVars.repair_timer_snap = Time.now - (4 * 3600)
+  end
+
+  after { FileUtils.rm_rf(script_dir) }
+
+  def run_with(arguments, **town_settings)
+    settings = OpenStruct.new(hometown: 'Shard', repair_timer: 600, sell_loot_money_on_hand: '3 silver', instrument: 'zills', **town_settings)
+    allow_any_instance_of(Repair).to receive(:get_settings).and_return(settings)
+    $script_vars = ArgParserModel.script_vars(arguments)
+    Repair.new
+  end
+
+  it 'repairs in the hometown, as before, and says so, when force_repair_town is not a town' do
+    run_with('', force_repair_town: 'Crosing')
+
+    expect(handled).to eq([%w[Shard Shard]])
+    expect(DRC).to have_received(:message).with('force_repair_town Crosing is not a town; repairing in your hometown instead, as before.')
+    expect(DRC).to have_received(:message).with("To repair elsewhere, set it to a town's full name: https://elanthipedia.play.net/Category:Cities")
+  end
+
+  it 'repairs in the hometown, as before, and says so, when fang_cove_override_town is not a town' do
+    run_with('', fang_cove_override_town: 'Crosing')
+
+    expect(handled).to eq([%w[Shard Shard]])
+    expect(DRC).to have_received(:message).with('fang_cove_override_town Crosing is not a town; repairing in your hometown instead, as before.')
+  end
+
+  it 'repairs in the hometown, as before, and says so, when the setting names a town with no repairer (Chyolvea)' do
+    run_with('', fang_cove_override_town: 'Chyolvea')
+
+    expect(handled).to eq([%w[Shard Shard]])
+    expect(DRC).to have_received(:message).with('fang_cove_override_town Chyolvea names Chyolvea, which has no repairer in base-town.yaml; repairing in your hometown instead, as before.')
+  end
+
+  it 'says nothing about a bad town setting on a run the timer skips' do
+    UserVars.repair_timer_snap = Time.now
+
+    expect { run_with('', force_repair_town: 'Crosing') }.to raise_error(SystemExit)
+    expect(handled).to be_empty
+    expect(DRC).not_to have_received(:message).with(/is not a town/)
+  end
+
+  it 'repairs in the town a short force_repair_town names' do
+    run_with('', force_repair_town: 'cross')
+    expect(handled).to eq([%w[Crossing Crossing]])
+  end
+
+  it "takes a base-town.yaml town that DRC.get_town_name does not know yet (Hara'jaal)" do
+    run_with('', force_repair_town: "Hara'jaal")
+    expect(handled).to eq([["Hara'jaal", "Hara'jaal"]])
+    expect(DRC).not_to have_received(:message).with(/hometown instead/)
+  end
+
+  it 'takes such a town whatever the case it is written in' do
+    run_with('', force_repair_town: "hara'jaal")
+    expect(handled).to eq([["Hara'jaal", "Hara'jaal"]])
+  end
+
+  it 'goes to the town argument whatever the town setting says' do
+    run_with('shard', force_repair_town: 'Crosing')
+    expect(handled).to eq([%w[Shard Shard]])
+  end
+
+  it 'reads force_repair_town ahead of fang_cove_override_town, as before' do
+    run_with('', force_repair_town: 'Crossing', fang_cove_override_town: 'Crosing')
+    expect(handled).to eq([%w[Crossing Crossing]])
+  end
+
+  # repair_town, ;repair's older name for the setting, sits between the two.
+  it 'reads repair_town after force_repair_town and before fang_cove_override_town' do
+    run_with('', force_repair_town: '  ', repair_town: 'Crossing', fang_cove_override_town: "Hara'jaal")
+    expect(handled).to eq([%w[Crossing Crossing]])
+  end
+
+  it 'repairs in the hometown, and says so, when repair_town is not a town' do
+    run_with('', repair_town: 'Crosing')
+    expect(handled).to eq([%w[Shard Shard]])
+    expect(DRC).to have_received(:message).with('repair_town Crosing is not a town; repairing in your hometown instead, as before.')
+  end
+
+  it 'repairs in the hometown when no town setting is given, or it is blank' do
+    run_with('', force_repair_town: '  ')
+    expect(handled).to eq([%w[Shard Shard]])
+    expect(DRC).not_to have_received(:message).with(/Could not identify/)
+  end
+
+  # parse_args matched /force/i and /debug/i anywhere in a word, so a settings
+  # file with either in its name forced the run (or turned on debug) and was
+  # never read.
+  describe 'force and debug as whole words only' do
+    before do
+      %w[workforce nodebug].each { |word| File.write(File.join(script_dir, 'profiles', "Testchar-#{word}.yaml"), "repair_timer: 99999\n") }
+      allow_any_instance_of(Repair).to receive(:get_settings) do |_repair, files|
+        $settings_called_with = files
+        OpenStruct.new(hometown: 'Crossing', repair_timer: 99_999, sell_loot_money_on_hand: '3 silver', instrument: 'zills')
+      end
+      UserVars.repair_timer_snap = Time.now # the timer has not run out: only force would repair
+    end
+
+    it "reads 'workforce' as a settings file, and does not force the run" do
+      $script_vars = ArgParserModel.script_vars('Crossing workforce')
+
+      expect { Repair.new }.to raise_error(SystemExit)
+      expect($settings_called_with).to eq(['workforce'])
+      expect(handled).to be_empty
+    end
+
+    it "reads 'nodebug' as a settings file, and does not turn on debug" do
+      $script_vars = ArgParserModel.script_vars('Crossing nodebug')
+
+      expect { Repair.new }.to raise_error(SystemExit)
+      expect($settings_called_with).to eq(['nodebug'])
+      expect(DRC).not_to have_received(:message).with('Skipping repair')
+    end
+
+    it "turns on debug with 'debug', which says why a run is skipped" do
+      $script_vars = ArgParserModel.script_vars('Crossing debug')
+
+      expect { Repair.new }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Skipping repair')
+    end
+
+    it 'forces the run with force_repair, as the unanchored pattern did' do
+      $script_vars = ArgParserModel.script_vars('Crossing force_repair')
+
+      Repair.new
+      expect(handled).not_to be_empty
+    end
+
+    it 'still forces the run with force' do
+      $script_vars = ArgParserModel.script_vars('Crossing force')
+
+      Repair.new
+      expect(handled).to eq([%w[Crossing Crossing]])
+    end
+  end
+end
+
+# The performance script the run starts for TDPs while it walks.
+RSpec.describe 'Repair performance script' do
+  let(:repair) { Repair.allocate }
+  let(:settings) { OpenStruct.new }
+  let(:exit_hooks) { [] }
+
+  before do
+    repair.instance_variable_set(:@equipment_manager, double('EquipmentManager', empty_hands: true))
+    allow(repair).to receive(:before_dying) { |&hook| exit_hooks << hook }
+    allow(repair).to receive(:repair_prep).and_return({})
+    allow(DRCM).to receive(:deposit_coins)
+    allow(DRC).to receive(:message)
+    $right_hand = nil
+    $left_hand = nil
+  end
+
+  after do
+    $right_hand = nil
+    $left_hand = nil
+  end
+
+  # The script ends (finished, stopped or killed): Lich runs the before_dying hooks.
+  def script_ends
+    exit_hooks.each(&:call)
+  end
+
+  it 'starts it for the repair, and stops it when the run ends' do
+    repair.repair_handler('Crossing', settings)
+    expect($started_scripts).to eq([['performance', ['noclean']]])
+
+    $running_scripts << 'performance'
+    script_ends
+    expect($stopped_scripts).to eq(['performance'])
+  end
+
+  it 'leaves a performance script running that it did not start' do
+    allow(repair).to receive(:start_script).with('performance', ['noclean']).and_return(nil) # already running
+    repair.repair_handler('Crossing', settings)
+
+    $running_scripts << 'performance'
+    script_ends
+    expect($stopped_scripts).to be_empty
+  end
+
+  it 'does not start it when something it could not put away is in hand' do
+    $right_hand = 'marble mortar'
+
+    expect { repair.repair_handler('Crossing', settings) }.to raise_error(SystemExit)
+    expect($started_scripts).to be_empty
+  end
+
+  it 'does not start it with an instrument to hold, or at 1750 Performance' do
+    repair.repair_handler('Crossing', OpenStruct.new(instrument: 'lyre'))
+    allow(DRSkill).to receive(:getrank).with('Performance').and_return(1750)
+    repair.repair_handler('Crossing', settings)
+
+    expect($started_scripts).to be_empty
+  end
+
+  # The hook used to sit after the class, stopping any performance script at exit.
+  it 'adds no hook outside the class that stops a performance script' do
+    main = TOPLEVEL_BINDING.receiver
+    allow(main).to receive(:before_dying) { |&hook| exit_hooks << hook }
+    allow(Repair).to receive(:new)
+
+    run_lic_entry('repair.lic', 'Repair')
+    $running_scripts << 'performance'
+    script_ends
+    expect($stopped_scripts).to be_empty
+  end
+
+  it 'is not started before the hands are checked when run from the command line' do
+    $parse_args_model = true
+    $script_vars = ArgParserModel.script_vars('')
+    allow_any_instance_of(Repair).to receive(:get_settings).and_return(OpenStruct.new(hometown: 'Crossing', sell_loot_money_on_hand: '3 silver'))
+    allow_any_instance_of(Repair).to receive(:should_repair?).and_return(true)
+    allow(EquipmentManager).to receive(:new).and_return(double('EquipmentManager', wear_equipment_set?: true, empty_hands: false))
+    $test_data = OpenStruct.new(town: { 'Crossing' => {} })
+    $right_hand = 'marble mortar'
+
+    expect { Repair.new }.to raise_error(SystemExit)
+    expect($started_scripts).to be_empty
+  end
+end
+
+# Default use, driven from the command line: training-manager after every
+# hunt, by hand with no words or a town, and t2 task profiles. Plain ;repair
+# makes the same run crossing-repair makes, step for step.
+RSpec.describe ';repair in default use' do
+  it_behaves_like 'the repair default use', Repair, 'repair'
 end
