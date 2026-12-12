@@ -17,7 +17,7 @@ require 'yaml'
 # UserVars.repair_timer_snap. Nothing inside the script is stubbed, so the
 # examples hold any script that takes over this job to the same steps.
 #
-#   it_behaves_like 'the repair default use', CrossingRepair, 'crossing-repair'
+#   it_behaves_like 'the repair default use', Repair, 'repair'
 #
 # Game lines: the Catrox quote, ticket and "more coin" lines are logged ones
 # (2026-12-09); the mortar's quote is that quote with the item and price

@@ -1593,7 +1593,8 @@ RSpec.describe Repair do
 end
 
 # crossing-repair's hand-in engine, which every shop mode of ;repair now uses:
-# the same examples crossing-repair's spec runs, against Repair.
+# the examples crossing-repair's spec ran before crossing-repair became a shim
+# for ;repair, against Repair.
 RSpec.describe 'Repair hand-in engine' do
   let(:repair) { Repair.allocate }
   let(:equipment_manager) { double('EquipmentManager', get_item?: true, empty_hands: true) }
