@@ -8412,6 +8412,163 @@ RSpec.describe 'CombatTrainer after a SafetyProcess stop' do
 end
 
 # ===========================================================================
+# CombatTrainer#running however the combat loop ends
+#
+# hunting-buddy's final wait (hunting-buddy.lic hunt) is
+#   pause 1 while $COMBAT_TRAINER.running || Script.running?('combat-trainer')
+# #running used to turn false only when the clean-up finished. A combat_tick
+# plugin's :break, an exception out of the loop or a ;kill left it true after
+# the script had ended, and hunting-buddy waited forever.
+#
+# The examples drive the real CombatTrainer#start_combat over a real GameState
+# that holds only its clean-up step. The one combat process is a stand-in that
+# can finish the clean-up's last step ('stow') as SetupProcess does, or raise.
+# ===========================================================================
+RSpec.describe 'CombatTrainer#running however the combat loop ends' do
+  before(:each) do
+    CombatTrainer.registered_plugins.clear
+    allow(Script).to receive(:running?).and_return(false)
+  end
+
+  after(:each) do
+    CombatTrainer.registered_plugins.clear
+  end
+
+  # A real GameState at the given clean-up step (nil: still hunting).
+  def game_state_at(clean_up_step)
+    state = GameState.allocate
+    state.instance_variable_set(:@clean_up_step, clean_up_step)
+    state
+  end
+
+  # A combat process stand-in that finishes the 'stow' step, as SetupProcess
+  # does, and otherwise does nothing.
+  def finishes_stow
+    process = Object.new
+    process.define_singleton_method(:execute) do |game_state|
+      game_state.next_clean_up_step if game_state.clean_up_step == 'stow'
+      false
+    end
+    process
+  end
+
+  # A CombatTrainer as #setup leaves it (running true, no stop), with the given
+  # SafetyProcess and combat processes. Its pause is bounded: a loop that never
+  # ends fails the example instead of hanging it.
+  def trainer_with(game_state:, processes:, safety: double('SafetyProcess', execute: nil))
+    trainer = CombatTrainer.allocate
+    { equipment_manager: double('EquipmentManager', empty_hands: nil), safety_process: safety,
+      combat_processes: processes, game_state: game_state, loop_tick: 0, stop: false, running: true }
+      .each { |name, value| trainer.instance_variable_set(:"@#{name}", value) }
+    ticks = 0
+    allow(trainer).to receive(:pause) { raise 'the combat loop never ended' if (ticks += 1) > 50 }
+    allow(trainer).to receive(:waitrt?)
+    trainer
+  end
+
+  # A plugin that records what #running said when after_combat fired.
+  def after_combat_recorder
+    seen = []
+    plugin = Object.new
+    plugin.define_singleton_method(:after_combat) { |trainer, _game_state| seen << trainer.running }
+    CombatTrainer.register_plugin(plugin)
+    seen
+  end
+
+  it 'is false once the clean-up is done, and already false when after_combat fires' do
+    trainer = trainer_with(game_state: game_state_at('stow'), processes: [finishes_stow])
+    running_at_after_combat = after_combat_recorder
+
+    trainer.start_combat
+
+    expect(trainer.running).to be(false)
+    expect(running_at_after_combat).to eq([false])
+  end
+
+  it "is false after a combat_tick plugin's :break while still hunting, and already false when after_combat fires" do
+    breaker = Object.new
+    breaker.define_singleton_method(:combat_tick) { |_trainer, _game_state, counter:| :break if counter == 3 }
+    CombatTrainer.register_plugin(breaker)
+    running_at_after_combat = after_combat_recorder
+    trainer = trainer_with(game_state: game_state_at(nil), processes: [finishes_stow])
+
+    trainer.start_combat
+
+    expect(trainer.running).to be(false)
+    expect(running_at_after_combat).to eq([false])
+  end
+
+  [
+    ['a combat process', ->(boom) { { processes: [boom] } }],
+    ['SafetyProcess', ->(boom) { { processes: [], safety: boom } }]
+  ].each do |raiser, roles|
+    it "is false after #{raiser} raises partway through the hunt, and the error still ends start_combat" do
+      boom = double('raises on its third run')
+      runs = 0
+      allow(boom).to receive(:execute) { raise NoMethodError, 'crash in the loop' if (runs += 1) == 3 }
+      trainer = trainer_with(game_state: game_state_at(nil), **roles.call(boom))
+
+      expect { trainer.start_combat }.to raise_error(NoMethodError, 'crash in the loop')
+
+      expect(runs).to eq(3)
+      expect(trainer.running).to be(false)
+    end
+  end
+
+  it 'is false when empty_hands raises before the loop starts, and after_combat does not fire' do
+    trainer = trainer_with(game_state: game_state_at(nil), processes: [finishes_stow])
+    trainer.instance_variable_set(:@equipment_manager, double('EquipmentManager'))
+    allow(trainer.instance_variable_get(:@equipment_manager)).to receive(:empty_hands).and_raise(StandardError, 'empty_hands failed')
+    running_at_after_combat = after_combat_recorder
+
+    expect { trainer.start_combat }.to raise_error(StandardError, 'empty_hands failed')
+
+    expect(trainer.running).to be(false)
+    expect(running_at_after_combat).to be_empty
+  end
+
+  it "is false once the script's thread is killed while the loop is paused (;kill), though the loop never finished" do
+    trainer = trainer_with(game_state: game_state_at(nil), processes: [finishes_stow])
+    paused = Queue.new
+    allow(trainer).to receive(:pause) do
+      paused << true
+      sleep
+    end
+    combat_thread = Thread.new { trainer.start_combat }
+    paused.pop
+    expect(trainer.running).to be(true)
+
+    combat_thread.kill.join(5)
+
+    expect(combat_thread).not_to be_alive
+    expect(trainer.running).to be(false)
+  end
+
+  describe 'CombatTrainer#mark_finished' do
+    it 'is private: other scripts cannot clear #running through $COMBAT_TRAINER' do
+      expect(CombatTrainer.private_method_defined?(:mark_finished)).to be(true)
+    end
+
+    it 'turns #running false on a running CombatTrainer, and again on a second call' do
+      trainer = trainer_with(game_state: game_state_at(nil), processes: [])
+
+      expect(trainer.send(:mark_finished)).to be(false)
+      expect(trainer.running).to be(false)
+      expect(trainer.send(:mark_finished)).to be(false)
+      expect(trainer.running).to be(false)
+    end
+
+    it 'leaves #running false, not nil, on a CombatTrainer whose setup never ran' do
+      trainer = CombatTrainer.allocate
+
+      trainer.send(:mark_finished)
+
+      expect(trainer.running).to be(false)
+    end
+  end
+end
+
+# ===========================================================================
 # AbilityProcess room-effect (warhorn/egg) cooldown seam
 # ===========================================================================
 RSpec.describe 'AbilityProcess room-effect cooldown seam' do
