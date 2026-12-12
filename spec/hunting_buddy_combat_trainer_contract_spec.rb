@@ -559,6 +559,26 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
       expect(trainers.first.running).to be(false)
       expect(retreats).to eq([{ running: false, script_running: false }])
     end
+
+    # stop_hunting(cause = :manual_stop). The bare call above
+    # is unchanged; a caller may now pass why, and combat-trainer (#8325) passes
+    # one only when the arity allows it.
+    it 'takes an optional cause on stop_hunting and reports it, stopping CombatTrainer the same way' do
+      clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        buddy.stop_hunting(:too_injured) if clock.elapsed == 5
+        run_combat_trainer_script
+      })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy.method(:stop_hunting).arity).to eq(-1)
+      expect(buddy.hunt_stop_reason).to eq(:too_injured)
+      expect(DRC).to have_received(:message).with('***STATUS*** Stopping because you are too injured to hunt')
+      expect(clock.ticks).to eq(5)
+      expect(cleanup_steps).to eq(%w[kill clear_magic dismiss_pet stow])
+      expect(trainers.first.running).to be(false)
+      expect(retreats).to eq([{ running: false, script_running: false }])
+    end
   end
 
   describe "hunting-buddy's bound on its final wait" do

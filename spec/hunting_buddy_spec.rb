@@ -1963,7 +1963,7 @@ RSpec.describe HuntingBuddy do
       buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
       expect(buddy).not_to have_received(:start_script)
-      expect(calls).to eq([[:before_hunt, 100], [:after_hunt, 100, 0, :manual_stop]])
+      expect(calls).to eq([[:before_hunt, 100], [:after_hunt, 100, 0, :next_hunt]])
       expect(messages).to eq(['***STATUS*** Skipping hunt because next_hunt was called'])
       expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
       expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
@@ -1981,7 +1981,7 @@ RSpec.describe HuntingBuddy do
 
       expect(calls).to eq([[:before_hunt, 100], [:after_hunt, 100, 0]])
       expect(buddy).not_to have_received(:start_script)
-      expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+      expect(buddy.hunt_stop_reason).to eq(:next_hunt)
     end
 
     it 'gives a pending stop_hunting precedence over a pending next_hunt, keeping its cause' do
@@ -2028,7 +2028,7 @@ RSpec.describe HuntingBuddy do
       expect(messages.grep(/manual intervention|Skipping hunt/)).to be_empty
     end
 
-    it 'stops the hunt as manual intervention on a next_hunt called during it that no plugin takes' do
+    it 'stops the hunt as :next_hunt, saying next_hunt was called, on a next_hunt called during it that no plugin takes' do
       messages = []
       allow(DRC).to receive(:message) { |message| messages << message }
       register(Class.new do
@@ -2044,8 +2044,9 @@ RSpec.describe HuntingBuddy do
       buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
       expect(calls).to eq([[:hunt_tick, 0], [:hunt_tick, 1]])
-      expect(buddy.hunt_stop_reason).to eq(:manual_stop)
-      expect(messages).to include('***STATUS*** Stopping because manual intervention')
+      expect(buddy.hunt_stop_reason).to eq(:next_hunt)
+      expect(messages).to include('***STATUS*** Stopping because next_hunt was called')
+      expect(messages.grep(/manual intervention/)).to be_empty
       expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
     end
 
@@ -2113,6 +2114,207 @@ RSpec.describe HuntingBuddy do
       buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
       expect(buddy.hunt_stop_reason).to be_nil
+    end
+
+    context 'with a stop cause' do
+      let(:messages) { [] }
+
+      before { allow(DRC).to receive(:message) { |message| messages << message } }
+
+      def stop_on_tick(counter_to_stop, &stop)
+        HuntingBuddy.register_plugin(Class.new do
+          define_method(:hunt_tick) { |buddy, counter:| stop.call(buddy) if counter == counter_to_stop }
+        end.new)
+      end
+
+      it 'ends the hunt with the cause stop_hunting was called with, and says that cause' do
+        stop_on_tick(1) { |b| b.stop_hunting(:too_injured) }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:too_injured)
+        expect(messages).to include('***STATUS*** Stopping because you are too injured to hunt')
+        expect(messages.grep(/manual intervention/)).to be_empty
+      end
+
+      it 'names a cause it has no text for in the status line rather than calling it manual intervention' do
+        stop_on_tick(1) { |b| b.stop_hunting(:ct_vanish) }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:ct_vanish)
+        expect(messages).to include('***STATUS*** Stopping because stop_hunting was called with :ct_vanish')
+      end
+
+      # Every existing caller (combat-trainer's SafetyProcess, coordinator)
+      # calls it with no argument.
+      {
+        'no argument'             => [[], :manual_stop],
+        'nil'                     => [[nil], :manual_stop],
+        'a String naming a cause' => [['too_injured'], :too_injured],
+        'a padded String'         => [[' too_injured '], :too_injured],
+        'a padded Symbol'         => [[:' too_injured '], :too_injured]
+      }.each do |what, (args, reason)|
+        it "reports #{reason.inspect} when stop_hunting is called with #{what}, saying nothing about the cause" do
+          stop_on_tick(1) { |b| b.stop_hunting(*args) }
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(buddy.hunt_stop_reason).to eq(reason)
+          expect(messages.grep(/stop_hunting was called with/)).to be_empty
+        end
+      end
+
+      # A cause it cannot use still stops (no raise on the caller's thread)
+      # but is not lost silently.
+      {
+        'an empty String'  => [[''], 'String ""'],
+        'a blank String'   => [['  '], 'String "  "'],
+        'an empty Symbol'  => [[:''], 'Symbol :""'],
+        'an Integer'       => [[42], 'Integer 42'],
+        'a keyword cause:' => [[{ cause: :ct_vanish }], 'Hash {cause: :ct_vanish}']
+      }.each do |what, (args, shown)|
+        it "reports :manual_stop when stop_hunting is called with #{what}, saying what it was passed" do
+          stop_on_tick(1) { |b| b.stop_hunting(*args) }
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+          expect(messages).to include("***STATUS*** stop_hunting was called with #{shown}, " \
+                                      'not a Symbol or a non-blank String; reporting it as manual intervention')
+          expect(messages).to include('***STATUS*** Stopping because manual intervention')
+        end
+      end
+
+      it 'takes stop_hunting(cause: ...) as a cause it cannot use: Ruby passes the keyword as a Hash' do
+        stop_on_tick(1) { |b| b.stop_hunting(cause: :ct_vanish) }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+        expect(messages.grep(/stop_hunting was called with Hash \{cause: :ct_vanish\}/).size).to eq(1)
+      end
+
+      # Safe from another script's thread means it never raises, whatever
+      # the cause does: the flag is still set and the slip still reported.
+      {
+        'a BasicObject'                   => [-> { BasicObject.new }, /stop_hunting was called with BasicObject /],
+        'an object whose #inspect raises' => [
+          -> { Class.new { def inspect = raise('no inspect') }.new },
+          /stop_hunting was called with #<Class:0x\h+> \(#inspect raised RuntimeError\)/
+        ],
+        'a String whose #to_s raises'     => [
+          -> { Class.new(String) { def to_s = raise('no to_s') }.new('too_injured') },
+          /stop_hunting was called with #<Class:0x\h+> "too_injured"/
+        ]
+      }.each do |what, (make, shown)|
+        it "still stops, as :manual_stop, without raising, when stop_hunting is called with #{what}" do
+          expect(buddy.stop_hunting(make.call)).to be(true)
+
+          expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+          expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:manual_stop)
+          expect(messages.grep(shown).size).to eq(1)
+        end
+      end
+
+      it 'still stops, as :manual_stop, without raising, when saying what it was passed fails' do
+        allow(DRC).to receive(:message).and_raise(IOError, 'closed stream')
+
+        expect(buddy.stop_hunting(42)).to be(true)
+
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+        expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:manual_stop)
+      end
+
+      it 'says what it was passed for a cause it cannot use even after a first stop_hunting set one' do
+        stop_on_tick(1) do |b|
+          b.stop_hunting(:too_injured)
+          b.stop_hunting(42)
+        end
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:too_injured)
+        expect(messages.grep(/stop_hunting was called with Integer 42/).size).to eq(1)
+      end
+
+      # The hunt loop runs on hunting-buddy's thread and reads @stop_hunting;
+      # a caller on another thread must never leave the flag set with no
+      # cause yet. Every line and the return of stop_hunting are observed.
+      it 'writes the cause before the flag, so the flag is never seen set without a cause' do
+        seen = []
+        trace = TracePoint.new(:line, :return) do
+          seen << [buddy.instance_variable_get(:@stop_hunting), buddy.instance_variable_get(:@stop_hunting_cause)]
+        end
+        trace.enable(target: buddy.method(:stop_hunting)) { buddy.stop_hunting(:too_injured) }
+
+        expect(seen).not_to be_empty
+        expect(seen.last).to eq([true, :too_injured])
+        expect(seen.select { |flag, cause| flag && cause.nil? }).to be_empty
+      end
+
+      it 'says manual intervention, as before, for a stop_hunting with no cause' do
+        stop_on_tick(1, &:stop_hunting)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(messages).to include('***STATUS*** Stopping because manual intervention')
+      end
+
+      it 'keeps the first cause when stop_hunting is called again with another' do
+        stop_on_tick(1) do |b|
+          b.stop_hunting(:too_injured)
+          b.stop_hunting # e.g. combat-trainer's safety stop right after
+        end
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:too_injured)
+        expect(messages).to include('***STATUS*** Stopping because you are too injured to hunt')
+      end
+
+      it 'keeps :manual_stop when a stop with no cause came first' do
+        stop_on_tick(1) do |b|
+          b.stop_hunting
+          b.stop_hunting(:too_injured)
+        end
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+      end
+
+      it 'returns true with or without a cause' do
+        expect(buddy.stop_hunting(:too_injured)).to be(true)
+        expect(buddy.stop_hunting).to be(true)
+      end
+
+      it "ends the hunt with the stop's cause when a next_hunt comes in on the same tick, and uses the next_hunt up" do
+        stop_on_tick(1) do |b|
+          b.next_hunt
+          b.stop_hunting(:too_injured)
+        end
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:too_injured)
+        expect(messages).to include('***STATUS*** Stopping because you are too injured to hunt')
+        expect(messages).not_to include('***STATUS*** Stopping because next_hunt was called')
+        expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+      end
+
+      it 'reports the cause to after_hunt when the stop called the hunt off before combat-trainer started' do
+        after_hunt = []
+        plugin = Object.new
+        plugin.define_singleton_method(:after_hunt) { |b, counter:, **| after_hunt << [counter, b.hunt_stop_reason] }
+        HuntingBuddy.register_plugin(plugin)
+        buddy.stop_hunting(:ct_stunned)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy).not_to have_received(:start_script)
+        expect(after_hunt).to eq([[0, :ct_stunned]])
+      end
     end
   end
 
@@ -2911,6 +3113,21 @@ RSpec.describe HuntingBuddy do
         expect(messages.last).to eq('***STATUS*** Stopping because manual intervention')
       end
 
+      it "names stop_hunting's cause when one comes in while it waits for the old copy to exit" do
+        clock = bound_hunt_loop(buddy, on_pause: ->(c) { buddy.stop_hunting(:too_injured) if c.elapsed == 1 })
+        old_copy = three_seconds_to_exit.new(clock)
+        running_copy = old_copy
+        $COMBAT_TRAINER = old_copy
+        allow(Script).to receive(:running?).with('combat-trainer') { running_copy&.running || false }
+        allow(buddy).to receive(:start_script) { running_copy = $COMBAT_TRAINER = fresh_combat_trainer }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy).not_to have_received(:start_script)
+        expect(buddy.hunt_stop_reason).to eq(:too_injured)
+        expect(messages.last).to eq('***STATUS*** Stopping because you are too injured to hunt')
+      end
+
       it 'starts nothing and moves on when next_hunt comes in while it waits for the old copy to exit' do
         clock = bound_hunt_loop(buddy, on_pause: ->(c) { buddy.next_hunt if c.elapsed == 1 })
         old_copy = three_seconds_to_exit.new(clock)
@@ -2922,7 +3139,7 @@ RSpec.describe HuntingBuddy do
         buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
         expect(buddy).not_to have_received(:start_script)
-        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+        expect(buddy.hunt_stop_reason).to eq(:next_hunt)
         expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
         expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
         # Skipped, not stopped: main goes on to the next hunt.
@@ -2982,7 +3199,7 @@ RSpec.describe HuntingBuddy do
 
           expect(buddy).not_to have_received(:start_script)
           expect(consumed).to be_empty
-          expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+          expect(buddy.hunt_stop_reason).to eq(:next_hunt)
           expect(messages).to eq(['***STATUS*** Skipping hunt because next_hunt was called'])
         end
 
@@ -3006,7 +3223,7 @@ RSpec.describe HuntingBuddy do
           expect(hooks).to eq([[:after_hunt, 3, 0]])
           expect(buddy).not_to have_received(:start_script)
           expect(consumed).to be_empty
-          expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+          expect(buddy.hunt_stop_reason).to eq(:next_hunt)
           expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
           expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
           expect(messages).to eq(['***STATUS*** Skipping hunt because next_hunt was called',
@@ -4077,6 +4294,32 @@ RSpec.describe HuntingBuddy do
       expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
       expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
       expect(DRCT).to have_received(:walk_to).with(851)
+    end
+
+    # the cause a stop_hunting caller passes reaches main's status line.
+    it "says the stop's cause when it ends all hunting after a stop with a cause in a before script" do
+      allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+        events << [:run, name, args]
+        buddy.stop_hunting(:too_injured) if name == 'prep'
+      end
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because you are too injured to hunt'])
+      expect(events.flatten.grep(/manual intervention/)).to be_empty
+    end
+
+    it "says the stop's cause as it enters a hunt a stop with a cause called off during the escort" do
+      allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+        events << [:run, name, args]
+        buddy.stop_hunting(:ct_stunned) if args == %w[ship_area board]
+      end
+
+      run_main(hunt_info(zone: ['ship']))
+
+      expect(events).to include([:message, '***STATUS*** Stopping because stop_hunting was called with :ct_stunned'])
+      expect(events.flatten.grep(/manual intervention/)).to be_empty
     end
 
     it 'does not search for a room or start the hunt after a stop during the prehunt buffs, and runs its after scripts' do
