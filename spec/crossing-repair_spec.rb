@@ -693,6 +693,16 @@ RSpec.describe CrossingRepair do
       expect(line[CrossingRepair::GOT_FROM, :container]).to eq("traveler's pack")
     end
 
+    it 'reads it when the line starts with a tag' do
+      line = '<pushBold/>You get a polished belzune stone mortar from inside your duffel bag.'
+      expect(line[CrossingRepair::GOT_FROM, :container]).to eq('duffel bag')
+    end
+
+    # Room speech used to match anywhere in the line and could choose where an item went back.
+    it 'does not take a get quoted in room speech' do
+      expect('Bob says, "You get a mortar from inside your duffel bag."').not_to match(CrossingRepair::GOT_FROM)
+    end
+
     it 'does not take a line that is not a get from a container' do
       expect('You get the feeling you are being watched.').not_to match(CrossingRepair::GOT_FROM)
       expect('Tejat gets a grey stone mortar from inside his watersilk knapsack.').not_to match(CrossingRepair::GOT_FROM)
@@ -803,6 +813,15 @@ RSpec.describe CrossingRepair do
 
       expect { repair.stop_repair('Could not put away grooved pestle.') }.to raise_error(SystemExit)
       expect(DRC).to have_received(:message).with(/(Catrox ticket for loimic slender awl; ){10}possibly more Catrox tickets\./)
+    end
+
+    # The re-run used to drop the settings-file words, and so ran on another profile's settings.
+    it 'keeps the town and settings-file words in the re-run command' do
+      repair.instance_variable_set(:@town_arg, 'crossing')
+      repair.instance_variable_set(:@settings_files, ['task'])
+
+      expect { repair.stop_repair('Could not put away grooved pestle.') }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Once that is sorted out, run ;crossing-repair crossing task force to finish repairing and collect any tickets.')
     end
 
     it 'looks at no tickets before the repairers are known' do
@@ -1011,6 +1030,14 @@ RSpec.describe 'CrossingRepair settings files named on the command line' do
     CrossingRepair.new
 
     expect($settings_called_with).to eq(['task'])
+  end
+
+  it 'names the settings files in the re-run command when it stops' do
+    allow_any_instance_of(CrossingRepair).to receive(:repair_handler) { |repair, *_args| repair.stop_repair('Could not put away grooved pestle.') }
+    $script_vars = ArgParserModel.script_vars('Crossing force task')
+
+    expect { CrossingRepair.new }.to raise_error(SystemExit)
+    expect(DRC).to have_received(:message).with('Once that is sorted out, run ;crossing-repair crossing task force to finish repairing and collect any tickets.')
   end
 
   it 'reads only the setup file when no settings file is named' do
@@ -1261,5 +1288,90 @@ RSpec.describe 'CrossingRepair town settings' do
       CrossingRepair.new
       expect(handled).to eq([%w[Crossing Crossing]])
     end
+  end
+end
+
+# The performance script crossing-repair starts for TDPs while it walks.
+RSpec.describe 'CrossingRepair performance script' do
+  let(:repair) { CrossingRepair.allocate }
+  let(:settings) { OpenStruct.new }
+  let(:exit_hooks) { [] }
+
+  before do
+    repair.instance_variable_set(:@equipment_manager, double('EquipmentManager', empty_hands: true))
+    allow(repair).to receive(:before_dying) { |&hook| exit_hooks << hook }
+    allow(repair).to receive(:repair_prep).and_return({})
+    allow(DRCM).to receive(:deposit_coins)
+    allow(DRC).to receive(:message)
+    $right_hand = nil
+    $left_hand = nil
+  end
+
+  after do
+    $right_hand = nil
+    $left_hand = nil
+  end
+
+  # The script ends (finished, stopped or killed): Lich runs the before_dying hooks.
+  def script_ends
+    exit_hooks.each(&:call)
+  end
+
+  it 'starts it for the repair, and stops it when the run ends' do
+    repair.repair_handler('Crossing', settings)
+    expect($started_scripts).to eq([['performance', ['noclean']]])
+
+    $running_scripts << 'performance'
+    script_ends
+    expect($stopped_scripts).to eq(['performance'])
+  end
+
+  it 'leaves a performance script running that it did not start' do
+    allow(repair).to receive(:start_script).with('performance', ['noclean']).and_return(nil) # already running
+    repair.repair_handler('Crossing', settings)
+
+    $running_scripts << 'performance'
+    script_ends
+    expect($stopped_scripts).to be_empty
+  end
+
+  it 'does not start it when something it could not put away is in hand' do
+    $right_hand = 'marble mortar'
+
+    expect { repair.repair_handler('Crossing', settings) }.to raise_error(SystemExit)
+    expect($started_scripts).to be_empty
+  end
+
+  it 'does not start it with an instrument to hold, or at 1750 Performance' do
+    repair.repair_handler('Crossing', OpenStruct.new(instrument: 'lyre'))
+    allow(DRSkill).to receive(:getrank).with('Performance').and_return(1750)
+    repair.repair_handler('Crossing', settings)
+
+    expect($started_scripts).to be_empty
+  end
+
+  # The hook used to sit after the class, stopping any performance script at exit.
+  it 'adds no hook outside the class that stops a performance script' do
+    main = TOPLEVEL_BINDING.receiver
+    allow(main).to receive(:before_dying) { |&hook| exit_hooks << hook }
+    allow(CrossingRepair).to receive(:new)
+
+    run_lic_entry('crossing-repair.lic', 'CrossingRepair')
+    $running_scripts << 'performance'
+    script_ends
+    expect($stopped_scripts).to be_empty
+  end
+
+  it 'is not started before the hands are checked when run from the command line' do
+    $parse_args_model = true
+    $script_vars = ArgParserModel.script_vars('')
+    allow_any_instance_of(CrossingRepair).to receive(:get_settings).and_return(OpenStruct.new(hometown: 'Crossing', sell_loot_money_on_hand: '3 silver'))
+    allow_any_instance_of(CrossingRepair).to receive(:should_repair?).and_return(true)
+    allow(EquipmentManager).to receive(:new).and_return(double('EquipmentManager', wear_equipment_set?: true, empty_hands: false))
+    $test_data = OpenStruct.new(town: { 'Crossing' => {} })
+    $right_hand = 'marble mortar'
+
+    expect { CrossingRepair.new }.to raise_error(SystemExit)
+    expect($started_scripts).to be_empty
   end
 end

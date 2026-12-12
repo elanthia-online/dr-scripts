@@ -5,9 +5,11 @@
 class CrossingRepair
   # Flag that catches where an item was got from: "You get a polished belzune
   # stone mortar from inside your duffel bag." (Kythkani, 2026-11-23). Link
-  # tags are allowed around the container, for a Lich that does not strip them.
+  # tags are allowed around the container, and tags before "You get", for a
+  # Lich that does not strip them. Anchored at the line start, so a get quoted
+  # in room speech can't choose where an item goes back.
   GOT_FROM_FLAG = 'crossing-repair-got-from'.freeze
-  GOT_FROM = %r{\bYou get .+ from inside your (?:<a[^>]*>)?(?<container>[^.<>]+?)(?:</a>)?\.}
+  GOT_FROM = %r{^(?:<[^>]+>)*You get .+ from inside your (?:<a[^>]*>)?(?<container>[^.<>]+?)(?:</a>)?\.}
 
   # Ordinals for looking at each ticket of one repairer ("look at my second Catrox ticket").
   TICKET_ORDINALS = %w[first second third fourth fifth sixth seventh eighth ninth tenth].freeze
@@ -123,6 +125,8 @@ class CrossingRepair
     # a valid town.
     settings['hometown'] = town if town
     @town_arg = args.town
+    # For the re-run command stop_repair prints.
+    @settings_files = args.flex
 
     # Check if we have the repair_heuristic_gear yaml settings. This uses appraise to assess
     # condition of listed items, and if damaged to a certain thresshold, then run crossing-repair
@@ -154,9 +158,6 @@ class CrossingRepair
     @repair_withdrawal_amount = settings.repair_withdrawal_amount
     @hometown_data = get_data('town')[settings.hometown]
 
-    # Start performance script for some sweet TDPs.
-    start_script('performance', ['noclean']) unless settings.instrument || DRSkill.getrank('Performance') >= 1750
-
     # Call our main repair handler function.
     repair_handler(town, settings)
   end
@@ -173,6 +174,8 @@ class CrossingRepair
     # Something we couldn't put away earlier (e.g. after a stopped run) would fill the other
     # hand as soon as the first item comes back, so stop before banking or walking anywhere.
     stop_repair("Could not put away #{held_items} before repairing.") unless hands_empty?
+
+    start_performance(settings)
 
     # Calls the repair prep and validation method. Makes sure we're ready and able to repair.
     # Grabs a hash of the items to repair at leather and metal, respectively.
@@ -214,6 +217,19 @@ class CrossingRepair
     fput('sort auto head') if settings.sort_auto_head
   ensure
     Flags.delete(GOT_FROM_FLAG)
+  end
+
+  # Starts the performance script for some sweet TDPs, unless an instrument is set (it
+  # would need a hand) or Performance is capped. It is stopped when this script ends,
+  # but only if this run started it: start_script gives nil for a script already running.
+  #
+  # @param settings [OpenStruct]
+  # @return [void]
+  def start_performance(settings)
+    return if settings.instrument || DRSkill.getrank('Performance') >= 1750
+
+    before_dying { stop_script('performance') if @started_performance && Script.running?('performance') }
+    @started_performance = start_script('performance', ['noclean'])
   end
 
   # Hands in every ticket of each repairer, last repairer first, putting each item away.
@@ -476,7 +492,7 @@ class CrossingRepair
     DRC.message("#{problem} Stopping repair.")
     carried = carried_tickets
     DRC.message("Still carrying #{carried.join('; ')}.") unless carried.empty?
-    DRC.message("Once that is sorted out, run ;#{['crossing-repair', @town_arg, 'force'].compact.join(' ')} to finish repairing and collect any tickets.")
+    DRC.message("Once that is sorted out, run ;#{['crossing-repair', @town_arg, *@settings_files, 'force'].compact.join(' ')} to finish repairing and collect any tickets.")
     exit
   end
 
@@ -717,10 +733,6 @@ class CrossingRepair
       should_repair
     end
   end
-end
-
-before_dying do
-  stop_script('performance') if Script.running?('performance')
 end
 
 CrossingRepair.new
