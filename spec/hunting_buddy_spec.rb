@@ -7,8 +7,9 @@ require_relative 'support/hunt_loop_harness'
 # get_settings, get_data, etc.), so we extract the class via load_lic_class
 # and test methods on bare-allocated instances with injected state.
 #
-# Top-level code (before_dying, the plugin load call, HuntingBuddy.new.main)
-# is not loaded by these specs; keep it to calls into methods tested here.
+# Top-level code (the handle reset, before_dying, HuntingBuddy.new.main)
+# runs only in the "script's entry" examples (run_lic_entry); keep it to
+# calls into methods tested here.
 # Every test is self-contained and reads top-to-bottom without chasing
 # helpers (DAMP principle).
 
@@ -1240,17 +1241,17 @@ RSpec.describe HuntingBuddy do
       expect(stopped).not_to include('combat-trainer')
     end
 
-    # $HUNTING_BUDDY still holds the earlier run's instance until the next
-    # run replaces it, so a run that dies while starting up hands that
-    # instance to on_death again. Its mark must not stop a combat-trainer
-    # started since (by hand, here).
+    # The script clears $HUNTING_BUDDY when it ends and before the next run
+    # starts, so on_death no longer sees an earlier run's instance;
+    # if the same instance reaches it again anyway, its mark must not stop a
+    # combat-trainer started since (by hand, here).
     it "stops this run's combat-trainer once, not again when the same instance reaches on_death later" do
       buddy.instance_variable_set(:@combat_trainer_started, true)
-      HuntingBuddy.on_death(buddy) # the earlier run's own death
+      HuntingBuddy.on_death(buddy) # this run's own death
       expect(stopped).to eq(['combat-trainer'])
       stopped.clear
 
-      HuntingBuddy.on_death(buddy) # a later run dying while starting up
+      HuntingBuddy.on_death(buddy) # the same instance, again
 
       expect(stopped).not_to include('combat-trainer')
     end
@@ -1350,6 +1351,282 @@ RSpec.describe HuntingBuddy do
       expect(seen).to eq([buddy])
     ensure
       HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+  end
+
+  # ===========================================================================
+  # The script's entry: $HUNTING_BUDDY
+  # ===========================================================================
+  #
+  # a fleet manager, a messaging bus and
+  # coordinator stop a hunt with $HUNTING_BUDDY.stop_hunting while
+  # hunting-buddy is running. The script used to set $HUNTING_BUDDY only once
+  # HuntingBuddy.new had returned and never cleared it, so a stop sent while
+  # a run was starting up (its plugins loading, its settings read) landed on
+  # the previous run's instance and was lost, and a run that died starting up
+  # handed that old instance to on_death. #initialize now publishes itself
+  # first and then loads the plugins, so from then on a stop reaches this run.
+  # These examples run the real entry code and the real #initialize; the
+  # plugin glob is stubbed, and #main too except in the one example that runs
+  # it after a stop.
+  describe "the script's entry: $HUNTING_BUDDY" do
+    let(:previous_run) { HuntingBuddy.allocate }
+    let(:dying_blocks) { [] }
+    let(:built) { [] }
+    let(:on_death_got) { [] }
+
+    # A stop as a fleet manager sends one:
+    # only while hunting-buddy is running and the handle is set.
+    def manager_stop
+      $HUNTING_BUDDY.stop_hunting if Script.running?('hunting-buddy') && $HUNTING_BUDDY
+    end
+
+    # Calls the block each time #initialize reads settings (twice here: the
+    # character's, then the setup file's hunting_info), as a stop arriving
+    # while it reads them would.
+    def on_each_settings_read(&block)
+      allow_any_instance_of(HuntingBuddy).to receive(:get_settings).and_wrap_original do |original, *args|
+        block.call
+        original.call(*args)
+      end
+    end
+
+    # Runs the before_dying blocks the entry registered, as Lich does when the
+    # script ends.
+    def run_before_dying
+      dying_blocks.each(&:call)
+    end
+
+    before do
+      # Stubbed on main (where run_lic_entry evaluates the entry), not on
+      # Script.at_exit: another spec replaces the top-level before_dying.
+      allow(TOPLEVEL_BINDING.receiver).to(receive(:before_dying)) { |&block| dying_blocks << block }
+      allow(Script).to receive(:running?) { |name| name == 'hunting-buddy' }
+      allow(HuntingBuddy).to receive(:load_plugins)
+      allow(HuntingBuddy).to receive(:on_death).and_wrap_original do |original, buddy|
+        on_death_got << buddy
+        original.call(buddy)
+      end
+      allow(HuntingBuddy).to receive(:fput)
+      allow(DRCA).to receive(:release_cyclics)
+      allow(HuntingBuddy).to receive(:new).and_wrap_original do |original|
+        original.call.tap do |buddy|
+          built << buddy
+          allow(buddy).to receive(:main)
+        end
+      end
+      $parse_args_model = true
+      $script_vars = ['']
+      $test_settings = OpenStruct.new(hometown: 'Crossing', hunting_info: [], cyclic_no_release: [])
+      $test_data = { town: { 'Crossing' => {} }, hunting: OpenStruct.new(escort_zones: {}, hunting_zones: {}) }
+      $HUNTING_BUDDY = previous_run # left set by the run before
+    end
+
+    after do
+      $HUNTING_BUDDY = nil
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    it 'leaves this run in $HUNTING_BUDDY while it hunts and clears it when the script ends' do
+      seen_by_main = nil
+      allow(HuntingBuddy).to receive(:new).and_wrap_original do |original|
+        original.call.tap do |buddy|
+          built << buddy
+          allow(buddy).to receive(:main) { seen_by_main = $HUNTING_BUDDY }
+        end
+      end
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(built.size).to eq(1)
+      expect(seen_by_main).to equal(built.first)
+      run_before_dying
+      expect(on_death_got).to eq([built.first])
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'gives a stop sent while the plugins load to this run, not the previous run' do
+      handles = []
+      allow(HuntingBuddy).to receive(:load_plugins) do
+        handles << $HUNTING_BUDDY
+        manager_stop
+      end
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(handles.size).to eq(1)
+      expect(handles.first).to equal(built.first)
+      expect(previous_run.instance_variable_get(:@stop_hunting)).to be_nil
+      expect(built.first.instance_variable_get(:@stop_hunting)).to be(true)
+    end
+
+    it 'gives a stop sent while #initialize reads settings to this run, not to the previous run' do
+      handles = []
+      sent = false
+      on_each_settings_read do
+        handles << $HUNTING_BUDDY
+        next if sent
+
+        sent = true
+        manager_stop
+      end
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(handles.size).to eq(2)
+      expect(handles).to all(equal(built.first))
+      expect(previous_run.instance_variable_get(:@stop_hunting)).to be_nil
+      expect(built.first.instance_variable_get(:@stop_hunting)).to be(true)
+    end
+
+    it 'runs the real #main after a stop sent while #initialize reads settings: no rope check or restock, the stop line, the first hunt\'s after scripts, then the safe room' do
+      events = []
+      $test_settings = OpenStruct.new(hometown: 'Crossing', cyclic_no_release: [], sell_loot_skip_bank: false, safe_room: 851,
+                                      hunting_info: [{ :zone => 'rats', 'during' => ['tendme'], 'after' => ['wrapup x'] }])
+      allow(HuntingBuddy).to receive(:new).and_wrap_original do |original|
+        original.call.tap do |buddy|
+          built << buddy
+          allow(buddy).to receive(:check_bundling_rope) { events << [:bundling_rope] }
+          allow(buddy).to receive(:find_hunting_room?) { events << [:find_room] && true }
+          allow(buddy).to receive(:hunt) { events << [:hunt] }
+        end
+      end
+      allow(DRC).to receive(:wait_for_script_to_complete) { |name, args = []| events << [:run, name, args] }
+      allow(DRC).to receive(:message) { |message| events << [:message, message] }
+      allow(DRCT).to receive(:walk_to) { |room| events << [:walk_to, room] }
+      allow(EquipmentManager).to receive(:new).and_return(double(wear_equipment_set?: true))
+      sent = false
+      on_each_settings_read do
+        next if sent
+
+        sent = true
+        manager_stop
+      end
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(events).to eq([
+                             [:message, '***STATUS*** Stopping all hunting because manual intervention'],
+                             [:message, '***STATUS*** STOP tendme'],
+                             [:message, '***STATUS*** EXECUTE wrapup x'],
+                             [:run, 'wrapup', ['x']],
+                             [:message, '***STATUS*** Returning to safe room: 851'],
+                             [:walk_to, 851]
+                           ])
+    end
+
+    # The plugins load inside #initialize now, so only the line order there
+    # keeps them ahead of the settings reads and of after_initialize: a plugin
+    # loaded after the hook would miss it for the whole run (a relocating plugin
+    # sets its bus up there). The real load_plugins reads a plugin file from a
+    # tmpdir, as it would from scripts/custom.
+    it 'loads the plugins before it reads settings, so a plugin file gets after_initialize with this run' do
+      dir = Dir.mktmpdir('hunting-buddy-plugins')
+      File.write(File.join(dir, 'hunting-buddy-plugin-x.rb'), <<~PLUGIN)
+        plugin = Object.new
+        plugin.define_singleton_method(:after_initialize) { |buddy| $hb_entry_events << [:after_initialize, buddy] }
+        HuntingBuddy.register_plugin(plugin)
+        $hb_entry_events << [:plugin_loaded]
+      PLUGIN
+      $hb_entry_events = []
+      allow(HuntingBuddy).to(receive(:load_plugins).and_wrap_original { |original, *| original.call(dir) })
+      on_each_settings_read { $hb_entry_events << [:settings_read] }
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(built.size).to eq(1)
+      expect($hb_entry_events).to eq([[:plugin_loaded], [:settings_read], [:settings_read], [:after_initialize, built.first]])
+    ensure
+      FileUtils.remove_entry(dir) if dir
+      $hb_entry_events = nil
+    end
+
+    it "gives a stop sent from a plugin's after_initialize hook to this run" do
+      plugin = Object.new
+      plugin.define_singleton_method(:after_initialize) { |_buddy| $HUNTING_BUDDY.stop_hunting }
+      HuntingBuddy.register_plugin(plugin)
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(previous_run.instance_variable_get(:@stop_hunting)).to be_nil
+      expect(built.first.instance_variable_get(:@stop_hunting)).to be(true)
+    end
+
+    it 'hands on_death nil, not the previous run, when the script dies before #initialize starts' do
+      previous_run.instance_variable_set(:@combat_trainer_started, true) # a mark the old run left
+      allow(HuntingBuddy).to receive(:new).and_raise(Interrupt, 'killed before #initialize')
+
+      expect { run_lic_entry('hunting-buddy.lic', 'HuntingBuddy') }.to raise_error(Interrupt)
+      run_before_dying
+
+      expect(on_death_got).to eq([nil])
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'hands on_death this run, not the previous run, when the script dies while its plugins load' do
+      previous_run.instance_variable_set(:@combat_trainer_started, true) # a mark the old run left
+      allow(HuntingBuddy).to receive(:load_plugins).and_raise(Interrupt, 'killed while loading plugins')
+
+      expect { run_lic_entry('hunting-buddy.lic', 'HuntingBuddy') }.to raise_error(Interrupt)
+      run_before_dying
+
+      expect(on_death_got.size).to eq(1)
+      expect(on_death_got.first).to be_a(HuntingBuddy)
+      expect(on_death_got.first).not_to equal(previous_run)
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'keeps this run in $HUNTING_BUDDY while on_death runs, so a stop sent during the cleanup still finds it' do
+      handle_during_on_death = []
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+      allow(HuntingBuddy).to receive(:on_death) { handle_during_on_death << $HUNTING_BUDDY }
+
+      run_before_dying
+
+      expect(handle_during_on_death.size).to eq(1)
+      expect(handle_during_on_death.first).to equal(built.first)
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'leaves the handle alone when another run (started with ;force) published itself while this one was dying' do
+      other_run = HuntingBuddy.allocate
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+      allow(HuntingBuddy).to receive(:on_death) { $HUNTING_BUDDY = other_run }
+
+      run_before_dying
+
+      expect($HUNTING_BUDDY).to equal(other_run)
+    end
+
+    it 'hands on_death this run, partly built, when the script dies inside #initialize, and clears the handle' do
+      on_each_settings_read { raise Interrupt, 'killed while reading settings' }
+
+      expect { run_lic_entry('hunting-buddy.lic', 'HuntingBuddy') }.to raise_error(Interrupt)
+      run_before_dying
+
+      expect(on_death_got.size).to eq(1)
+      expect(on_death_got.first).to be_a(HuntingBuddy)
+      expect(on_death_got.first).not_to equal(previous_run)
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'clears the handle even when on_death raises' do
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+      allow(HuntingBuddy).to receive(:on_death).and_raise(RuntimeError, 'cleanup failed')
+
+      expect { run_before_dying }.to raise_error(RuntimeError, 'cleanup failed')
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'leaves a stop sent after the script has ended with no instance to land on' do
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+      run_before_dying
+      allow(Script).to receive(:running?).and_return(false)
+
+      manager_stop
+
+      expect($HUNTING_BUDDY).to be_nil
+      expect(built.first.instance_variable_get(:@stop_hunting)).to be_nil
     end
   end
 
