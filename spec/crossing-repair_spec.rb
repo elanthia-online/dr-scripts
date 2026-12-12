@@ -755,6 +755,45 @@ RSpec.describe CrossingRepair do
     end
   end
 
+  describe '#should_repair_by_heuristic?' do
+    before do
+      repair.instance_variable_set(:@repair_heuristic_threshold, 2)
+      repair.instance_variable_set(:@repair_heuristic_gear, %w[shield gloves])
+    end
+
+    # Outside Lich an unreadable appraisal crashed (nil[:condition]). Inside Lich the
+    # nil patch (nil[...] is nil, nil + 1 is 1) made it condition 1, the worst, without
+    # a word: that outcome is kept, and now named.
+    it 'names an item it cannot appraise and counts it as the worst condition' do
+      responses['appraise my shield quick'] = 'Appraise what'
+
+      expect(repair.should_repair_by_heuristic?).to be true
+      expect(DRC).to have_received(:message).with('Could not read the condition of your shield from APPRAISE; counting it as battered and practically destroyed.')
+    end
+
+    it 'treats an appraisal that gets no reply the same way' do
+      expect(repair.should_repair_by_heuristic?).to be true
+      expect(DRC).to have_received(:message).with(/Could not read the condition of your shield/)
+    end
+
+    it 'does not repair for an unreadable item with a threshold of 0, and goes on to the next item' do
+      repair.instance_variable_set(:@repair_heuristic_threshold, 0)
+      responses['appraise my shield quick'] = 'I could not find'
+      responses['appraise my gloves quick'] = 'You think the gloves are worth about 50 kronars and is badly damaged'
+
+      expect(repair.should_repair_by_heuristic?).to be false
+      expect(DRC).to have_received(:bput).with('appraise my gloves quick', any_args)
+    end
+
+    it 'says nothing about an item it can read' do
+      responses['appraise my shield quick'] = 'You think the shield is worth about 50 kronars and is in good condition'
+      responses['appraise my gloves quick'] = 'You think the gloves are worth about 50 kronars and is in pristine condition'
+
+      expect(repair.should_repair_by_heuristic?).to be false
+      expect(DRC).not_to have_received(:message)
+    end
+  end
+
   describe '#turn_in_ticket' do
     before do
       allow(repair).to receive(:fput)
@@ -961,6 +1000,176 @@ RSpec.describe 'CrossingRepair settings files named on the command line' do
       CrossingRepair.new
 
       expect($settings_called_with).to eq(['hunt'])
+    end
+  end
+end
+
+# force_repair_town and fang_cove_override_town pick the repair town, as the
+# town argument does. A value that is not a town, or names a town with no
+# repairer, was always dropped without a word and the run repaired in the
+# hometown. It still does (default use is unchanged), but now says so, on runs
+# that repair.
+RSpec.describe 'CrossingRepair town settings' do
+  let(:script_dir) { Dir.mktmpdir('crossing-repair-towns') }
+  let(:handled) { [] }
+
+  # The towns DRC.get_town_name knows here; Hara'jaal is a base-town.yaml key
+  # it does not know (lich-5's $HOMETOWN_REGEX_MAP has no Hara'jaal).
+  let(:town_names) { { 'crossing' => 'Crossing', 'cross' => 'Crossing', 'shard' => 'Shard', 'throne city' => 'Throne City' } }
+
+  around do |example|
+    saved = $HOMETOWN_REGEX
+    $HOMETOWN_REGEX = /^(crossing|cross|shard)$/i
+    example.run
+  ensure
+    $HOMETOWN_REGEX = saved
+  end
+
+  before do
+    reset_data
+    $parse_args_model = true
+    stub_const('SCRIPT_DIR', script_dir)
+    FileUtils.mkdir_p(File.join(script_dir, 'profiles'))
+    allow(DRC).to receive(:message)
+    allow(DRC).to receive(:get_town_name) { |text| town_names[text.to_s.downcase] }
+    allow_any_instance_of(CrossingRepair).to receive(:start_script)
+    allow_any_instance_of(CrossingRepair).to receive(:repair_handler) { |_repair, town, settings| handled << [town, settings.hometown] }
+    allow(EquipmentManager).to receive(:new).and_return(double('EquipmentManager', wear_equipment_set?: true, empty_hands: true))
+    $test_data = OpenStruct.new(town: {
+      'Crossing'    => { 'metal_repair' => { 'id' => 19_093, 'name' => 'Catrox' } },
+      'Shard'       => { 'metal_repair' => { 'id' => 19_270, 'name' => 'Ylono' } },
+      "Hara'jaal"   => { 'metal_repair' => { 'id' => 15_313, 'name' => 'Ushei' } },
+      'Chyolvea'    => {},
+      'Throne City' => {}
+    })
+    UserVars.repair_timer_snap = Time.now - (4 * 3600)
+  end
+
+  after { FileUtils.rm_rf(script_dir) }
+
+  def run_with(arguments, **town_settings)
+    settings = OpenStruct.new(hometown: 'Shard', repair_timer: 600, sell_loot_money_on_hand: '3 silver', instrument: 'zills', **town_settings)
+    allow_any_instance_of(CrossingRepair).to receive(:get_settings).and_return(settings)
+    $script_vars = ArgParserModel.script_vars(arguments)
+    CrossingRepair.new
+  end
+
+  it 'repairs in the hometown, as before, and says so, when force_repair_town is not a town' do
+    run_with('', force_repair_town: 'Crosing')
+
+    expect(handled).to eq([[nil, 'Shard']])
+    expect(DRC).to have_received(:message).with('force_repair_town Crosing is not a town; repairing in your hometown instead, as before.')
+    expect(DRC).to have_received(:message).with("To repair elsewhere, set it to a town's full name: https://elanthipedia.play.net/Category:Cities")
+  end
+
+  it 'repairs in the hometown, as before, and says so, when fang_cove_override_town is not a town' do
+    run_with('', fang_cove_override_town: 'Crosing')
+
+    expect(handled).to eq([[nil, 'Shard']])
+    expect(DRC).to have_received(:message).with('fang_cove_override_town Crosing is not a town; repairing in your hometown instead, as before.')
+  end
+
+  it 'repairs in the hometown, as before, and says so, when the setting names a town with no repairer (Chyolvea)' do
+    run_with('', fang_cove_override_town: 'Chyolvea')
+
+    expect(handled).to eq([[nil, 'Shard']])
+    expect(DRC).to have_received(:message).with('fang_cove_override_town Chyolvea names Chyolvea, which has no repairer in base-town.yaml; repairing in your hometown instead, as before.')
+  end
+
+  # Throne City is a town DRC.get_town_name knows, with no repairer. The
+  # setting was always used, and repair_prep stopped the run ("No repairers
+  # found"); it still is, so that stop (now before any bank trip) stays.
+  it 'uses a town DRC.get_town_name knows even when it has no repairer, as before' do
+    run_with('', force_repair_town: 'Throne City')
+
+    expect(handled).to eq([['Throne City', 'Throne City']])
+    expect(DRC).not_to have_received(:message).with(/hometown instead/)
+  end
+
+  it 'says nothing about a bad town setting on a run the timer skips' do
+    UserVars.repair_timer_snap = Time.now
+
+    expect { run_with('', force_repair_town: 'Crosing') }.to raise_error(SystemExit)
+    expect(handled).to be_empty
+    expect(DRC).not_to have_received(:message).with(/is not a town/)
+  end
+
+  it 'repairs in the town a short force_repair_town names' do
+    run_with('', force_repair_town: 'cross')
+    expect(handled).to eq([%w[Crossing Crossing]])
+  end
+
+  it "takes a base-town.yaml town that DRC.get_town_name does not know yet (Hara'jaal)" do
+    run_with('', force_repair_town: "Hara'jaal")
+    expect(handled).to eq([["Hara'jaal", "Hara'jaal"]])
+    expect(DRC).not_to have_received(:message).with(/hometown instead/)
+  end
+
+  it 'takes such a town whatever the case it is written in' do
+    run_with('', force_repair_town: "hara'jaal")
+    expect(handled).to eq([["Hara'jaal", "Hara'jaal"]])
+  end
+
+  it 'goes to the town argument whatever the town setting says' do
+    run_with('shard', force_repair_town: 'Crosing')
+    expect(handled).to eq([%w[Shard Shard]])
+  end
+
+  it 'reads force_repair_town ahead of fang_cove_override_town, as before' do
+    run_with('', force_repair_town: 'Crossing', fang_cove_override_town: 'Crosing')
+    expect(handled).to eq([%w[Crossing Crossing]])
+  end
+
+  it 'repairs in the hometown when no town setting is given, or it is blank' do
+    run_with('', force_repair_town: '  ')
+    expect(handled).to eq([[nil, 'Shard']])
+    expect(DRC).not_to have_received(:message).with(/Could not identify/)
+  end
+
+  # parse_args matched /force/i and /debug/i anywhere in a word, so a settings
+  # file with either in its name forced the run (or turned on debug) and was
+  # never read.
+  describe 'force and debug as whole words only' do
+    before do
+      %w[workforce nodebug].each { |word| File.write(File.join(script_dir, 'profiles', "Testchar-#{word}.yaml"), "repair_timer: 99999\n") }
+      allow_any_instance_of(CrossingRepair).to receive(:get_settings) do |_repair, files|
+        $settings_called_with = files
+        OpenStruct.new(hometown: 'Crossing', repair_timer: 99_999, sell_loot_money_on_hand: '3 silver', instrument: 'zills')
+      end
+      UserVars.repair_timer_snap = Time.now # the timer has not run out: only force would repair
+      $debug_mode_crossing_repair = nil
+    end
+
+    after { $debug_mode_crossing_repair = nil }
+
+    it "reads 'workforce' as a settings file, and does not force the run" do
+      $script_vars = ArgParserModel.script_vars('Crossing workforce')
+
+      expect { CrossingRepair.new }.to raise_error(SystemExit)
+      expect($settings_called_with).to eq(['workforce'])
+      expect(handled).to be_empty
+    end
+
+    it "reads 'nodebug' as a settings file, and does not turn on debug" do
+      $script_vars = ArgParserModel.script_vars('Crossing nodebug')
+
+      expect { CrossingRepair.new }.to raise_error(SystemExit)
+      expect($settings_called_with).to eq(['nodebug'])
+      expect($debug_mode_crossing_repair).to be_falsey
+    end
+
+    it 'forces the run with force_repair, as the unanchored pattern did' do
+      $script_vars = ArgParserModel.script_vars('Crossing force_repair')
+
+      CrossingRepair.new
+      expect(handled).not_to be_empty
+    end
+
+    it 'still forces the run with force' do
+      $script_vars = ArgParserModel.script_vars('Crossing force')
+
+      CrossingRepair.new
+      expect(handled).to eq([%w[Crossing Crossing]])
     end
   end
 end

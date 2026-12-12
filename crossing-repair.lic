@@ -55,12 +55,17 @@ class CrossingRepair
     "You can't hand this weapon to another person!"
   ].freeze
 
+  # Settings that name the town to repair in, in the order they are read.
+  TOWN_SETTINGS = %w[force_repair_town fang_cove_override_town].freeze
+
   def initialize
     arg_definitions = [
       [
         { name: 'town', regex: $HOMETOWN_REGEX, optional: true, description: 'Town to repair in' },
-        { name: 'force', regex: /force/i, optional: true, description: 'Force repair gear, ignoring any wait timers' },
-        { name: 'debug', regex: /debug/i, optional: true, description: 'Enable debug mode' }
+        # Whole words only, so a settings file such as <Character>-workforce.yaml is still read.
+        # force_repair is repair.lic's spelling of the same word; the unanchored /force/i took it too.
+        { name: 'force', regex: /^force(_repair)?$/i, optional: true, description: 'Force repair gear, ignoring any wait timers' },
+        { name: 'debug', regex: /^debug$/i, optional: true, description: 'Enable debug mode' }
       ]
     ]
 
@@ -81,7 +86,10 @@ class CrossingRepair
     end
 
     settings = get_settings(args.flex)
-    town = DRC.get_town_name(args.town || settings.force_repair_town || settings.fang_cove_override_town)
+    # The town argument wins; else the first town setting given (force_repair_town, then
+    # fang_cove_override_town); else the hometown.
+    town_setting = TOWN_SETTINGS.find { |name| !settings[name].to_s.strip.empty? } unless args.town
+    town = args.town ? DRC.get_town_name(args.town) : town_setting && town_from_setting(town_setting, settings[town_setting])
 
     # If town argument is not recognized, choosing to exit the script with error
     # instead of continue with the character's hometown because if the player
@@ -115,6 +123,8 @@ class CrossingRepair
       DRC.message("Skipping repair") if $debug_mode_crossing_repair
       exit
     end
+    # Said only on a run that repairs, so a timer-skipped run after every hunt stays quiet.
+    @town_setting_problem&.each { |line| DRC.message(line) }
 
     # Set up equipment manager. Wear our standard equipment set. Empty our hands.
     @equipment_manager = EquipmentManager.new
@@ -524,6 +534,57 @@ class CrossingRepair
     end
   end
 
+  # The base-town.yaml name of the town a setting names: whatever DRC.get_town_name
+  # recognises ("cross", "theren"), or else a base-town.yaml town by its name,
+  # ignoring case (Hara'jaal, Chyolvea, Knife Clan: towns lich-5's town list does
+  # not have yet).
+  #
+  # @param value [String] the setting's value
+  # @return [String, nil] nil when the value names no town
+  def known_town(value)
+    text = value.to_s.strip
+    DRC.get_town_name(text) || get_data('town').to_h.keys.map(&:to_s).find { |name| name.casecmp?(text) }
+  end
+
+  # The repair town a town setting names, or nil when it names no town, or a
+  # town only base-town.yaml knows that has no repairer. Such a setting was
+  # always ignored without a word and the run repaired in the hometown; it
+  # still is, but the run now says so (@town_setting_problem, printed once the
+  # run is going to repair). A town DRC.get_town_name knows is used even with
+  # no repairer, as before, and the run stops at repair_prep's message.
+  #
+  # @param name [String] the setting, e.g. 'force_repair_town'
+  # @param value [String] its value
+  # @return [String, nil]
+  def town_from_setting(name, value)
+    town = known_town(value)
+    problem =
+      if town.nil?
+        "#{name} #{value} is not a town"
+      elsif !DRC.get_town_name(value.to_s.strip) && !repairer_in?(town)
+        # A town only base-town.yaml knows (Chyolvea, Knife Clan) was never
+        # recognised, so the run repaired in the hometown; it still does. A
+        # town DRC.get_town_name knows but with no repairer (Throne City) was
+        # used, and the run stopped at "No repairers found"; it still does
+        # (repair_prep), now before any bank trip.
+        "#{name} #{value} names #{town}, which has no repairer in base-town.yaml"
+      end
+    return town unless problem
+
+    @town_setting_problem = [
+      "#{problem}; repairing in your hometown instead, as before.",
+      "To repair elsewhere, set it to a town's full name: https://elanthipedia.play.net/Category:Cities"
+    ]
+    nil
+  end
+
+  # @param town [String] a base-town.yaml town name
+  # @return [Boolean] whether base-town.yaml lists a repairer there
+  def repairer_in?(town)
+    data = get_data('town')[town]
+    !!(data && (data['repairers'] || data['metal_repair'] || data['leather_repair']))
+  end
+
   # Determines if you should go repair your gear,
   # taking into consideration wait timers between visits
   # and any heuristics to check for gear damage.
@@ -599,9 +660,12 @@ class CrossingRepair
                         "Roundtime")
       waitrt?
       # Do regex then grab matches for condition details.
-      result =~ conditions_regex
-      condition_match = Regexp.last_match[:condition]
-      condition_value = conditions.index(condition_match) + 1
+      condition_match = result[conditions_regex, :condition]
+      # Not found, in a container, busy, or no reply. Counted as the worst condition, as it
+      # always was in Lich (its nil patch turned the missing match into condition 1), but
+      # now with a message, and without crashing outside Lich.
+      DRC.message("Could not read the condition of your #{item} from APPRAISE; counting it as #{conditions.first}.") unless condition_match
+      condition_value = condition_match ? conditions.index(condition_match) + 1 : 1
       should_repair = condition_value <= @repair_heuristic_threshold
       if $debug_mode_crossing_repair
         DRC.message("item: #{item}")
