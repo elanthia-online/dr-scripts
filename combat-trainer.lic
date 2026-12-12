@@ -1574,6 +1574,10 @@ class SafetyProcess
   # The dodge verbs the game offers in "You believe you could <verb> out of the way of the <thing>".
   ACTIVE_MITIGATION_ACTIONS = %w[dip jump duck lean dive].freeze
 
+  # Method#parameters kinds that take a positional argument: a stop_hunting with one of
+  # them can be given the stop's cause (#stop_hunting_takes_cause?).
+  POSITIONAL_PARAMETER_KINDS = %i[req opt rest].freeze
+
   def initialize(settings, equipment_manager)
     echo('New SafetyProcess') if $debug_mode_ct
     # These game lines follow a creature's name or other game text, so they are matched
@@ -1643,18 +1647,18 @@ class SafetyProcess
       if should_vanish?
         vanish_and_stop(game_state)
       elsif concentration_too_low?
-        stop_hunt("Concentration below #{@safety_concentration_minimum}. Stopping hunt.")
+        stop_hunt("Concentration below #{@safety_concentration_minimum}. Stopping hunt.", reason: :ct_concentration)
       # safety_exit_on_bleeding additionally exits when stunned at low health. That is a
       # stun escape, not a bleed, so it stays separate from the shared bleed handling below.
       elsif stunned_at_low_health?
-        stop_hunt("Stunned with low health. Stopping hunt.", emergency: true)
+        stop_hunt("Stunned with low health. Stopping hunt.", reason: :ct_stunned, emergency: true)
       # Shared bleed handling for BOTH stop_hunting_if_bleeding and safety_exit_on_bleeding.
       # The bug: stop_hunting_if_bleeding was gated behind an unreliable tend-failure counter
       # and effectively never stopped the hunt. A heal-over-time spell tends the bleed for us
       # (see bleeding_stop_reason), so bleeding alone stops the hunt only when no such spell is
       # active or vitality has fallen below the floor it can no longer keep up with.
-      elsif (reason = bleeding_stop_reason)
-        stop_hunt(reason, emergency: true)
+      elsif (bleed_message = bleeding_stop_reason)
+        stop_hunt(bleed_message, reason: :bleeding, emergency: true)
       # No stop warranted: if no heal-over-time is tending the bleed, tend it via ;tendme.
       elsif tend_bleeders?
         echo('Checking for tendable bleeders...') if $debug_mode_ct
@@ -1700,18 +1704,60 @@ class SafetyProcess
 
   # --- bail-out decision and actions (see #execute) ---
 
-  # Stops both the parent hunt loop (if any) and combat-trainer itself.
+  # Stops both the parent hunt loop (if any) and combat-trainer itself, naming why to
+  # both: hunting-buddy gets it as its stop_hunting cause (#tell_hunting_buddy), and
+  # combat-trainer keeps it in CombatTrainer#last_stop_reason. They used to get a bare
+  # stop_hunting, which hunting-buddy reported as manual intervention.
   #
-  # @param message [String, nil] the reason to echo; nil when the caller has already
+  # @param message [String, nil] the text to echo; nil when the caller has already
   #   echoed (the multi-line Vanish path).
+  # @param reason [Symbol] why it stops: :ct_vanish (a Thief stopping to escape with
+  #   Khri Vanish, whether or not the Vanish went through), :ct_stunned (stunned at
+  #   low health), :ct_concentration (concentration below
+  #   safety_concentration_minimum) or :bleeding (a bleed stop). Each ends every
+  #   remaining hunt.
   # @param emergency [Boolean] true for an escape stop (Vanish, stunned at low health,
   #   bleeding): combat-trainer sends no further attack and skips the last kill (see
   #   CombatTrainer#stop). False for a halt (low concentration), which keeps the last kill.
   # @return [void]
-  def stop_hunt(message = nil, emergency: false)
+  def stop_hunt(message = nil, reason:, emergency: false)
     echo(message) if message
-    $HUNTING_BUDDY&.stop_hunting
-    $COMBAT_TRAINER.stop(emergency: emergency)
+    tell_hunting_buddy(reason)
+    $COMBAT_TRAINER.stop(emergency: emergency, reason: reason)
+  end
+
+  # Tells hunting-buddy, when it is running, to end the hunt and every one after it,
+  # with the stop's cause when its stop_hunting takes one (#stop_hunting_takes_cause?).
+  # An older hunting-buddy (a partial ;repository update, a copy in custom/) has a
+  # stop_hunting that takes no argument; a cause would raise ArgumentError, so it gets
+  # a bare call, which it reports as manual intervention. Never raises: an error from
+  # hunting-buddy is echoed, so #stop_hunt still stops combat-trainer.
+  #
+  # @param reason [Symbol] the stop's cause (see #stop_hunt).
+  # @return [void]
+  def tell_hunting_buddy(reason)
+    buddy = $HUNTING_BUDDY
+    return unless buddy
+
+    if stop_hunting_takes_cause?(buddy)
+      buddy.stop_hunting(reason)
+    else
+      buddy.stop_hunting
+    end
+  rescue StandardError => e
+    echo("hunting-buddy's stop_hunting raised #{e.class}: #{e.message}; stopping combat-trainer anyway")
+  end
+
+  # Whether hunting-buddy's stop_hunting takes a positional argument (required,
+  # optional or a splat), so it can be given a cause. Reads the parameters, not
+  # Method#arity: a stop_hunting with only keywords has arity -1 too, yet would
+  # reject a positional cause.
+  #
+  # @param buddy [Object] the +$HUNTING_BUDDY+ handle.
+  # @return [Boolean]
+  # @raise [NameError] when buddy has no stop_hunting (#tell_hunting_buddy rescues it).
+  def stop_hunting_takes_cause?(buddy)
+    buddy.method(:stop_hunting).parameters.any? { |kind, _name| POSITIONAL_PARAMETER_KINDS.include?(kind) }
   end
 
   # The escape stops of #execute's bail-out chain (Vanish, stunned at low health,
@@ -1726,9 +1772,9 @@ class SafetyProcess
     if should_vanish?
       vanish_and_stop(game_state)
     elsif stunned_at_low_health?
-      stop_hunt("Stunned with low health. Stopping hunt.", emergency: true)
-    elsif (reason = bleeding_stop_reason)
-      stop_hunt(reason, emergency: true)
+      stop_hunt("Stunned with low health. Stopping hunt.", reason: :ct_stunned, emergency: true)
+    elsif (bleed_message = bleeding_stop_reason)
+      stop_hunt(bleed_message, reason: :bleeding, emergency: true)
     end
   end
 
@@ -1757,7 +1803,7 @@ class SafetyProcess
     echo("Bleeding. Activating Vanish and stopping hunt.") if bleeding?
     echo("Health below #{@safety_escape_health_threshold}. Activating Vanish and stopping hunt.") if DRStats.health < @safety_escape_health_threshold
     game_state.note_vanish_escape if DRCA.activate_khri?(false, "Vanish")
-    stop_hunt(emergency: true)
+    stop_hunt(reason: :ct_vanish, emergency: true)
   end
 
   # safety_exit_when_stunned (or the deprecated safety_exit_on_bleeding) stops the hunt when
@@ -5362,12 +5408,29 @@ class CombatTrainer
   #   sent from elsewhere, it starts at the end of the current tick. Sent during the
   #   'kill' step, it ends that step the same way. It holds for the rest of the run: a
   #   later bare stop does not bring the kill back.
+  # @param reason [Symbol, nil] why it stops, kept in #last_stop_reason. SafetyProcess
+  #   names its stops; nil (a bare stop) names nothing and leaves #last_stop_reason as
+  #   it was. The first reason given is kept, as hunting-buddy keeps the first cause
+  #   its stop_hunting is given.
   # @return [true]
-  def stop(emergency: false)
+  def stop(emergency: false, reason: nil)
     echo 'Received stop signal' if $debug_mode_ct
+    @last_stop_reason ||= reason
     @emergency_stop = true if emergency
     @stop = true
   end
+
+  # Why this run was stopped, for scripts that read +$COMBAT_TRAINER+ (it still holds
+  # this run's instance after the script ends, until the next run starts): the reason
+  # of the first #stop that gave one. SafetyProcess gives :ct_vanish (a Thief stopping
+  # to escape with Khri Vanish, whether or not the Vanish went through), :ct_stunned
+  # (stunned at low health), :ct_concentration (concentration below
+  # safety_concentration_minimum) or :bleeding (a bleed stop), the same cause it
+  # passes to hunting-buddy's stop_hunting.
+  #
+  # @return [Symbol, nil] nil until a stop gives a reason; a bare stop (hunting-buddy,
+  #   ulfhara, a fleet manager) gives none.
+  attr_reader :last_stop_reason
 
   # Whether the character is still unseen after a safety stop's Khri Vanish (see
   # GameState#hidden_after_vanish?). The before_dying block reads it to leave

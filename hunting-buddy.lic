@@ -126,7 +126,15 @@ class HuntingBuddy
   #   hunt start could not be stopped; every remaining hunt ends too); nil
   #   when a plugin's hunt_tick returned :break. A hunt ended by
   #   #stop_hunting reports the cause it was called with (:manual_stop when
-  #   called with none), so it can be any Symbol a caller passes. A later
+  #   called with none), so it can be any Symbol a caller passes;
+  #   combat-trainer's safety stops pass :ct_vanish, :ct_stunned,
+  #   :ct_concentration or :bleeding. Both bleed stops end every remaining
+  #   hunt, and the same profile key (stop_hunting_if_bleeding) turns on
+  #   both, but they wind down differently: a combat-trainer :bleeding stop
+  #   comes in through #stop_hunting, so #main ends hunting by the stop path
+  #   (#end_all_hunting_if_stopped, checked first) without #stop_for_bleeding's
+  #   retreat or its tendme stop, even when hunting-buddy's own bleed check
+  #   also set stopped_for_bleeding. A later
   #   stop_hunting does not change that cause; hunting-buddy's own stops
   #   (too injured, combat-trainer stuck or refused) still name themselves.
   attr_accessor :hunt_stop_reason
@@ -150,12 +158,17 @@ class HuntingBuddy
   # hunt, by the cause #hunt, the room search or a #stop_hunting caller left
   # in @stop_hunting_cause. :manual_stop (a stop_hunting with no cause) reads
   # as manual intervention; any other cause names itself
-  # (#stop_all_hunting_why).
+  # (#stop_all_hunting_why). The ct_ causes and :bleeding are the ones
+  # combat-trainer's SafetyProcess passes.
   STOP_ALL_HUNTING_WHY = {
     too_injured: 'you are too injured to hunt',
     combat_trainer_stopped: 'combat-trainer is not running',
     combat_trainer_stuck: 'combat-trainer could not be stopped',
-    combat_trainer_refused: 'Lich refused to start combat-trainer'
+    combat_trainer_refused: 'Lich refused to start combat-trainer',
+    ct_vanish: 'combat-trainer stopped to escape with Khri Vanish',
+    ct_stunned: 'combat-trainer stopped for a stun at low health',
+    ct_concentration: 'combat-trainer stopped for low concentration',
+    bleeding: 'you are bleeding'
   }.freeze
 
   # What hunting-buddy says when a next_hunt called while a hunt was being

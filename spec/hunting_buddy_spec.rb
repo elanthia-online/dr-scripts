@@ -2138,16 +2138,16 @@ RSpec.describe HuntingBuddy do
       end
 
       it 'names a cause it has no text for in the status line rather than calling it manual intervention' do
-        stop_on_tick(1) { |b| b.stop_hunting(:ct_vanish) }
+        stop_on_tick(1) { |b| b.stop_hunting(:task_done) }
 
         buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
-        expect(buddy.hunt_stop_reason).to eq(:ct_vanish)
-        expect(messages).to include('***STATUS*** Stopping because stop_hunting was called with :ct_vanish')
+        expect(buddy.hunt_stop_reason).to eq(:task_done)
+        expect(messages).to include('***STATUS*** Stopping because stop_hunting was called with :task_done')
       end
 
-      # Every existing caller (combat-trainer's SafetyProcess, coordinator)
-      # calls it with no argument.
+      # coordinator calls it with no argument (combat-trainer's SafetyProcess
+      # now passes a cause).
       {
         'no argument'             => [[], :manual_stop],
         'nil'                     => [[nil], :manual_stop],
@@ -3966,6 +3966,27 @@ RSpec.describe HuntingBuddy do
       expect(events.count([:run, 'prep', []])).to eq(1)
     end
 
+    # combat-trainer's :bleeding stop comes in through stop_hunting; with
+    # hunting-buddy's own bleed check on (the same stop_hunting_if_bleeding
+    # key) stopped_for_bleeding is set too. The stop path is checked first,
+    # so stop_for_bleeding's retreat and tendme stop do not run.
+    it 'ends all hunting by the stop path, without the bleed retreat or tendme stop, after a :bleeding stop_hunting that also left stopped_for_bleeding' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting(:bleeding)
+        buddy.stopped_for_bleeding = true
+      end
+      running << 'tendme'
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).not_to include([:hunt, ['b']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because you are bleeding'])
+      expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because bleeding'])
+      expect(events).not_to include([:retreat])
+      expect(without_messages.last).to eq([:run, 'second-after', []])
+    end
+
     # #hunt ends all hunting with stop_hunting's flag and the
     # :combat_trainer_stopped cause when the combat-trainer script is gone
     # (see '#hunt waits for combat-trainer'); main then ends every remaining
@@ -4318,7 +4339,7 @@ RSpec.describe HuntingBuddy do
 
       run_main(hunt_info(zone: ['ship']))
 
-      expect(events).to include([:message, '***STATUS*** Stopping because stop_hunting was called with :ct_stunned'])
+      expect(events).to include([:message, '***STATUS*** Stopping because combat-trainer stopped for a stun at low health'])
       expect(events.flatten.grep(/manual intervention/)).to be_empty
     end
 
