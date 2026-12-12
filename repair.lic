@@ -13,6 +13,24 @@
 =end
 
 class Repair
+  # This script's own flag for a Proper Forging Tool Care repair. workorders
+  # and mining-buddy use 'proper-repair' for theirs, so sharing it would let
+  # one script's run clear or delete the other's.
+  PROPER_REPAIR_FLAG = 'repair-proper-repair'
+
+  # The game line of a Proper Forging Tool Care repair, anchored to the start
+  # of the line (after any XML tags) as workorders.lic anchors it, so speech
+  # that quotes it does not count.
+  PROPER_REPAIR_PATTERN = /^(?:<[^>]+>)*Your excellent training in the ways of tool repair/
+
+  # Seconds an item repaired with Proper Forging Tool Care is left off the
+  # list (just under two hours, as DRCC.repair_own_tools keeps it).
+  IMMUNE_SECONDS = 7000
+
+  # Most wire-brush-and-oil passes self_repair makes on one item before it
+  # gives up on it.
+  SELF_REPAIR_MAX_PASSES = 20
+
   def initialize
     UserVars.repair_timer_snap ||= Time.now
     arg_definitions = [
@@ -29,7 +47,7 @@ class Repair
 
     args = parse_args(arg_definitions, true)
     reset_town(true) if args.reset_town
-    Flags.add('proper-repair', 'Your excellent training in the ways of tool repair')
+    Flags.add(PROPER_REPAIR_FLAG, PROPER_REPAIR_PATTERN)
 
     @settings       = get_settings
     @bag            = @settings.crafting_container
@@ -204,52 +222,91 @@ class Repair
     end
   end
 
+  # Repairs one item with a wire brush and oil until the game says it is not
+  # damaged enough, giving up on it (with a message) when a reply is not one
+  # it knows or after SELF_REPAIR_MAX_PASSES passes. Stops the script if the
+  # character is engaged.
+  # @param gear_item [String] the item's name
+  # @return [void]
   def self_repair(gear_item)
-    repeat = true # do we toggle this?
-    while repeat
-      ['wire brush', 'oil'].each do |tool|
-        DRCI.get_item(tool, @bag)
-        command = tool == 'wire brush' ? "rub my #{gear_item} with my wire brush" : "pour my oil on my #{gear_item}"
-        case DRC.bput(command, 'Roundtime', 'not damaged enough',
-                      'You cannot do that while engaged!',
-                      'cannot figure out how', 'Pour what')
-        when 'Roundtime'
-          DRCI.put_away_item?(tool, @bag)
-        when 'not damaged enough'
-          DRCI.put_away_item?(tool, @bag)
-          repeat = false
-          break
-        when 'Pour what'
-          DRCC.check_consumables('oil', info['finisher-room'], info['finisher-number'], @bag, @bag_items, nil)
-          DRCI.get_item(tool, @bag)
-          DRC.bput("pour my oil on my #{gear_item}", 'Roundtime')
-          DRCI.put_away_item?(tool, @bag)
-        when 'You cannot do that while engaged!'
-          DRC.message("Cannot repair in combat")
-          smart_stow_gear(gear_item)
-          DRCI.put_away_item?(tool, @bag)
-          exit
-        when 'cannot figure out how'
-          DRC.message("Something has gone wrong, moving to next item")
-          DRCI.put_away_item?(tool, @bag)
-          repeat = false
-          break
-        end
-      end
+    passes = 0
+    while self_repair_pass(gear_item) == :again
+      passes += 1
+      next if passes < SELF_REPAIR_MAX_PASSES
+
+      DRC.message("#{gear_item} is still not repaired after #{SELF_REPAIR_MAX_PASSES} passes. Moving to the next item.")
+      break
     end
     set_immune(gear_item)
     smart_stow_gear(gear_item)
   end
 
-  def is_immune?(gear_item)
-    UserVars.immune_list[gear_item] >= Time.now
+  # One wire brush rub and one oil pour on the item.
+  # @param gear_item [String] the item's name
+  # @return [Symbol] :again to make another pass, :done to stop on this item
+  def self_repair_pass(gear_item)
+    ['wire brush', 'oil'].each do |tool|
+      DRCI.get_item(tool, @bag)
+      command = tool == 'wire brush' ? "rub my #{gear_item} with my wire brush" : "pour my oil on my #{gear_item}"
+      case DRC.bput(command, 'Roundtime', 'not damaged enough',
+                    'You cannot do that while engaged!',
+                    'cannot figure out how', 'Pour what')
+      when 'Roundtime'
+        DRCI.put_away_item?(tool, @bag)
+      when 'not damaged enough'
+        DRCI.put_away_item?(tool, @bag)
+        return :done
+      when 'Pour what'
+        DRCC.check_consumables('oil', @craft_data['finisher-room'], @craft_data['finisher-number'], @bag, @bag_items, nil)
+        DRCI.get_item(tool, @bag)
+        DRC.bput("pour my oil on my #{gear_item}", 'Roundtime')
+        DRCI.put_away_item?(tool, @bag)
+      when 'You cannot do that while engaged!'
+        DRC.message("Cannot repair in combat")
+        smart_stow_gear(gear_item)
+        DRCI.put_away_item?(tool, @bag)
+        exit
+      when 'cannot figure out how'
+        DRC.message("Something has gone wrong, moving to next item")
+        DRCI.put_away_item?(tool, @bag)
+        return :done
+      else
+        # DRC.bput returns '' when no pattern matched before it timed out.
+        DRC.message("No reply to: #{command}. Moving to the next item.")
+        DRCI.put_away_item?(tool, @bag)
+        return :done
+      end
+    end
+    :again
   end
 
-  def set_immune(gear_item)
-    return unless Flags['proper-repair']
+  # Whether the item was repaired with Proper Forging Tool Care less than
+  # IMMUNE_SECONDS ago.
+  # @param gear_item [String] the item's name
+  # @return [Boolean]
+  def is_immune?(gear_item)
+    immune_list.key?(gear_item)
+  end
 
-    Flags.reset('proper-repair')
-    UserVars.immune_list.store(gear_item, Time.now + 7000)
+  # Records the item as immune when this run's Proper Forging Tool Care flag
+  # fired, and clears the flag.
+  # @param gear_item [String] the item's name
+  # @return [void]
+  def set_immune(gear_item)
+    return unless Flags[PROPER_REPAIR_FLAG]
+
+    Flags.reset(PROPER_REPAIR_FLAG)
+    immune_list.store(gear_item, Time.now + IMMUNE_SECONDS)
+  end
+
+  # UserVars.immune_list (item name => Time its immunity ends), created when
+  # missing and with expired entries removed. DRCC.repair_own_tools keeps the
+  # same list.
+  # @return [Hash{String => Time}]
+  def immune_list
+    UserVars.immune_list ||= {}
+    now = Time.now
+    UserVars.immune_list.delete_if { |_item, expires| !(expires.is_a?(Time) && expires > now) }
   end
 
   def fang_closed?
@@ -318,7 +375,7 @@ class Repair
 end
 
 before_dying do
-  Flags.delete('proper-repair')
+  Flags.delete(Repair::PROPER_REPAIR_FLAG)
 end
 
 Repair.new
