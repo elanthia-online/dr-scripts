@@ -5638,6 +5638,15 @@ class GameState
   $non_dance_skills = $ranged_skills + ['Brawling', 'Offhand Weapon']
   $tactics_actions = ['bob', 'weave', 'circle']
 
+  # The three defensive skills a stances: list may name, in the order the missing ones are
+  # added to a list (and the order a list with no valid entry falls back to).
+  STANCE_SKILLS = ['Evasion', 'Shield Usage', 'Parry Ability'].freeze
+  # Old stances: names, still read, mapped to the skill names that replaced them.
+  LEGACY_STANCE_NAMES = { 'evasion' => 'Evasion', 'parry' => 'Parry Ability', 'shield' => 'Shield Usage' }.freeze
+  # Every name a stances: list may use, downcased (so any case matches), mapped to its skill
+  # name: the skill names themselves and the old names.
+  STANCE_NAME_LOOKUP = STANCE_SKILLS.to_h { |skill| [skill.downcase, skill] }.merge(LEGACY_STANCE_NAMES).freeze
+
   attr_accessor :action_count, :aim_queue, :analyze_combo_array, :blessed_room, :cast_timer,
                 :casting, :casting_cfb, :casting_cfw, :casting_nr, :casting_consume, :casting_cyclic, :casting_moonblade,
                 :casting_regalia, :casting_sorcery, :casting_weapon_buff, :charges, :charges_total,
@@ -5766,22 +5775,8 @@ class GameState
     @strict_weapon_stance = settings.strict_weapon_stance
     echo("  @strict_weapon_stance: #{@strict_weapon_stance}") if $debug_mode_ct
 
-    @stances = settings.stances
-    echo("  @stances: #{@stances}") if $debug_mode_ct
-
-    @stances.each_key do |key|
-      stance_list = @stances[key]
-      unless (stance_list & %w[evasion parry shield]).empty?
-        DRC.message 'Please update to the latest version of stance: settings!'
-        legacy_stances = { 'parry' => 'Parry Ability', 'shield' => 'Shield Usage', 'evasion' => 'Evasion' }
-        stance_list.map! { |x| legacy_stances.fetch(x, x) } # keep already-canonical names as-is
-      end
-      (['Evasion', 'Shield Usage', 'Parry Ability'] - stance_list).each { |x| stance_list << x }
-      unless stance_list.size == 3
-        DRC.message "Error: stance settings #{stance_list} include invalid stance."
-        exit
-      end
-    end
+    echo("  stances setting: #{settings.stances}") if $debug_mode_ct
+    @stances = normalize_stances(settings.stances)
     echo("Modified stances: #{@stances}") if $debug_mode_ct
 
     @weapons_to_train = settings.weapon_training
@@ -7282,6 +7277,108 @@ class GameState
   attr_reader :aiming_trainables, :summoned_weapons
 
   private
+
+  # Builds the per-weapon-skill stance orders from the stances: setting, one list per
+  # weapon skill holding each of STANCE_SKILLS once: the valid entries in the order given,
+  # then the missing ones in STANCE_SKILLS order. A bad setting never stops combat-trainer:
+  # an entry that is not a stance name, or repeats one, is dropped with a warning naming the
+  # weapon skill and the entry, so a list with no valid entry falls back to STANCE_SKILLS
+  # order. Stance names match in any case, and the old names (LEGACY_STANCE_NAMES) are
+  # mapped; either form gets a message asking to rename it. A setting that is not a hash (a
+  # bare list, a name, a number) is ignored with a warning, as is one written as stance
+  # points (stance name => number, the stance_override shape). Keys that are not weapon
+  # skills are kept but named in one warning, since no weapon ever looks them up. An empty
+  # setting (nil) is silent. The setting itself is left untouched: the result is new arrays
+  # in a new hash.
+  #
+  # @param stances [Hash{Object => Object}, Object, nil] the stances: setting, weapon skill
+  #   => stance names in priority order (a single name or nil also accepted per skill)
+  # @return [Hash{Object => Array<String>}] each key of the setting => all three
+  #   STANCE_SKILLS in priority order; empty when the setting is nil, not a hash, or stance
+  #   points
+  # @note Prints a DRC.message for a setting that is not a hash or is stance points, one for
+  #   all unknown weapon skills, and per weapon skill for renamed names, bad entries and
+  #   repeated entries.
+  def normalize_stances(stances)
+    return {} if stances.nil?
+
+    unless stances.is_a?(Hash)
+      DRC.message("*** combat-trainer: stances: expected weapon skill => list of stance names, got #{stances.class}; ignoring it")
+      return {}
+    end
+
+    if stance_points?(stances)
+      DRC.message('*** combat-trainer: stances: this looks like stance points (stance name => number), but stances: takes weapon skill => list of stance names; ' \
+                  'put stance points in stance_override (stance_override: <evasion> <parry> <shield>); ignoring it')
+      return {}
+    end
+
+    warn_unknown_stance_weapon_skills(stances.keys)
+    stances.to_h { |weapon_skill, names| [weapon_skill, normalize_stance_list(weapon_skill, names)] }
+  end
+
+  # Whether a stances: hash is written as stance points (every key a stance name, every
+  # value a number), the shape stance_override takes, rather than per-weapon lists.
+  #
+  # @param stances [Hash{Object => Object}] the stances: setting
+  # @return [Boolean] true for a non-empty hash of stance name => number
+  def stance_points?(stances)
+    !stances.empty? && stances.all? { |key, value| canonical_stance_name(key) && value.is_a?(Numeric) }
+  end
+
+  # Warns once when stances: keys are not weapon skills combat-trainer trains (say a
+  # misspelt 'Small edged'), since #current_weapon_stance would never find their lists.
+  #
+  # @param keys [Array<Object>] the stances: keys
+  # @return [void]
+  # @note Prints one DRC.message naming every unknown key and the valid weapon skills.
+  def warn_unknown_stance_weapon_skills(keys)
+    weapon_skills = ($melee_skills + $ranged_skills + $martial_skills + ['Offhand Weapon', 'Targeted Magic']).uniq
+    unknown = keys - weapon_skills
+    return if unknown.empty?
+
+    what = unknown.size == 1 ? 'is not a weapon skill, so its list is' : 'are not weapon skills, so their lists are'
+    DRC.message("*** combat-trainer: stances: #{unknown.map(&:inspect).join(', ')} #{what} never used (weapon skills: #{weapon_skills.join(', ')})")
+  end
+
+  # The skill name a stances: list entry stands for: a skill name in any case, or an old name
+  # (LEGACY_STANCE_NAMES) in any case.
+  #
+  # @param name [Object] the list entry
+  # @return [String, nil] one of STANCE_SKILLS, or nil when the entry is not a stance name
+  def canonical_stance_name(name)
+    STANCE_NAME_LOOKUP[name.downcase] if name.is_a?(String)
+  end
+
+  # One weapon skill's stance order for #normalize_stances: maps old and miscased names,
+  # drops (with a warning) entries that are not stance names or repeat one, then adds the
+  # missing stances in STANCE_SKILLS order.
+  #
+  # @param weapon_skill [Object] the stances: key, named (inspected) in the warnings
+  # @param names [Object] the stance names given for it; an Array is the list, nil an empty
+  #   list, and anything else a one-entry list
+  # @return [Array<String>] each of STANCE_SKILLS exactly once, in priority order
+  # @note Prints a DRC.message when old or miscased names are used and for each dropped entry.
+  def normalize_stance_list(weapon_skill, names)
+    names = names.is_a?(Array) ? names : [names].compact
+    renamed = names.select { |name| canonical_stance_name(name) && !STANCE_SKILLS.include?(name) }.uniq
+    unless renamed.empty?
+      DRC.message("*** combat-trainer: stances: #{weapon_skill.inspect} uses old or miscased names #{renamed.map(&:inspect).join(', ')}; " \
+                  "rename them to #{STANCE_SKILLS.join(', ')}")
+    end
+    kept = []
+    names.each do |name|
+      stance = canonical_stance_name(name)
+      if stance.nil?
+        DRC.message("*** combat-trainer: stances: #{weapon_skill.inspect}: ignoring #{name.inspect}, not a stance name (valid names: #{STANCE_SKILLS.join(', ')})")
+      elsif kept.include?(stance)
+        DRC.message("*** combat-trainer: stances: #{weapon_skill.inspect}: ignoring the repeated #{stance.inspect}")
+      else
+        kept << stance
+      end
+    end
+    kept + (STANCE_SKILLS - kept)
+  end
 
   def unignored_room_npcs
     DRRoom.unignored_npcs(@ignored_npcs || [])
