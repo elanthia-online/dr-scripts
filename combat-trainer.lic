@@ -4699,10 +4699,20 @@ class AttackProcess
   # for this tick, so SafetyProcess and a stop request get their turn.
   AIMED_RETRY_LIMIT = 3
 
+  # How many 'stow blade' replies outside the known three (a DRC.bput timeout, which
+  # returns '') #stow_thrown_blades accepts before it gives up for the rest of the run.
+  # Pick-ups don't count.
+  STOW_BLADE_UNMATCHED_LIMIT = 3
+
+  # The most 'stow blade' sends #stow_thrown_blades makes in one call, pick-ups included,
+  # so a pick-up reply that never empties the ground can't hold it forever.
+  STOW_BLADE_SEND_LIMIT = 20
+
   def initialize(settings)
     echo('New AttackProcess') if $debug_mode_ct
 
     @aimed_give_up_warned = false
+    @stow_blades_given_up = false
 
     @fatigue_regen_action = settings.fatigue_regen_action
     echo("  @fatigue_regen_action: #{@fatigue_regen_action}") if $debug_mode_ct
@@ -4894,10 +4904,7 @@ class AttackProcess
     waitrt?
     return game_state.action_taken if attack_action.include?('whip')
 
-    if game_state.weapon_name == 'blades'
-      until /(Stow what|You put your)/ =~ DRC.bput('stow blade', 'Stow what', 'You pick up .*blade', 'You put your')
-      end
-    end
+    stow_thrown_blades if game_state.weapon_name == 'blades'
 
     retrieve_action = game_state.thrown_retrieve_verb
 
@@ -4928,6 +4935,50 @@ class AttackProcess
     end
 
     game_state.action_taken
+  end
+
+  # Gathers a thrown 'blades' weapon before the retrieve: sends 'stow blade', which picks
+  # one blade off the ground per send ("You pick up ... blade"), until the game puts the
+  # set away ("You put your") or has nothing to stow ("Stow what"). A reply outside those
+  # three makes DRC.bput return '' after its timeout (15 s); after
+  # {STOW_BLADE_UNMATCHED_LIMIT} of those in one call it stops sending. Pick-ups don't
+  # count towards that limit, since each one should take a blade off the ground, but no
+  # call sends more than {STOW_BLADE_SEND_LIMIT} times in all, in case a pick-up ever
+  # leaves the ground as it was. Either way it says why once and gives up for the rest of
+  # the run: later thrown attacks skip 'stow blade' and go straight to the retrieve, so a
+  # reply the game keeps giving (a full container, say) costs the stall once, not on every
+  # throw. Restart combat-trainer to try 'stow blade' again.
+  #
+  # @api private
+  # @return [void]
+  # @note Sends game commands; called by {#attack_thrown} when the weapon is 'blades'.
+  # @note A call that gives up on unrecognised replies blocks the combat thread for at
+  #   least 45 s ({STOW_BLADE_UNMATCHED_LIMIT} bput timeouts of 15 s each), plus roundtime
+  #   for up to 17 pick-ups; bput's own resends on wait or type-ahead replies restart its
+  #   timer and can make it longer. It doesn't check for a stop or safety request
+  #   meanwhile. The retrieve that follows can time out for another 15 s.
+  def stow_thrown_blades
+    return if @stow_blades_given_up
+
+    unmatched = 0
+    sends = 0
+    while unmatched < STOW_BLADE_UNMATCHED_LIMIT && sends < STOW_BLADE_SEND_LIMIT
+      sends += 1
+      reply = DRC.bput('stow blade', 'Stow what', 'You pick up .*blade', 'You put your')
+      return if /Stow what|You put your/i.match?(reply)
+      next if /You pick up .*blade/i.match?(reply)
+
+      unmatched += 1
+    end
+    @stow_blades_given_up = true
+    reason = if unmatched >= STOW_BLADE_UNMATCHED_LIMIT
+               "got no recognised reply #{STOW_BLADE_UNMATCHED_LIMIT} times " \
+                 '(it timed out or the game said something unknown; see the DRC no-match lines above)'
+             else
+               "sent #{STOW_BLADE_SEND_LIMIT} times without the blades being put away"
+             end
+    DRC.message("*** combat-trainer: 'stow blade' #{reason}; going on to retrieve the blades " \
+                "and skipping 'stow blade' for the rest of this run (restart combat-trainer to try again).")
   end
 
   # Fires the aimed ranged weapon with +command+ and stows the ammo that was shot.
