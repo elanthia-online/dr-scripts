@@ -417,6 +417,8 @@ RSpec.describe Repair do
     end
 
     it 'hands in only the items named, and leaves repair_timer alone' do
+      carried << 'mortar'
+
       run_repair('drop_off mortar')
       expect(steps.grep(/^give my /)).to eq(['give my mortar to Catrox'])
       expect(UserVars.repair_timer_snap).to eq(last_repair)
@@ -591,12 +593,25 @@ RSpec.describe Repair do
 
     it 'puts back a tool a forging drop_off handed in, on the pick_up that follows' do
       settings.forging_tools = %w[hammer tongs]
+      carried.push('hammer', 'tongs')
 
       run_repair('forging drop_off')
       steps.clear
       run_repair('pick_up')
       expect(steps).to include('put hammer in backpack', 'put tongs in backpack')
       expect(steps.count('empty hands')).to eq(1)
+    end
+
+    # The tools a drop_off handed in are at the repairer, where TAP cannot
+    # find them, so pick_up does not look for the items named.
+    it 'collects for a discipline named without looking for its tools, which are at the repairer' do
+      settings.forging_tools = %w[hammer tongs]
+      UserVars.last_repair_town = 'Crossing'
+      at_repairer['Catrox'].push('hammer', 'tongs')
+
+      expect { run_repair('forging pick_up') }.not_to raise_error
+      expect(DRCI).not_to have_received(:exists?).with('hammer')
+      expect(steps).to include('put hammer in backpack', 'put tongs in backpack')
     end
 
     # Bug A5: the ticket LOOK was repeated every 30 s with no end, and no reply
@@ -621,6 +636,7 @@ RSpec.describe Repair do
 
       before do
         settings.forging_tools = ['hammer']
+        carried << 'hammer'
         game['rub my hammer with my wire brush'] = ['Roundtime', 'not damaged enough']
         game['pour my oil on my hammer'] = ['Roundtime']
       end
@@ -775,7 +791,10 @@ RSpec.describe Repair do
     context 'from the command line' do
       include_context 'a ;repair run'
 
-      before { settings.forging_tools = %w[hammer tongs] }
+      before do
+        settings.forging_tools = %w[hammer tongs]
+        carried.push('hammer', 'tongs')
+      end
 
       it 'hands in the tools of the discipline from the crafting container, collects them, and puts them back there' do
         expect { run_repair('forging') }.not_to raise_error
@@ -800,6 +819,36 @@ RSpec.describe Repair do
         expect { run_repair('forging') }.not_to raise_error
         expect(steps).to include('give my hammer to Catrox')
         expect(UserVars.repair_timer_snap).to eq(snap)
+      end
+
+      # Ledger D1: the tools are looked for before the run banks or walks.
+      it 'skips a tool TAP does not find before it banks or walks, and hands in the rest' do
+        carried.delete('tongs')
+
+        expect { run_repair('forging') }.not_to raise_error
+        expect(steps).not_to include('get tongs from backpack')
+        expect(steps.grep(/^give my (?!ticket ).* to Catrox$/)).to eq(['give my hammer to Catrox'])
+        expect(messages).to eq(['Missing tongs, skipping', 'Missing listed gear item: tongs'])
+      end
+
+      # The crafting container is an eddy portal: as for gear kept there, the
+      # tools are not TAPped and the hand-in gets them from it as before.
+      it 'does not TAP the tools when the crafting container is an eddy portal, and gets them from it as before' do
+        settings.crafting_container = 'portal'
+        carried.clear
+
+        expect { run_repair('forging') }.not_to raise_error
+        expect(DRCI).not_to have_received(:exists?).with('hammer')
+        expect(DRCI).not_to have_received(:exists?).with('tongs')
+        expect(steps).to include('get hammer from portal', 'give my hammer to Catrox', 'get tongs from portal', 'give my tongs to Catrox')
+      end
+
+      it 'looks for the tools on drop_off too, before it banks' do
+        carried.clear
+
+        expect { run_repair('forging drop_off') }.to raise_error(SystemExit)
+        expect(steps).to be_empty
+        expect(UserVars.last_repair_town).to be_nil
       end
     end
 
@@ -872,6 +921,8 @@ RSpec.describe Repair do
       include_context 'a ;repair run'
 
       it 'hands in the gear named and returns it through EquipmentManager' do
+        carried << 'mortar'
+
         expect { run_repair('mortar') }.not_to raise_error
 
         expect(steps).to eq([
@@ -888,6 +939,7 @@ RSpec.describe Repair do
 
       it 'ignores repair_timer, and leaves it alone' do
         UserVars.repair_timer_snap = snap = Time.now - 60
+        carried << 'mortar'
 
         run_repair('mortar')
         expect(steps).to include('give my mortar to Catrox')
@@ -895,12 +947,116 @@ RSpec.describe Repair do
       end
 
       it 'skips an item it cannot get, hands in the rest, and lists what was missing at the end' do
-        carried << 'lantern'
+        carried.push('lantern', 'mortar')
         missing << 'lantern'
 
         expect { run_repair('lantern mortar') }.not_to raise_error
         expect(steps.grep(/^give my (?!ticket ).* to Catrox$/)).to eq(['give my mortar to Catrox'])
         expect(messages).to eq(['Missing lantern, skipping', 'Missing listed gear item: lantern'])
+      end
+
+      # Ledger D1: every item named is looked for (DRCI.exists?: the inventory,
+      # then TAP) before the run banks or walks. Gear the settings name but TAP
+      # does not find is skipped there, not at the hand-in.
+      it 'skips gear named that TAP does not find before it banks or walks, and hands in the rest' do
+        carried << 'mortar'
+
+        expect { run_repair('mortar hauberk') }.not_to raise_error
+        expect(DRCI).to have_received(:exists?).with('hauberk')
+        expect(steps).not_to include('get mail hauberk')
+        expect(steps.grep(/^give my (?!ticket ).* to Catrox$/)).to eq(['give my mortar to Catrox'])
+        expect(messages).to eq(['Missing hauberk, skipping', 'Missing listed gear item: hauberk'])
+      end
+
+      it 'stops before banking, walking or handing anything in when no item named is found' do
+        expect { run_repair('mortar hauberk') }.to raise_error(SystemExit)
+        expect(steps).to be_empty
+        expect(messages).to eq(['Missing mortar, skipping', 'Missing hauberk, skipping',
+                                'None of the items named was found on you. Nothing to repair.'])
+      end
+
+      # A word the settings do not name is looked for once, to tell an item
+      # from a word that names nothing; it is not TAPped again.
+      it 'looks for each item only once' do
+        carried << 'lantern'
+
+        expect { run_repair('lantern') }.not_to raise_error
+        expect(DRCI).to have_received(:exists?).with('lantern').once
+      end
+
+      # Whether TAP finds a tool tied to a belt is not on file in any log, so
+      # a belt tool is not TAPped: lich-5's belt get still reports one that is
+      # missing, at the hand-in, as before.
+      it 'does not TAP a tool tied to a belt, and gets it from the belt as before' do
+        settings.forging_belt = { 'name' => 'forging belt', 'items' => ['hammer'] }
+        allow(DRCC).to receive(:get_crafting_item) do |name, *_rest|
+          step("untie #{name}")
+          $right_hand = name
+          true
+        end
+        allow(DRCC).to receive(:stow_crafting_item) do |name, *_rest|
+          step("tie #{name}")
+          $right_hand = nil
+          true
+        end
+
+        expect { run_repair('hammer') }.not_to raise_error
+        expect(DRCI).not_to have_received(:exists?).with('hammer')
+        expect(steps).to include('untie hammer', 'give my hammer to Catrox', 'tie hammer')
+      end
+
+      # The same for a longer name that holds the belt entry: the hand-in
+      # unties it by the name given and ties it back by the belt entry
+      # (#smart_get_gear, #smart_stow_gear).
+      it 'does not TAP a longer name that holds a belt entry, and gets it from the belt as before' do
+        settings.forging_belt = { 'name' => 'forging belt', 'items' => ['hammer'] }
+        allow(DRCC).to receive(:get_crafting_item) do |name, *_rest|
+          step("untie #{name}")
+          $right_hand = name
+          true
+        end
+        allow(DRCC).to receive(:stow_crafting_item) do |name, *_rest|
+          step("tie #{name}")
+          $right_hand = nil
+          true
+        end
+
+        expect { run_repair('"iron hammer"') }.not_to raise_error
+        expect(DRCI).not_to have_received(:exists?).with('iron hammer')
+        expect(steps).to include('untie iron hammer', 'give my iron hammer to Catrox', 'tie hammer')
+      end
+
+      # Gear with tie_to is untied by EquipmentManager at the hand-in
+      # (lich-5 equipmanager.rb, get_item?). For the same reason as belt
+      # tools it is not TAPped.
+      it 'does not TAP gear tied to something, and gets it through EquipmentManager as before' do
+        mortar.tie_to = 'harness'
+
+        expect { run_repair('mortar') }.not_to raise_error
+        expect(DRCI).not_to have_received(:exists?).with('mortar')
+        expect(steps).to include('get stone mortar', 'give my mortar to Catrox', 'return held gear')
+      end
+
+      # Gear with transforms_to is made at the hand-in from its other form
+      # (lich-5 equipmanager.rb, get_item?), so it is not on the character
+      # under its own name for TAP to find.
+      it 'does not TAP gear that transforms from another item, and gets it through EquipmentManager as before' do
+        mortar.transforms_to = 'stone pestle'
+
+        expect { run_repair('mortar') }.not_to raise_error
+        expect(DRCI).not_to have_received(:exists?).with('mortar')
+        expect(steps).to include('get stone mortar', 'give my mortar to Catrox', 'return held gear')
+      end
+
+      # lich-5 gets an item from an eddy portal only after a LOOK in the
+      # portal (DRCI.get_item_unsafe, get_item_from_eddy_portal?); whether TAP
+      # finds one is not on file, so gear kept in a portal is not TAPped.
+      it 'does not TAP gear kept in an eddy portal, and gets it through EquipmentManager as before' do
+        mortar.container = 'portal'
+
+        expect { run_repair('mortar') }.not_to raise_error
+        expect(DRCI).not_to have_received(:exists?).with('mortar')
+        expect(steps).to include('get stone mortar', 'give my mortar to Catrox', 'return held gear')
       end
     end
 
@@ -2472,6 +2628,17 @@ RSpec.describe 'Repair settings files named on the command line' do
     expect(DRC).to have_received(:message).with('Once that is sorted out, run ;repair crossing task force to finish repairing and collect any tickets.')
   end
 
+  # Ledger D1: a settings file comes first, ahead of a discipline of the same name.
+  it 'reads a word as a settings file before it reads it as a discipline' do
+    File.write(File.join(profiles_dir, 'Testchar-forging.yaml'), "repair_timer: 3600\n")
+    $script_vars = ArgParserModel.script_vars('Crossing forging')
+
+    repair = Repair.new
+
+    expect($settings_called_with).to eq(['forging'])
+    expect(repair.instance_variable_get(:@named_items)).to be_nil
+  end
+
   it 'reads only the setup file when no settings file is named' do
     $script_vars = ArgParserModel.script_vars('Crossing')
 
@@ -2681,7 +2848,7 @@ RSpec.describe 'Repair town settings' do
   # parse_args matched /force/i and /debug/i anywhere in a word, so a settings
   # file with either in its name forced the run (or turned on debug) and was
   # never read.
-  describe 'force and debug as whole words only' do
+  describe 'mode, force and debug words as whole words only' do
     before do
       %w[workforce nodebug].each { |word| File.write(File.join(script_dir, 'profiles', "Testchar-#{word}.yaml"), "repair_timer: 99999\n") }
       allow_any_instance_of(Repair).to receive(:get_settings) do |_repair, files|
@@ -2726,6 +2893,44 @@ RSpec.describe 'Repair town settings' do
 
       Repair.new
       expect(handled).to eq([%w[Crossing Crossing]])
+    end
+
+    # repair.lic matched its mode words anywhere in a word too.
+    %w[drop_off pick_up self_repair reset_town].each do |mode|
+      it "reads 'my_#{mode}' as a settings file, not as #{mode}" do
+        File.write(File.join(script_dir, 'profiles', "Testchar-my_#{mode}.yaml"), "repair_timer: 99999\n")
+        UserVars.last_repair_town = 'Shard'
+        $script_vars = ArgParserModel.script_vars("Crossing my_#{mode}")
+
+        expect { Repair.new }.to raise_error(SystemExit)
+        expect($settings_called_with).to eq(["my_#{mode}"])
+        expect(handled).to be_empty
+        expect(UserVars.last_repair_town).to eq('Shard')
+        expect(DRC).not_to have_received(:message).with(/Last repair town/)
+      end
+    end
+  end
+
+  describe 'debug from UserVars' do
+    before { UserVars.repair_timer_snap = Time.now }
+
+    it 'turns on debug with UserVars.repair_debug' do
+      UserVars.repair_debug = true
+
+      expect { run_with('') }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Skipping repair')
+    end
+
+    it "still turns it on with crossing-repair's UserVars.crossing_repair_debug" do
+      UserVars.crossing_repair_debug = true
+
+      expect { run_with('') }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Skipping repair')
+    end
+
+    it 'stays quiet with neither set' do
+      expect { run_with('') }.to raise_error(SystemExit)
+      expect(DRC).not_to have_received(:message).with('Skipping repair')
     end
   end
 end
