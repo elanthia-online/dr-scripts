@@ -8592,22 +8592,22 @@ RSpec.describe CombatTrainer do
       $debug_mode_ct = true
       CombatTrainer.register_plugin(UnfinishedPlugin.new)
 
-      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 4)
+      CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 4)
 
-      expect(displayed_messages).to include('Plugin UnfinishedPlugin error in combat_tick: combat_tick not done (tick 4)')
+      expect(displayed_messages).to include('Plugin UnfinishedPlugin error in warhorn_cooldown_active?: warhorn_cooldown_active? not done (room 4)')
     end
 
     it 'echoes every repeat of the same ScriptError under $debug_mode_ct (the once-guard applies only without debug)' do
       $debug_mode_ct = true
       CombatTrainer.register_plugin(UnfinishedPlugin.new)
 
-      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 1)
-      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 2)
+      CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 1)
+      CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 2)
 
       expect(displayed_messages).to eq(
         [
-          'Plugin UnfinishedPlugin error in combat_tick: combat_tick not done (tick 1)',
-          'Plugin UnfinishedPlugin error in combat_tick: combat_tick not done (tick 2)'
+          'Plugin UnfinishedPlugin error in warhorn_cooldown_active?: warhorn_cooldown_active? not done (room 1)',
+          'Plugin UnfinishedPlugin error in warhorn_cooldown_active?: warhorn_cooldown_active? not done (room 2)'
         ]
       )
     end
@@ -8627,16 +8627,16 @@ RSpec.describe CombatTrainer do
       plugin = UnfinishedPlugin.new
       CombatTrainer.register_plugin(plugin)
 
-      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 1)
-      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 2)
-      CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 3)
+      CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 1)
+      CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 2)
+      CombatTrainer.notify_hook(:warhorn_applied, room_id: 3, type: 'egg')
 
       expect(displayed_messages).to eq(
         [
-          'Plugin UnfinishedPlugin raised NotImplementedError in combat_tick: combat_tick not done (tick 1) ' \
-          '(hook skipped; later errors from it print only under $debug_mode_ct)',
           'Plugin UnfinishedPlugin raised NotImplementedError in warhorn_cooldown_active?: ' \
-          'warhorn_cooldown_active? not done (room 3) (hook skipped; later errors from it print only under $debug_mode_ct)'
+          'warhorn_cooldown_active? not done (room 1) (hook skipped; later errors from it print only under $debug_mode_ct)',
+          'Plugin UnfinishedPlugin raised NotImplementedError in warhorn_applied: ' \
+          'warhorn_applied not done (egg in 3) (hook skipped; later errors from it print only under $debug_mode_ct)'
         ]
       )
     end
@@ -8645,11 +8645,11 @@ RSpec.describe CombatTrainer do
       CombatTrainer.register_plugin(UnfinishedPlugin.new)
       CombatTrainer.register_plugin(UnfinishedPlugin.new)
 
-      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 1)
-      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 2)
+      CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 1)
+      CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 2)
 
-      line = 'Plugin UnfinishedPlugin raised NotImplementedError in combat_tick: combat_tick not done (tick 1) ' \
-             '(hook skipped; later errors from it print only under $debug_mode_ct)'
+      line = 'Plugin UnfinishedPlugin raised NotImplementedError in warhorn_cooldown_active?: ' \
+             'warhorn_cooldown_active? not done (room 1) (hook skipped; later errors from it print only under $debug_mode_ct)'
       expect(displayed_messages).to eq([line, line])
     end
 
@@ -8695,13 +8695,16 @@ RSpec.describe CombatTrainer do
     end
 
     it 'forwards positional and keyword arguments to the hook' do
-      plugin = RecordingPlugin.new(return_value: :done)
+      plugin = Class.new do
+        attr_reader :calls
+
+        def choose(*args, **kwargs) = (@calls = [args, kwargs]) && :done
+      end.new
       CombatTrainer.register_plugin(plugin)
       state = Object.new
 
-      CombatTrainer.fire_hook(:combat_tick, :trainer, state, counter: 42)
-
-      expect(plugin.calls).to eq([[:combat_tick, [:trainer, state], { counter: 42 }]])
+      expect(CombatTrainer.fire_hook(:choose, :trainer, state, counter: 42)).to eq(:done)
+      expect(plugin.calls).to eq([[:trainer, state], { counter: 42 }])
     end
   end
 
@@ -8785,6 +8788,110 @@ RSpec.describe CombatTrainer do
       CombatTrainer.register_plugin(later)
 
       expect { CombatTrainer.notify_hook(:warhorn_applied, room_id: 4, type: 'egg') }.to raise_error(SystemExit, 'exit on egg in 4')
+      expect(later.calls).to be_empty
+    end
+  end
+
+  # combat_tick used to go through fire_hook, whose first non-nil answer hid a
+  # later plugin's :break. break_requested? polls every plugin.
+  describe '.break_requested? (break dispatch)' do
+    it 'is false when no plugins are registered' do
+      expect(CombatTrainer.break_requested?(:combat_tick, nil, nil, counter: 1)).to be(false)
+    end
+
+    it 'is false when registered plugins do not implement the hook' do
+      CombatTrainer.register_plugin(InertPlugin.new)
+
+      expect(CombatTrainer.break_requested?(:combat_tick, nil, nil, counter: 1)).to be(false)
+    end
+
+    [:continue, false, true].each do |earlier_answer|
+      it "is true when a later plugin returns :break after an earlier one returned #{earlier_answer.inspect}" do
+        earlier = RecordingPlugin.new(return_value: earlier_answer)
+        breaker = RecordingPlugin.new(return_value: :break)
+        CombatTrainer.register_plugin(earlier)
+        CombatTrainer.register_plugin(breaker)
+
+        expect(CombatTrainer.break_requested?(:combat_tick, :trainer, :state, counter: 7)).to be(true)
+        expect(breaker.calls).to eq([[:combat_tick, %i[trainer state], { counter: 7 }]])
+      end
+    end
+
+    it 'still invokes the plugins after one that returns :break' do
+      breaker = RecordingPlugin.new(return_value: :break)
+      later = RecordingPlugin.new(return_value: nil)
+      CombatTrainer.register_plugin(breaker)
+      CombatTrainer.register_plugin(later)
+
+      expect(CombatTrainer.break_requested?(:combat_tick, :trainer, :state, counter: 2)).to be(true)
+      expect(later.calls).to eq([[:combat_tick, %i[trainer state], { counter: 2 }]])
+    end
+
+    it 'is false when no plugin returns exactly :break (the string, :stop and true do not count)' do
+      ['break', :stop, true, nil].each { |answer| CombatTrainer.register_plugin(RecordingPlugin.new(return_value: answer)) }
+
+      expect(CombatTrainer.break_requested?(:combat_tick, nil, nil, counter: 1)).to be(false)
+    end
+
+    it 'skips a plugin that raises (StandardError or NotImplementedError) and still sees a later :break' do
+      breaker = RecordingPlugin.new(return_value: :break)
+      [ExplodingPlugin.new, UnfinishedPlugin.new, breaker].each { |plugin| CombatTrainer.register_plugin(plugin) }
+
+      result = nil
+      expect { result = CombatTrainer.break_requested?(:combat_tick, nil, nil, counter: 3) }.not_to raise_error
+      expect(result).to be(true)
+      expect(breaker.calls.size).to eq(1)
+    end
+
+    it 'prints the first ScriptError from a plugin without $debug_mode_ct, as fire_hook does' do
+      CombatTrainer.register_plugin(UnfinishedPlugin.new)
+
+      CombatTrainer.break_requested?(:combat_tick, nil, nil, counter: 1)
+      CombatTrainer.break_requested?(:combat_tick, nil, nil, counter: 2)
+
+      expect(displayed_messages).to eq(
+        [
+          'Plugin UnfinishedPlugin raised NotImplementedError in combat_tick: combat_tick not done (tick 1) ' \
+          '(hook skipped; later errors from it print only under $debug_mode_ct)'
+        ]
+      )
+    end
+
+    it 'echoes every plugin error under $debug_mode_ct, as fire_hook does' do
+      $debug_mode_ct = true
+      CombatTrainer.register_plugin(UnfinishedPlugin.new)
+
+      CombatTrainer.break_requested?(:combat_tick, nil, nil, counter: 1)
+      CombatTrainer.break_requested?(:combat_tick, nil, nil, counter: 2)
+
+      expect(displayed_messages).to eq(
+        [
+          'Plugin UnfinishedPlugin error in combat_tick: combat_tick not done (tick 1)',
+          'Plugin UnfinishedPlugin error in combat_tick: combat_tick not done (tick 2)'
+        ]
+      )
+    end
+
+    # respond_to? gating: without it the plugin's NoMethodError would be
+    # swallowed as a StandardError, and under $debug_mode_ct every plugin
+    # lacking a hook would print an error line on every tick and notify.
+    it 'never calls a plugin that lacks the hook, so nothing prints even under $debug_mode_ct' do
+      $debug_mode_ct = true
+      CombatTrainer.register_plugin(InertPlugin.new)
+
+      CombatTrainer.break_requested?(:combat_tick, nil, nil, counter: 1)
+      CombatTrainer.notify_hook(:warhorn_applied, room_id: 1, type: 'egg')
+
+      expect(displayed_messages).to be_empty
+    end
+
+    it 'lets SystemExit from a plugin through and skips the rest' do
+      quitter = Class.new { def combat_tick(_trainer, _game_state, counter:) = raise(SystemExit, "exit on tick #{counter}") }.new
+      later = RecordingPlugin.new(return_value: :break)
+      CombatTrainer.register_plugin(quitter)
+      CombatTrainer.register_plugin(later)
+
+      expect { CombatTrainer.break_requested?(:combat_tick, nil, nil, counter: 5) }.to raise_error(SystemExit, 'exit on tick 5')
       expect(later.calls).to be_empty
     end
   end
@@ -9619,6 +9726,44 @@ RSpec.describe 'CombatTrainer#running however the combat loop ends' do
     expect(combat_runs).to eq(3)
     expect(trainer.running).to be(false)
     expect(running_at_after_combat).to eq([false])
+  end
+
+  # The hook catalog promises that any plugin returning :break stops combat; the
+  # first non-nil answer used to hide a later plugin's :break.
+  [:continue, false].each do |earlier_answer|
+    it "stops after the tick a later combat_tick plugin breaks on, though an earlier one returns #{earlier_answer.inspect} every tick" do
+      earlier = Object.new
+      earlier.define_singleton_method(:combat_tick) { |_trainer, _game_state, **_kwargs| earlier_answer }
+      breaker = Object.new
+      breaker.define_singleton_method(:combat_tick) { |_trainer, _game_state, counter:| :break if counter == 3 }
+      [earlier, breaker].each { |plugin| CombatTrainer.register_plugin(plugin) }
+      running_at_after_combat = after_combat_recorder
+      combat_runs = 0
+      counting = Object.new
+      counting.define_singleton_method(:execute) { |_game_state| (combat_runs += 1) && false }
+      trainer = trainer_with(game_state: game_state_at(nil), processes: [counting])
+
+      trainer.start_combat
+
+      expect(combat_runs).to eq(3)
+      expect(trainer.running).to be(false)
+      expect(running_at_after_combat).to eq([false])
+    end
+  end
+
+  it 'shows every combat_tick plugin every tick, including the tick an earlier plugin breaks on' do
+    breaker = Object.new
+    breaker.define_singleton_method(:combat_tick) { |_trainer, _game_state, counter:| :break if counter == 2 }
+    seen = []
+    watcher = Object.new
+    watcher.define_singleton_method(:combat_tick) { |_trainer, _game_state, counter:| (seen << counter) && nil }
+    [breaker, watcher].each { |plugin| CombatTrainer.register_plugin(plugin) }
+    trainer = trainer_with(game_state: game_state_at(nil), processes: [])
+
+    trainer.start_combat
+
+    expect(seen).to eq([1, 2])
+    expect(trainer.running).to be(false)
   end
 
   it 'finishes the clean-up and fires after_combat when a combat_tick plugin raises NotImplementedError' do

@@ -245,10 +245,11 @@ class HuntingBuddy
 
   # Fires a decision hook: calls each plugin that implements it, in
   # registration order, and returns the first non-nil result. A plugin that
-  # raises (a StandardError or ScriptError such as NotImplementedError) is
-  # skipped, logged only with $debug_mode_hunting.
+  # raises (a StandardError, a ScriptError such as NotImplementedError, or a
+  # SystemStackError from runaway recursion) is skipped, logged only with
+  # $debug_mode_hunting.
   #
-  # @param hook_name [Symbol] hook to call, e.g. :find_room or :hunt_tick
+  # @param hook_name [Symbol] hook to call, e.g. :find_room
   # @param args [Array] positional arguments for the hook
   # @param kwargs [Hash] keyword arguments for the hook
   # @return [Object, nil] the first non-nil plugin result, or nil if every
@@ -259,7 +260,7 @@ class HuntingBuddy
       begin
         result = plugin.send(hook_name, *args, **kwargs)
         return result unless result.nil?
-      rescue StandardError, ScriptError => e
+      rescue StandardError, ScriptError, SystemStackError => e
         echo "Plugin #{plugin.class.name} error in #{hook_name}: #{e.message}" if $debug_mode_hunting
       end
     end
@@ -267,21 +268,53 @@ class HuntingBuddy
   end
 
   # Fires a notification hook: calls every plugin that implements it and
-  # ignores the results. A plugin that raises (a StandardError or
-  # ScriptError) does not stop the others.
+  # ignores the results. A plugin that raises (a StandardError, ScriptError
+  # or SystemStackError) does not stop the others.
   #
   # @param hook_name [Symbol] hook to call, e.g. :before_hunt
   # @param args [Array] positional arguments for the hook
   # @param kwargs [Hash] keyword arguments for the hook
-  # @return [void]
+  # @return [nil]
   def notify_hook(hook_name, *args, **kwargs)
-    self.class.registered_plugins.each do |plugin|
+    invoke_every_plugin(hook_name, *args, **kwargs)
+    nil
+  end
+
+  # Fires a break hook: calls every plugin that implements it, as
+  # #notify_hook does, and reports whether any of them returned :break.
+  # One plugin's answer never hides another's: a plugin returning anything
+  # else (false, true, :continue) does not stop a later plugin from running
+  # or its :break from counting, and plugins after a :break still run that
+  # tick. Only the symbol :break counts; a plugin that raises counts as not
+  # asking to stop.
+  #
+  # @param hook_name [Symbol] hook to call, e.g. :hunt_tick
+  # @param args [Array] positional arguments for the hook
+  # @param kwargs [Hash] keyword arguments for the hook
+  # @return [Boolean] true when at least one plugin returned :break
+  # @example The hunt loop's per-tick check
+  #   break if walking { break_requested?(:hunt_tick, self, counter: counter) }
+  def break_requested?(hook_name, *args, **kwargs)
+    invoke_every_plugin(hook_name, *args, **kwargs).any? { |result| result.equal?(:break) }
+  end
+
+  # Calls hook_name on every registered plugin that implements it, in
+  # registration order. A plugin that raises (a StandardError, ScriptError
+  # or SystemStackError) is skipped, logged only with $debug_mode_hunting.
+  #
+  # @param hook_name [Symbol] hook to call
+  # @param args [Array] positional arguments for the hook
+  # @param kwargs [Hash] keyword arguments for the hook
+  # @return [Array<Object>] one entry per registered plugin, in registration
+  #   order: its result, or nil when it does not implement the hook or raised
+  def invoke_every_plugin(hook_name, *args, **kwargs)
+    self.class.registered_plugins.map do |plugin|
       next unless plugin.respond_to?(hook_name)
-      begin
-        plugin.send(hook_name, *args, **kwargs)
-      rescue StandardError, ScriptError => e
-        echo "Plugin #{plugin.class.name} error in #{hook_name}: #{e.message}" if $debug_mode_hunting
-      end
+
+      plugin.send(hook_name, *args, **kwargs)
+    rescue StandardError, ScriptError, SystemStackError => e
+      echo "Plugin #{plugin.class.name} error in #{hook_name}: #{e.message}" if $debug_mode_hunting
+      nil
     end
   end
 
@@ -1488,9 +1521,9 @@ class HuntingBuddy
       clear
 
       # Let plugins inject checks into the hunt loop; one can walk to another
-      # hunting room (#walking).
-      plugin_break = walking { fire_hook(:hunt_tick, self, counter: counter) }
-      break if plugin_break == :break
+      # hunting room (#walking). Every plugin sees every tick, and any one
+      # returning :break ends the hunt.
+      break if walking { break_requested?(:hunt_tick, self, counter: counter) }
 
       if DRStats.health < @settings.health_threshold
         DRC.message("***STATUS*** Exiting because low health: #{DRStats.health} < #{@settings.health_threshold}")
