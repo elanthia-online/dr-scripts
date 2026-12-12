@@ -508,7 +508,7 @@ barb_buffs_inner_fire_threshold: 15
 flame_expertise_training_threshold: 28
 # Minimum inner fire to trigger analyze flame use
 flame_inner_fire_threshold: 10
-# Requires health_threshold (will use below this number) and inner_fire_threshold (will use if ABOVE this number) - Leave empty if unused!
+# Requires health_threshold (will use at or below this number) and inner_fire_threshold (will use at or above this number) - Leave empty if unused!
 barb_famine_healing:
 # This is deprecated, instead switch to use_analyze_combos
 use_barb_combos: false

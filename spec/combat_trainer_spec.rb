@@ -6784,6 +6784,124 @@ RSpec.describe SpellProcess do
   end
 
   # ===========================================================================
+  # Barbarian Famine healing. base.yaml says barb_famine_healing needs both
+  # health_threshold and inner_fire_threshold; a setting missing one (or holding a
+  # word instead of a number) used to raise 'comparison of Integer with nil' on the
+  # first health check and kill combat-trainer. It now turns Famine healing off with
+  # one warning when combat-trainer starts.
+  # ===========================================================================
+  describe '#check_health_barbarian (barb_famine_healing)' do
+    def barbarian_spell_process(barb_famine_healing)
+      settings = OpenStruct.new(buff_spells: {}, offensive_spells: [], waggle_sets: { 'regalia' => {} },
+                                barb_famine_healing: barb_famine_healing)
+      SpellProcess.new(settings, double('EquipmentManager'))
+    end
+
+    before(:each) do
+      allow(DRStats).to receive(:barbarian?).and_return(true)
+      allow(DRStats).to receive(:health).and_return(40)
+      allow(DRStats).to receive(:mana).and_return(80)
+      DRSpells._set_active_spells({})
+      allow(DRC).to receive(:message)
+      allow(DRCA).to receive(:activate_barb_buff?)
+    end
+
+    # Each row: a setting that cannot drive Famine healing, and the words the one
+    # warning must carry.
+    {
+      'only health_threshold (inner_fire_threshold missing)' =>
+        [{ 'health_threshold' => 50 }, /inner_fire_threshold \(nil\)/],
+      'only inner_fire_threshold (health_threshold missing)' =>
+        [{ 'inner_fire_threshold' => 30 }, /health_threshold \(nil\)/],
+      'thresholds written as words, not numbers' =>
+        [{ 'health_threshold' => '50', 'inner_fire_threshold' => 'thirty' }, /health_threshold \("50"\) and inner_fire_threshold \("thirty"\)/],
+      'a bare number instead of a hash' =>
+        [50, /got Integer/],
+      'a list instead of a hash' =>
+        [[50, 30], /got Array/]
+    }.each do |label, (setting, words)|
+      it "does not raise, warns once and never uses Famine with #{label}" do
+        spell_process = barbarian_spell_process(setting)
+
+        3.times { expect { spell_process.send(:check_health, build_game_state) }.not_to raise_error }
+
+        expect(DRC).to have_received(:message).with(/\A\*\*\* combat-trainer: barb_famine_healing: .*Famine healing is off/).once
+        expect(DRC).to have_received(:message).with(words).once
+        expect(DRCA).not_to have_received(:activate_barb_buff?)
+      end
+    end
+
+    # {} is what Lich hands over for an unused setting (base-empty.yaml fills it
+    # in). nil only reaches SpellProcess in this harness or after a failed
+    # settings transform; it is pinned so that path stays quiet too.
+    [nil, {}].each do |setting|
+      it "stays silent and never uses Famine when the setting is #{setting.inspect} (unused)" do
+        spell_process = barbarian_spell_process(setting)
+
+        expect { spell_process.send(:check_health, build_game_state) }.not_to raise_error
+
+        expect(DRC).not_to have_received(:message)
+        expect(DRCA).not_to have_received(:activate_barb_buff?)
+      end
+    end
+
+    it 'uses Famine at or below health_threshold with inner fire at or above inner_fire_threshold' do
+      allow(DRStats).to receive(:health).and_return(50)
+      allow(DRStats).to receive(:mana).and_return(30)
+      spell_process = barbarian_spell_process({ 'health_threshold' => 50, 'inner_fire_threshold' => 30 })
+
+      spell_process.send(:check_health, build_game_state)
+
+      expect(DRC).to have_received(:message).with('Activating FAMINE as your health is at or below the threshold of 50').once
+      expect(DRCA).to have_received(:activate_barb_buff?).with('Famine').once
+    end
+
+    # base.yaml, validate and the YARD all accept any number, not just whole ones.
+    it 'accepts a decimal threshold without a warning' do
+      allow(DRStats).to receive(:health).and_return(50)
+      allow(DRStats).to receive(:mana).and_return(30)
+      spell_process = barbarian_spell_process({ 'health_threshold' => 50.5, 'inner_fire_threshold' => 30 })
+
+      spell_process.send(:check_health, build_game_state)
+
+      expect(DRC).not_to have_received(:message).with(/\A\*\*\* combat-trainer/)
+      expect(DRCA).to have_received(:activate_barb_buff?).with('Famine').once
+    end
+
+    it 'leaves Famine alone above health_threshold, below inner_fire_threshold, or while Famine is up' do
+      spell_process = barbarian_spell_process({ 'health_threshold' => 50, 'inner_fire_threshold' => 30 })
+
+      allow(DRStats).to receive(:health).and_return(51)
+      spell_process.send(:check_health, build_game_state)
+
+      allow(DRStats).to receive(:health).and_return(40)
+      allow(DRStats).to receive(:mana).and_return(29)
+      spell_process.send(:check_health, build_game_state)
+
+      allow(DRStats).to receive(:mana).and_return(80)
+      DRSpells._set_active_spells({ 'Famine' => 100 })
+      spell_process.send(:check_health, build_game_state)
+
+      expect(DRCA).not_to have_received(:activate_barb_buff?)
+      expect(DRC).not_to have_received(:message)
+    end
+
+    # Only Barbarians read the setting; an include file shared with alts of other
+    # guilds must not warn them about an ability they lack at every start.
+    it 'does not check or warn about a bad setting for a non-Barbarian' do
+      allow(DRStats).to receive(:barbarian?).and_return(false)
+      allow(DRStats).to receive(:empath?).and_return(false)
+      spell_process = barbarian_spell_process({ 'health_threshold' => 50 })
+
+      spell_process.send(:check_health, build_game_state)
+
+      expect(DRC).not_to have_received(:message)
+      expect(spell_process.instance_variable_get(:@barb_healing)).to eq({})
+      expect(DRCA).not_to have_received(:activate_barb_buff?)
+    end
+  end
+
+  # ===========================================================================
   # Necromancer callers -- UNGUARDED (no select filter): the central guard is what
   # protects them, and it must also clear the casting_* sub-flag they set BEFORE
   # calling prepare_spell, or necro_casting? sticks true and suppresses
