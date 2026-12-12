@@ -3,6 +3,7 @@ require 'ostruct'
 require 'tmpdir'
 
 require_relative 'spec_helper'
+require_relative 'support/repair_default_use_examples'
 
 load_lic_class('crossing-repair.lic', 'CrossingRepair')
 
@@ -1374,4 +1375,10 @@ RSpec.describe 'CrossingRepair performance script' do
     expect { CrossingRepair.new }.to raise_error(SystemExit)
     expect($started_scripts).to be_empty
   end
+end
+
+# Default use, driven from the command line: training-manager after every
+# hunt, by hand with no words or a town, and t2 task profiles.
+RSpec.describe 'crossing-repair in default use' do
+  it_behaves_like 'the repair default use', CrossingRepair, 'crossing-repair'
 end
