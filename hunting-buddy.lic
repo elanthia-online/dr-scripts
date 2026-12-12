@@ -141,10 +141,12 @@ class HuntingBuddy
   # COMBAT_TRAINER_STOP_TIMEOUT.
   COMBAT_TRAINER_KILL_TIMEOUT = 10
 
-  # What main says when it ends every remaining hunt, by the cause #hunt
-  # left in @stop_hunting_cause; any other cause (none, or :too_injured from
-  # the room search) reads as manual intervention.
+  # What main says when it ends every remaining hunt (or a hunt a stop
+  # called off before it began), by the cause #hunt or the room search left
+  # in @stop_hunting_cause; any other cause (none) reads as manual
+  # intervention.
   STOP_ALL_HUNTING_WHY = {
+    too_injured: 'you are too injured to hunt',
     combat_trainer_stopped: 'combat-trainer is not running',
     combat_trainer_stuck: 'combat-trainer could not be stopped',
     combat_trainer_refused: 'Lich refused to start combat-trainer'
@@ -351,13 +353,33 @@ class HuntingBuddy
   # called while #initialize ran (the first hunt then stops all hunting at
   # once), and ends in safe_room wearing the combat gear set.
   #
+  # A stop_hunting that lands while a hunt is being set up is honoured at
+  # the next step. A stop during the bundling rope trip skips the
+  # restock. During the before scripts (the rest of them do not run), the
+  # prehunt buffs (a stop during the walk to the buffing room skips the
+  # buff), a room search that ends without a room (see
+  # #search_rooms_for_hunting? for where the search itself ends) or the walk
+  # to an escort zone's base (the escort is not taken), all hunting stops
+  # there, as for a stop between hunts: the hunt's after scripts run and no
+  # later hunt does.
+  # Once a room is found, the stop ends the hunt the way a stop during it
+  # would: #hunt still runs the plugins' before_hunt/after_hunt (a
+  # find_room plugin's room claim is released in after_hunt), the escort
+  # out and the after scripts run, but the during scripts are not started
+  # just to be stopped. A room is found by a find_room plugin, by entering
+  # an escort zone, or by the ordinary search when the room check took the
+  # room before it saw the stop: one that lands in the 1 s wait after a
+  # SEARCH that named a hiding buddy, or in lich-5's mana PERC of a room the
+  # check accepted, and the too-injured stop when lich-5 accepts that room.
+  #
   # @return [void]
   def main
     # A stop that came while this run was being built: no rope check or
     # bank and shop trip before the first hunt says it is stopping.
+    # A stop during the rope trip skips the restock too.
     unless @stop_hunting
       check_bundling_rope
-      run_blocking_script('restock') unless @settings.sell_loot_skip_bank
+      run_blocking_script('restock') unless @settings.sell_loot_skip_bank || @stop_hunting
     end
 
     @hunting_info.each_with_index do |info, index|
@@ -369,11 +391,7 @@ class HuntingBuddy
         plan.each_pair { |name, value| echo("  #{name}: #{value}") }
       end
 
-      if @stop_hunting
-        why = STOP_ALL_HUNTING_WHY.fetch(@stop_hunting_cause, 'manual intervention')
-        skip_hunt("***STATUS*** Stopping all hunting because #{why}", plan.during_actions, plan.after_actions)
-        break
-      end
+      break if end_all_hunting_if_stopped(plan)
 
       if @stopped_for_bleeding
         stop_for_bleeding(plan.during_actions, plan.after_actions)
@@ -388,7 +406,8 @@ class HuntingBuddy
       end
 
       # Execute scripts to run before the hunt
-      execute_actions(plan.before_actions)
+      execute_actions(plan.before_actions, until_stopped: true)
+      break if end_all_hunting_if_stopped(plan)
 
       if plan.stop_on_no_moons && !DRCMM.moons_visible?
         skip_hunt("***STATUS*** Skipping hunt because no moons", plan.during_actions, plan.after_actions)
@@ -412,27 +431,42 @@ class HuntingBuddy
       end
 
       check_prehunt_buffs
+      break if end_all_hunting_if_stopped(plan)
 
       # We need to find a hunting room when we start our first hunt
       # or on subsequent hunts if where we currently are isn't where
       # that next hunt wants to be. These checks help reduce moving
       # around if it's fine for us to start the next hunt in the same spot.
-      if index == 0 || !in_hunting_zone?(plan.hunting_zones)
-        next unless find_hunting_room?(plan.hunting_zones, plan.waiting_room, plan.prefer_buddies, plan.avoid_buddies)
-      end
+      needs_room = index == 0 || !in_hunting_zone?(plan.hunting_zones)
+      room_found = !needs_room || find_hunting_room?(plan.hunting_zones, plan.waiting_room, plan.prefer_buddies, plan.avoid_buddies)
 
       if @stopped_for_bleeding
         stop_for_bleeding(plan.during_actions, plan.after_actions)
         break
       end
 
-      # Execute background scripts to run during the hunt
-      execute_nonblocking_actions(plan.during_actions)
+      unless room_found
+        # A search called off by a stop ends all hunting; one that gave up
+        # moves on to the next hunt.
+        break if end_all_hunting_if_stopped(plan)
+
+        next
+      end
+
+      # A stop since the room was found (or the search found you too injured):
+      # #hunt returns at once, after its plugin hooks.
+      stopped_before_hunt = @stop_hunting
+      if stopped_before_hunt
+        DRC.message("***STATUS*** Stopping because #{stop_all_hunting_why}")
+      else
+        # Execute background scripts to run during the hunt
+        execute_nonblocking_actions(plan.during_actions)
+      end
 
       hunt(plan)
 
       # Stop background scripts that ran during the hunt
-      stop_actions(plan.during_actions)
+      stop_actions(plan.during_actions) unless stopped_before_hunt
 
       DRCI.stow_hand('left') unless !DRC.right_hand || !DRC.left_hand
       while DRC.bput('stow feet', /You pick up/, /Stow what/) =~ /You pick up/
@@ -454,6 +488,30 @@ class HuntingBuddy
     worngear = @settings.combat_trainer_gear_set || "standard"
     EquipmentManager.new(@settings).wear_equipment_set?(worngear)
   end
+
+  # Ends all hunting, at whichever step of #main it is called, if
+  # stop_hunting has been called: says why ("Stopping all hunting because
+  # ..."), stops the hunt's during scripts and runs its after scripts
+  # (#skip_hunt). #main breaks out of its hunt loop when it returns true.
+  #
+  # @param plan [HuntPlan] the hunt being set up
+  # @return [Boolean] true when it ended all hunting; false (and nothing
+  #   done) when no stop is pending
+  def end_all_hunting_if_stopped(plan)
+    return false unless @stop_hunting
+
+    skip_hunt("***STATUS*** Stopping all hunting because #{stop_all_hunting_why}", plan.during_actions, plan.after_actions)
+    true
+  end
+
+  # Why hunting stopped, for the status lines: the STOP_ALL_HUNTING_WHY
+  # text for @stop_hunting_cause, else "manual intervention".
+  #
+  # @return [String]
+  def stop_all_hunting_why
+    STOP_ALL_HUNTING_WHY.fetch(@stop_hunting_cause, 'manual intervention')
+  end
+  private :end_all_hunting_if_stopped, :stop_all_hunting_why
 
   # Ends a hunt that won't go ahead (or all hunting): says why, stops the
   # hunt's during scripts and runs its after scripts.
@@ -498,9 +556,17 @@ class HuntingBuddy
   #
   # @param actions [Array<String>, nil] actions such as "sell-loot" or
   #   "buff prehunt"
+  # @param until_stopped [Boolean] when true, starts no further action once
+  #   stop_hunting has been called (the hunt's before scripts); after scripts
+  #   always all run
   # @return [void]
-  def execute_actions(actions)
+  # @example
+  #   execute_actions(['sell-loot', 'buff prehunt'])
+  #   execute_actions(plan.before_actions, until_stopped: true)
+  def execute_actions(actions, until_stopped: false)
     (actions.nil? ? [] : actions).each do |action|
+      break if until_stopped && @stop_hunting
+
       DRC.message("***STATUS*** EXECUTE #{action}")
       script_name, script_args = parse_action(action)
       run_blocking_script(script_name, script_args)
@@ -641,13 +707,15 @@ class HuntingBuddy
   end
 
   # Walks to prehunt_buffing_room and runs ;buff with the prehunt_buff_waggle
-  # set, if that waggle set exists.
+  # set, if that waggle set exists. A stop_hunting that lands during the walk
+  # skips the buff.
   #
   # @return [void]
   def check_prehunt_buffs
     return unless @settings.waggle_sets[@prehunt_buff_waggle]
 
     walking { DRCT.walk_to(@prehunt_buffing_room) }
+    return if @stop_hunting
 
     run_blocking_script('buff', [@prehunt_buff_waggle])
   end
@@ -710,7 +778,8 @@ class HuntingBuddy
   # @param avoid_buddies [Boolean] treat a room with a hunting buddy in it
   #   (seen, found hiding or heard) as occupied, unless they're in your group
   # @return [Boolean, Object] true when a room was found (or an escort zone
-  #   entered), false when the search gave up; a find_room plugin's result
+  #   entered), false when the search gave up or a stop_hunting called it
+  #   off (an escort zone is then not entered); a find_room plugin's result
   #   is returned as-is
   def find_hunting_room?(zones_to_search, waiting_room, prefer_buddies = false, avoid_buddies = false)
     # Game-cased names (the game capitalises them; DRRoom.pcs and
@@ -728,16 +797,13 @@ class HuntingBuddy
 
     return false if zones_to_search.empty?
 
-    # Entering an escort zone always succeeds, so a leading escort zone is
-    # simply entered. Otherwise the rooms of every ordinary zone are searched
+    # Entering an escort zone succeeds unless a stop comes during the walk to
+    # it, so a leading escort zone is simply entered. Otherwise the rooms of every ordinary zone are searched
     # together, in :zone: list order, and the first escort zone in the list
     # is the fallback if that search gives up (after hunting_room_max_searches
     # rounds, each followed by a 20-40 second wait).
     leading_escort = escort_zone_info(zones_to_search.first)
-    if leading_escort
-      enter_escort_zone(leading_escort)
-      return true
-    end
+    return enter_escort_zone(leading_escort) if leading_escort
 
     rooms_to_search = zones_to_search.reject { |zone| escort_zone_info(zone) }.flat_map { |zone| hunting_zone_rooms(zone) }
     fallback_escort = zones_to_search.lazy.filter_map { |zone| escort_zone_info(zone) }.first
@@ -755,7 +821,6 @@ class HuntingBuddy
     return false if @stop_hunting
 
     enter_escort_zone(fallback_escort)
-    true
   end
 
   # The base-hunting.yaml escort zone with this name, unless your
@@ -770,14 +835,19 @@ class HuntingBuddy
   end
 
   # Walks to an escort zone's entrance and takes the escort in; main takes
-  # the escort out again after the hunt.
+  # the escort out again after the hunt. A stop_hunting that lands during
+  # the walk leaves the escort untaken.
   #
   # @param escort_info [Hash] an escort_zones entry (base, area, enter)
-  # @return [void]
+  # @return [Boolean] true when the escort was taken in; false (no escort,
+  #   @exit left unset) when a stop came during the walk to its base
   def enter_escort_zone(escort_info)
     walking { DRCT.walk_to(escort_info['base']) }
+    return false if @stop_hunting
+
     run_blocking_script('bescort', [escort_info['area'], escort_info['enter']])
     @exit = [escort_info['area'], 'exit']
+    true
   end
 
   # Room ids for one hunting zone (see zone_rooms), saying when a custom zone
@@ -796,105 +866,137 @@ class HuntingBuddy
   # Walks the given rooms looking for one to hunt in, using the
   # hunting_buddies/hunting_nemesis rules and the empty-room check.
   #
+  # A stop_hunting that lands during the search (a fleet manager, the coordinator,
+  # combat-trainer) ends it at the next room where lich-5 asks the room
+  # check, before that room's SEARCH and say, with no more rounds or waits
+  # between them. One that lands while the room check runs ends it
+  # there too, once the SEARCH returns (no say, no listen) or at the next
+  # half second of the 10 s listen for buddies, so the room is not taken.
+  # The room check throws out of DRCT.find_empty_room for that: answering
+  # "this room will do" would not end it, since lich-5
+  # still checks the room's mana (a PERC) and, with
+  # hunting_room_strict_mana, goes on searching when the room is short. A
+  # stop that lands while it walks, or while it waits between rounds, takes
+  # effect at the next room it reaches; a room the walk could not reach is
+  # skipped without the check. With prefer_buddies, lich-5's first (buddy)
+  # pass asks the check only in rooms holding a hunting buddy, so a stop
+  # during that pass takes effect at the next such room or, failing one,
+  # once the pass has walked every room, at the first room of the
+  # empty-room pass. Ending the buddy pass sooner needs a change in lich-5.
+  #
   # @param rooms_to_search [Array<Integer>] candidate rooms, in priority order
   # @param waiting_room [Integer] room to wait in between search attempts
   # @param prefer_buddies [Boolean] look first for a room a hunting buddy is in
   # @param avoid_buddies [Boolean] treat a room with a hunting buddy in it
   #   (seen, found hiding or heard) as occupied, unless they're in your group
-  # @return [Boolean] whether a room was found
+  # @return [Boolean] whether a room was found; false when a stop_hunting
+  #   ended the search. When the search finds you too injured to search, true
+  #   if lich-5 accepts that room; false if its mana check rejects it
+  #   (hunting_room_min_mana set, not a Moon Mage or Trader), since the stop
+  #   then ends the search at the next room
   def search_rooms_for_hunting?(rooms_to_search, waiting_room, prefer_buddies, avoid_buddies)
     echo "Aggregated hunting room list: #{rooms_to_search}" if $debug_mode_hunting
 
     # find_empty_room walks the rooms with DRCT.walk_to: mark the walk as
     # #walking does (set and cleared by hand only because the call is long).
     @walking = true
-    DRCT.find_empty_room(rooms_to_search, waiting_room,
-                         lambda do |_search_attempt|
-                           # Skip room if has more people than your max limit
-                           return false if DRRoom.pcs.size > @hunting_buddies_max
-                           # Skip if one of your nemesis is in the room
-                           return false if (DRRoom.pcs & UserVars.hunting_nemesis).any?
+    found = catch do |search_stopped|
+      DRCT.find_empty_room(rooms_to_search, waiting_room,
+                           lambda do |_search_attempt|
+                             throw search_stopped, false if @stop_hunting
 
-                           unless avoid_buddies
-                             # Continue if one of your friends is in the room
-                             return true if (DRRoom.pcs & UserVars.friends).any?
-                           end
-                           # Skip if anyone not in your group is in the room
-                           return false if (DRRoom.pcs - DRRoom.group_members).any?
+                             # Skip room if has more people than your max limit
+                             return false if DRRoom.pcs.size > @hunting_buddies_max
+                             # Skip if one of your nemesis is in the room
+                             return false if (DRRoom.pcs & UserVars.hunting_nemesis).any?
 
-                           # No visible friends in the room and no visible people
-                           # A buddy's (capitalised) name as a whole word ("Will" shouldn't match
-                           # "will not"), on a room line (ROOM_LINE), and not inside someone
-                           # else's quoted words (BEFORE_ANY_QUOTE).
-                           UserVars.friends.each do |friend|
-                             Flags.add("hunting-buddy-room-check-#{friend}",
-                                       /\A#{ROOM_LINE}#{BEFORE_ANY_QUOTE}\b#{Regexp.escape(friend)}\b/)
-                           end
-                           # Each of these only counts on a room line (ROOM_LINE) and outside
-                           # anyone's quoted words (BEFORE_ANY_QUOTE), so talk from elsewhere
-                           # doesn't mark the room occupied.
-                           Flags.add('hunting-buddy-room-check',
-                                     # someone else speaks. Others "say/ask/exclaim" in the
-                                     # third person ("Bob politely says, ..."), our own echo of
-                                     # the empty_hunting_room_messages line in the first ("You
-                                     # say, ..."), so the verb form alone tells them apart --
-                                     # whatever precedes the speaker (tags, a prompt, spaces).
-                                     # Up to 60 characters or tags may sit between the verb and
-                                     # the `, "` (an adverb's </preset>, "to Bob", "you").
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}\b(?:says|asks|exclaims)\b(?:[^,"]|<[^>]*>){0,60}?, "/,
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}You hear/,
-                                     # someone attacks from the shadows
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}Someone snipes a/,
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}leaps from hiding and ambushes/,
-                                     # someone is already hunting here
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}[A-Z][a-z]+ begins to advance/,
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}[A-Z][a-z]+ (jabs|slices|draws|chops|sweeps|lunges|thrusts|claws|gouges|elbows|kicks|punches|knees|shoves|lobs|throws|hurls|fires|shoots|feints) (a|an|some|his|her|their)/)
-                           case DRC.bput('search', 'roundtime', "You're not in any condition to be searching around")
-                           when /roundtime/i
-                             # The SEARCH result lines, read back from the (tag-stripped) game
-                             # text; only the game's own lines, not quoted player text.
-                             data = reget(40).reverse.take_while { |x| x !~ /^[^"]*?You search around/ }
-                             if data.grep(/^[^"]*?(?:vague silhouette|You notice \w+, who is|see signs that)/).any?
-                               pause
-                               waitrt?
-                               # Someone is hidden here. Take the room only if a buddy has been named
-                               # (found by the SEARCH, or speaking up) -- with avoid_buddies, only if
-                               # every buddy named is in your group.
-                               named = UserVars.friends.select { |friend| Flags["hunting-buddy-room-check-#{friend}"] }
-                               return false if named.empty?
-
-                               return !avoid_buddies || (named - DRRoom.group_members).empty?
+                             unless avoid_buddies
+                               # Continue if one of your friends is in the room
+                               return true if (DRRoom.pcs & UserVars.friends).any?
                              end
-                             fput("say #{@settings.empty_hunting_room_messages.sample}") unless @settings.empty_hunting_room_messages.empty?
-                             room_is_empty = true
-                             20.times do |_|
-                               pause 0.5
-                               # A buddy was heard: the room is theirs to share by default; with
-                               # avoid_buddies only buddies in your group are welcome.
-                               heard = UserVars.friends.select { |friend| Flags["hunting-buddy-room-check-#{friend}"] }
-                               return !avoid_buddies || (heard - DRRoom.group_members).empty? unless heard.empty?
-                               return false if Flags['hunting-buddy-room-check']
+                             # Skip if anyone not in your group is in the room
+                             return false if (DRRoom.pcs - DRRoom.group_members).any?
 
-                               welcome = avoid_buddies ? DRRoom.group_members : DRRoom.group_members + UserVars.friends
-                               room_is_empty = (DRRoom.pcs - welcome).empty?
+                             # No visible friends in the room and no visible people
+                             # A buddy's (capitalised) name as a whole word ("Will" shouldn't match
+                             # "will not"), on a room line (ROOM_LINE), and not inside someone
+                             # else's quoted words (BEFORE_ANY_QUOTE).
+                             UserVars.friends.each do |friend|
+                               Flags.add("hunting-buddy-room-check-#{friend}",
+                                         /\A#{ROOM_LINE}#{BEFORE_ANY_QUOTE}\b#{Regexp.escape(friend)}\b/)
                              end
-                             room_is_empty
-                           when /You're not in any condition to be searching around/i
-                             DRC.message("***STATUS*** You're too injured to hunt!")
-                             @stop_hunting = true
-                             @stop_hunting_cause = :too_injured
-                             @stopped_for_bleeding = bleeding?
-                             # Ironically, return true so the search for a suitable hunting room
-                             # stops and then the hunting buddy loop will detect that you need help
-                             # sooner rather than later.
-                             true
-                           end
-                         end,
-                         @settings.hunting_room_min_mana,
-                         @settings.hunting_room_strict_mana,
-                         @settings.hunting_room_max_searches,
-                         prefer_buddies)
-        .tap { @walking = false }
+                             # Each of these only counts on a room line (ROOM_LINE) and outside
+                             # anyone's quoted words (BEFORE_ANY_QUOTE), so talk from elsewhere
+                             # doesn't mark the room occupied.
+                             Flags.add('hunting-buddy-room-check',
+                                       # someone else speaks. Others "say/ask/exclaim" in the
+                                       # third person ("Bob politely says, ..."), our own echo of
+                                       # the empty_hunting_room_messages line in the first ("You
+                                       # say, ..."), so the verb form alone tells them apart --
+                                       # whatever precedes the speaker (tags, a prompt, spaces).
+                                       # Up to 60 characters or tags may sit between the verb and
+                                       # the `, "` (an adverb's </preset>, "to Bob", "you").
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}\b(?:says|asks|exclaims)\b(?:[^,"]|<[^>]*>){0,60}?, "/,
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}You hear/,
+                                       # someone attacks from the shadows
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}Someone snipes a/,
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}leaps from hiding and ambushes/,
+                                       # someone is already hunting here
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}[A-Z][a-z]+ begins to advance/,
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}[A-Z][a-z]+ (jabs|slices|draws|chops|sweeps|lunges|thrusts|claws|gouges|elbows|kicks|punches|knees|shoves|lobs|throws|hurls|fires|shoots|feints) (a|an|some|his|her|their)/)
+                             case DRC.bput('search', 'roundtime', "You're not in any condition to be searching around")
+                             when /roundtime/i
+                               # A stop that landed during the SEARCH: no say, no listen.
+                               throw search_stopped, false if @stop_hunting
+
+                               # The SEARCH result lines, read back from the (tag-stripped) game
+                               # text; only the game's own lines, not quoted player text.
+                               data = reget(40).reverse.take_while { |x| x !~ /^[^"]*?You search around/ }
+                               if data.grep(/^[^"]*?(?:vague silhouette|You notice \w+, who is|see signs that)/).any?
+                                 pause
+                                 waitrt?
+                                 # Someone is hidden here. Take the room only if a buddy has been named
+                                 # (found by the SEARCH, or speaking up) -- with avoid_buddies, only if
+                                 # every buddy named is in your group.
+                                 named = UserVars.friends.select { |friend| Flags["hunting-buddy-room-check-#{friend}"] }
+                                 return false if named.empty?
+
+                                 return !avoid_buddies || (named - DRRoom.group_members).empty?
+                               end
+                               fput("say #{@settings.empty_hunting_room_messages.sample}") unless @settings.empty_hunting_room_messages.empty?
+                               room_is_empty = true
+                               20.times do |_|
+                                 pause 0.5
+                                 throw search_stopped, false if @stop_hunting
+
+                                 # A buddy was heard: the room is theirs to share by default; with
+                                 # avoid_buddies only buddies in your group are welcome.
+                                 heard = UserVars.friends.select { |friend| Flags["hunting-buddy-room-check-#{friend}"] }
+                                 return !avoid_buddies || (heard - DRRoom.group_members).empty? unless heard.empty?
+                                 return false if Flags['hunting-buddy-room-check']
+
+                                 welcome = avoid_buddies ? DRRoom.group_members : DRRoom.group_members + UserVars.friends
+                                 room_is_empty = (DRRoom.pcs - welcome).empty?
+                               end
+                               room_is_empty
+                             when /You're not in any condition to be searching around/i
+                               DRC.message("***STATUS*** You're too injured to hunt!")
+                               @stop_hunting = true
+                               @stop_hunting_cause = :too_injured
+                               @stopped_for_bleeding = bleeding?
+                               # Ironically, return true so the search for a suitable hunting room
+                               # stops and then the hunting buddy loop will detect that you need help
+                               # sooner rather than later.
+                               true
+                             end
+                           end,
+                           @settings.hunting_room_min_mana,
+                           @settings.hunting_room_strict_mana,
+                           @settings.hunting_room_max_searches,
+                           prefer_buddies)
+    end
+    @walking = false
+    found
   end
 
   # ------------------------------------------------------------
