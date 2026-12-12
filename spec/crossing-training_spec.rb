@@ -233,6 +233,103 @@ RSpec.describe CrossingTraining do
       expect(DRCA).to have_received(:cast?)
     end
   end
+  # After a symbiosis cast, cast_spell moves the spell's stored extra mana
+  # ('more' in its UserVars.discerns entry): down by one (not below 0) when
+  # the cast fails, up by one when it learned less than
+  # symbiosis_learning_threshold. check_discern wrote the entry at the top of
+  # cast_spell, but `;discern reset` (discern.lic: UserVars.discerns = {}) can
+  # empty it on its own thread before the cast resolves, and a symbiosis
+  # discern that drew no recognised reply stores an entry without 'more'.
+  describe '#cast_spell symbiosis bookkeeping (UserVars.discerns more)' do
+    let(:settings) do
+      OpenStruct.new(
+        cambrinth_items: [{ 'name' => 'cambrinth armband', 'cap' => 32, 'stored' => true }],
+        symbiosis_learning_threshold: 2 # the profiles/base.yaml default
+      )
+    end
+    let(:symbiosis_spell) { { 'abbrev' => 'ease', 'mana' => 5, 'symbiosis' => true, 'cast' => 'cast', 'cambrinth' => [[]] } }
+
+    before(:each) do
+      allow(trainer).to receive(:waitcastrt?)
+      allow(trainer).to receive(:pause)
+      allow(DRSkill).to receive(:getxp).and_return(10) # no learning
+    end
+
+    it 'survives a failed cast after ;discern reset emptied UserVars.discerns, and does not re-create the entry' do
+      allow(DRCA).to receive(:check_discern) do |data, _settings|
+        UserVars.discerns = {} # ;discern reset ran while the spell was preparing
+        data
+      end
+      allow(DRCA).to receive(:cast?).and_return(false)
+
+      expect { trainer.cast_spell(symbiosis_spell, 'Augmentation') }.not_to raise_error
+
+      expect(UserVars.discerns).to eq({})
+    end
+
+    it 'survives a failed cast when UserVars.discerns is not set at all' do
+      UserVars.discerns = nil
+      allow(DRCA).to receive(:cast?).and_return(false)
+
+      expect { trainer.cast_spell(symbiosis_spell, 'Augmentation') }.not_to raise_error
+
+      expect(UserVars.discerns).to be_nil
+    end
+
+    it 'counts a missing more as 0 on a failed cast: stores 0, not -1' do
+      UserVars.discerns = { 'ease' => { 'mana' => 1, 'cambrinth' => nil } }
+      allow(DRCA).to receive(:cast?).and_return(false)
+
+      expect { trainer.cast_spell(symbiosis_spell, 'Augmentation') }.not_to raise_error
+
+      expect(UserVars.discerns['ease']).to eq({ 'mana' => 1, 'cambrinth' => nil, 'more' => 0 })
+    end
+
+    it 'counts a non-numeric more as 0 on a cast that learned too little: stores 1' do
+      UserVars.discerns = { 'ease' => { 'mana' => 1, 'more' => 'lots' } }
+      allow(DRSkill).to receive(:getxp).and_return(10, 11) # +1, one short of the threshold of 2
+
+      expect { trainer.cast_spell(symbiosis_spell, 'Augmentation') }.not_to raise_error
+
+      expect(UserVars.discerns['ease']['more']).to eq(1)
+    end
+
+    it 'lowers more by one on a failed cast (2 -> 1), never below 0' do
+      UserVars.discerns = { 'ease' => { 'min' => 5, 'more' => 2 } }
+      allow(DRCA).to receive(:cast?).and_return(false)
+
+      3.times { trainer.cast_spell(symbiosis_spell, 'Augmentation') }
+
+      expect(UserVars.discerns['ease']['more']).to eq(0)
+    end
+
+    it 'lowers more by exactly one on a failed cast (2 -> 1)' do
+      UserVars.discerns = { 'ease' => { 'min' => 5, 'more' => 2 } }
+      allow(DRCA).to receive(:cast?).and_return(false)
+
+      trainer.cast_spell(symbiosis_spell, 'Augmentation')
+
+      expect(UserVars.discerns['ease']['more']).to eq(1)
+    end
+
+    it 'raises more by one when the cast learned less than the threshold (2 -> 3)' do
+      UserVars.discerns = { 'ease' => { 'min' => 5, 'more' => 2 } }
+      allow(DRSkill).to receive(:getxp).and_return(10, 11)
+
+      trainer.cast_spell(symbiosis_spell, 'Augmentation')
+
+      expect(UserVars.discerns['ease']['more']).to eq(3)
+    end
+
+    it 'leaves more alone when the cast learned enough' do
+      UserVars.discerns = { 'ease' => { 'min' => 5, 'more' => 2 } }
+      allow(DRSkill).to receive(:getxp).and_return(10, 12) # +2, exactly the threshold of 2
+
+      trainer.cast_spell(symbiosis_spell, 'Augmentation')
+
+      expect(UserVars.discerns['ease']['more']).to eq(2)
+    end
+  end
 end
 
 # ===========================================================================
