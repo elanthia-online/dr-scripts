@@ -995,8 +995,8 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
         # A real profile cannot split them: stop_hunting_if_bleeding turns on
         # hunting-buddy's own bleed check too. The buddy's is off here (the
         # before block) so only combat-trainer's stop names the cause. Either
-        # way the stop path ends hunting before #main reaches
-        # stop_for_bleeding, so its retreat and tendme stop do not run.
+        # way #main's stop path then winds down by stop_for_bleeding, with
+        # its retreat and tendme stop ('#main' in hunting_buddy_spec).
         $HUNTING_BUDDY = buddy
         clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
           $bleeding = true if clock.elapsed == 5
@@ -1019,7 +1019,7 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
         $bleeding = nil
       end
 
-      it "with hunting-buddy's own bleed check on too, as a real profile has it, leaves both the :bleeding stop and stopped_for_bleeding set" do
+      it "with hunting-buddy's own bleed check on too, as a real profile has it, leaves both the :bleeding stop and stopped_for_bleeding set, and #main's stop path then winds down as a bleed stop" do
         buddy.instance_variable_get(:@settings).stop_hunting_if_bleeding = true
         $HUNTING_BUDDY = buddy
         bound_hunt_loop(buddy, on_pause: lambda { |clock|
@@ -1035,8 +1035,110 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
         # hunt_stop_reason above comes from hunting-buddy's own check; this pins combat-trainer's cause.
         expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:bleeding)
         expect(DRC).to have_received(:message).with('***STATUS*** Stopping because bleeding')
+        expect(retreats.size).to eq(1) # the hunt's own retreat once combat-trainer has exited
+
+        # #main's next step: the stop path ends all hunting the bleed way,
+        # retreating again and stopping tendme.
+        allow(Script).to receive(:running?).with('tendme').and_return(true)
+        allow(buddy).to receive(:stop_script)
+        expect(buddy.send(:end_all_hunting_if_stopped, HuntingBuddy::HuntPlan.new(args: []))).to be(true)
+        expect(DRC).to have_received(:message).with('***STATUS*** Stopping all hunting because bleeding')
+        expect(retreats).to eq([{ running: false, script_running: false }] * 2)
+        expect(buddy).to have_received(:stop_script).with('tendme')
       ensure
         $bleeding = nil
+      end
+
+      # base.yaml's stop_hunting_if_bleeding gives combat-trainer a
+      # heal-over-time grace (SafetyProcess#bleeding_stop_reason: no stop while
+      # Heal, Regenerate or Devour is active and vitality is at or above
+      # safety_escape_health_threshold, 80 when blank). hunting-buddy's own
+      # bleed check, which the same key turns on, has no grace and ends the
+      # hunt on the first bleeding tick. The user kept that strict stop;
+      # base.yaml and base-help.yaml say the grace then covers only
+      # combat-trainer's last kill. Every example bleeds from +5 s.
+      %w[Heal Regenerate Devour].each do |spell|
+        context "with a bleed while a heal-over-time (#{spell}) is active, at vitality 95" do
+          before do
+            DRSpells._set_active_spells({ spell => 20 })
+            allow(DRStats).to receive(:health).and_return(95)
+          end
+
+          after do
+            DRSpells._set_active_spells({})
+            $bleeding = nil
+          end
+
+          it "hunts out the whole duration with only combat-trainer's bleed check on: its heal-over-time grace" do
+            $HUNTING_BUDDY = buddy
+            clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+              $bleeding = true if clock.elapsed == 5
+              run_combat_trainer_script
+            })
+
+            buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+            expect(buddy.hunt_stop_reason).to eq(:duration)
+            expect(clock.ticks).to eq(61)
+            expect(trainers.first.last_stop_reason).to be_nil
+            expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
+            expect(cleanup_steps).to eq(%w[kill clear_magic dismiss_pet stow])
+          end
+
+          it "stops on the first bleeding tick once hunting-buddy's own bleed check is on, as stop_hunting_if_bleeding turns it on in a real profile: no grace for the hunt under hunting-buddy" do
+            buddy.instance_variable_get(:@settings).stop_hunting_if_bleeding = true
+            $HUNTING_BUDDY = buddy
+            clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+              $bleeding = true if clock.elapsed == 5
+              run_combat_trainer_script
+            })
+
+            buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+            expect(buddy.hunt_stop_reason).to eq(:bleeding)
+            expect(buddy.stopped_for_bleeding).to be(true)
+            expect(DRC).to have_received(:message).with('***STATUS*** Stopping because bleeding')
+            expect(clock.ticks).to eq(5) # the first tick after the +5 s pause, as combat-trainer's graceless stop above
+            # combat-trainer did not stop for the bleed: hunting-buddy ended the
+            # hunt and stopped it the usual way, last kill included (the
+            # grace still holds during that kill).
+            expect(trainers.first.last_stop_reason).to be_nil
+            expect(buddy.instance_variable_get(:@stop_hunting_cause)).to be_nil
+            expect(cleanup_steps).to eq(%w[kill clear_magic dismiss_pet stow])
+          end
+        end
+      end
+
+      # Below the vitality floor the grace no longer holds, so both checks
+      # fire; hunting-buddy's still ends the hunt on the first bleeding tick.
+      context 'with a bleed while a heal-over-time (Regenerate) is active, at vitality 70 (below the floor)' do
+        before do
+          DRSpells._set_active_spells({ 'Regenerate' => 20 })
+          allow(DRStats).to receive(:health).and_return(70)
+        end
+
+        after do
+          DRSpells._set_active_spells({})
+          $bleeding = nil
+        end
+
+        it "stops on the first bleeding tick with hunting-buddy's own bleed check on" do
+          buddy.instance_variable_get(:@settings).stop_hunting_if_bleeding = true
+          $HUNTING_BUDDY = buddy
+          clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+            $bleeding = true if clock.elapsed == 5
+            run_combat_trainer_script
+          })
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(buddy.hunt_stop_reason).to eq(:bleeding)
+          expect(buddy.stopped_for_bleeding).to be(true)
+          expect(clock.ticks).to eq(5)
+          expect(trainers.first.last_stop_reason).to eq(:bleeding)
+          expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:bleeding)
+          expect(cleanup_steps).to eq(%w[clear_magic dismiss_pet stow])
+        end
       end
     end
   end

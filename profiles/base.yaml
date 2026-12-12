@@ -644,10 +644,18 @@ hunting_buddies_max: 2
 # A list of nemesis or people you do not want to hunt with.
 hunting_nemesis:
 # Stop the hunt when you start bleeding so you can get healed before you bleed out.
-# A heal-over-time spell (Empath Heal/Regenerate, Necromancer Devour) heals bleeds, so while
-# one of those is active the hunt does NOT stop on the bleed alone -- it only stops once your
-# vitality (health %) has also fallen below safety_escape_health_threshold (default 80). With
-# no heal-over-time active, the hunt stops as soon as you bleed.
+# combat-trainer's own bleed check: a heal-over-time spell (Empath Heal/Regenerate,
+# Necromancer Devour) heals bleeds, so while one of those is active it does NOT stop on the
+# bleed alone -- it only stops once your vitality (health %) has also fallen below
+# safety_escape_health_threshold (default 80). With no heal-over-time active, it stops as
+# soon as you bleed.
+# Under hunting-buddy, the hunt ends on the first bleeding tick even with a heal-over-time
+# active (hunting-buddy checks every second, then ends every remaining hunt). combat-trainer
+# then finishes its current kill, and during that kill (and during the last kill after any
+# other hunt stop) its heal-over-time grace still applies: it breaks off only once vitality
+# falls below safety_escape_health_threshold. With the deprecated safety_exit_on_bleeding
+# alone (this key false), hunting-buddy's check is off and combat-trainer's grace applies
+# for the whole hunt.
 # Set to false to keep hunting through bleeds; they are still tended in stride via ;tendme.
 stop_hunting_if_bleeding: true
 # Stop the hunt when you are stunned and your vitality (health %) is below
@@ -672,8 +680,10 @@ safety_concentration_minimum: 0
 #     on bleed/stun/health at all).
 #   * safety_exit_when_stunned uses it as the "low health" line for the stunned exit
 #     (falls back to 80 when blank).
-#   * With stop_hunting_if_bleeding, it is the vitality floor below which the hunt stops on a
-#     bleed even while a heal-over-time is active (falls back to 80 when blank).
+#   * With stop_hunting_if_bleeding, it is the vitality floor below which combat-trainer
+#     stops on a bleed even while a heal-over-time is active (falls back to 80 when blank).
+#     Under hunting-buddy the hunt itself ends on any bleed; the grace then covers only
+#     combat-trainer's last kill.
 # NOTE: because one value drives all three, raising it (e.g. 90) makes Vanish very eager AND
 # largely cancels the heal-over-time bleed grace (you are usually below it once bleeding).
 safety_escape_health_threshold:

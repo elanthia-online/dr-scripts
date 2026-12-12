@@ -3966,11 +3966,40 @@ RSpec.describe HuntingBuddy do
       expect(events.count([:run, 'prep', []])).to eq(1)
     end
 
-    # combat-trainer's :bleeding stop comes in through stop_hunting; with
-    # hunting-buddy's own bleed check on (the same stop_hunting_if_bleeding
-    # key) stopped_for_bleeding is set too. The stop path is checked first,
-    # so stop_for_bleeding's retreat and tendme stop do not run.
-    it 'ends all hunting by the stop path, without the bleed retreat or tendme stop, after a :bleeding stop_hunting that also left stopped_for_bleeding' do
+    # a bleed stop after a safety Vanish keeps the thief hidden, like the
+    # after-hunt retreat does.
+    it 'skips the bleed retreat, and says why, while combat-trainer reports the character unseen after a Vanish' do
+      $COMBAT_TRAINER = Class.new { def hidden_after_vanish? = true }.new
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] && buddy.stopped_for_bleeding = true }
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).not_to include([:retreat])
+      expect(events).to include([:message, 'Not retreating: still unseen after a Vanish.'])
+      expect(events).not_to include([:hunt, ['b']])
+      expect(without_messages.last).to eq([:run, 'second-after', []])
+    ensure
+      $COMBAT_TRAINER = nil
+    end
+
+    it 'still retreats on a bleed stop when combat-trainer reports the character seen' do
+      $COMBAT_TRAINER = Class.new { def hidden_after_vanish? = false }.new
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] && buddy.stopped_for_bleeding = true }
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events.count([:retreat])).to eq(1)
+      expect(events).not_to include([:message, 'Not retreating: still unseen after a Vanish.'])
+    ensure
+      $COMBAT_TRAINER = nil
+    end
+
+    # combat-trainer's :bleeding stop comes in through stop_hunting;
+    # with hunting-buddy's own bleed check on (the same
+    # stop_hunting_if_bleeding key) stopped_for_bleeding is set too. The
+    # stop path is checked first, so it must wind down as a bleed stop:
+    # retreat, stop tendme, then the next hunt's after scripts.
+    it 'ends all hunting as a bleed stop (retreat, tendme stop) after a :bleeding stop_hunting that also left stopped_for_bleeding' do
       allow(buddy).to receive(:hunt) do |plan|
         events << [:hunt, plan.args]
         buddy.stop_hunting(:bleeding)
@@ -3978,13 +4007,119 @@ RSpec.describe HuntingBuddy do
       end
       running << 'tendme'
 
+      run_main(hunt_info('during' => ['perf']), hunt_info('args' => ['b'], 'during' => ['second-during'], 'after' => ['second-after']))
+
+      after_first = events.drop_while { |event| event != [:message, '***STATUS*** Stopping all hunting because bleeding'] }
+      expect(after_first.reject { |e| e.first == :message }).to eq([[:retreat], [:stop, 'tendme'], [:run, 'second-after', []]])
+      expect(events).not_to include([:hunt, ['b']])
+      expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because you are bleeding'])
+      expect(events.count([:retreat])).to eq(1)
+    end
+
+    # a :bleeding stop_hunting alone (combat-trainer's bleed stop with
+    # hunting-buddy's own check off, as the deprecated safety_exit_on_bleeding
+    # alone leaves it) winds down as a bleed stop too.
+    it 'ends all hunting as a bleed stop (retreat, tendme stop) after a :bleeding stop_hunting with stopped_for_bleeding unset' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting(:bleeding)
+      end
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']), hunt_info('args' => ['b'], 'during' => ['second-during'], 'after' => ['second-after']))
+
+      after_first = events.drop_while { |event| event != [:message, '***STATUS*** Stopping all hunting because bleeding'] }
+      expect(after_first.reject { |e| e.first == :message }).to eq([[:retreat], [:stop, 'tendme'], [:run, 'second-after', []]])
+      expect(events).not_to include([:hunt, ['b']])
+    end
+
+    # a stop with any other cause keeps the plain stop path, with no
+    # retreat, even when you happen to be bleeding by then.
+    it 'keeps the plain stop path, without a retreat, for a stop_hunting with another cause' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting(:ct_vanish)
+      end
+
       run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
 
-      expect(events).not_to include([:hunt, ['b']])
-      expect(events).to include([:message, '***STATUS*** Stopping all hunting because you are bleeding'])
-      expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because bleeding'])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because combat-trainer stopped to escape with Khri Vanish'])
       expect(events).not_to include([:retreat])
       expect(without_messages.last).to eq([:run, 'second-after', []])
+    end
+
+    # #main checks for a bleed stop only at the top of the next hunt.
+    # When the bleed ended the last (or only) hunt, its loop just ends, so
+    # tendme must still be stopped (and the bleed line said) before the walk
+    # to the safe room. The hunt itself has already retreated and run its
+    # after scripts, so neither is repeated.
+    it 'stops tendme and says so before the safe-room walk when a combat-trainer :bleeding stop ends the only hunt' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting(:bleeding)
+        buddy.stopped_for_bleeding = true
+      end
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']))
+
+      expect(events.reject { |event| event.first == :message && event.last.match?(/EXECUTE|STOP /) }).to eq([
+                                                                                                              [:run, 'prep', []], [:find_room, ['rats']], [:start, 'perf'], [:hunt, ['a']],
+                                                                                                              [:stop, 'perf'], [:run, 'wrapup', ['x']],
+                                                                                                              [:message, '***STATUS*** Stopping all hunting because bleeding'], [:stop, 'tendme'],
+                                                                                                              [:message, '***STATUS*** Returning to safe room: 851']
+                                                                                                            ])
+    end
+
+    it 'stops tendme before the safe-room walk when a :bleeding stop_hunting alone ends the last of two hunts' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting(:bleeding) if plan.args == ['b']
+      end
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']), hunt_info('args' => ['b'], 'during' => ['second-during'], 'after' => ['second-after']))
+
+      tail = events.drop_while { |event| event != [:hunt, ['b']] }
+                   .reject { |event| event.first == :message && event.last.match?(/EXECUTE|STOP /) }
+      expect(tail).to eq([
+                           [:hunt, ['b']], [:stop, 'second-during'], [:run, 'second-after', []],
+                           [:message, '***STATUS*** Stopping all hunting because bleeding'], [:stop, 'tendme'],
+                           [:message, '***STATUS*** Returning to safe room: 851']
+                         ])
+    end
+
+    it "stops tendme before the safe-room walk when hunting-buddy's own bleed check ends the only hunt" do
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] && buddy.stopped_for_bleeding = true }
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']))
+
+      expect(events.last(3)).to eq([
+                                     [:message, '***STATUS*** Stopping all hunting because bleeding'], [:stop, 'tendme'],
+                                     [:message, '***STATUS*** Returning to safe room: 851']
+                                   ])
+      expect(events).not_to include([:retreat])
+    end
+
+    it 'winds a bleed stop down once when the next hunt already wound it down at its top' do
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] && buddy.stop_hunting(:bleeding) }
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']), hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events.count([:message, '***STATUS*** Stopping all hunting because bleeding'])).to eq(1)
+      expect(events.count([:stop, 'tendme'])).to eq(1)
+    end
+
+    it 'leaves tendme running when a stop with another cause ends the only hunt' do
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] && buddy.stop_hunting(:ct_vanish) }
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']))
+
+      expect(events).not_to include([:stop, 'tendme'])
+      expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because bleeding'])
     end
 
     # #hunt ends all hunting with stop_hunting's flag and the
@@ -4410,16 +4545,19 @@ RSpec.describe HuntingBuddy do
       expect(events).not_to include([:message, '***STATUS*** Skipping hunt because have enough boxes'])
     end
 
-    it 'gives the stop precedence over a pending bleeding stop at the top of a hunt' do
+    # a stop pending with a bleed stop winds down as the bleed stop
+    # (retreat, then tendme stop), whatever the stop's cause: you are
+    # bleeding either way.
+    it 'winds a stop pending with a bleeding stop at the top of a hunt down as the bleed stop: retreat, tendme stop, after scripts' do
       buddy.stop_hunting
       buddy.stopped_for_bleeding = true
       running << 'tendme'
 
       run_main(hunt_info)
 
-      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
-      expect(events).not_to include([:retreat])
-      expect(without_messages).to eq([[:stop, 'tendme'], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because bleeding'])
+      expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(without_messages).to eq([[:retreat], [:stop, 'tendme'], [:run, 'wrapup', ['x']]])
     end
 
     it 'ends the room search at the first room of the next round after a stop during the wait between rounds' do

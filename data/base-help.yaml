@@ -1086,6 +1086,16 @@ stomp_to_engage:
   referenced_by:
     - combat-trainer
 
+stop_hunting_if_bleeding:
+  description: Stop the hunt when you start bleeding, so you can get healed before you bleed out. Set to false to keep hunting through bleeds; they are still tended in stride via ;tendme.
+  example: true/false (default true)
+  referenced_by:
+    - combat-trainer
+    - hunting-buddy
+  specific_descriptions:
+    combat-trainer: Run on its own, combat-trainer stops on a bleed at once, unless a heal-over-time spell (Empath Heal/Regenerate, Necromancer Devour) is active; then it stops only once your vitality is also below safety_escape_health_threshold (80 when blank). Under hunting-buddy, hunting-buddy ends the hunt itself on any bleed, and this grace then covers only combat-trainer's last kill.
+    hunting-buddy: Checks for bleeding every second and ends the hunt on the first bleeding tick, even with a heal-over-time spell active, then ends every remaining hunt. combat-trainer then finishes its current kill, and during that kill (and during the last kill after any other hunt stop) its heal-over-time grace still applies; it breaks off only once vitality falls below safety_escape_health_threshold. With the deprecated safety_exit_on_bleeding alone (this key false), hunting-buddy's check is off and combat-trainer's grace applies for the whole hunt.
+
 symbiosis_setting:
   description: Specifies a symbiosis to use in spell casting.
   example: Resolve
