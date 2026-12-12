@@ -11528,3 +11528,384 @@ RSpec.describe 'Retry caps inside one tick' do
     end
   end
 end
+
+# GameState#perform_analyze? (the barbarian and plain "analyze <combo>" path)
+# retried "You fail to find any" and an "Analyze what?" -> FACE NEXT turn by
+# recursion with no cap, let "You must be closer", "You need to hold" and a bput
+# timeout ('') fall through to an empty combo reported as success, and threw away
+# the combo a successful "no holes" retry had found. Replies below are the game
+# line (or its start); the bput stub matches it against the patterns the code sent,
+# as DRC.bput does, so a pattern dropped from the code turns its reply into a
+# timeout (''). The bput stub raises once 40 commands go out, so an uncapped retry
+# fails fast.
+RSpec.describe GameState, 'analyze combos' do
+  before(:each) { ct_setup }
+
+  # A real combo line; bput returns its 'by landing an? .*' match.
+  let(:combo_reply) { 'Armor reduction can be inflicted by landing a punch, a gouge, and a gouge.' }
+
+  # Stubs DRC.bput with game lines keyed by command. An Array gives the lines in
+  # order and then repeats its last one. Like DRC.bput, the stub returns the text
+  # of the first pattern (a String becomes /pattern/i) that matches the line, or ''
+  # (a timeout) when none does. Returns the list of commands sent.
+  def record_bput(replies, sent = [])
+    allow(DRC).to receive(:bput) do |command, *patterns|
+      sent << command
+      raise "retry never stopped: #{sent.size} commands, last #{command.inspect}" if sent.size >= 40
+
+      line = replies.fetch(command)
+      line = line.size > 1 ? line.shift : line.first if line.is_a?(Array)
+      patterns.lazy.map { |pattern| line.match(pattern.is_a?(Regexp) ? pattern : /#{pattern}/i) }.find(&:itself).to_a.first.to_s
+    end
+    sent
+  end
+
+  def build_state(barbarian: false, combo: [])
+    gs = GameState.allocate
+    gs.instance_variable_set(:@analyze_combo_array, combo)
+    gs.instance_variable_set(:@barb_analyzes, { 'accuracy' => 50, 'damage' => 125, 'balance' => 600, 'flame' => 0 })
+    gs.instance_variable_set(:@currently_whirlwinding, false)
+    allow(gs).to receive(:can_engage?).and_return(true)
+    allow(gs).to receive(:waitrt?)
+    allow(gs).to receive(:engage)
+    allow(DRStats).to receive(:barbarian?).and_return(barbarian)
+    allow(DRSkill).to receive(:getrank).with('Expertise').and_return(1000)
+    gs
+  end
+
+  describe '#perform_analyze?' do
+    it 'stops after 3 analyzes and returns false when the game keeps finding no holes' do
+      gs = build_state
+      sent = record_bput('analyze ' => 'You fail to find any')
+
+      result = gs.send(:perform_analyze?, '', 0)
+
+      expect(sent).to eq(['analyze '] * 3)
+      expect(result).to be false
+      expect(gs.analyze_combo_array).to eq([])
+    end
+
+    it 'keeps the combo a "no holes" retry found and returns true' do
+      gs = build_state
+      sent = record_bput('analyze ' => ['You fail to find any', combo_reply])
+
+      result = gs.send(:perform_analyze?, '', 0)
+
+      expect(sent).to eq(['analyze '] * 2)
+      expect(result).to be true
+      expect(gs.analyze_combo_array).to eq(%w[punch gouge gouge])
+    end
+
+    it 'keeps a combo found on the third and last analyze' do
+      gs = build_state
+      sent = record_bput('analyze ' => ['You fail to find any', 'You fail to find any', combo_reply])
+
+      result = gs.send(:perform_analyze?, '', 0)
+
+      expect(sent).to eq(['analyze '] * 3)
+      expect(result).to be true
+      expect(gs.analyze_combo_array).to eq(%w[punch gouge gouge])
+    end
+
+    it 'stops after 3 analyzes when every FACE NEXT turns to something that answers "Analyze what?"' do
+      gs = build_state
+      sent = record_bput('analyze ' => 'Analyze what?', 'face next' => 'You turn')
+
+      result = gs.send(:perform_analyze?, '', 0)
+
+      expect(sent).to eq(['analyze ', 'face next'] * 3)
+      expect(result).to be false
+      expect(gs.analyze_combo_array).to eq([])
+    end
+
+    it 'analyzes the target FACE NEXT turns to and keeps its combo' do
+      gs = build_state
+      sent = record_bput('analyze ' => ['Analyze what?', combo_reply], 'face next' => 'You turn')
+
+      result = gs.send(:perform_analyze?, '', 0)
+
+      expect(sent).to eq(['analyze ', 'face next', 'analyze '])
+      expect(result).to be true
+      expect(gs.analyze_combo_array).to eq(%w[punch gouge gouge])
+    end
+
+    it 'returns false without another analyze when FACE NEXT finds nothing else to face' do
+      gs = build_state(combo: %w[jab])
+      sent = record_bput('analyze ' => 'Analyze what?', 'face next' => 'There is nothing else')
+
+      result = gs.send(:perform_analyze?, '', 0)
+
+      expect(sent).to eq(['analyze ', 'face next'])
+      expect(result).to be false
+      expect(gs.analyze_combo_array).to eq(%w[jab])
+    end
+
+    it 'engages once and returns false, leaving the combo alone, when it must be closer' do
+      gs = build_state(combo: %w[jab])
+      sent = record_bput('analyze ' => 'You must be closer')
+
+      result = gs.send(:perform_analyze?, '', 0)
+
+      expect(sent).to eq(['analyze '])
+      expect(gs).to have_received(:engage).once
+      expect(result).to be false
+      expect(gs.analyze_combo_array).to eq(%w[jab])
+    end
+
+    it 'returns false, leaving the combo alone, when it needs to hold a weapon' do
+      gs = build_state(combo: %w[jab])
+      sent = record_bput('analyze ' => 'You need to hold')
+
+      result = gs.send(:perform_analyze?, '', 0)
+
+      expect(sent).to eq(['analyze '])
+      expect(result).to be false
+      expect(gs.analyze_combo_array).to eq(%w[jab])
+    end
+
+    it 'returns false, leaving the combo alone, when bput times out with no recognised reply' do
+      gs = build_state(combo: %w[jab])
+      sent = record_bput('analyze ' => '')
+
+      result = gs.send(:perform_analyze?, '', 0)
+
+      expect(sent).to eq(['analyze '])
+      expect(result).to be false
+      expect(gs.analyze_combo_array).to eq(%w[jab])
+    end
+
+    it 'returns false, leaving the combo alone, when the combo reply names no moves it can read' do
+      gs = build_state(combo: %w[jab])
+      sent = record_bput('analyze ' => 'by landing a punch, a gouge')
+
+      result = gs.send(:perform_analyze?, '', 0)
+
+      expect(sent).to eq(['analyze '])
+      expect(result).to be false
+      expect(gs.analyze_combo_array).to eq(%w[jab])
+    end
+
+    it 'returns false, leaving the combo alone, when there is nothing to attack' do
+      gs = build_state(combo: %w[jab])
+      sent = record_bput('analyze ' => 'What are you trying to attack?')
+
+      result = gs.send(:perform_analyze?, '', 0)
+
+      expect(sent).to eq(['analyze '])
+      expect(result).to be false
+      expect(gs.analyze_combo_array).to eq(%w[jab])
+    end
+
+    it 'resets the combo ready flag and returns false when the combo cannot repeat yet' do
+      gs = build_state(barbarian: true)
+      Flags['ct-accuracy-ready'] = true
+      sent = record_bput('analyze accuracy' => 'cannot repeat')
+
+      result = gs.send(:perform_analyze?, 'accuracy', 50)
+
+      expect(sent).to eq(['analyze accuracy'])
+      expect(result).to be false
+      expect(Flags['ct-accuracy-ready']).to be_falsey
+    end
+
+    it 'sends nothing and returns false when Expertise is below the combo requirement' do
+      gs = build_state(barbarian: true)
+      Flags['ct-balance-ready'] = true
+      allow(DRSkill).to receive(:getrank).with('Expertise').and_return(599)
+      sent = record_bput({})
+
+      result = gs.send(:perform_analyze?, 'balance', 600)
+
+      expect(sent).to eq([])
+      expect(result).to be false
+    end
+
+    it 'analyzes when Expertise is exactly the combo requirement' do
+      gs = build_state(barbarian: true)
+      Flags['ct-balance-ready'] = true
+      allow(DRSkill).to receive(:getrank).with('Expertise').and_return(600)
+      sent = record_bput('analyze balance' => combo_reply)
+
+      result = gs.send(:perform_analyze?, 'balance', 600)
+
+      expect(sent).to eq(['analyze balance'])
+      expect(result).to be true
+    end
+  end
+
+  describe '#analyze_for_combo' do
+    # Pins each reply pattern the code waits for and the outcome it maps to.
+    {
+      'a combo line'                               => [nil, :combo, ['analyze ']],
+      '"You must be closer"'                       => ['You must be closer', :too_far, ['analyze ']],
+      '"You need to hold"'                         => ['You need to hold', :no_weapon, ['analyze ']],
+      '"What are you trying to attack?"'           => ['What are you trying to attack?', :no_target, ['analyze ']],
+      '"You fail to find any holes" every time'    => ['You fail to find any holes', :no_holes, ['analyze '] * 3],
+      '"Analyze what?" with nothing else to face'  => ['Analyze what?', :no_target, ['analyze ', 'face next']],
+      'a combo line naming no moves it can read'   => ['by landing a punch, a gouge', :unreadable, ['analyze ']],
+      'a line no pattern matches (a bput timeout)' => ['(no pattern matches this line)', :timeout, ['analyze ']]
+    }.each do |name, (line, outcome, commands)|
+      it "returns #{outcome.inspect} for #{name}" do
+        gs = build_state
+        sent = record_bput('analyze ' => line || combo_reply, 'face next' => 'There is nothing else')
+
+        expect(gs.send(:analyze_for_combo, '', 0)).to eq(outcome)
+        expect(sent).to eq(commands)
+      end
+    end
+
+    it 'returns :no_target (not :turned) when every FACE NEXT turns to something that answers "Analyze what?"' do
+      gs = build_state
+      sent = record_bput('analyze ' => 'Analyze what?', 'face next' => 'You turn')
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:no_target)
+      expect(sent).to eq(['analyze ', 'face next'] * 3)
+    end
+
+    it 'sends nothing and returns :unavailable when there is nothing to engage' do
+      gs = build_state
+      allow(gs).to receive(:can_engage?).and_return(false)
+      sent = record_bput({})
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:unavailable)
+      expect(sent).to eq([])
+    end
+
+    it 'does not analyze again when FACE NEXT turned but nothing is left to engage' do
+      gs = build_state
+      allow(gs).to receive(:can_engage?).and_return(true, false)
+      sent = record_bput('analyze ' => 'Analyze what?', 'face next' => 'You turn')
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:no_target)
+      expect(sent).to eq(['analyze ', 'face next'])
+    end
+
+    it 'does not analyze again after "no holes" when nothing is left to engage' do
+      gs = build_state
+      allow(gs).to receive(:can_engage?).and_return(true, false)
+      sent = record_bput('analyze ' => 'You fail to find any holes')
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:no_target)
+      expect(sent).to eq(['analyze '])
+    end
+
+    it 'waits for roundtime after each analyze, before acting on the reply' do
+      gs = build_state
+      log = []
+      allow(gs).to receive(:waitrt?) { log << :waitrt }
+      record_bput({ 'analyze ' => ['Analyze what?', 'You fail to find any holes', combo_reply], 'face next' => 'You turn' }, log)
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:combo)
+      expect(log).to eq(['analyze ', :waitrt, 'face next', 'analyze ', :waitrt, 'analyze ', :waitrt])
+    end
+  end
+
+  describe '#update_analyze_array for a non-barbarian' do
+    it 'sends one plain analyze and stores its combo' do
+      gs = build_state(combo: %w[jab])
+      sent = record_bput('analyze ' => combo_reply)
+
+      gs.send(:update_analyze_array)
+
+      expect(sent).to eq(['analyze '])
+      expect(gs.analyze_combo_array).to eq(%w[punch gouge gouge])
+    end
+
+    it 'sends one plain analyze and nothing else when it finds no combo' do
+      gs = build_state(combo: %w[jab])
+      sent = record_bput('analyze ' => 'You must be closer')
+
+      gs.send(:update_analyze_array, 'flame')
+
+      expect(sent).to eq(['analyze '])
+      expect(gs.analyze_combo_array).to eq(%w[jab])
+    end
+  end
+
+  describe '#update_analyze_array for a barbarian' do
+    it 'does not analyze for the desired combo twice when it cannot repeat yet' do
+      gs = build_state(barbarian: true)
+      Flags['ct-accuracy-ready'] = false
+      Flags['ct-damage-ready'] = false
+      Flags['ct-balance-ready'] = false
+      sent = record_bput('analyze flame' => 'cannot repeat')
+
+      gs.send(:update_analyze_array, 'flame')
+
+      expect(sent).to eq(['analyze flame'])
+    end
+
+    it 'tries no other combo when the desired one must be closer (one analyze, one engage)' do
+      gs = build_state(barbarian: true)
+      Flags['ct-accuracy-ready'] = true
+      Flags['ct-damage-ready'] = true
+      sent = record_bput('analyze flame' => 'You must be closer')
+
+      gs.send(:update_analyze_array, 'flame')
+
+      expect(sent).to eq(['analyze flame'])
+      expect(gs).to have_received(:engage).once
+    end
+
+    it 'tries no other combo when the desired one times out' do
+      gs = build_state(barbarian: true)
+      Flags['ct-accuracy-ready'] = true
+      sent = record_bput('analyze flame' => '')
+
+      gs.send(:update_analyze_array, 'flame')
+
+      expect(sent).to eq(['analyze flame'])
+    end
+
+    it 'tries no other combo after 3 "no holes" analyzes' do
+      gs = build_state(barbarian: true)
+      Flags['ct-accuracy-ready'] = true
+      Flags['ct-damage-ready'] = true
+      sent = record_bput('analyze accuracy' => 'You fail to find any')
+
+      gs.send(:update_analyze_array)
+
+      expect(sent).to eq(['analyze accuracy'] * 3)
+    end
+
+    it 'tries no other combo while whirlwinding when the desired one cannot repeat yet' do
+      gs = build_state(barbarian: true)
+      gs.instance_variable_set(:@currently_whirlwinding, true)
+      Flags['ct-accuracy-ready'] = true
+      sent = record_bput('analyze accuracy' => 'cannot repeat', 'analyze flame' => combo_reply)
+
+      gs.send(:update_analyze_array, 'accuracy')
+
+      expect(sent).to eq(['analyze accuracy'])
+    end
+
+    it 'moves on to the next ready combo when the desired one cannot repeat yet' do
+      gs = build_state(barbarian: true)
+      Flags['ct-accuracy-ready'] = true
+      Flags['ct-damage-ready'] = false
+      Flags['ct-balance-ready'] = false
+      sent = record_bput('analyze accuracy' => 'cannot repeat', 'analyze flame' => combo_reply)
+
+      gs.send(:update_analyze_array, 'accuracy')
+
+      expect(sent).to eq(['analyze accuracy', 'analyze flame'])
+      expect(gs.analyze_combo_array).to eq(%w[punch gouge gouge])
+    end
+  end
+
+  describe '#parse_analyze_reply' do
+    {
+      'a three-move combo'                   => ['by landing a punch, a gouge, and a gouge.', %w[punch gouge gouge]],
+      'a four-move combo starting with "an"' => ['by landing an elbow, a punch, a gouge, and a punch.', %w[elbow punch gouge punch]],
+      'a two-move combo'                     => ['by landing a slam and a jab.', %w[slam jab]],
+      'the long "upon the enemy" form'       => ['Balance reduction can be inflicted upon the enemy by landing a swing, a feint, a feint, and a slam.', %w[swing feint feint slam]],
+      'a reply that names no combo'          => ['You must be closer', []],
+      'a timeout'                            => ['', []],
+      'nil'                                  => [nil, []]
+    }.each do |name, (reply, moves)|
+      it "reads #{name}" do
+        expect(GameState.allocate.send(:parse_analyze_reply, reply)).to eq(moves)
+      end
+    end
+  end
+end

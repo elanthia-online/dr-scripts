@@ -1518,6 +1518,12 @@ module Harness
         list.strip.split(%r{(?:,|(?:, |\s)?and\s?)(?:\s?<pushBold/>\s?)?(?=\s\ba\b|\s\ban\b|\s\bsome\b|\s\bthe\b)}i).reject(&:empty?)
       end
 
+      # Mirrors the real DRC.list_to_nouns (lich-5 common.rb): the noun of each
+      # item in a game list sentence, blanks dropped.
+      def list_to_nouns(list)
+        list_to_array(list).map { |long_name| get_noun(long_name) }.compact.reject { |noun| noun == '' }
+      end
+
       def get_gems(*_args); []; end
       def get_town_name(name); name; end
       def text2num(text); text; end

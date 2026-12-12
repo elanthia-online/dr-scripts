@@ -5856,6 +5856,27 @@ class GameState
   # Every name a stances: list may use, downcased (so any case matches), mapped to its skill
   # name: the skill names themselves and the old names.
   STANCE_NAME_LOOKUP = STANCE_SKILLS.to_h { |skill| [skill.downcase, skill] }.merge(LEGACY_STANCE_NAMES).freeze
+  # How many ANALYZE commands one #analyze_for_combo call may send. "You fail to find any
+  # holes" and an "Analyze what?" after which FACE NEXT turned to a new target both try
+  # again. On this path real chains are short: since 2026-12-01 no run of identical
+  # 'analyze ' commands was longer than 3, nor of 'analyze accuracy' longer than 2, and on
+  # 2026-12-10 only 8 'analyze ' replies were "no holes". A longer chain simply tries
+  # again next tick.
+  ANALYZE_ATTEMPTS = 3
+  # The replies #analyze_for_combo waits for after ANALYZE <combo>.
+  ANALYZE_COMBO_REPLIES = ['cannot repeat', 'Analyze what\?', 'by landing an? .*', 'You need to hold', 'You must be closer',
+                           'You fail to find any', 'What are you trying to attack\?'].freeze
+  # The moves of a revealed combo in an analyze reply ("... by landing a punch, a gouge,
+  # and a gouge.").
+  ANALYZE_COMBO_MOVES = /by landing an? (.*)\.$/
+  # #analyze_for_combo outcomes that only rule out the combo that was tried (it is not
+  # ready, Expertise is too low, or the game says it cannot repeat yet), so
+  # #update_analyze_array may try the next one. :unavailable also covers nothing to
+  # engage, which is the same for every combo; no command is sent then, so moving on
+  # costs nothing. Every other outcome (a combo found, must be closer, need to hold a
+  # weapon, no target, no holes, timeout) would be the same for any combo, so it stops
+  # there, as it did before these outcomes were told apart.
+  ANALYZE_TRY_NEXT_COMBO = %i[unavailable cannot_repeat].freeze
 
   attr_accessor :action_count, :aim_queue, :analyze_combo_array, :blessed_room, :cast_timer,
                 :casting, :casting_cfb, :casting_cfw, :casting_nr, :casting_consume, :casting_cyclic, :casting_moonblade,
@@ -7616,49 +7637,147 @@ class GameState
     item && item.bound
   end
 
+  # Analyzes for +combo_type+ and stores the revealed combo's moves in
+  # @analyze_combo_array.
+  #
+  # @param combo_type [String] the barbarian combo ('accuracy', 'damage', 'balance',
+  #   'flame'), or '' for a plain analyze
+  # @param expertise_requirement [Integer] the Expertise rank the combo needs
+  # @return [Boolean] true only when a combo was found and stored; false otherwise (the
+  #   reason is in {#analyze_for_combo}'s outcome, traced when $debug_mode_ct is on)
+  # @note Sends game commands (analyze, face next, engage) and waits for roundtime.
   def perform_analyze?(combo_type, expertise_requirement)
-    return false if combo_type != 'flame' && !Flags["ct-#{combo_type}-ready"] && DRStats.barbarian?
-    return false if DRSkill.getrank('Expertise') < expertise_requirement
-    return false unless can_engage?
-
-    result = DRC.bput("analyze #{combo_type}", 'cannot repeat', 'Analyze what\?', 'by landing an? .*', 'You need to hold', 'You must be closer', 'You fail to find any', 'What are you trying to attack\?')
-    waitrt?
-
-    case result
-    when 'cannot repeat'
-      Flags.reset("ct-#{combo_type}-ready")
-      return false
-    when 'You must be closer'
-      engage
-    when 'You fail to find any'
-      perform_analyze?(combo_type, expertise_requirement)
-    when 'Analyze what?'
-      case DRC.bput('face next', 'There is nothing else', 'You turn', 'What are you trying', 'Face what')
-      when 'You turn'
-        return perform_analyze?(combo_type, expertise_requirement)
-      end
-      return true
-    when 'What are you trying to attack?'
-      return true
-    end
-
-    text = result.match(/by landing an? (.*)\.$/).to_a[1]
-    @analyze_combo_array = DRC.list_to_nouns(text)
-
-    true
+    analyze_for_combo(combo_type, expertise_requirement) == :combo
   end
 
-  def update_analyze_array(type = nil)
-    if DRStats.barbarian?
-      # Try to perform the desired combo, and if successful then return.
-      return if type && (perform_analyze?(type, @barb_analyzes[type]) || currently_whirlwinding)
+  # Sends ANALYZE <combo_type> (at most ANALYZE_ATTEMPTS times) and reports how it went.
+  #
+  # "You fail to find any holes" analyzes again. "Analyze what?" sends FACE NEXT and, when
+  # that turns to a new target, analyzes again. Both count against ANALYZE_ATTEMPTS, so a
+  # reply that never changes cannot loop, and each retry first checks there is still
+  # something to engage. A combo found on any attempt, a retry included, is stored in
+  # @analyze_combo_array; every other outcome leaves @analyze_combo_array as it was.
+  #
+  # @param combo_type [String] the barbarian combo ('accuracy', 'damage', 'balance',
+  #   'flame'), or '' for a plain analyze
+  # @param expertise_requirement [Integer] the Expertise rank the combo needs
+  # @return [Symbol] one of
+  #   - :combo - a combo was revealed and stored in @analyze_combo_array
+  #   - :unavailable - nothing sent: a barbarian combo whose ready flag is not set,
+  #     Expertise below +expertise_requirement+, or nothing to engage
+  #   - :cannot_repeat - the combo was used too recently (its ready flag is reset)
+  #   - :too_far - "You must be closer" (engage was sent)
+  #   - :no_weapon - "You need to hold"
+  #   - :no_target - "Analyze what?" with nothing new to face, or every FACE NEXT turned
+  #     to something that still answered "Analyze what?", or "What are you trying to
+  #     attack?", or nothing was left to engage before a retry
+  #   - :no_holes - "You fail to find any holes" on every attempt
+  #   - :unreadable - a combo reply whose moves could not be read
+  #   - :timeout - no recognised reply (bput returned '' and printed what it saw)
+  # @note Sends game commands (analyze, face next, engage) and waits for roundtime.
+  def analyze_for_combo(combo_type, expertise_requirement)
+    return :unavailable if combo_type != 'flame' && !Flags["ct-#{combo_type}-ready"] && DRStats.barbarian?
+    return :unavailable if DRSkill.getrank('Expertise') < expertise_requirement
 
-      # Otherwise, let system try to decide which combo to perform based on your expertise ranks.
-      @barb_analyzes.each do |combo, expertise|
-        break if perform_analyze?(combo, expertise)
+    outcome = nil
+    ANALYZE_ATTEMPTS.times do |attempt|
+      unless can_engage?
+        return :unavailable if attempt.zero?
+
+        echo("analyze #{combo_type}: nothing left to engage before retry #{attempt} (#{outcome})") if $debug_mode_ct
+        return :no_target
       end
-    else
+
+      outcome = analyze_once(combo_type)
+      return outcome unless %i[no_holes turned].include?(outcome)
+    end
+    outcome = :no_target if outcome == :turned
+    echo("analyze #{combo_type}: gave up after #{ANALYZE_ATTEMPTS} tries (#{outcome})") if $debug_mode_ct
+    outcome
+  end
+
+  # Sends one ANALYZE <combo_type> for {#analyze_for_combo} and handles the reply.
+  #
+  # @param combo_type [String] the combo to analyze for ('' for a plain analyze)
+  # @return [Symbol] an {#analyze_for_combo} outcome, or :turned when "Analyze what?" was
+  #   answered by FACE NEXT turning to a new target (analyze again)
+  # @note Sends game commands (analyze, face next, engage) and waits for roundtime.
+  def analyze_once(combo_type)
+    reply = DRC.bput("analyze #{combo_type}", *ANALYZE_COMBO_REPLIES)
+    waitrt?
+
+    outcome = case reply
+              when 'cannot repeat'
+                Flags.reset("ct-#{combo_type}-ready")
+                :cannot_repeat
+              when 'You must be closer'
+                engage
+                :too_far
+              when 'You need to hold' then :no_weapon
+              when 'You fail to find any' then :no_holes
+              when 'Analyze what?'
+                DRC.bput('face next', 'There is nothing else', 'You turn', 'What are you trying', 'Face what') == 'You turn' ? :turned : :no_target
+              when 'What are you trying to attack?' then :no_target
+              when '' then :timeout
+              else store_analyze_combo(reply)
+              end
+    echo("analyze #{combo_type}: #{reply.inspect} -> #{outcome}") if $debug_mode_ct
+    outcome
+  end
+
+  # Stores the moves named in a combo reply in @analyze_combo_array.
+  #
+  # @param reply [String] the combo text bput returned ("by landing a punch, ...")
+  # @return [Symbol] :combo when moves were read and stored; :unreadable (combo left
+  #   as it was) when the reply names none
+  def store_analyze_combo(reply)
+    moves = parse_analyze_reply(reply)
+    return :unreadable if moves.empty?
+
+    @analyze_combo_array = moves
+    :combo
+  end
+
+  # Reads the moves of a revealed combo from an analyze reply.
+  #
+  # @param reply [String, nil] the analyze reply, e.g. "by landing a punch, a gouge, and
+  #   a gouge." (as bput returns it) or the whole line
+  # @return [Array<String>] the move nouns in order (%w[punch gouge gouge]); empty when the
+  #   reply names no combo (another reply, a timeout's '', or nil)
+  def parse_analyze_reply(reply)
+    moves = ANALYZE_COMBO_MOVES.match(reply.to_s)
+    moves ? DRC.list_to_nouns(moves[1]) : []
+  end
+
+  # Refills @analyze_combo_array by analyzing for a combo.
+  #
+  # A non-barbarian does one plain analyze. A barbarian tries +type+ first (when given),
+  # then each other combo in @barb_analyzes in order (+type+ is not tried twice), moving
+  # on only while the outcome rules out just the combo tried (ANALYZE_TRY_NEXT_COMBO: not
+  # ready, too little Expertise, cannot repeat yet), or nothing to engage (no command is
+  # sent, so moving on costs nothing). It stops at a found combo and at any failure the
+  # next combo would meet too (must be closer, need to hold a weapon, no target, no
+  # holes, timeout), and after +type+ fails while whirlwinding.
+  #
+  # @param type [String, nil] the barbarian combo wanted first ('flame', 'accuracy'), or
+  #   nil to let the order in @barb_analyzes decide
+  # @return [void]
+  # @note Sends game commands (analyze, face next, engage) and waits for roundtime.
+  def update_analyze_array(type = nil)
+    unless DRStats.barbarian?
       perform_analyze?('', 0)
+      return
+    end
+
+    if type
+      return unless ANALYZE_TRY_NEXT_COMBO.include?(analyze_for_combo(type, @barb_analyzes[type]))
+      return if currently_whirlwinding
+    end
+
+    @barb_analyzes.each do |combo, expertise|
+      next if combo == type
+
+      break unless ANALYZE_TRY_NEXT_COMBO.include?(analyze_for_combo(combo, expertise))
     end
   end
 
