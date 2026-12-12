@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'fileutils'
 require 'ostruct'
 require 'tmpdir'
 require 'yaml'
@@ -12,10 +13,16 @@ require_relative 'support/hunt_loop_harness'
 # stop_hunting; CONTRACT.md "$COMBAT_TRAINER global"):
 # - start_script('combat-trainer', plan.args) hands the hunt's args to
 #   CombatTrainer's parse_args and get_settings;
-# - $COMBAT_TRAINER is the new run's CombatTrainer, and its #running turns
-#   true once it is built;
+# - $COMBAT_TRAINER is nil from the top of the script's run, before its plugins
+#   load, then the new run's CombatTrainer from the moment its #initialize
+#   starts; its #running
+#   is false while it is built and turns true once it is built, so
+#   hunting-buddy's start wait does not end early;
 # - $COMBAT_TRAINER.get_process('loot').at_box_limit? says when a boxes hunt
-#   has enough boxes;
+#   has enough boxes; over_box_limit? is falsy, not an error, while the handle
+#   is nil or has no loot process yet;
+# - a $COMBAT_TRAINER.stop sent while CombatTrainer is being built is kept,
+#   with its emergency, and the clean-up starts before the first tick;
 # - $COMBAT_TRAINER.stop walks CombatTrainer through its cleanup steps, after
 #   which #running turns false and the script ends;
 # - #running is false once the script has ended, however it ended (cleanup
@@ -361,6 +368,114 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
     end
   end
 
+  # CombatTrainer used to set $COMBAT_TRAINER only once .new had
+  # returned (4-12 s after start_script in game), and its #setup set @stop
+  # back to false, so a stop sent in that window was lost. It now publishes
+  # itself first, keeps #running false until it is built, and keeps a stop
+  # sent while it is being built.
+  describe 'while CombatTrainer is being built' do
+    # Makes GameState.new, inside CombatTrainer#setup, take `seconds` fake
+    # seconds: the combat-trainer script hands the step back to
+    # hunting-buddy once a second, as a construction that takes seconds in
+    # game does.
+    def take_seconds_to_build_the_game_state(seconds)
+      allow(GameState).to receive(:new) do |settings, _equipment_manager|
+        seconds.times { Fiber.yield }
+        trainer_settings << settings
+        GameState.allocate.tap { |game_state| game_state.instance_variable_set(:@clean_up_step, nil) }
+      end
+    end
+
+    # Records the clean-up step (nil: still hunting) each time the attack
+    # process runs: it runs last in a tick, after the setup stand-in has moved
+    # the step on.
+    def record_attack_ticks
+      attack_ticks = []
+      attacker = instance_double(AttackProcess)
+      allow(attacker).to receive(:execute) do |game_state|
+        attack_ticks << game_state.clean_up_step
+        false
+      end
+      allow(AttackProcess).to receive(:new).and_return(attacker)
+      attack_ticks
+    end
+
+    it "keeps hunting-buddy in its start wait while CombatTrainer is built: the handle is the new CombatTrainer, #running false, and over_box_limit? is falsy, not an error, until it is built" do
+      take_seconds_to_build_the_game_state(5)
+      $test_settings = base_settings(box_loot_limit: 30)
+      allow(DRCI).to receive(:count_all_boxes).and_return(30)
+      seen = [] # each second before the first tick: [fake second, the handle, its #running, over_box_limit?]
+      bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        seen << [clock.elapsed.to_i, $COMBAT_TRAINER, $COMBAT_TRAINER&.running, buddy.over_box_limit?] if clock.ticks.zero?
+        run_combat_trainer_script
+      })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_boxes: true))
+
+      handle_is_new_trainer = seen.map { |second, handle, running, over| [second, handle.equal?(trainers.first), running, over] }
+      expect(handle_is_new_trainer).to eq([
+                                            [1, false, nil, nil], # start_script has returned; combat-trainer has not run yet
+                                            [2, true, false, nil], # published as #initialize starts; GameState.new takes 5 s
+                                            [3, true, false, nil],
+                                            [4, true, false, nil],
+                                            [5, true, false, nil],
+                                            [6, true, false, nil] # built during this pause; the wait ends after it
+                                          ])
+      expect(buddy.hunt_stop_reason).to eq(:boxes_full) # on the first tick: 30 of 30
+      expect(trainers.size).to eq(1)
+    end
+
+    [
+      ['a bare stop', {}, %w[kill clear_magic dismiss_pet stow]],
+      ['stop(emergency: true)', { emergency: true }, %w[clear_magic dismiss_pet stow]]
+    ].each do |name, stop_args, expected_steps|
+      it "keeps #{name} sent while CombatTrainer is being built, as a fleet manager or `;e $COMBAT_TRAINER.stop` would send it: it cleans up (#{expected_steps.first} first) without hunting, and the hunt ends with :combat_trainer_stopped" do
+        take_seconds_to_build_the_game_state(5)
+        attack_ticks = record_attack_ticks
+        clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          # In Lich nil.stop is a no-op (the NilClass patch), hence &.
+          $COMBAT_TRAINER&.stop(**stop_args) if clock.elapsed == 3
+          run_combat_trainer_script
+        })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+        expect(trainers.size).to eq(1)
+        expect(cleanup_steps).to eq(expected_steps)
+        expect(attack_ticks).not_to include(nil)
+        expect(trainers.first.running).to be(false)
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(clock.ticks).to be < 61 # not hunted out the minute
+        expect(retreats).to eq([{ running: false, script_running: false }])
+      end
+    end
+
+    it "clears the previous run's handle at the top of the script's run, before its plugins load, when started by something that leaves the handle set (ulfhara, a fleet manager)" do
+      previous = CombatTrainer.allocate
+      previous.instance_variable_set(:@running, false)
+      $COMBAT_TRAINER = previous
+      handle_when_plugins_load = []
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, 'custom'))
+        File.write(File.join(dir, 'custom', 'combat-trainer-plugin-handle-probe.rb'), "$ct_handle_probe << $COMBAT_TRAINER\n")
+        stub_const('SCRIPT_DIR', dir)
+        $ct_handle_probe = handle_when_plugins_load
+        start_combat_trainer_script([])
+
+        run_combat_trainer_script
+        $COMBAT_TRAINER.stop
+        10.times { run_combat_trainer_script }
+      ensure
+        $ct_handle_probe = nil
+      end
+
+      expect(handle_when_plugins_load).to eq([nil])
+      expect(trainers.size).to eq(1)
+      expect(previous.instance_variable_get(:@stop)).to be_nil
+      expect(combat_trainer_script_running?).to be(false)
+    end
+  end
+
   describe 'stopping combat-trainer at the end of a hunt' do
     it 'walks CombatTrainer through every cleanup step with running still true, and returns and retreats once, only once running is false and the script has ended' do
       bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
@@ -435,13 +550,16 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
       expect(combat_trainer_errors.map(&:message)).to eq(['CombatTrainer#initialize failed'])
       combat_trainer_errors.clear
       expect(trainers).to be_empty
-      expect($COMBAT_TRAINER).to be_nil
+      # published as #initialize starts, so the handle is the partly
+      # built CombatTrainer, its #running still false, not nil.
+      expect($COMBAT_TRAINER).to be_a(CombatTrainer)
+      expect($COMBAT_TRAINER.running).to be(false)
       expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
       expect(DRC).to have_received(:message).with('***STATUS*** Stopping because combat-trainer never started')
       expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
       expect(clock.ticks).to eq(2) # missing on the ticks at +2 and +3 (COMBAT_TRAINER_MISSING_TICKS)
       expect(clock.elapsed).to eq(3) # the script raised during +1 and ended during +2
-      expect(retreats).to eq([{ running: nil, script_running: false }])
+      expect(retreats).to eq([{ running: false, script_running: false }])
     end
 
     # #running used to stay true in these cases, and the final wait

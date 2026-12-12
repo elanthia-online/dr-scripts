@@ -2764,6 +2764,36 @@ RSpec.describe HuntingBuddy do
     end
   end
 
+  # combat-trainer publishes $COMBAT_TRAINER as its #initialize starts,
+  # seconds before its processes exist, and the handle is nil before that. A
+  # hunt that goes on without a ready combat-trainer (30 s start wait) asks
+  # over_box_limit? in that window.
+  describe '#over_box_limit?' do
+    let(:buddy) { HuntingBuddy.allocate }
+
+    after(:each) { $COMBAT_TRAINER = nil }
+
+    it 'is falsy, not an error, while $COMBAT_TRAINER is still nil' do
+      $COMBAT_TRAINER = nil
+
+      expect(buddy.over_box_limit?).to be_nil
+    end
+
+    it 'is falsy, not an error, while combat-trainer is being built and has no loot process yet' do
+      $COMBAT_TRAINER = double('CombatTrainer being built')
+      allow($COMBAT_TRAINER).to receive(:get_process).with('loot').and_return(nil)
+
+      expect(buddy.over_box_limit?).to be_nil
+    end
+
+    it "is the loot process's answer once combat-trainer is built: true at box_loot_limit" do
+      $COMBAT_TRAINER = double('CombatTrainer')
+      allow($COMBAT_TRAINER).to receive(:get_process).with('loot').and_return(double('LootProcess', at_box_limit?: true))
+
+      expect(buddy.over_box_limit?).to be(true)
+    end
+  end
+
   describe '#yiamura_all_done?' do
     let(:buddy) { HuntingBuddy.allocate }
 
