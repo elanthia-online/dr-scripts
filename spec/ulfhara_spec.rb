@@ -663,4 +663,236 @@ RSpec.describe UlfHara do
       end
     end
   end
+
+  describe '#hunting stopping combat-trainer' do
+    # combat-trainer modelled one second at a time on its own thread: Lich
+    # lists its script as running as soon as start_script returns; the run
+    # clears $COMBAT_TRAINER at the top of its run (tick 2) and publishes
+    # this run's handle a little later (tick 4, still building); it exits on
+    # the tick after its handle is told to stop. Until tick 2 the global
+    # still holds whatever the previous run left there.
+    let(:previous_run) { double('previous CombatTrainer', running: false) }
+    let(:this_run) { double('CombatTrainer', running: false) }
+    let(:ct) { { ticks: 0, stops: 0, exits_on_stop: true, survives_kill: false } }
+    let(:echoes) { [] }
+    # $COMBAT_TRAINER as it stood each time start_script was called.
+    let(:globals_at_start) { [] }
+
+    def ct_tick
+      return unless Script.running?('combat-trainer')
+
+      ct[:ticks] += 1
+      exiting = ct[:stops].positive? && ct[:exits_on_stop]
+      $COMBAT_TRAINER = nil if ct[:ticks] == 2
+      $COMBAT_TRAINER = this_run if ct[:ticks] == 4
+      $running_scripts.delete('combat-trainer') if exiting
+    end
+
+    def task_reply(count)
+      model_replies('task' => [["Lord Zukir wants you to kill as many as you must to recover #{count} of these treasures."]])
+    end
+
+    around do |example|
+      saved = $COMBAT_TRAINER
+      example.run
+    ensure
+      $COMBAT_TRAINER = saved
+    end
+
+    before do
+      $COMBAT_TRAINER = previous_run
+      ulfhara.instance_variable_set(:@hunting_cameo, [])
+      allow(DRStats).to receive(:thief?).and_return(false)
+      allow(previous_run).to receive(:stop)
+      allow(this_run).to receive(:stop) { ct[:stops] += 1 }
+      # In Lich the new combat-trainer may publish its handle as soon as
+      # start_script returns, so the global must already be clear when
+      # start_script is called; record it there.
+      allow(ulfhara).to receive(:start_script) do |name, *_args|
+        globals_at_start << $COMBAT_TRAINER if name == 'combat-trainer'
+        $started_scripts << name
+        $running_scripts << name
+      end
+      allow(ulfhara).to receive(:stop_script) do |name|
+        $stopped_scripts << name
+        $running_scripts.delete(name) unless ct[:survives_kill]
+      end
+      allow(ulfhara).to receive(:pause) { ct_tick }
+      # Lich's echo prints any object (#hunting echoes the Integer task count).
+      allow(ulfhara).to receive(:echo) { |message| echoes << message.to_s }
+      # Lich's wait_while sleeps while the block is true; combat-trainer
+      # keeps running meanwhile. Bounded here so a hang fails the example.
+      allow(ulfhara).to receive(:wait_while) do |&condition|
+        waited = 0
+        while condition.call
+          raise 'hang: wait_while still waiting after 600 s' if (waited += 1) > 600
+
+          ct_tick
+        end
+      end
+      # Records whether combat-trainer was still running at each walk.
+      allow(ulfhara).to receive(:walk_to_special) do |room|
+        walks << [room, Script.running?('combat-trainer')]
+        finish_task
+      end
+      task_reply(3)
+    end
+
+    it 'gets the stop to a combat-trainer still starting when the room clears, then walks on' do
+      allow(DRRoom).to receive(:npcs).and_return(['ruffian'], [])
+
+      ulfhara.hunting
+
+      expect($started_scripts).to eq(['combat-trainer'])
+      expect(globals_at_start).to eq([nil])
+      expect(this_run).to have_received(:stop).at_least(:once)
+      expect(Script.running?('combat-trainer')).to be(false)
+      expect(walks).to eq([['12873', false], ['12872', false]])
+    end
+
+    it 'gets the stop to a combat-trainer still starting when the task completes, before walking back to Zukir' do
+      allow(DRRoom).to receive(:npcs).and_return(['ruffian'])
+      allow(ulfhara).to receive(:pause) do
+        finish_task
+        ct_tick
+      end
+
+      ulfhara.hunting
+
+      expect(globals_at_start).to eq([nil])
+      expect(this_run).to have_received(:stop).at_least(:once)
+      expect(Script.running?('combat-trainer')).to be(false)
+      expect(walks).to eq([['12872', false]])
+    end
+
+    it "never sends the stop to the previous run's combat-trainer" do
+      allow(DRRoom).to receive(:npcs).and_return(['ruffian'], [])
+
+      ulfhara.hunting
+
+      expect(previous_run).not_to have_received(:stop)
+    end
+
+    it 'sends no stop and waits for nothing when combat-trainer is not running' do
+      allow(DRRoom).to receive(:npcs).and_return([])
+
+      ulfhara.hunting
+
+      expect(previous_run).not_to have_received(:stop)
+      expect(ulfhara).not_to have_received(:pause)
+      expect(walks).to eq([['12873', false], ['12872', false]])
+    end
+
+    it 'stops the script, says so and walks on when combat-trainer has not exited 180 s after the stop' do
+      ct[:exits_on_stop] = false
+      allow(DRRoom).to receive(:npcs).and_return(['ruffian'], [])
+
+      ulfhara.hunting
+
+      expect($stopped_scripts).to eq(['combat-trainer'])
+      expect(echoes).to include('combat-trainer did not exit within 180 seconds of being told to stop; stopping it')
+      expect(ulfhara).to have_received(:pause).exactly(1 + 180).times
+      expect(walks).to eq([['12873', false], ['12872', false]])
+    end
+
+    it 'says so and walks on when combat-trainer is still running 10 s after its script was stopped' do
+      ct[:exits_on_stop] = false
+      ct[:survives_kill] = true
+      allow(DRRoom).to receive(:npcs).and_return(['ruffian'], [])
+      allow(ulfhara).to receive(:walk_to_special) do |room|
+        walks << [room, Script.running?('combat-trainer')]
+        finish_task
+        $running_scripts.delete('combat-trainer')
+      end
+
+      ulfhara.hunting
+
+      expect(echoes).to include('combat-trainer still running 10 seconds after being stopped; walking on anyway')
+      expect(ulfhara).to have_received(:pause).exactly(1 + 180 + 10).times
+      expect(walks).to eq([['12873', true], ['12872', false]])
+    end
+
+    it 'starts combat-trainer once and still gets the stop to it after several ticks in a room with baddies' do
+      # Six ticks with a ruffian: combat-trainer publishes its handle on its
+      # tick 4, while #hunting is still calling start_combat_trainer each
+      # tick. A restart there would clear $COMBAT_TRAINER and the stop would
+      # go nowhere.
+      allow(DRRoom).to receive(:npcs).and_return(*Array.new(6) { ['ruffian'] }, [])
+
+      ulfhara.hunting
+
+      expect($started_scripts).to eq(['combat-trainer'])
+      expect(globals_at_start).to eq([nil])
+      expect(this_run).to have_received(:stop).at_least(:once)
+      expect($stopped_scripts).to be_empty
+      expect(ulfhara).to have_received(:pause).at_most(10).times
+      expect(walks).to eq([['12873', false], ['12872', false]])
+    end
+
+    it 'says nothing about still running when combat-trainer exits on the last pause after its script was stopped' do
+      ct[:exits_on_stop] = false
+      ct[:survives_kill] = true
+      kill_pauses = 0
+      allow(DRRoom).to receive(:npcs).and_return(['ruffian'], [])
+      allow(ulfhara).to receive(:pause) do
+        ct_tick
+        next if $stopped_scripts.empty?
+
+        $running_scripts.delete('combat-trainer') if (kill_pauses += 1) == 10
+      end
+
+      ulfhara.hunting
+
+      expect($stopped_scripts).to eq(['combat-trainer'])
+      expect(ulfhara).to have_received(:pause).exactly(1 + 180 + 10).times
+      expect(echoes.grep(/still running/)).to be_empty
+      expect(walks).to eq([['12873', false], ['12872', false]])
+    end
+
+    context 'when the character is a thief' do
+      # stabbity modelled like combat-trainer: running from start_script, it
+      # finishes its kill and exits on its third tick.
+      let(:stabbity_ticks) { { count: 0 } }
+
+      def ct_tick
+        super
+        return unless Script.running?('stabbity')
+
+        $running_scripts.delete('stabbity') if (stabbity_ticks[:count] += 1) >= 3
+      end
+
+      before do
+        allow(DRStats).to receive(:thief?).and_return(true)
+        allow(ulfhara).to receive(:walk_to_special) do |room|
+          walks << [room, Script.running?('stabbity')]
+          finish_task
+        end
+      end
+
+      it 'sends no combat-trainer stop and waits for stabbity before walking on when the room clears' do
+        allow(DRRoom).to receive(:npcs).and_return(['ruffian'], [])
+
+        ulfhara.hunting
+
+        expect($started_scripts).to eq(['stabbity'])
+        expect(previous_run).not_to have_received(:stop)
+        expect(ulfhara).to have_received(:pause).once
+        expect(walks).to eq([['12873', false], ['12872', false]])
+      end
+
+      it 'waits for stabbity before walking back to Zukir when the task completes' do
+        allow(DRRoom).to receive(:npcs).and_return(['ruffian'])
+        allow(ulfhara).to receive(:pause) do
+          finish_task
+          ct_tick
+        end
+
+        ulfhara.hunting
+
+        expect(previous_run).not_to have_received(:stop)
+        expect(ulfhara).to have_received(:pause).once
+        expect(walks).to eq([['12872', false]])
+      end
+    end
+  end
 end
