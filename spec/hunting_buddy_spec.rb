@@ -1943,6 +1943,133 @@ RSpec.describe HuntingBuddy do
       expect(buddy).not_to have_received(:start_script)
     end
 
+    # A next_hunt called while the hunt was being set up used to
+    # be left for the first hunt_tick, so combat-trainer was started only to
+    # be stopped on tick 0 as manual intervention. It now calls the hunt off
+    # before combat-trainer starts, as stop_hunting does, keeping
+    # before_hunt/after_hunt paired (a find_room plugin's room claim is
+    # released in after_hunt), and is used up.
+    it 'skips the hunt without starting combat-trainer when next_hunt was called during its setup' do
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+        def before_hunt(_buddy, hunting_room:) = @calls << [:before_hunt, hunting_room]
+        def hunt_tick(_buddy, counter:) = (@calls << [:hunt_tick, counter]) && :break
+        def after_hunt(buddy, hunting_room:, counter:) = @calls << [:after_hunt, hunting_room, counter, buddy.hunt_stop_reason]
+      end)
+      buddy.next_hunt
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy).not_to have_received(:start_script)
+      expect(calls).to eq([[:before_hunt, 100], [:after_hunt, 100, 0, :manual_stop]])
+      expect(messages).to eq(['***STATUS*** Skipping hunt because next_hunt was called'])
+      expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+      expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
+    end
+
+    it 'skips the hunt without starting combat-trainer when a before_hunt plugin calls next_hunt' do
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+        def before_hunt(buddy, hunting_room:) = (@calls << [:before_hunt, hunting_room]) && buddy.next_hunt
+        def hunt_tick(_buddy, counter:) = (@calls << [:hunt_tick, counter]) && :break
+        def after_hunt(_buddy, hunting_room:, counter:) = @calls << [:after_hunt, hunting_room, counter]
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(calls).to eq([[:before_hunt, 100], [:after_hunt, 100, 0]])
+      expect(buddy).not_to have_received(:start_script)
+      expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+    end
+
+    it 'gives a pending stop_hunting precedence over a pending next_hunt, keeping its cause' do
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      buddy.next_hunt
+      buddy.stop_hunting
+      buddy.instance_variable_set(:@stop_hunting_cause, :too_injured)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy).not_to have_received(:start_script)
+      expect(buddy.hunt_stop_reason).to eq(:too_injured)
+      expect(messages).to be_empty
+      expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+    end
+
+    # A relocating plugin's hunt_tick
+    # reads @next_hunt on every tick, clears it and relocates
+    # instead of ending the hunt. A next_hunt called during the hunt must
+    # still reach it unchanged.
+    it "hands a next_hunt called during the hunt to the plugins' hunt_tick, where a relocating plugin takes it and hunts on" do
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      # `;e $HUNTING_BUDDY.next_hunt` typed during the hunt, in the 1 s pause after tick 0.
+      bound_hunt_loop(buddy, on_pause: ->(clock) { buddy.next_hunt if clock.ticks == 1 })
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(buddy, counter:)
+          if buddy.instance_variable_get(:@next_hunt)
+            buddy.instance_variable_set(:@next_hunt, false)
+            @calls << [:relocate, counter]
+          end
+          :break if counter == 3
+        end
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy).to have_received(:start_script).once
+      expect(calls).to eq([[:relocate, 1]])
+      expect(buddy.hunt_stop_reason).to be_nil
+      expect(messages.grep(/manual intervention|Skipping hunt/)).to be_empty
+    end
+
+    it 'stops the hunt as manual intervention on a next_hunt called during it that no plugin takes' do
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(buddy, counter:)
+          @calls << [:hunt_tick, counter]
+          buddy.next_hunt if counter == 1
+          nil
+        end
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(calls).to eq([[:hunt_tick, 0], [:hunt_tick, 1]])
+      expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+      expect(messages).to include('***STATUS*** Stopping because manual intervention')
+      expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+    end
+
+    # The moons check comes before the manual-stop check in the loop: a
+    # next_hunt that lands on the tick it ends the hunt asked for exactly
+    # that, so it is used up there, not left for the next hunt to report as
+    # "called between hunts".
+    it 'uses up a next_hunt that came in on the tick another check ended the hunt' do
+      allow(DRCMM).to receive(:moons_visible?) { buddy.instance_variable_get(:@next_hunt) ? false : true }
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(buddy, counter:)
+          buddy.next_hunt if counter == 1
+          nil
+        end
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_no_moons: true))
+
+      expect(buddy.hunt_stop_reason).to eq(:no_moons)
+      expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+    end
+
     it 'reports :manual_stop, not the previous hunt\'s reason, when the hunt is called off early' do
       buddy.hunt_stop_reason = :duration
       buddy.stop_hunting
@@ -2798,6 +2925,9 @@ RSpec.describe HuntingBuddy do
         expect(buddy.hunt_stop_reason).to eq(:manual_stop)
         expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
         expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
+        # Skipped, not stopped: main goes on to the next hunt.
+        expect(messages.last).to eq('***STATUS*** Skipping hunt because next_hunt was called')
+        expect(messages).not_to include('***STATUS*** Stopping because manual intervention')
       end
 
       it 'says nothing about it and starts at once when combat-trainer is not running at hunt start' do
@@ -2816,11 +2946,18 @@ RSpec.describe HuntingBuddy do
         expect(buddy).to have_received(:start_script).once
       end
 
-      # A next_hunt already set as the hunt starts (left over from between
-      # hunts) is not one that came in during the stop: the plugins' first
-      # hunt_tick still gets it, as before. A relocating plugin reads and
-      # clears @next_hunt there and relocates, then hunts on.
-      context 'with a next_hunt already set as the hunt starts' do
+      # a next_hunt already set as the hunt starts can only have come
+      # in while the hunt was being set up (main clears one left over from
+      # between hunts at the top of each hunt; see '#main with next_hunt
+      # outside the hunt loop'). It used to be left for the first
+      # hunt_tick, so combat-trainer was started (and a running copy
+      # stopped) only to be stopped on tick 0. It now calls the hunt off
+      # right after before_hunt, as a stop_hunting does: nothing is started
+      # and no hunt_tick sees it. A combat-trainer already running is still
+      # stopped, as the start used to stop it: no hunt of this run would stop
+      # it otherwise. A next_hunt that comes in during the hunt still reaches
+      # the plugins' hunt_tick (see '#hunt lifecycle').
+      context 'with a next_hunt called while the hunt was being set up' do
         let(:consumed) { [] }
 
         before do
@@ -2837,32 +2974,82 @@ RSpec.describe HuntingBuddy do
           buddy.next_hunt
         end
 
-        it 'starts combat-trainer and hands it to the first hunt_tick when none was running' do
+        it 'starts no combat-trainer and skips the hunt when none was running' do
           bound_hunt_loop(buddy)
           allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = fresh_combat_trainer }
 
           buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
-          expect(buddy).to have_received(:start_script).once
-          expect(consumed).to eq([0])
-          expect(buddy.hunt_stop_reason).to be_nil
-          expect(messages.grep(/manual intervention/)).to be_empty
+          expect(buddy).not_to have_received(:start_script)
+          expect(consumed).to be_empty
+          expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+          expect(messages).to eq(['***STATUS*** Skipping hunt because next_hunt was called'])
         end
 
-        it 'still hands it to the first hunt_tick after stopping a combat-trainer that was running' do
+        it 'stops a combat-trainer that was running, waits for it to exit and starts none' do
           clock = bound_hunt_loop(buddy)
           old_copy = three_seconds_to_exit.new(clock)
           running_copy = old_copy
           $COMBAT_TRAINER = old_copy
           allow(Script).to receive(:running?).with('combat-trainer') { running_copy&.running || false }
           allow(buddy).to receive(:start_script) { running_copy = $COMBAT_TRAINER = fresh_combat_trainer }
+          hooks = []
+          plugin = Object.new
+          plugin.define_singleton_method(:after_hunt) { |_buddy, counter:, **| hooks << [:after_hunt, clock.elapsed, counter] }
+          HuntingBuddy.register_plugin(plugin)
 
           buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
           expect(old_copy.stopped_at).to eq(0)
-          expect(buddy).to have_received(:start_script).once
-          expect(consumed).to eq([0])
-          expect(buddy.hunt_stop_reason).to be_nil
+          expect(old_copy.running).to be(false)
+          # after_hunt fires once the old copy is gone.
+          expect(hooks).to eq([[:after_hunt, 3, 0]])
+          expect(buddy).not_to have_received(:start_script)
+          expect(consumed).to be_empty
+          expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+          expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+          expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
+          expect(messages).to eq(['***STATUS*** Skipping hunt because next_hunt was called',
+                                  '***STATUS*** combat-trainer is already running; stopping it as this hunt is skipped'])
+        end
+
+        it 'ends every hunt when the running combat-trainer outlives its kill' do
+          bound_hunt_loop(buddy)
+          stuck = Class.new do
+            def running = true
+            def stop = nil
+          end.new
+          $COMBAT_TRAINER = stuck
+          allow(Script).to receive(:running?).with('combat-trainer').and_return(true)
+          allow(buddy).to receive(:start_script)
+          allow(buddy).to receive(:stop_script)
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(buddy).not_to have_received(:start_script)
+          expect(buddy).to have_received(:stop_script).with('combat-trainer')
+          expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+          expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+          expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:combat_trainer_stuck)
+          expect(messages.last).to eq('***STATUS*** combat-trainer still running 10 seconds after being stopped; ending all hunting')
+        end
+
+        # A stop leaves a running combat-trainer alone here, as before
+        # (it never reached the start).
+        it 'leaves a combat-trainer that was running alone when a stop came in with the next_hunt' do
+          buddy.stop_hunting
+          clock = bound_hunt_loop(buddy)
+          old_copy = three_seconds_to_exit.new(clock)
+          $COMBAT_TRAINER = old_copy
+          allow(Script).to receive(:running?).with('combat-trainer') { old_copy.running }
+          allow(buddy).to receive(:start_script)
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(old_copy.stopped_at).to be_nil
+          expect(buddy).not_to have_received(:start_script)
+          expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+          expect(messages).to be_empty
         end
       end
 
@@ -4146,6 +4333,347 @@ RSpec.describe HuntingBuddy do
 
       expect(without_messages.reject { |event| %i[attempt walk search fput].include?(event.first) })
         .to eq([[:run, 'prep', []], [:buffs], [:start, 'tendme'], [:hunt, ['a']], [:stop, 'tendme'], [:run, 'wrapup', ['x']]])
+    end
+
+    # $HUNTING_BUDDY.next_hunt ("end the current hunt and move on to
+    # the next") called while main sets a hunt up used to be ignored until
+    # the hunt loop: the before scripts, buffs, room search and the
+    # combat-trainer start all ran, then the hunt stopped on tick 0. Setup
+    # now honours it at the same steps as a stop, but skips only this hunt:
+    # its after scripts run, then the next hunt is set up as usual. One left
+    # over from outside a hunt (between hunts, or while the run was being
+    # built) is cleared at the top of each hunt.
+    context 'when next_hunt is called instead of stop_hunting' do
+      before do
+        # Later hunts start in the zone you are in: no second room search.
+        allow(buddy).to receive(:in_hunting_zone?).and_return(true)
+        # The next_hunt still pending as #hunt is called (nil before any was).
+        allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args, buddy.instance_variable_get(:@next_hunt) || false] }
+      end
+
+      def search_noise = %i[attempt walk search fput]
+
+      it 'skips only this hunt after a next_hunt in a before script: no more of its before scripts, buffs, search, during scripts or hunt' do
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          buddy.next_hunt if name == 'prep'
+        end
+
+        run_main(hunt_info('before' => %w[prep second-prep]), hunt_info('args' => ['b'], 'before' => ['prep-b'], 'after' => ['second-after']))
+
+        expect(without_messages).to eq([
+                                         [:run, 'prep', []], [:run, 'wrapup', ['x']],
+                                         [:run, 'prep-b', []], [:buffs], [:start, 'tendme'], [:hunt, ['b'], false], [:stop, 'tendme'],
+                                         [:run, 'second-after', []]
+                                       ])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+        expect(events.grep(->(event) { event.last.to_s.include?('Stopping all hunting') })).to be_empty
+        # Used up by the skip: hunt 2 has no leftover to drop.
+        expect(events).not_to include([:message, '***STATUS*** Ignoring next_hunt called between hunts'])
+      end
+
+      # As the hunt's start would have: no hunt of this run stops it
+      # otherwise, and the after scripts and the walk to the safe room would
+      # run beside it.
+      it 'stops a combat-trainer already running before the after scripts of a hunt a next_hunt skipped' do
+        $COMBAT_TRAINER = nil
+        running << 'combat-trainer'
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          buddy.next_hunt if name == 'prep'
+        end
+
+        run_main(hunt_info)
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:stop, 'combat-trainer'], [:run, 'wrapup', ['x']]])
+        expect(events.filter_map { |kind, text| text if kind == :message && text.match?(/Skipping hunt|already running/) })
+          .to eq(['***STATUS*** Skipping hunt because next_hunt was called',
+                  '***STATUS*** combat-trainer is already running; stopping it as this hunt is skipped'])
+      end
+
+      # main clears the leftover before it says so: one that comes in while
+      # the line prints was called during this hunt's setup and skips it.
+      it 'keeps a next_hunt that comes in while it reports dropping a leftover one, and skips the hunt for it' do
+        buddy.next_hunt
+        allow(DRC).to receive(:message) do |message|
+          events << [:message, message]
+          buddy.next_hunt if message == '***STATUS*** Ignoring next_hunt called between hunts'
+        end
+
+        run_main(hunt_info)
+
+        expect(without_messages).to eq([[:run, 'wrapup', ['x']]])
+        expect(events.filter_map { |kind, text| text if kind == :message && text.match?(/next_hunt/) })
+          .to eq(['***STATUS*** Ignoring next_hunt called between hunts',
+                  '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+
+      it 'does not search for a room or start the hunt after a next_hunt during the prehunt buffs, and runs its after scripts' do
+        allow(buddy).to receive(:check_prehunt_buffs) { events << [:buffs] && buddy.next_hunt }
+
+        run_main(hunt_info)
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+        expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+      end
+
+      it 'does not run the prehunt buff after a next_hunt during the walk to the buffing room' do
+        settings.waggle_sets = { 'prehunt' => { 'Bless' => {} } }
+        buddy.instance_variable_set(:@prehunt_buff_waggle, 'prehunt')
+        buddy.instance_variable_set(:@prehunt_buffing_room, 77)
+        allow(buddy).to receive(:check_prehunt_buffs).and_call_original
+        allow(DRCT).to receive(:walk_to) { |room| buddy.next_hunt if room == 77 }
+
+        run_main(hunt_info)
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+
+      it 'ends the room search at the next room after a next_hunt during a SEARCH: no more rounds, no during scripts, no hunt' do
+        allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.next_hunt && 'Roundtime: 3 sec.' }
+
+        run_main(hunt_info)
+
+        expect([count_of(:attempt), count_of(:search), count_of(:idle_pause), count_of(:fput)]).to eq([1, 1, 0, 0])
+        expect(without_messages.reject { |event| search_noise.include?(event.first) })
+          .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+        expect(buddy.instance_variable_get(:@walking)).to be false
+      end
+
+      # An empty room: without the check after the SEARCH the room check
+      # would say the empty-room line, listen 10 s and take the room.
+      it 'calls off the room check of an empty room after a next_hunt during its SEARCH: no say, no listen, no hunt' do
+        allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+        allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.next_hunt && 'Roundtime: 3 sec.' }
+
+        run_main(hunt_info)
+
+        expect([count_of(:attempt), count_of(:search), count_of(:fput)]).to eq([1, 1, 0])
+        expect(buddy).not_to have_received(:pause)
+        expect(without_messages.reject { |event| search_noise.include?(event.first) })
+          .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+
+      it 'ends the room search at the first room of the next round after a next_hunt during the wait between rounds' do
+        @on_idle_pause = -> { buddy.next_hunt }
+
+        run_main(hunt_info)
+
+        expect([count_of(:attempt), count_of(:search)]).to eq([2, 2])
+        expect(events.any? { |event| event.first == :hunt }).to be false
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'], [:run, 'wrapup', ['x']])
+      end
+
+      it 'calls off the room check of an empty room after a next_hunt while it listens: no more listening, no hunt' do
+        allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+        pauses = 0
+        allow(buddy).to receive(:pause) { buddy.next_hunt if (pauses += 1) == 3 }
+
+        run_main(hunt_info)
+
+        expect([count_of(:search), pauses]).to eq([1, 3])
+        expect(events.any? { |event| event.first == :hunt }).to be false
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'], [:run, 'wrapup', ['x']])
+      end
+
+      it 'does not walk to or take the fallback escort zone after a next_hunt during the search' do
+        allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.next_hunt && 'Roundtime: 3 sec.' }
+
+        run_main(hunt_info(zone: %w[rats ship]))
+
+        expect(DRCT).not_to have_received(:walk_to).with(10)
+        expect(events.select { |event| event[0..1] == [:run, 'bescort'] }).to be_empty
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'], [:run, 'wrapup', ['x']])
+      end
+
+      it 'does not take a leading escort zone after a next_hunt during the walk to its base' do
+        allow(DRCT).to receive(:walk_to) { |room| buddy.next_hunt if room == 10 }
+
+        run_main(hunt_info(zone: ['ship']))
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+        expect(buddy.instance_variable_get(:@exit)).to be_nil
+      end
+
+      # Once a room is found the call-off is #hunt's (it keeps the plugins'
+      # before_hunt/after_hunt paired and says why); main only leaves the
+      # during scripts unstarted and still takes the escort out.
+      it 'starts no during scripts but hands the hunt its pending next_hunt after one while taking the escort in' do
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          buddy.next_hunt if args == %w[ship_area board]
+        end
+
+        run_main(hunt_info(zone: ['ship']))
+
+        expect(without_messages).to eq([
+                                         [:run, 'prep', []], [:buffs], [:run, 'bescort', %w[ship_area board]],
+                                         [:hunt, ['a'], true], [:run, 'bescort', %w[ship_area exit]], [:run, 'wrapup', ['x']]
+                                       ])
+        expect(events.grep(->(event) { event.last.to_s.start_with?('***STATUS*** Stopping') })).to be_empty
+      end
+
+      it 'clears a next_hunt called during the previous hunt\'s after scripts: the next hunt is set up and hunted in full' do
+        allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          buddy.next_hunt if name == 'wrapup'
+        end
+
+        run_main(hunt_info, hunt_info('args' => ['b'], 'before' => ['prep-b'], 'after' => ['second-after']))
+
+        steps = without_messages.reject { |event| search_noise.include?(event.first) }
+        expect(steps).to eq([
+                              [:run, 'prep', []], [:buffs], [:start, 'tendme'], [:hunt, ['a'], false],
+                              [:stop, 'tendme'], [:run, 'wrapup', ['x']],
+                              [:run, 'prep-b', []], [:buffs], [:start, 'tendme'], [:hunt, ['b'], false],
+                              [:stop, 'tendme'], [:run, 'second-after', []]
+                            ])
+        expect(events).not_to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+        # Dropped, but not silently: said once, between wrapup and hunt 2's before scripts.
+        expect(events.count([:message, '***STATUS*** Ignoring next_hunt called between hunts'])).to eq(1)
+        expect(events.index([:message, '***STATUS*** Ignoring next_hunt called between hunts'])).to be_between(events.index([:run, 'wrapup', ['x']]), events.index([:run, 'prep-b', []]))
+      end
+
+      it 'clears a next_hunt called while the run was being built (here: during the restock): the first hunt goes ahead' do
+        settings.sell_loot_skip_bank = false
+        allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          buddy.next_hunt if name == 'restock'
+        end
+
+        run_main(hunt_info)
+
+        expect(without_messages.reject { |event| search_noise.include?(event.first) })
+          .to eq([[:run, 'restock', []], [:run, 'prep', []], [:buffs], [:start, 'tendme'], [:hunt, ['a'], false], [:stop, 'tendme'], [:run, 'wrapup', ['x']]])
+        expect(events.count([:message, '***STATUS*** Ignoring next_hunt called between hunts'])).to eq(1)
+        expect(events.index([:message, '***STATUS*** Ignoring next_hunt called between hunts'])).to be < events.index([:run, 'prep', []])
+      end
+
+      it 'ends all hunting when a stop and a next_hunt both come in during a before script' do
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          (buddy.next_hunt && buddy.stop_hunting) if name == 'prep'
+        end
+
+        run_main(hunt_info, hunt_info('args' => ['b'], 'before' => ['prep-b'], 'after' => ['second-after']))
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+        expect(events).not_to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+
+      # The stop is checked first at every setup step, not only after the
+      # before scripts: skipping first would run this hunt's after scripts,
+      # then end all hunting at the next hunt and run its after scripts too.
+      it 'ends all hunting when a stop and a next_hunt both come in during the prehunt buffs' do
+        allow(buddy).to receive(:check_prehunt_buffs) { events << [:buffs] && buddy.next_hunt && buddy.stop_hunting }
+
+        run_main(hunt_info, hunt_info('args' => ['b'], 'before' => ['prep-b'], 'after' => ['second-after']))
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+        expect(events).not_to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+
+      it 'ends all hunting when a stop and a next_hunt both come in during the room search' do
+        allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.next_hunt && buddy.stop_hunting && 'Roundtime: 3 sec.' }
+
+        run_main(hunt_info, hunt_info('args' => ['b'], 'before' => ['prep-b'], 'after' => ['second-after']))
+
+        expect(without_messages.reject { |event| search_noise.include?(event.first) })
+          .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+        expect(events).not_to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+    end
+  end
+
+  # ===========================================================================
+  # next_hunt between hunts, through main and the real #hunt
+  # ===========================================================================
+  #
+  # Ported from the audit's caller-stop proof (example B): a next_hunt called
+  # while hunt 1's after scripts ran (the user, or a plugin, asking to move on
+  # while the hunt winds down) carried into hunt 2: its before scripts, room
+  # search and combat-trainer start-up all ran, then hunt 2 ended on its first
+  # tick as manual intervention. main now clears it at the top of hunt 2.
+  describe '#main with next_hunt outside the hunt loop' do
+    let(:buddy) { HuntingBuddy.allocate }
+    let(:events) { [] }
+    let(:combat_trainer_class) do
+      Class.new do
+        def running = !@stopped
+        def stop = (@stopped = true)
+      end
+    end
+
+    before do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [],
+                                                             health_threshold: 0, stop_hunting_if_bleeding: false))
+      buddy.instance_variable_set(:@stop_on_familiar_drag, false)
+      allow(DRStats).to receive(:health).and_return(100)
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 100))
+      allow(DRC).to receive(:message) { |message| events << [:message, message] }
+      allow(DRC).to receive(:verify_script).and_return(true)
+      allow(DRC).to receive(:retreat)
+      allow(DRC).to receive(:bput).with('stow feet', any_args).and_return('Stow what?')
+      allow(DRC).to receive_messages(right_hand: nil, left_hand: nil)
+      allow(DRCA).to receive(:release_cyclics)
+      allow(DRCT).to receive(:walk_to)
+      allow(EquipmentManager).to receive(:new).and_return(double(wear_equipment_set?: true))
+      allow(Script).to receive(:running?).and_return(false)
+      allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+      allow(buddy).to receive(:start_script) do |name, args|
+        events << [:start, name, args]
+        $COMBAT_TRAINER = combat_trainer_class.new
+      end
+      allow(buddy).to receive(:fput)
+      allow(buddy).to receive_messages(encumbered?: false, need_boxes?: true, in_hunting_zone?: true)
+      allow(buddy).to receive(:check_bundling_rope)
+      allow(buddy).to receive(:check_prehunt_buffs)
+      allow(buddy).to receive(:find_hunting_room?) { events << [:find_room] && true }
+      bound_hunt_loop(buddy)
+      ticks = events
+      plugin = Object.new
+      plugin.define_singleton_method(:hunt_tick) do |_buddy, counter:|
+        ticks << [:tick, counter]
+        :break if counter == 2
+      end
+      HuntingBuddy.register_plugin(plugin)
+    end
+
+    after do
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      $COMBAT_TRAINER = nil
+    end
+
+    it 'hunts the next hunt in full after a next_hunt during the previous hunt\'s after scripts' do
+      allow(buddy).to receive(:run_blocking_script) do |name, _args = []|
+        events << [:run, name]
+        buddy.next_hunt if name == 'wrapup1' # `;e $HUNTING_BUDDY.next_hunt` while hunt 1 winds down
+      end
+      buddy.instance_variable_set(:@hunting_info, [
+                                    { :zone => 'rats', :duration => 30, 'args' => ['one'], 'before' => ['prep1'], 'after' => ['wrapup1'] },
+                                    { :zone => 'rats', :duration => 30, 'args' => ['two'], 'before' => ['prep2'], 'after' => ['wrapup2'] }
+                                  ])
+
+      buddy.main
+
+      hunt_two = events.drop_while { |event| event != [:run, 'wrapup1'] }.drop(1)
+      expect(hunt_two.reject { |event| event.first == :message }).to eq([
+                                                                          [:run, 'prep2'], [:start, 'combat-trainer', ['two']],
+                                                                          [:tick, 0], [:tick, 1], [:tick, 2], [:run, 'wrapup2']
+                                                                        ])
+      expect(hunt_two.map(&:last).grep(/manual intervention|Skipping hunt/)).to be_empty
+      expect(hunt_two.first).to eq([:message, '***STATUS*** Ignoring next_hunt called between hunts'])
+      expect(buddy.hunt_stop_reason).to be_nil
     end
   end
 
