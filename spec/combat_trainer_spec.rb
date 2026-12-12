@@ -8459,6 +8459,46 @@ class ExplodingPlugin
   end
 end
 
+# Raises NotImplementedError, the idiomatic "hook not written yet" raise. It is
+# a ScriptError, not a StandardError, so a bare rescue does not catch it.
+class UnfinishedPlugin
+  def warhorn_cooldown_active?(room_id:)
+    raise NotImplementedError, "warhorn_cooldown_active? not done (room #{room_id})"
+  end
+
+  def warhorn_applied(room_id:, type:)
+    raise NotImplementedError, "warhorn_applied not done (#{type} in #{room_id})"
+  end
+
+  def combat_tick(_trainer, _game_state, counter:)
+    raise NotImplementedError, "combat_tick not done (tick #{counter})"
+  end
+end
+
+# Raises LoadError, as a hook does when it lazily requires a missing gem. It is
+# a ScriptError too, but not a NotImplementedError.
+class MissingGemPlugin
+  def warhorn_cooldown_active?(room_id:)
+    raise LoadError, "cannot load such file -- redis (room #{room_id})"
+  end
+
+  def warhorn_applied(room_id:, type:)
+    raise LoadError, "cannot load such file -- redis (#{type} in #{room_id})"
+  end
+end
+
+# Recurses without end, as a buggy hook does. SystemStackError is neither a
+# StandardError nor a ScriptError, so it needs its own rescue.
+class RecursingPlugin
+  def warhorn_cooldown_active?(room_id:)
+    warhorn_cooldown_active?(room_id: room_id)
+  end
+
+  def warhorn_applied(room_id:, type:)
+    warhorn_applied(room_id: room_id, type: type)
+  end
+end
+
 # Implements no hooks at all, to prove respond_to? gating skips it cleanly.
 class InertPlugin
 end
@@ -8466,6 +8506,9 @@ end
 RSpec.describe CombatTrainer do
   before(:each) do
     CombatTrainer.registered_plugins.clear
+    # The once-per-plugin-and-hook print guard is class-level state; reset it so
+    # no example depends on which plugins an earlier example made raise.
+    CombatTrainer.instance_variable_get(:@reported_hook_errors).clear
   end
 
   after(:each) do
@@ -8528,6 +8571,120 @@ RSpec.describe CombatTrainer do
       expect(result).to eq(true)
     end
 
+    it 'skips a plugin that raises NotImplementedError (a ScriptError) and uses the next plugin answer' do
+      responder = RecordingPlugin.new(return_value: true)
+      CombatTrainer.register_plugin(UnfinishedPlugin.new)
+      CombatTrainer.register_plugin(responder)
+
+      result = nil
+      expect { result = CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 9) }.not_to raise_error
+      expect(result).to eq(true)
+      expect(responder.calls).to eq([[:warhorn_cooldown_active?, { room_id: 9 }]])
+    end
+
+    it 'returns nil (the built-in default) when the only plugin raises NotImplementedError' do
+      CombatTrainer.register_plugin(UnfinishedPlugin.new)
+
+      expect(CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 9)).to be_nil
+    end
+
+    it 'echoes a NotImplementedError under $debug_mode_ct, as it does a StandardError' do
+      $debug_mode_ct = true
+      CombatTrainer.register_plugin(UnfinishedPlugin.new)
+
+      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 4)
+
+      expect(displayed_messages).to include('Plugin UnfinishedPlugin error in combat_tick: combat_tick not done (tick 4)')
+    end
+
+    it 'echoes every repeat of the same ScriptError under $debug_mode_ct (the once-guard applies only without debug)' do
+      $debug_mode_ct = true
+      CombatTrainer.register_plugin(UnfinishedPlugin.new)
+
+      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 1)
+      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 2)
+
+      expect(displayed_messages).to eq(
+        [
+          'Plugin UnfinishedPlugin error in combat_tick: combat_tick not done (tick 1)',
+          'Plugin UnfinishedPlugin error in combat_tick: combat_tick not done (tick 2)'
+        ]
+      )
+    end
+
+    it 'skips a plugin that raises LoadError (a ScriptError, not a NotImplementedError) and uses the next plugin answer' do
+      responder = RecordingPlugin.new(return_value: true)
+      CombatTrainer.register_plugin(MissingGemPlugin.new)
+      CombatTrainer.register_plugin(responder)
+
+      result = nil
+      expect { result = CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 5) }.not_to raise_error
+      expect(result).to eq(true)
+      expect(responder.calls).to eq([[:warhorn_cooldown_active?, { room_id: 5 }]])
+    end
+
+    it 'prints the first ScriptError from a plugin hook without $debug_mode_ct, once per plugin and hook' do
+      plugin = UnfinishedPlugin.new
+      CombatTrainer.register_plugin(plugin)
+
+      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 1)
+      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 2)
+      CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 3)
+
+      expect(displayed_messages).to eq(
+        [
+          'Plugin UnfinishedPlugin raised NotImplementedError in combat_tick: combat_tick not done (tick 1) ' \
+          '(hook skipped; later errors from it print only under $debug_mode_ct)',
+          'Plugin UnfinishedPlugin raised NotImplementedError in warhorn_cooldown_active?: ' \
+          'warhorn_cooldown_active? not done (room 3) (hook skipped; later errors from it print only under $debug_mode_ct)'
+        ]
+      )
+    end
+
+    it 'tracks the once-only print per plugin instance: two instances raising in one hook print one line each' do
+      CombatTrainer.register_plugin(UnfinishedPlugin.new)
+      CombatTrainer.register_plugin(UnfinishedPlugin.new)
+
+      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 1)
+      CombatTrainer.fire_hook(:combat_tick, nil, nil, counter: 2)
+
+      line = 'Plugin UnfinishedPlugin raised NotImplementedError in combat_tick: combat_tick not done (tick 1) ' \
+             '(hook skipped; later errors from it print only under $debug_mode_ct)'
+      expect(displayed_messages).to eq([line, line])
+    end
+
+    it 'skips a plugin that recurses without end (SystemStackError), uses the next answer and prints it once' do
+      responder = RecordingPlugin.new(return_value: true)
+      CombatTrainer.register_plugin(RecursingPlugin.new)
+      CombatTrainer.register_plugin(responder)
+
+      results = Array.new(2) { CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 8) }
+
+      expect(results).to eq([true, true])
+      expect(responder.calls).to eq([[:warhorn_cooldown_active?, { room_id: 8 }]] * 2)
+      expect(displayed_messages).to match(
+        [a_string_matching(/\APlugin RecursingPlugin raised SystemStackError in warhorn_cooldown_active\?: .*\(hook skipped; /)]
+      )
+    end
+
+    it 'keeps a StandardError from a plugin hook silent without $debug_mode_ct' do
+      CombatTrainer.register_plugin(ExplodingPlugin.new)
+
+      CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 9)
+
+      expect(displayed_messages).to be_empty
+    end
+
+    it 'lets SystemExit from a plugin through: only StandardError and ScriptError are isolated' do
+      quitter = Class.new { def warhorn_cooldown_active?(room_id:) = raise(SystemExit, "exit in room #{room_id}") }.new
+      later = RecordingPlugin.new(return_value: true)
+      CombatTrainer.register_plugin(quitter)
+      CombatTrainer.register_plugin(later)
+
+      expect { CombatTrainer.fire_hook(:warhorn_cooldown_active?, room_id: 2) }.to raise_error(SystemExit, 'exit in room 2')
+      expect(later.calls).to be_empty
+    end
+
     it 'echoes the plugin error under $debug_mode_ct' do
       $debug_mode_ct = true
       CombatTrainer.register_plugin(ExplodingPlugin.new)
@@ -8580,6 +8737,55 @@ RSpec.describe CombatTrainer do
       CombatTrainer.register_plugin(InertPlugin.new)
 
       expect { CombatTrainer.notify_hook(:warhorn_applied, room_id: 4, type: 'egg') }.not_to raise_error
+    end
+
+    it 'continues notifying the remaining plugins after one raises NotImplementedError (a ScriptError)' do
+      survivor = RecordingPlugin.new
+      CombatTrainer.register_plugin(UnfinishedPlugin.new)
+      CombatTrainer.register_plugin(survivor)
+
+      expect { CombatTrainer.notify_hook(:warhorn_applied, room_id: 4, type: 'egg') }.not_to raise_error
+      expect(survivor.calls).to eq([[:warhorn_applied, { room_id: 4, type: 'egg' }]])
+    end
+
+    it 'echoes a NotImplementedError under $debug_mode_ct and still returns nil' do
+      $debug_mode_ct = true
+      CombatTrainer.register_plugin(UnfinishedPlugin.new)
+
+      expect(CombatTrainer.notify_hook(:warhorn_applied, room_id: 4, type: 'egg')).to be_nil
+      expect(displayed_messages).to include('Plugin UnfinishedPlugin error in warhorn_applied: warhorn_applied not done (egg in 4)')
+    end
+
+    it 'continues notifying the remaining plugins after one raises LoadError, and prints it once without $debug_mode_ct' do
+      survivor = RecordingPlugin.new
+      CombatTrainer.register_plugin(MissingGemPlugin.new)
+      CombatTrainer.register_plugin(survivor)
+
+      2.times { expect { CombatTrainer.notify_hook(:warhorn_applied, room_id: 6, type: 'egg') }.not_to raise_error }
+      expect(survivor.calls).to eq([[:warhorn_applied, { room_id: 6, type: 'egg' }]] * 2)
+      expect(displayed_messages).to eq(
+        ['Plugin MissingGemPlugin raised LoadError in warhorn_applied: cannot load such file -- redis (egg in 6) ' \
+         '(hook skipped; later errors from it print only under $debug_mode_ct)']
+      )
+    end
+
+    it 'continues notifying the remaining plugins after one recurses without end (SystemStackError)' do
+      survivor = RecordingPlugin.new
+      CombatTrainer.register_plugin(RecursingPlugin.new)
+      CombatTrainer.register_plugin(survivor)
+
+      expect { CombatTrainer.notify_hook(:warhorn_applied, room_id: 7, type: 'egg') }.not_to raise_error
+      expect(survivor.calls).to eq([[:warhorn_applied, { room_id: 7, type: 'egg' }]])
+    end
+
+    it 'lets SystemExit from a plugin through and skips the rest: only StandardError and ScriptError are isolated' do
+      quitter = Class.new { def warhorn_applied(room_id:, type:) = raise(SystemExit, "exit on #{type} in #{room_id}") }.new
+      later = RecordingPlugin.new
+      CombatTrainer.register_plugin(quitter)
+      CombatTrainer.register_plugin(later)
+
+      expect { CombatTrainer.notify_hook(:warhorn_applied, room_id: 4, type: 'egg') }.to raise_error(SystemExit, 'exit on egg in 4')
+      expect(later.calls).to be_empty
     end
   end
 
@@ -9394,6 +9600,35 @@ RSpec.describe 'CombatTrainer#running however the combat loop ends' do
     trainer.start_combat
 
     expect(trainer.running).to be(false)
+    expect(running_at_after_combat).to eq([false])
+  end
+
+  it 'keeps hunting when a combat_tick plugin raises NotImplementedError every tick, until a later plugin breaks' do
+    CombatTrainer.register_plugin(UnfinishedPlugin.new)
+    breaker = Object.new
+    breaker.define_singleton_method(:combat_tick) { |_trainer, _game_state, counter:| :break if counter == 3 }
+    CombatTrainer.register_plugin(breaker)
+    running_at_after_combat = after_combat_recorder
+    combat_runs = 0
+    counting = Object.new
+    counting.define_singleton_method(:execute) { |_game_state| (combat_runs += 1) && false }
+    trainer = trainer_with(game_state: game_state_at(nil), processes: [counting])
+
+    expect { trainer.start_combat }.not_to raise_error
+
+    expect(combat_runs).to eq(3)
+    expect(trainer.running).to be(false)
+    expect(running_at_after_combat).to eq([false])
+  end
+
+  it 'finishes the clean-up and fires after_combat when a combat_tick plugin raises NotImplementedError' do
+    CombatTrainer.register_plugin(UnfinishedPlugin.new)
+    running_at_after_combat = after_combat_recorder
+    trainer = trainer_with(game_state: game_state_at('stow'), processes: [finishes_stow])
+
+    expect { trainer.start_combat }.not_to raise_error
+
+    expect(trainer.instance_variable_get(:@game_state).done_cleaning_up?).to be(true)
     expect(running_at_after_combat).to eq([false])
   end
 
