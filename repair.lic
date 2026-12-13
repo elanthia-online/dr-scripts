@@ -37,9 +37,9 @@
   ;repair reset_town                # forget the town of the last drop_off, and end
 
   Words go together in any order (;repair shard force debug). A run held to repair_timer that
-  does not repair yet says nothing (debug: "Skipping repair"), except drop_off and self_repair,
-  which say why (how long ago the last repair was, or that repair_timer is not set) and to run
-  with force_repair to repair anyway.
+  does not repair yet prints one line, after a hunt as when typed: "Repair not due: last repair
+  N min ago (repair_timer M min). Add force to repair now." drop_off and self_repair say how long
+  ago the last repair was, or that repair_timer is not set, and to run with force_repair.
 
   Any other word is, in this order: a settings file (<Character>-<word>.yaml), a discipline, or an
   item your gear or tool settings name (gear, *_tools, *_belt). A word that is none of these stops
@@ -61,8 +61,9 @@
   after the deposit and keeps the tickets (a drop_off of the whole gear still resets repair_timer).
 
   When something goes wrong (an item or ticket it can't put away or hand in, a walk that fails),
-  it collects the tickets already out (not drop_off), names any still carried, does not reset
-  repair_timer, and says what to run once it is sorted out:
+  it collects the tickets already out (not drop_off, and not at a repairer it could not walk to),
+  names any still carried, does not reset repair_timer, and says what to run once it is sorted
+  out:
     Once that is sorted out, run ;repair force to finish repairing and collect any tickets.
 
   THE TOWN AND THE REPAIRER
@@ -903,6 +904,22 @@ class Repair
       "Last repair was #{(Time.now - UserVars.repair_timer_snap).to_i / 60} minutes ago, which is less than your repair_timer settings\nCurrently set to repair only once every #{@repair_timer / 60} minutes. #{FORCE_HINT}"
     end
 
+    # The one line a plain run prints when it does not repair yet: printed on
+    # every such run, after a hunt (training-manager, t2) as when typed, since
+    # Lich does not tell this script who started it.
+    #
+    # @return [String]
+    def not_due_line
+      why =
+        if @repair_timer
+          "last repair #{(Time.now - UserVars.repair_timer_snap).to_i / 60} min ago (repair_timer #{@repair_timer / 60} min)"
+        else
+          'repair_timer is not set'
+        end
+      why += ', and repair_heuristic_gear shows nothing worn enough' if @repair_heuristic_threshold && @repair_heuristic_gear
+      "Repair not due: #{why}. Add force to repair now."
+    end
+
     # The end of a run that handed everything in: a run of the whole gear resets
     # repair_timer here. No other run writes repair_timer_snap, apart from the
     # first run ever, which starts it (#initialize); a stopped run never does.
@@ -1356,8 +1373,9 @@ class Repair
     end
 
     # True after a ticket was redeemed and the item put away, false once no tickets are left.
-    # Anything else (no free hand, no response, ticket not taken) stops the run rather than
-    # looping forever or letting the repair timer be reset with tickets still out.
+    # Anything else (no free hand, no response, a walk to the repairer that fails, ticket not
+    # taken) stops the run rather than looping forever or letting the repair timer be reset
+    # with tickets still out. Invisibility is released before each hand-in.
     # An item already stuck in one hand (a stopped hand-in) does not stop it: the ticket and
     # the item it brings back use the other hand.
     #
@@ -1369,7 +1387,9 @@ class Repair
       held_before = held
       case DRC.bput("get my #{ticket_of(name)}", *TICKET_GONE, TICKET_GOT, NO_FREE_HAND)
       when TICKET_GOT
-        DRCT.walk_to(repairer['id'])
+        stop_repair("Could not walk to #{name} (room #{repairer['id']}) to hand in your #{ticket_of(name)}.") unless DRCT.walk_to(repairer['id'])
+        # pick_up reaches here without #repair, which releases it before each hand-in.
+        DRC.release_invisibility
         stop_repair("Could not hand in your #{ticket_of(name)} (holding #{held_items}).") unless turn_in_ticket(name)
         stop_repair(put_away_problem) unless put_away_returned?(held_before)
         true
@@ -1827,7 +1847,8 @@ class Repair
     @repair_timer = settings.repair_timer
     UserVars.repair_timer_snap ||= Time.now
     unless words.any? || args.pick_up || args.force || should_repair?
-      mode ? DRC.message(timer_message) : say_if_debug("Skipping repair")
+      DRC.message(mode ? timer_message : not_due_line)
+      say_if_debug("Skipping repair") unless mode
       exit
     end
     # Both said only on a run that repairs, so a timer-skipped run after every hunt stays quiet.
@@ -1906,8 +1927,9 @@ class Repair
       say_if_debug("Repairing at #{repairer}")
       next if nothing_to_hand_in?(items)
 
+      walked = DRCT.walk_to(repairer['id'])
       problem =
-        if !DRCT.walk_to(repairer['id'])
+        if !walked
           left = repair_info.values.drop(index).flatten.compact.map { |item| item_label(item) }
           "Could not walk to #{repairer['name']} (room #{repairer['id']}); not handed in: #{left.join(', ')}."
         elsif !repair_at(repairer['name'], repairer['id'], items)
@@ -1915,7 +1937,9 @@ class Repair
         end
       next unless problem
 
-      collect_tickets(repair_info) unless @drop_off
+      # A repairer the run could not reach is left out: walking there again would
+      # fail too, and its tickets are named among those still carried.
+      collect_tickets(walked ? repair_info : repair_info.reject { |other, _items| other.equal?(repairer) }) unless @drop_off
       stop_repair(problem)
     end
     report_missing

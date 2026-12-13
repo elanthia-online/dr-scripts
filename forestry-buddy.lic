@@ -78,12 +78,19 @@ class ForestryBuddy
   # The hometown's repairer in base-town.yaml: the first of its `repairers`
   # list, else its metal_repair, else its leather_repair (the older keys, in
   # a data/custom/base-town.yaml copied before the list); nil when the town
-  # has none or is not listed.
+  # has none or is not listed. A `repairers` written as one entry (not a
+  # list) counts as that entry, and an entry with no id or no name is passed
+  # over, as repair.lic and lich-5's DRCT.town_repairers read the list.
   #
   # @return [Hash, nil] {'id' => room, 'name' => repairer}
   def town_repairer
     data = get_data('town')[@hometown]
-    data && (data['repairers']&.first || data['metal_repair'] || data['leather_repair'])
+    return nil unless data.is_a?(Hash)
+
+    list = data['repairers']
+    list = [list] if list.is_a?(Hash)
+    list = [data['metal_repair'], data['leather_repair']] unless list.is_a?(Array) && !list.empty?
+    list.find { |entry| entry.is_a?(Hash) && entry['id'] && entry['name'].is_a?(String) }
   end
 
   def chop_rooms(rooms)

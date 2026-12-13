@@ -191,8 +191,9 @@ class CrossingRepair
       DRC.message("Repairing at #{repairer}") if $debug_mode_crossing_repair
       next if items.nil? || items.empty?
 
+      walked = DRCT.walk_to(repairer['id'])
       problem =
-        if !DRCT.walk_to(repairer['id'])
+        if !walked
           left = repair_info.values.drop(index).flatten.compact.map(&:short_name)
           "Could not walk to #{repairer['name']} (room #{repairer['id']}); not handed in: #{left.join(', ')}."
         elsif !repair_at(repairer['name'], repairer['id'], items)
@@ -200,7 +201,9 @@ class CrossingRepair
         end
       next unless problem
 
-      collect_tickets(repair_info)
+      # A repairer the run could not reach is left out: walking there again would
+      # fail too, and its tickets are named among those still carried.
+      collect_tickets(walked ? repair_info : repair_info.reject { |other, _items| other.equal?(repairer) })
       stop_repair(problem)
     end
 
@@ -458,7 +461,8 @@ class CrossingRepair
     held_before = held
     case DRC.bput("get my #{name} ticket", 'What were you referring', GET_NOT_FOUND, 'You get', 'You need a free hand')
     when 'You get'
-      DRCT.walk_to(repairer['id'])
+      stop_repair("Could not walk to #{name} (room #{repairer['id']}) to hand in your #{name} ticket.") unless DRCT.walk_to(repairer['id'])
+      DRC.release_invisibility
       stop_repair("Could not hand in your #{name} ticket (holding #{held_items}).") unless turn_in_ticket(name)
       stop_repair("Could not put away #{held_items}.") unless put_away_returned?(held_before)
       true

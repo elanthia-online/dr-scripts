@@ -61,6 +61,15 @@ RSpec.describe MiningBuddy do
     expect(steps).to include('walk to 12209', 'give Kamze')
   end
 
+  # Review of #8296: a repairers written as one entry (a data/custom copy)
+  # raised TypeError (Hash#first gave ["id", 12209]).
+  it 'takes a repairers written as one entry, not a list' do
+    town('Langenfirth' => { 'repairers' => { 'id' => 12_209, 'name' => 'Kamze' } })
+
+    expect { buddy.check_repair }.not_to raise_error
+    expect(steps).to include('walk to 12209', 'give Kamze')
+  end
+
   it 'says the hometown has no repairer and skips the repair, rather than walking nowhere' do
     town('Langenfirth' => { 'currency' => 'lirums' })
 
