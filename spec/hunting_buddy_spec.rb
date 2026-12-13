@@ -4163,6 +4163,59 @@ RSpec.describe HuntingBuddy do
       expect(events.count([:run, 'prep', []])).to eq(1)
     end
 
+    # After a safety Vanish the after scripts run only once the character has
+    # left: a 'khri stop' in them ended the Vanish in the hunting room, 1.6 s
+    # before the walk out (in-game canary, Barrask 2026-12-13 20:17:02).
+    describe 'after scripts following a safety Vanish' do
+      before { allow(DRCT).to receive(:walk_to) { |room| events << [:walk, room] } }
+
+      after { $COMBAT_TRAINER = nil }
+
+      def unseen_after_vanish(unseen)
+        Class.new { define_method(:hidden_after_vanish?) { unseen } }.new
+      end
+
+      it 'walks to the safe room first, then runs the after scripts, while still unseen' do
+        allow(buddy).to receive(:hunt) do |plan|
+          events << [:hunt, plan.args]
+          $COMBAT_TRAINER = unseen_after_vanish(true)
+          buddy.stop_hunting(:ct_vanish)
+        end
+
+        run_main(hunt_info('after' => ['khri-stop']))
+
+        order = without_messages.select { |event| [:walk, :run].include?(event.first) }
+        expect(order.index([:walk, 851])).to be < order.index([:run, 'khri-stop', []])
+        expect(events).to include([:message, '***STATUS*** Leaving for the safe room before the after scripts: still unseen after a Vanish'])
+      end
+
+      it 'runs the after scripts in the hunting room, then walks, when no Vanish left the character unseen' do
+        allow(buddy).to receive(:hunt) do |plan|
+          events << [:hunt, plan.args]
+          $COMBAT_TRAINER = unseen_after_vanish(false)
+        end
+
+        run_main(hunt_info('after' => ['khri-stop']))
+
+        order = without_messages.select { |event| [:walk, :run].include?(event.first) }
+        expect(order.index([:run, 'khri-stop', []])).to be < order.index([:walk, 851])
+        expect(events.map(&:last)).not_to include(a_string_matching(/Leaving for the safe room/))
+      end
+
+      it 'walks to the safe room before the after scripts of a bleed stop while still unseen' do
+        allow(buddy).to receive(:hunt) do |plan|
+          events << [:hunt, plan.args]
+          $COMBAT_TRAINER = unseen_after_vanish(true)
+          buddy.stopped_for_bleeding = true
+        end
+
+        run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+        order = without_messages.select { |event| [:walk, :run].include?(event.first) }
+        expect(order.index([:walk, 851])).to be < order.index([:run, 'second-after', []])
+      end
+    end
+
     # a bleed stop after a safety Vanish keeps the thief hidden, like the
     # after-hunt retreat does.
     it 'skips the bleed retreat, and says why, while combat-trainer reports the character unseen after a Vanish' do

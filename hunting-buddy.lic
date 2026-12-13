@@ -454,6 +454,10 @@ class HuntingBuddy
   # each hunt, saying so (NEXT_HUNT_IGNORED_MESSAGE): it does not skip or end
   # the hunt that follows.
   #
+  # A hunt's after scripts run in the hunting room, except after a safety
+  # Vanish that left you unseen: then hunting-buddy walks to the safe room
+  # first (#leave_unseen_before_after_scripts).
+  #
   # @return [void]
   def main
     # A stop that came while this run was being built: no rope check or
@@ -580,7 +584,8 @@ class HuntingBuddy
       end
       DRCA.release_cyclics(@settings.cyclic_no_release)
 
-      # Execute scripts to run after the hunt
+      # Execute scripts to run after the hunt (from the safe room after a safety Vanish)
+      leave_unseen_before_after_scripts
       execute_actions(plan.after_actions)
     end
 
@@ -714,7 +719,9 @@ class HuntingBuddy
   # the hunt's during scripts, and runs its after scripts. Marks the bleed
   # stop wound down, so #finish_bleed_stop_after_last_hunt does not repeat
   # it. While a safety Vanish has left you unseen (#hidden_after_vanish?) it
-  # does not retreat and says so, as the after-hunt retreat in #hunt does.
+  # does not retreat and says so, as the after-hunt retreat in #hunt does, and
+  # walks to the safe room before the after scripts
+  # (#leave_unseen_before_after_scripts).
   #
   # @param during_actions [Array<String>, nil] the hunt's during scripts
   # @param after_actions [Array<String>, nil] the hunt's after scripts
@@ -729,6 +736,7 @@ class HuntingBuddy
     end
     stop_script('tendme') if Script.running?('tendme')
     stop_actions(during_actions)
+    leave_unseen_before_after_scripts
     execute_actions(after_actions)
   end
 
@@ -1372,6 +1380,22 @@ class HuntingBuddy
     trainer.hidden_after_vanish? ? true : false
   end
   private :hidden_after_vanish?
+
+  # Walks to the safe room before a hunt's after scripts while a safety Vanish
+  # has left you unseen (#hidden_after_vanish?), so an after script that drops
+  # khris (khri stop) cannot end the Vanish in the room you are escaping. The
+  # after scripts then run in the safe room, and #main's own walk there at the
+  # end has nothing left to do. Does nothing otherwise: the after scripts run
+  # in the hunting room as before.
+  #
+  # @return [void]
+  def leave_unseen_before_after_scripts
+    return unless hidden_after_vanish?
+
+    DRC.message('***STATUS*** Leaving for the safe room before the after scripts: still unseen after a Vanish')
+    walking { DRCT.walk_to(@settings.safe_room) }
+  end
+  private :leave_unseen_before_after_scripts
 
   # ------------------------------------------------------------
 
