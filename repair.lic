@@ -69,8 +69,9 @@
 
   The repair town: the town named, else (pick_up only) the town of the last drop_off, else
   force_repair_town, repair_town (its older name) or fang_cove_override_town, else hometown.
-  A town setting that names no town, or a town with no repairer, is not used: the run repairs
-  in the hometown and says so. In Fang Cove the repairers keep hours: a run there first sends
+  A town setting that names no town, or a town only base-town.yaml knows that has no repairer
+  (Chyolvea, Knife Clan), is not used: the run repairs in the hometown and says so. A town
+  lich-5 knows with no repairer (Throne City) is used, and the run stops before any bank trip. In Fang Cove the repairers keep hours: a run there first sends
   TIME and stops when the time of day is evening, night, sunrise, dawn or early morning (the
   script's list; not checked against the game).
 
@@ -207,7 +208,7 @@ class Repair
       return if unknown.empty?
 
       exit_with("Not a town or a settings file: #{unknown.join(', ')}",
-                'Nor a discipline, or an item your gear or tool settings name.',
+                'Nor a discipline, or an item your gear or tool settings name. To repair an item by name, add it to gear (with skip_repair if plain runs should leave it).',
                 FULL_TOWN_NAME_HINT)
     end
 
@@ -534,8 +535,10 @@ class Repair
     #
     # A town argument that names no town stops the script rather than walk
     # elsewhere; so does a last drop_off town, which is then cleared. A town
-    # setting that names no town, or a town with no repairer, is not used: the
-    # run repairs in the hometown, and says so if it repairs. A missing hometown,
+    # setting that names no town, or a town only base-town.yaml knows that has
+    # no repairer, is not used: the run repairs in the hometown, and says so if
+    # it repairs. A town DRC.get_town_name knows is used even with no repairer
+    # (#town_from_setting), and the run stops at #no_repairer. A missing hometown,
     # or one that names no town, gives nil: the caller stops with
     # #stop_on_hometown once the run would repair, so a run repair_timer skips
     # says nothing, as crossing-repair's does.
@@ -1628,18 +1631,18 @@ class Repair
     end
 
     # Pauses tome while self_repair has its hands full (TOME_SCRIPT). Nothing
-    # happens when tome is not running.
+    # happens when tome is not running, or is already paused (Script.paused?).
     #
     # @return [void]
     def pause_tome
-      return unless Script.running?(TOME_SCRIPT)
+      return unless Script.running?(TOME_SCRIPT) && !Script.paused?(TOME_SCRIPT)
 
       pause_script(TOME_SCRIPT)
       @paused_tome = true
     end
 
-    # Unpauses tome if pause_tome paused it. A tome paused by hand before the
-    # run is unpaused too: Lich keeps no record of who paused it.
+    # Unpauses tome if pause_tome paused it. A tome already paused before the
+    # run (;pause tome) is left paused: pause_tome does not touch it.
     #
     # @return [void]
     def resume_tome

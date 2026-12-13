@@ -811,6 +811,17 @@ RSpec.describe Repair do
           expect(steps.last).to eq('unpause tome')
         end
 
+        # Script.running? is true for a paused script too: a tome the player
+        # paused (;pause tome) is left paused, not unpaused at the end.
+        it 'leaves a tome the player had already paused alone' do
+          $paused_scripts << 'tome'
+
+          expect { run_repair('forging self_repair') }.not_to raise_error
+          expect(steps.grep(/pause tome/)).to be_empty
+        ensure
+          $paused_scripts.delete('tome')
+        end
+
         it 'leaves tome studying through a run at the repairer' do
           carried << 'mortar'
 
@@ -1480,7 +1491,7 @@ RSpec.describe Repair do
       expect { run_repair('lantern') }.to raise_error(SystemExit)
       expect(steps).to be_empty
       expect(messages).to eq(['Not a town or a settings file: lantern',
-                              'Nor a discipline, or an item your gear or tool settings name.',
+                              'Nor a discipline, or an item your gear or tool settings name. To repair an item by name, add it to gear (with skip_repair if plain runs should leave it).',
                               "To avoid ambiguity, please use the town's full name: https://elanthipedia.play.net/Category:Cities"])
     end
 
