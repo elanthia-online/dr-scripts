@@ -9713,6 +9713,78 @@ RSpec.describe 'CombatTrainer after a SafetyProcess stop' do
     end
   end
 
+  # Before the 'stow' step the clean-up (clear_magic, dismiss_pet) has no use
+  # for a new weapon, stance or armor; in game a Vanish escape still sent
+  # 'get my light pernach' and 'stance set' right after the Vanish (Barrask,
+  # 2026-12-13 20:16:55). The 'kill' step keeps fighting, so it still does.
+  describe "SetupProcess's weapon, stance and armor steps during the clean-up" do
+    # A SetupProcess whose gear steps are spies; returns [setup, calls].
+    def setup_with_gear_spies
+      calls = []
+      setup = SetupProcess.allocate
+      setup.instance_variable_set(:@equipment_manager, double('EquipmentManager'))
+      setup.instance_variable_set(:@cycle_regalia, false)
+      allow(setup).to receive(:waitrt?)
+      %i[determine_next_to_train check_weapon check_stance check_armor_swap].each do |step|
+        allow(setup).to receive(step) { calls << step }
+      end
+      [setup, calls]
+    end
+
+    def state_in_clean_up_step(step)
+      state = game_state
+      state.instance_variable_set(:@clean_up_step, step)
+      allow(state).to receive(:update_room_npcs)
+      allow(state).to receive_messages(dancing?: false, retreating?: false, parrying: false)
+      state
+    end
+
+    %w[clear_magic dismiss_pet].each do |step|
+      it "wields nothing and changes no stance or armor in the #{step} step" do
+        setup, calls = setup_with_gear_spies
+
+        result = setup.execute(state_in_clean_up_step(step))
+
+        expect(calls).to be_empty
+        expect(result).to be(false)
+      end
+    end
+
+    it 'wields nothing in the first clean-up tick after a safety Vanish (the emergency stop skips the kill step)' do
+      DRStats.guild = 'Thief'
+      DRSpells._set_known_spells({ 'Vanish' => true })
+      DRStats.health = 87
+      allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish').and_return(true)
+      state = game_state
+      allow(state).to receive(:update_room_npcs)
+      allow(state).to receive_messages(dancing?: false, retreating?: false, parrying: false)
+      safety_process(safety_escape_health_threshold: 90).execute(state)
+      state.next_clean_up_step(skip_kill: true)
+      setup, calls = setup_with_gear_spies
+
+      setup.execute(state)
+
+      expect(state.clean_up_step).to eq('clear_magic')
+      expect(calls).to be_empty
+    end
+
+    it "still picks and wields the weapon in the 'kill' step, which keeps fighting" do
+      setup, calls = setup_with_gear_spies
+
+      setup.execute(state_in_clean_up_step('kill'))
+
+      expect(calls).to eq(%i[determine_next_to_train check_weapon check_stance check_armor_swap])
+    end
+
+    it 'picks and wields the weapon on a hunting tick (no clean-up)' do
+      setup, calls = setup_with_gear_spies
+
+      setup.execute(state_in_clean_up_step(nil))
+
+      expect(calls).to eq(%i[determine_next_to_train check_weapon check_stance check_armor_swap])
+    end
+  end
+
   # The same rule for SafetyProcess's own danger retreats: in_danger? (health
   # below 75) and keep_away (a creature closed to melee or pole range, while
   # retreating) send no retreat while the thief is still unseen after Vanish.
