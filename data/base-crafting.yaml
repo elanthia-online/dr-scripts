@@ -26,7 +26,7 @@ repair_replies:
   # all), and puts a declined tool away quietly. The town repairers' no-wear
   # reply ("Lucky for you!  That isn't damaged!", Fang Cove's Osmandikar)
   # and their wrong-material refusal ("I don't work on those here") are the
-  # ones crossing-repair.lic:218 matches. DRC.bput tries them in this order and
+  # ones crossing-repair's REPAIR_REPLIES hold. DRC.bput tries them in this order and
   # hands back what the first one to match matched, so the quote must stay
   # ahead of the prompt: then the cost comes back with it (workorders reads
   # the price).
@@ -70,13 +70,13 @@ repair_replies:
   not_ready: Looking at the
   # GIVE <name> with a ticket in hand: the tool comes back ("You hand Catrox
   # your ticket and are handed back a large purpleheart bowl edged with
-  # ivory.", Kurtus, 2026-11-18 23:15:27; crossing-repair.lic:277 also takes
+  # ivory.", Kurtus, 2026-11-18 23:15:27; crossing-repair's turn_in_ticket also takes
   # "takes your ticket") ...
   ticket_handed:
     - ^You hand
     - takes your ticket
   # ... or it does not: the tool is not done yet (the three replies
-  # crossing-repair.lic:277 waits on), or nobody there takes the ticket ("What
+  # crossing-repair's turn_in_ticket waits on), or nobody there takes the ticket ("What
   # is it you're trying to give?", workorders' NPC_NOT_FOUND_PATTERN). Another
   # answer (a clerk handed another clerk's ticket, whose words no script has
   # yet) is waited out and read as not taken too.

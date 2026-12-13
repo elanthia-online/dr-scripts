@@ -1701,7 +1701,7 @@ RSpec.describe WorkOrders do
     end
 
     # What a town repairer answers a tool it will not take or that needs no
-    # repair, as crossing-repair.lic:218 matches them: each is answered by a
+    # repair, as crossing-repair's REPAIR_REPLIES match them: each is answered by a
     # data pattern (bput hands it back at once, not '' after its 15 s), and
     # the tool is put away with no second give.
     ["Osmandikar says, \"Lucky for you!  That isn't damaged!\"", 'Osmandikar says, "I don\'t work on those here."'].each do |line|

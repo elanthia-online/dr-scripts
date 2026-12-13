@@ -3225,8 +3225,10 @@ task_fallback_npc:
 # clerk does not take; a ticket whose item is noted at two clerks is not handed in (it says so), and work
 # that uses that tool stops until you hand it in yourself at the right clerk and run ;taskmaster pickup.
 # With town, crossing-repair (which training-manager runs after hunts) and ;repair hand in every
-# Catrox ticket, taskmaster's included: crossing-repair puts such a tool in your default stow container,
-# not your crafting bag or toolbelt, and taskmaster's next pickup forgets its note (no ticket carried).
+# Catrox ticket, taskmaster's included: crossing-repair, like a plain ;repair, puts such a tool where your
+# gear settings keep it, else in your default stow container, not your crafting bag or toolbelt (;repair
+# pick_up, or a ;repair naming tools or a discipline, puts it on its toolbelt or in your crafting bag when
+# your tool settings name it), and taskmaster's next pickup forgets its note (no ticket carried).
 # Run ;taskmaster pickup before those scripts run, or use rangu or task_type with them.
 task_repair_by: rangu
 # Setting for taskmaster - Seconds between repairs of each tool, by taskmaster: e.g.
