@@ -56,8 +56,9 @@ class TendMe
     return tended_wounds
   end
 
-  # Puts back what a kill left: lifts the item bind_open_wounds? lowered and
-  # unpauses the scripts it paused, when it has not done so itself.
+  # Puts back what a kill left: disposes of an item a tend dislodged into the
+  # freed hand (#dispose_dislodged_item), lifts the item bind_open_wounds?
+  # lowered, and unpauses the scripts it paused, when it has not done so itself.
   # Registered with before_dying. combat-trainer runs tendme as its child, so
   # a ;kill of combat-trainer stops tendme wherever it is; without this,
   # hunting-buddy stayed paused for good and the item stayed on the floor.
@@ -73,6 +74,7 @@ class TendMe
   #
   # @return [void]
   def put_back_after_kill
+    dispose_dislodged_item
     lift_lowered_item
   ensure
     unpause_paused_scripts
@@ -85,8 +87,24 @@ class TendMe
   def lift_lowered_item
     return unless @lowered_item
 
-    DRCI.lift?(@lowered_item)
+    DRC.message("tendme: could not pick up your #{@lowered_item}, it is still on the ground.") unless DRCI.lift?(@lowered_item)
     @lowered_item = nil
+  end
+
+  # Disposes of the item a tend dislodged into the hand, if it is still there,
+  # and forgets it. Run by put_back_after_kill for a kill between the dislodge
+  # and the disposal in tend_wound_safely, so the freed hand is empty
+  # again before the lowered item is lifted. Only an item still in hand is
+  # disposed of: dispose_trash's blind GET could otherwise grab like-named ammo.
+  #
+  # @return [void]
+  def dispose_dislodged_item
+    return unless @dislodged_item
+
+    if DRCI.in_hands?(@dislodged_item)
+      DRCI.dispose_trash(@dislodged_item, get_settings.worn_trashcan, get_settings.worn_trashcan_verb)
+    end
+    @dislodged_item = nil
   end
 
   # Unpauses the scripts bind_open_wounds? paused and did not unpause itself,
@@ -132,7 +150,11 @@ class TendMe
     when *DRCH::TEND_DISLODGE_PATTERNS
       dislodge_match = result.match(/^You \w+ remove (?:a|the|some) (?<item>.+) from/)
       if dislodge_match && DRCI.in_hands?(dislodge_match[:item])
-        DRCI.dispose_trash(dislodge_match[:item], get_settings.worn_trashcan, get_settings.worn_trashcan_verb)
+        # Kept until the disposal is done, so a kill partway through (tendme
+        # runs as combat-trainer's child) leaves it for put_back_after_kill.
+        @dislodged_item = dislodge_match[:item]
+        DRCI.dispose_trash(@dislodged_item, get_settings.worn_trashcan, get_settings.worn_trashcan_verb)
+        @dislodged_item = nil
       end
       tend_wound_safely(body_part, person)
     when *DRCH::TEND_FAILURE_PATTERNS

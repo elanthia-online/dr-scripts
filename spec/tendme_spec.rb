@@ -72,6 +72,63 @@ RSpec.describe TendMe do
       expect(tender.tend_wound_safely('abdomen')).to be true
     end
 
+    # combat-trainer runs tendme as its child, so its ;kill can land after the
+    # bolt is dislodged into the freed hand and before dispose_trash finishes.
+    # before_dying must dispose of it first, or the LIFT of the lowered item has
+    # no free hand.
+    context 'when killed between the dislodge and the disposal' do
+      def kill_while_disposing
+        reached = Queue.new
+        allow(DRC).to receive(:bput).and_return(removed_abdomen, tended)
+        allow(DRCI).to receive(:dispose_trash) do
+          reached << true
+          sleep
+        end
+        worker = Thread.new { tender.tend_wound_safely('abdomen') }
+        reached.pop
+        worker.kill
+        worker.join
+        allow(DRCI).to receive(:dispose_trash) { |item, *| after_kill << [:dispose, item] }
+      end
+
+      # What the game was asked to do after the kill, in order.
+      let(:after_kill) { [] }
+
+      before do
+        tender.instance_variable_set(:@lowered_item, 'target shield')
+        allow(DRCI).to receive(:lift?) { |item| after_kill << [:lift, item] && true }
+        allow(DRC).to receive(:message)
+      end
+
+      it 'disposes of the bolt still in hand, then lifts the lowered item, from before_dying' do
+        allow(DRCI).to receive(:in_hands?).with('crossbow bolt').and_return(true)
+        kill_while_disposing
+
+        tender.put_back_after_kill
+
+        expect(after_kill).to eq([[:dispose, 'crossbow bolt'], [:lift, 'target shield']])
+      end
+
+      it 'disposes of nothing from before_dying once the bolt has left the hand' do
+        allow(DRCI).to receive(:in_hands?).with('crossbow bolt').and_return(true, false)
+        kill_while_disposing
+
+        tender.put_back_after_kill
+
+        expect(after_kill).to eq([[:lift, 'target shield']])
+      end
+
+      it 'says so when the lowered item cannot be lifted' do
+        allow(DRCI).to receive(:in_hands?).with('crossbow bolt').and_return(true)
+        allow(DRCI).to receive(:lift?) { |item| after_kill << [:lift, item] && false }
+        kill_while_disposing
+
+        tender.put_back_after_kill
+
+        expect(DRC).to have_received(:message).with(/tendme: could not pick up your target shield/)
+      end
+    end
+
     it 'does NOT dispose (never grabs a like-named item) when the dislodged item is gone from hand' do
       # The regression: the maze eject clears the hand before disposal runs.
       allow(DRC).to receive(:bput).and_return(removed_abdomen, tended)
