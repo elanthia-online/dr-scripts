@@ -16,7 +16,9 @@ HealRemedyMethods = load_lic_methods(
   'eat_remedy?',
   'inhale_remedy?',
   'put_held_remedy_away',
-  'pick_up_lowered_item'
+  'pick_up_lowered_item',
+  'with_held_remedy',
+  'rub_remedy?'
 )
 
 RSpec.describe 'heal-remedy.lic' do
@@ -301,6 +303,72 @@ RSpec.describe 'heal-remedy.lic' do
       expect(DRCI).to have_received(:put_away_item?).once
       expect(DRCI).to have_received(:get_item?).with('target shield').once
       expect(hands).to eq(['target shield', 'broadsword'])
+    end
+  end
+
+  # The same kill can land while a salve is in hand for a rub: every
+  # GET -> rub -> put-away path records the remedy, so before_dying puts it
+  # back (combat-trainer's ;kill stops heal-remedy as its child).
+  describe 'a kill partway through a rub' do
+    include HandModel
+
+    before { model_hands(left: nil, right: 'broadsword') }
+
+    let(:teardown) do
+      path = lic_path('heal-remedy.lic')
+      lines = File.readlines(path)
+      start_idx = lines.index { |l| l =~ /^before_dying\s+do\s*$/ }
+      end_idx = start_idx + 1 + lines[(start_idx + 1)..].index { |l| l =~ /^end\s*$/ }
+      captured = nil
+      runner.define_singleton_method(:before_dying) { |&block| captured = block }
+      runner.instance_eval(lines[start_idx..end_idx].join, path, start_idx + 1)
+      captured
+    end
+
+    # Runs +call+ on a thread, kills it while it rubs +remedy+, then runs before_dying.
+    def kill_while_rubbing(remedy, &call)
+      reached = Queue.new
+      allow(DRC).to receive(:bput).with("rub my #{remedy}", any_args) do
+        reached << true
+        sleep
+      end
+      worker = Thread.new { call.call }
+      reached.pop
+      worker.kill
+      worker.join
+      teardown.call
+    end
+
+    {
+      'remedy_apply_wounds'       => ['limbs', 'jadice salve'],
+      'remedy_apply_scars'        => ['limbs', 'blocil ointment'],
+      'remedy_apply_general_scar' => ['general', 'dioica ointment'],
+      'herb_apply_wounds'         => ['limbs', 'jadice salve']
+    }.each do |method, (body_part, remedy)|
+      it "puts the #{remedy} back from before_dying when #{method} is killed mid-rub" do
+        kill_while_rubbing(remedy) { runner.public_send(method, body_part) }
+
+        expect(DRCI).to have_received(:put_away_item?).with(remedy, 'apron')
+        expect(hands).to eq([nil, 'broadsword'])
+      end
+    end
+
+    it 'puts away nothing from before_dying after a rub that finished' do
+      runner.remedy_apply_wounds('limbs')
+      expect(DRCI).to have_received(:put_away_item?).with('jadice salve', 'apron').once
+
+      teardown.call
+
+      expect(DRCI).to have_received(:put_away_item?).with('jadice salve', 'apron').once
+    end
+
+    it 'does not rub or record anything when the GET fails' do
+      allow(DRCI).to receive(:get_item?).and_return(false)
+
+      expect(runner.rub_remedy?('jadice salve', 'You')).to be(false)
+
+      expect(DRC).not_to have_received(:bput).with('rub my jadice salve', any_args)
+      expect(runner.instance_variable_get(:@held_remedy)).to be_nil
     end
   end
 
