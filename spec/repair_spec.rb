@@ -258,8 +258,9 @@ RSpec.describe Repair do
     end
 
     # One line on every timer-skipped plain run (user decision, review of
-    # #8292): Lich does not say whether a player typed it or training-manager
-    # started it, so it prints after a hunt too.
+    # #8292): Lich does not say whether a player typed it or a script (t2)
+    # started it, so it prints for a script's run too. training-manager runs
+    # crossing-repair, which stays silent.
     it 'sends nothing to the game while repair_timer has not run out, and says why in one line' do
       UserVars.repair_timer_snap = Time.now - 3600
 
@@ -407,6 +408,21 @@ RSpec.describe Repair do
       expect(steps.grep(/^give my (?!ticket ).* to Catrox$/)).to eq(['give my stone.mortar to Catrox'])
       expect(messages.first).to eq('Could not put away Catrox ticket. Stopping repair.')
       expect(messages.last).to eq('Once that is sorted out, run ;repair force to finish repairing and collect any tickets.')
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
+    # Review of #8304 (mrhoribu): a stop whose ticket collection stopped too
+    # printed only the second problem, so what first went wrong was lost.
+    it 'names the first problem too when collecting the tickets after it stops as well' do
+      allow(DRCI).to receive(:stow_item?) do |item|
+        step("stow #{item}")
+        false
+      end
+      game['give my ticket to Catrox'] = ["That's not ready yet"] * 41
+
+      expect { run_repair }.to raise_error(SystemExit)
+      expect(messages.first).to eq('Could not put away Catrox ticket. Your Catrox ticket was still not ready after 20 minutes. Stopping repair.')
+      expect(messages.count { |line| line.end_with?('Stopping repair.') }).to eq(1)
       expect(UserVars.repair_timer_snap).to eq(last_repair)
     end
 

@@ -62,9 +62,9 @@
   after the deposit and keeps the tickets (a drop_off of the whole gear still resets repair_timer).
 
   When something goes wrong (an item or ticket it can't put away or hand in, a walk that fails),
-  it collects the tickets already out (not drop_off, and not at a repairer it could not walk to),
-  names any still carried, does not reset repair_timer, and says what to run once it is sorted
-  out:
+  it collects the tickets already out (not drop_off, and not at a repairer it could not walk to;
+  a collection that stops too names both problems), names any still carried, does not reset
+  repair_timer, and says what to run once it is sorted out:
     Once that is sorted out, run ;repair force to finish repairing and collect any tickets.
   A run of named items or disciplines that handed something in also names a pick_up, as the
   re-run looks for the items named and does not find those at the repairer:
@@ -910,8 +910,9 @@ class Repair
     end
 
     # The one line a plain run prints when it does not repair yet: printed on
-    # every such run, after a hunt (training-manager, t2) as when typed, since
-    # Lich does not tell this script who started it.
+    # every such run, typed or started by a script (t2 can run ;repair from a
+    # script list), since Lich does not tell this script who started it.
+    # training-manager runs crossing-repair, which says nothing on a skip.
     #
     # @return [String]
     def not_due_line
@@ -1960,7 +1961,9 @@ class Repair
       next unless problem
 
       # A repairer the run could not reach is left out: walking there again would
-      # fail too, and its tickets are named among those still carried.
+      # fail too, and its tickets are named among those still carried. A stop
+      # while collecting names this problem too (#stop_repair).
+      @stop_problem = problem
       collect_tickets(walked ? repair_info : repair_info.reject { |other, _items| other.equal?(repairer) }) unless @drop_off
       stop_repair(problem)
     end
@@ -2060,7 +2063,9 @@ class Repair
   # Names each ticket still carried and what it is for, so whoever sorts it out knows
   # what is still at the repairer, and the command that finishes the run: the same
   # town, mode, item and settings-file words, plus force (drop_off: that, and the
-  # pick_up that collects the tickets). A run of named items that handed one in
+  # pick_up that collects the tickets). A stop while collecting the tickets of
+  # an earlier stop names that earlier problem first, so it is not lost.
+  # A run of named items that handed one in
   # names that pick_up too: the re-run looks for the items named, and one at the
   # repairer is not found, so a re-run whose items are all handed in ends with
   # "Nothing to repair" and never gets to the tickets. This hangs on a hand-in
@@ -2070,7 +2075,7 @@ class Repair
   # @return [void] never returns
   # @raise [SystemExit] always
   def stop_repair(problem)
-    DRC.message("#{problem} Stopping repair.")
+    DRC.message("#{[@stop_problem, problem].compact.uniq.join(' ')} Stopping repair.")
     carried = carried_tickets
     DRC.message("Still carrying #{carried.join('; ')}.") unless carried.empty?
     rerun = ['repair', @town_arg, *@mode_words, *@settings_files, 'force'].compact.map { |word| quoted(word) }.join(' ')

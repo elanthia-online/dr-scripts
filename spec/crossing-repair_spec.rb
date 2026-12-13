@@ -475,6 +475,21 @@ RSpec.describe CrossingRepair do
       expect(UserVars.repair_timer_snap).to eq(last_repair)
     end
 
+    # Review of #8304 (mrhoribu): a stop whose ticket collection stopped too
+    # printed only the second problem, so what first went wrong was lost.
+    it 'names the first problem too when collecting the tickets after it stops as well' do
+      allow(repair).to receive(:repair_prep).and_return({ granzer => [mortar] })
+      allow(repair).to receive(:repair_at) { stuck_in_hand('marble mortar') }
+      allow(repair).to receive(:pause)
+      responses['get my Granzer ticket'] = 'You get'
+      responses['give my ticket to Granzer'] = "That's not ready yet"
+
+      expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message)
+        .with('Could not put away marble mortar. Your Granzer ticket was still not ready after 20 minutes. Stopping repair.')
+      expect(DRC).not_to have_received(:message).with('Could not put away marble mortar. Stopping repair.')
+    end
+
     it 'names the town in the rerun command when one was given' do
       repair.instance_variable_set(:@town_arg, 'river')
       allow(repair).to receive(:repair_at) { stuck_in_hand('marble mortar') }
