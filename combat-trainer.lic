@@ -6926,7 +6926,8 @@ class GameState
   # #engage starts from inside the out-of-range retry (and their own retries), so the
   # engage -> #rush -> #use_charged_maneuver loop cannot start the count again at zero.
   # The count is cleared when the outermost call returns or raises. Using up the attempts
-  # is echoed once per outermost call, whether or not $debug_mode_ct is on. When the rush
+  # is echoed once per outermost call, and only when $debug_mode_ct is on (it gives up
+  # silently otherwise, as it always did). When the rush
   # #engage sends is this maneuver and returns true (landed, or deferred by
   # rush_retreat_skip), the out-of-range retry stops there and returns true; when that
   # rush fails (for example "rest a bit longer"), the retry goes on.
@@ -6952,7 +6953,7 @@ class GameState
     if sends >= CHARGED_MANEUVER_ATTEMPTS
       # Reported once per outermost call, and only in debug mode: ordinary maneuvers
       # hit this cap every day and base combat-trainer gave up silently. Bumping the
-      # count past the cap marks it reported. (A player-facing note for this is a separate change.)
+      # count past the cap marks it reported.
       if sends == CHARGED_MANEUVER_ATTEMPTS
         echo("maneuver #{maneuver}: giving up after #{sends} attempts") if $debug_mode_ct
         @charged_maneuver_sends[maneuver.downcase] = sends + 1
