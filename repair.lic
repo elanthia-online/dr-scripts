@@ -9,7 +9,8 @@
 
   ;repair                           # the whole gear: every gear item not marked skip_repair, once
                                     # repair_timer has run out or repair_heuristic_gear calls for
-                                    # it. Otherwise it ends at once and says nothing.
+                                    # it. Otherwise it ends at once with one line saying
+                                    # repair is not due.
   ;repair force                     # the whole gear now, whatever repair_timer says
                                     # (force_repair is the same word)
   ;repair shard                     # in that town instead of your repair town: a full town name or
@@ -65,6 +66,10 @@
   names any still carried, does not reset repair_timer, and says what to run once it is sorted
   out:
     Once that is sorted out, run ;repair force to finish repairing and collect any tickets.
+  A run of named items or disciplines that handed something in also names a pick_up, as the
+  re-run looks for the items named and does not find those at the repairer:
+    Once that is sorted out, run ;repair mortar force to repair what is still on you, and
+    ;repair Crossing pick_up to collect the tickets.
 
   THE TOWN AND THE REPAIRER
 
@@ -542,7 +547,7 @@ class Repair
     # (#town_from_setting), and the run stops at #no_repairer. A missing hometown,
     # or one that names no town, gives nil: the caller stops with
     # #stop_on_hometown once the run would repair, so a run repair_timer skips
-    # says nothing, as crossing-repair's does.
+    # prints only its not-due line, not the hometown problem.
     #
     # @param town_arg [String, nil] the town argument, if one was given
     # @param pick_up [Boolean] whether this is a pick_up run
@@ -999,12 +1004,15 @@ class Repair
     # that can't be done -- no price was quoted, the town has no bank, the bank
     # can't cover it, or the repairer still says no after the fetch -- put the
     # item away (worn gear is worn again) with a message saying why, and carry on
-    # with the rest of the gear.
+    # with the rest of the gear. A walk back that fails puts the item away and
+    # stops the run (#stop_repair): the rest of the gear would be given to a
+    # repairer who is not there, and the timer reset with nothing repaired.
     #
     # @param repairer [String]
     # @param item [DRC::Item, String] the item in hand
     # @param coin_fetched [Boolean] coin was fetched for this item already
     # @return [Boolean] false when our hands could not be emptied afterwards
+    # @raise [SystemExit] when the walk back to the repairer fails
     def repair_short_of_coin(repairer, item, coin_fetched)
       cost = @quoted_cost
       why =
@@ -1021,7 +1029,12 @@ class Repair
       return put_back_unrepaired(item, "Could not repair your #{item_label(item)}: #{why}") if why
 
       DRC.message("Fetched #{cost} copper to repair your #{item_label(item)}; going back to #{repairer}.")
-      return put_back_unrepaired(item, "Could not walk back to #{repairer} to repair your #{item_label(item)}") unless DRCT.walk_to(@repair_room)
+      unless DRCT.walk_to(@repair_room)
+        problem = "Could not walk back to #{repairer} to repair your #{item_label(item)}."
+        # A failed put-away that left the hands empty anyway is not worth naming.
+        problem += " #{put_away_problem}" unless put_away_item(item) || hands_empty?
+        stop_repair(problem)
+      end
 
       repair(repairer, item, coin_fetched: true, held: true)
     end
@@ -1157,6 +1170,7 @@ class Repair
     # @param held [Boolean] the item is already in hand (back from the bank): give
     #   it by name without getting it first
     # @return [Boolean]
+    # @raise [SystemExit] when the walk back from the bank fails (#repair_short_of_coin)
     def repair(repairer, item, repeat = false, coin_fetched: false, held: false)
       return true unless repairer
       return true unless item
@@ -1195,6 +1209,8 @@ class Repair
       when *GIVE_AGAIN_REPLIES
         repair(repairer, item, true, coin_fetched: coin_fetched)
       when TICKET_GIVEN, handed
+        # The item is at the repairer now: a stop says how to collect its ticket (#stop_repair).
+        @handed_in = true
         DRCI.stow_item?('ticket')
       else
         put_away_item(item)
@@ -1831,8 +1847,13 @@ class Repair
     # For the re-run command stop_repair prints.
     @town_arg = args.town
     @mode_words = [mode, *words].compact
-    # Every item named is looked for before the run banks or walks; pick_up's are at the repairer.
-    @named_items = named_items(words, look_for: !args.pick_up) unless words.empty?
+    # Every item named is looked for before the run banks or walks. pick_up collects every
+    # ticket whatever is named, so it builds no list (a discipline with no tools set would end
+    # the run before the tickets are looked for); the words only mark the run as named, which
+    # chooses where returned items go (#put_away_returned?).
+    unless words.empty?
+      @named_items = args.pick_up && !args.self_repair ? words : named_items(words)
+    end
 
     # nil: the hometown is missing or names no town, said after the timer check.
     town = resolve_town(args.town, pick_up: args.pick_up)
@@ -1851,7 +1872,8 @@ class Repair
       say_if_debug("Skipping repair") unless mode
       exit
     end
-    # Both said only on a run that repairs, so a timer-skipped run after every hunt stays quiet.
+    # Both said only on a run that repairs, so a timer-skipped run after every hunt prints only
+    # its not-due line.
     # The setting first, so a bad hometown does not hide it.
     @town_setting_problem&.each { |line| DRC.message(line) }
     town ||= stop_on_hometown
@@ -2038,7 +2060,11 @@ class Repair
   # Names each ticket still carried and what it is for, so whoever sorts it out knows
   # what is still at the repairer, and the command that finishes the run: the same
   # town, mode, item and settings-file words, plus force (drop_off: that, and the
-  # pick_up that collects the tickets).
+  # pick_up that collects the tickets). A run of named items that handed one in
+  # names that pick_up too: the re-run looks for the items named, and one at the
+  # repairer is not found, so a re-run whose items are all handed in ends with
+  # "Nothing to repair" and never gets to the tickets. This hangs on a hand-in
+  # this run made, not on the ticket LOOK, which can time out.
   #
   # @param problem [String] what went wrong, ending with a full stop
   # @return [void] never returns
@@ -2049,7 +2075,15 @@ class Repair
     DRC.message("Still carrying #{carried.join('; ')}.") unless carried.empty?
     rerun = ['repair', @town_arg, *@mode_words, *@settings_files, 'force'].compact.map { |word| quoted(word) }.join(' ')
     # A drop_off never collects: pick_up does, in the town this run used.
-    then_what = @drop_off ? "to hand in the rest, and ;repair #{quoted(@town)} pick_up to collect the tickets" : 'to finish repairing and collect any tickets'
+    then_what =
+      if @drop_off
+        "to hand in the rest, and ;repair #{quoted(@town)} pick_up to collect the tickets"
+      elsif @named_items && @handed_in
+        collect = ['repair', @town, 'pick_up', *@settings_files].map { |word| quoted(word) }.join(' ')
+        "to repair what is still on you, and ;#{collect} to collect the tickets"
+      else
+        'to finish repairing and collect any tickets'
+      end
     DRC.message("Once that is sorted out, run ;#{rerun} #{then_what}.")
     exit
   end
