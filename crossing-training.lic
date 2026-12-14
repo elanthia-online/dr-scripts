@@ -606,10 +606,39 @@ class CrossingTraining
     start = Time.now
     pause 0.5 until snapshot != DRSkill.getxp(skill) || Time.now - start > 10 || !success
     if !success
-      UserVars.discerns[data['abbrev']]['more'] = [UserVars.discerns[data['abbrev']]['more'] - 1, 0].max
+      adjust_discern_more(data['abbrev'], -1)
     elsif DRSkill.getxp(skill) - snapshot < @settings.symbiosis_learning_threshold
-      UserVars.discerns[data['abbrev']]['more'] = UserVars.discerns[data['abbrev']]['more'] + 1
+      adjust_discern_more(data['abbrev'], 1)
     end
+  end
+
+  # Moves a symbiosis spell's stored extra mana ('more' in its
+  # UserVars.discerns entry) by delta after the cast, never below 0.
+  # check_discern wrote the entry at the top of cast_spell, but the cast
+  # resolves only after prepare, cambrinth and cast (and, after a successful
+  # cast only, a poll of up to 10 s for the experience change): in that window
+  # `;discern reset` may have emptied UserVars.discerns on its own thread, or
+  # the entry may have no 'more' (a symbiosis discern that drew no recognised
+  # reply stores none). A missing entry is left missing, so the next
+  # check_discern discerns the spell afresh; a missing or non-numeric 'more'
+  # counts as 0. Before, a failed
+  # cast in either case stopped crossing-training (under Lich's NilClass
+  # patch nil - 1 is nil, and [nil, 0].max then raises). combat-trainer's
+  # SpellProcess#adjust_discern_more is the same guard.
+  #
+  # @param abbrev [String] the spell's abbreviation, its key in UserVars.discerns
+  # @param delta [Integer] -1 after a failed cast, +1 after a cast that learned too little
+  # @return [void]
+  # @note Writes UserVars.discerns, which other scripts (discern.lic) also write.
+  #   The entry is read once, so a reset between the read and the write only
+  #   updates the dropped hash.
+  def adjust_discern_more(abbrev, delta)
+    discerns = UserVars.discerns
+    entry = discerns[abbrev] if discerns.is_a?(Hash)
+    return unless entry.is_a?(Hash)
+
+    more = entry['more'].is_a?(Numeric) ? entry['more'] : 0
+    entry['more'] = [more + delta, 0].max
   end
 
   def train_performance

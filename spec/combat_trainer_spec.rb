@@ -6949,6 +6949,192 @@ RSpec.describe SpellProcess do
       expect(gs.necro_casting?).to be false # so loot/rituals/pets are NOT suppressed
     end
   end
+
+  # With use_auto_mana on a symbiosis (or sorcery) spell, cast_spell nudges the
+  # spell's UserVars.discerns 'more' count: down by one (not below 0) when the
+  # cast fails, up by one when it learned too little. prepare_spell's
+  # check_discern wrote the entry, but the cast resolves seconds later, and by
+  # then `;discern reset` (discern.lic: UserVars.discerns = {}) may have run on
+  # its own thread, or check_discern may have stored an entry without 'more'
+  # (a symbiosis discern that drew no recognised reply stores none).
+  describe '#cast_spell auto-mana bookkeeping (UserVars.discerns more)' do
+    def auto_mana_spell_process
+      # symbiosis_learning_threshold: 2 is the profiles/base.yaml default.
+      # combat_trainer_magic_gain_check: 0 keeps blacklist_spells (it has its
+      # own nil hazard after a buff cast) out of these examples.
+      settings = OpenStruct.new(buff_spells: {}, offensive_spells: [], waggle_sets: { 'regalia' => {} },
+                                symbiosis_learning_threshold: 2, combat_trainer_magic_gain_check: 0)
+      instance = SpellProcess.new(settings, double('EquipmentManager'))
+      # What prepare_spell leaves behind for a symbiosis Ease Burden cast.
+      instance.instance_variable_set(:@symbiosis, true)
+      instance.instance_variable_set(:@use_auto_mana, true)
+      instance.instance_variable_set(:@abbrev, 'ease')
+      instance.instance_variable_set(:@skill, 'Augmentation')
+      instance.instance_variable_set(:@prepared_spell, { 'abbrev' => 'ease' })
+      instance
+    end
+
+    def offense_allowed_game_state
+      gs = GameState.allocate
+      allow(gs).to receive(:is_offense_allowed?).and_return(true)
+      gs
+    end
+
+    before(:each) do
+      allow(DRC).to receive(:message)
+      allow(DRStats).to receive(:trader?).and_return(false)
+      allow(DRSkill).to receive(:getxp).and_return(10) # no learning between snapshot and check
+    end
+
+    it 'survives a failed cast after ;discern reset emptied UserVars.discerns, and does not re-create the entry' do
+      allow(DRCA).to receive(:cast?).and_return(false)
+      instance = auto_mana_spell_process
+      UserVars.discerns = {} # ;discern reset ran while the spell was preparing
+
+      expect { instance.send(:cast_spell, offense_allowed_game_state) }.not_to raise_error
+
+      expect(UserVars.discerns).to eq({})
+      expect(DRC).to have_received(:message).with('Casting spell ease failed - will no longer automatically increase')
+    end
+
+    it 'survives a cast that learned too little after ;discern reset, and does not re-create the entry' do
+      allow(DRCA).to receive(:cast?).and_return(true)
+      instance = auto_mana_spell_process
+      UserVars.discerns = {}
+
+      expect { instance.send(:cast_spell, offense_allowed_game_state) }.not_to raise_error
+
+      expect(UserVars.discerns).to eq({})
+    end
+
+    it 'survives a failed cast when UserVars.discerns is not set at all' do
+      allow(DRCA).to receive(:cast?).and_return(false)
+      instance = auto_mana_spell_process
+      UserVars.discerns = nil
+
+      expect { instance.send(:cast_spell, offense_allowed_game_state) }.not_to raise_error
+
+      expect(UserVars.discerns).to be_nil
+    end
+
+    it 'counts a missing more as 0 on a failed cast: stores 0, not -1' do
+      allow(DRCA).to receive(:cast?).and_return(false)
+      instance = auto_mana_spell_process
+      UserVars.discerns = { 'ease' => { 'mana' => 1, 'cambrinth' => nil } }
+
+      expect { instance.send(:cast_spell, offense_allowed_game_state) }.not_to raise_error
+
+      expect(UserVars.discerns['ease']).to eq({ 'mana' => 1, 'cambrinth' => nil, 'more' => 0 })
+    end
+
+    it 'counts a missing more as 0 on a cast that learned too little: stores 1' do
+      allow(DRCA).to receive(:cast?).and_return(true)
+      instance = auto_mana_spell_process
+      UserVars.discerns = { 'ease' => { 'mana' => 1, 'cambrinth' => nil } }
+
+      expect { instance.send(:cast_spell, offense_allowed_game_state) }.not_to raise_error
+
+      expect(UserVars.discerns['ease']['more']).to eq(1)
+    end
+
+    it 'counts a non-numeric more as 0 on a cast that learned too little: stores 1' do
+      allow(DRCA).to receive(:cast?).and_return(true)
+      instance = auto_mana_spell_process
+      UserVars.discerns = { 'ease' => { 'mana' => 1, 'more' => 'lots' } }
+
+      expect { instance.send(:cast_spell, offense_allowed_game_state) }.not_to raise_error
+
+      expect(UserVars.discerns['ease']['more']).to eq(1)
+    end
+
+    it 'lowers more by one on a failed cast (2 -> 1) and marks the spell failed' do
+      allow(DRCA).to receive(:cast?).and_return(false)
+      instance = auto_mana_spell_process
+      prepared_spell = instance.instance_variable_get(:@prepared_spell) # cast_spell clears the ivar, not the hash
+      UserVars.discerns = { 'ease' => { 'min' => 5, 'more' => 2 } }
+
+      instance.send(:cast_spell, offense_allowed_game_state)
+
+      expect(UserVars.discerns['ease']['more']).to eq(1)
+      expect(prepared_spell['failed']).to be(true)
+    end
+
+    it 'keeps more at 0 on a failed cast (never negative)' do
+      allow(DRCA).to receive(:cast?).and_return(false)
+      instance = auto_mana_spell_process
+      UserVars.discerns = { 'ease' => { 'min' => 5, 'more' => 0 } }
+
+      instance.send(:cast_spell, offense_allowed_game_state)
+
+      expect(UserVars.discerns['ease']['more']).to eq(0)
+    end
+
+    it 'raises more by one when the cast learned less than the threshold (2 -> 3)' do
+      allow(DRCA).to receive(:cast?).and_return(true)
+      allow(DRSkill).to receive(:getxp).and_return(10, 11) # +1, one short of the threshold of 2
+      instance = auto_mana_spell_process
+      UserVars.discerns = { 'ease' => { 'min' => 5, 'more' => 2 } }
+
+      instance.send(:cast_spell, offense_allowed_game_state)
+
+      expect(UserVars.discerns['ease']['more']).to eq(3)
+    end
+
+    it 'leaves more alone when the cast learned enough' do
+      allow(DRCA).to receive(:cast?).and_return(true)
+      allow(DRSkill).to receive(:getxp).and_return(10, 12) # +2, exactly the threshold of 2
+      instance = auto_mana_spell_process
+      UserVars.discerns = { 'ease' => { 'min' => 5, 'more' => 2 } }
+
+      instance.send(:cast_spell, offense_allowed_game_state)
+
+      expect(UserVars.discerns['ease']['more']).to eq(2)
+    end
+
+    it 'leaves more alone on a later good cast once this spell has failed' do
+      allow(DRCA).to receive(:cast?).and_return(true)
+      instance = auto_mana_spell_process
+      instance.instance_variable_set(:@prepared_spell, { 'abbrev' => 'ease', 'failed' => true })
+      UserVars.discerns = { 'ease' => { 'min' => 5, 'more' => 2 } }
+
+      instance.send(:cast_spell, offense_allowed_game_state)
+
+      expect(UserVars.discerns['ease']['more']).to eq(2)
+    end
+
+    # The other half of the auto-mana guard: a sorcery spell (spell_is_sorcery?:
+    # its mana_type is not the caster's native mana) is adjusted without
+    # symbiosis.
+    def sorcery_spell_process
+      instance = auto_mana_spell_process
+      instance.instance_variable_set(:@symbiosis, nil)
+      instance.instance_variable_set(:@prepared_spell, { 'abbrev' => 'ease', 'mana_type' => 'holy' })
+      allow(DRStats).to receive(:native_mana).and_return('lunar')
+      instance
+    end
+
+    it 'lowers more by one on a failed sorcery cast without symbiosis (2 -> 1)' do
+      allow(DRCA).to receive(:cast?).and_return(false)
+      instance = sorcery_spell_process
+      UserVars.discerns = { 'ease' => { 'min' => 5, 'more' => 2 } }
+
+      instance.send(:cast_spell, offense_allowed_game_state)
+
+      expect(UserVars.discerns['ease']['more']).to eq(1)
+      expect(DRC).to have_received(:message).with('Casting spell ease failed - will no longer automatically increase')
+    end
+
+    it 'survives a failed sorcery cast without symbiosis after ;discern reset, and does not re-create the entry' do
+      allow(DRCA).to receive(:cast?).and_return(false)
+      instance = sorcery_spell_process
+      UserVars.discerns = {}
+
+      expect { instance.send(:cast_spell, offense_allowed_game_state) }.not_to raise_error
+
+      expect(UserVars.discerns).to eq({})
+      expect(DRC).to have_received(:message).with('Casting spell ease failed - will no longer automatically increase')
+    end
+  end
 end
 
 # ===========================================================================

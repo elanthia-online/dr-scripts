@@ -2587,11 +2587,11 @@ class SpellProcess
       success = DRCA.cast?(@custom_cast, @symbiosis, @before, @after)
       if (@symbiosis || spell_is_sorcery?(@prepared_spell)) && @use_auto_mana
         if !success
-          UserVars.discerns[@abbrev]['more'] = [UserVars.discerns[@abbrev]['more'] - 1, 0].max
+          adjust_discern_more(@abbrev, -1)
           @prepared_spell['failed'] = true
           DRC.message("Casting spell #{@abbrev} failed - will no longer automatically increase")
         elsif DRSkill.getxp(@skill) - snapshot < @symbiosis_learning_threshold && !@prepared_spell['failed']
-          UserVars.discerns[@abbrev]['more'] = UserVars.discerns[@abbrev]['more'] + 1
+          adjust_discern_more(@abbrev, 1)
         end
       end
     else
@@ -2656,6 +2656,32 @@ class SpellProcess
 
     fput("command #{@command}")
     @command = nil
+  end
+
+  # Moves a symbiosis or sorcery spell's stored extra mana ('more' in its
+  # UserVars.discerns entry) by delta after an auto-mana cast, never below 0.
+  # prepare_spell's check_discern wrote the entry, but the cast resolves
+  # seconds later: by then `;discern reset` may have emptied UserVars.discerns
+  # on its own thread, or the entry may have no 'more' (a symbiosis discern
+  # that drew no recognised reply stores none). A missing entry is left
+  # missing, so the next check_discern discerns the spell afresh; a missing
+  # or non-numeric 'more' counts as 0. Before, a failed cast in either case
+  # stopped combat-trainer (under Lich's NilClass patch nil - 1 is nil, and
+  # [nil, 0].max then raises).
+  #
+  # @param abbrev [String] the spell's abbreviation, its key in UserVars.discerns
+  # @param delta [Integer] -1 after a failed cast, +1 after a cast that learned too little
+  # @return [void]
+  # @note Writes UserVars.discerns, which other scripts (discern.lic) also write.
+  #   The entry is read once, so a reset between the read and the write only
+  #   updates the dropped hash.
+  def adjust_discern_more(abbrev, delta)
+    discerns = UserVars.discerns
+    entry = discerns[abbrev] if discerns.is_a?(Hash)
+    return unless entry.is_a?(Hash)
+
+    more = entry['more'].is_a?(Numeric) ? entry['more'] : 0
+    entry['more'] = [more + delta, 0].max
   end
 
   def check_spell_timer?(data)
