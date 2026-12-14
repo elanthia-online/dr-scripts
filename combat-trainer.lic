@@ -2168,7 +2168,9 @@ class SpellProcess
     @aura_frequency = settings.aura_frequency
     echo("  @aura_frequency: #{@aura_frequency}") if $debug_mode_ct
 
-    @barb_healing = settings.barb_famine_healing
+    # Only Barbarians use Famine, so only they get a warning about the setting
+    # (an include file shared with alts of other guilds may carry one).
+    @barb_healing = DRStats.barbarian? ? normalize_barb_famine_healing(settings.barb_famine_healing) : {}
     echo("  @barb_healing: #{@barb_healing}") if $debug_mode_ct
 
     @runestone_storage = settings.runestone_storage
@@ -2846,15 +2848,50 @@ class SpellProcess
     return check_health_empath(game_state) if DRStats.empath?
   end
 
+  # Uses the Barbarian Famine ability to heal when health is at or below the
+  # barb_famine_healing health_threshold and inner fire is at or above its
+  # inner_fire_threshold, unless Famine is already up. Does nothing when Famine
+  # healing is off (see #normalize_barb_famine_healing).
+  #
+  # @param _game_state [GameState] unused
+  # @return [void]
   def check_health_barbarian(_game_state)
-    if !@barb_healing.empty?
-      return if DRSpells.active_spells['Famine']
-      return if DRStats.health > @barb_healing['health_threshold']
-      return if DRStats.mana < @barb_healing['inner_fire_threshold']
+    return if @barb_healing.empty?
+    return if DRSpells.active_spells['Famine']
+    return if DRStats.health > @barb_healing['health_threshold']
+    return if DRStats.mana < @barb_healing['inner_fire_threshold']
 
-      DRC.message("Activating FAMINE as your health has dropped below the threshold of #{@barb_healing['health_threshold']}")
-      DRCA.activate_barb_buff?('Famine')
+    DRC.message("Activating FAMINE as your health is at or below the threshold of #{@barb_healing['health_threshold']}")
+    DRCA.activate_barb_buff?('Famine')
+  end
+
+  # Checks a Barbarian's barb_famine_healing setting once, when combat-trainer
+  # starts, so #check_health_barbarian can compare against it safely (other
+  # guilds never read it and skip this check). Both health_threshold and
+  # inner_fire_threshold must be numbers. An empty setting (nil or {}) turns
+  # Famine healing off silently. Any other setting it cannot use (not a hash, a
+  # threshold missing or not a number) turns Famine healing off with one warning
+  # naming the problem, rather than raising 'comparison of Integer with nil' on
+  # the first health check and stopping combat-trainer.
+  #
+  # @param setting [Hash{String => Numeric}, nil, Object] the barb_famine_healing setting
+  # @return [Hash{String => Numeric}] the setting when both thresholds are numbers;
+  #   otherwise {} (Famine healing off)
+  # @note Prints one DRC.message when a setting that is not empty cannot be used.
+  def normalize_barb_famine_healing(setting)
+    return {} if setting.nil? || setting == {}
+
+    unless setting.is_a?(Hash)
+      DRC.message("*** combat-trainer: barb_famine_healing: expected health_threshold and inner_fire_threshold, got #{setting.class}; Famine healing is off")
+      return {}
     end
+
+    unusable = %w[health_threshold inner_fire_threshold].reject { |key| setting[key].is_a?(Numeric) }
+    return setting if unusable.empty?
+
+    named = unusable.map { |key| "#{key} (#{setting[key].inspect})" }.join(' and ')
+    DRC.message("*** combat-trainer: barb_famine_healing: #{named} must be a number; Famine healing is off")
+    {}
   end
 
   def check_health_empath(game_state)

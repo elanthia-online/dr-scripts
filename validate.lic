@@ -620,11 +620,18 @@ class DRYamlValidator
             .each { |skill, item| error("Item in weapon_training could not be found in gear listings. '#{skill}: #{item}'") }
   end
 
+  # Same rule combat-trainer applies at start-up, for Barbarians only: an empty
+  # setting is unused; otherwise it must be a hash with both thresholds as
+  # numbers, or combat-trainer turns Famine healing off. Other guilds never read
+  # it, so an include file shared with them is not an error.
   def assert_that_barb_famine_healing_has_both_required_settings(settings)
-    return if settings.barb_famine_healing.empty?
-    return unless settings.barb_famine_healing['health_threshold'].nil? || settings.barb_famine_healing['inner_fire_threshold'].nil?
+    return unless DRStats.barbarian?
 
-    error('barb_famine_healing requires a healthy_threshold and inner_fire_threshold. Please check the base.yaml or the lich repo settings wiki for details.')
+    setting = settings.barb_famine_healing
+    return if setting.nil? || setting == {}
+    return if setting.is_a?(Hash) && %w[health_threshold inner_fire_threshold].all? { |key| setting[key].is_a?(Numeric) }
+
+    error('barb_famine_healing requires a health_threshold and inner_fire_threshold, both numbers. Please check the base.yaml or the lich repo settings wiki for details.')
   end
 
   def assert_minimum_whirlwind_trainables(settings)

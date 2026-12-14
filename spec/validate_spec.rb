@@ -625,6 +625,48 @@ RSpec.describe DRYamlValidator do
     end
   end
 
+  # Must match combat-trainer's start-up rule (SpellProcess#normalize_barb_famine_healing):
+  # anything combat-trainer would turn Famine healing off for is an error here,
+  # for Barbarians only.
+  describe '#assert_that_barb_famine_healing_has_both_required_settings' do
+    let(:instance) { build }
+
+    before { allow(DRStats).to receive(:barbarian?).and_return(true) }
+
+    def check(setting)
+      instance.assert_that_barb_famine_healing_has_both_required_settings(OpenStruct.new(barb_famine_healing: setting))
+    end
+
+    [
+      { 'health_threshold' => 50 },
+      { 'inner_fire_threshold' => 30 },
+      { 'health_threshold' => '50', 'inner_fire_threshold' => 30 },
+      50,
+      [50, 30]
+    ].each do |setting|
+      it "errors, naming health_threshold, on #{setting.inspect}" do
+        expect { check(setting) }.not_to raise_error
+        expect($error_msgs.size).to eq(1)
+        expect($error_msgs.first).to include('requires a health_threshold and inner_fire_threshold, both numbers')
+      end
+    end
+
+    it 'accepts both thresholds as numbers, and an unused (nil or {}) setting' do
+      check({ 'health_threshold' => 50, 'inner_fire_threshold' => 30.5 })
+      check({})
+      check(nil)
+      expect($error_msgs).to be_empty
+    end
+
+    # combat-trainer reads the setting only for Barbarians, so an include file
+    # shared with alts of other guilds is not an error for them.
+    it 'does not check the setting for a non-Barbarian' do
+      allow(DRStats).to receive(:barbarian?).and_return(false)
+      check({ 'health_threshold' => 50 })
+      expect($error_msgs).to be_empty
+    end
+  end
+
   # #7303 stopped pick.lic reading pick_blind and always_pick_blind; ulfhara
   # still reads pick_blind.
   describe '#assert_that_pick_blind_is_deprecated' do
