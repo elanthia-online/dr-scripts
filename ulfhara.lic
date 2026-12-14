@@ -477,11 +477,14 @@ class UlfHara
   # loots; when the room clears it stops combat-trainer (#stop_combat_trainer)
   # or waits for stabbity, and walks to the next room. When the task completes
   # it stops the fighting script again, walks back to Zukir, hands in every
-  # cameo and returns to #task for the next task.
+  # cameo and returns to #task for the next task. Once combat-trainer has
+  # ended its run with a safety stop, ulfhara retreats and then ends instead
+  # of restarting it or walking on (#end_after_safety_stop).
   #
   # @return [void]
   # @note Moves the character, starts, pauses and stops scripts, and waits
-  #   with no time limit for stabbity to exit.
+  #   with no time limit for stabbity to exit. After a combat-trainer safety
+  #   stop, retreats (DRC.retreat) and then ends the script (exit).
   def hunting
     echo 'Hunting Task'
     task_temp = DRC.bput('task', /^[^"]*?\K(?:wants you to kill as many as you must to recover (.*) of these treasures|You need the killing blow)/)
@@ -518,6 +521,7 @@ class UlfHara
           unpause_script 'stabbity' if DRStats.thief?
         end
         stop_combat_trainer
+        end_after_safety_stop
         wait_while { Script.running?('stabbity') } if DRStats.thief?
         @rooms_count += 1
         walk_to_special(@rooms[@rooms_count])
@@ -532,6 +536,7 @@ class UlfHara
     end
     echo 'TASK DONE!'
     stop_combat_trainer
+    end_after_safety_stop
     wait_while { Script.running?('stabbity') } if DRStats.thief?
     walk_to_special(@rooms[0])
     @hunting_cameo.size.to_i.times do
@@ -548,15 +553,85 @@ class UlfHara
   # is already running. Clears +$COMBAT_TRAINER+ first, so until the new run
   # publishes its own handle the global is nil, never the previous run's
   # finished instance: #stop_combat_trainer then cannot send its stop to a
-  # run that is already over.
+  # run that is already over. Never restarts a run that ended with a safety
+  # stop: ulfhara retreats and then ends instead (#end_after_safety_stop), so
+  # a character that combat-trainer stopped for bleeding, a stun or low
+  # concentration is not sent back into the fight a few seconds later.
+  # ulfhara does not walk away or leave the maze.
   #
   # @return [void]
-  # @note Starts a script and sets the +$COMBAT_TRAINER+ global.
+  # @note Starts a script and sets the +$COMBAT_TRAINER+ global. After a
+  #   combat-trainer safety stop, retreats (DRC.retreat) and then ends the
+  #   script (exit).
   def start_combat_trainer
-    return if Script.running?('combat-trainer')
+    if Script.running?('combat-trainer')
+      @combat_trainer_seen = true
+      return
+    end
 
+    end_after_safety_stop
+    @combat_trainer_seen = true
     $COMBAT_TRAINER = nil
     start_script 'combat-trainer', ['d0']
+  end
+
+  # The cause of the safety stop that ended the combat-trainer run now in
+  # +$COMBAT_TRAINER+, read from its CombatTrainer#last_stop_reason
+  # (:ct_stunned, :ct_concentration or :bleeding; a thief runs stabbity, not
+  # combat-trainer). Callers ask once the script has exited, or once
+  # #stop_combat_trainer has given up on it exiting. nil until this ulfhara
+  # script has started or found a combat-trainer run on some hunting task (the
+  # handle may be a run from before ulfhara began), while the new run has not
+  # yet published its handle, and when the run was only stopped bare (by
+  # ulfhara, hunting-buddy or a fleet manager). Once ulfhara has seen a run, the flag
+  # stays set for the rest of the script: a run someone else starts between
+  # two hunting tasks that safety-stops before the next one also ends
+  # ulfhara at that task's #start_combat_trainer. Also nil for an older
+  # combat-trainer with no last_stop_reason (a copy in scripts/custom/, which
+  # Lich runs before the shipped one): it cannot report a safety stop, so
+  # ulfhara says once that it is too old for this check and restarts it as it
+  # did before, rather than crashing on the first cleared room.
+  #
+  # @return [Symbol, nil]
+  # @note Echoes once per ulfhara script when the combat-trainer is too old.
+  def combat_trainer_safety_stop
+    return nil unless @combat_trainer_seen
+
+    run = $COMBAT_TRAINER
+    return nil unless run
+    return run.last_stop_reason if run.respond_to?(:last_stop_reason)
+
+    unless @warned_old_combat_trainer
+      @warned_old_combat_trainer = true
+      echo 'This combat-trainer cannot report safety stops (no last_stop_reason); it is too old for ' \
+           "ulfhara's safety check, so ulfhara will restart it even after a safety stop. Update combat-trainer."
+    end
+    nil
+  end
+
+  # Retreats and then ends ulfhara, saying why, when combat-trainer has ended
+  # its run with a safety stop (#combat_trainer_safety_stop): ulfhara cannot
+  # heal or wait out the cause, and restarting combat-trainer or walking to
+  # the next room would take the character back into a fight. It retreats
+  # once (DRC.retreat) whether or not baddies are still in the room:
+  # combat-trainer's clean-up ('stow' step) may have retreated already, but
+  # not if it was killed before getting there or a baddy has closed in since.
+  # It then exits where the character stands: it does not walk back to Lord
+  # Zukir or out of the maze, which would take a hurt character through more
+  # maze rooms. hunting-buddy likewise retreats again, and also runs its after
+  # actions. ulfhara's before_dying clean-up runs as usual, and kills a
+  # combat-trainer that is still running. Does nothing otherwise.
+  #
+  # @return [void]
+  # @raise [SystemExit] after a combat-trainer safety stop (Kernel#exit).
+  # @note Echoes the stop cause, sends RETREAT (DRC.retreat) and then exits.
+  def end_after_safety_stop
+    reason = combat_trainer_safety_stop
+    return unless reason
+
+    echo "combat-trainer made a safety stop (#{reason}); retreating and ending ulfhara instead of fighting on"
+    DRC.retreat
+    exit
   end
 
   # Ends combat-trainer when a hunting-task room is clear or the task is done,
