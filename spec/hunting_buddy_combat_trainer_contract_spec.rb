@@ -1,0 +1,469 @@
+# frozen_string_literal: true
+
+require 'ostruct'
+require 'tmpdir'
+require 'yaml'
+require_relative 'support/hunt_loop_harness'
+
+# The contract between hunting-buddy and combat-trainer, driven from both
+# sides with the real code: HuntingBuddy#hunt against a real CombatTrainer.
+#
+# What hunting-buddy relies on (hunting-buddy.lic hunt, over_box_limit? and
+# stop_hunting; CONTRACT.md "$COMBAT_TRAINER global"):
+# - start_script('combat-trainer', plan.args) hands the hunt's args to
+#   CombatTrainer's parse_args and get_settings;
+# - $COMBAT_TRAINER is the new run's CombatTrainer, and its #running turns
+#   true once it is built;
+# - $COMBAT_TRAINER.get_process('loot').at_box_limit? says when a boxes hunt
+#   has enough boxes;
+# - $COMBAT_TRAINER.stop walks CombatTrainer through its cleanup steps, after
+#   which #running turns false and the script ends;
+# - CombatTrainer's SafetyProcess ends the hunt through
+#   $HUNTING_BUDDY.stop_hunting.
+#
+# Later layers that change this contract extend this file fail-first.
+#
+# The model of the two scripts:
+# - CombatTrainer is built by its real #initialize: set_args with the
+#   harness's parse_args in lich-5 ArgParser mode, profiles/base.yaml as
+#   get_settings returns it, the real #setup and #make_processes. LootProcess
+#   and SafetyProcess are the real classes, built from those settings.
+#   GameState is a real GameState with only its cleanup step set (its
+#   constructor needs a whole character's settings), and the other processes
+#   are doubles; one of them finishes each cleanup step in one tick, as the
+#   real processes do once no creature is left.
+# - Lich runs combat-trainer on its own thread. Here the script is a Fiber:
+#   start_script('combat-trainer', args) creates it, and each hunting-buddy
+#   pause (one fake second) runs it until its next `pause @loop_tick`. On its
+#   first run it runs combat-trainer.lic's real entry point (run_lic_entry:
+#   the before_dying registration, the plugin glob, `$COMBAT_TRAINER =
+#   CombatTrainer.new` and `$COMBAT_TRAINER.start_combat`). So the handle is
+#   nil for the first second after start_script (4-12 s in game). When the
+#   entry returns or raises, the script runs its before_dying blocks, which
+#   send game commands, and ends one step later, so
+#   Script.running?('combat-trainer') is true from start_script until one
+#   step after start_combat returns or raises. An error the entry raises ends
+#   the script, as it does under Lich, and is kept in combat_trainer_errors;
+#   an example that does not expect one fails in the after hook.
+# - LootProcess#execute is stubbed: looting is LootProcess's own spec's
+#   business, and with no creatures it would only read the room. It does one
+#   thing: stows, through the real LootProcess#stow_loot, each item an example
+#   has put in loot_on_the_ground, so an example can make CombatTrainer's box
+#   count move partway through a hunt.
+
+load_lic_class('hunting-buddy.lic', 'HuntingBuddy')
+load_lic_module('combat-trainer.lic', 'CTGameLine')
+load_lic_class('combat-trainer.lic', 'LootProcess')
+load_lic_class('combat-trainer.lic', 'GameState')
+load_lic_class('combat-trainer.lic', 'SafetyProcess')
+load_lic_class('combat-trainer.lic', 'SetupProcess')
+load_lic_class('combat-trainer.lic', 'SpellProcess')
+load_lic_class('combat-trainer.lic', 'PetProcess')
+load_lic_class('combat-trainer.lic', 'AbilityProcess')
+load_lic_class('combat-trainer.lic', 'TrainerProcess')
+load_lic_class('combat-trainer.lic', 'AttackProcess')
+load_lic_class('combat-trainer.lic', 'CombatTrainer')
+
+RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
+  include HuntLoopHarness
+
+  let(:buddy) { HuntingBuddy.allocate }
+  # Every CombatTrainer combat-trainer's entry point built, oldest first.
+  let(:trainers) { [] }
+  # The settings each CombatTrainer handed to GameState.new, oldest first.
+  let(:trainer_settings) { [] }
+  # The cleanup steps CombatTrainer's processes worked through, in order.
+  let(:cleanup_steps) { [] }
+  # What CombatTrainer#running said at each of those cleanup steps.
+  let(:running_during_cleanup) { [] }
+  # Items CombatTrainer's LootProcess stows on its next run, oldest first.
+  let(:loot_on_the_ground) { [] }
+  # What each CombatTrainer's set_args asked get_settings for, oldest first.
+  let(:get_settings_requests) { [] }
+  # Errors combat-trainer's entry point raised, oldest first.
+  let(:combat_trainer_errors) { [] }
+  # Each DRC.retreat: whether CombatTrainer was still running and whether the
+  # combat-trainer script was still running at that moment.
+  let(:retreats) { [] }
+
+  # profiles/base.yaml with base-empty.yaml's empty_values filling the keys
+  # base.yaml leaves nil, as an OpenStruct: lich-5 SettingsTransformer's
+  # apply_defaults step only (lib/common/settings_transformer.rb:26-55). The
+  # other steps (enrich_spells, compose_lists, the uservars fallback, hometown
+  # lookups, denylists, legacy migrations) are left out; none of the keys
+  # these examples read depends on them.
+  def base_settings(**overrides)
+    root = File.expand_path('..', __dir__)
+    settings = OpenStruct.new(YAML.unsafe_load_file(File.join(root, 'profiles/base.yaml')))
+    YAML.unsafe_load_file(File.join(root, 'profiles/base-empty.yaml'))['empty_values'].each do |name, value|
+      settings[name] = value if settings[name].nil?
+    end
+    overrides.each { |name, value| settings[name] = value }
+    settings
+  end
+
+  # data/base-<name>.yaml as lich-5's get_data returns it: an OpenStruct.
+  def base_data(name)
+    OpenStruct.new(YAML.unsafe_load_file(File.expand_path("../data/base-#{name}.yaml", __dir__)))
+  end
+
+  # What start_script('combat-trainer', args) does in Lich: lich-5 joins the
+  # args with spaces and Script splits them back into `variable`
+  # (lib/global_defs.rb:22-26, lib/common/script.rb:1837-1843), then runs the
+  # script on its own thread, here a Fiber (see the top of this file).
+  def start_combat_trainer_script(args)
+    record_combat_trainers
+    script_vars = ArgParserModel.script_vars(args.join(' '))
+    @combat_trainer_script = Fiber.new do
+      $parse_args_model = true
+      $script_vars = script_vars
+      at_exit_blocks = []
+      allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
+      begin
+        # The code after the last class in combat-trainer.lic, GameState: the
+        # before_dying block, the plugin glob and the entry point.
+        run_lic_entry('combat-trainer.lic', 'GameState')
+      rescue StandardError => e
+        combat_trainer_errors << e
+      end
+      at_exit_blocks.each(&:call)
+      Fiber.yield
+    end
+  end
+
+  # Records every CombatTrainer the entry point builds, and what its set_args
+  # asked get_settings for (before_dying asks get_settings again), and makes
+  # its `pause @loop_tick` hand the step back to hunting-buddy.
+  def record_combat_trainers
+    return if @recording_combat_trainers
+
+    @recording_combat_trainers = true
+    allow(CombatTrainer).to receive(:new).and_wrap_original do |original, *args|
+      original.call(*args).tap do |trainer|
+        trainers << trainer
+        get_settings_requests << $settings_called_with
+        allow(trainer).to receive(:pause) { Fiber.yield }
+      end
+    end
+  end
+
+  # Script.running?('combat-trainer'): from start_script until one step after
+  # the entry point returns or raises.
+  def combat_trainer_script_running?
+    @combat_trainer_script&.alive? || false
+  end
+
+  # Runs the combat-trainer script until its next pause.
+  def run_combat_trainer_script
+    @combat_trainer_script.resume if combat_trainer_script_running?
+  end
+
+  # Ends the hunt on its first tick (the plugin :break) and records, for that
+  # tick, the fake time, whether $COMBAT_TRAINER was the newest CombatTrainer
+  # and what its #running said.
+  def record_first_tick(clock)
+    seen = {}
+    plugin = Object.new
+    trainers_built = trainers
+    plugin.define_singleton_method(:hunt_tick) do |_buddy, counter:|
+      if counter.zero?
+        seen[:at] = clock.elapsed
+        seen[:newest_trainer] = !trainers_built.empty? && $COMBAT_TRAINER.equal?(trainers_built.last)
+        seen[:running] = $COMBAT_TRAINER.running
+      end
+      :break
+    end
+    HuntingBuddy.register_plugin(plugin)
+    seen
+  end
+
+  before do
+    # Lich's nil answers (HuntLoopHarness#stub_lich_nil): :running for hunt's
+    # start wait, which reads $COMBAT_TRAINER.running while the handle is
+    # still nil, and :downcase and :[] for LootProcess#initialize, which
+    # downcases base.yaml's blank thanatology ritual_type and reads
+    # settings.bonebug['make'] (base.yaml has no bonebug).
+    stub_lich_nil(:running, :downcase, :[])
+
+    # hunting-buddy side, as in hunting_buddy_spec's #hunt examples.
+    buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: false))
+    buddy.instance_variable_set(:@stop_on_familiar_drag, false)
+    allow(Room).to receive(:current).and_return(OpenStruct.new(id: 100))
+    allow(DRC).to receive(:message)
+    allow(DRC).to receive(:verify_script).and_return(true)
+    allow(DRC).to receive(:retreat) do
+      retreats << { running: $COMBAT_TRAINER&.running, script_running: combat_trainer_script_running? }
+    end
+    allow(DRStats).to receive_messages(health: 100, concentration: 100)
+    allow(buddy).to receive_messages(fput: nil, encumbered?: false)
+    allow(buddy).to receive(:start_script) { |_name, args| start_combat_trainer_script(args) }
+    allow(Script).to receive(:running?).and_return(false)
+    allow(Script).to receive(:running?).with('combat-trainer') { combat_trainer_script_running? }
+
+    # combat-trainer side.
+    @debug_mode_ct = $debug_mode_ct # the debug arg sets it in CombatTrainer#setup
+    # The entry point's plugin glob finds no plugin file under this directory.
+    stub_const('SCRIPT_DIR', File.join(Dir.tmpdir, 'hb-ct-contract-no-scripts'))
+    # before_dying reads it; the harness's XMLData lacks it (lich-5 answers
+    # nil when no spell is prepared).
+    allow(XMLData).to receive(:prepared_spell).and_return(nil)
+    $test_settings = base_settings
+    $test_data = { spells: base_data('spells'), items: base_data('items') }
+    # A double, not the harness class: other specs reopen EquipmentManager.
+    allow(EquipmentManager).to receive(:new).and_return(double('EquipmentManager', empty_hands: nil, wear_equipment_set?: true))
+    allow(DRC).to receive(:bput).with(/^stance set /, 'Setting your')
+                                .and_return('Setting your Evasion stance to 100%, your Parry stance to 0%, and your Shield stance to 80%.')
+    allow(DRCA).to receive(:parse_regalia).and_return([])
+    allow(DRCI).to receive(:count_all_boxes).and_return(0)
+    allow(GameState).to receive(:new) do |settings, _equipment_manager|
+      trainer_settings << settings
+      game_state = GameState.allocate
+      game_state.instance_variable_set(:@clean_up_step, nil)
+      game_state
+    end
+    allow(LootProcess).to receive(:new).and_wrap_original do |original, *args|
+      original.call(*args).tap do |loot|
+        allow(loot).to receive(:execute) do |game_state|
+          loot.stow_loot(loot_on_the_ground.shift, game_state) until loot_on_the_ground.empty?
+          false
+        end
+      end
+    end
+    # A SetupProcess stand-in that finishes each cleanup step in one tick.
+    finishes_cleanup_steps = instance_double(SetupProcess)
+    allow(finishes_cleanup_steps).to receive(:execute) do |game_state|
+      if game_state.cleaning_up? && !game_state.done_cleaning_up?
+        cleanup_steps << game_state.clean_up_step
+        running_during_cleanup << trainers.last.running
+        game_state.next_clean_up_step
+      end
+      false
+    end
+    allow(SetupProcess).to receive(:new).and_return(finishes_cleanup_steps)
+    [SpellProcess, PetProcess, AbilityProcess, TrainerProcess, AttackProcess].each do |process_class|
+      allow(process_class).to receive(:new).and_return(instance_double(process_class, execute: false))
+    end
+  end
+
+  after do
+    expect(combat_trainer_errors).to be_empty, "combat-trainer's entry point raised: #{combat_trainer_errors.map(&:full_message).join("\n")}"
+    $debug_mode_ct = @debug_mode_ct
+    HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    CombatTrainer.registered_plugins.clear
+    $COMBAT_TRAINER = nil
+    $HUNTING_BUDDY = nil
+  end
+
+  describe 'starting combat-trainer' do
+    # One row per argument CombatTrainer#set_args reads, as hunting_info's
+    # args pass them through plan.args, then all of them together: the args,
+    # the settings CombatTrainer built from them, and what set_args asked
+    # get_settings for (the setup suffix, if any). An optional arg's value is
+    # the matched word, lowercased (lich-5 ArgParser), so construct reads
+    # 'construct'. Real hunting_info entries pass undead (for example
+    # `args: [d0, undead]`).
+    [
+      [%w[d2], { dance_threshold: 2 }, []],
+      [%w[r3], { retreat_threshold: 3 }, []],
+      [%w[construct], { construct: 'construct' }, []],
+      [%w[undead], { undead: 'undead' }, []],
+      [%w[innocence], { innocence: 'innocence' }, []],
+      [%w[debug], { debug_mode: 'debug' }, []],
+      [%w[back], {}, ['back']],
+      [%w[d2 r3 construct undead innocence debug back],
+       { dance_threshold: 2, retreat_threshold: 3, construct: 'construct', undead: 'undead', innocence: 'innocence', debug_mode: 'debug' },
+       ['back']]
+    ].each do |args, expected_settings, expected_get_settings|
+      it "hands the hunt's args #{args.inspect} to CombatTrainer: settings #{expected_settings.keys.inspect}, get_settings(#{expected_get_settings.inspect})" do
+        clock = bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
+        record_first_tick(clock)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: args, duration: 30))
+
+        expect(trainer_settings.size).to eq(1)
+        expect(trainer_settings.first).to have_attributes(expected_settings)
+        expect(get_settings_requests).to eq([expected_get_settings])
+      end
+    end
+
+    it 'runs the first hunt tick only once the new CombatTrainer is built, published and running' do
+      clock = bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
+      first_tick = record_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(first_tick).to eq(at: 1, newest_trainer: true, running: true)
+    end
+
+    it "does not take the previous run's handle, still reading running and at its box limit, for the new one" do
+      $test_settings = base_settings(box_loot_limit: 30)
+      allow(DRCI).to receive(:count_all_boxes).and_return(30)
+      previous = CombatTrainer.new # built, never finished: running is still true
+      $COMBAT_TRAINER = previous
+      allow(DRCI).to receive(:count_all_boxes).and_return(5)
+      clock = bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_boxes: true))
+
+      expect(previous.running).to be(true)
+      expect(previous.get_process('loot').at_box_limit?).to be(true)
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+      expect(previous.instance_variable_get(:@stop)).to be(false)
+      expect(trainers.last.running).to be(false)
+      expect(clock.ticks).to eq(61)
+    end
+  end
+
+  describe 'stopping combat-trainer at the end of a hunt' do
+    it 'walks CombatTrainer through every cleanup step with running still true, and returns and retreats once, only once running is false and the script has ended' do
+      bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+      expect(cleanup_steps).to eq(%w[kill clear_magic dismiss_pet stow])
+      expect(running_during_cleanup).to eq([true, true, true, true])
+      expect(trainers.size).to eq(1)
+      expect(trainers.first.running).to be(false)
+      expect(retreats).to eq([{ running: false, script_running: false }])
+    end
+
+    it 'stops CombatTrainer itself when something outside both scripts calls stop_hunting partway through: :manual_stop, every cleanup step, then one retreat' do
+      clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        buddy.stop_hunting if clock.elapsed == 5 # as coordinator or `;e $HUNTING_BUDDY.stop_hunting` would
+        run_combat_trainer_script
+      })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+      expect(DRC).to have_received(:message).with('***STATUS*** Stopping because manual intervention')
+      expect(clock.ticks).to eq(5) # ticks at +1..+5: the stop came during the +5 pause
+      expect(cleanup_steps).to eq(%w[kill clear_magic dismiss_pet stow])
+      expect(trainers.first.running).to be(false)
+      expect(retreats).to eq([{ running: false, script_running: false }])
+    end
+  end
+
+  describe 'when the real CombatTrainer fails' do
+    it 'hunts the whole duration without a combat-trainer, then retreats, when CombatTrainer.new raises (today)' do
+      stub_lich_nil(:running, :downcase, :[], :stop) # #hunt's final $COMBAT_TRAINER.stop on the nil handle
+      allow(EquipmentManager).to receive(:new).and_raise(StandardError, 'CombatTrainer#initialize failed')
+      clock = bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(combat_trainer_errors.map(&:message)).to eq(['CombatTrainer#initialize failed'])
+      combat_trainer_errors.clear
+      expect(trainers).to be_empty
+      expect($COMBAT_TRAINER).to be_nil
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+      expect(clock.ticks).to eq(61)
+      expect(clock.elapsed).to eq(91) # the 30 s start wait gives up, then 61 ticks
+      expect(retreats).to eq([{ running: nil, script_running: false }])
+    end
+
+    # Today's behaviour; #8313 and #8315 turn this example around
+    # fail-first. Under Lich hunting-buddy waits forever; here the harness
+    # bound ends the wait.
+    it 'never leaves its final wait when start_combat raises partway through: running stays true after the script has ended (today)' do
+      clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        allow(DRStats).to receive(:concentration).and_raise(StandardError, 'start_combat failed') if clock.elapsed == 10
+        run_combat_trainer_script
+      })
+
+      expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1)) }
+        .to raise_error(RSpec::Expectations::ExpectationNotMetError, /pause was called more than 500 times/)
+
+      expect(combat_trainer_errors.map(&:message)).to eq(['start_combat failed'])
+      combat_trainer_errors.clear
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+      expect(clock.ticks).to eq(61)
+      expect(trainers.first.running).to be(true)
+      expect(combat_trainer_script_running?).to be(false)
+      expect(cleanup_steps).to be_empty
+      expect(retreats).to be_empty
+    end
+  end
+
+  describe "a boxes hunt and CombatTrainer's box count" do
+    it "stops with :boxes_full on the first tick when CombatTrainer's box count starts at box_loot_limit (30 of 30)" do
+      $test_settings = base_settings(box_loot_limit: 30)
+      allow(DRCI).to receive(:count_all_boxes).and_return(30)
+      clock = bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_boxes: true))
+
+      expect(buddy.hunt_stop_reason).to eq(:boxes_full)
+      expect(DRC).to have_received(:message).with('***STATUS*** Stopping hunt because have enough boxes')
+      expect(clock.ticks).to eq(1)
+      expect(trainers.first.running).to be(false)
+    end
+
+    it 'stops with :boxes_full on the next tick when CombatTrainer stows the box that reaches the limit partway through the hunt (29, then 30 of 30)' do
+      $test_settings = base_settings(box_loot_limit: 30)
+      allow(DRCI).to receive(:count_all_boxes).and_return(29)
+      allow(DRC).to receive(:bput).with('stow coffer', any_args).and_return('You pick up')
+      clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        loot_on_the_ground << 'coffer' if clock.elapsed == 10
+        run_combat_trainer_script
+      })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_boxes: true))
+
+      expect(DRC).to have_received(:bput).with('stow coffer', any_args).once
+      expect(trainers.first.get_process('loot').at_box_limit?).to be(true)
+      expect(buddy.hunt_stop_reason).to eq(:boxes_full)
+      expect(clock.ticks).to eq(10) # ticks at +1..+10: the box came in combat-trainer's run during the +10 pause
+      expect(trainers.first.running).to be(false)
+    end
+
+    it 'keeps hunting until the time is up one box short of the limit (29 of 30)' do
+      $test_settings = base_settings(box_loot_limit: 30)
+      allow(DRCI).to receive(:count_all_boxes).and_return(29)
+      clock = bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_boxes: true))
+
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+      expect(clock.ticks).to eq(61)
+    end
+
+    it 'keeps hunting until the time is up when box_loot_limit is unset, as in base.yaml, whatever the box count' do
+      expect(base_settings.box_loot_limit).to be_nil
+      allow(DRCI).to receive(:count_all_boxes).and_return(500)
+      clock = bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_boxes: true))
+
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+      expect(clock.ticks).to eq(61)
+    end
+  end
+
+  describe "CombatTrainer's SafetyProcess ending the hunt" do
+    it 'ends the hunt and every hunt after it through stop_hunting, reported today as :manual_stop, and CombatTrainer cleans up' do
+      $test_settings = base_settings(safety_concentration_minimum: 50)
+      $HUNTING_BUDDY = buddy
+      clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        allow(DRStats).to receive(:concentration).and_return(10) if clock.elapsed == 5
+        run_combat_trainer_script
+      })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+      expect(DRC).to have_received(:message).with('***STATUS*** Stopping because manual intervention')
+      expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+      expect(clock.ticks).to eq(5) # ticks at +1..+5: the stop came in combat-trainer's run during the +5 pause
+      expect(cleanup_steps).to eq(%w[kill clear_magic dismiss_pet stow])
+      expect(trainers.first.running).to be(false)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+      expect(trainers.size).to eq(1)
+      expect(buddy).to have_received(:start_script).once
+    end
+  end
+end
