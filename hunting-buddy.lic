@@ -119,11 +119,16 @@ class HuntingBuddy
   attr_accessor :stopped_for_bleeding
   # @return [Symbol, nil] why the last hunt ended: :bleeding, :boxes_full,
   #   :no_moons, :high_skills, :low_skills, :manual_stop, :too_injured,
-  #   :duration, :burgle_time, :familiar_drag, :encumbrance or
+  #   :duration, :burgle_time, :familiar_drag, :encumbrance, :next_hunt (a
+  #   next_hunt no plugin took ended or skipped the hunt) or
   #   :combat_trainer_stopped (the combat-trainer script died mid-hunt or
   #   never started, Lich refused to start it, or one already running at
   #   hunt start could not be stopped; every remaining hunt ends too); nil
-  #   when a plugin's hunt_tick returned :break
+  #   when a plugin's hunt_tick returned :break. A hunt ended by
+  #   #stop_hunting reports the cause it was called with (:manual_stop when
+  #   called with none), so it can be any Symbol a caller passes. A later
+  #   stop_hunting does not change that cause; hunting-buddy's own stops
+  #   (too injured, combat-trainer stuck or refused) still name themselves.
   attr_accessor :hunt_stop_reason
 
   # Seconds the end of a hunt waits for combat-trainer to exit after telling
@@ -141,10 +146,11 @@ class HuntingBuddy
   # COMBAT_TRAINER_STOP_TIMEOUT.
   COMBAT_TRAINER_KILL_TIMEOUT = 10
 
-  # What main says when it ends every remaining hunt (or a hunt a stop
-  # called off before it began), by the cause #hunt or the room search left
-  # in @stop_hunting_cause; any other cause (none) reads as manual
-  # intervention.
+  # What hunting-buddy says when a stop ends the hunt or every remaining
+  # hunt, by the cause #hunt, the room search or a #stop_hunting caller left
+  # in @stop_hunting_cause. :manual_stop (a stop_hunting with no cause) reads
+  # as manual intervention; any other cause names itself
+  # (#stop_all_hunting_why).
   STOP_ALL_HUNTING_WHY = {
     too_injured: 'you are too injured to hunt',
     combat_trainer_stopped: 'combat-trainer is not running',
@@ -155,6 +161,10 @@ class HuntingBuddy
   # What hunting-buddy says when a next_hunt called while a hunt was being
   # set up skips that hunt.
   NEXT_HUNT_SKIP_MESSAGE = '***STATUS*** Skipping hunt because next_hunt was called'.freeze
+
+  # What the hunt loop says when it ends the hunt for a next_hunt no plugin
+  # took (it used to say "manual intervention", like a stop_hunting).
+  NEXT_HUNT_STOP_MESSAGE = '***STATUS*** Stopping because next_hunt was called'.freeze
 
   # What hunting-buddy says when it drops a next_hunt called outside any hunt
   # (during the previous hunt's wind-down or after scripts, or while the run
@@ -546,12 +556,26 @@ class HuntingBuddy
   end
 
   # Why hunting stopped, for the status lines: the STOP_ALL_HUNTING_WHY
-  # text for @stop_hunting_cause, else "manual intervention".
+  # text for @stop_hunting_cause; "manual intervention" for :manual_stop
+  # (or no cause); for any other cause a #stop_hunting caller passed,
+  # "stop_hunting was called with :<cause>", so the line still names it.
   #
   # @return [String]
   def stop_all_hunting_why
-    STOP_ALL_HUNTING_WHY.fetch(@stop_hunting_cause, 'manual intervention')
+    cause = stop_hunting_reason
+    return 'manual intervention' if cause == :manual_stop
+
+    STOP_ALL_HUNTING_WHY.fetch(cause) { "stop_hunting was called with #{cause.inspect}" }
   end
+
+  # The hunt_stop_reason for a hunt a stop ended: @stop_hunting_cause, else
+  # :manual_stop.
+  #
+  # @return [Symbol]
+  def stop_hunting_reason
+    @stop_hunting_cause || :manual_stop
+  end
+  private :stop_hunting_reason
 
   # Skips the hunt being set up, at whichever step of #main it is called, if
   # next_hunt has been called since the hunt came up: uses the
@@ -1297,25 +1321,26 @@ class HuntingBuddy
   # nothing: it ends this hunt and every remaining one (as for a
   # combat-trainer that never starts), with :combat_trainer_stopped. A
   # stop_hunting or next_hunt that comes in during that stop ends the hunt
-  # before the start, as :manual_stop (or stop_hunting's own cause); for a
-  # next_hunt alone it says the hunt is skipped (NEXT_HUNT_SKIP_MESSAGE).
+  # before the start, with stop_hunting's cause; for a next_hunt alone it
+  # says the hunt is skipped (NEXT_HUNT_SKIP_MESSAGE), as :next_hunt.
   #
   # A stop_hunting or next_hunt already pending once the plugins'
   # before_hunt has run (called while #main set the hunt up after its last
   # check, or by a before_hunt plugin) calls the hunt off there: nothing is
   # stopped or started, after_hunt fires with counter 0 and hunt_stop_reason
-  # is stop_hunting's cause (else :manual_stop). For a next_hunt it says the
-  # hunt is skipped (NEXT_HUNT_SKIP_MESSAGE), uses the next_hunt up and
+  # is stop_hunting's cause. For a next_hunt it says the hunt is skipped
+  # (NEXT_HUNT_SKIP_MESSAGE), reports :next_hunt, uses the next_hunt up and
   # stops a combat-trainer already running, as the start would have (if
   # that copy outlives its kill, every remaining hunt ends, with
   # :combat_trainer_stopped); a stop that came in with it wins, and a stop
   # leaves a running combat-trainer alone. A next_hunt called during the
   # hunt loop (from the 30 s start wait on) is left for the plugins'
   # hunt_tick (a relocating plugin reads and clears @next_hunt there and
-  # relocates); if none takes it, the loop stops the hunt as manual
-  # intervention. One still pending when the loop ends for another
-  # reason (boxes, moons, skills, ...) is used up with the hunt it asked to
-  # end.
+  # relocates); if none takes it, the loop stops the hunt (:next_hunt),
+  # saying next_hunt was called. One still pending when the
+  # loop ends for another reason (boxes, moons, skills, ...) is used up with
+  # the hunt it asked to end. A stop_hunting ends the hunt with the cause it
+  # was called with (#stop_hunting), said in its status line.
   #
   # Lich refuses a start for a moment after a stopped copy has left its
   # running list, while that copy's cleanup finishes (lich-5 Script.start
@@ -1349,10 +1374,10 @@ class HuntingBuddy
       # start would have (a stop leaves it, as before).
       @next_hunt = false
       if @stop_hunting
-        @hunt_stop_reason = @stop_hunting_cause || :manual_stop
+        @hunt_stop_reason = stop_hunting_reason
       else
         DRC.message(NEXT_HUNT_SKIP_MESSAGE)
-        @hunt_stop_reason = stop_combat_trainer_for_skipped_hunt ? :manual_stop : :combat_trainer_stopped
+        @hunt_stop_reason = stop_combat_trainer_for_skipped_hunt ? :next_hunt : :combat_trainer_stopped
       end
       notify_hook(:after_hunt, self, hunting_room: hunting_room, counter: 0)
       return
@@ -1378,8 +1403,8 @@ class HuntingBuddy
     end
     if hunt_called_off?
       # As at the check above: a stop wins; a next_hunt alone skips the hunt.
-      DRC.message(@stop_hunting ? "***STATUS*** Stopping because manual intervention" : NEXT_HUNT_SKIP_MESSAGE)
-      reason = (@stop_hunting && @stop_hunting_cause) || :manual_stop
+      DRC.message(@stop_hunting ? "***STATUS*** Stopping because #{stop_all_hunting_why}" : NEXT_HUNT_SKIP_MESSAGE)
+      reason = @stop_hunting ? stop_hunting_reason : :next_hunt
       @next_hunt = false
       return call_off_hunt(hunting_room, reason)
     end
@@ -1458,10 +1483,17 @@ class HuntingBuddy
         @hunt_stop_reason = :low_skills
         break
       end
-      if @stop_hunting || @next_hunt
-        DRC.message("***STATUS*** Stopping because manual intervention")
+      # A stop wins over a next_hunt that came in with it (used up after the
+      # loop, as for any other stop).
+      if @stop_hunting
+        DRC.message("***STATUS*** Stopping because #{stop_all_hunting_why}")
+        @hunt_stop_reason = stop_hunting_reason
+        break
+      end
+      if @next_hunt
+        DRC.message(NEXT_HUNT_STOP_MESSAGE)
         @next_hunt = false
-        @hunt_stop_reason = :manual_stop
+        @hunt_stop_reason = :next_hunt
         break
       end
       if (plan.duration && (counter / 60) >= plan.duration) && yiamura_all_done?
@@ -1648,12 +1680,89 @@ class HuntingBuddy
   private :stop_combat_trainer
 
   # Ends the current hunt and skips the rest (combat-trainer and coordinator
-  # call this through $HUNTING_BUDDY).
+  # call this through $HUNTING_BUDDY). The cause is what hunt_stop_reason
+  # reports for the hunt it ends and what the "Stopping because" status
+  # lines name (#stop_all_hunting_why); callers with none keep reporting
+  # :manual_stop ("manual intervention"). A later stop_hunting does not
+  # change the cause: hunting is already stopping, so a second call
+  # (combat-trainer's safety stop after a coordinator stop, say) does not
+  # overwrite why it stopped. hunting-buddy's own stops (too injured,
+  # combat-trainer stuck or refused) still name themselves. Safe to call
+  # from another script's thread: it never raises, and the cause is written
+  # before the flag the hunt loop reads, so the loop never sees the flag
+  # without a cause. A cause it cannot use is reported even when an earlier
+  # call already set one.
   #
+  # @param cause [Symbol, String, nil] why hunting stops; a String is taken
+  #   as the Symbol of the same name, and either is stripped of padding.
+  #   nil reads as :manual_stop; so does a blank String or Symbol or any
+  #   other type, with a status line naming what was passed
+  #   (stop_hunting(cause: :x) is one such slip: Ruby passes the keyword as
+  #   a Hash). Never raises (StandardError) whatever the cause does: the
+  #   flag is set as :manual_stop if the cause cannot even be shown
   # @return [true]
-  def stop_hunting
+  # @example From another script
+  #   $HUNTING_BUDDY&.stop_hunting               # reported as :manual_stop
+  #   $HUNTING_BUDDY&.stop_hunting(:too_injured) # reported as :too_injured
+  def stop_hunting(cause = :manual_stop)
+    cause = begin
+      normalize_stop_cause(cause)
+    rescue StandardError
+      :manual_stop # the status line itself failed; the stop must not
+    end
+    @stop_hunting_cause ||= cause
     @stop_hunting = true
   end
+
+  # The Symbol #stop_hunting records for a cause it was passed. Says so
+  # (and reads as :manual_stop) for a cause it cannot use, so a caller's
+  # slip is not lost silently. Strings and Symbols are both stripped.
+  # Uses only methods every object answers (case/===), so a BasicObject or
+  # a cause whose #to_s or #inspect raises is reported, not raised.
+  #
+  # @param cause [Object] the cause #stop_hunting was called with
+  # @return [Symbol] the cause as a stripped Symbol; :manual_stop for nil,
+  #   a blank String or Symbol, anything that is neither a Symbol nor a
+  #   String, or a String whose #to_s raises
+  def normalize_stop_cause(cause)
+    case cause
+    when nil then return :manual_stop
+    when Symbol, String
+      name = cause.to_s.strip
+      return name.to_sym unless name.empty?
+    end
+    report_unusable_stop_cause(cause)
+  rescue StandardError
+    report_unusable_stop_cause(cause)
+  end
+  private :normalize_stop_cause
+
+  # Says #stop_hunting was passed a cause it cannot use.
+  #
+  # @param cause [Object] the cause, possibly a BasicObject
+  # @return [Symbol] :manual_stop
+  def report_unusable_stop_cause(cause)
+    DRC.message("***STATUS*** stop_hunting was called with #{describe_stop_cause(cause)}, " \
+                'not a Symbol or a non-blank String; reporting it as manual intervention')
+    :manual_stop
+  end
+  private :report_unusable_stop_cause
+
+  # "Class inspect" for a status line, even for a BasicObject (no #class)
+  # or an object whose #inspect raises.
+  #
+  # @param cause [Object] any object
+  # @return [String]
+  def describe_stop_cause(cause)
+    klass = Kernel.instance_method(:class).bind_call(cause)
+    shown = begin
+      cause.inspect
+    rescue StandardError => e
+      "(#inspect raised #{e.class})"
+    end
+    "#{klass} #{shown}"
+  end
+  private :describe_stop_cause
 
   # Ends the current hunt and moves on to the next one. Called while a hunt
   # is being set up (before scripts, prehunt buffs, room search, escort), it
