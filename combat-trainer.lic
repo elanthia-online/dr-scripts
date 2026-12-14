@@ -5420,9 +5420,15 @@ class CombatTrainer
   #   CombatTrainer.register_plugin(MyPlugin.new)
   #
   # A plugin implements only the hooks it cares about; unimplemented hooks are
-  # skipped. A plugin that raises inside a hook is isolated: the error is
+  # skipped. A plugin that raises inside a hook is isolated: the error (a
+  # StandardError, or a ScriptError such as NotImplementedError or a
+  # SystemStackError from runaway recursion, which a bare rescue misses) is
   # swallowed (and echoed under +$debug_mode_ct+) so a misbehaving plugin
-  # degrades to the built-in default rather than aborting combat.
+  # degrades to the built-in default rather than aborting combat. The first
+  # ScriptError or SystemStackError from each plugin and hook is also printed
+  # without debug, since it used to end combat-trainer loudly (see
+  # +report_hook_error+). Other exceptions (SystemExit, Interrupt, signals,
+  # NoMemoryError) are not caught.
   #
   # == Two dispatch styles
   #
@@ -5520,6 +5526,7 @@ class CombatTrainer
   # @see AbilityProcess#room_effect_on_cooldown? the warhorn/egg cooldown seam,
   #   a worked example of a decision hook.
   @registered_plugins = []
+  @reported_hook_errors = {}.compare_by_identity
 
   class << self
     # @return [Array<Object>] the plugin instances registered this run, in
@@ -5536,17 +5543,21 @@ class CombatTrainer
 
     # Fire a *decision* hook and return the first non-nil plugin result.
     #
-    # Plugins that do not implement +hook_name+ are skipped. An exception raised
-    # by a plugin is swallowed (and echoed under +$debug_mode_ct+) so a
-    # misbehaving plugin degrades to combat-trainer's default rather than
-    # aborting combat. Note that a plugin returning +false+ counts as an answer
-    # (it is not +nil+) and therefore short-circuits the poll.
+    # Plugins that do not implement +hook_name+ are skipped. A StandardError,
+    # ScriptError (such as NotImplementedError) or SystemStackError raised by a
+    # plugin is swallowed (and reported by +report_hook_error+) and the poll
+    # moves on to the next plugin, so a misbehaving plugin degrades to
+    # combat-trainer's default rather than aborting combat. Note that a plugin
+    # returning +false+ counts as an answer (it is not +nil+) and therefore
+    # short-circuits the poll.
     #
     # @param hook_name [Symbol] the hook method to invoke on each plugin.
     # @param args [Array] positional arguments forwarded to the hook.
     # @param kwargs [Hash] keyword arguments forwarded to the hook.
     # @return [Object, nil] the first non-nil return value, or +nil+ if no
     #   plugin answered.
+    # @raise [Exception] any other exception (SystemExit, Interrupt,
+    #   SignalException, NoMemoryError) passes through.
     def fire_hook(hook_name, *args, **kwargs)
       registered_plugins.each do |plugin|
         next unless plugin.respond_to?(hook_name)
@@ -5554,8 +5565,8 @@ class CombatTrainer
         begin
           result = plugin.send(hook_name, *args, **kwargs)
           return result unless result.nil?
-        rescue StandardError => e
-          echo "Plugin #{plugin.class.name} error in #{hook_name}: #{e.message}" if $debug_mode_ct
+        rescue StandardError, ScriptError, SystemStackError => e
+          report_hook_error(plugin, hook_name, e)
         end
       end
       nil
@@ -5564,24 +5575,57 @@ class CombatTrainer
     # Fire a *notification* hook on every plugin that implements it.
     #
     # Unlike {fire_hook}, all matching plugins are always invoked and their
-    # return values are ignored. An exception in one plugin is isolated so the
-    # remaining plugins still run.
+    # return values are ignored. A StandardError, ScriptError (such as
+    # NotImplementedError) or SystemStackError in one plugin is isolated
+    # (reported by +report_hook_error+) so the remaining plugins still run.
     #
     # @param hook_name [Symbol] the hook method to invoke on each plugin.
     # @param args [Array] positional arguments forwarded to the hook.
     # @param kwargs [Hash] keyword arguments forwarded to the hook.
     # @return [nil]
+    # @raise [Exception] any other exception (SystemExit, Interrupt,
+    #   SignalException, NoMemoryError) passes through and the remaining
+    #   plugins are skipped.
     def notify_hook(hook_name, *args, **kwargs)
       registered_plugins.each do |plugin|
         next unless plugin.respond_to?(hook_name)
 
         begin
           plugin.send(hook_name, *args, **kwargs)
-        rescue StandardError => e
-          echo "Plugin #{plugin.class.name} error in #{hook_name}: #{e.message}" if $debug_mode_ct
+        rescue StandardError, ScriptError, SystemStackError => e
+          report_hook_error(plugin, hook_name, e)
         end
       end
       nil
+    end
+
+    private
+
+    # Report an error a plugin hook raised and the dispatcher swallowed.
+    #
+    # Under +$debug_mode_ct+ every error is echoed. Without debug a StandardError
+    # stays silent, but the first ScriptError (NotImplementedError, LoadError,
+    # SyntaxError) or SystemStackError from each plugin instance and hook is
+    # printed once: before the dispatchers rescued them they ended
+    # combat-trainer and Lich printed them, so swallowing them silently would
+    # hide a broken plugin.
+    #
+    # @param plugin [Object] the plugin whose hook raised.
+    # @param hook_name [Symbol] the hook that raised.
+    # @param error [StandardError, ScriptError, SystemStackError] the swallowed
+    #   error.
+    # @return [void]
+    def report_hook_error(plugin, hook_name, error)
+      if $debug_mode_ct
+        echo "Plugin #{plugin.class.name} error in #{hook_name}: #{error.message}"
+      elsif !error.is_a?(StandardError)
+        reported = (@reported_hook_errors[plugin] ||= {})
+        return if reported[hook_name]
+
+        reported[hook_name] = true
+        echo "Plugin #{plugin.class.name} raised #{error.class} in #{hook_name}: #{error.message} " \
+             '(hook skipped; later errors from it print only under $debug_mode_ct)'
+      end
     end
   end
 
