@@ -18,6 +18,9 @@ require_relative 'support/hunt_loop_harness'
 #   has enough boxes;
 # - $COMBAT_TRAINER.stop walks CombatTrainer through its cleanup steps, after
 #   which #running turns false and the script ends;
+# - #running is false once the script has ended, however it ended (cleanup
+#   done, a combat_tick plugin's :break, an error, a ;kill), so the final
+#   wait of #hunt returns;
 # - CombatTrainer's SafetyProcess ends the hunt through
 #   $HUNTING_BUDDY.stop_hunting;
 # - $COMBAT_TRAINER.hidden_after_vanish?, read after the script has ended,
@@ -47,7 +50,11 @@ require_relative 'support/hunt_loop_harness'
 #   Script.running?('combat-trainer') is true from start_script until one
 #   step after start_combat returns or raises. An error the entry raises ends
 #   the script, as it does under Lich, and is kept in combat_trainer_errors;
-#   an example that does not expect one fails in the after hook.
+#   an example that does not expect one fails in the after hook. Each
+#   before_dying block runs in its own guard, as under lich-5: an error ends
+#   that block and is kept in combat_trainer_errors too. A ;kill
+#   (kill_combat_trainer_script) runs the before_dying blocks and ends the
+#   script without resuming it.
 # - LootProcess#execute is stubbed: looting is LootProcess's own spec's
 #   business, and with no creatures it would only read the room. It does one
 #   thing: stows, through the real LootProcess#stow_loot, each item an example
@@ -83,7 +90,8 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
   let(:loot_on_the_ground) { [] }
   # What each CombatTrainer's set_args asked get_settings for, oldest first.
   let(:get_settings_requests) { [] }
-  # Errors combat-trainer's entry point raised, oldest first.
+  # Errors combat-trainer's entry point or one of its before_dying blocks
+  # raised, oldest first.
   let(:combat_trainer_errors) { [] }
   # Each DRC.retreat: whether CombatTrainer was still running and whether the
   # combat-trainer script was still running at that moment.
@@ -112,15 +120,17 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
 
   # What start_script('combat-trainer', args) does in Lich: lich-5 joins the
   # args with spaces and Script splits them back into `variable`
-  # (lib/global_defs.rb:22-26, lib/common/script.rb:1837-1843), then runs the
+  # (lich-5 v5.25.1: start_script in lib/global_defs.rb, Script#initialize in
+  # lib/common/script.rb), then runs the
   # script on its own thread, here a Fiber (see the top of this file).
   def start_combat_trainer_script(args)
     record_combat_trainers
     script_vars = ArgParserModel.script_vars(args.join(' '))
+    @combat_trainer_script_killed = false
+    at_exit_blocks = @combat_trainer_at_exit_blocks = []
     @combat_trainer_script = Fiber.new do
       $parse_args_model = true
       $script_vars = script_vars
-      at_exit_blocks = []
       allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
       begin
         # The code after the last class in combat-trainer.lic, GameState: the
@@ -129,7 +139,7 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
       rescue StandardError => e
         combat_trainer_errors << e
       end
-      at_exit_blocks.each(&:call)
+      run_combat_trainer_at_exit_blocks
       Fiber.yield
     end
   end
@@ -151,9 +161,34 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
   end
 
   # Script.running?('combat-trainer'): from start_script until one step after
-  # the entry point returns or raises.
+  # the entry point returns or raises, or until a ;kill.
   def combat_trainer_script_running?
+    return false if @combat_trainer_script_killed
+
     @combat_trainer_script&.alive? || false
+  end
+
+  # What `;kill combat-trainer` does under Lich (lich-5 Script#kill): it tells
+  # the script's thread to die, runs the script's before_dying blocks without
+  # waiting for that thread, and the script has ended. Modelled at its worst
+  # for CombatTrainer: the script (the Fiber, paused in `pause @loop_tick`) is
+  # never resumed, so nothing in start_combat runs again, ensure included.
+  def kill_combat_trainer_script
+    run_combat_trainer_at_exit_blocks
+    @combat_trainer_script_killed = true
+  end
+
+  # Runs the script's before_dying blocks as lich-5 does at the end of a
+  # script: each in its own guard (lich-5 v5.25.1 lib/common/script.rb:
+  # Script#__run_kill_cleanup runs @at_exit_procs through
+  # Script#__run_cleanup_callback), so an error ends that block,
+  # is reported (kept here in combat_trainer_errors) and the next block runs.
+  def run_combat_trainer_at_exit_blocks
+    @combat_trainer_at_exit_blocks.each do |block|
+      block.call
+    rescue StandardError => e
+      combat_trainer_errors << e
+    end
   end
 
   # Runs the combat-trainer script until its next pause.
@@ -370,26 +405,84 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
       expect(retreats).to eq([{ running: nil, script_running: false }])
     end
 
-    # Today's behaviour; #8313 and #8315 turn this example around
-    # fail-first. Under Lich hunting-buddy waits forever; here the harness
-    # bound ends the wait.
-    it 'never leaves its final wait when start_combat raises partway through: running stays true after the script has ended (today)' do
+    # #running used to stay true in these cases, and the final wait
+    # never ended. hunting-buddy still hunts out the duration with no
+    # combat-trainer (:duration, 61 ticks) until #8315 checks liveness.
+    # Until then HuntingBuddy#main takes :duration as a normal end and goes
+    # on to the next hunt (or its after scripts), against the intended end of all
+    # remaining hunts when combat-trainer dies mid-hunt: #8313 and #8315 merge
+    # together, never #8313 alone.
+    it 'leaves its final wait and retreats once when start_combat raises partway through: running is false once the script has ended' do
       clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
         allow(DRStats).to receive(:concentration).and_raise(StandardError, 'start_combat failed') if clock.elapsed == 10
         run_combat_trainer_script
       })
 
-      expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1)) }
-        .to raise_error(RSpec::Expectations::ExpectationNotMetError, /pause was called more than 500 times/)
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
 
       expect(combat_trainer_errors.map(&:message)).to eq(['start_combat failed'])
       combat_trainer_errors.clear
       expect(buddy.hunt_stop_reason).to eq(:duration)
       expect(clock.ticks).to eq(61)
-      expect(trainers.first.running).to be(true)
-      expect(combat_trainer_script_running?).to be(false)
+      expect(trainers.first.running).to be(false)
       expect(cleanup_steps).to be_empty
-      expect(retreats).to be_empty
+      expect(retreats).to eq([{ running: false, script_running: false }])
+    end
+
+    it "leaves its final wait and retreats once when a combat_tick plugin's :break ends combat-trainer partway through the hunt" do
+      breaker = Object.new
+      breaker.define_singleton_method(:combat_tick) { |_trainer, _game_state, counter:| :break if counter == 5 }
+      CombatTrainer.register_plugin(breaker)
+      clock = bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+      expect(clock.ticks).to eq(61)
+      expect(trainers.first.running).to be(false)
+      expect(cleanup_steps).to be_empty
+      expect(retreats).to eq([{ running: false, script_running: false }])
+    end
+
+    it 'leaves its final wait and retreats once when combat-trainer is killed partway through the hunt (;kill), its before_dying run before the killed thread finishes' do
+      clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        if clock.elapsed == 10
+          kill_combat_trainer_script
+        else
+          run_combat_trainer_script
+        end
+      })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+      expect(clock.ticks).to eq(61)
+      expect(trainers.first.running).to be(false)
+      expect(cleanup_steps).to be_empty
+      expect(retreats).to eq([{ running: false, script_running: false }])
+    end
+
+    # The before_dying block clears #running before anything else: Lich ends a
+    # before_dying block at its first error, so a step that raises
+    # (release_cyclics here) must not keep #running true.
+    it 'leaves its final wait and retreats once when combat-trainer is killed and a step of its before_dying raises before the end of the block' do
+      clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        if clock.elapsed == 10
+          allow(DRCA).to receive(:release_cyclics).and_raise(StandardError, 'release_cyclics failed')
+          kill_combat_trainer_script
+        else
+          run_combat_trainer_script
+        end
+      })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(combat_trainer_errors.map(&:message)).to eq(['release_cyclics failed'])
+      combat_trainer_errors.clear
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+      expect(clock.ticks).to eq(61)
+      expect(trainers.first.running).to be(false)
+      expect(retreats).to eq([{ running: false, script_running: false }])
     end
   end
 

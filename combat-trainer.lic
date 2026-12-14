@@ -5335,6 +5335,12 @@ class CombatTrainer
     end
   end
 
+  # Whether combat-trainer is up and fighting: true once #setup has run, false from the
+  # moment #start_combat leaves its loop, however it leaves it (clean-up done, a plugin's
+  # :break, an exception, a ;kill; see #mark_finished). hunting-buddy waits on it at the
+  # start and the end of each hunt.
+  #
+  # @return [Boolean, nil] nil before #setup has run.
   attr_reader :running
 
   # Asks combat-trainer to stop: the combat loop works through its clean-up steps
@@ -5460,44 +5466,57 @@ class CombatTrainer
   # ends a running 'kill' step, before the processes of the tick it came in; a bare stop
   # starts the clean-up at the end of the tick. The 'kill' step is capped at 120 s.
   #
+  # However start_combat ends (clean-up done, a plugin's :break, an exception, from
+  # empty_hands before the loop or from inside it, or the script's thread being killed),
+  # #running turns false as it returns (#mark_finished); hunting-buddy's final wait relies
+  # on it. The after_combat hook fires after that, and only when the loop ends normally
+  # (clean-up done or a plugin's :break); on an exception or a ;kill only the cleanup
+  # hook, from the before_dying block, runs.
+  #
   # @return [void]
+  # @raise [StandardError] whatever EquipmentManager#empty_hands, SafetyProcess, a combat
+  #   process or GameState raises: not rescued here (the script ends on it), but #running
+  #   is cleared first.
   def start_combat
-    @equipment_manager.empty_hands
-    self.class.notify_hook(:before_combat, self, @game_state)
-    tick = 0
-    loop do
-      waitrt?
-      @safety_process.execute(@game_state)
-      # An emergency stop (SafetyProcess's escape stops) starts the clean-up, or ends its
-      # 'kill' step, before this tick's processes run, so none of them attacks after it.
-      if @emergency_stop
-        if !@game_state.cleaning_up?
-          begin_clean_up
-        elsif @game_state.finish_killing?
+    begin
+      @equipment_manager.empty_hands
+      self.class.notify_hook(:before_combat, self, @game_state)
+      tick = 0
+      loop do
+        waitrt?
+        @safety_process.execute(@game_state)
+        # An emergency stop (SafetyProcess's escape stops) starts the clean-up, or ends its
+        # 'kill' step, before this tick's processes run, so none of them attacks after it.
+        if @emergency_stop
+          if !@game_state.cleaning_up?
+            begin_clean_up
+          elsif @game_state.finish_killing?
+            @game_state.force_cleanup
+          end
+        end
+        @combat_processes.each do |process|
+          break if process.execute(@game_state)
+        end
+        tick += 1
+        # Give plugins a per-iteration seam; any plugin returning :break stops combat.
+        break if self.class.fire_hook(:combat_tick, self, @game_state, counter: tick) == :break
+
+        pause @loop_tick
+        if @game_state.done_cleaning_up?
+          echo('CombatTrainer::clean_up') if $debug_mode_ct
+          stop_script('tendme') if Script.running?('tendme')
+          break
+        end
+        if @game_state.finish_killing? && @kill_phase_start && Time.now - @kill_phase_start > 120
+          echo('Kill phase timed out after 120s, forcing cleanup') if $debug_mode_ct
           @game_state.force_cleanup
         end
-      end
-      @combat_processes.each do |process|
-        break if process.execute(@game_state)
-      end
-      tick += 1
-      # Give plugins a per-iteration seam; any plugin returning :break stops combat.
-      break if self.class.fire_hook(:combat_tick, self, @game_state, counter: tick) == :break
+        next unless @stop && !@game_state.cleaning_up?
 
-      pause @loop_tick
-      if @game_state.done_cleaning_up?
-        echo('CombatTrainer::clean_up') if $debug_mode_ct
-        @running = false
-        stop_script('tendme') if Script.running?('tendme')
-        break
+        begin_clean_up
       end
-      if @game_state.finish_killing? && @kill_phase_start && Time.now - @kill_phase_start > 120
-        echo('Kill phase timed out after 120s, forcing cleanup') if $debug_mode_ct
-        @game_state.force_cleanup
-      end
-      next unless @stop && !@game_state.cleaning_up?
-
-      begin_clean_up
+    ensure
+      mark_finished
     end
     self.class.notify_hook(:after_combat, self, @game_state)
   end
@@ -5540,6 +5559,19 @@ class CombatTrainer
     @kill_phase_start = Time.now if @game_state.finish_killing?
     @game_state.stop_weak_attacks
     @game_state.stop_analyze_combo
+  end
+
+  # Says combat-trainer is no longer running: #running turns false. start_combat calls it
+  # however it ends, and the before_dying block calls it as well (through send: it
+  # is private so no other script can clear #running while combat-trainer still fights),
+  # so a ;kill clears #running before the script ends even if the killed thread has not
+  # run start_combat's ensure yet (lich-5 Script#kill signals the script's threads to die
+  # and runs the before_dying blocks without waiting for them). Safe to call more than
+  # once; it always leaves #running false, never nil.
+  #
+  # @return [false]
+  def mark_finished
+    @running = false
   end
 end
 
@@ -7284,6 +7316,9 @@ class GameState
 end
 
 before_dying do
+  # First, so a failing step below cannot skip it: a ;kill can end the script before
+  # start_combat's ensure has cleared #running, and hunting-buddy waits on it.
+  $COMBAT_TRAINER&.send(:mark_finished)
   DRCA.release_cyclics(get_settings.cyclic_no_release)
   DRCA.shatter_regalia?
   fput('close fissure') if DRStats.warrior_mage? && DRRoom.room_objs.any? { |x| /fissure/ =~x }
