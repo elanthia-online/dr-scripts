@@ -3,7 +3,15 @@
 =end
 
 class CrossingTraining
-  attr_reader :running, :idling
+  # Whether crossing-training is up and training: true from #initialize, false from the
+  # moment #main returns, however it returns (a stop, an exception, a ;kill; see
+  # #mark_finished). training-manager.lic and coordinator.lic wait on it after they stop
+  # crossing-training.
+  #
+  # @return [Boolean, nil] nil only on an instance #initialize never ran on.
+  attr_reader :running
+
+  attr_reader :idling
 
   def stop
     echo 'Received stop signal' if UserVars.crossing_trainer_debug
@@ -72,6 +80,18 @@ class CrossingTraining
     @junk_timer = Time.now
   end
 
+  # Walks to the training room and trains until #stop is called and no research project
+  # is under way, then stops any song and returns.
+  #
+  # However main ends (a stop, an exception from the walk, the training loop or the song's
+  # stop, or the script's thread being killed), #running turns false as it returns
+  # (#mark_finished), after the song has stopped on a normal stop. training-manager.lic
+  # and coordinator.lic wait on #running and would otherwise wait forever.
+  #
+  # @return [void]
+  # @raise [StandardError] whatever DRCT.walk_to, the training loop (#event_loop) or
+  #   #stop_play raises: not rescued here (the script ends on it), but #running is
+  #   cleared first.
   def main
     DRCT.walk_to(@training_room)
     loop do
@@ -85,10 +105,11 @@ class CrossingTraining
       end
       next unless @stop && !@researching
 
-      @running = false
       stop_play
       break
     end
+  ensure
+    mark_finished
   end
 
   def empty_trash
@@ -879,9 +900,27 @@ class CrossingTraining
     pause 1 until Flags['ct-song']
     true
   end
+
+  private
+
+  # Says crossing-training is no longer running: #running turns false. #main calls it
+  # however it ends, and the before_dying block calls it as well (through send: it is
+  # private so no other script can clear #running while crossing-training still trains),
+  # so a ;kill clears #running before the script ends even if the killed thread has not
+  # run main's ensure yet (lich-5 Script#kill signals the script's threads to die and runs
+  # the before_dying blocks without waiting for them). Safe to call more than once; it
+  # always leaves #running false, never nil.
+  #
+  # @return [false]
+  def mark_finished
+    @running = false
+  end
 end
 
 before_dying do
+  # First, so a failing step below cannot skip it: a ;kill can end the script before
+  # main's ensure has cleared #running, and training-manager and coordinator wait on it.
+  $CROSSING_TRAINER&.send(:mark_finished)
   Flags.delete('ct-song')
   Flags.delete('ct-no-instrument')
   Flags.delete('research-partial')
