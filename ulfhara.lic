@@ -23,6 +23,16 @@ class UlfHara
   # player's speech or ESP with the same words.
   MAZE_RESET_LINES = [/^(?:<[^>]+>)*You can't go there/i, /^(?:<[^>]+>)*You can't swim in that direction\./i].freeze
 
+  # Seconds #stop_combat_trainer waits for combat-trainer to exit after
+  # telling it to stop, before stopping its script. Matches hunting-buddy:
+  # above combat-trainer's 120 s cap on its last kill after a stop, plus its
+  # cleanup.
+  COMBAT_TRAINER_STOP_TIMEOUT = 180
+
+  # Seconds #stop_combat_trainer waits for the combat-trainer script to exit
+  # after stopping it, while its before_dying clean-up runs.
+  COMBAT_TRAINER_KILL_TIMEOUT = 10
+
   def initialize
     @settings = get_settings
 
@@ -461,6 +471,17 @@ class UlfHara
     task
   end
 
+  # Runs Zukir's hunting task. Reads the number of cameos to recover from
+  # TASK, then works through the task rooms: while a baddie is in the room it
+  # keeps combat-trainer (stabbity for a thief) running and stows any cameo it
+  # loots; when the room clears it stops combat-trainer (#stop_combat_trainer)
+  # or waits for stabbity, and walks to the next room. When the task completes
+  # it stops the fighting script again, walks back to Zukir, hands in every
+  # cameo and returns to #task for the next task.
+  #
+  # @return [void]
+  # @note Moves the character, starts, pauses and stops scripts, and waits
+  #   with no time limit for stabbity to exit.
   def hunting
     echo 'Hunting Task'
     task_temp = DRC.bput('task', /^[^"]*?\K(?:wants you to kill as many as you must to recover (.*) of these treasures|You need the killing blow)/)
@@ -474,7 +495,7 @@ class UlfHara
         if DRStats.thief?
           start_script 'stabbity', ['single'] unless Script.running?('stabbity')
         else
-          start_script 'combat-trainer', ['d0'] unless Script.running?('combat-trainer')
+          start_combat_trainer
         end
         if DRC.left_hand && Flags['cameo-loot']
           pause_script 'combat-trainer' unless DRStats.thief?
@@ -496,12 +517,8 @@ class UlfHara
           unpause_script 'combat-trainer' unless DRStats.thief?
           unpause_script 'stabbity' if DRStats.thief?
         end
-        $COMBAT_TRAINER.stop
-        if DRStats.thief?
-          wait_while { Script.running?('stabbity') }
-        else
-          wait_while { Script.running?('combat-trainer') }
-        end
+        stop_combat_trainer
+        wait_while { Script.running?('stabbity') } if DRStats.thief?
         @rooms_count += 1
         walk_to_special(@rooms[@rooms_count])
       end
@@ -514,12 +531,8 @@ class UlfHara
       unpause_script 'combat-trainer'
     end
     echo 'TASK DONE!'
-    $COMBAT_TRAINER.stop
-    if DRStats.thief?
-      wait_while { Script.running?('stabbity') }
-    else
-      wait_while { Script.running?('combat-trainer') }
-    end
+    stop_combat_trainer
+    wait_while { Script.running?('stabbity') } if DRStats.thief?
     walk_to_special(@rooms[0])
     @hunting_cameo.size.to_i.times do
       DRC.bput("get my #{@hunting_cameo[0]}", 'You pick', 'You get', 'What')
@@ -529,6 +542,61 @@ class UlfHara
       @hunting_cameo.shift
     end
     task
+  end
+
+  # Starts combat-trainer (args d0) for a hunting-task room, unless its script
+  # is already running. Clears +$COMBAT_TRAINER+ first, so until the new run
+  # publishes its own handle the global is nil, never the previous run's
+  # finished instance: #stop_combat_trainer then cannot send its stop to a
+  # run that is already over.
+  #
+  # @return [void]
+  # @note Starts a script and sets the +$COMBAT_TRAINER+ global.
+  def start_combat_trainer
+    return if Script.running?('combat-trainer')
+
+    $COMBAT_TRAINER = nil
+    start_script 'combat-trainer', ['d0']
+  end
+
+  # Ends combat-trainer when a hunting-task room is clear or the task is done,
+  # and waits for its script to exit, the way hunting-buddy ends a hunt. Does
+  # nothing when the script is not running. Otherwise tells +$COMBAT_TRAINER+
+  # to stop at once and again every second: a combat-trainer still starting
+  # (its handle not yet published, so the global is nil) gets the stop as soon
+  # as it publishes, and one already stopping ignores the repeats. If the
+  # script is still running COMBAT_TRAINER_STOP_TIMEOUT seconds after the
+  # first stop, it says so, stops the script and waits up to
+  # COMBAT_TRAINER_KILL_TIMEOUT seconds more for it to exit; if it still has
+  # not, it says so and returns, so the task walks on. Both waits count their
+  # one-second pauses, not wall-clock time.
+  #
+  # @return [void]
+  # @note Pauses up to COMBAT_TRAINER_STOP_TIMEOUT plus
+  #   COMBAT_TRAINER_KILL_TIMEOUT seconds; reads and calls the
+  #   +$COMBAT_TRAINER+ global, which may be nil.
+  def stop_combat_trainer
+    waited = 0
+    loop do
+      return unless Script.running?('combat-trainer')
+
+      $COMBAT_TRAINER&.stop
+      break if waited >= COMBAT_TRAINER_STOP_TIMEOUT
+
+      pause 1
+      waited += 1
+    end
+
+    echo "combat-trainer did not exit within #{COMBAT_TRAINER_STOP_TIMEOUT} seconds of being told to stop; stopping it"
+    stop_script 'combat-trainer'
+    COMBAT_TRAINER_KILL_TIMEOUT.times do
+      return unless Script.running?('combat-trainer')
+
+      pause 1
+    end
+    return unless Script.running?('combat-trainer')
+
+    echo "combat-trainer still running #{COMBAT_TRAINER_KILL_TIMEOUT} seconds after being stopped; walking on anyway"
   end
 
   def missing
