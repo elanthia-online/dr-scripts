@@ -5,7 +5,7 @@
 =end
 
 class WorkOrders
-  VERSION = '1.0.4'.freeze
+  VERSION = '1.0.5'.freeze
 
   # Pattern constants for game responses
   GIVE_LOGBOOK_SUCCESS_PATTERNS = [
@@ -102,6 +102,18 @@ class WorkOrders
   HERB_COUNT_PATTERN = /You count out (?<count>\d+) pieces\./.freeze
 
   REMEDY_COUNT_PATTERN = /You count out (?<count>\d+) uses remaining\./.freeze
+
+  # Uses in each stack an alchemy work order asks for: "I need 2 stacks (5
+  # uses each)" (WORK_ORDER_STACKS_PATTERN).
+  REMEDY_STACK_USES = 5
+
+  # MARK <remedy> AT 5: "You measure out 5 usable portions from the stack and
+  # mark it for cutting." taskmaster.lic's REMEDY_MARKED is the same reply.
+  REMEDY_MARKED_PATTERN = /^You measure out \d+ usable portions?/.freeze
+
+  # BREAK <remedy> after the mark: "You carefully break off 5 pieces from the
+  # stack." Two stacks are held after it. taskmaster.lic's REMEDY_BROKEN.
+  REMEDY_BROKEN_PATTERN = /^You carefully break off \d+ pieces?/.freeze
 
   MATERIAL_NOUNS = %w[deed pebble stone rock rock boulder].freeze
 
@@ -1239,9 +1251,18 @@ class WorkOrders
     stow_tool(DRC.right_hand)
   end
 
-  # Makes and bundles +quantity+ remedies for an alchemy work order: buys or
-  # gathers the herbs, then runs remedy.lic once per item and bundles each
-  # product with the logbook.
+  # Makes and bundles +quantity+ stacks of a remedy for an alchemy work
+  # order: buys or gathers the herbs, then runs remedy.lic and bundles what
+  # it makes with the logbook, until the order has all its stacks.
+  #
+  # One craft can make several stacks. remedy puts in the whole herb stack
+  # it gathers, and count_combine_rem combines the herbs it buys into stacks
+  # of up to 75, so a 2-stack order's herbs can go into one craft that makes
+  # 10 uses. The logbook takes 5-use stacks only ("You notice the workorder
+  # calls for stacks of 5"), so bundle_remedy_stacks cuts the product into
+  # stacks of 5 and bundles as many as the order still needs. The herbs are
+  # topped up before every craft after the first, since the one before may
+  # have used up what the order bought.
   #
   # A remedy the logbook refuses for quality is thrown away and made again
   # with fresh herbs, up to REMEDY_QUALITY_RETRIES times. Past that the order
@@ -1252,7 +1273,7 @@ class WorkOrders
   #   logbook, catalyst)
   # @param _materials_info [Hash] unused
   # @param recipe [Hash] the base-recipes.yaml remedies entry
-  # @param quantity [Integer] how many remedies the work order needs
+  # @param quantity [Integer] how many stacks the work order needs
   # @return [void]
   # @raise [SystemExit] when remedy.lic leaves no product in hand: Lich gives
   #   no exit status, and the product in hand is remedy's success signal
@@ -1262,14 +1283,18 @@ class WorkOrders
     buy_remedy_herbs(info, recipe, quantity)
     DRCT.walk_to(@alchemy_room)
 
-    leftovers = 0
     bundled = 0
     refused = 0
     attempts = 0
-    # One remedy per item, plus one more for each refusal: a bundle reply
-    # that matches nothing still uses up its attempt, so this always ends.
-    while attempts < quantity + refused
+    # At most one craft per stack, plus one more for each refusal: a bundle
+    # reply that matches nothing still uses up its attempt, so this always
+    # ends.
+    while bundled < quantity && attempts < quantity + refused
       attempts += 1
+      if attempts > 1
+        buy_remedy_herbs(info, recipe, quantity - bundled)
+        DRCT.walk_to(@alchemy_room)
+      end
       DRC.wait_for_script_to_complete('remedy', ['remedies', recipe['chapter'], recipe['name'], recipe['herb1'], recipe['herb2'] || 'na', info['catalyst'], recipe['container'], recipe['noun']])
       unless DRCI.in_hands?(recipe['noun'])
         Lich::Messaging.msg('bold', "WorkOrders: remedy did not leave #{recipe['name']} (#{recipe['noun']}) in hand. Stopping.")
@@ -1279,52 +1304,163 @@ class WorkOrders
         Lich::Messaging.msg('bold', "WorkOrders: Failed to get #{info['logbook']} logbook for bundling remedy")
         break
       end
+      stacks = 0
+      quality_refused = false
       case DRC.bput("bundle my #{recipe['noun']} with logbook", '^You notate', '^You put', '^You notice the workorder', '^The work order requires items of a higher quality')
       when 'You notice the workorder'
-        stow_tool(DRC.right_hand)
-        DRC.bput("Mark my #{recipe['noun']} at 5", 'You measure')
-        DRC.bput("Break my #{recipe['noun']}", 'You carefully')
-        count_result = DRC.bput("count my first #{recipe['noun']}", /^[^"]*?\KYou count out \d+ uses remaining./i)
-        match = count_result.match(REMEDY_COUNT_PATTERN)
-        count_value = match ? match[:count].to_i : 0
-        if count_value == 5
-          unless DRCI.put_away_item?("second #{recipe['noun']}")
-            Lich::Messaging.msg('bold', "WorkOrders: Failed to stow second #{recipe['noun']}")
-          end
-        else
-          unless DRCI.put_away_item?("first #{recipe['noun']}")
-            Lich::Messaging.msg('bold', "WorkOrders: Failed to stow first #{recipe['noun']}")
-          end
+        unless DRCI.put_away_item?('logbook')
+          Lich::Messaging.msg('bold', 'WorkOrders: Failed to stow logbook to cut the remedy into stacks')
+          break
         end
-        leftovers += 1
-        bundle_item(recipe['noun'], info['logbook'])
-        bundled += 1
+        stacks, quality_refused = bundle_remedy_stacks(recipe['noun'], info['logbook'], quantity - bundled)
       when 'You notate', 'You put'
         unless DRCI.put_away_item?('logbook')
           Lich::Messaging.msg('bold', 'WorkOrders: Failed to stow logbook after bundling remedy')
         end
-        bundled += 1
+        stacks = 1
       when 'The work order requires items of a higher quality'
-        refused += 1
+        quality_refused = true
         DRCI.dispose_trash(recipe['noun'], @worn_trashcan, @worn_trashcan_verb)
         stow_tool(DRC.left_hand)
         stow_tool(DRC.right_hand)
-        if refused > REMEDY_QUALITY_RETRIES
-          @remedy_order_abandoned = true
-          Lich::Messaging.msg('bold', "WorkOrders: #{refused} remedies came out below the quality this order needs, so giving it up with #{bundled} of #{quantity} bundled (not turned in). Better tools, your own herbs, or an easier workorder_diff for remedies would help.")
-          break
-        end
-        Lich::Messaging.msg('bold', "WorkOrders: The logbook refused that remedy for quality; making it again (retry #{refused} of #{REMEDY_QUALITY_RETRIES}).")
-        # The refused remedy used up its herbs: top them up for what is left.
-        buy_remedy_herbs(info, recipe, quantity + refused - attempts)
-        DRCT.walk_to(@alchemy_room)
       end
+      bundled += stacks
+      next unless quality_refused
+
+      refused += 1
+      if refused > REMEDY_QUALITY_RETRIES
+        @remedy_order_abandoned = true
+        Lich::Messaging.msg('bold', "WorkOrders: #{refused} remedies came out below the quality this order needs, so giving it up with #{bundled} of #{quantity} bundled (not turned in). Better tools, your own herbs, or an easier workorder_diff for remedies would help.")
+        break
+      end
+      Lich::Messaging.msg('bold', "WorkOrders: The logbook refused that remedy for quality; making it again (retry #{refused} of #{REMEDY_QUALITY_RETRIES}).")
     end
-    leftovers.times { |_| DRCI.dispose_trash(recipe['noun'], @worn_trashcan, @worn_trashcan_verb) }
     return if @retain_crafting_materials
 
     DRCI.dispose_trash(recipe['herb1'], @worn_trashcan, @worn_trashcan_verb) while recipe['herb1'] && DRCI.exists?(recipe['herb1'])
     DRCI.dispose_trash(recipe['herb2'], @worn_trashcan, @worn_trashcan_verb) while recipe['herb2'] && DRCI.exists?(recipe['herb2'])
+  end
+
+  # Cuts the remedy in hand into 5-use stacks and bundles up to +needed+ of
+  # them with the logbook, one at a time: MARK AT 5 and BREAK leave two
+  # stacks in hand, the rest goes in the bag by its id while the 5-use stack
+  # is bundled (the logbook needs the free hand), then it is got back by id
+  # for the next cut. What is left at the end, too few uses for a stack,
+  # more stacks than the order needs, or the rest of a remedy the logbook
+  # refused for quality, is thrown away, as the stack this used to put away
+  # was.
+  #
+  # @param noun [String] the remedy's noun, e.g. 'elixir'
+  # @param logbook [String] the logbook's discipline, e.g. 'alchemy'
+  # @param needed [Integer] stacks the order still needs
+  # @return [Array(Integer, Boolean)] the stacks bundled, and whether the
+  #   logbook refused one for quality
+  def bundle_remedy_stacks(noun, logbook, needed)
+    stack = held_remedy_ids(noun).first
+    unless stack
+      Lich::Messaging.msg('bold', "WorkOrders: No #{noun} with an id in hand to cut into stacks.")
+      return [0, false]
+    end
+
+    uses = count_remedy_uses(stack)
+    if uses.zero?
+      Lich::Messaging.msg('bold', "WorkOrders: Could not count the #{noun} (##{stack}) to cut it into stacks; putting it away.")
+      DRCI.stow_hands
+      return [0, false]
+    end
+
+    bundled = 0
+    refused = false
+    while bundled < needed && uses >= REMEDY_STACK_USES
+      rest = nil
+      if uses > REMEDY_STACK_USES
+        piece, rest = cut_remedy_stack(stack, noun)
+        unless piece
+          DRCI.stow_hands
+          return [bundled, false]
+        end
+        unless DRCI.put_away_item?("##{rest}")
+          Lich::Messaging.msg('bold', "WorkOrders: Could not put the rest of the #{noun} (##{rest}) away to bundle a stack; leaving both stacks in your bags.")
+          DRCI.stow_hands
+          return [bundled, false]
+        end
+      end
+      reply = bundle_item(noun, logbook)
+      reply = '' unless reply.is_a?(String)
+      stack = rest
+      uses -= REMEDY_STACK_USES
+      if reply.start_with?('You notate')
+        bundled += 1
+      elsif BUNDLE_FAILURE_PATTERN.match?(reply)
+        # The rest came from the same craft, so it is no better.
+        refused = true
+        break
+      else
+        Lich::Messaging.msg('bold', "WorkOrders: The logbook did not take the #{noun}#{" (#{reply})" unless reply.empty?}#{'; the rest of it is in your bags' if stack}.")
+        return [bundled, false]
+      end
+      break unless stack
+      next if DRCI.get_item?("##{stack}")
+
+      Lich::Messaging.msg('bold', "WorkOrders: Could not get the rest of the #{noun} (##{stack}) back to bundle; it is in your bags.")
+      return [bundled, false]
+    end
+    DRCI.dispose_trash("##{stack}", @worn_trashcan, @worn_trashcan_verb) if stack
+    [bundled, refused]
+  end
+
+  # Cuts the held remedy stack +id+ into a 5-use stack and the rest: MARK AT
+  # 5, then BREAK. Which hand holds the 5-use stack after the break is not
+  # known, so each held stack is counted by id until one holds 5 uses.
+  #
+  # @param id [String] the stack's id, held alone
+  # @param noun [String] the remedy's noun
+  # @return [Array(String, String), nil] the ids of the 5-use stack and of
+  #   the rest, or nil when the mark or break is refused or no stack counts
+  #   5 uses
+  def cut_remedy_stack(id, noun)
+    marked = DRC.bput("mark ##{id} at #{REMEDY_STACK_USES}", REMEDY_MARKED_PATTERN, /^You can't/, /^What were you referring to/)
+    unless marked.match?(REMEDY_MARKED_PATTERN)
+      Lich::Messaging.msg('bold', "WorkOrders: Could not mark the #{noun} at #{REMEDY_STACK_USES} uses#{" (#{marked})" unless marked.empty?}.")
+      return nil
+    end
+    broken = DRC.bput("break ##{id}", REMEDY_BROKEN_PATTERN, /^You can't/, /^What were you referring to/)
+    unless broken.match?(REMEDY_BROKEN_PATTERN)
+      Lich::Messaging.msg('bold', "WorkOrders: Could not break the #{noun} into a stack of #{REMEDY_STACK_USES}#{" (#{broken})" unless broken.empty?}.")
+      return nil
+    end
+
+    pieces = held_remedy_ids(noun)
+    piece = pieces.find { |piece_id| count_remedy_uses(piece_id) == REMEDY_STACK_USES }
+    rest = (pieces - [piece]).first
+    unless piece && rest
+      Lich::Messaging.msg('bold', "WorkOrders: After the break, no #{noun} in your hands counts #{REMEDY_STACK_USES} uses.")
+      return nil
+    end
+    [piece, rest]
+  end
+
+  # The ids of the held stacks of the remedy, right hand first, found the
+  # way remedy_items' in-hand check finds the product.
+  #
+  # @param noun [String] the remedy's noun
+  # @return [Array<String>]
+  def held_remedy_ids(noun)
+    ids = []
+    ids << GameObj.right_hand&.id if DRCI.in_right_hand?(noun)
+    ids << GameObj.left_hand&.id if DRCI.in_left_hand?(noun)
+    ids.compact
+  end
+
+  # Uses in the remedy stack +id+, counted by its id ("You count out 10 uses
+  # remaining."); 0 when the count can't be read.
+  #
+  # @param id [String] the stack's id
+  # @return [Integer]
+  def count_remedy_uses(id)
+    reply = DRC.bput("count ##{id}", /^[^"]*?\KYou count out \d+ uses remaining\./i, /^I could not find/, /^What were you referring to/)
+    match = reply.match(REMEDY_COUNT_PATTERN)
+    match ? match[:count].to_i : 0
   end
 
   # Makes sure the herbs for +quantity+ remedies are on hand, buying or
@@ -1749,6 +1885,13 @@ class WorkOrders
     end
   end
 
+  # Bundles the held item +noun+ with the logbook, throwing it away when the
+  # logbook refuses it (BUNDLE_FAILURE_PATTERN), then stows the hands.
+  #
+  # @param noun [String] the item's noun
+  # @param logbook [String] the logbook's discipline
+  # @return [String, false] the bundle reply ('' when none matched), or
+  #   false when the logbook can't be got
   def bundle_item(noun, logbook)
     noun = 'fount' if noun == 'small sphere'
     unless DRCI.get_item?("#{logbook} logbook")
@@ -1761,6 +1904,7 @@ class WorkOrders
       DRCI.dispose_trash(noun, @worn_trashcan, @worn_trashcan_verb)
     end
     DRCI.stow_hands
+    result
   end
 
   def request_work_order(recipes, npc_rooms, npc, npc_last_name, discipline, logbook, diff)
