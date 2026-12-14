@@ -53,12 +53,12 @@ class HuntingBuddy
     # may still be running (#hunt marks it started, and clears the mark when
     # #stop_combat_trainer reports the script gone at the end of the hunt),
     # so a combat-trainer started by hand or by another script outside a hunt
-    # keeps running. It clears the mark itself once it has acted on it, so an
-    # earlier run's instance that is still in $HUNTING_BUDDY when a later run
-    # dies starting up does not stop a combat-trainer started since.
+    # keeps running. It clears the mark itself once it has acted on it, so the
+    # same instance reaching it again stops nothing started since.
     #
-    # @param buddy [HuntingBuddy, nil] the instance; if hunting-buddy died
-    #   before it finished starting, nil or an earlier run's instance
+    # @param buddy [HuntingBuddy, nil] this run's instance ($HUNTING_BUDDY);
+    #   partly built if hunting-buddy died inside #initialize, nil if it died
+    #   before #initialize started
     # @return [void]
     def on_death(buddy)
       fput('flag description on') if buddy&.instance_variable_get(:@disable_room_descriptions)
@@ -245,8 +245,21 @@ class HuntingBuddy
   # setup file, or from the files named on the command line or in
   # hunting_file_list. Fires after_initialize.
   #
+  # It publishes itself in +$HUNTING_BUDDY+ before any of that, then loads
+  # the plugins (HuntingBuddy.load_plugins), so a #stop_hunting sent while
+  # it is being built (a fleet manager, coordinator, a messaging bus, a plugin's
+  # after_initialize) reaches this run, not nil or the previous run's
+  # instance, and is kept: #main then skips its rope check and restock and
+  # stops all hunting at the first hunt. If the script dies while it is
+  # being built, before_dying hands this partly built instance to
+  # HuntingBuddy.on_death.
+  #
   # @return [HuntingBuddy]
+  # @note Sets the +$HUNTING_BUDDY+ global (the script clears it again when it
+  #   ends) and loads every hunting-buddy-plugin-*.rb in scripts/custom.
   def initialize
+    $HUNTING_BUDDY = self
+    self.class.load_plugins
     arg_definitions = [[]]
     args = parse_args(arg_definitions, true)
 
@@ -324,12 +337,18 @@ class HuntingBuddy
   # after scripts); cast prehunt buffs; find a room (always for the first
   # hunt, later only when you aren't already in one of the hunt's zones);
   # then run the during scripts around the hunt and the after scripts.
-  # Restocks first and ends in safe_room wearing the combat gear set.
+  # Checks the bundling rope and restocks first, unless stop_hunting was
+  # called while #initialize ran (the first hunt then stops all hunting at
+  # once), and ends in safe_room wearing the combat gear set.
   #
   # @return [void]
   def main
-    check_bundling_rope
-    DRC.wait_for_script_to_complete('restock') unless @settings.sell_loot_skip_bank
+    # A stop that came while this run was being built: no rope check or
+    # bank and shop trip before the first hunt says it is stopping.
+    unless @stop_hunting
+      check_bundling_rope
+      DRC.wait_for_script_to_complete('restock') unless @settings.sell_loot_skip_bank
+    end
 
     @hunting_info.each_with_index do |info, index|
       plan = HuntPlan.from_info(info, @settings)
@@ -1344,11 +1363,22 @@ class HuntingBuddy
   end
 end
 
+# Cleared once the class is defined (while Lich evaluates the class body
+# above, a few milliseconds, it still holds the previous run's instance).
+# This run's HuntingBuddy publishes itself as #initialize starts, before it
+# loads the plugins; between the two the handle is nil, so a stop (a fleet manager,
+# coordinator, a messaging bus) does not land on the previous run's
+# instance, and a run that dies before #initialize hands on_death nil.
+$HUNTING_BUDDY = nil
+
 before_dying do
-  HuntingBuddy.on_death($HUNTING_BUDDY)
+  buddy = $HUNTING_BUDDY
+  HuntingBuddy.on_death(buddy)
+ensure
+  # Cleared once the cleanup is done, even if it failed, so nothing reaches
+  # this run's instance after it has ended; left alone if it now holds
+  # another run's instance (one started with ;force).
+  $HUNTING_BUDDY = nil if $HUNTING_BUDDY.equal?(buddy)
 end
 
-HuntingBuddy.load_plugins
-
-$HUNTING_BUDDY = HuntingBuddy.new
-$HUNTING_BUDDY.main
+HuntingBuddy.new.main
