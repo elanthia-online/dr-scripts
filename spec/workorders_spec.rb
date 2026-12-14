@@ -201,7 +201,7 @@ RSpec.describe WorkOrders do
 
     it 'defines VERSION as frozen string' do
       expect(described_class::VERSION).to be_frozen
-      expect(described_class::VERSION).to eq('1.0.4')
+      expect(described_class::VERSION).to eq('1.0.5')
     end
   end
 
@@ -667,8 +667,11 @@ RSpec.describe WorkOrders do
 
         expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).exactly(4).times
         expect(DRCI).to have_received(:dispose_trash).with('salve', nil, nil).once
-        # Once for the order, once after the refusal: still 3 to make.
+        # For the order, then before each later craft for the stacks still
+        # owed: 3 after the refusal, then 2, then 1.
         expect(workorders).to have_received(:count_combine_rem).with(100, 3, 'jadice flower', nil).twice
+        expect(workorders).to have_received(:count_combine_rem).with(100, 2, 'jadice flower', nil).once
+        expect(workorders).to have_received(:count_combine_rem).with(100, 1, 'jadice flower', nil).once
         expect(DRCI).to have_received(:put_away_item?).with('logbook').exactly(3).times
         expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be_nil
       end
@@ -3051,6 +3054,240 @@ RSpec.describe WorkOrders do
       expect(Lich::Messaging).to receive(:msg).with('bold', /^WorkOrders:.*Bundle failed/)
 
       workorders.send(:bundle_item, 'gloves', 'engineering')
+    end
+  end
+
+  # One craft can make more uses than one stack: remedy puts in the whole herb
+  # stack it gathers, and the herbs bought for an order are combined into
+  # stacks of up to 75. The replies are the game's, from a player's log of a
+  # 2-stack refreshment elixir order whose one craft made 10 uses:
+  #   bundle my elixir with logbook -> "You notice the workorder calls for
+  #     stacks of 5 for each remedy, and think it best to mark and cut the
+  #     remedy down to the required size before bundling."
+  #   Mark my elixir at 5 -> "You measure out 5 usable portions from the
+  #     stack and mark it for cutting."
+  #   Break my elixir -> "You carefully break off 5 pieces from the stack."
+  #   count my first elixir -> "You count out 5 uses remaining."
+  #   bundle my elixir with my logbook -> "You notate the elixir in the
+  #     logbook then bundle it up for delivery."
+  # The game below keeps every stack's uses by id and which hand holds it.
+  describe '#remedy_items cutting one craft into stacks' do
+    let(:recipe) { { 'chapter' => 2, 'name' => 'some refreshment elixir', 'herb1' => 'blue flower', 'herb2' => nil, 'container' => 'cauldron', 'noun' => 'elixir' } }
+    let(:info) { { 'stock-room' => 100, 'logbook' => 'alchemy', 'catalyst' => 'coal nugget' } }
+    let(:elixir) { 'some refreshment elixir' }
+    let(:notice) { 'You notice the workorder calls for stacks of 5 for each remedy, and think it best to mark and cut the remedy down to the required size before bundling.' }
+    let(:notated) { 'You notate the elixir in the logbook then bundle it up for delivery.' }
+    let(:refused) { 'The work order requires items of a higher quality.' }
+    # The uses of each remedy craft, in turn.
+    let(:crafts) { [] }
+    # Replies to `bundle my elixir with my logbook`, in turn; notated after.
+    let(:bundle_replies) { [] }
+    # Whether BREAK leaves the 5-use piece under the stack's old id.
+    let(:old_id_keeps_piece) { false }
+    let(:stacks) { {} }
+    let(:hands) { { right: nil, left: nil } }
+    let(:bag) { [] }
+    let(:in_logbook) { [] }
+    let(:trashed) { [] }
+    let(:commands) { [] }
+    let(:ids) { (60_000..).each }
+
+    def show_hands
+      $right_hand = hands[:right] && elixir
+      $left_hand = hands[:left] && elixir
+      $hand_item_ids = { right: [elixir, hands[:right]], left: [elixir, hands[:left]] }
+    end
+
+    def hold(id)
+      hands[hands[:right] ? :left : :right] = id
+      bag.delete(id)
+      show_hands
+    end
+
+    def let_go(id)
+      hands.each_key { |hand| hands[hand] = nil if hands[hand] == id }
+      show_hands
+    end
+
+    def held
+      hands.values.compact
+    end
+
+    def split(id)
+      piece = ids.next.to_s
+      if old_id_keeps_piece
+        stacks[piece] = stacks[id] - 5
+        stacks[id] = 5
+      else
+        stacks[piece] = 5
+        stacks[id] -= 5
+      end
+      hold(piece)
+    end
+
+    def answer(command)
+      case command
+      when 'bundle my elixir with logbook'
+        return notice unless stacks[held.first] == 5
+
+        in_logbook << held.first
+        let_go(held.first)
+        notated
+      when /\Acount #(\d+)\z/
+        "You count out #{stacks.fetch(Regexp.last_match(1))} uses remaining."
+      when /\Amark #\d+ at 5\z/
+        'You measure out 5 usable portions from the stack and mark it for cutting.'
+      when /\Abreak #(\d+)\z/
+        split(Regexp.last_match(1))
+        'You carefully break off 5 pieces from the stack.'
+      when 'bundle my elixir with my logbook'
+        reply = bundle_replies.shift || notated
+        if reply == notated
+          in_logbook << held.first
+          let_go(held.first)
+        end
+        reply
+      else
+        ''
+      end
+    end
+
+    before do
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        commands << command
+        line = answer(command)
+        regexes = patterns.flatten.map { |item| item.is_a?(Regexp) ? item : /#{item}/i }
+        regexes.lazy.filter_map { |regex| line.match(regex)&.to_a&.first }.first || ''
+      end
+      allow(DRC).to receive(:wait_for_script_to_complete) do |_name, _args|
+        id = ids.next.to_s
+        stacks[id] = crafts.shift
+        hold(id)
+      end
+      allow(DRCI).to receive(:in_hands?) { |noun| noun == 'elixir' && !held.empty? }
+      allow(DRCI).to receive(:in_right_hand?) { |noun| noun == 'elixir' && !hands[:right].nil? }
+      allow(DRCI).to receive(:in_left_hand?) { |noun| noun == 'elixir' && !hands[:left].nil? }
+      allow(DRCI).to receive(:get_item?) do |item|
+        next true if item == 'alchemy logbook'
+
+        id = item[/\A#(\d+)\z/, 1]
+        next false unless id && bag.include?(id)
+
+        hold(id)
+        true
+      end
+      allow(DRCI).to receive(:put_away_item?) do |item|
+        id = item[/\A#(\d+)\z/, 1]
+        if id
+          let_go(id)
+          bag << id
+        end
+        true
+      end
+      allow(DRCI).to receive(:stow_hands) do
+        held.each do |id|
+          let_go(id)
+          bag << id
+        end
+        true
+      end
+      allow(DRCI).to receive(:dispose_trash) do |item, *_rest|
+        id = item[/\A#(\d+)\z/, 1] || (item == 'elixir' && held.first)
+        next unless id
+
+        trashed << id
+        let_go(id)
+        bag.delete(id)
+      end
+      allow(DRCI).to receive(:exists?).and_return(false)
+      allow(DRCM).to receive(:ensure_copper_on_hand)
+      allow(DRCT).to receive(:walk_to)
+      allow(workorders).to receive(:count_combine_rem)
+      allow(workorders).to receive(:stow_tool)
+      allow(workorders).to receive(:exit).and_raise(SystemExit)
+      allow(Lich::Messaging).to receive(:msg)
+    end
+
+    def uses_of(id_list)
+      id_list.map { |id| stacks[id] }
+    end
+
+    it 'bundles both 5-use stacks of a 10-use craft for a 2-stack order, making no second remedy' do
+      crafts << 10
+      expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).once
+      expect(uses_of(in_logbook)).to eq([5, 5])
+      expect(trashed).to be_empty
+      expect(bag).to be_empty
+      expect(commands.grep(/\Amark /).size).to eq(1)
+      expect(commands).not_to include(a_string_matching(/\Astow /))
+      expect(workorders).to have_received(:count_combine_rem).once
+    end
+
+    context 'when BREAK leaves the 5-use piece under the old id' do
+      let(:old_id_keeps_piece) { true }
+
+      it 'finds the piece by count, bundling three stacks from a 15-use craft' do
+        crafts << 15
+        expect { workorders.send(:remedy_items, info, {}, recipe, 3) }.not_to raise_error
+
+        expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).once
+        expect(uses_of(in_logbook)).to eq([5, 5, 5])
+        expect(commands.grep(/\Abreak /).size).to eq(2)
+        expect(trashed).to be_empty
+      end
+    end
+
+    it 'throws away only the stack the order does not need' do
+      crafts << 10
+      expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+      expect(uses_of(in_logbook)).to eq([5])
+      expect(uses_of(trashed)).to eq([5])
+      expect(held).to be_empty
+    end
+
+    it 'throws away a rest too small for a stack' do
+      crafts << 12
+      expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+      expect(uses_of(in_logbook)).to eq([5, 5])
+      expect(uses_of(trashed)).to eq([2])
+    end
+
+    it 'tops the herbs up for the stacks still owed before another craft' do
+      crafts << 10 << 5
+      expect { workorders.send(:remedy_items, info, {}, recipe, 3) }.not_to raise_error
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).twice
+      expect(uses_of(in_logbook)).to eq([5, 5, 5])
+      expect(workorders).to have_received(:count_combine_rem).with(100, 3, 'blue flower', nil).once
+      expect(workorders).to have_received(:count_combine_rem).with(100, 1, 'blue flower', nil).once
+    end
+
+    it 'throws away the rest of a craft the logbook refuses for quality, then makes it again' do
+      crafts << 10 << 10
+      bundle_replies << refused
+      expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).twice
+      expect(uses_of(trashed)).to eq([5, 5])
+      expect(uses_of(in_logbook)).to eq([5, 5])
+      expect(Lich::Messaging).to have_received(:msg).with('bold', /refused that remedy for quality; making it again \(retry 1 of/)
+    end
+
+    it 'puts the remedy away rather than throw it out when it cannot be counted' do
+      crafts << 10
+      allow(self).to receive(:answer).and_wrap_original do |original, command|
+        command.start_with?('count #') ? '' : original.call(command)
+      end
+      DRC.wait_for_script_to_complete('remedy', [])
+      expect(workorders.send(:bundle_remedy_stacks, 'elixir', 'alchemy', 2)).to eq([0, false])
+
+      expect(trashed).to be_empty
+      expect(uses_of(bag)).to eq([10])
+      expect(Lich::Messaging).to have_received(:msg).with('bold', /Could not count the elixir/)
     end
   end
 end
