@@ -137,7 +137,9 @@ class SetupProcess
   # Runs one tick of weapon, stance and armor selection, or the clean-up's 'stow' step:
   # retreats (left out while still unseen after a safety Vanish, see
   # GameState#hidden_after_vanish?), puts the weapon away and moves the clean-up to
-  # 'done'.
+  # 'done'. In the clean-up steps before 'stow' (clear_magic, dismiss_pet) it only
+  # refreshes the creature roster: no weapon, stance or armor change. The 'kill' step
+  # keeps the hunting-tick selection, since it keeps fighting.
   #
   # @param game_state [GameState] this run's state.
   # @return [Boolean] true once the clean-up is at or past 'stow' (the combat loop runs no
@@ -169,6 +171,11 @@ class SetupProcess
 
     was_retreating = game_state.retreating?
     game_state.update_room_npcs
+    # Before the 'stow' step (clear_magic, dismiss_pet) the clean-up has no use for a
+    # new weapon, stance or armor, and right after a safety Vanish a gear change is the
+    # last thing wanted. The 'kill' step keeps fighting, so it still picks and wields.
+    return false if game_state.cleaning_up? && !game_state.finish_killing?
+
     if game_state.dancing?
       game_state.dance
     elsif game_state.retreating?
