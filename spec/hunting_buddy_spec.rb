@@ -575,6 +575,11 @@ RSpec.describe HuntingBuddy do
       expect(buddy.public_methods).not_to include(:fire_hook)
       expect(buddy.public_methods).not_to include(:notify_hook)
     end
+
+    it 'keeps break_requested? and invoke_every_plugin private' do
+      expect(buddy.private_methods).to include(:break_requested?, :invoke_every_plugin)
+      expect(buddy.public_methods).not_to include(:break_requested?, :invoke_every_plugin)
+    end
   end
 
   # ===========================================================================
@@ -737,6 +742,29 @@ RSpec.describe HuntingBuddy do
       end
     end
 
+    context 'when a plugin recurses without end (SystemStackError)' do
+      it 'isolates it in a decision hook and asks the next plugin' do
+        runaway = Class.new { def find_room(*) = raise(SystemStackError, 'stack level too deep') }.new
+        answer = Class.new { def find_room(*) = :mine }.new
+        HuntingBuddy.register_plugin(runaway)
+        HuntingBuddy.register_plugin(answer)
+
+        expect(buddy.send(:fire_hook, :find_room, buddy, [], 1)).to eq(:mine)
+      end
+
+      it 'isolates it in a notification hook and still calls the rest' do
+        seen = []
+        runaway = Class.new { def cleanup(*) = raise(SystemStackError, 'stack level too deep') }.new
+        listener = Object.new
+        listener.define_singleton_method(:cleanup) { |*| seen << :cleanup }
+        HuntingBuddy.register_plugin(runaway)
+        HuntingBuddy.register_plugin(listener)
+
+        expect { buddy.send(:notify_hook, :cleanup, buddy) }.not_to raise_error
+        expect(seen).to eq([:cleanup])
+      end
+    end
+
     context 'when a plugin raises a ScriptError' do
       it 'isolates a NotImplementedError in a decision hook and asks the next plugin' do
         abstract = Class.new { def find_room(*) = raise(NotImplementedError, 'todo') }.new
@@ -808,6 +836,121 @@ RSpec.describe HuntingBuddy do
       it 'method_missing raises NoMethodError as normal' do
         expect { buddy.unknown_plugin_method }.to raise_error(NoMethodError)
       end
+    end
+  end
+
+  # ===========================================================================
+  # break_requested? (break dispatch, hunt_tick)
+  # ===========================================================================
+
+  describe '#break_requested? (break dispatch)' do
+    let(:buddy) { HuntingBuddy.allocate }
+
+    after(:each) do
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      $debug_mode_hunting = false
+    end
+
+    def plugin_returning(value)
+      plugin = Object.new
+      plugin.define_singleton_method(:hunt_tick) { |*, **| value }
+      HuntingBuddy.register_plugin(plugin)
+    end
+
+    it 'is false when no plugin is registered' do
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(false)
+    end
+
+    it 'is false when no plugin returns the symbol :break' do
+      [false, true, :continue, 'break', 0].each { |value| plugin_returning(value) }
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(false)
+    end
+
+    it 'is true when a later plugin returns :break after earlier ones return false and :continue' do
+      plugin_returning(false)
+      plugin_returning(:continue)
+      plugin_returning(:break)
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(true)
+    end
+
+    it 'counts a plugin that raises as not asking to stop, and still asks the rest' do
+      raiser = Object.new
+      raiser.define_singleton_method(:hunt_tick) { |*, **| raise NotImplementedError, 'not yet' }
+      HuntingBuddy.register_plugin(raiser)
+      plugin_returning(:break)
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(true)
+    end
+
+    it 'is false when the only plugin raises' do
+      raiser = Object.new
+      raiser.define_singleton_method(:hunt_tick) { |*, **| raise NotImplementedError, 'not yet' }
+      HuntingBuddy.register_plugin(raiser)
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(false)
+    end
+
+    it 'forwards positional and keyword arguments to each plugin' do
+      seen = []
+      2.times do
+        plugin = Object.new
+        plugin.define_singleton_method(:hunt_tick) { |who, counter:| seen << [who, counter] && nil }
+        HuntingBuddy.register_plugin(plugin)
+      end
+
+      buddy.send(:break_requested?, :hunt_tick, buddy, counter: 7)
+
+      expect(seen).to eq([[buddy, 7], [buddy, 7]])
+    end
+
+    it 'echoes the plugin class, hook and message for a raising plugin under $debug_mode_hunting' do
+      $debug_mode_hunting = true
+      raiser_class = Class.new { def hunt_tick(*, **) = raise(ArgumentError, 'bad tick') }
+      stub_const('RaisingTickPlugin', raiser_class)
+      HuntingBuddy.register_plugin(RaisingTickPlugin.new)
+      allow(buddy).to receive(:echo)
+
+      buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)
+
+      expect(buddy).to have_received(:echo).with('Plugin RaisingTickPlugin error in hunt_tick: bad tick').once
+    end
+
+    it 'echoes nothing for a raising plugin without $debug_mode_hunting' do
+      raiser = Object.new
+      raiser.define_singleton_method(:hunt_tick) { |*, **| raise ArgumentError, 'bad tick' }
+      HuntingBuddy.register_plugin(raiser)
+      allow(buddy).to receive(:echo)
+
+      buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)
+
+      expect(buddy).not_to have_received(:echo)
+    end
+
+    it 'counts a plugin that recurses without end (SystemStackError) as not asking to stop, and still asks the rest' do
+      runaway = Object.new
+      runaway.define_singleton_method(:hunt_tick) { |*, **| raise SystemStackError, 'stack level too deep' }
+      HuntingBuddy.register_plugin(runaway)
+      plugin_returning(:break)
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(true)
+    end
+
+    it 'has notify_hook return nil, not the plugin results' do
+      plugin_returning(:break)
+
+      expect(buddy.send(:notify_hook, :hunt_tick, buddy, counter: 0)).to be_nil
+    end
+
+    it 'skips plugins that do not implement the hook, logging nothing even with $debug_mode_hunting' do
+      $debug_mode_hunting = true
+      HuntingBuddy.register_plugin(Object.new)
+      allow(buddy).to receive(:echo)
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(false)
+      buddy.send(:notify_hook, :before_hunt, buddy, hunting_room: 1)
+      expect(buddy).not_to have_received(:echo)
     end
   end
 
@@ -1914,6 +2057,60 @@ RSpec.describe HuntingBuddy do
 
     def register(plugin_class)
       HuntingBuddy.register_plugin(plugin_class.new(calls))
+    end
+
+    # hunt_tick is a break hook (the same rule as combat-trainer's combat_tick): every plugin
+    # sees every tick and any :break ends the hunt. Under first-non-nil
+    # dispatch an earlier plugin returning false hid the later one entirely:
+    # it never ran, so a relocating plugin neither relocated on a next_hunt
+    # nor ended the hunt.
+    it "still runs a later hunt_tick plugin every tick, and ends the hunt on its :break, when an earlier one returns false" do
+      bound_hunt_loop(buddy, on_pause: ->(clock) { buddy.next_hunt if clock.ticks == 1 })
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(_buddy, counter:)
+          @calls << [:first, counter]
+          false
+        end
+      end)
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(buddy, counter:)
+          @calls << [:second, counter]
+          if buddy.instance_variable_get(:@next_hunt)
+            buddy.instance_variable_set(:@next_hunt, false)
+            @calls << [:relocate, counter]
+          end
+          :break if counter == 2
+        end
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(calls).to eq([[:first, 0], [:second, 0], [:first, 1], [:second, 1], [:relocate, 1], [:first, 2], [:second, 2]])
+      expect(buddy.hunt_stop_reason).to be_nil
+    end
+
+    it 'runs every hunt_tick plugin on the tick an earlier one returns :break' do
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+        def hunt_tick(_buddy, counter:) = (@calls << [:first, counter]) && :break
+      end)
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(_buddy, counter:)
+          @calls << [:second, counter]
+          :continue
+        end
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(calls).to eq([[:first, 0], [:second, 0]])
+      expect(buddy.hunt_stop_reason).to be_nil
     end
 
     it 'turns room descriptions off for the hunt and back on after, from the plan' do

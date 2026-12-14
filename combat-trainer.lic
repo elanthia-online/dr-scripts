@@ -5430,7 +5430,7 @@ class CombatTrainer
   # +report_hook_error+). Other exceptions (SystemExit, Interrupt, signals,
   # NoMemoryError) are not caught.
   #
-  # == Two dispatch styles
+  # == Three dispatch styles
   #
   #   * {fire_hook} -- a *decision* hook. Plugins are polled in registration
   #     order and the first non-nil return value wins, replacing combat-trainer's
@@ -5440,11 +5440,14 @@ class CombatTrainer
   #   * {notify_hook} -- a *notification* hook. Every plugin implementing the
   #     hook is invoked for its side effects; return values are ignored and an
   #     exception raised by one plugin never stops the others.
+  #   * {break_requested?} -- a *break* hook. Every plugin implementing the
+  #     hook is invoked, as for a notification, and the answer is true when any
+  #     of them returned +:break+, whatever the others returned.
   #
-  # The registry and both dispatch methods are class-level so that decoupled
+  # The registry and the dispatch methods are class-level so that decoupled
   # combat +*Process+ collaborators (which hold no reference to the orchestrator
-  # instance) can still fire hooks via +CombatTrainer.fire_hook+ /
-  # +CombatTrainer.notify_hook+.
+  # instance) can still fire hooks via +CombatTrainer.fire_hook+,
+  # +CombatTrainer.notify_hook+ and +CombatTrainer.break_requested?+.
   #
   # == Hook catalog
   #
@@ -5461,11 +5464,12 @@ class CombatTrainer
   #     A trainer.stop sent here starts the clean-up before the first iteration,
   #     so no iteration runs as a hunting one.
   #
-  #   combat_tick(trainer, game_state, counter:)         [decision]
+  #   combat_tick(trainer, game_state, counter:)         [break]
   #     Fired once per loop iteration after the combat processes run; +counter+
-  #     is the 1-based iteration count. This is the only lifecycle hook whose
-  #     return value is honored: returning +:break+ stops the combat loop. Any
-  #     other return value is ignored.
+  #     is the 1-based iteration count. Every plugin implementing it sees every
+  #     tick. This is the only lifecycle hook whose return value is honored: any
+  #     plugin returning +:break+ stops the combat loop after this tick, whatever
+  #     the other plugins return. Any other return value is ignored.
   #
   #   after_combat(trainer, game_state)                  [notify]
   #     Fired once after the combat loop exits.
@@ -5511,7 +5515,7 @@ class CombatTrainer
   #       echo "[ticklimit] loaded; will stop after #{@max_ticks} ticks"
   #     end
   #
-  #     # Decision hook: returning :break ends the combat loop.
+  #     # Break hook: returning :break ends the combat loop (whatever other plugins return).
   #     def combat_tick(_trainer, _game_state, counter:)
   #       :break if counter >= @max_ticks
   #     end
@@ -5533,7 +5537,7 @@ class CombatTrainer
     #   registration (file-load) order.
     attr_reader :registered_plugins
 
-    # Register a plugin instance to receive lifecycle and decision hooks.
+    # Register a plugin instance to receive lifecycle, decision and break hooks.
     #
     # @param plugin [Object] any object implementing one or more hook methods.
     # @return [Array<Object>] the updated registry.
@@ -5587,19 +5591,60 @@ class CombatTrainer
     #   SignalException, NoMemoryError) passes through and the remaining
     #   plugins are skipped.
     def notify_hook(hook_name, *args, **kwargs)
-      registered_plugins.each do |plugin|
-        next unless plugin.respond_to?(hook_name)
-
-        begin
-          plugin.send(hook_name, *args, **kwargs)
-        rescue StandardError, ScriptError, SystemStackError => e
-          report_hook_error(plugin, hook_name, e)
-        end
-      end
+      invoke_every_plugin(hook_name, *args, **kwargs)
       nil
     end
 
+    # Fire a *break* hook on every plugin that implements it and report whether
+    # any of them asked to stop.
+    #
+    # Every matching plugin is invoked, as by {notify_hook}, so one plugin's
+    # answer never hides another's: a plugin that returns a value other than
+    # +:break+ (+false+, +:continue+) does not stop a later plugin's +:break+
+    # counting, and plugins after a +:break+ still run. Only the symbol
+    # +:break+ counts. Errors are isolated as in {notify_hook}; a plugin that
+    # raises counts as not asking to stop.
+    #
+    # @param hook_name [Symbol] the hook method to invoke on each plugin.
+    # @param args [Array] positional arguments forwarded to the hook.
+    # @param kwargs [Hash] keyword arguments forwarded to the hook.
+    # @return [Boolean] true when at least one plugin returned +:break+.
+    # @raise [Exception] any other exception (SystemExit, Interrupt,
+    #   SignalException, NoMemoryError) passes through and the remaining
+    #   plugins are skipped.
+    # @example The combat loop's per-tick check
+    #   break if CombatTrainer.break_requested?(:combat_tick, trainer, game_state, counter: tick)
+    def break_requested?(hook_name, *args, **kwargs)
+      invoke_every_plugin(hook_name, *args, **kwargs).any? { |result| result.equal?(:break) }
+    end
+
     private
+
+    # Invoke +hook_name+ on every registered plugin that implements it, in
+    # registration order, isolating plugin errors.
+    #
+    # A StandardError, ScriptError or SystemStackError from a plugin is reported
+    # by +report_hook_error+ and that plugin's result is nil.
+    #
+    # @param hook_name [Symbol] the hook method to invoke on each plugin.
+    # @param args [Array] positional arguments forwarded to the hook.
+    # @param kwargs [Hash] keyword arguments forwarded to the hook.
+    # @return [Array<Object>] one entry per registered plugin, in registration
+    #   order: its return value, or nil when it does not implement the hook or
+    #   raised.
+    # @raise [Exception] any other exception (SystemExit, Interrupt,
+    #   SignalException, NoMemoryError) passes through and the remaining
+    #   plugins are skipped.
+    def invoke_every_plugin(hook_name, *args, **kwargs)
+      registered_plugins.map do |plugin|
+        next unless plugin.respond_to?(hook_name)
+
+        plugin.send(hook_name, *args, **kwargs)
+      rescue StandardError, ScriptError, SystemStackError => e
+        report_hook_error(plugin, hook_name, e)
+        nil
+      end
+    end
 
     # Report an error a plugin hook raised and the dispatcher swallowed.
     #
@@ -5853,7 +5898,7 @@ class CombatTrainer
         end
         tick += 1
         # Give plugins a per-iteration seam; any plugin returning :break stops combat.
-        break if self.class.fire_hook(:combat_tick, self, @game_state, counter: tick) == :break
+        break if self.class.break_requested?(:combat_tick, self, @game_state, counter: tick)
 
         pause @loop_tick
         if @game_state.done_cleaning_up?
