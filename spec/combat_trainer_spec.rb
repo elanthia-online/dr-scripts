@@ -8569,6 +8569,188 @@ RSpec.describe 'CombatTrainer#running however the combat loop ends' do
 end
 
 # ===========================================================================
+# CombatTrainer while #initialize is still building it
+#
+# Building a CombatTrainer takes 4-12 s in game (median 5.3 s over 730 real
+# starts: empty_hands, the stance, GameState, opening containers, the gear
+# set). It used to set $COMBAT_TRAINER only once .new had returned, and #setup
+# set @stop back to false, so a stop sent in that window reached nil or the
+# previous run's instance and was lost: the new run hunted on.
+#
+# The examples build a real CombatTrainer through its real #initialize,
+# #set_args and #setup. EquipmentManager, GameState, SafetyProcess and the
+# combat processes are stand-ins; `during` maps a construction step to a block
+# run the first time that step comes, so an example can send a stop or read
+# the handle there.
+# The setup stand-in records the clean-up step of every tick and finishes each
+# clean-up step in one tick, as SetupProcess does once no creature is left.
+# ===========================================================================
+RSpec.describe 'CombatTrainer while #initialize is still building it' do
+  # Construction step => block run at that step, the first time only
+  # (start_combat empties the hands again).
+  let(:during) { {} }
+  # The clean-up step (nil: still hunting) each tick's processes ran at.
+  let(:ticks_at) { [] }
+  # The previous run's CombatTrainer, finished: the handle before this run.
+  let(:previous_run) { CombatTrainer.allocate.tap { |trainer| trainer.instance_variable_set(:@running, false) } }
+
+  before(:each) do
+    CombatTrainer.registered_plugins.clear
+    @debug_mode_ct = $debug_mode_ct
+    allow(Script).to receive(:running?).and_return(false)
+    $test_settings = OpenStruct.new(default_stance: '100 0 80', combat_trainer_loop_tick: 0, storage_containers: [])
+    steps = during
+    equipment_manager = double('EquipmentManager')
+    allow(equipment_manager).to receive(:empty_hands) { steps.delete(:empty_hands)&.call }
+    allow(equipment_manager).to receive(:wear_equipment_set?) { steps.delete(:wear_equipment_set?)&.call }
+    allow(EquipmentManager).to receive(:new) do
+      steps.delete(:equipment_manager_new)&.call
+      equipment_manager
+    end
+    allow(DRC).to receive(:bput).with('stance set 100 0 80', 'Setting your') { steps.delete(:stance)&.call }
+    allow(DRCA).to receive(:parse_regalia).and_return([])
+    allow(GameState).to receive(:new) do
+      steps.delete(:game_state_new)&.call
+      GameState.allocate.tap { |state| state.instance_variable_set(:@clean_up_step, nil) }
+    end
+    allow(SafetyProcess).to receive(:new).and_return(double('SafetyProcess', execute: nil))
+    recorded = ticks_at
+    cleaner = Object.new
+    cleaner.define_singleton_method(:execute) do |game_state|
+      recorded << game_state.clean_up_step
+      game_state.next_clean_up_step if game_state.cleaning_up? && !game_state.done_cleaning_up?
+      false
+    end
+    allow(SetupProcess).to receive(:new).and_return(cleaner)
+    allow(LootProcess).to receive(:new).and_return(double('LootProcess', execute: false, at_box_limit?: false))
+    [SpellProcess, PetProcess, AbilityProcess, TrainerProcess, AttackProcess].each do |process_class|
+      allow(process_class).to receive(:new).and_return(double(process_class.name, execute: false))
+    end
+    $COMBAT_TRAINER = previous_run
+  end
+
+  after(:each) do
+    CombatTrainer.registered_plugins.clear
+    $debug_mode_ct = @debug_mode_ct
+    $COMBAT_TRAINER = nil
+  end
+
+  # Runs the real start_combat on a built trainer, its pause bounded: a loop
+  # that never ends fails the example instead of hanging it.
+  def run_combat(trainer)
+    ticks = 0
+    allow(trainer).to receive(:pause) { raise 'the combat loop never ended' if (ticks += 1) > 50 }
+    allow(trainer).to receive(:waitrt?)
+    trainer.start_combat
+  end
+
+  # Each step of #initialize an example can act at, and when it comes.
+  construction_steps = {
+    equipment_manager_new: 'as EquipmentManager is built, before #setup',
+    empty_hands: 'while it empties its hands, before #setup',
+    stance: "while #setup sets the stance, before #setup's resets used to run",
+    game_state_new: 'while #setup builds the GameState',
+    wear_equipment_set?: 'while it wears the gear set, after #setup'
+  }.freeze
+
+  describe '$COMBAT_TRAINER and #running' do
+    construction_steps.each do |step, moment|
+      it "is the new CombatTrainer with #running false, not the previous run's, #{moment}" do
+        seen = []
+        during[step] = -> { seen << [$COMBAT_TRAINER, $COMBAT_TRAINER.running] }
+
+        trainer = CombatTrainer.new
+
+        expect(seen.size).to eq(1)
+        expect(seen.first.first).to equal(trainer)
+        expect(seen.first.last).to be(false)
+        expect(trainer.running).to be(true)
+      end
+    end
+
+    it 'answers get_process with nil, not an error, until #setup has built the processes' do
+      seen = []
+      during[:empty_hands] = -> { seen << $COMBAT_TRAINER.get_process('loot') }
+
+      trainer = CombatTrainer.new
+
+      expect(seen).to eq([nil])
+      expect(trainer.get_process('loot')).not_to be_nil
+    end
+
+    it 'is running already when after_initialize fires, as before' do
+      running_at_after_initialize = []
+      plugin = Object.new
+      plugin.define_singleton_method(:after_initialize) { |trainer| running_at_after_initialize << trainer.running }
+      CombatTrainer.register_plugin(plugin)
+
+      CombatTrainer.new
+
+      expect(running_at_after_initialize).to eq([true])
+    end
+  end
+
+  describe 'a stop sent while it is being built' do
+    construction_steps.each do |step, moment|
+      it "is kept, and the clean-up starts before the first tick, with the kill step for a bare stop, #{moment}" do
+        during[step] = -> { $COMBAT_TRAINER.stop }
+        trainer = CombatTrainer.new
+
+        run_combat(trainer)
+
+        expect(previous_run.instance_variable_get(:@stop)).to be_nil
+        expect(ticks_at).to eq(%w[kill clear_magic dismiss_pet stow])
+        expect(trainer.running).to be(false)
+      end
+
+      it "is kept with its emergency, so the clean-up skips the kill, #{moment}" do
+        during[step] = -> { $COMBAT_TRAINER.stop(emergency: true) }
+        trainer = CombatTrainer.new
+
+        run_combat(trainer)
+
+        expect(ticks_at).to eq(%w[clear_magic dismiss_pet stow])
+        expect(trainer.running).to be(false)
+      end
+    end
+
+    it 'still skips the kill when a bare stop follows a stop(emergency: true) sent before #setup' do
+      during[:empty_hands] = -> { $COMBAT_TRAINER.stop(emergency: true) }
+      during[:wear_equipment_set?] = -> { $COMBAT_TRAINER.stop }
+      trainer = CombatTrainer.new
+
+      run_combat(trainer)
+
+      expect(ticks_at).to eq(%w[clear_magic dismiss_pet stow])
+    end
+  end
+
+  it 'starts the clean-up before the first tick when a before_combat plugin sends the stop' do
+    stopper = Object.new
+    stopper.define_singleton_method(:before_combat) { |trainer, _game_state| trainer.stop }
+    CombatTrainer.register_plugin(stopper)
+    trainer = CombatTrainer.new
+
+    run_combat(trainer)
+
+    expect(ticks_at).to eq(%w[kill clear_magic dismiss_pet stow])
+    expect(trainer.running).to be(false)
+  end
+
+  it 'hunts on its first tick when no stop came while it was being built' do
+    breaker = Object.new
+    breaker.define_singleton_method(:combat_tick) { |_trainer, _game_state, counter:| :break if counter == 2 }
+    CombatTrainer.register_plugin(breaker)
+    trainer = CombatTrainer.new
+
+    run_combat(trainer)
+
+    expect(ticks_at).to eq([nil, nil])
+    expect(trainer.running).to be(false)
+  end
+end
+
+# ===========================================================================
 # AbilityProcess room-effect (warhorn/egg) cooldown seam
 # ===========================================================================
 RSpec.describe 'AbilityProcess room-effect cooldown seam' do

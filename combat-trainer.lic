@@ -5198,8 +5198,9 @@ class CombatTrainer
   #
   # == Hook catalog
   #
-  # Lifecycle hooks (fired by the orchestrator). +trainer+ is the live
-  # CombatTrainer instance and +game_state+ is the current GameState:
+  # Lifecycle hooks (fired by the orchestrator). +trainer+ is this run's
+  # CombatTrainer instance (cleanup notes when it is not fully built, or nil)
+  # and +game_state+ is the current GameState:
   #
   #   after_initialize(trainer)                          [notify]
   #     Fired once when the orchestrator has finished constructing, before
@@ -5207,6 +5208,8 @@ class CombatTrainer
   #
   #   before_combat(trainer, game_state)                 [notify]
   #     Fired once at the top of the combat loop, before the first iteration.
+  #     A trainer.stop sent here starts the clean-up before the first iteration,
+  #     so no iteration runs as a hunting one.
   #
   #   combat_tick(trainer, game_state, counter:)         [decision]
   #     Fired once per loop iteration after the combat processes run; +counter+
@@ -5220,6 +5223,9 @@ class CombatTrainer
   #   cleanup(trainer)                                   [notify]
   #     Fired from the before_dying teardown (including abnormal exits). Release
   #     resources here; it is guarded so a failure cannot block shutdown.
+  #     +trainer+ is this run's CombatTrainer, which may be only partly built
+  #     (the script can end while #initialize runs), or nil when the script
+  #     ended before #initialize began.
   #
   # Feature seams (fired by the combat +*Process+ collaborators):
   #
@@ -5335,18 +5341,20 @@ class CombatTrainer
     end
   end
 
-  # Whether combat-trainer is up and fighting: true once #setup has run, false from the
+  # Whether combat-trainer is up and fighting: false while #initialize builds it (it is
+  # already in +$COMBAT_TRAINER+ then), true once it is built, false again from the
   # moment #start_combat leaves its loop, however it leaves it (clean-up done, a plugin's
   # :break, an exception, a ;kill; see #mark_finished). hunting-buddy waits on it at the
   # start and the end of each hunt.
   #
-  # @return [Boolean, nil] nil before #setup has run.
+  # @return [Boolean]
   attr_reader :running
 
   # Asks combat-trainer to stop: the combat loop works through its clean-up steps
   # (GameState#next_clean_up_step) and ends. A bare stop, as hunting-buddy, ulfhara and
   # a fleet manager send it, keeps the last kill (unless skip_last_kill is set, or bleeding with
-  # stop_hunting_if_bleeding).
+  # stop_hunting_if_bleeding). Sent while #initialize is still building it, the stop is
+  # kept, and #start_combat starts the clean-up before its first tick.
   #
   # @param emergency [Boolean] true for an escape stop (SafetyProcess: Vanish, stunned at
   #   low health, bleeding): the clean-up skips the 'kill' step and starts at once, before
@@ -5398,7 +5406,25 @@ class CombatTrainer
     settings
   end
 
+  # Builds the run's CombatTrainer: reads the args and settings, empties the hands, sets
+  # the stance, builds the GameState and the processes (#setup), opens the storage
+  # containers and wears the gear set. That takes 4-12 s in game.
+  #
+  # It publishes itself in +$COMBAT_TRAINER+ before any of that, with #running false and
+  # no processes (#get_process answers nil), so a #stop sent while it is being built
+  # reaches this run, not nil or the previous run's instance, and is kept: #start_combat
+  # then starts the clean-up before its first tick. #running turns true once it is
+  # built, just before the after_initialize hook fires; hunting-buddy waits on it.
+  #
+  # @return [CombatTrainer]
+  # @note Sets the +$COMBAT_TRAINER+ global; sends game commands (empty_hands, stance,
+  #   open, the gear set).
   def initialize
+    @stop = false
+    @emergency_stop = false
+    @running = false
+    @process_map = {}
+    $COMBAT_TRAINER = self
     settings = set_args
     @equipment_manager = EquipmentManager.new(settings)
     @equipment_manager.empty_hands
@@ -5407,6 +5433,7 @@ class CombatTrainer
     worngear = settings.combat_trainer_gear_set || "standard"
     @equipment_manager.wear_equipment_set?(worngear) if settings.cycle_armors_regalia.nil? || DRCA.parse_regalia.empty?
 
+    @running = true
     # Notify plugins that combat-trainer is fully constructed and ready.
     self.class.notify_hook(:after_initialize, self)
   end
@@ -5425,6 +5452,15 @@ class CombatTrainer
     settings.retreat_threshold = Regexp.last_match(1).to_i
   end
 
+  # Builds the rest of the run from the settings: adds the ct-spellcast and last-stance
+  # flags, sets the default stance, reads the loop tick and debug mode, and builds the
+  # GameState, the SafetyProcess and the combat processes (#make_processes). It leaves
+  # #running and the stop flags alone: #initialize owns them, so a stop sent while this
+  # runs is kept.
+  #
+  # @param settings [OpenStruct] this run's settings, after #set_args
+  # @return [void]
+  # @note Sends a game command (stance set) and adds two Flags.
   def setup(settings)
     Flags.add('ct-spellcast', '^Your formation of a targeting pattern around .+ has completed\.', CTGameLine.matcher('^Your target pattern has finished forming around the area'), '^You feel fully prepared to cast your spell\.', '^Your spell pattern snaps into shape with little preparation!')
 
@@ -5432,9 +5468,6 @@ class CombatTrainer
 
     DRC.bput("stance set #{settings.default_stance}", 'Setting your')
 
-    @stop = false
-    @emergency_stop = false
-    @running = true
     @loop_tick = settings.combat_trainer_loop_tick || 0.1
     $debug_mode_ct = UserVars.combat_trainer_debug || settings.debug_mode
     @game_state = GameState.new(settings, @equipment_manager)
@@ -5455,6 +5488,14 @@ class CombatTrainer
     @process_map.values
   end
 
+  # One of the combat processes, by name. hunting-buddy reads the loot process's box
+  # count through it (+get_process('loot').at_box_limit?+).
+  #
+  # @param process [String] 'setup', 'spell', 'pet', 'ability', 'loot', 'manipulate',
+  #   'trainer' or 'attack'
+  # @return [Object, nil] the process, or nil for an unknown name, for 'manipulate' when
+  #   manipulate_threshold is unset, and for every name while #initialize has not built
+  #   the processes yet (the instance is published in +$COMBAT_TRAINER+ before that).
   def get_process(process)
     @process_map[process]
   end
@@ -5464,7 +5505,10 @@ class CombatTrainer
   # (GameState#next_clean_up_step) and returns once they are done or a combat_tick plugin
   # returns :break. An emergency stop starts the clean-up (skipping the 'kill' step), or
   # ends a running 'kill' step, before the processes of the tick it came in; a bare stop
-  # starts the clean-up at the end of the tick. The 'kill' step is capped at 120 s.
+  # starts the clean-up at the end of the tick. A stop of either kind that comes in before
+  # the loop (while #initialize was building it, during start_combat's own empty_hands, or
+  # from a before_combat plugin) starts the clean-up before the first tick, so no tick
+  # runs as a hunting tick. The 'kill' step is capped at 120 s.
   #
   # However start_combat ends (clean-up done, a plugin's :break, an exception, from
   # empty_hands before the loop or from inside it, or the script's thread being killed),
@@ -5481,6 +5525,11 @@ class CombatTrainer
     begin
       @equipment_manager.empty_hands
       self.class.notify_hook(:before_combat, self, @game_state)
+      # A stop that came in before the loop (while #initialize was still building it,
+      # during empty_hands above, or from a before_combat plugin) starts the clean-up now,
+      # so no tick runs as a hunting tick (the kill step stays unless it was an emergency
+      # stop).
+      begin_clean_up if @stop
       tick = 0
       loop do
         waitrt?
@@ -7314,6 +7363,10 @@ class GameState
     @aim_fillers_stealth && @aim_fillers_stealth[weapon_skill] && use_stealth?
   end
 end
+
+# This run's CombatTrainer publishes itself as #initialize starts; until then the handle
+# is nil, never the previous run's instance (ulfhara and fleet managers leave it set).
+$COMBAT_TRAINER = nil
 
 before_dying do
   # First, so a failing step below cannot skip it: a ;kill can end the script before

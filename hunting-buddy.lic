@@ -893,11 +893,14 @@ class HuntingBuddy
   end
 
   # Has combat-trainer reached box_loot_limit? Called while it is running, to
-  # end a boxes: true hunt.
+  # end a boxes: true hunt. Falsy, not an error, while combat-trainer has not
+  # published its handle yet ($COMBAT_TRAINER nil) or is still being built (no
+  # loot process yet): #hunt hunts on when combat-trainer is not ready after
+  # 30 s.
   #
-  # @return [Boolean, nil]
+  # @return [Boolean, nil] nil while there is no handle or no loot process
   def over_box_limit?
-    $COMBAT_TRAINER.get_process('loot').at_box_limit?
+    $COMBAT_TRAINER&.get_process('loot')&.at_box_limit?
   end
 
   # Should the hunt end without its retreat? True while combat-trainer reports
