@@ -1544,6 +1544,64 @@ RSpec.describe HuntingBuddy do
 
       expect(retreated_at).to eq(2)
     end
+
+    # CombatTrainer#hidden_after_vanish? says a safety Vanish left the
+    # character unseen; the hunt then ends without hunting-buddy's retreat.
+    describe 'the after-hunt retreat after a safety Vanish' do
+      # A combat-trainer that stops at once and answers hidden_after_vanish?
+      # with `unseen`.
+      def combat_trainer_answering_hidden_after_vanish(unseen)
+        Class.new do
+          define_method(:hidden_after_vanish?) { unseen }
+          def running = !@stopped
+          def stop = (@stopped = true)
+        end.new
+      end
+
+      before do
+        allow(DRC).to receive(:retreat)
+        allow(DRC).to receive(:message)
+        break_on_first_tick(bound_hunt_loop(buddy))
+      end
+
+      it 'does not retreat, and says why, while combat-trainer reports the character unseen after a Vanish' do
+        trainer = combat_trainer_answering_hidden_after_vanish(true)
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = trainer }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(DRC).not_to have_received(:retreat)
+        expect(DRC).to have_received(:message).with('Not retreating: still unseen after a Vanish.')
+      end
+
+      [false, nil].each do |answer|
+        it "retreats once when combat-trainer answers hidden_after_vanish? with #{answer.inspect}" do
+          trainer = combat_trainer_answering_hidden_after_vanish(answer)
+          allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = trainer }
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(DRC).to have_received(:retreat).once
+          expect(DRC).not_to have_received(:message).with('Not retreating: still unseen after a Vanish.')
+        end
+      end
+
+      it 'retreats once when an older combat-trainer has no hidden_after_vanish? (a partial update or a custom/ copy)' do
+        older_trainer = Class.new do
+          def running = !@stopped
+          def stop = (@stopped = true)
+        end.new
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = older_trainer }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(DRC).to have_received(:retreat).once
+      end
+
+      it 'does not expose the check on $HUNTING_BUDDY: it is private' do
+        expect(buddy.respond_to?(:hidden_after_vanish?)).to be(false)
+      end
+    end
   end
 
   # ===========================================================================

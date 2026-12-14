@@ -19,7 +19,10 @@ require_relative 'support/hunt_loop_harness'
 # - $COMBAT_TRAINER.stop walks CombatTrainer through its cleanup steps, after
 #   which #running turns false and the script ends;
 # - CombatTrainer's SafetyProcess ends the hunt through
-#   $HUNTING_BUDDY.stop_hunting.
+#   $HUNTING_BUDDY.stop_hunting;
+# - $COMBAT_TRAINER.hidden_after_vanish?, read after the script has ended,
+#   says a safety Vanish left the character unseen, and hunting-buddy then
+#   leaves its after-hunt retreat out.
 #
 # Later layers that change this contract extend this file fail-first.
 #
@@ -201,6 +204,10 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
     allow(Script).to receive(:running?).with('combat-trainer') { combat_trainer_script_running? }
 
     # combat-trainer side.
+    # before_dying hands its block to Script.at_exit, as the harness's does;
+    # workorders_spec redefines the top-level before_dying as a no-op, which
+    # in a full-suite run would drop combat-trainer's block.
+    allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
     @debug_mode_ct = $debug_mode_ct # the debug arg sets it in CombatTrainer#setup
     # The entry point's plugin glob finds no plugin file under this directory.
     stub_const('SCRIPT_DIR', File.join(Dir.tmpdir, 'hb-ct-contract-no-scripts'))
@@ -464,6 +471,165 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
       expect(buddy.hunt_stop_reason).to eq(:manual_stop)
       expect(trainers.size).to eq(1)
       expect(buddy).to have_received(:start_script).once
+    end
+
+    # an escape stop is CombatTrainer#stop(emergency: true). The
+    # concentration halt above keeps the last kill; an escape skips it, and
+    # hunting-buddy's own bare stop after it does not bring the kill back.
+    describe 'with an escape stop' do
+      # The commands combat-trainer's before_dying block sent with fput. The
+      # block runs at the top level of the script (run_lic_entry evaluates it
+      # in TOPLEVEL_BINDING), so its fput goes to the top-level object.
+      let(:combat_trainer_fputs) { [] }
+
+      before do
+        allow(TOPLEVEL_BINDING.receiver).to receive(:fput) { |command| combat_trainer_fputs << command }
+      end
+
+      # A Thief who knows Khri Vanish, at safety_escape_health_threshold 90,
+      # whose health falls to 87 during the +5 pause. Vanish goes through when
+      # `vanish_works` and then shows the character invisible, as the game's
+      # IconINVISIBLE does, or only hidden (IconHIDDEN) with
+      # `unseen_as: :hidden`. With `seen_again_at`, the character is seen
+      # again (neither invisible nor hidden) at that fake second.
+      def hunt_until_vanish(vanish_works:, unseen_as: :invisible, seen_again_at: nil)
+        $test_settings = base_settings(safety_escape_health_threshold: 90)
+        $HUNTING_BUDDY = buddy
+        allow(DRStats).to receive(:thief?).and_return(true)
+        allow(DRSpells).to receive(:known_spells).and_return({ 'Vanish' => true })
+        allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish') do
+          if unseen_as == :hidden
+            $hidden = vanish_works
+          else
+            $invisible = vanish_works
+          end
+          vanish_works
+        end
+        # The game's prepared-spell indicator with nothing prepared: lich-5
+        # XMLData.prepared_spell starts as 'None' and holds the <spell> text.
+        allow(XMLData).to receive(:prepared_spell).and_return('None')
+        clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          allow(DRStats).to receive(:health).and_return(87) if clock.elapsed == 5
+          if clock.elapsed == seen_again_at
+            $invisible = false
+            $hidden = false
+          end
+          run_combat_trainer_script
+        })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+        clock
+      end
+
+      it "skips the kill after a Thief's Vanish at health 87 < 90, and sends no 'release spell' at exit while still invisible" do
+        clock = hunt_until_vanish(vanish_works: true)
+
+        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+        expect(clock.ticks).to eq(5)
+        expect(cleanup_steps).to eq(%w[clear_magic dismiss_pet stow])
+        expect(trainers.first.running).to be(false)
+        expect(combat_trainer_fputs).not_to include('release spell')
+      end
+
+      it "skips the kill after a Vanish that failed too, and sends 'release spell' at exit as usual" do
+        hunt_until_vanish(vanish_works: false)
+
+        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+        expect(cleanup_steps).to eq(%w[clear_magic dismiss_pet stow])
+        expect(trainers.first.running).to be(false)
+        expect(combat_trainer_fputs).to include('release spell')
+      end
+
+      # hunting-buddy's after-hunt DRC.retreat would undo the Vanish the
+      # same way combat-trainer's own clean-up retreat would, so it is left
+      # out while $COMBAT_TRAINER.hidden_after_vanish? holds. Every other
+      # stop still ends in exactly one retreat.
+      describe "hunting-buddy's after-hunt retreat" do
+        it 'sends no retreat after a Vanish that left the Thief invisible, once combat-trainer has ended' do
+          hunt_until_vanish(vanish_works: true)
+
+          expect(trainers.first.running).to be(false)
+          expect(combat_trainer_script_running?).to be(false)
+          expect(trainers.first.hidden_after_vanish?).to be(true)
+          expect(retreats).to be_empty
+        end
+
+        it 'sends no retreat after a Vanish that left the Thief hidden but not invisible' do
+          hunt_until_vanish(vanish_works: true, unseen_as: :hidden)
+
+          expect($invisible).to be(false)
+          expect(trainers.first.hidden_after_vanish?).to be(true)
+          expect(retreats).to be_empty
+        end
+
+        it 'retreats once, after combat-trainer has ended, when the Vanish failed' do
+          hunt_until_vanish(vanish_works: false)
+
+          expect(trainers.first.hidden_after_vanish?).to be(false)
+          expect(retreats).to eq([{ running: false, script_running: false }])
+        end
+
+        it 'retreats once when the Thief is seen again before combat-trainer has ended' do
+          hunt_until_vanish(vanish_works: true, seen_again_at: 6)
+
+          expect(trainers.first.hidden_after_vanish?).to be(false)
+          expect(retreats).to eq([{ running: false, script_running: false }])
+          expect(combat_trainer_fputs).to include('release spell')
+        end
+
+        it 'retreats once after a concentration halt by a character who was already hidden, with no Vanish' do
+          $test_settings = base_settings(safety_concentration_minimum: 50)
+          $HUNTING_BUDDY = buddy
+          $hidden = true
+          bound_hunt_loop(buddy, on_pause: lambda { |clock|
+            allow(DRStats).to receive(:concentration).and_return(10) if clock.elapsed == 5
+            run_combat_trainer_script
+          })
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+          expect(trainers.first.hidden_after_vanish?).to be(false)
+          expect(retreats).to eq([{ running: false, script_running: false }])
+        end
+      end
+
+      it "sends 'release spell' at exit when combat-trainer dies in setup, before $COMBAT_TRAINER is set" do
+        # hunting-buddy clears the handle before start_script; CombatTrainer.new
+        # raising leaves it nil when the before_dying block runs.
+        $COMBAT_TRAINER = nil
+        allow(XMLData).to receive(:prepared_spell).and_return('None')
+        start_combat_trainer_script([])
+        allow(CombatTrainer).to receive(:new).and_raise(RuntimeError, 'setup failed')
+
+        expect { run_combat_trainer_script }.not_to raise_error
+
+        expect(combat_trainer_errors.map(&:message)).to eq(['setup failed'])
+        combat_trainer_errors.clear
+        expect(combat_trainer_fputs).to include('release spell')
+      end
+
+      it 'skips the kill after a stun at health 70 < 80 with safety_exit_when_stunned, though hunting-buddy then sends its own bare stop' do
+        $test_settings = base_settings(safety_exit_when_stunned: true)
+        $HUNTING_BUDDY = buddy
+        clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          allow(trainers.first).to receive(:stop).and_call_original if clock.elapsed == 2 # built during the +1 pause
+          if clock.elapsed == 5
+            allow(DRStats).to receive(:health).and_return(70)
+            $stunned = true
+          end
+          run_combat_trainer_script
+        })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+        expect(clock.ticks).to eq(5)
+        expect(trainers.first).to have_received(:stop).with(emergency: true).ordered
+        expect(trainers.first).to have_received(:stop).with(no_args).ordered
+        expect(cleanup_steps).to eq(%w[clear_magic dismiss_pet stow])
+        expect(trainers.first.running).to be(false)
+      end
     end
   end
 end
