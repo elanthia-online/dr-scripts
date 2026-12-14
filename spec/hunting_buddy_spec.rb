@@ -3584,10 +3584,9 @@ RSpec.describe HuntingBuddy do
       expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
     end
 
-    # Only :combat_trainer_stopped changes the reason given: a stop for being
-    # too injured to search (the room search sets that cause) still reads as
-    # manual intervention.
-    it 'says manual intervention when all hunting stopped because the room search found you too injured' do
+    # A stop for being too injured to search (the room search sets that
+    # cause) says so, not manual intervention or combat-trainer.
+    it 'says you are too injured when all hunting stopped because the room search found you too injured' do
       allow(buddy).to receive(:find_hunting_room?) do |zones, *_|
         events << [:find_room, zones]
         buddy.stop_hunting
@@ -3597,8 +3596,8 @@ RSpec.describe HuntingBuddy do
 
       run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
 
-      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
-      expect(events.flatten.grep(/combat-trainer is not running/)).to be_empty
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because you are too injured to hunt'])
+      expect(events.flatten.grep(/combat-trainer is not running|manual intervention/)).to be_empty
     end
 
     # #hunt leaves :combat_trainer_stuck when a combat-trainer already
@@ -3766,6 +3765,387 @@ RSpec.describe HuntingBuddy do
         expect(events.count { |e| e.first == :find_room }).to eq(1)
         expect(events).not_to include([:run, 'second-after', []])
       end
+    end
+  end
+
+  # ===========================================================================
+  # A stop during a hunt's setup
+  # ===========================================================================
+  #
+  # $HUNTING_BUDDY.stop_hunting (a fleet manager's stop, the
+  # coordinator, combat-trainer's SafetyProcess) can land while main is still
+  # setting a hunt up: in a before script, the prehunt buffs or the room
+  # search. main ends all hunting at the next step, rather than finishing
+  # the setup (the room search can run 30 rounds, each with a 20-40 s wait)
+  # and starting the during scripts for a hunt that returns at once.
+  describe '#main with a stop during hunt setup' do
+    let(:buddy) { HuntingBuddy.allocate }
+    let(:events) { [] }
+    let(:running) { [] }
+    let(:settings) do
+      OpenStruct.new(sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [], custom_hunting_zones: {},
+                     hunting_buddies: [], hunting_nemesis: [], empty_hunting_room_messages: ['Is anyone hunting here?'],
+                     hunting_room_min_mana: 0, hunting_room_strict_mana: false, hunting_room_max_searches: 30)
+    end
+
+    def hunt_info(overrides = {})
+      { :zone => 'rats', :duration => 30, 'args' => ['a'], 'before' => ['prep'], 'after' => ['wrapup x'], 'during' => ['tendme'] }.merge(overrides)
+    end
+
+    def run_main(*infos)
+      buddy.instance_variable_set(:@hunting_info, infos)
+      buddy.main
+    end
+
+    def without_messages = events.reject { |event| event.first == :message }
+
+    def count_of(kind) = events.count { |event| event.first == kind }
+
+    # Stand-in for lich-5 DRCT.find_empty_room (common-travel.rb,
+    # find_empty_room_search): with prefer_buddies a buddy pass walks every
+    # room once and asks the predicate only in a reached room holding a
+    # friend (and no nemesis); then each attempt walks to every room and asks
+    # the predicate in each room it reached (@unreachable rooms are skipped);
+    # a room it accepts is then checked for mana when min_mana is set (with
+    # strict_mana a room short of mana never counts); after a pass with no
+    # room it walks to the idle room and waits 20-40 s, up to max attempts.
+    # Copied from lich-5 upstream/main 722399f (common-travel.rb lines
+    # 579-705, last changed in 818ec9a); left out: the non-strict mana relax
+    # pass, MAX_UNREACHABLE_SEARCHES and the buddy pass's rejected-room skip.
+    # Re-check it against lich-5 when find_empty_room changes there.
+    def lich_find_empty_room(rooms, idle_room, predicate, min_mana, _strict_mana, max_attempts, prefer_buddies)
+      unreachable = @unreachable || []
+      if prefer_buddies
+        events << [:buddy_pass]
+        rooms.each do |room|
+          events << [:walk, room]
+          DRCT.walk_to(room)
+          next if unreachable.include?(room)
+          next unless (DRRoom.pcs & UserVars.friends).any? && (DRRoom.pcs & UserVars.hunting_nemesis).none?
+
+          suitable = predicate.call(1)
+          suitable &&= DRCA.perc_mana >= min_mana if min_mana.positive?
+          return true if suitable
+        end
+      end
+      (1..max_attempts).each do |attempt|
+        events << [:attempt, attempt]
+        rooms.each do |room|
+          events << [:walk, room]
+          DRCT.walk_to(room)
+          next if unreachable.include?(room)
+
+          suitable = predicate.call(attempt)
+          suitable &&= DRCA.perc_mana >= min_mana if min_mana.positive?
+          return true if suitable
+        end
+        events << [:walk, idle_room] << [:idle_pause]
+        @on_idle_pause&.call
+      end
+      false
+    end
+
+    before do
+      buddy.instance_variable_set(:@settings, settings)
+      buddy.instance_variable_set(:@hunting_zones, { 'rats' => [1, 2] })
+      buddy.instance_variable_set(:@escort_zones, { 'ship' => { 'base' => 10, 'area' => 'ship_area', 'enter' => 'board' } })
+      buddy.instance_variable_set(:@hunting_buddies_max, 2)
+      allow(buddy).to receive(:check_bundling_rope)
+      allow(buddy).to receive(:check_prehunt_buffs) { events << [:buffs] }
+      allow(buddy).to receive_messages(need_boxes?: true, encumbered?: false)
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] }
+      allow(buddy).to receive(:start_script) { |name, _args| events << [:start, name] && running << name }
+      allow(buddy).to receive(:stop_script) { |name| events << [:stop, name] && running.delete(name) }
+      allow(buddy).to receive(:run_blocking_script) { |name, args = []| events << [:run, name, args] }
+      allow(buddy).to receive(:pause)
+      allow(buddy).to receive(:waitrt?)
+      allow(buddy).to receive(:fput) { |command| events << [:fput, command] }
+      allow(Script).to receive(:running?) { |name| running.include?(name) }
+      allow(DRC).to receive(:message) { |message| events << [:message, message] }
+      allow(DRC).to receive(:retreat) { events << [:retreat] }
+      allow(DRC).to receive(:bput).with('stow feet', any_args).and_return('Stow what?')
+      # Every room has someone hiding in it, so the search never takes one.
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && 'Roundtime: 3 sec.' }
+      allow(buddy).to receive(:reget).and_return(['You search around for a moment.', 'You notice the vague silhouette of Mallory.'])
+      allow(DRC).to receive_messages(right_hand: nil, left_hand: nil)
+      allow(DRCA).to receive(:release_cyclics)
+      allow(DRCA).to receive(:perc_mana) { events << [:perc_mana] && 5 }
+      allow(DRCMM).to receive(:moons_visible?).and_return(true)
+      allow(DRCT).to receive(:walk_to)
+      allow(DRCT).to receive(:find_empty_room) { |*args| lich_find_empty_room(*args) }
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 999))
+      allow(EquipmentManager).to receive(:new).and_return(double(wear_equipment_set?: true))
+      DRRoom.pcs = []
+      DRRoom.group_members = []
+    end
+
+    it 'runs no more before scripts, buffs, search, during scripts or hunt after a stop in a before script, and runs its after scripts' do
+      allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+        events << [:run, name, args]
+        buddy.stop_hunting if name == 'prep'
+      end
+
+      run_main(hunt_info('before' => ['prep', 'second-prep']), hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(DRCT).to have_received(:walk_to).with(851)
+    end
+
+    it 'does not search for a room or start the hunt after a stop during the prehunt buffs, and runs its after scripts' do
+      allow(buddy).to receive(:check_prehunt_buffs) { events << [:buffs] && buddy.stop_hunting }
+
+      run_main(hunt_info)
+
+      expect(without_messages).to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    it 'ends the room search at the next room after a stop during a SEARCH of an occupied room: no more rounds, no during scripts, no hunt' do
+      allow(DRC).to receive(:bput).with('search', any_args) do
+        events << [:search]
+        buddy.stop_hunting # lands while the first room is being searched
+        'Roundtime: 3 sec.'
+      end
+
+      run_main(hunt_info)
+
+      expect([count_of(:attempt), count_of(:search), count_of(:idle_pause)]).to eq([1, 1, 0])
+      expect(events.select { |event| event.first == :fput }).to be_empty
+      expect(without_messages.reject { |event| %i[attempt walk search].include?(event.first) })
+        .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(buddy.instance_variable_get(:@walking)).to be false
+    end
+
+    # An empty room: without the checks after the SEARCH and in the listen
+    # loop the room check would say the empty-room line, listen 10 s, take
+    # the room and enter the hunt only to stop it.
+    it 'calls off the room check of an empty room after a stop during its SEARCH: no say, no listen, no hunt' do
+      allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.stop_hunting && 'Roundtime: 3 sec.' }
+
+      run_main(hunt_info)
+
+      expect([count_of(:attempt), count_of(:search), count_of(:fput)]).to eq([1, 1, 0])
+      expect(buddy).not_to have_received(:pause)
+      expect(without_messages.reject { |event| %i[attempt walk search].include?(event.first) })
+        .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    it 'calls off the room check of an empty room after a stop while it listens: no more listening, no hunt' do
+      allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+      pauses = 0
+      allow(buddy).to receive(:pause) { buddy.stop_hunting if (pauses += 1) == 3 }
+
+      run_main(hunt_info)
+
+      expect([count_of(:attempt), count_of(:search), count_of(:fput), pauses]).to eq([1, 1, 1, 3])
+      expect(events).not_to include([:hunt, ['a']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'], [:run, 'wrapup', ['x']])
+    end
+
+    # The loop-top check: a stop already pending when a hunt comes up ends
+    # all hunting there, before the enough-boxes skip (which runs no scripts).
+    it 'stops all hunting, running the after scripts, when a stop is pending at a boxes hunt you have enough boxes for' do
+      allow(buddy).to receive(:need_boxes?).and_return(false)
+      buddy.stop_hunting
+
+      run_main(hunt_info('boxes' => true))
+
+      expect(without_messages).to eq([[:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(events).not_to include([:message, '***STATUS*** Skipping hunt because have enough boxes'])
+    end
+
+    it 'gives the stop precedence over a pending bleeding stop at the top of a hunt' do
+      buddy.stop_hunting
+      buddy.stopped_for_bleeding = true
+      running << 'tendme'
+
+      run_main(hunt_info)
+
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(events).not_to include([:retreat])
+      expect(without_messages).to eq([[:stop, 'tendme'], [:run, 'wrapup', ['x']]])
+    end
+
+    it 'ends the room search at the first room of the next round after a stop during the wait between rounds' do
+      @on_idle_pause = -> { buddy.stop_hunting }
+
+      run_main(hunt_info)
+
+      expect([count_of(:attempt), count_of(:search)]).to eq([2, 2])
+      expect(events).not_to include([:hunt, ['a']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    # Answering "this room will do" would not end lich-5's search: it still
+    # percs the room's mana, and with hunting_room_strict_mana a room short of
+    # mana keeps the search going.
+    it 'ends the room search without checking mana, with hunting_room_strict_mana and a mana minimum' do
+      settings.hunting_room_min_mana = 30
+      settings.hunting_room_strict_mana = true
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.stop_hunting && 'Roundtime: 3 sec.' }
+
+      run_main(hunt_info)
+
+      expect([count_of(:attempt), count_of(:search), count_of(:perc_mana)]).to eq([1, 1, 0])
+      expect(events).not_to include([:hunt, ['a']])
+    end
+
+    # With prefer_buddies, lich-5's buddy pass asks the room check only in a
+    # room holding a friend, so a stop during it takes effect at the first
+    # room of the empty-room pass that follows (the buddy pass is not cut
+    # short without a lich-5 change).
+    it 'with prefer_buddies, ends the room search at the first room of the empty-room pass, before any SEARCH' do
+      allow(DRCT).to receive(:walk_to) { |room| buddy.stop_hunting if room == 1 }
+
+      run_main(hunt_info('prefer_buddies' => true))
+
+      expect(events.select { |event| %i[buddy_pass attempt walk].include?(event.first) })
+        .to eq([[:buddy_pass], [:walk, 1], [:walk, 2], [:attempt, 1], [:walk, 1]])
+      expect([count_of(:search), count_of(:idle_pause)]).to eq([0, 0])
+      expect(events).not_to include([:hunt, ['a']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'], [:run, 'wrapup', ['x']])
+    end
+
+    it 'skips a room the walk could not reach and ends the room search at the next room it reached' do
+      @unreachable = [1]
+      allow(DRCT).to receive(:walk_to) { |room| buddy.stop_hunting if room == 1 }
+
+      run_main(hunt_info)
+
+      expect(events.select { |event| event.first == :walk }).to eq([[:walk, 1], [:walk, 2]])
+      expect(count_of(:search)).to eq(0)
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    it 'does not take the fallback escort zone after a stop during the search, and runs the after scripts' do
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.stop_hunting && 'Roundtime: 3 sec.' }
+
+      run_main(hunt_info(zone: %w[rats ship]))
+
+      expect(events.select { |event| event[0..1] == [:run, 'bescort'] }).to be_empty
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'], [:run, 'wrapup', ['x']])
+    end
+
+    # Once a room is found (here: an escort zone entered) the hunt still runs
+    # its plugins' before_hunt/after_hunt (a find_room plugin's room claim is
+    # released in after_hunt) and the escort out, as for a stop during the
+    # hunt; only the during scripts are no longer started just to be stopped.
+    it 'starts no during scripts but still enters and leaves the hunt after a stop while taking the escort in' do
+      allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+        events << [:run, name, args]
+        buddy.stop_hunting if args == %w[ship_area board]
+      end
+
+      run_main(hunt_info(zone: ['ship']))
+
+      expect(without_messages).to eq([
+                                       [:run, 'prep', []], [:buffs], [:run, 'bescort', %w[ship_area board]],
+                                       [:hunt, ['a']], [:run, 'bescort', %w[ship_area exit]], [:run, 'wrapup', ['x']]
+                                     ])
+      expect(events).to include([:message, '***STATUS*** Stopping because manual intervention'])
+      expect(events).not_to include([:message, '***STATUS*** STOP tendme'])
+    end
+
+    it 'does not take a leading escort zone after a stop during the walk to its base, and runs the after scripts' do
+      allow(DRCT).to receive(:walk_to) { |room| buddy.stop_hunting if room == 10 }
+
+      run_main(hunt_info(zone: ['ship']))
+
+      expect(without_messages).to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(buddy.instance_variable_get(:@exit)).to be_nil
+    end
+
+    it 'does not take the fallback escort zone after a stop during the walk to its base, and runs the after scripts' do
+      settings.hunting_room_max_searches = 1
+      allow(DRCT).to receive(:walk_to) { |room| buddy.stop_hunting if room == 10 }
+
+      run_main(hunt_info(zone: %w[rats ship]))
+
+      expect(events.select { |event| event[0..1] == [:run, 'bescort'] }).to be_empty
+      expect(events).not_to include([:hunt, ['a']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'], [:run, 'wrapup', ['x']])
+      expect(buddy.instance_variable_get(:@exit)).to be_nil
+    end
+
+    it 'does not run the prehunt buff after a stop during the walk to the buffing room' do
+      settings.waggle_sets = { 'prehunt' => { 'Bless' => {} } }
+      buddy.instance_variable_set(:@prehunt_buff_waggle, 'prehunt')
+      buddy.instance_variable_set(:@prehunt_buffing_room, 77)
+      allow(buddy).to receive(:check_prehunt_buffs).and_call_original
+      allow(DRCT).to receive(:walk_to) { |room| buddy.stop_hunting if room == 77 }
+
+      run_main(hunt_info)
+
+      expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    it 'does not restock after a stop during the bundling rope trip' do
+      settings.sell_loot_skip_bank = false
+      allow(buddy).to receive(:check_bundling_rope) { buddy.stop_hunting }
+
+      run_main(hunt_info)
+
+      expect(without_messages).to eq([[:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    # Not bleeding: the too-injured stop takes the room the search was in
+    # (lich-5 returns it as found), so the hunt is entered and left as for a
+    # stop after a room is found, saying why.
+    it 'enters and leaves the hunt without its during scripts when the search found you too injured, not bleeding' do
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && "You're not in any condition to be searching around." }
+      allow(buddy).to receive(:bleeding?).and_return(false)
+
+      run_main(hunt_info)
+
+      expect(without_messages.reject { |event| %i[attempt walk search].include?(event.first) })
+        .to eq([[:run, 'prep', []], [:buffs], [:hunt, ['a']], [:run, 'wrapup', ['x']]])
+      expect(count_of(:search)).to eq(1)
+      expect(events).to include([:message, '***STATUS*** Stopping because you are too injured to hunt'])
+      expect(events).not_to include([:message, '***STATUS*** STOP tendme'])
+    end
+
+    # With a mana minimum (not a Moon Mage or Trader) lich-5 PERCs the
+    # too-injured room, finds it short and moves on; the room check then ends
+    # the search at the next room, so all hunting stops.
+    it 'stops all hunting when the too-injured room is short of mana, without searching another room' do
+      settings.hunting_room_min_mana = 30
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && "You're not in any condition to be searching around." }
+      allow(buddy).to receive(:bleeding?).and_return(false)
+
+      run_main(hunt_info)
+
+      expect([count_of(:search), count_of(:perc_mana), count_of(:attempt)]).to eq([1, 1, 1])
+      expect(events).not_to include([:hunt, ['a']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because you are too injured to hunt'], [:run, 'wrapup', ['x']])
+    end
+
+    it 'still retreats and stops tendme, not the during scripts, when the search found you too injured and bleeding' do
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && "You're not in any condition to be searching around." }
+      allow(buddy).to receive(:bleeding?).and_return(true)
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']))
+
+      expect(without_messages.reject { |event| %i[attempt walk search].include?(event.first) })
+        .to eq([[:run, 'prep', []], [:buffs], [:retreat], [:stop, 'tendme'], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because bleeding'])
+    end
+
+    it 'searches and hunts as before when no stop comes' do
+      allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+
+      run_main(hunt_info)
+
+      expect(without_messages.reject { |event| %i[attempt walk search fput].include?(event.first) })
+        .to eq([[:run, 'prep', []], [:buffs], [:start, 'tendme'], [:hunt, ['a']], [:stop, 'tendme'], [:run, 'wrapup', ['x']]])
     end
   end
 
@@ -4008,11 +4388,20 @@ RSpec.describe HuntingBuddy do
 
     describe '#enter_escort_zone' do
       it 'walks to the escort base and takes bescort in as a child script' do
-        buddy.enter_escort_zone({ 'base' => 9, 'area' => 'ship_area', 'enter' => 'board' })
+        expect(buddy.enter_escort_zone({ 'base' => 9, 'area' => 'ship_area', 'enter' => 'board' })).to be(true)
 
         expect(DRCT).to have_received(:walk_to).with(9)
         expect(started).to eq([['bescort', 'ship_area board']])
         expect(buddy.instance_variable_get(:@exit)).to eq(%w[ship_area exit])
+      end
+
+      it 'takes no escort and leaves @exit unset after a stop during the walk to the base' do
+        allow(DRCT).to receive(:walk_to) { buddy.stop_hunting }
+
+        expect(buddy.enter_escort_zone({ 'base' => 9, 'area' => 'ship_area', 'enter' => 'board' })).to be(false)
+
+        expect(started).to be_empty
+        expect(buddy.instance_variable_get(:@exit)).to be_nil
       end
     end
   end
