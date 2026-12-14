@@ -90,6 +90,7 @@ load_lic_class('combat-trainer.lic', 'TrainerProcess')
 load_lic_class('combat-trainer.lic', 'CombatTrainer')
 load_lic_module('combat-trainer.lic', 'CTGameLine')
 load_lic_module('combat-trainer.lic', 'CTTargets')
+load_lic_module('combat-trainer.lic', 'CTChildScript')
 
 # Shared setup for combat-trainer tests that need game state stubs.
 # Include in each describe block via: before(:each) { ct_setup }
@@ -2994,6 +2995,170 @@ end
 # MERGED FROM spec/combat_trainer_safety_spec.rb
 # ###################################################################
 
+# ===================================================================
+# CTChildScript -- scripts combat-trainer runs and waits on
+# ===================================================================
+# combat-trainer ran tendme, locksmithing,
+# heal-remedy and yiamura through DRC.wait_for_script_to_complete, which
+# starts them with start_script: unparented, so a script left running when
+# combat-trainer was killed carried on without it. CTChildScript.run starts
+# each with Script.start_child, so it is combat-trainer's child and Lich stops
+# it when combat-trainer dies (lich-5 v5.25.1 script.rb __stop_children,
+# covered by lich-5's own lifecycle specs).
+RSpec.describe CTChildScript do
+  describe '.run' do
+    before(:each) { allow(described_class).to receive(:pause) }
+
+    it "starts the script as combat-trainer's child, not with start_script, and returns it once it ended" do
+      child = double('Script', running?: false)
+      allow(Script).to receive(:start_child).with('heal-remedy', 'quick override').and_return(child)
+      started_before = $started_scripts.dup
+
+      result = described_class.run('heal-remedy', %w[quick override])
+
+      expect(result).to be(child)
+      expect(Script).to have_received(:start_child).with('heal-remedy', 'quick override')
+      expect($started_scripts).to eq(started_before)
+    end
+
+    it 'starts a script with no arguments with an empty argument string' do
+      allow(Script).to receive(:start_child).and_return(double('Script', running?: false))
+
+      described_class.run('tendme')
+
+      expect(Script).to have_received(:start_child).with('tendme', '')
+    end
+
+    it 'passes an argument holding whitespace in double quotes, so it stays one argument' do
+      allow(Script).to receive(:start_child).and_return(double('Script', running?: false))
+
+      described_class.run('yiamura', ['raise', 'two words', 3])
+
+      expect(Script).to have_received(:start_child).with('yiamura', 'raise "two words" 3')
+    end
+
+    it 'says which script is missing before trying to start it' do
+      allow(Script).to receive(:start_child).and_return(nil)
+      allow(DRC).to receive(:verify_script).and_call_original
+      allow(Lich::Messaging).to receive(:msg)
+
+      described_class.run('no-such-script')
+
+      expect(DRC).to have_received(:verify_script).with('no-such-script').ordered
+      expect(Script).to have_received(:start_child).ordered
+      expect(Lich::Messaging).to have_received(:msg).with('bold', "DRC: Failed to find a script named 'no-such-script'")
+    end
+
+    it 'waits two seconds, then half a second at a time, while the child itself still runs' do
+      child = double('Script')
+      allow(child).to receive(:running?).and_return(true, true, false)
+      allow(Script).to receive(:start_child).and_return(child)
+      pauses = []
+      allow(described_class).to receive(:pause) { |secs| pauses << secs }
+
+      described_class.run('locksmithing', ['once'])
+
+      expect(pauses).to eq([2, 0.5, 0.5])
+      expect(child).to have_received(:running?).exactly(3).times
+    end
+
+    # A child of a hidden combat-trainer is hidden too, and Script.running
+    # leaves hidden scripts out, so the wait must ask the child itself.
+    it 'waits on the child handle, not on the Script.running list' do
+      child = double('Script')
+      allow(child).to receive(:running?).and_return(true, false)
+      allow(Script).to receive(:start_child).and_return(child)
+      allow(Script).to receive(:running).and_return([])
+
+      described_class.run('tendme')
+
+      expect(child).to have_received(:running?).twice
+      expect(Script).not_to have_received(:running)
+    end
+
+    it 'returns nil without waiting when Lich does not start the script' do
+      allow(Script).to receive(:start_child).with('locksmithing', 'once').and_return(nil)
+
+      result = described_class.run('locksmithing', ['once'])
+
+      expect(result).to be_nil
+      expect(described_class).not_to have_received(:pause)
+    end
+
+    # The wait must not rescue what is raised while it waits: an exception
+    # out of the child's running? check reaches the caller, and nothing was
+    # started outside the parent/child link.
+    it 'does not swallow an exception raised during the wait, with the script started only as its child' do
+      child = double('Script')
+      allow(child).to receive(:running?).and_raise(Interrupt, 'raised while waiting on tendme')
+      allow(Script).to receive(:start_child).with('tendme', '').and_return(child)
+      started_before = $started_scripts.dup
+
+      expect { described_class.run('tendme') }.to raise_error(Interrupt)
+
+      expect(Script).to have_received(:start_child).with('tendme', '')
+      expect($started_scripts).to eq(started_before)
+    end
+
+    # combat-trainer killed mid-wait: Lich kills its worker threads with
+    # Thread#kill (lich-5 v5.25.1 script.rb __run_kill_cleanup), which no
+    # rescue sees, then stops its children itself (__stop_children). The
+    # wait ends there: it asks the child nothing more and returns nothing.
+    it 'stops waiting when a kill ends the thread it waits on' do
+      child = double('Script')
+      waiting = Queue.new
+      checks = 0
+      allow(child).to receive(:running?) do
+        checks += 1
+        waiting << true if checks == 2
+        true
+      end
+      allow(described_class).to receive(:pause) { sleep if checks >= 2 }
+      allow(Script).to receive(:start_child).with('tendme', '').and_return(child)
+      started_before = $started_scripts.dup
+      result = :not_returned
+
+      worker = Thread.new { result = described_class.run('tendme') }
+      waiting.pop
+      worker.kill
+      worker.join
+
+      expect(worker.alive?).to be(false)
+      expect(result).to eq(:not_returned)
+      expect(checks).to eq(2)
+      expect($started_scripts).to eq(started_before)
+    end
+  end
+
+  describe 'callers' do
+    before(:each) { ct_setup }
+
+    it "AbilityProcess raises the yiamura as combat-trainer's child" do
+      ability = AbilityProcess.allocate
+      ability.instance_variable_set(:@yiamura_exists, true)
+      UserVars.yiamura = {}
+      allow(DRCI).to receive(:exists?).with('yiamura').and_return(true)
+      allow(Script).to receive(:start_child).and_return(nil)
+
+      ability.send(:check_yiamura)
+
+      expect(Script).to have_received(:start_child).with('yiamura', 'raise')
+    end
+
+    it "TrainerProcess runs Locksmithing as combat-trainer's child" do
+      trainer = TrainerProcess.allocate
+      game_state = double('GameState', danger: false)
+      allow(trainer).to receive(:select_ability).with(game_state).and_return('Locksmithing')
+      allow(trainer).to receive(:waitrt?)
+      allow(Script).to receive(:start_child).and_return(nil)
+
+      trainer.execute(game_state)
+
+      expect(Script).to have_received(:start_child).with('locksmithing', 'once')
+    end
+  end
+end
+
 RSpec.describe SafetyProcess do
   # The original safety spec seeded $HUNTING_BUDDY/$COMBAT_TRAINER and reset
   # known_spells in its own RSpec.configure before(:each). ct_setup is a
@@ -3167,31 +3332,31 @@ RSpec.describe SafetyProcess do
     describe 'tend (;tendme) fallback reachability' do
       it 'attempts to tend bleeders when not stopping and no heal-over-time is active' do
         allow(DRCH).to receive(:has_tendable_bleeders?).and_return(true)
-        allow(DRC).to receive(:wait_for_script_to_complete)
+        allow(Script).to receive(:start_child).and_return(nil)
 
         run_safety_tick(stop_on_bleeding: false, safety_exit_on_bleeding: false, bleeding: true)
 
-        expect(DRC).to have_received(:wait_for_script_to_complete).with('tendme')
+        expect(Script).to have_received(:start_child).with('tendme', '')
       end
 
       it 'does not tend while a heal-over-time is handling the bleed' do
         allow(DRCH).to receive(:has_tendable_bleeders?).and_return(true)
-        allow(DRC).to receive(:wait_for_script_to_complete)
+        allow(Script).to receive(:start_child).and_return(nil)
 
         # HoT active, vitality healthy: no stop AND no tend -- the HoT owns the bleed.
         run_safety_tick(stop_on_bleeding: true, bleeding: true, health: 100, active_spells: { 'Heal' => 20 })
 
-        expect(DRC).not_to have_received(:wait_for_script_to_complete)
+        expect(Script).not_to have_received(:start_child)
         expect_hunt_continued
       end
 
       it 'stops instead of tending when stop_on_bleeding pre-empts the fallback' do
         allow(DRCH).to receive(:has_tendable_bleeders?).and_return(true)
-        allow(DRC).to receive(:wait_for_script_to_complete)
+        allow(Script).to receive(:start_child).and_return(nil)
 
         run_safety_tick(stop_on_bleeding: true, bleeding: true, health: 100)
 
-        expect(DRC).not_to have_received(:wait_for_script_to_complete)
+        expect(Script).not_to have_received(:start_child)
         expect_hunt_stopped
       end
     end
@@ -3890,7 +4055,7 @@ RSpec.describe SafetyProcess do
       allow(DRCI).to receive(:get_item_unsafe).and_return(true)
       allow(DRCI).to receive(:wear_item?).and_return(true)
       allow(DRCH).to receive(:bind_wound)
-      allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(Script).to receive(:start_child).and_return(nil)
       allow(DRC).to receive(:retreat)
     end
 
@@ -3908,7 +4073,7 @@ RSpec.describe SafetyProcess do
     def expect_no_action
       expect(DRCI).not_to have_received(:get_item_unsafe)
       expect(DRCH).not_to have_received(:bind_wound)
-      expect(DRC).not_to have_received(:wait_for_script_to_complete)
+      expect(Script).not_to have_received(:start_child)
       expect(DRC).not_to have_received(:retreat)
     end
 
@@ -3925,7 +4090,7 @@ RSpec.describe SafetyProcess do
       ],
       'ct-parasite (run tendme)'             => [
         'You notice a blood mite on your neck.',
-        -> { expect(DRC).to have_received(:wait_for_script_to_complete).with('tendme') }
+        -> { expect(Script).to have_received(:start_child).with('tendme', '') }
       ],
       'ct-engaged melee (retreat)'           => [
         'The jeol moradu closes to melee range on you!',

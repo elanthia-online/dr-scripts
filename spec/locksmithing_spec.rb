@@ -3,6 +3,7 @@
 require 'ostruct'
 
 require_relative 'spec_helper'
+require_relative 'support/hand_model'
 
 load_lic_class('locksmithing.lic', 'Locksmithing')
 
@@ -177,6 +178,202 @@ RSpec.describe Locksmithing do
       pick([esp('The lock feels warm'), 'The lock looks weak.'])
       expect(DRCI).to have_received(:dispose_trash).with(trainer, 'bucket', 'put')
       expect(DRC).not_to have_received(:message)
+    end
+  end
+
+  # ;locksmithing once (combat-trainer's Locksmithing) lowers the left-hand
+  # item when both hands are full, picks a trainer, then lifts the item.
+  describe '#pick_once' do
+    before do
+      $left_hand = 'target shield'
+      $right_hand = 'broadsword'
+      allow(DRCI).to receive(:lower_item?).with('target shield').and_return(true)
+      allow(DRCI).to receive(:lift?).and_return(true)
+      allow(locksmith).to receive(:exit)
+    end
+
+    # lich-5 DRCI.lift?(item = nil) returns false without sending anything
+    # when no item is named, so the lift must name it.
+    it 'lifts the lowered item by name' do
+      allow(locksmith).to receive(:lock_box_trainers)
+
+      locksmith.pick_once
+
+      expect(DRCI).to have_received(:lift?).with('target shield')
+    end
+
+    it 'lowers and lifts nothing when a hand is free' do
+      $right_hand = nil
+      allow(locksmith).to receive(:lock_box_trainers)
+
+      locksmith.pick_once
+
+      expect(DRCI).not_to have_received(:lower_item?)
+      expect(DRCI).not_to have_received(:lift?)
+    end
+
+    # combat-trainer runs locksmithing as its child (CTChildScript.run), so a
+    # ;kill of combat-trainer stops it wherever it is. Lich kills the
+    # script's threads with Thread#kill (nothing after the blocked call runs),
+    # then runs its before_dying blocks (lich-5 script.rb
+    # __run_kill_cleanup), which must lift the item.
+    context 'when killed while picking' do
+      def kill_while_picking
+        reached = Queue.new
+        allow(locksmith).to receive(:lock_box_trainers) do
+          reached << true
+          sleep
+        end
+        worker = Thread.new { locksmith.pick_once }
+        reached.pop
+        worker.kill
+        worker.join
+      end
+
+      it 'leaves the lowered item for before_dying' do
+        kill_while_picking
+
+        expect(DRCI).to have_received(:lower_item?).with('target shield')
+        expect(DRCI).not_to have_received(:lift?)
+      end
+
+      it 'lifts the lowered item from before_dying' do
+        kill_while_picking
+
+        locksmith.put_back_after_stop
+
+        expect(DRCI).to have_received(:lift?).with('target shield')
+      end
+    end
+
+    it 'lifts nothing more from before_dying once the pick has lifted the item' do
+      allow(locksmith).to receive(:lock_box_trainers)
+      locksmith.pick_once
+
+      locksmith.put_back_after_stop
+
+      expect(DRCI).to have_received(:lift?).once
+    end
+  end
+
+  # The real pick loop under a model of the hands (spec/support/hand_model.rb):
+  # GET, REMOVE and LIFT fail when both hands are full. A stop partway through
+  # comes while the trainer box is in the hand the LOWER freed, so
+  # before_dying (put_back_after_stop) must put the box away before the LIFT
+  # can work.
+  describe 'a stop partway through ;locksmithing once' do
+    include HandModel
+
+    before do
+      model_hands(left: 'target shield', right: 'broadsword')
+      allow(locksmith).to receive(:get_settings)
+        .and_return(OpenStruct.new(training_box_list: [trainer]))
+      locksmith.instance_variable_set(:@box_list, [trainer])
+      locksmith.instance_variable_set(:@consumable_container, 'backpack')
+      locksmith.instance_variable_set(:@worn_lockbox, false)
+      locksmith.instance_variable_set(:@pick_once, true)
+      allow(DRC).to receive(:retreat).and_return(false)
+      # pick_once's own last step; the stops below come before it.
+      allow(locksmith).to receive(:exit).and_raise('pick_once ran to the end')
+    end
+
+    def kill_mid_pick
+      reached = Queue.new
+      allow(DRC).to receive(:bput).with("pick my #{trainer}", any_args) do
+        reached << true
+        sleep
+      end
+      worker = Thread.new { locksmith.pick_once }
+      reached.pop
+      worker.kill
+      worker.join
+    end
+
+    it 'puts the box away, then lifts the item, after a kill mid-pick' do
+      kill_mid_pick
+      expect(hands).to eq([trainer, 'broadsword'])
+
+      locksmith.put_back_after_stop
+
+      expect(DRCI).to have_received(:put_away_item?).with(trainer, 'backpack')
+      expect(hands).to eq(['target shield', 'broadsword'])
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'wears a worn daily trainer again before lifting the item' do
+      locksmith.instance_variable_set(:@worn_lockbox, true)
+      kill_mid_pick
+      expect(DRCI).to have_received(:remove_item?).with("first #{trainer}")
+
+      locksmith.put_back_after_stop
+
+      expect(DRCI).to have_received(:wear_item?).with(trainer)
+      expect(hands).to eq(['target shield', 'broadsword'])
+    end
+
+    it 'puts the box away, then lifts the item, after the no-lockpicks exit' do
+      allow(DRC).to receive(:bput).with("pick my #{trainer}", any_args)
+                                  .and_return('You need some type of tool to pick')
+      allow(locksmith).to receive(:exit).and_call_original
+
+      expect { locksmith.pick_once }.to raise_error(SystemExit)
+      expect(hands).to eq([trainer, 'broadsword'])
+      locksmith.put_back_after_stop
+
+      expect(hands).to eq(['target shield', 'broadsword'])
+    end
+
+    it 'says the item is still on the ground when the box cannot be put away' do
+      kill_mid_pick
+      allow(DRCI).to receive(:put_away_item?).and_return(false)
+
+      locksmith.put_back_after_stop
+
+      expect(hands).to eq([trainer, 'broadsword'])
+      expect(DRC).to have_received(:message).with(/could not lift your target shield, it is still on the ground/)
+    end
+
+    it 'reports nothing when a kill came before the LOWER landed' do
+      reached = Queue.new
+      allow(DRCI).to receive(:lower_item?) do
+        reached << true
+        sleep
+      end
+      worker = Thread.new { locksmith.pick_once }
+      reached.pop
+      worker.kill
+      worker.join
+
+      locksmith.put_back_after_stop
+
+      expect(hands).to eq(['target shield', 'broadsword'])
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'puts away nothing a finished pick already put away' do
+      allow(DRC).to receive(:bput).with("pick my #{trainer}", any_args).and_return('With a faint *CLICK* it opens.')
+
+      expect { locksmith.pick_once }.to raise_error('pick_once ran to the end')
+      locksmith.put_back_after_stop
+
+      expect(DRCI).to have_received(:put_away_item?).once
+      expect(DRCI).to have_received(:lift?).once
+      expect(hands).to eq(['target shield', 'broadsword'])
+    end
+  end
+
+  describe '#initialize' do
+    it 'registers before_dying to put back what a stop left' do
+      hooks = []
+      allow(locksmith).to receive(:before_dying) { |&hook| hooks << hook }
+      allow(locksmith).to receive(:put_back_after_stop)
+      allow(locksmith).to receive(:get_settings).and_return(OpenStruct.new(burgle_settings: {}))
+      allow(EquipmentManager).to receive(:new).and_return(double('equipment manager'))
+
+      locksmith.send(:initialize)
+      hooks.each(&:call)
+
+      expect(locksmith).to have_received(:put_back_after_stop)
     end
   end
 end

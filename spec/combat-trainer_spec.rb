@@ -237,7 +237,10 @@ describe 'AttackProcess#attack_thrown with blades' do
 end
 
 describe 'TrainerProcess#execute with Herbs' do
-  before(:all) { load_lic_class('combat-trainer.lic', 'TrainerProcess') }
+  before(:all) do
+    load_lic_class('combat-trainer.lic', 'TrainerProcess')
+    load_lic_module('combat-trainer.lic', 'CTChildScript')
+  end
 
   let(:trainer_process) { TrainerProcess.allocate }
   let(:game_state) do
@@ -258,7 +261,7 @@ describe 'TrainerProcess#execute with Herbs' do
       trainer_process.instance_variable_set(:@combat_trainer_use_remedies, false)
       trainer_process.instance_variable_set(:@combat_trainer_herbs_allowhands, true)
 
-      expect(DRC).to receive(:wait_for_script_to_complete).with('heal-remedy', ['quick'])
+      expect(Script).to receive(:start_child).with('heal-remedy', 'quick')
       trainer_process.execute(game_state)
     end
 
@@ -267,7 +270,7 @@ describe 'TrainerProcess#execute with Herbs' do
       trainer_process.instance_variable_set(:@combat_trainer_herbs_allowhands, false)
       allow(game_state).to receive(:npcs).and_return(['rock troll'])
 
-      expect(DRC).to receive(:wait_for_script_to_complete).with('heal-remedy', %w[quick nohands])
+      expect(Script).to receive(:start_child).with('heal-remedy', 'quick nohands')
       trainer_process.execute(game_state)
     end
   end
@@ -277,7 +280,7 @@ describe 'TrainerProcess#execute with Herbs' do
       trainer_process.instance_variable_set(:@combat_trainer_use_remedies, true)
       trainer_process.instance_variable_set(:@combat_trainer_herbs_allowhands, true)
 
-      expect(DRC).to receive(:wait_for_script_to_complete).with('heal-remedy', ['quick', 'override'])
+      expect(Script).to receive(:start_child).with('heal-remedy', 'quick override')
       trainer_process.execute(game_state)
     end
 
@@ -286,7 +289,7 @@ describe 'TrainerProcess#execute with Herbs' do
       trainer_process.instance_variable_set(:@combat_trainer_herbs_allowhands, false)
       allow(game_state).to receive(:npcs).and_return(['rock troll'])
 
-      expect(DRC).to receive(:wait_for_script_to_complete).with('heal-remedy', ['quick', 'override', 'nohands'])
+      expect(Script).to receive(:start_child).with('heal-remedy', 'quick override nohands')
       trainer_process.execute(game_state)
     end
   end
