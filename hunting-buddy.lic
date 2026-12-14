@@ -130,11 +130,13 @@ class HuntingBuddy
   #   combat-trainer's safety stops pass :ct_vanish, :ct_stunned,
   #   :ct_concentration or :bleeding. Both bleed stops end every remaining
   #   hunt, and the same profile key (stop_hunting_if_bleeding) turns on
-  #   both, but they wind down differently: a combat-trainer :bleeding stop
-  #   comes in through #stop_hunting, so #main ends hunting by the stop path
-  #   (#end_all_hunting_if_stopped, checked first) without #stop_for_bleeding's
-  #   retreat or its tendme stop, even when hunting-buddy's own bleed check
-  #   also set stopped_for_bleeding. A later
+  #   both. Both wind down the same way: a combat-trainer :bleeding stop
+  #   comes in through #stop_hunting, and when another hunt follows, #main's
+  #   stop path (#end_all_hunting_if_stopped) takes #stop_for_bleeding for
+  #   it, with its retreat and tendme stop, as for hunting-buddy's own bleed
+  #   check; when the bleed ended the last hunt,
+  #   #finish_bleed_stop_after_last_hunt says so and stops tendme before the
+  #   walk to the safe room (the hunt has already retreated). A later
   #   stop_hunting does not change that cause; hunting-buddy's own stops
   #   (too injured, combat-trainer stuck or refused) still name themselves.
   attr_accessor :hunt_stop_reason
@@ -383,7 +385,9 @@ class HuntingBuddy
   # then run the during scripts around the hunt and the after scripts.
   # Checks the bundling rope and restocks first, unless stop_hunting was
   # called while #initialize ran (the first hunt then stops all hunting at
-  # once), and ends in safe_room wearing the combat gear set.
+  # once), and ends in safe_room wearing the combat gear set. A bleed stop
+  # that ended the last hunt still stops tendme before that walk
+  # (#finish_bleed_stop_after_last_hunt).
   #
   # A stop_hunting that lands while a hunt is being set up is honoured at
   # the next step. A stop during the bundling rope trip skips the
@@ -547,6 +551,7 @@ class HuntingBuddy
       execute_actions(plan.after_actions)
     end
 
+    finish_bleed_stop_after_last_hunt
     DRC.message("***STATUS*** Returning to safe room: #{@settings.safe_room}")
     walking { DRCT.walk_to(@settings.safe_room) }
     worngear = @settings.combat_trainer_gear_set || "standard"
@@ -556,7 +561,12 @@ class HuntingBuddy
   # Ends all hunting, at whichever step of #main it is called, if
   # stop_hunting has been called: says why ("Stopping all hunting because
   # ..."), stops the hunt's during scripts and runs its after scripts
-  # (#skip_hunt). #main breaks out of its hunt loop when it returns true.
+  # (#skip_hunt). A bleed stop (cause :bleeding, combat-trainer's bleed
+  # stop, or stopped_for_bleeding set by hunting-buddy's own bleed check or
+  # the room search) winds down by #stop_for_bleeding instead, so it
+  # retreats and stops tendme too; a bleed stop that ended the last
+  # hunt never reaches here, and #finish_bleed_stop_after_last_hunt winds it
+  # down instead. #main breaks out of its hunt loop when it returns true.
   #
   # @param plan [HuntPlan] the hunt being set up
   # @return [Boolean] true when it ended all hunting; false (and nothing
@@ -564,7 +574,11 @@ class HuntingBuddy
   def end_all_hunting_if_stopped(plan)
     return false unless @stop_hunting
 
-    skip_hunt("***STATUS*** Stopping all hunting because #{stop_all_hunting_why}", plan.during_actions, plan.after_actions)
+    if @stopped_for_bleeding || @stop_hunting_cause == :bleeding
+      stop_for_bleeding(plan.during_actions, plan.after_actions)
+    else
+      skip_hunt("***STATUS*** Stopping all hunting because #{stop_all_hunting_why}", plan.during_actions, plan.after_actions)
+    end
     true
   end
 
@@ -664,18 +678,45 @@ class HuntingBuddy
   end
 
   # Stops all hunting because you are bleeding: retreats, stops tendme and
-  # the hunt's during scripts, and runs its after scripts.
+  # the hunt's during scripts, and runs its after scripts. Marks the bleed
+  # stop wound down, so #finish_bleed_stop_after_last_hunt does not repeat
+  # it. While a safety Vanish has left you unseen (#hidden_after_vanish?) it
+  # does not retreat and says so, as the after-hunt retreat in #hunt does.
   #
   # @param during_actions [Array<String>, nil] the hunt's during scripts
   # @param after_actions [Array<String>, nil] the hunt's after scripts
   # @return [void]
   def stop_for_bleeding(during_actions, after_actions)
+    @bleed_stop_wound_down = true
     DRC.message("***STATUS*** Stopping all hunting because bleeding")
-    DRC.retreat
+    if hidden_after_vanish?
+      DRC.message('Not retreating: still unseen after a Vanish.')
+    else
+      DRC.retreat
+    end
     stop_script('tendme') if Script.running?('tendme')
     stop_actions(during_actions)
     execute_actions(after_actions)
   end
+
+  # Winds down a bleed stop that ended the last hunt: #main checks
+  # for a bleed stop only at the top of the next hunt, so when no hunt
+  # follows, its hunt loop just ends. Says so and stops tendme, as
+  # #stop_for_bleeding does; the hunt itself has already retreated, stopped
+  # its during scripts and run its after scripts. Does nothing when no
+  # bleed stop (stopped_for_bleeding, or a stop with cause :bleeding) is
+  # pending, or when #stop_for_bleeding already ran for it.
+  #
+  # @return [void]
+  def finish_bleed_stop_after_last_hunt
+    return if @bleed_stop_wound_down
+    return unless @stopped_for_bleeding || (@stop_hunting && @stop_hunting_cause == :bleeding)
+
+    @bleed_stop_wound_down = true
+    DRC.message("***STATUS*** Stopping all hunting because bleeding")
+    stop_script('tendme') if Script.running?('tendme')
+  end
+  private :finish_bleed_stop_after_last_hunt
 
   # Splits an action into the script name and its arguments.
   #
