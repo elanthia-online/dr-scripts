@@ -508,6 +508,16 @@ class LootProcess
   BUNDLE_WEAR_HINT = 'WEAR BUNDLE to collect them again; if the shoulder is taken, TOGGLE BUNDLE ' \
                      'chooses another place to wear it.'
 
+  # How many times {#adjust_tied_bundle} sends "adjust my bundle" before it
+  # gives up. Every adjust reply seen in the logs was the success line, so the
+  # cap only ends a timeout or an unknown reply, which used to resend the
+  # command forever inside the loot step. A try that gets no recognised reply
+  # waits out DRC.bput's 15 s timeout, so a give-up costs about 45 s.
+  ADJUST_BUNDLE_ATTEMPTS = 3
+
+  # The game's line once a tied bundle has been adjusted to take more skins.
+  ADJUST_BUNDLE_DONE = /You adjust your .* bundle so that you can more easily/
+
   # Replies to "stow <item>" and "stow other <item>".
   STOW_LOOT_REPLIES = [
     '^You pick up', '^You put', '^You open', '^You get', '^You need a free hand',
@@ -752,26 +762,7 @@ class LootProcess
     # catch that game state thinks you need a bundle, but you've successfully skinned something this means that likely you have a marked bundle already made
     if game_state.need_bundle && Flags['ct-successful-skin']
       if @tie_bundle
-        lowered_item = nil
-        if DRC.right_hand && DRC.left_hand
-          lowered_item = DRC.left_hand
-          DRCI.lower_item?(lowered_item)
-        end
-        DRC.bput('tie my bundle', 'TIE the bundle again', 'But this bundle has already been tied off')
-        if DRC.bput('tie my bundle', 'you tie the bundle', 'But this bundle has already been tied off', 'You don\'t seem to be able to do that right now') =~ /you tie the bundle|already been tied off/
-          until /You adjust your .* bundle so that you can more easily/ =~ DRC.bput('adjust my bundle', /^You adjust your .*/, /You'll need a free hand for that/)
-            if DRC.right_hand && DRC.left_hand
-              DRCI.lower_item?(DRC.left_hand)
-              until /You adjust your .* bundle so that you can more easily/ =~ DRC.bput('adjust my bundle', /^You adjust your .*/)
-              end
-              fput 'lift'
-              fput 'bundle'
-              break
-            end
-          end
-          game_state.need_bundle = false
-        end
-        DRCI.get_item?(lowered_item) if lowered_item
+        tie_and_adjust_bundle(game_state)
       else
         game_state.need_bundle = false
       end
@@ -1456,26 +1447,7 @@ class LootProcess
         game_state.need_bundle = false
       when /lumpy/
         if @tie_bundle
-          lowered_item = nil
-          if DRC.right_hand && DRC.left_hand
-            lowered_item = DRC.left_hand
-            DRCI.lower_item?(lowered_item)
-          end
-          DRC.bput('tie my bundle', 'TIE the bundle again', 'But this bundle has already been tied off')
-          if DRC.bput('tie my bundle', 'you tie the bundle', 'But this bundle has already been tied off', 'You don\'t seem to be able to do that right now') =~ /you tie the bundle|already been tied off/
-            until /You adjust your .* bundle so that you can more easily/ =~ DRC.bput('adjust my bundle', /^You adjust your .*/, /You'll need a free hand for that/)
-              if DRC.right_hand && DRC.left_hand
-                DRCI.lower_item?(DRC.left_hand)
-                until /You adjust your .* bundle so that you can more easily/ =~ DRC.bput('adjust my bundle', /^You adjust your .*/)
-                end
-                fput 'lift'
-                fput 'bundle'
-                break
-              end
-            end
-            game_state.need_bundle = false
-          end
-          DRCI.get_item?(lowered_item) if lowered_item
+          tie_and_adjust_bundle(game_state)
         else
           game_state.need_bundle = false
         end
@@ -1540,6 +1512,76 @@ class LootProcess
     end
     DRCI.dispose_trash(DRC.left_hand) if snap.first != DRC.left_hand && !@equipment_manager.is_listed_item?(DRC.left_hand)
     DRCI.dispose_trash(DRC.right_hand) if snap.last != DRC.right_hand && !@equipment_manager.is_listed_item?(DRC.right_hand)
+  end
+
+  # Ties off the worn lumpy bundle and adjusts it to take more skins (the
+  # tie_bundle setting). Shared by {#execute}, after a skin succeeded while a
+  # bundle was still wanted, and {#check_skinning}, on a lumpy bundle.
+  #
+  # With both hands full the left-hand item is lowered for the tie and picked
+  # back up afterwards. Once the game ties the bundle (or says it is already
+  # tied), the bundle is adjusted by {#adjust_tied_bundle} and the bundle is
+  # no longer needed, even when the adjust gave up: the tie is what seals it.
+  # When the tie fails ("You don't seem to be able to do that right now") the
+  # bundle is still needed and the next pass tries again.
+  #
+  # @api private
+  # @param game_state [GameState] cleared of need_bundle once the bundle is tied
+  # @return [void]
+  # @note Sends game commands and waits for roundtime between them.
+  def tie_and_adjust_bundle(game_state)
+    lowered_item = nil
+    if DRC.right_hand && DRC.left_hand
+      lowered_item = DRC.left_hand
+      DRCI.lower_item?(lowered_item)
+    end
+    DRC.bput('tie my bundle', 'TIE the bundle again', 'But this bundle has already been tied off')
+    if DRC.bput('tie my bundle', 'you tie the bundle', 'But this bundle has already been tied off', 'You don\'t seem to be able to do that right now') =~ /you tie the bundle|already been tied off/
+      adjust_tied_bundle
+      game_state.need_bundle = false
+    end
+    DRCI.get_item?(lowered_item) if lowered_item
+  end
+
+  # Sends "adjust my bundle" until the game adjusts the tied bundle, at most
+  # {ADJUST_BUNDLE_ATTEMPTS} times. After any try that did not adjust (the
+  # free-hand line, another "You adjust your" line or a timeout), with both
+  # hands full, the left-hand item is lowered once, and the adjust is retried
+  # if tries remain; afterwards LIFT picks it back up and BUNDLE is sent,
+  # whether or not the adjust landed. After the last try a single message
+  # quotes the last reply when it was the free-hand line or another "You
+  # adjust your" line. Otherwise DRC.bput gave '', which means it timed out
+  # (15 s per try, so a give-up costs about 45 s); any lines it could not
+  # match are printed in DRC's no-match dump, which the message points at.
+  #
+  # @api private
+  # @return [void]
+  # @note Sends game commands; called by {#tie_and_adjust_bundle} once the
+  #   bundle is tied.
+  def adjust_tied_bundle
+    hand_lowered = false
+    reply = nil
+    ADJUST_BUNDLE_ATTEMPTS.times do
+      reply = DRC.bput('adjust my bundle', /^You adjust your .*/, /You'll need a free hand for that/)
+      break if ADJUST_BUNDLE_DONE.match?(reply)
+      next if hand_lowered || !(DRC.right_hand && DRC.left_hand)
+
+      DRCI.lower_item?(DRC.left_hand)
+      hand_lowered = true
+    end
+    if hand_lowered
+      fput 'lift'
+      fput 'bundle'
+    end
+    return if ADJUST_BUNDLE_DONE.match?(reply)
+
+    last = if reply.to_s.empty?
+             'no recognised reply: it timed out or the game said something unknown; see the DRC no-match lines above'
+           else
+             "last reply: #{reply.inspect}"
+           end
+    DRC.message("*** combat-trainer: 'adjust my bundle' did not adjust the bundle after #{ADJUST_BUNDLE_ATTEMPTS} tries " \
+                "(#{last}); carrying on with it as tied.")
   end
 
   # Bundles the skin in hand with the bundling rope and wears the bundle, so
