@@ -776,6 +776,227 @@ RSpec.describe GameState do
     end
   end
 
+  describe '#use_charged_maneuver out-of-range retry cap' do
+    # The real AttackProcess matchers, so 'ct-attack-out-of-range' is set the way the game
+    # stream sets it.
+    before(:each) do
+      AttackProcess.new(OpenStruct.new)
+      DRStats.guild = 'Paladin'
+      $left_hand = nil
+    end
+
+    # A shield-rush user training Small Edged with cleave, facing one goblin, and every
+    # maneuver ready. Wielding and stowing the shield are stubbed; the engage -> rush ->
+    # use_charged_maneuver path is the real one.
+    def maneuver_state
+      gs = GameState.allocate
+      {
+        charged_maneuvers: { 'Shield Usage' => 'rush', 'Small Edged' => 'cleave' },
+        cooldown_timers: {}, rush_shield: 'target shield', rush_to_engage: true, rush_retreat_skip: false,
+        retreating: false, loaded: false, innocence_mode: false, is_empath: false, cached_npcs: ['goblin'],
+        equipment_manager: double('EquipmentManager', stow_weapon: nil)
+      }.each { |name, value| gs.instance_variable_set(:"@#{name}", value) }
+      allow(gs).to receive(:wield_specific_weapon)
+      allow(gs).to receive(:waitrt?)
+      allow(DRC).to receive(:retreat)
+      gs
+    end
+
+    # Runs every game line through the Flags matchers, as the game stream does.
+    def deliver(line)
+      Flags.matchers.each do |key, regexes|
+        regexes.each do |regex|
+          if (match = line.match(regex))
+            Flags[key] = match
+            break
+          end
+        end
+      end
+    end
+
+    # DRC.bput the way lich-5 runs it: the reply line for each command (a String, or a
+    # list taken one per send) passes the Flags matchers, and bput returns the first
+    # pattern match, or '' when none matches. Returns the commands sent, in order; more
+    # than 40 means the retries are unbounded.
+    def game_replies(replies)
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *matches|
+        sent << command
+        raise "runaway: #{sent.size} commands sent" if sent.size > 40
+
+        reply = replies.fetch(command)
+        line = reply.is_a?(Array) ? reply.shift : reply
+        raise "no reply left for send #{sent.size} (#{command})" unless line
+
+        deliver(line)
+        regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
+        hit = regexes.lazy.map { |re| line.match(re) }.find(&:itself)
+        hit ? hit[0] : ''
+      end
+      sent
+    end
+
+    let(:out_of_range) { "You aren't close enough to attack." }
+    let(:advancing) { 'You begin to advance on a goblin.' }
+    # Stand-in success replies: maneuver success lines the method lists.
+    let(:rush_lands) { 'You lower your shoulders and rush at the goblin.' }
+    let(:cleave_lands) { 'You step to the side and cleave at the goblin.' }
+
+    it 'sends at most 3 rushes when every rush is out of range' do
+      gs = maneuver_state
+      sent = game_replies('maneuver rush' => out_of_range, 'engage' => advancing)
+
+      result = gs.use_charged_maneuver('rush')
+
+      expect(result).to be false
+      expect(sent.count('maneuver rush')).to eq(3)
+      expect(displayed_messages).to be_empty
+    end
+
+    it 'gives up silently outside debug mode, as base did, for an ordinary maneuver' do
+      gs = maneuver_state
+      game_replies('maneuver cleave' => ['You must rest a bit longer before attempting that maneuver again.'] * 3)
+
+      3.times { gs.use_charged_maneuver('cleave', 3) }
+
+      expect(displayed_messages).to be_empty
+    end
+
+    it 'says it gave up, once per maneuver, only in debug mode' do
+      $debug_mode_ct = true
+      gs = maneuver_state
+      game_replies('maneuver rush' => out_of_range, 'engage' => advancing)
+
+      gs.use_charged_maneuver('rush')
+
+      expect(displayed_messages).to include('maneuver rush: giving up after 3 attempts')
+      expect(displayed_messages.count('maneuver rush: giving up after 3 attempts')).to eq(1)
+    ensure
+      $debug_mode_ct = false
+    end
+
+    it 'sends at most 3 rushes and 3 cleaves when a cleave and every rush after it are out of range' do
+      gs = maneuver_state
+      sent = game_replies('maneuver cleave' => out_of_range, 'maneuver rush' => out_of_range, 'engage' => advancing)
+
+      result = gs.use_charged_maneuver('cleave')
+
+      expect(result).to be false
+      expect(sent.count('maneuver rush')).to eq(3)
+      expect(sent.count('maneuver cleave')).to eq(3)
+      expect(displayed_messages).to be_empty
+    end
+
+    it 'retries the cleave once a rush has closed the distance' do
+      gs = maneuver_state
+      sent = game_replies('maneuver cleave' => [out_of_range, cleave_lands], 'maneuver rush' => rush_lands)
+
+      result = gs.use_charged_maneuver('cleave')
+
+      expect(result).to be true
+      expect(sent).to eq(['maneuver cleave', 'maneuver rush', 'maneuver cleave'])
+    end
+
+    it 'stops when the rush that engage sent lands, instead of rushing again on cooldown' do
+      gs = maneuver_state
+      sent = game_replies(
+        'maneuver rush' => [out_of_range, rush_lands, 'You must rest a bit longer before attempting that maneuver again.'],
+        'engage'        => advancing
+      )
+
+      result = gs.use_charged_maneuver('rush')
+
+      expect(result).to be true
+      expect(sent).to eq(['maneuver rush', 'maneuver rush'])
+      expect(gs.instance_variable_get(:@cooldown_timers)['rush']).to be_within(2).of(Time.now + 90)
+    end
+
+    it 'keeps retrying when the rush that engage sent is told to rest longer, and returns false' do
+      gs = maneuver_state
+      # Ready 5 seconds ago: the +15 from "rest a bit longer" moves it into the future
+      # without any rush landing.
+      gs.instance_variable_get(:@cooldown_timers)['rush'] = Time.now - 5
+      rest_longer = 'You must rest a bit longer before attempting that maneuver again.'
+      sent = game_replies('maneuver rush' => [out_of_range, rest_longer, rest_longer], 'engage' => advancing)
+
+      result = gs.use_charged_maneuver('rush')
+
+      expect(result).to be false
+      expect(sent).to eq(['maneuver rush', 'maneuver rush', 'engage', 'maneuver rush'])
+    end
+
+    it 'stops when the rush that engage sent is deferred by rush_retreat_skip, and returns true' do
+      gs = maneuver_state
+      gs.instance_variable_set(:@rush_retreat_skip, true)
+      sent = game_replies('maneuver rush' => [out_of_range, 'You are already engaged to a goblin.'], 'engage' => advancing)
+
+      result = gs.use_charged_maneuver('rush')
+
+      expect(result).to be true
+      expect(sent).to eq(['maneuver rush', 'maneuver rush'])
+      expect(gs.instance_variable_get(:@cooldown_timers)['rush']).to be_within(2).of(Time.now + 10)
+    end
+
+    it 'counts a capitalised maneuver name against the same cap' do
+      gs = maneuver_state
+      gs.instance_variable_get(:@charged_maneuvers)['Shield Usage'] = 'Rush'
+      sent = game_replies('maneuver Rush' => out_of_range, 'engage' => advancing)
+
+      result = gs.use_charged_maneuver('Rush')
+
+      expect(result).to be false
+      expect(sent.count('maneuver Rush')).to eq(3)
+    end
+
+    it 'gives the next call its own 3 attempts after one used them all' do
+      gs = maneuver_state
+      game_replies('maneuver rush' => out_of_range, 'engage' => advancing)
+      gs.use_charged_maneuver('rush')
+      sent = game_replies('maneuver rush' => rush_lands)
+
+      result = gs.use_charged_maneuver('rush')
+
+      expect(result).to be true
+      expect(sent).to eq(['maneuver rush'])
+    end
+
+    it 'does not let a rush that landed in one call stop the next call\'s out-of-range retry' do
+      gs = maneuver_state
+      game_replies('maneuver rush' => [out_of_range, rush_lands], 'engage' => advancing)
+      gs.use_charged_maneuver('rush')
+      # Still on cooldown from that landing, so engage does not rush this time.
+      sent = game_replies('maneuver rush' => out_of_range, 'engage' => advancing)
+
+      result = gs.use_charged_maneuver('rush')
+
+      expect(result).to be false
+      expect(sent.count('maneuver rush')).to eq(3)
+    end
+
+    it 'gives the next call its own 3 attempts after a call raised part way' do
+      gs = maneuver_state
+      allow(DRC).to receive(:bput).and_raise(RuntimeError, 'connection lost')
+      expect { gs.use_charged_maneuver('rush') }.to raise_error(RuntimeError, 'connection lost')
+      sent = game_replies('maneuver rush' => out_of_range, 'engage' => advancing)
+
+      result = gs.use_charged_maneuver('rush')
+
+      expect(result).to be false
+      expect(sent.count('maneuver rush')).to eq(3)
+    end
+
+    it 'counts the attempts the caller passes as already used' do
+      gs = maneuver_state
+      gs.instance_variable_get(:@cooldown_timers)['rush'] = Time.now + 60
+      sent = game_replies('maneuver cleave' => out_of_range, 'engage' => advancing)
+
+      result = gs.use_charged_maneuver('cleave', 2)
+
+      expect(result).to be false
+      expect(sent).to eq(['maneuver cleave', 'engage'])
+    end
+  end
+
   describe '#stomp' do
     def build_stomp_state(guild: 'Barbarian', circle: 100, stomp_to_engage: true)
       DRStats.guild = guild

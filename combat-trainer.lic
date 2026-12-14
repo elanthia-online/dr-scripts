@@ -5877,6 +5877,12 @@ class GameState
   # weapon, no target, no holes, timeout) would be the same for any combo, so it stops
   # there, as it did before these outcomes were told apart.
   ANALYZE_TRY_NEXT_COMBO = %i[unavailable cannot_repeat].freeze
+  # How many times one #use_charged_maneuver call may send each maneuver, its own retries
+  # (out of range, or a rush that met "already engaged") included. The out-of-range retry
+  # engages first, and #engage may start a shield rush through #use_charged_maneuver, so
+  # the count is kept per maneuver for the whole call, nested rushes included: a rush
+  # that keeps drawing "You aren't close enough to attack" stops at this many.
+  CHARGED_MANEUVER_ATTEMPTS = 3
 
   attr_accessor :action_count, :aim_queue, :analyze_combo_array, :blessed_room, :cast_timer,
                 :casting, :casting_cfb, :casting_cfw, :casting_nr, :casting_consume, :casting_cyclic, :casting_moonblade,
@@ -6911,9 +6917,49 @@ class GameState
     maneuver
   end
 
+  # Sends MANEUVER <maneuver> and records its cooldown when it lands.
+  #
+  # Out of range (the ct-attack-out-of-range flag) engages and tries again; a shield rush
+  # told the creature is already engaged retreats and tries again, or with
+  # rush_retreat_skip waits 10 seconds instead. Each maneuver is sent at most
+  # CHARGED_MANEUVER_ATTEMPTS times per outermost call, counting the shield rushes that
+  # #engage starts from inside the out-of-range retry (and their own retries), so the
+  # engage -> #rush -> #use_charged_maneuver loop cannot start the count again at zero.
+  # The count is cleared when the outermost call returns or raises. Using up the attempts
+  # is echoed once per outermost call, and only when $debug_mode_ct is on (it gives up
+  # silently otherwise, as it always did). When the rush
+  # #engage sends is this maneuver and returns true (landed, or deferred by
+  # rush_retreat_skip), the out-of-range retry stops there and returns true; when that
+  # rush fails (for example "rest a bit longer"), the retry goes on.
+  #
+  # @param maneuver [String, nil] the maneuver name ('rush', 'cleave', ...); nil sends
+  #   nothing
+  # @param attempts [Integer] sends of +maneuver+ already made (the retries pass it up by
+  #   one); counted against CHARGED_MANEUVER_ATTEMPTS
+  # @return [Boolean] true when the maneuver landed, or when a rush met "already engaged"
+  #   with rush_retreat_skip on (retried in 10 seconds), on this send or on the nested
+  #   rush #engage sent for the out-of-range retry; false when the game refused it (for
+  #   example "rest a bit longer") or it used up its attempts; nil when the reply matched
+  #   nothing (a bput timeout)
+  # @note Sends game commands (maneuver, engage, retreat), wields and stows the rush
+  #   shield, and waits for roundtime.
   def use_charged_maneuver(maneuver, attempts = 0)
     return false unless maneuver
-    return false if attempts >= 3 # bound the out-of-range / retreat-retry recursion below
+
+    outermost_call = @charged_maneuver_sends.nil?
+    @charged_maneuver_sends ||= Hash.new(0)
+    @charged_maneuver_settled ||= {}
+    sends = [@charged_maneuver_sends[maneuver.downcase], attempts].max
+    if sends >= CHARGED_MANEUVER_ATTEMPTS
+      # Reported once per outermost call, and only in debug mode: ordinary maneuvers
+      # hit this cap every day and base combat-trainer gave up silently. Bumping the
+      # count past the cap marks it reported.
+      if sends == CHARGED_MANEUVER_ATTEMPTS
+        echo("maneuver #{maneuver}: giving up after #{sends} attempts") if $debug_mode_ct
+        @charged_maneuver_sends[maneuver.downcase] = sends + 1
+      end
+      return false
+    end
 
     Flags.reset('ct-powershot-ammo')
     Flags.reset('ct-maneuver-cooldown-reduced')
@@ -6968,6 +7014,7 @@ class GameState
 
     wield_specific_weapon(@rush_shield, 'Shield Usage', false) if is_shield_rush
 
+    @charged_maneuver_sends[maneuver.downcase] = sends + 1
     attempt = DRC.bput("maneuver #{maneuver}", *maneuver_success_messages, *maneuver_failure_messages, *maneuver_retreat_retry_messages)
 
     waitrt?
@@ -6976,6 +7023,12 @@ class GameState
 
     if Flags['ct-attack-out-of-range']
       engage
+      # The rush engage sends can be this maneuver. Once that rush has returned true
+      # (landed, or deferred by rush_retreat_skip), sending it again only draws "rest a
+      # bit longer" or undoes the deferral. Read from what the nested call recorded, not
+      # from the cooldown: "rest a bit longer" also moves the cooldown, and lands nothing.
+      return true if @charged_maneuver_settled[maneuver.downcase]
+
       return use_charged_maneuver(maneuver, attempts + 1)
     end
 
@@ -6995,6 +7048,7 @@ class GameState
           # Skip retreat and delay the next rush attempt
           @cooldown_timers[maneuver.downcase] = Time.now + 10
           echo "Rush failed due to engagement. Skipping retreat and retrying in 10 seconds."
+          @charged_maneuver_settled[maneuver.downcase] = true
           return true
         else
           DRC.retreat
@@ -7022,7 +7076,13 @@ class GameState
       # training ability process toggles it back for training
       @use_charged_maneuvers = false
 
+      @charged_maneuver_settled[maneuver.downcase] = true
       return true
+    end
+  ensure
+    if outermost_call
+      @charged_maneuver_sends = nil
+      @charged_maneuver_settled = nil
     end
   end
 
