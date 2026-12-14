@@ -98,9 +98,34 @@ class HuntingBuddy
   attr_accessor :stopped_for_bleeding
   # @return [Symbol, nil] why the last hunt ended: :bleeding, :boxes_full,
   #   :no_moons, :high_skills, :low_skills, :manual_stop, :too_injured,
-  #   :duration, :burgle_time, :familiar_drag or :encumbrance; nil when a
-  #   plugin's hunt_tick returned :break
+  #   :duration, :burgle_time, :familiar_drag, :encumbrance or
+  #   :combat_trainer_stopped (the combat-trainer script died mid-hunt or
+  #   never started; every remaining hunt ends too); nil when a plugin's
+  #   hunt_tick returned :break
   attr_accessor :hunt_stop_reason
+
+  # Seconds the end of a hunt waits for combat-trainer to exit after telling
+  # it to stop, before stopping its script. Above combat-trainer's own 120 s
+  # cap on its last kill plus its cleanup; measured stops (1,204 of them, in
+  # December 2026 logs) took 26 s at most, p99 15 s. Counted in hunting-buddy's
+  # own one-second pauses, so time spent paused (an operator or another script
+  # pausing every script) does not count.
+  COMBAT_TRAINER_STOP_TIMEOUT = 180
+
+  # Seconds the end of a hunt waits for the combat-trainer script to exit
+  # after stopping it (Lich runs its before_dying cleanup on another thread
+  # and keeps it listed as running until that ends), so the retreat does not
+  # send game commands alongside that cleanup. Counted the same way as
+  # COMBAT_TRAINER_STOP_TIMEOUT.
+  COMBAT_TRAINER_KILL_TIMEOUT = 10
+
+  # Hunt-loop ticks in a row (one second apart) the combat-trainer script must
+  # be missing before the hunt calls it dead. Two, so a restart that kills
+  # combat-trainer and starts it again at once (a fleet manager's restart, which
+  # restarts it with the same args) never ends the hunt: the gap between the
+  # old copy leaving Lich's list and the new one joining it is a fraction of a
+  # second, too short to span two ticks.
+  COMBAT_TRAINER_MISSING_TICKS = 2
 
   # One hunting_info entry with its key aliases and defaults resolved. The
   # field names (and order) are what hunting-buddy prints in debug mode.
@@ -290,7 +315,8 @@ class HuntingBuddy
       end
 
       if @stop_hunting
-        skip_hunt("***STATUS*** Stopping all hunting because manual intervention", plan.during_actions, plan.after_actions)
+        why = @stop_hunting_cause == :combat_trainer_stopped ? 'combat-trainer is not running' : 'manual intervention'
+        skip_hunt("***STATUS*** Stopping all hunting because #{why}", plan.during_actions, plan.after_actions)
         break
       end
 
@@ -895,12 +921,27 @@ class HuntingBuddy
   # ------------------------------------------------------------
 
   # Runs one hunt: starts combat-trainer and checks once a second for a
-  # reason to stop (bleeding, boxes, moons, skills, time, burgle cooldown,
-  # familiar drag, encumbrance, manual stop or a plugin's :break), then stops
-  # combat-trainer and retreats, unless a safety Vanish left you unseen
-  # (#hidden_after_vanish?). If your health drops below health_threshold
-  # it sends AVOID ALL and EXIT, logging you out. Sets hunt_stop_reason and fires before_hunt,
+  # reason to stop (bleeding, combat-trainer no longer running, boxes, moons,
+  # skills, time, burgle cooldown, familiar drag, encumbrance, manual stop or
+  # a plugin's :break), then stops combat-trainer (#stop_combat_trainer) and
+  # retreats, unless a safety Vanish left you unseen (#hidden_after_vanish?).
+  # If your health drops below health_threshold it sends AVOID ALL and EXIT,
+  # logging you out. Sets hunt_stop_reason and fires before_hunt,
   # hunt_tick, hunt_status and after_hunt.
+  #
+  # When the combat-trainer script is not running (it died mid-hunt, or
+  # exited before it was ready) on COMBAT_TRAINER_MISSING_TICKS ticks in a
+  # row, the hunt ends with :combat_trainer_stopped and every remaining hunt
+  # ends too, through the stop_hunting flag (a combat-trainer
+  # that keeps dying must not walk you into one hunting area after another
+  # with nothing fighting). A stop_hunting that came in first (SafetyProcess
+  # calls it as it stops combat-trainer) keeps its own reason. A fleet-manager
+  # restart_script of combat-trainer mid-hunt (which starts the new copy
+  # with the old copy's args straight after the old one exits) leaves the
+  # script missing on one tick at most, so the hunt goes on with the new
+  # copy. A ;kill by hand ends every hunt unless the new copy is running
+  # again within about a second. When the script is alive but combat-trainer
+  # is still not ready 30 s after it started, hunt says so and hunts on.
   #
   # @param plan [HuntPlan] the hunt to run
   # @return [void]
@@ -932,11 +973,18 @@ class HuntingBuddy
 
     # This pause "fixes" a race condition with combat starting and the monitors below trying to kill
     # it before it can get the 'stop' command.
-    # Wait 30 seconds or until combat trainer is all ready to roll
+    # Wait 30 seconds or until combat trainer is all ready to roll, or its
+    # script has already ended (Lich lists a script as running from the
+    # moment start_script returns).
     start = Time.now
-    pause until Time.now - start > 30 || $COMBAT_TRAINER.running
+    pause until Time.now - start > 30 || $COMBAT_TRAINER&.running || !Script.running?('combat-trainer')
+    combat_trainer_came_up = $COMBAT_TRAINER&.running || false
+    # The script is alive but CombatTrainer is not ready yet: hunt on (the
+    # per-tick check below ends the hunt if the script exits), but say so.
+    DRC.message("***STATUS*** combat-trainer not ready after 30 seconds; hunting on") if !combat_trainer_came_up && Script.running?('combat-trainer')
 
     counter = 0
+    combat_trainer_missing_ticks = 0
     loop do
       clear
 
@@ -955,6 +1003,19 @@ class HuntingBuddy
         @hunt_stop_reason = :bleeding
         break
       end
+      combat_trainer_missing_ticks = (!@stop_hunting && !Script.running?('combat-trainer')) ? combat_trainer_missing_ticks + 1 : 0
+      if combat_trainer_missing_ticks >= COMBAT_TRAINER_MISSING_TICKS
+        if combat_trainer_came_up
+          DRC.message("***STATUS*** Stopping because combat-trainer is no longer running")
+        else
+          DRC.message("***STATUS*** Stopping because combat-trainer never started")
+        end
+        @hunt_stop_reason = :combat_trainer_stopped
+        @stop_hunting_cause = :combat_trainer_stopped
+        @stop_hunting = true
+        break
+      end
+      combat_trainer_came_up ||= $COMBAT_TRAINER&.running || false
       if plan.stop_on_boxes && over_box_limit?
         DRC.message("***STATUS*** Stopping hunt because have enough boxes")
         @hunt_stop_reason = :boxes_full
@@ -1039,8 +1100,7 @@ class HuntingBuddy
 
     notify_hook(:after_hunt, self, hunting_room: hunting_room, counter: counter)
 
-    $COMBAT_TRAINER.stop
-    pause 1 while $COMBAT_TRAINER.running || Script.running?('combat-trainer')
+    stop_combat_trainer
     fput('flag description on') if @disable_room_descriptions
     if hidden_after_vanish?
       DRC.message('Not retreating: still unseen after a Vanish.')
@@ -1048,6 +1108,47 @@ class HuntingBuddy
       DRC.retreat
     end
   end
+
+  # Ends combat-trainer at the end of a hunt and waits for its script to
+  # exit. Tells $COMBAT_TRAINER to stop at once and again every second, so a
+  # handle that is published late (CombatTrainer.new still running when the
+  # hunt ended) still gets the stop; a combat-trainer already stopping
+  # ignores the repeats. Waits on the script alone, not on #running, which a
+  # dead or foreign handle can leave stale. If the script is still running
+  # COMBAT_TRAINER_STOP_TIMEOUT seconds after the first stop, it says so,
+  # stops the script and waits up to COMBAT_TRAINER_KILL_TIMEOUT seconds more
+  # for it to exit, while its before_dying cleanup runs; if it still has not
+  # exited, it says so and returns (the retreat goes ahead). Both waits count
+  # their one-second pauses, not wall-clock time, so time hunting-buddy
+  # spends paused (by an operator or another script) does not use them up.
+  #
+  # @return [void]
+  # @note Pauses up to COMBAT_TRAINER_STOP_TIMEOUT plus
+  #   COMBAT_TRAINER_KILL_TIMEOUT seconds; reads and calls the
+  #   $COMBAT_TRAINER global, which may be nil.
+  def stop_combat_trainer
+    waited = 0
+    loop do
+      $COMBAT_TRAINER&.stop
+      return unless Script.running?('combat-trainer')
+      break if waited >= COMBAT_TRAINER_STOP_TIMEOUT
+
+      pause 1
+      waited += 1
+    end
+
+    DRC.message("***STATUS*** combat-trainer did not exit within #{COMBAT_TRAINER_STOP_TIMEOUT} seconds of being told to stop; stopping it")
+    stop_script('combat-trainer')
+    COMBAT_TRAINER_KILL_TIMEOUT.times do
+      return unless Script.running?('combat-trainer')
+
+      pause 1
+    end
+    return unless Script.running?('combat-trainer')
+
+    DRC.message("***STATUS*** combat-trainer still running #{COMBAT_TRAINER_KILL_TIMEOUT} seconds after being stopped; retreating anyway")
+  end
+  private :stop_combat_trainer
 
   # Ends the current hunt and skips the rest (combat-trainer and coordinator
   # call this through $HUNTING_BUDDY).

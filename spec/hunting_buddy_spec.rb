@@ -1391,26 +1391,160 @@ RSpec.describe HuntingBuddy do
       seen
     end
 
-    # Characterization of today's hang, not a harness test (the harness is
-    # tested directly in 'the hunt-loop harness'): the final wait at
-    # hunting-buddy.lic:1024 has no bound, so a combat-trainer that ignores
-    # stop holds the hunt until the harness gives up. max_pauses is 1000
-    # (fake 1000 s), far above any bound a later PR picks (#8315 stops
-    # the script after 180 s), so a bounded wait that retreats turns this
-    # red. #8315 bounds this wait and rewrites this example on
-    # purpose.
-    it 'never retreats, waiting until the harness gives up, when combat-trainer ignores stop' do
+    # the final wait used to have no bound, so a combat-trainer that
+    # ignored stop held the hunt forever. It now tells combat-trainer to stop
+    # once a second and, 180 s after the first stop (above combat-trainer's
+    # own 120 s cap on its last kill, plus its cleanup), stops the script
+    # itself and retreats.
+    it 'tells a combat-trainer that ignores stop to stop once a second, then stops its script and retreats 180 s later' do
+      deaf_combat_trainer = Class.new do
+        attr_reader :stops
+
+        def running = true
+        def stop = (@stops = (@stops || 0) + 1)
+      end.new
+      allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = deaf_combat_trainer }
+      clock = bound_hunt_loop(buddy)
+      script_alive = true
+      allow(Script).to receive(:running?).with('combat-trainer') { script_alive }
+      killed_at = nil
+      allow(buddy).to receive(:stop_script).with('combat-trainer') do
+        killed_at = clock.elapsed
+        script_alive = false
+      end
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(deaf_combat_trainer.stops).to eq(181) # at +0 and once a second up to +180
+      expect(killed_at).to eq(180)
+      expect(retreated_at).to eq(180)
+      expect(messages).to include('***STATUS*** combat-trainer did not exit within 180 seconds of being told to stop; stopping it')
+    end
+
+    # Lich runs the stopped script's before_dying on another thread and lists
+    # the script as running until it ends; the retreat waits for that, so
+    # the two scripts do not send game commands at the same time.
+    it 'retreats only once the stopped combat-trainer script has exited, 4 s into its before_dying' do
       deaf_combat_trainer = Class.new do
         def running = true
         def stop = nil
       end.new
       allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = deaf_combat_trainer }
-      clock = bound_hunt_loop(buddy, max_pauses: 1000)
+      clock = bound_hunt_loop(buddy)
+      killed_at = nil
+      allow(Script).to receive(:running?).with('combat-trainer') { killed_at.nil? || clock.elapsed < killed_at + 4 }
+      allow(buddy).to receive(:stop_script).with('combat-trainer') { killed_at = clock.elapsed }
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
       break_on_first_tick(clock)
 
-      expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }
-        .to raise_error(RSpec::Expectations::ExpectationNotMetError, /pause was called more than 1000 times \(fake clock at \+1000s\)/)
-      expect(DRC).not_to have_received(:retreat)
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(killed_at).to eq(180)
+      expect(retreated_at).to eq(184)
+    end
+
+    it 'retreats 10 s after stopping a combat-trainer script that still has not exited' do
+      deaf_combat_trainer = Class.new do
+        def running = true
+        def stop = nil
+      end.new
+      allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = deaf_combat_trainer }
+      clock = bound_hunt_loop(buddy)
+      allow(Script).to receive(:running?).with('combat-trainer').and_return(true)
+      allow(buddy).to receive(:stop_script).with('combat-trainer').once
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(retreated_at).to eq(190)
+      expect(buddy).to have_received(:stop_script).once
+      expect(messages.last).to eq('***STATUS*** combat-trainer still running 10 seconds after being stopped; retreating anyway')
+    end
+
+    # Script.running? blocks while hunting-buddy is paused (lich-5 v5.25.1
+    # wait_while_paused!), so wall-clock time can jump inside one check. The
+    # 180 s bound counts hunting-buddy's own pauses, so a long pause of every
+    # script does not get a combat-trainer that is finishing its cleanup
+    # stopped.
+    it 'does not stop combat-trainer when hunting-buddy sat paused for 200 s inside the final wait' do
+      deaf_combat_trainer = Class.new do
+        def running = true
+        def stop = nil
+      end.new
+      allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = deaf_combat_trainer }
+      clock = bound_hunt_loop(buddy)
+      checks = 0
+      allow(Script).to receive(:running?).with('combat-trainer') do
+        checks += 1
+        clock.now += 200 if checks == 1 # paused (operator or another script) during the first final-wait check
+        checks <= 10 # combat-trainer's cleanup ends 9 s of hunting-buddy pauses later
+      end
+      allow(buddy).to receive(:stop_script)
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy).not_to have_received(:stop_script)
+      expect(messages.grep(/did not exit|still running/)).to be_empty
+      expect(clock.pauses).to eq(10)
+    end
+
+    it 'waits out a combat-trainer that exits 179 s after the stop, one second inside the bound, without stopping its script' do
+      clock = bound_hunt_loop(buddy)
+      slow_to_exit = Class.new do
+        def initialize(clock) = (@clock = clock)
+        def running = @stopped_at.nil? || @clock.elapsed < @stopped_at + 179
+        def stop = (@stopped_at ||= @clock.elapsed)
+      end.new(clock)
+      allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = slow_to_exit }
+      allow(buddy).to receive(:stop_script)
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+      break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(retreated_at).to eq(179)
+      expect(buddy).not_to have_received(:stop_script)
+    end
+
+    # a stop sent while combat-trainer is still building (its handle
+    # still nil) used to be lost, and the final wait never ended once the
+    # late combat-trainer came up and hunted on. The stop sent each second of
+    # the final wait reaches it.
+    it 'stops a combat-trainer whose handle appears only after the hunt has ended, and retreats' do
+      late_combat_trainer = Class.new do
+        def running = !@stopped
+        def stop = (@stopped = true)
+        def stopped? = @stopped || false
+      end.new
+      stub_lich_nil(:running, :stop) # Lich's nil answers for the handle while it is nil
+      allow(buddy).to receive(:start_script) # the script runs; CombatTrainer.new has not returned yet
+      allow(Script).to receive(:running?).with('combat-trainer') { !late_combat_trainer.stopped? }
+      clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        $COMBAT_TRAINER = late_combat_trainer if clock.elapsed == 35
+      })
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+      seen = break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(seen[:first_tick_at]).to eq(31) # the start wait gave up at 30 s
+      expect(late_combat_trainer.stopped?).to be(true)
+      expect(retreated_at).to eq(35)
     end
 
     it 'starts the hunt loop without pausing when combat-trainer is already running' do
@@ -1437,27 +1571,34 @@ RSpec.describe HuntingBuddy do
         def initialize(clock) = (@clock = clock)
         def running = !@stopped && @clock.elapsed >= 5
         def stop = (@stopped = true)
+        def stopped? = @stopped || false
       end.new(clock)
       allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = running_from_five_seconds }
+      # The script runs from start_script on, while CombatTrainer is still building.
+      allow(Script).to receive(:running?).with('combat-trainer') { !running_from_five_seconds.stopped? }
       seen = break_on_first_tick(clock)
 
       buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
       expect(seen[:first_tick_at]).to eq(5)
       expect(clock.pauses).to eq(5)
+      expect(DRC).not_to have_received(:message).with(/not ready/)
     end
 
     # The real startup path: hunt sets $COMBAT_TRAINER to nil, and the handle
     # stays nil until the new combat-trainer publishes it. Until then the
-    # start wait reads nil.running, which is nil under Lich's NilClass patch,
-    # so it keeps waiting. A later change moves the publication earlier.
+    # start wait reads a nil handle's running as nil (with &.; Lich's NilClass
+    # patch answers the same), so it keeps waiting while the script runs.
     it 'keeps waiting while the combat-trainer handle is still nil and starts once it appears' do
       ready_combat_trainer = Class.new do
         def running = !@stopped
         def stop = (@stopped = true)
+        def stopped? = @stopped || false
       end.new
       stub_lich_nil(:running)
       allow(buddy).to receive(:start_script)
+      # The script runs from start_script on, while CombatTrainer is still building.
+      allow(Script).to receive(:running?).with('combat-trainer') { !ready_combat_trainer.stopped? }
       publish_at_five = lambda do |clock|
         $COMBAT_TRAINER = ready_combat_trainer if clock.elapsed >= 5 && $COMBAT_TRAINER.nil?
       end
@@ -1495,20 +1636,27 @@ RSpec.describe HuntingBuddy do
       expect(clock.pauses).to eq(60)
     end
 
-    # What happens after this wait times out is fixed in #8315;
-    # this example pins only that the wait ends at 30 seconds.
-    it 'gives up waiting for combat-trainer to report running after 30 seconds' do
+    # The script is alive but CombatTrainer never reports running (still
+    # building after 30 s): the wait gives up at 30 seconds,
+    # says so, and the hunt goes on, since the combat-trainer script is still
+    # running.
+    it 'gives up waiting for combat-trainer to report running after 30 seconds while its script is alive, and says so' do
       never_ready_combat_trainer = Class.new do
         def running = false
-        def stop = nil
+        def stop = (@stopped = true)
+        def stopped? = @stopped || false
       end.new
       allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = never_ready_combat_trainer }
+      allow(Script).to receive(:running?).with('combat-trainer') { !never_ready_combat_trainer.stopped? }
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
       clock = bound_hunt_loop(buddy)
       seen = break_on_first_tick(clock)
 
       buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
       expect(seen[:first_tick_at]).to eq(31)
+      expect(messages).to include('***STATUS*** combat-trainer not ready after 30 seconds; hunting on')
     end
 
     it 'stops combat-trainer and retreats only once it reports it is no longer running' do
@@ -1516,7 +1664,7 @@ RSpec.describe HuntingBuddy do
       three_seconds_to_exit = Class.new do
         def initialize(clock) = (@clock = clock)
         def running = @stopped_at.nil? || @clock.elapsed < @stopped_at + 3
-        def stop = (@stopped_at = @clock.elapsed)
+        def stop = (@stopped_at ||= @clock.elapsed) # a repeated stop changes nothing, as CombatTrainer#stop
       end.new(clock)
       allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = three_seconds_to_exit }
       retreated_at = nil
@@ -1600,6 +1748,229 @@ RSpec.describe HuntingBuddy do
 
       it 'does not expose the check on $HUNTING_BUDDY: it is private' do
         expect(buddy.respond_to?(:hidden_after_vanish?)).to be(false)
+      end
+    end
+
+    # hunting-buddy checks every tick that the
+    # combat-trainer script is still running. When it is not, the hunt ends
+    # with :combat_trainer_stopped, saying whether combat-trainer died
+    # mid-hunt or never started, and every remaining hunt ends too
+    # (stop_hunting with that cause). Before, the hunt ran out its whole
+    # duration with nothing fighting and was reported as :duration.
+    context 'when the combat-trainer script is not running' do
+      let(:messages) { [] }
+
+      before do
+        allow(DRC).to receive(:message) { |message| messages << message }
+      end
+
+      it 'ends the hunt with :combat_trainer_stopped on the second tick after the script dies mid-hunt, though its handle still says running' do
+        # A ;kill or crash before running was cleared on every exit left #running true on a dead script.
+        stale_handle = Class.new do
+          def running = true
+          def stop = nil
+        end.new
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = stale_handle }
+        allow(buddy).to receive(:stop_script)
+        clock = bound_hunt_loop(buddy)
+        allow(Script).to receive(:running?).with('combat-trainer') { clock.elapsed < 10 }
+        retreated_at = nil
+        allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer is no longer running')
+        expect(clock.ticks).to eq(12) # ticks at +0..+11: the script died before the +10 tick, gone at +10 and +11
+        # The final wait goes by the script alone: the stale running=true handle
+        # neither holds the retreat nor gets a dead script stopped.
+        expect(retreated_at).to eq(11)
+        expect(DRC).to have_received(:retreat).once
+        expect(buddy).not_to have_received(:stop_script)
+      end
+
+      it 'ends the hunt on the second tick with :combat_trainer_stopped when the script exits before CombatTrainer is built, without the 30 s wait' do
+        stub_lich_nil(:running, :stop) # Lich's nil answers for the handle, never set
+        allow(buddy).to receive(:start_script) # the script starts, then exits inside CombatTrainer.new
+        allow(Script).to receive(:running?).with('combat-trainer').and_return(false)
+        clock = bound_hunt_loop(buddy)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer never started')
+        expect(messages.grep(/Stopping because time/)).to be_empty
+        expect(clock.ticks).to eq(2) # gone on two ticks in a row (COMBAT_TRAINER_MISSING_TICKS)
+        expect(clock.pauses).to eq(1)
+        expect(DRC).to have_received(:retreat).once
+      end
+
+      it 'leaves the start wait the second the script exits, 5 s into building CombatTrainer, and says it never started' do
+        stub_lich_nil(:running, :stop)
+        allow(buddy).to receive(:start_script)
+        clock = bound_hunt_loop(buddy)
+        allow(Script).to receive(:running?).with('combat-trainer') { clock.elapsed < 5 } # e.g. the invalid-stance exit
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer never started')
+        expect(messages.grep(/not ready/)).to be_empty
+        expect(clock.pauses).to eq(6) # 5 in the start wait, then one between the two ticks the script is gone
+        expect(clock.ticks).to eq(2)
+      end
+
+      it 'says died, not never started, when combat-trainer reported running and its script ended later with running false' do
+        finished = Class.new do
+          def initialize(clock) = (@clock = clock)
+          def running = @clock.elapsed < 7 # #running false once start_combat returned
+          def stop = nil
+        end
+        clock = bound_hunt_loop(buddy)
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = finished.new(clock) }
+        allow(Script).to receive(:running?).with('combat-trainer') { clock.elapsed < 8 }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer is no longer running')
+        expect(messages.grep(/never started/)).to be_empty
+      end
+
+      # combat-trainer reported running in the start wait, then its script
+      # ended before the first liveness check, here while a tick-0 hunt_tick
+      # plugin was busy (as a plugin's relocation can be).
+      it 'says died, not never started, when the script ends during the first tick after combat-trainer reported running' do
+        handle = Class.new do
+          attr_writer :alive
+
+          def running = @alive
+          def stop = nil
+        end.new
+        handle.alive = true
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = handle }
+        allow(Script).to receive(:running?).with('combat-trainer') { handle.running }
+        plugin = Object.new
+        plugin.define_singleton_method(:hunt_tick) { |_buddy, counter:| handle.alive = false if counter.zero? }
+        HuntingBuddy.register_plugin(plugin)
+        clock = bound_hunt_loop(buddy)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer is no longer running')
+        expect(messages.grep(/never started|not ready/)).to be_empty
+        expect(clock.ticks).to eq(2)
+        expect(clock.pauses).to eq(1)
+      end
+
+      # a fleet manager's restart kills combat-trainer, waits for it to leave
+      # Lich's list, then starts it again at once with the old copy's args
+      # (a fleet manager's restart). A tick that
+      # lands in that gap sees the script gone; the next sees the new copy.
+      it 'hunts on with the new copy when a restart leaves the script missing on one tick only' do
+        handle_class = Class.new do
+          def running = true
+          def stop = nil
+        end
+        clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          $COMBAT_TRAINER = handle_class.new if clock.elapsed == 11 # the restarted copy publishes its handle
+        })
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = handle_class.new }
+        allow(buddy).to receive(:yiamura_all_done?).and_return(true)
+        script_running = ->(elapsed) { elapsed < 10 || elapsed >= 11 } # gone on the +10 tick only
+        stop_after = 15 # end the hunt, then let the final wait see the script exit
+        allow(Script).to receive(:running?).with('combat-trainer') do
+          clock.elapsed < stop_after && script_running.call(clock.elapsed)
+        end
+        plugin = Object.new
+        plugin.define_singleton_method(:hunt_tick) { |_buddy, counter:| :break if counter == stop_after }
+        HuntingBuddy.register_plugin(plugin)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to be_nil # the plugin's :break, not :combat_trainer_stopped
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
+        expect(messages.grep(/combat-trainer/)).to be_empty
+        expect(clock.ticks).to eq(16)
+      end
+
+      it 'says died when combat-trainer came up only after the 30 s start wait gave up, then its script ended' do
+        late = Class.new do
+          def running = true
+          def stop = nil
+        end.new
+        stub_lich_nil(:running)
+        allow(buddy).to receive(:start_script) # CombatTrainer.new still running when the start wait gives up
+        clock = bound_hunt_loop(buddy, on_pause: ->(clock) { $COMBAT_TRAINER = late if clock.elapsed == 35 })
+        allow(Script).to receive(:running?).with('combat-trainer') { clock.elapsed < 40 }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer is no longer running')
+        expect(messages.grep(/never started/)).to be_empty
+      end
+
+      it 'ends every hunt after it: the next hunt reports :combat_trainer_stopped and starts no combat-trainer' do
+        clock = bound_hunt_loop(buddy)
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = Class.new { def running = true; def stop = nil }.new }
+        allow(Script).to receive(:running?).with('combat-trainer') { clock.elapsed < 3 }
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+        expect(buddy).to have_received(:start_script).once
+      end
+
+      it 'reports :manual_stop when stop_hunting came in before the script ended (as SafetyProcess does), not :combat_trainer_stopped' do
+        stops_at_once = Class.new do
+          def running = !@stopped
+          def stop = (@stopped = true)
+        end.new
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = stops_at_once }
+        clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          if clock.elapsed == 5
+            buddy.stop_hunting
+            stops_at_once.stop # its cleanup was done before hunting-buddy's next tick
+          end
+        })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+        expect(messages).to include('***STATUS*** Stopping because manual intervention')
+        expect(messages.grep(/combat-trainer/)).to be_empty
+        expect(clock.ticks).to eq(6)
+      end
+
+      it 'reports :bleeding when you are bleeding on the tick the script is found gone' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: true))
+        clock = bound_hunt_loop(buddy)
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = Class.new { def running = !@stopped; def stop = (@stopped = true) }.new }
+        allow(buddy).to receive(:bleeding?) { clock.elapsed >= 4 }
+        allow(Script).to receive(:running?).with('combat-trainer') { clock.elapsed < 4 }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:bleeding)
+        expect(buddy.stopped_for_bleeding).to be(true)
+      end
+
+      # Control. Script.running? is also true for a paused script (lich-5
+      # v5.25.1 Script.running? looks only at the running list), so a pause by
+      # empathylink or the familiar-drag walk does not end the hunt.
+      it 'hunts the whole duration while the combat-trainer script keeps running' do
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = Class.new { def running = !@stopped; def stop = (@stopped = true) }.new }
+        allow(buddy).to receive(:yiamura_all_done?).and_return(true)
+        clock = bound_hunt_loop(buddy)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+        expect(buddy.hunt_stop_reason).to eq(:duration)
+        expect(clock.ticks).to eq(61)
       end
     end
   end
@@ -2161,6 +2532,45 @@ RSpec.describe HuntingBuddy do
       expect(after_first.reject { |e| e.first == :message }).to eq([[:retreat], [:stop, 'tendme'], [:run, 'second-after', []]])
       expect(events).not_to include([:hunt, ['b']])
       expect(events.count([:run, 'prep', []])).to eq(1)
+    end
+
+    # #hunt ends all hunting with stop_hunting's flag and the
+    # :combat_trainer_stopped cause when the combat-trainer script is gone
+    # (see '#hunt waits for combat-trainer'); main then ends every remaining
+    # hunt the way it does for a manual stop, saying why.
+    it 'ends every remaining hunt after combat-trainer stopped: this hunt\'s after, then the next hunt\'s after, and no later hunt' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting
+        buddy.instance_variable_set(:@stop_hunting_cause, :combat_trainer_stopped) # as #hunt leaves it
+      end
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']), hunt_info('args' => ['c'], 'after' => ['third-after']))
+
+      expect(events).not_to include([:hunt, ['b']])
+      expect(without_messages.drop_while { |event| event != [:hunt, ['a']] })
+        .to eq([[:hunt, ['a']], [:stop, 'tendme'], [:run, 'wrapup', ['x']], [:run, 'second-after', []]])
+      stop_all = events.index([:message, '***STATUS*** Stopping all hunting because combat-trainer is not running'])
+      expect(stop_all).to be > events.index([:run, 'wrapup', ['x']])
+      expect(stop_all).to be < events.index([:run, 'second-after', []])
+      expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    # Only :combat_trainer_stopped changes the reason given: a stop for being
+    # too injured to search (the room search sets that cause) still reads as
+    # manual intervention.
+    it 'says manual intervention when all hunting stopped because the room search found you too injured' do
+      allow(buddy).to receive(:find_hunting_room?) do |zones, *_|
+        events << [:find_room, zones]
+        buddy.stop_hunting
+        buddy.instance_variable_set(:@stop_hunting_cause, :too_injured) # as the room search leaves it
+        true
+      end
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(events.flatten.grep(/combat-trainer is not running/)).to be_empty
     end
 
     it 'runs before and after, but not the hunt, when the stop_on skills are already done' do

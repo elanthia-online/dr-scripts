@@ -21,6 +21,12 @@ require_relative 'support/hunt_loop_harness'
 # - #running is false once the script has ended, however it ended (cleanup
 #   done, a combat_tick plugin's :break, an error, a ;kill), so the final
 #   wait of #hunt returns;
+# - Script.running?('combat-trainer') turns false when the script ends;
+#   hunting-buddy checks it every tick and ends the hunt, and every hunt
+#   after it, with :combat_trainer_stopped once it does;
+# - after $COMBAT_TRAINER.stop, CombatTrainer's kill step is capped at 120 s
+#   and its cleanup follows, inside hunting-buddy's 180 s bound on its final
+#   wait (which tells it to stop once a second, then stops the script itself);
 # - CombatTrainer's SafetyProcess ends the hunt through
 #   $HUNTING_BUDDY.stop_hunting;
 # - $COMBAT_TRAINER.hidden_after_vanish?, read after the script has ended,
@@ -216,12 +222,11 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
   end
 
   before do
-    # Lich's nil answers (HuntLoopHarness#stub_lich_nil): :running for hunt's
-    # start wait, which reads $COMBAT_TRAINER.running while the handle is
-    # still nil, and :downcase and :[] for LootProcess#initialize, which
-    # downcases base.yaml's blank thanatology ritual_type and reads
-    # settings.bonebug['make'] (base.yaml has no bonebug).
-    stub_lich_nil(:running, :downcase, :[])
+    # Lich's nil answers (HuntLoopHarness#stub_lich_nil): :downcase and :[]
+    # for LootProcess#initialize, which downcases base.yaml's blank
+    # thanatology ritual_type and reads settings.bonebug['make'] (base.yaml
+    # has no bonebug). hunt reads the handle with &. while it is still nil.
+    stub_lich_nil(:downcase, :[])
 
     # hunting-buddy side, as in hunting_buddy_spec's #hunt examples.
     buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: false))
@@ -387,9 +392,41 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
     end
   end
 
+  describe "hunting-buddy's bound on its final wait" do
+    # A creature that never dies: the processes never finish the 'kill' step,
+    # and finish every later step in one tick.
+    def never_finish_the_kill
+      stuck_on_kill = instance_double(SetupProcess)
+      allow(stuck_on_kill).to receive(:execute) do |game_state|
+        if game_state.cleaning_up? && !game_state.done_cleaning_up? && !game_state.finish_killing?
+          cleanup_steps << game_state.clean_up_step
+          game_state.next_clean_up_step
+        end
+        false
+      end
+      allow(SetupProcess).to receive(:new).and_return(stuck_on_kill)
+    end
+
+    it "lets CombatTrainer's own 120 s cap end a kill that never finishes, and its cleanup, inside the 180 s bound: no stop_script" do
+      never_finish_the_kill
+      allow(buddy).to receive(:stop_script)
+      clock = bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
+      record_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy).not_to have_received(:stop_script)
+      expect(cleanup_steps).to eq(%w[clear_magic dismiss_pet stow])
+      expect(trainers.first.running).to be(false)
+      expect(clock.elapsed).to eq(127) # kill step from +2, forced to clear_magic after 120 s at +123, three cleanup steps, then the script ends
+      expect(retreats).to eq([{ running: false, script_running: false }])
+    end
+  end
+
   describe 'when the real CombatTrainer fails' do
-    it 'hunts the whole duration without a combat-trainer, then retreats, when CombatTrainer.new raises (today)' do
-      stub_lich_nil(:running, :downcase, :[], :stop) # #hunt's final $COMBAT_TRAINER.stop on the nil handle
+    # hunting-buddy used to hunt out the whole duration with no
+    # combat-trainer here (:duration, the 30 s start wait, then 61 ticks).
+    it 'ends the hunt and every hunt after it with :combat_trainer_stopped as soon as the script ends, when CombatTrainer.new raises' do
       allow(EquipmentManager).to receive(:new).and_raise(StandardError, 'CombatTrainer#initialize failed')
       clock = bound_hunt_loop(buddy, on_pause: ->(_clock) { run_combat_trainer_script })
 
@@ -399,20 +436,20 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
       combat_trainer_errors.clear
       expect(trainers).to be_empty
       expect($COMBAT_TRAINER).to be_nil
-      expect(buddy.hunt_stop_reason).to eq(:duration)
-      expect(clock.ticks).to eq(61)
-      expect(clock.elapsed).to eq(91) # the 30 s start wait gives up, then 61 ticks
+      expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+      expect(DRC).to have_received(:message).with('***STATUS*** Stopping because combat-trainer never started')
+      expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+      expect(clock.ticks).to eq(2) # missing on the ticks at +2 and +3 (COMBAT_TRAINER_MISSING_TICKS)
+      expect(clock.elapsed).to eq(3) # the script raised during +1 and ended during +2
       expect(retreats).to eq([{ running: nil, script_running: false }])
     end
 
     # #running used to stay true in these cases, and the final wait
-    # never ended. hunting-buddy still hunts out the duration with no
-    # combat-trainer (:duration, 61 ticks) until #8315 checks liveness.
-    # Until then HuntingBuddy#main takes :duration as a normal end and goes
-    # on to the next hunt (or its after scripts), against the intended end of all
-    # remaining hunts when combat-trainer dies mid-hunt: #8313 and #8315 merge
-    # together, never #8313 alone.
-    it 'leaves its final wait and retreats once when start_combat raises partway through: running is false once the script has ended' do
+    # never ended. hunting-buddy used to hunt out the duration with no
+    # combat-trainer (:duration, 61 ticks); it now ends the hunt, and every
+    # hunt after it, on the second tick in a row the script has been gone
+    # (COMBAT_TRAINER_MISSING_TICKS).
+    it 'ends the hunt with :combat_trainer_stopped and retreats once when start_combat raises partway through: running is false once the script has ended' do
       clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
         allow(DRStats).to receive(:concentration).and_raise(StandardError, 'start_combat failed') if clock.elapsed == 10
         run_combat_trainer_script
@@ -422,14 +459,15 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
 
       expect(combat_trainer_errors.map(&:message)).to eq(['start_combat failed'])
       combat_trainer_errors.clear
-      expect(buddy.hunt_stop_reason).to eq(:duration)
-      expect(clock.ticks).to eq(61)
+      expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+      expect(DRC).to have_received(:message).with('***STATUS*** Stopping because combat-trainer is no longer running')
+      expect(clock.ticks).to eq(12) # ticks at +1..+12: it raised during +10, the script ended during +11, gone at +11 and +12
       expect(trainers.first.running).to be(false)
       expect(cleanup_steps).to be_empty
       expect(retreats).to eq([{ running: false, script_running: false }])
     end
 
-    it "leaves its final wait and retreats once when a combat_tick plugin's :break ends combat-trainer partway through the hunt" do
+    it "ends the hunt with :combat_trainer_stopped and retreats once when a combat_tick plugin's :break ends combat-trainer partway through the hunt" do
       breaker = Object.new
       breaker.define_singleton_method(:combat_tick) { |_trainer, _game_state, counter:| :break if counter == 5 }
       CombatTrainer.register_plugin(breaker)
@@ -437,14 +475,14 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
 
       buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
 
-      expect(buddy.hunt_stop_reason).to eq(:duration)
-      expect(clock.ticks).to eq(61)
+      expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+      expect(clock.ticks).to eq(7) # ticks at +1..+7: :break during +5, the script ended during +6, gone at +6 and +7
       expect(trainers.first.running).to be(false)
       expect(cleanup_steps).to be_empty
       expect(retreats).to eq([{ running: false, script_running: false }])
     end
 
-    it 'leaves its final wait and retreats once when combat-trainer is killed partway through the hunt (;kill), its before_dying run before the killed thread finishes' do
+    it 'ends the hunt with :combat_trainer_stopped and retreats once when combat-trainer is killed partway through the hunt (;kill), its before_dying run before the killed thread finishes' do
       clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
         if clock.elapsed == 10
           kill_combat_trainer_script
@@ -455,8 +493,8 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
 
       buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
 
-      expect(buddy.hunt_stop_reason).to eq(:duration)
-      expect(clock.ticks).to eq(61)
+      expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+      expect(clock.ticks).to eq(11) # ticks at +1..+11: killed during +10, gone at +10 and +11
       expect(trainers.first.running).to be(false)
       expect(cleanup_steps).to be_empty
       expect(retreats).to eq([{ running: false, script_running: false }])
@@ -465,7 +503,7 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
     # The before_dying block clears #running before anything else: Lich ends a
     # before_dying block at its first error, so a step that raises
     # (release_cyclics here) must not keep #running true.
-    it 'leaves its final wait and retreats once when combat-trainer is killed and a step of its before_dying raises before the end of the block' do
+    it 'ends the hunt with :combat_trainer_stopped and retreats once when combat-trainer is killed and a step of its before_dying raises before the end of the block' do
       clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
         if clock.elapsed == 10
           allow(DRCA).to receive(:release_cyclics).and_raise(StandardError, 'release_cyclics failed')
@@ -479,8 +517,8 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
 
       expect(combat_trainer_errors.map(&:message)).to eq(['release_cyclics failed'])
       combat_trainer_errors.clear
-      expect(buddy.hunt_stop_reason).to eq(:duration)
-      expect(clock.ticks).to eq(61)
+      expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+      expect(clock.ticks).to eq(11)
       expect(trainers.first.running).to be(false)
       expect(retreats).to eq([{ running: false, script_running: false }])
     end
@@ -702,11 +740,17 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
         expect(combat_trainer_fputs).to include('release spell')
       end
 
-      it 'skips the kill after a stun at health 70 < 80 with safety_exit_when_stunned, though hunting-buddy then sends its own bare stop' do
+      it 'skips the kill after a stun at health 70 < 80 with safety_exit_when_stunned, though hunting-buddy then sends its own bare stops' do
         $test_settings = base_settings(safety_exit_when_stunned: true)
         $HUNTING_BUDDY = buddy
+        stops = [] # the keyword arguments of each CombatTrainer#stop, in order
         clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
-          allow(trainers.first).to receive(:stop).and_call_original if clock.elapsed == 2 # built during the +1 pause
+          if clock.elapsed == 2 # built during the +1 pause
+            allow(trainers.first).to receive(:stop).and_wrap_original do |original, **kwargs|
+              stops << kwargs
+              original.call(**kwargs)
+            end
+          end
           if clock.elapsed == 5
             allow(DRStats).to receive(:health).and_return(70)
             $stunned = true
@@ -718,8 +762,9 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
 
         expect(buddy.hunt_stop_reason).to eq(:manual_stop)
         expect(clock.ticks).to eq(5)
-        expect(trainers.first).to have_received(:stop).with(emergency: true).ordered
-        expect(trainers.first).to have_received(:stop).with(no_args).ordered
+        expect(stops.first).to eq(emergency: true)
+        expect(stops.drop(1)).not_to be_empty
+        expect(stops.drop(1)).to all(eq({})) # hunting-buddy's bare stop, once a second until it exits
         expect(cleanup_steps).to eq(%w[clear_magic dismiss_pet stow])
         expect(trainers.first.running).to be(false)
       end
