@@ -2653,6 +2653,7 @@ RSpec.describe SafetyProcess do
         $HUNTING_BUDDY = nil # combat-trainer is often run on its own
         expect { run_safety_tick(stop_on_bleeding: true, bleeding: true) }.not_to raise_error
         expect($COMBAT_TRAINER).to have_received(:stop)
+        expect(displayed_messages).not_to include(a_string_matching(/stop_hunting raised/))
       end
     end
 
@@ -3246,41 +3247,50 @@ RSpec.describe SafetyProcess do
       end
 
       describe '#stop_hunt' do
-        it 'echoes the reason and stops both hunt and combat-trainer' do
+        it 'echoes the message and stops both hunt and combat-trainer, naming the reason to both' do
           instance = build_safety_process
-          instance.send(:stop_hunt, 'Reason here.')
+          instance.send(:stop_hunt, 'Reason here.', reason: :ct_concentration)
           expect(displayed_messages).to include('Reason here.')
-          expect($HUNTING_BUDDY).to have_received(:stop_hunting)
-          expect($COMBAT_TRAINER).to have_received(:stop)
+          expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:ct_concentration)
+          expect($COMBAT_TRAINER).to have_received(:stop).with(emergency: false, reason: :ct_concentration)
         end
 
         it 'stops without echoing when no message is given' do
           instance = build_safety_process
-          instance.send(:stop_hunt)
+          instance.send(:stop_hunt, reason: :ct_vanish)
+          expect(displayed_messages).to be_empty
           expect($COMBAT_TRAINER).to have_received(:stop)
         end
 
         it 'does not raise when run standalone (nil hunting-buddy)' do
           $HUNTING_BUDDY = nil
           instance = build_safety_process
-          expect { instance.send(:stop_hunt, 'x') }.not_to raise_error
+          expect { instance.send(:stop_hunt, 'x', reason: :bleeding) }.not_to raise_error
           expect($COMBAT_TRAINER).to have_received(:stop)
+          expect(displayed_messages).to eq(['x'])
+        end
+
+        it 'requires a reason, so no safety stop goes out unnamed' do
+          instance = build_safety_process
+
+          expect { instance.send(:stop_hunt, 'x') }.to raise_error(ArgumentError, /missing keyword: :reason/)
+          expect($HUNTING_BUDDY).not_to have_received(:stop_hunting)
         end
 
         it 'stops combat-trainer as a halt by default, stop(emergency: false), which keeps the last kill' do
           instance = build_safety_process
 
-          instance.send(:stop_hunt, 'Concentration below 50. Stopping hunt.')
+          instance.send(:stop_hunt, 'Concentration below 50. Stopping hunt.', reason: :ct_concentration)
 
-          expect($COMBAT_TRAINER).to have_received(:stop).with(emergency: false)
+          expect($COMBAT_TRAINER).to have_received(:stop).with(emergency: false, reason: :ct_concentration)
         end
 
         it 'passes emergency: true through to combat-trainer for an escape stop' do
           instance = build_safety_process
 
-          instance.send(:stop_hunt, 'Stunned with low health. Stopping hunt.', emergency: true)
+          instance.send(:stop_hunt, 'Stunned with low health. Stopping hunt.', reason: :ct_stunned, emergency: true)
 
-          expect($COMBAT_TRAINER).to have_received(:stop).with(emergency: true)
+          expect($COMBAT_TRAINER).to have_received(:stop).with(emergency: true, reason: :ct_stunned)
         end
       end
     end
@@ -8634,6 +8644,221 @@ RSpec.describe 'CombatTrainer after a SafetyProcess stop' do
 
       expect(after_reply(events).map(&:first)).not_to include(:echo)
       expect(attacks_after_reply(events)).to eq(%w[kill kill])
+    end
+  end
+
+  # SafetyProcess used to call a bare stop_hunting, so
+  # hunting-buddy reported every combat-trainer safety stop as :manual_stop
+  # ("manual intervention"; Rhodium 2026-11-17 15:07:28 after a Vanish), and
+  # combat-trainer kept no stop reason another script could read. Each safety
+  # stop now names its cause to hunting-buddy and in
+  # CombatTrainer#last_stop_reason.
+  describe 'the stop reason' do
+    it 'names a Thief Vanish at health 87 < 90 :ct_vanish' do
+      DRStats.guild = 'Thief'
+      DRSpells._set_known_spells({ 'Vanish' => true })
+      allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish').and_return(true)
+
+      run_combat(safety_process(safety_escape_health_threshold: 90), game_state, second_attack_reply: -> { DRStats.health = 87 })
+
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:ct_vanish).once
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:ct_vanish)
+    end
+
+    it 'names a stun at health 89 < 90 with safety_exit_when_stunned :ct_stunned' do
+      DRStats.guild = 'Warrior Mage'
+
+      run_combat(safety_process(safety_exit_when_stunned: true, safety_escape_health_threshold: 90), game_state,
+                 second_attack_reply: lambda {
+                   DRStats.health = 89
+                   $stunned = true
+                 })
+
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:ct_stunned).once
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:ct_stunned)
+    end
+
+    it 'names concentration 10 < safety_concentration_minimum 50 :ct_concentration' do
+      run_combat(safety_process(safety_concentration_minimum: 50), game_state, second_attack_reply: -> { DRStats.concentration = 10 })
+
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:ct_concentration).once
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:ct_concentration)
+    end
+
+    it 'names a bleed with no heal-over-time (stop_hunting_if_bleeding) :bleeding' do
+      run_combat(safety_process(stop_on_bleeding: true), game_state, second_attack_reply: -> { $bleeding = true })
+
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:bleeding).once
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:bleeding)
+    end
+
+    it 'names a bleed at health 79 < 80 despite an active Heal :bleeding' do
+      DRSpells._set_active_spells({ 'Heal' => 20 })
+
+      run_combat(safety_process(stop_on_bleeding: true), game_state, second_attack_reply: lambda {
+        DRStats.health = 79
+        $bleeding = true
+      })
+
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:bleeding).once
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:bleeding)
+    end
+
+    it 'names a bleed under the deprecated safety_exit_on_bleeding :bleeding' do
+      run_combat(safety_process(stop_on_bleeding: false, safety_exit_on_bleeding: true), game_state(stop_on_bleeding: false),
+                 second_attack_reply: -> { $bleeding = true })
+
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:bleeding).once
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:bleeding)
+    end
+
+    it 'names a stun that comes up during the last kill a bare stop started :ct_stunned: the bare stop names no reason' do
+      run_combat(safety_process(safety_exit_when_stunned: true), game_state, second_attack_reply: lambda {
+        $COMBAT_TRAINER.stop
+        DRStats.health = 70
+        $stunned = true
+      })
+
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:ct_stunned).once
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:ct_stunned)
+    end
+
+    # Under stop_hunting_if_bleeding a bleed skips the last kill, so only the
+    # deprecated safety_exit_on_bleeding reaches the escape during it.
+    it 'names a bleed that starts during the last kill a bare stop started (safety_exit_on_bleeding) :bleeding' do
+      run_combat(safety_process(stop_on_bleeding: false, safety_exit_on_bleeding: true), game_state(stop_on_bleeding: false),
+                 second_attack_reply: lambda {
+                   $COMBAT_TRAINER.stop
+                   $bleeding = true
+                 })
+
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:bleeding).once
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:bleeding)
+    end
+
+    it 'names a Thief Vanish during the last kill a bare stop started :ct_vanish' do
+      DRStats.guild = 'Thief'
+      DRSpells._set_known_spells({ 'Vanish' => true })
+      allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish').and_return(true)
+
+      run_combat(safety_process(safety_escape_health_threshold: 90), game_state, second_attack_reply: lambda {
+        $COMBAT_TRAINER.stop
+        DRStats.health = 87
+      })
+
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:ct_vanish).once
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:ct_vanish)
+    end
+
+    it 'keeps the first reason when a Vanish follows the concentration halt during its last kill, as hunting-buddy keeps its first cause' do
+      DRStats.guild = 'Thief'
+      DRSpells._set_known_spells({ 'Vanish' => true })
+      allow(DRCA).to receive(:activate_khri?).with(false, 'Vanish').and_return(true)
+      safety = safety_process(safety_concentration_minimum: 50, safety_escape_health_threshold: 90)
+      # The Thief's health drops at the end of the halt's tick (its housekeeping
+      # runs after the bail-out chain), so the Vanish comes up in the kill step.
+      allow(safety).to receive(:active_mitigation) { DRStats.health = 87 if DRStats.concentration == 10 }
+
+      events = run_combat(safety, game_state, second_attack_reply: -> { DRStats.concentration = 10 })
+
+      expect(after_reply(events)).to include([:echo, 'Concentration below 50. Stopping hunt.'],
+                                             [:echo, 'Health below 90. Activating Vanish and stopping hunt.'])
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:ct_concentration).ordered
+      expect($HUNTING_BUDDY).to have_received(:stop_hunting).with(:ct_vanish).ordered
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:ct_concentration)
+    end
+
+    it 'is nil before any stop and after a bare stop, as hunting-buddy, ulfhara and fleet managers send it' do
+      trainer = CombatTrainer.allocate
+      expect(trainer.last_stop_reason).to be_nil
+
+      run_combat(safety_process, game_state, second_attack_reply: -> { $COMBAT_TRAINER.stop })
+
+      expect($COMBAT_TRAINER.last_stop_reason).to be_nil
+    end
+
+    # Version skew: a partial ;repository update or a
+    # custom/ copy can leave a hunting-buddy whose stop_hunting takes no
+    # argument. Passing it a cause would raise ArgumentError inside stop_hunt,
+    # before combat-trainer itself was told to stop.
+    it 'stops an older hunting-buddy whose stop_hunting takes no argument with a bare call, and still stops combat-trainer' do
+      older_buddy = Class.new do
+        attr_reader :stop_hunting_calls
+
+        def stop_hunting
+          (@stop_hunting_calls ||= []) << :called
+        end
+      end.new
+      $HUNTING_BUDDY = older_buddy
+
+      events = run_combat(safety_process(safety_exit_when_stunned: true), game_state, second_attack_reply: lambda {
+        DRStats.health = 70
+        $stunned = true
+      })
+
+      expect(older_buddy.stop_hunting_calls).to eq([:called])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:ct_stunned)
+    end
+
+    it 'passes the cause to a stop_hunting that takes it as a splat' do
+      splat_buddy = Class.new do
+        attr_reader :causes
+
+        def stop_hunting(*causes)
+          (@causes ||= []).concat(causes)
+        end
+      end.new
+      $HUNTING_BUDDY = splat_buddy
+
+      run_combat(safety_process(stop_on_bleeding: true), game_state, second_attack_reply: -> { $bleeding = true })
+
+      expect(splat_buddy.causes).to eq([:bleeding])
+    end
+
+    it 'passes the cause to a stop_hunting that requires it, rather than calling it bare' do
+      required_buddy = Class.new do
+        attr_reader :causes
+
+        def stop_hunting(cause)
+          (@causes ||= []) << cause
+        end
+      end.new
+      $HUNTING_BUDDY = required_buddy
+
+      events = run_combat(safety_process(stop_on_bleeding: true), game_state, second_attack_reply: -> { $bleeding = true })
+
+      expect(required_buddy.causes).to eq([:bleeding])
+      expect(after_reply(events).map(&:last)).not_to include(a_string_matching(/stop_hunting raised/))
+    end
+
+    it 'calls a stop_hunting that takes only keywords bare, not with a positional cause it would reject' do
+      keyword_buddy = Class.new do
+        attr_reader :calls
+
+        def stop_hunting(note: nil)
+          (@calls ||= []) << note
+        end
+      end.new
+      $HUNTING_BUDDY = keyword_buddy
+
+      run_combat(safety_process(stop_on_bleeding: true), game_state, second_attack_reply: -> { $bleeding = true })
+
+      expect(keyword_buddy.calls).to eq([nil])
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:bleeding)
+    end
+
+    it 'still stops combat-trainer, and says why, when hunting-buddy raises from stop_hunting' do
+      broken_buddy = double('HuntingBuddy')
+      allow(broken_buddy).to receive(:stop_hunting).and_raise(NoMethodError, "undefined method 'strip'")
+      $HUNTING_BUDDY = broken_buddy
+
+      events = run_combat(safety_process(stop_on_bleeding: true), game_state, second_attack_reply: -> { $bleeding = true })
+
+      expect(after_reply(events)).to include([:echo, "hunting-buddy's stop_hunting raised NoMethodError: undefined method 'strip'; stopping combat-trainer anyway"])
+      expect(attacks_after_reply(events)).to eq([])
+      expect(steps_after_reply(events)).to eq(%w[clear_magic dismiss_pet stow])
+      expect($COMBAT_TRAINER.last_stop_reason).to eq(:bleeding)
     end
   end
 end

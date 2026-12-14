@@ -35,7 +35,10 @@ require_relative 'support/hunt_loop_harness'
 #   and its cleanup follows, inside hunting-buddy's 180 s bound on its final
 #   wait (which tells it to stop once a second, then stops the script itself);
 # - CombatTrainer's SafetyProcess ends the hunt through
-#   $HUNTING_BUDDY.stop_hunting;
+#   $HUNTING_BUDDY.stop_hunting, naming its cause (:ct_vanish, :ct_stunned,
+#   :ct_concentration, :bleeding) when stop_hunting takes one and calling it
+#   bare when it does not (an older hunting-buddy), and keeps that cause in
+#   $COMBAT_TRAINER.last_stop_reason;
 # - $COMBAT_TRAINER.hidden_after_vanish?, read after the script has ended,
 #   says a safety Vanish left the character unseen, and hunting-buddy then
 #   leaves its after-hunt retreat out;
@@ -772,7 +775,7 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
   end
 
   describe "CombatTrainer's SafetyProcess ending the hunt" do
-    it 'ends the hunt and every hunt after it through stop_hunting, reported today as :manual_stop, and CombatTrainer cleans up' do
+    it 'ends the hunt and every hunt after it through stop_hunting(:ct_concentration), and CombatTrainer cleans up and keeps the cause' do
       $test_settings = base_settings(safety_concentration_minimum: 50)
       $HUNTING_BUDDY = buddy
       clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
@@ -782,18 +785,41 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
 
       buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
-      expect(buddy.hunt_stop_reason).to eq(:manual_stop)
-      expect(DRC).to have_received(:message).with('***STATUS*** Stopping because manual intervention')
+      expect(buddy.hunt_stop_reason).to eq(:ct_concentration)
+      expect(DRC).to have_received(:message).with('***STATUS*** Stopping because combat-trainer stopped for low concentration')
       expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
       expect(clock.ticks).to eq(5) # ticks at +1..+5: the stop came in combat-trainer's run during the +5 pause
       expect(cleanup_steps).to eq(%w[kill clear_magic dismiss_pet stow])
       expect(trainers.first.running).to be(false)
+      expect(trainers.first.last_stop_reason).to eq(:ct_concentration)
 
       buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
-      expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+      expect(buddy.hunt_stop_reason).to eq(:ct_concentration)
       expect(trainers.size).to eq(1)
       expect(buddy).to have_received(:start_script).once
+    end
+
+    # Version skew: a partial ;repository update or a
+    # custom/ copy can leave an older hunting-buddy, whose stop_hunting takes
+    # no argument, beside this combat-trainer. A cause passed to it would
+    # raise ArgumentError in SafetyProcess before CombatTrainer was told to stop.
+    it 'stops an older hunting-buddy whose stop_hunting takes no argument with a bare call: :manual_stop there, the cause still kept in last_stop_reason' do
+      $test_settings = base_settings(safety_concentration_minimum: 50)
+      $HUNTING_BUDDY = buddy
+      buddy.define_singleton_method(:stop_hunting) { @stop_hunting = true } # an older hunting-buddy, before stop_hunting took a cause
+      bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        allow(DRStats).to receive(:concentration).and_return(10) if clock.elapsed == 5
+        run_combat_trainer_script
+      })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy.method(:stop_hunting).arity).to eq(0)
+      expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+      expect(cleanup_steps).to eq(%w[kill clear_magic dismiss_pet stow])
+      expect(trainers.first.running).to be(false)
+      expect(trainers.first.last_stop_reason).to eq(:ct_concentration)
     end
 
     # an escape stop is CombatTrainer#stop(emergency: true). The
@@ -847,17 +873,20 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
       it "skips the kill after a Thief's Vanish at health 87 < 90, and sends no 'release spell' at exit while still invisible" do
         clock = hunt_until_vanish(vanish_works: true)
 
-        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+        expect(buddy.hunt_stop_reason).to eq(:ct_vanish)
+        expect(DRC).to have_received(:message).with('***STATUS*** Stopping because combat-trainer stopped to escape with Khri Vanish')
         expect(clock.ticks).to eq(5)
         expect(cleanup_steps).to eq(%w[clear_magic dismiss_pet stow])
         expect(trainers.first.running).to be(false)
+        expect(trainers.first.last_stop_reason).to eq(:ct_vanish)
         expect(combat_trainer_fputs).not_to include('release spell')
       end
 
       it "skips the kill after a Vanish that failed too, and sends 'release spell' at exit as usual" do
         hunt_until_vanish(vanish_works: false)
 
-        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+        expect(buddy.hunt_stop_reason).to eq(:ct_vanish)
+        expect(DRC).to have_received(:message).with('***STATUS*** Stopping because combat-trainer stopped to escape with Khri Vanish')
         expect(cleanup_steps).to eq(%w[clear_magic dismiss_pet stow])
         expect(trainers.first.running).to be(false)
         expect(combat_trainer_fputs).to include('release spell')
@@ -911,7 +940,7 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
 
           buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
-          expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+          expect(buddy.hunt_stop_reason).to eq(:ct_concentration)
           expect(trainers.first.hidden_after_vanish?).to be(false)
           expect(retreats).to eq([{ running: false, script_running: false }])
         end
@@ -952,13 +981,62 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
 
         buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
 
-        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+        expect(buddy.hunt_stop_reason).to eq(:ct_stunned)
+        expect(DRC).to have_received(:message).with('***STATUS*** Stopping because combat-trainer stopped for a stun at low health')
         expect(clock.ticks).to eq(5)
-        expect(stops.first).to eq(emergency: true)
+        expect(stops.first).to eq(emergency: true, reason: :ct_stunned)
         expect(stops.drop(1)).not_to be_empty
         expect(stops.drop(1)).to all(eq({})) # hunting-buddy's bare stop, once a second until it exits
         expect(cleanup_steps).to eq(%w[clear_magic dismiss_pet stow])
         expect(trainers.first.running).to be(false)
+      end
+
+      it "names a bleed CombatTrainer stops for (base.yaml's stop_hunting_if_bleeding) :bleeding, with hunting-buddy's own bleed check off, and ends every hunt after it" do
+        # A real profile cannot split them: stop_hunting_if_bleeding turns on
+        # hunting-buddy's own bleed check too. The buddy's is off here (the
+        # before block) so only combat-trainer's stop names the cause. Either
+        # way the stop path ends hunting before #main reaches
+        # stop_for_bleeding, so its retreat and tendme stop do not run.
+        $HUNTING_BUDDY = buddy
+        clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          $bleeding = true if clock.elapsed == 5
+          run_combat_trainer_script
+        })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:bleeding)
+        expect(DRC).to have_received(:message).with('***STATUS*** Stopping because you are bleeding')
+        expect(clock.ticks).to eq(5)
+        expect(cleanup_steps).to eq(%w[clear_magic dismiss_pet stow])
+        expect(trainers.first.last_stop_reason).to eq(:bleeding)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:bleeding)
+        expect(trainers.size).to eq(1)
+      ensure
+        $bleeding = nil
+      end
+
+      it "with hunting-buddy's own bleed check on too, as a real profile has it, leaves both the :bleeding stop and stopped_for_bleeding set" do
+        buddy.instance_variable_get(:@settings).stop_hunting_if_bleeding = true
+        $HUNTING_BUDDY = buddy
+        bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          $bleeding = true if clock.elapsed == 5
+          run_combat_trainer_script
+        })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:bleeding)
+        expect(buddy.instance_variable_get(:@stopped_for_bleeding)).to be(true)
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be(true) # so #main takes the stop path first ('#main' in hunting_buddy_spec)
+        # hunt_stop_reason above comes from hunting-buddy's own check; this pins combat-trainer's cause.
+        expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:bleeding)
+        expect(DRC).to have_received(:message).with('***STATUS*** Stopping because bleeding')
+      ensure
+        $bleeding = nil
       end
     end
   end
