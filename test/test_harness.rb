@@ -608,6 +608,13 @@ module Harness
       false
     end
 
+    # Lich's Script.start_child starts a script as the current script's
+    # child and returns it (nil when it does not start). Inert here: nothing
+    # starts; specs that run one stub it.
+    def self.start_child(*_args)
+      nil
+    end
+
     def self.at_exit(&_block); end
   end
 
