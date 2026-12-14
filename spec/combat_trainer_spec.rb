@@ -202,6 +202,218 @@ def take_into_hand(hands, id, name)
 end
 
 # ===================================================================
+# GameState -- the stances setting
+# A bad stances entry used to call exit inside GameState.new, before
+# $COMBAT_TRAINER was usable, after rewriting the settings' own arrays, with
+# a message that named neither the weapon skill nor the bad entry; under
+# hunting-buddy the character then stood in the hunting room for the whole
+# hunt. GameState now warns, drops the entry and keeps going.
+# ===================================================================
+RSpec.describe GameState, 'stances setting' do
+  before(:each) do
+    ct_setup
+    allow(DRC).to receive(:message)
+  end
+
+  # Builds a real GameState from the few settings its initialize needs, with
+  # the given stances setting.
+  def game_state_with_stances(stances)
+    settings = OpenStruct.new(damaris_weapon_sets: {}, stances: stances, weapon_training: {},
+                              charged_maneuvers: {}, doublestrike_trainables: [], aiming_trainables: [])
+    game_state = GameState.allocate
+    # initialize reads @aiming_trainables before it assigns it.
+    game_state.instance_variable_set(:@aiming_trainables, [])
+    game_state.send(:initialize, settings, double('EquipmentManager'))
+    game_state
+  end
+
+  it 'warns naming the weapon skill, the bad entry and the valid names, keeps the rest in order and does not exit' do
+    stances = { 'Small Edged' => ['Shield Usage', 'Dodge', 'Evasion'] }
+
+    game_state = nil
+    expect { game_state = game_state_with_stances(stances) }.not_to raise_error
+
+    expect(DRC).to have_received(:message).once
+    expect(DRC).to have_received(:message).with(
+      '*** combat-trainer: stances: "Small Edged": ignoring "Dodge", not a stance name (valid names: Evasion, Shield Usage, Parry Ability)'
+    )
+    expect(game_state.stances).to eq('Small Edged' => ['Shield Usage', 'Evasion', 'Parry Ability'])
+  end
+
+  it "matches stance names in any case, keeping the user's order, and says to rename the miscased and old ones" do
+    game_state = game_state_with_stances('Small Edged' => ['Shield Usage', 'Parry', 'evasion'], 'Bow' => ['parry ability', 'SHIELD USAGE'])
+
+    expect(game_state.stances).to eq('Small Edged' => ['Shield Usage', 'Parry Ability', 'Evasion'],
+                                     'Bow'         => ['Parry Ability', 'Shield Usage', 'Evasion'])
+    expect(DRC).to have_received(:message).twice
+    expect(DRC).to have_received(:message).with(
+      '*** combat-trainer: stances: "Small Edged" uses old or miscased names "Parry", "evasion"; rename them to Evasion, Shield Usage, Parry Ability'
+    )
+    expect(DRC).to have_received(:message).with(
+      '*** combat-trainer: stances: "Bow" uses old or miscased names "parry ability", "SHIELD USAGE"; rename them to Evasion, Shield Usage, Parry Ability'
+    )
+  end
+
+  it "leaves the settings' stances hash and lists as they were" do
+    stances = { 'Small Edged' => ['Parry', 'evasion'], 'Bow' => ['Parry Ability'] }
+    small_edged_list = stances['Small Edged']
+
+    game_state = game_state_with_stances(stances)
+
+    expect(stances).to eq('Small Edged' => ['Parry', 'evasion'], 'Bow' => ['Parry Ability'])
+    expect(stances['Small Edged']).to equal(small_edged_list)
+    expect(game_state.stances).not_to equal(stances)
+  end
+
+  it 'falls back to Evasion, Shield Usage, Parry Ability when every entry is bad' do
+    game_state = game_state_with_stances('Bow' => %w[Dodge Block])
+
+    expect(game_state.stances).to eq('Bow' => ['Evasion', 'Shield Usage', 'Parry Ability'])
+    expect(DRC).to have_received(:message).with(
+      '*** combat-trainer: stances: "Bow": ignoring "Dodge", not a stance name (valid names: Evasion, Shield Usage, Parry Ability)'
+    )
+    expect(DRC).to have_received(:message).with(
+      '*** combat-trainer: stances: "Bow": ignoring "Block", not a stance name (valid names: Evasion, Shield Usage, Parry Ability)'
+    )
+  end
+
+  it 'drops a repeated stance with a warning instead of exiting' do
+    game_state = game_state_with_stances('Bow' => ['Parry Ability', 'Evasion', 'Parry Ability'])
+
+    expect(game_state.stances).to eq('Bow' => ['Parry Ability', 'Evasion', 'Shield Usage'])
+    expect(DRC).to have_received(:message).with('*** combat-trainer: stances: "Bow": ignoring the repeated "Parry Ability"')
+  end
+
+  it 'maps the old lowercase names, says to rename them, and counts an old name and its new name as a repeat' do
+    game_state = game_state_with_stances('Small Edged' => ['parry', 'shield', 'Parry Ability'])
+
+    expect(game_state.stances).to eq('Small Edged' => ['Parry Ability', 'Shield Usage', 'Evasion'])
+    expect(DRC).to have_received(:message).with(
+      '*** combat-trainer: stances: "Small Edged" uses old or miscased names "parry", "shield"; rename them to Evasion, Shield Usage, Parry Ability'
+    )
+    expect(DRC).to have_received(:message).with('*** combat-trainer: stances: "Small Edged": ignoring the repeated "Parry Ability"')
+  end
+
+  it 'reads a single stance name given instead of a list as a one-entry list' do
+    game_state = game_state_with_stances('Crossbow' => 'Shield Usage')
+
+    expect(game_state.stances).to eq('Crossbow' => ['Shield Usage', 'Evasion', 'Parry Ability'])
+  end
+
+  it 'gives an empty entry (a skill key with no list) the default order without a warning' do
+    game_state = game_state_with_stances('Slings' => nil)
+
+    expect(game_state.stances).to eq('Slings' => ['Evasion', 'Shield Usage', 'Parry Ability'])
+    expect(DRC).not_to have_received(:message)
+  end
+
+  it 'completes a short valid list in the default order and keeps a full valid list, without a warning' do
+    game_state = game_state_with_stances('Bow' => ['Parry Ability'], 'Offhand Weapon' => ['Shield Usage', 'Parry Ability', 'Evasion'])
+
+    expect(game_state.stances).to eq('Bow'            => ['Parry Ability', 'Evasion', 'Shield Usage'],
+                                     'Offhand Weapon' => ['Shield Usage', 'Parry Ability', 'Evasion'])
+    expect(DRC).not_to have_received(:message)
+  end
+
+  [['Evasion', 'Parry Ability'], 'Evasion'].each do |stances|
+    it "ignores a stances setting that is a #{stances.class}, not a hash, with one warning naming its class" do
+      game_state = game_state_with_stances(stances)
+
+      expect(game_state.stances).to eq({})
+      expect(DRC).to have_received(:message).once
+      expect(DRC).to have_received(:message).with(
+        "*** combat-trainer: stances: expected weapon skill => list of stance names, got #{stances.class}; ignoring it"
+      )
+    end
+  end
+
+  it 'treats an empty stances setting (nil) as no setting, without a warning' do
+    game_state = game_state_with_stances(nil)
+
+    expect(game_state.stances).to eq({})
+    expect(DRC).not_to have_received(:message)
+  end
+
+  it 'drops a hash given as one weapon skill\'s list with a single warning and gives it the default order' do
+    game_state = game_state_with_stances('Bow' => { 'Evasion' => 100 })
+
+    expect(game_state.stances).to eq('Bow' => ['Evasion', 'Shield Usage', 'Parry Ability'])
+    expect(DRC).to have_received(:message).once
+    expect(DRC).to have_received(:message).with(
+      "*** combat-trainer: stances: \"Bow\": ignoring #{{ 'Evasion' => 100 }.inspect}, not a stance name (valid names: Evasion, Shield Usage, Parry Ability)"
+    )
+  end
+
+  # Written out, not built from the globals, so a skill dropped from the allow-list fails here.
+  all_weapon_skills = ['Small Edged', 'Large Edged', 'Twohanded Edged', 'Small Blunt', 'Large Blunt', 'Twohanded Blunt',
+                       'Staves', 'Polearms', 'Melee Mastery', 'Heavy Thrown', 'Light Thrown', 'Missile Mastery',
+                       'Bow', 'Slings', 'Crossbow', 'Brawling', 'Offhand Weapon', 'Targeted Magic']
+
+  it 'accepts every weapon skill as a key without a warning' do
+    stances = all_weapon_skills.to_h { |skill| [skill, ['Parry Ability']] }
+
+    game_state = game_state_with_stances(stances)
+
+    expect(game_state.stances.keys).to eq(all_weapon_skills)
+    expect(DRC).not_to have_received(:message)
+  end
+
+  it 'warns about a key that is not a weapon skill, naming it and each weapon skill once, and still cleans its list' do
+    game_state = game_state_with_stances('Small edged' => ['Evasion'])
+
+    expect(game_state.stances).to eq('Small edged' => ['Evasion', 'Shield Usage', 'Parry Ability'])
+    expect(DRC).to have_received(:message).once
+    expect(DRC).to have_received(:message).with(
+      "*** combat-trainer: stances: \"Small edged\" is not a weapon skill, so its list is never used (weapon skills: #{all_weapon_skills.join(', ')})"
+    )
+  end
+
+  it 'names every unknown key in one warning, inspected so a Symbol key shows as one' do
+    game_state = game_state_with_stances(:Bow => ['Evasion'], 'Bow' => ['Evasion'], 'Swords' => ['Evasion'])
+
+    expect(game_state.stances).to eq(:Bow     => ['Evasion', 'Shield Usage', 'Parry Ability'],
+                                     'Bow'    => ['Evasion', 'Shield Usage', 'Parry Ability'],
+                                     'Swords' => ['Evasion', 'Shield Usage', 'Parry Ability'])
+    expect(DRC).to have_received(:message).once
+    expect(DRC).to have_received(:message).with(
+      "*** combat-trainer: stances: :Bow, \"Swords\" are not weapon skills, so their lists are never used (weapon skills: #{all_weapon_skills.join(', ')})"
+    )
+  end
+
+  it 'ignores a setting written as stance points with one warning pointing at stance_override' do
+    game_state = game_state_with_stances('Parry Ability' => 0, 'Evasion' => 100, 'Shield Usage' => 94)
+
+    expect(game_state.stances).to eq({})
+    expect(DRC).to have_received(:message).once
+    expect(DRC).to have_received(:message).with(
+      '*** combat-trainer: stances: this looks like stance points (stance name => number), but stances: takes weapon skill => list of stance names; ' \
+      'put stance points in stance_override (stance_override: <evasion> <parry> <shield>); ignoring it'
+    )
+  end
+
+  it 'does not take a stance-name key with a list value for stance points: it is an unknown weapon skill' do
+    game_state = game_state_with_stances('Evasion' => ['Evasion'])
+
+    expect(game_state.stances).to eq('Evasion' => ['Evasion', 'Shield Usage', 'Parry Ability'])
+    expect(DRC).to have_received(:message).once
+    expect(DRC).to have_received(:message).with(a_string_starting_with('*** combat-trainer: stances: "Evasion" is not a weapon skill'))
+  end
+
+  it 'does not take an empty hash for stance points' do
+    expect(game_state_with_stances({}).stances).to eq({})
+    expect(DRC).not_to have_received(:message)
+  end
+
+  it "gives current_weapon_stance the cleaned list for the weapon skill in use" do
+    game_state = game_state_with_stances('Small Edged' => ['Dodge', 'Shield Usage'])
+
+    game_state.update_weapon_info('Small Edged')
+
+    expect(game_state.current_weapon_stance).to eq(['Shield Usage', 'Evasion', 'Parry Ability'])
+  end
+end
+
+# ===================================================================
 # GameState -- offense/defense gates
 # These methods control whether an empath can attack. Getting them
 # wrong causes empathic shock (permanent character penalty).
