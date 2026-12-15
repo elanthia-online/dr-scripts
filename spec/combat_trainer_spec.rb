@@ -7574,7 +7574,7 @@ RSpec.describe LootProcess do
         # The pouch-full flag fires as a side effect during the stow bput call.
         # Simulate this by having the stow bput set the flag.
         allow(DRC).to receive(:bput).with(/^stow /, any_args) do
-          Flags['pouch-full'] = true
+          Flags['ct-pouch-full'] = true
           'You put'
         end
       end
@@ -7618,7 +7618,7 @@ RSpec.describe LootProcess do
       before(:each) do
         Flags['container-full'] = nil
         allow(DRC).to receive(:bput).with(/^stow /, any_args) do
-          Flags['pouch-full'] = true
+          Flags['ct-pouch-full'] = true
           'You put'
         end
         allow(DRCI).to receive(:swap_out_full_gempouch?).and_return(false)
@@ -7645,7 +7645,7 @@ RSpec.describe LootProcess do
       before(:each) do
         Flags['container-full'] = nil
         allow(DRC).to receive(:bput).with(/^stow /, any_args) do
-          Flags['pouch-full'] = true
+          Flags['ct-pouch-full'] = true
           'You put'
         end
       end
@@ -7663,7 +7663,7 @@ RSpec.describe LootProcess do
       let(:game_state) { build_game_state }
 
       before(:each) do
-        Flags['pouch-full'] = nil
+        Flags['ct-pouch-full'] = nil
         Flags['container-full'] = nil
       end
 
@@ -7684,7 +7684,7 @@ RSpec.describe LootProcess do
   describe '#stow_loot ignores other players\' speech and ESP' do
     let(:game_state) { build_game_state }
     let(:sent) { [] }
-    let(:loot_flag_keys) { %w[container-full pouch-full pouch-needs-tie] }
+    let(:loot_flag_keys) { %w[container-full ct-pouch-full pouch-needs-tie] }
 
     # Register the script's own Flags.add statement for key, evaluated inside
     # LootProcess the way initialize runs it.
@@ -7758,7 +7758,7 @@ RSpec.describe LootProcess do
 
     {
       'container-full'  => ["There isn't any more room in the eddy for that.", "There isn't any more room in my bag"],
-      'pouch-full'      => ['You think the soft gem pouch is too full to fit another gem into.', 'You think the pouch is too full to fit another gem into'],
+      'ct-pouch-full'   => ['You think the soft gem pouch is too full to fit another gem into.', 'You think the pouch is too full to fit another gem into'],
       'pouch-needs-tie' => ["You've already got a wealth of gems in there!  You'd better tie it up before putting more gems inside.", "You've already got a wealth of gems in there!  You'd better tie it up before putting more gems inside."]
     }.each do |key, (game_line, spoken)|
       it "sets #{key} on the game's line" do
@@ -7842,6 +7842,148 @@ RSpec.describe LootProcess do
     end
   end
 
+  # lich-5's DRCI.fill_gem_pouch_with_container, which fill_pouch_with_autolooter
+  # calls, registers a Flags matcher of its own named 'pouch-full' for the fill
+  # and deletes it in an ensure. A matcher combat-trainer registered under that
+  # name is replaced by lich-5's and then gone, so after the first autoloot fill
+  # the game's "too full to fit another gem" line on a stow sets nothing, the
+  # full pouch is never swapped and the gem is trashed (Emeshest, 2026-12-11).
+  describe '#stow_loot after an autoloot fill of the gem pouch' do
+    let(:game_state) { build_game_state }
+    let(:sent) { [] }
+
+    # Every Flags.add statement in LootProcess#initialize, evaluated inside
+    # LootProcess the way initialize runs them, whatever names they use.
+    def register_loot_process_flags
+      require 'prism'
+      source = File.read(File.join(__dir__, '..', 'combat-trainer.lic'))
+      flag_adds = lambda do |node|
+        return [node] if node.is_a?(Prism::CallNode) && node.name == :add && node.receiver&.slice == 'Flags'
+
+        node.compact_child_nodes.flat_map { |child| flag_adds.call(child) }
+      end
+      find_node = lambda do |node, &match|
+        return node if match.call(node)
+
+        node.compact_child_nodes.each do |child|
+          found = find_node.call(child, &match)
+          return found if found
+        end
+        nil
+      end
+      loot_class = find_node.call(Prism.parse(source).value) { |n| n.is_a?(Prism::ClassNode) && n.constant_path.slice == 'LootProcess' }
+      initialize = find_node.call(loot_class) { |n| n.is_a?(Prism::DefNode) && n.name == :initialize }
+      flag_adds.call(initialize).each { |call| LootProcess.class_eval(call.slice) }
+    end
+
+    # Feed a raw server line through the registered Flags matchers, the way
+    # lich-5's DRParser.check_events does.
+    def deliver(line)
+      Flags.matchers.each do |key, regexes|
+        match = regexes.lazy.map { |regex| line.match(regex) }.find(&:itself)
+        Flags[key] = match if match
+      end
+    end
+
+    # What lich-5 DRCI.fill_gem_pouch_with_container does to the Flags around
+    # its fill command (lib/dragonrealms/commons/common-items.rb, lich-5
+    # fdcadce4a): Flags.add('pouch-full', /is too full to fit/) first, then
+    # Flags.delete('pouch-full') in its ensure.
+    def lich5_fill_gem_pouch_with_container
+      allow(DRCI).to receive(:fill_gem_pouch_with_container) do |adjective, noun, source, *_rest|
+        Flags.add('pouch-full', /is too full to fit/)
+        begin
+          DRC.bput("fill my #{adjective} #{noun} with my #{source}", 'You fill your')
+        ensure
+          Flags.delete('pouch-full')
+        end
+      end
+    end
+
+    before(:each) do
+      register_loot_process_flags
+      lich5_fill_gem_pouch_with_container
+      allow(DRC).to receive(:left_hand).and_return(nil)
+      allow(DRCI).to receive(:get_item_unsafe).and_return(false)
+      allow(DRCI).to receive(:swap_out_full_gempouch?).and_return(true)
+      allow_any_instance_of(LootProcess).to receive(:pause)
+    end
+
+    after(:each) { Flags.matchers.keys.each { |key| Flags.delete(key) } }
+
+    it 'drops the gem, swaps the full pouch and picks the gem up again' do
+      loot = build_loot_process(gem_nouns: ['agate'], gem_pouch_adjective: 'soft', autoloot_container: 'lootsack',
+                                autoloot_fill_gem_pouch_timer: Time.now - 999, autoloot_fill_gem_pouch_delay: 0,
+                                full_pouch_container: nil, spare_gem_pouch_container: 'pack')
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        case command
+        when 'stow agate'
+          deliver('You pick up a <a exist="45142852" noun="agate">medium cyan agate</a>.')
+          deliver('You think the <a exist="44765517" noun="pouch">soft gem pouch</a> is too full to fit another gem into.')
+          'You pick up'
+        when 'drop my agate' then 'You drop'
+        when 'stow gem' then 'You pick up'
+        else 'You fill your'
+        end
+      end
+
+      loot.send(:fill_pouch_with_autolooter, game_state)
+      loot.send(:stow_loot, 'agate', game_state)
+
+      expect(sent).to eq(['fill my soft pouch with my lootsack', 'stow agate', 'drop my agate', 'stow gem'])
+      expect(DRCI).to have_received(:swap_out_full_gempouch?).with('soft', 'pouch', nil, 'pack', false)
+      expect(game_state).not_to have_received(:unlootable)
+    end
+
+    it 'swaps only for the stow the game called too full, not for the next gem that fits' do
+      loot = build_loot_process(gem_nouns: %w[agate sapphire], gem_pouch_adjective: 'soft', autoloot_container: 'lootsack',
+                                autoloot_fill_gem_pouch_timer: Time.now - 999, autoloot_fill_gem_pouch_delay: 0)
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        case command
+        when 'stow agate'
+          deliver('You pick up a <a exist="45142852" noun="agate">medium cyan agate</a>.')
+          deliver('You think the <a exist="44765517" noun="pouch">soft gem pouch</a> is too full to fit another gem into.')
+          'You pick up'
+        when 'stow sapphire'
+          deliver('You pick up a <a exist="45142851" noun="sapphire">tiny copper-colored sapphire</a>.')
+          deliver('You open your <a exist="44765518" noun="pouch">pouch</a> and put the copper-colored sapphire inside, closing it once more.')
+          'You pick up'
+        when 'drop my agate' then 'You drop'
+        when 'stow gem' then 'You pick up'
+        else 'You fill your'
+        end
+      end
+
+      loot.send(:fill_pouch_with_autolooter, game_state)
+      loot.send(:stow_loot, 'agate', game_state)
+      loot.send(:stow_loot, 'sapphire', game_state)
+
+      expect(sent).to eq(['fill my soft pouch with my lootsack', 'stow agate', 'drop my agate', 'stow gem', 'stow sapphire'])
+      expect(DRCI).to have_received(:swap_out_full_gempouch?).once
+    end
+
+    it 'leaves none of its loot matchers registered once the script ends' do
+      at_exit_blocks = []
+      allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
+      # Another spec redefines the top-level before_dying as a no-op; hand the
+      # block to Script.at_exit as the harness's own does.
+      allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
+      stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
+      allow(XMLData).to receive(:prepared_spell).and_return(nil)
+      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
+
+      # The code after GameState: the before_dying block and the entry point.
+      run_lic_entry('combat-trainer.lic', 'GameState')
+      at_exit_blocks.each(&:call)
+
+      expect(Flags.matchers).to be_empty
+    ensure
+      $COMBAT_TRAINER = nil
+    end
+  end
+
   # The box count behind at_box_limit?, which hunting-buddy's over_box_limit?
   # reads to end a boxes hunt. The game answers "stow <box>" from the ground
   # with "You put your <box> in your <container>." (every real box stow seen in
@@ -7872,7 +8014,7 @@ RSpec.describe LootProcess do
     end
 
     before(:each) do
-      %w[container-full pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
       allow(DRCI).to receive(:get_item_unsafe).and_return(false)
       allow_any_instance_of(LootProcess).to receive(:pause)
     end

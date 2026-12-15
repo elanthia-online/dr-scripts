@@ -782,7 +782,10 @@ class LootProcess
               /#{FLAG_NO_QUOTE}kneels down briefly and draws a knife/i,
               /#{FLAG_NO_QUOTE}cruelly into the body and carving out a chunk/i,
               /#{FLAG_NO_QUOTE}makes additional cuts, purposeful but seemingly at random/i)
-    Flags.add('pouch-full', /#{FLAG_LINE_START}You think the .* is too full to fit another gem into/i)
+    # Not 'pouch-full': lich-5's DRCI.fill_gem_pouch_with_container, which
+    # fill_pouch_with_autolooter calls, adds and then deletes a flag of that
+    # name, and would take this matcher with it after the first autoloot fill.
+    Flags.add('ct-pouch-full', /#{FLAG_LINE_START}You think the .* is too full to fit another gem into/i)
     Flags.add('pouch-needs-tie', /#{FLAG_NO_QUOTE}You'd better tie it up before putting/)
     Flags.add('container-full', /#{FLAG_LINE_START}There isn't any more room/i)
     Flags.add('ct-successful-skin', '^You carefully fit .* into your bundle')
@@ -883,7 +886,7 @@ class LootProcess
   #   ("ironwood crate"), which is not a box noun, so it passes true.
   # @return [void]
   def stow_loot(item, game_state, box: @box_nouns.include?(item))
-    Flags.reset('pouch-full')
+    Flags.reset('ct-pouch-full')
     Flags.reset('pouch-needs-tie')
     Flags.reset('container-full')
 
@@ -919,7 +922,7 @@ class LootProcess
       return
     end
 
-    return unless Flags['pouch-full']
+    return unless Flags['ct-pouch-full']
 
     DRC.bput("drop my #{item}", 'You drop', 'What were')
     unless @spare_gem_pouch_container
@@ -8172,7 +8175,7 @@ before_dying do
   # Still unseen after a safety Vanish: leave it out (GameState#hidden_after_vanish?).
   fput("release spell") if XMLData.prepared_spell && !$COMBAT_TRAINER&.hidden_after_vanish?
   Flags.delete('using-corpse')
-  Flags.delete('pouch-full')
+  Flags.delete('ct-pouch-full')
   Flags.delete('pouch-needs-tie')
   Flags.delete('container-full')
   Flags.delete('ct-successful-skin')
