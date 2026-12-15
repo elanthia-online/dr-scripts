@@ -953,8 +953,18 @@ class LootProcess
       if @gem_nouns.include?(item)
         DRC.bput('stow gem', 'You pick up', 'You get', 'You need a free hand', 'You just can\'t', 'push you over the item limit', 'You stop as you realize the .* is not yours', 'Stow what', 'already in your inventory')
       elsif @box_nouns.include?(item)
+        # A box of the same noun in inventory (a worn crate) took the stow, so
+        # retry by the last two words of the box on the ground. If it is gone
+        # (another player picked it up first), there is nothing left to stow:
+        # under Lich nil.split is [], which would send a bare "stow " that
+        # stows whatever is in hand.
         item_reg = item.split.join('.*')
-        return stow_loot(DRRoom.room_objs.grep(/\b#{item_reg}$/).first.split.last(2).join(' '), game_state, box: true)
+        on_ground = DRRoom.room_objs.grep(/\b#{item_reg}$/).first
+        unless on_ground
+          echo("stow_loot: no #{item} left on the ground to stow, skipping it") if $debug_mode_ct
+          return
+        end
+        return stow_loot(on_ground.split.last(2).join(' '), game_state, box: true)
       else
         reply = DRC.bput("stow other #{item}", *STOW_LOOT_REPLIES)
       end
