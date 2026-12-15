@@ -1499,12 +1499,14 @@ RSpec.describe AttackProcess do
             end
           end
 
-          it 'is not set by the same text from another player' do
+          it 'is not set by the same text from another player, even behind the spell status' do
             game_lines.each do |line|
               player_shapes(line.sub(/\A<[^>]*>&lt; /, '')).each do |shape, spoof|
-                Flags.reset(flag)
-                deliver(spoof)
-                expect(Flags[flag]).to be_falsey, "#{shape} set #{flag}: #{spoof}"
+                ['', '<spell>None</spell>'].each do |prefix|
+                  Flags.reset(flag)
+                  deliver("#{prefix}#{spoof}")
+                  expect(Flags[flag]).to be_falsey, "#{shape} set #{flag}: #{prefix}#{spoof}"
+                end
               end
             end
           end
@@ -7252,11 +7254,15 @@ RSpec.describe 'Spell and ability flags match only the game line' do
       }
     end
 
+    # The target-dead line leaves the main spell prepared on the game side, but
+    # combat-trainer stops waiting on it and prepares the next spell, so none of
+    # the abandoned spell's state may carry into that next spell either.
     {
-      'the loss line (with its spell status element)' => '<spell>None</spell>Your pattern dissipates with the loss of your target.',
-      'the concentration-lapse line'                  => 'Your concentration lapses and you lose your targeting pattern.'
-    }.each do |name, game_line|
-      it "clears all of the lost spell's casting state on #{name}" do
+      'the loss line (with its spell status element)' => ['ct-spelllost', '<spell>None</spell>Your pattern dissipates with the loss of your target.'],
+      'the concentration-lapse line'                  => ['ct-spelllost', 'Your concentration lapses and you lose your targeting pattern.'],
+      'the target-dead line'                          => ['ct-spell-target-dead', 'Your secondary spell pattern dissipates because your target is dead, but the main spell remains intact.']
+    }.each do |name, (flag, game_line)|
+      it "clears all of the abandoned spell's casting state on #{name}" do
         instance, game_state = mid_cast
         deliver(game_line)
 
@@ -7267,18 +7273,27 @@ RSpec.describe 'Spell and ability flags match only the game line' do
           should_invoke: nil, magic_last_spell: nil, magic_last_exp: -1
         )
       end
-    end
 
-    it 'keeps the prepared spell on the target-dead line and only stops waiting on the cast' do
-      instance, game_state = mid_cast
-      deliver('Your secondary spell pattern dissipates because your target is dead, but the main spell remains intact.')
+      # A buff prepared after the reset comes through a path that does not reset
+      # the flag itself, so execute must consume the flag on the first tick or
+      # every later tick would wipe the new spell before it can be cast.
+      it "clears the state once per #{name}, leaving a spell prepared afterwards alone" do
+        instance, game_state = mid_cast
+        deliver(game_line)
+        instance.execute(game_state)
+        expect(Flags[flag]).to be_falsey
 
-      instance.execute(game_state)
+        game_state.casting = true
+        game_state.cast_timer = Time.now
+        instance.instance_variable_set(:@prepared_spell, { 'abbrev' => 'ease' })
+        instance.instance_variable_set(:@should_invoke, [5])
+        instance.execute(game_state)
 
-      expect(casting_state(instance, game_state)).to include(
-        casting: false, casting_sorcery: true, hide_on_cast: true, should_invoke: [10, 10],
-        magic_last_spell: { 'abbrev' => 'fire', 'skill' => 'Targeted Magic' }, magic_last_exp: 12
-      )
+        expect(game_state.casting).to be true
+        expect(game_state.cast_timer).not_to be_nil
+        expect(instance.instance_variable_get(:@prepared_spell)).to eq('abbrev' => 'ease')
+        expect(instance.instance_variable_get(:@should_invoke)).to eq([5])
+      end
     end
   end
 
@@ -7735,8 +7750,11 @@ RSpec.describe LootProcess do
         expect(Flags[key]).to be_truthy
       end
 
-      it "leaves #{key} unset on ESP, say and whisper lines" do
-        player_shapes(spoken).each { |line| deliver(line) }
+      it "leaves #{key} unset on ESP, say and whisper lines, even behind the spell status" do
+        player_shapes(spoken).each do |line|
+          deliver(line)
+          deliver("<spell>None</spell>#{line}")
+        end
         expect(Flags[key]).to be_falsey
       end
     end

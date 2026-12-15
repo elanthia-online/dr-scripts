@@ -2300,19 +2300,18 @@ class SpellProcess
       return true
     end
 
-    # The spell is gone: clear all of its casting state (sub-flags, cast timer,
+    # The spell is gone, or (on the target-dead line) still prepared but no
+    # longer waited on: combat-trainer abandons it and prepares the next spell
+    # either way. Clear all of its casting state (sub-flags, cast timer,
     # cambrinth intent) and its no-gain snapshot, so none of it carries into the
     # next spell. It was never cast, so no-gain must not be counted against it.
-    if Flags['ct-spelllost']
+    # The target-dead line keeps its own flag so that a later change can keep
+    # the still-prepared spell instead; that change must then leave casting set.
+    if Flags['ct-spelllost'] || Flags['ct-spell-target-dead']
       reset_casting_state(game_state)
       @magic_last_spell = nil
       @magic_last_exp = -1
       Flags.reset('ct-spelllost')
-    end
-
-    # The main spell is still prepared: only stop waiting on the cast.
-    if Flags['ct-spell-target-dead']
-      game_state.casting = false
       Flags.reset('ct-spell-target-dead')
     end
 
@@ -2441,8 +2440,9 @@ class SpellProcess
 
   # Clear the casting flags/ivars WITHOUT the success-path side-effects (weapon
   # restore, moon-weapon re-wear, blacklist, command send) that cast_spell runs.
-  # Used by the two non-casting exits -- an aborted prep and the 70s check_timer
-  # recovery -- so stale casting_* sub-flags don't bleed into the next cast.
+  # Used by every exit that abandons a prepared spell without casting it (a
+  # failed or skipped prep, spell loss, the 70s check_timer recovery), so stale
+  # casting_* sub-flags don't bleed into the next cast.
   def reset_casting_state(game_state)
     game_state.casting = false
     game_state.cast_timer = nil
