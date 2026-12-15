@@ -307,8 +307,11 @@ class WorkOrders
     end
 
     if turnin && !continue_order && discipline == 'remedies' && remedy_store
-      bundled = bundle_stored_remedy(item, info['logbook'], quantity)
-      if bundled < quantity
+      bundled, status = bundle_stored_remedy(item, info['logbook'], quantity)
+      if status == :expired
+        @remedy_order_abandoned = true
+        Lich::Messaging.msg('bold', "WorkOrders: The work order expired, so stopping with #{bundled} of #{quantity} bundled.")
+      elsif bundled < quantity
         # Not walked to the master: it would refuse the logbook, and the
         # next plain run would throw the bundled stacks away.
         @remedy_order_abandoned = true
@@ -1323,7 +1326,12 @@ class WorkOrders
   #   no exit status, and the product in hand is remedy's success signal
   #   (remedy.lic header)
   def remedy_items(info, _materials_info, recipe, quantity)
-    bundled = remedy_store ? bundle_stored_remedy(recipe, info['logbook'], quantity) : 0
+    bundled, status = remedy_store ? bundle_stored_remedy(recipe, info['logbook'], quantity) : [0, nil]
+    if status == :expired
+      @remedy_order_abandoned = true
+      Lich::Messaging.msg('bold', "WorkOrders: The work order expired, so stopping with #{bundled} of #{quantity} bundled.")
+      return
+    end
     return if bundled >= quantity
 
     crafts = quantity - bundled
@@ -1334,10 +1342,10 @@ class WorkOrders
     refused = 0
     short = 0
     attempts = 0
-    # At most one craft per stack still owed, plus one more for each
-    # refusal: a bundle reply that matches nothing still uses up its
-    # attempt, so this always ends.
-    while bundled < quantity && attempts < crafts + refused
+    # At most one craft per stack still owed, plus one more for each refusal
+    # and each craft too short for a stack, both capped: a bundle reply that
+    # matches nothing still uses up its attempt, so this always ends.
+    while bundled < quantity && attempts < crafts + refused + short
       attempts += 1
       if attempts > 1
         buy_remedy_herbs(info, recipe, quantity - bundled)
@@ -1360,7 +1368,7 @@ class WorkOrders
           Lich::Messaging.msg('bold', 'WorkOrders: Failed to stow logbook to cut the remedy into stacks')
           break
         end
-        stacks, quality_refused = bundle_remedy_stacks(recipe, info['logbook'], quantity - bundled)
+        stacks, status = bundle_remedy_stacks(recipe, info['logbook'], quantity - bundled)
       when 'You notate', 'You put'
         unless DRCI.put_away_item?('logbook')
           Lich::Messaging.msg('bold', 'WorkOrders: Failed to stow logbook after bundling remedy')
@@ -1420,9 +1428,11 @@ class WorkOrders
   # to the store when there is one and is thrown away when not, and the
   # rest of a craft the logbook refused for quality is thrown away
   # (keep_or_dispose_remedy_rest). A stored stack the logbook refuses is
-  # not thrown away: the piece and the rest go to the crafting bag, out of
-  # the store, so they are neither used for these orders again nor
-  # combined with good stock.
+  # not thrown away: the piece and the rest go back to the store. Each
+  # difficulty asks one quality (challenging orders always superior, hard
+  # always exceptional, in the logs), so stock refused at one difficulty is
+  # still good for an easier one, which is what turnin with a lower
+  # workorder_diff is for.
   #
   # @param recipe [Hash] the base-recipes.yaml remedies entry
   # @param logbook [String] the logbook's discipline, e.g. 'alchemy'
@@ -1430,22 +1440,24 @@ class WorkOrders
   # @param stack [String, nil] the stack's id, held alone; nil for the
   #   remedy in hand
   # @param from_store [Boolean] whether the stack came from the remedy store
-  # @return [Array(Integer, Boolean, String)] the stacks bundled, whether the
-  #   logbook refused one for quality, and the id of what is left (nil for
-  #   nothing)
+  # @return [Array(Integer, Symbol, String)] the stacks bundled; how it
+  #   ended (:done; :short when the remedy had too few uses for one stack;
+  #   :refused when the logbook refused a stack for quality; :expired when
+  #   the order expired; :failed when a step failed, said in a message);
+  #   and the id of what is left (nil for nothing)
   def bundle_remedy_stacks(recipe, logbook, needed, stack: nil, from_store: false)
     noun = recipe['noun']
     stack ||= held_remedy_ids(noun).first
     unless stack
       Lich::Messaging.msg('bold', "WorkOrders: No #{noun} with an id in hand to cut into stacks.")
-      return [0, false, nil]
+      return [0, :failed, nil]
     end
 
     uses = count_remedy_uses(stack)
     if uses.zero?
       Lich::Messaging.msg('bold', "WorkOrders: Could not count the #{noun} (##{stack}) to cut it into stacks; putting it away.")
       from_store ? return_to_store(stack, noun) : DRCI.stow_hands
-      return [0, false, stack]
+      return [0, :failed, stack]
     end
 
     bundled = 0
@@ -1457,12 +1469,12 @@ class WorkOrders
         piece, rest = cut_remedy_stack(stack, noun)
         unless piece
           DRCI.stow_hands
-          return [bundled, false, nil]
+          return [bundled, :failed, nil]
         end
         unless DRCI.put_away_item?("##{rest}")
           Lich::Messaging.msg('bold', "WorkOrders: Could not put the rest of the #{noun} (##{rest}) away to bundle a stack; leaving both stacks in your bags.")
           DRCI.stow_hands
-          return [bundled, false, nil]
+          return [bundled, :failed, nil]
         end
       end
       reply = bundle_item(noun, logbook, dispose_refused: !from_store)
@@ -1473,12 +1485,19 @@ class WorkOrders
         bundled += 1
       elsif BUNDLE_FAILURE_PATTERN.match?(reply)
         # The rest is from the same remedy, so it is no better.
-        refused = true
-        put_remedy_in(piece, @bag, noun) if from_store
+        status = :refused
+        put_remedy_in(piece, remedy_store, noun) if from_store
         break
       elsif reply.start_with?('This work order has expired')
-        # bundle_item has stowed the piece; the rest is in your bags too.
-        return [bundled, :expired]
+        # bundle_item has stowed the piece. Stock goes back to the store; a
+        # craft's uses are kept there when there is one, else left stowed.
+        if from_store
+          put_remedy_in(piece, remedy_store, noun)
+          put_remedy_in(stack, remedy_store, noun) if stack
+        elsif remedy_store
+          [piece, stack].compact.each { |id| keep_or_dispose_remedy_rest(id, recipe, false) }
+        end
+        return [bundled, :expired, nil]
       else
         Lich::Messaging.msg('bold', "WorkOrders: The logbook did not take the #{noun}#{" (#{reply})" unless reply.empty?}.")
         if from_store
@@ -1487,20 +1506,20 @@ class WorkOrders
         else
           DRCI.stow_hands
         end
-        return [bundled, false, nil]
+        return [bundled, :failed, nil]
       end
       break unless stack
       next if DRCI.get_item?("##{stack}")
 
       Lich::Messaging.msg('bold', "WorkOrders: Could not get the rest of the #{noun} (##{stack}) back to bundle; it is in your bags.")
-      return [bundled, false, nil]
+      return [bundled, :failed, nil]
     end
     if stack && from_store
-      put_remedy_in(stack, refused ? @bag : remedy_store, noun)
+      put_remedy_in(stack, remedy_store, noun)
     elsif stack
-      keep_or_dispose_remedy_rest(stack, recipe, refused)
+      keep_or_dispose_remedy_rest(stack, recipe, status == :refused)
     end
-    [bundled, refused, stack]
+    [bundled, status, stack]
   end
 
   # What is left of a crafted remedy after its stacks are bundled. With a
@@ -1737,23 +1756,30 @@ class WorkOrders
   # kept in the remedy store, one stored stack at a time
   # (bundle_remedy_stacks), putting what is left of each back. A stack with
   # too few uses goes back untouched. Stops at the first stored stack the
-  # logbook refuses for quality, which goes to the crafting bag.
+  # logbook refuses for quality (kept in the store for an easier order) and
+  # when the order has expired.
   #
   # @param recipe [Hash] the base-recipes.yaml remedies entry
   # @param logbook [String] the logbook's discipline
   # @param needed [Integer] stacks the order needs
-  # @return [Integer] stacks bundled
+  # @return [Array(Integer, Symbol)] stacks bundled, and :expired when the
+  #   order expired (else nil)
   def bundle_stored_remedy(recipe, logbook, needed)
-    return 0 unless needed.positive?
+    return [0, nil] unless needed.positive?
 
     DRCI.stow_hands
     bundled = 0
+    ended = nil
     label = short_remedy_name(recipe['name'])
     each_stored_remedy(recipe['name']) do |stack|
-      stacks, refused, rest = bundle_remedy_stacks(recipe, logbook, needed - bundled, stack: stack, from_store: true)
+      stacks, status, rest = bundle_remedy_stacks(recipe, logbook, needed - bundled, stack: stack, from_store: true)
       bundled += stacks
-      if refused
-        Lich::Messaging.msg('bold', "WorkOrders: The logbook refused your stored #{label} for quality; moved it from your #{remedy_store} to your #{@bag}, so it is not used for these orders again.")
+      if status == :refused
+        Lich::Messaging.msg('bold', "WorkOrders: The logbook refused your stored #{label} for quality; keeping it in your #{remedy_store} for an easier order.")
+        break
+      end
+      if status == :expired
+        ended = :expired
         break
       end
       break if bundled >= needed
@@ -1761,7 +1787,7 @@ class WorkOrders
       !rest.nil?
     end
     Lich::Messaging.msg('plain', "WorkOrders: Bundled #{bundled} of #{needed} stacks from your stored #{label}.") if bundled.positive?
-    bundled
+    [bundled, ended]
   end
 
   # The most stacks of each remedy the remedy store covers, for a turnin

@@ -2885,7 +2885,7 @@ RSpec.describe WorkOrders do
       allow(DRSkill).to receive(:getxp).and_return(0)
       allow(workorders).to receive(:stored_remedy_limits).and_return({ elixir['name'] => 2 })
       allow(workorders).to receive(:request_work_order).and_return([elixir['name'], 2])
-      allow(workorders).to receive(:bundle_stored_remedy).and_return(2)
+      allow(workorders).to receive(:bundle_stored_remedy).and_return([2, nil])
       allow(workorders).to receive(:complete_work_order)
       allow(workorders).to receive(:remedy_items)
       allow(Lich::Messaging).to receive(:msg)
@@ -2903,12 +2903,20 @@ RSpec.describe WorkOrders do
     end
 
     it 'does not hand in a logbook the store could not fill, and says what to run' do
-      allow(workorders).to receive(:bundle_stored_remedy).and_return(1)
+      allow(workorders).to receive(:bundle_stored_remedy).and_return([1, nil])
       workorders.send(:work_order, 'remedies', nil, true)
 
       expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be(true)
       expect(Lich::Messaging).to have_received(:msg)
         .with('bold', 'WorkOrders: Bundled 1 of 2 stacks from your herb pouch, so not turning the order in. Run ;workorders remedies continue to make the rest.')
+    end
+
+    it 'does not hand in a logbook whose order expired while bundling from the store' do
+      allow(workorders).to receive(:bundle_stored_remedy).and_return([0, :expired])
+      workorders.send(:work_order, 'remedies', nil, true)
+
+      expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be(true)
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: The work order expired, so stopping with 0 of 2 bundled.')
     end
 
     it 'keeps the old turnin without workorders_remedy_container' do
@@ -3549,19 +3557,45 @@ RSpec.describe WorkOrders do
         expect(uses_of(store)).to eq([7])
       end
 
-      it 'moves a stored stack the logbook refuses for quality to the crafting bag, then crafts' do
+      # Review (#8346 open question 1): each difficulty asks one quality, so
+      # stock refused at one is still good for an easier order (turnin with a
+      # lower workorder_diff). It stays in the store.
+      it 'keeps a stored stack the logbook refuses for quality in the store, then crafts' do
         stash('900').then { stacks['900'] = 10 }
         bundle_replies << refused
         crafts << 10
         expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
 
-        # The refused 10 (cut into 5 and 5) is kept, out of the store; the
-        # craft's spare 5 is stored, not combined with it.
-        expect(uses_of(bag).sort).to eq([5, 5])
-        expect(uses_of(store)).to eq([5])
+        # The refused 10 (cut into 5 and 5) and the craft's spare 5, all in
+        # the store, combined into one stack by the spare's store.
+        expect(uses_of(store)).to eq([15])
+        expect(bag).to be_empty
         expect(trashed).to be_empty
         expect(uses_of(in_logbook)).to eq([5])
-        expect(Lich::Messaging).to have_received(:msg).with('bold', /refused your stored refreshment elixir for quality; moved it from your herb pouch to your backpack/)
+        expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: The logbook refused your stored refreshment elixir for quality; keeping it in your herb pouch for an easier order.')
+      end
+
+      it "keeps a craft's uses in the store when the order expires mid-cut" do
+        crafts << 15
+        bundle_replies << notated << expired
+        expect { workorders.send(:remedy_items, info, {}, recipe, 3) }.not_to raise_error
+
+        expect(uses_of(in_logbook)).to eq([5])
+        expect(uses_of(store)).to eq([10])
+        expect(trashed).to be_empty
+      end
+
+      it 'stops when the order expires while bundling from the store, putting the stock back' do
+        stash('900').then { stacks['900'] = 12 }
+        bundle_replies << expired
+        crafts << 10
+        expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+        expect(DRC).not_to have_received(:wait_for_script_to_complete)
+        expect(workorders).not_to have_received(:count_combine_rem)
+        expect(uses_of(store).sum).to eq(12)
+        expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be(true)
+        expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: The work order expired, so stopping with 0 of 2 bundled.')
       end
 
       it 'skips another item the name brings and finds the stack after it' do
@@ -3665,13 +3699,84 @@ RSpec.describe WorkOrders do
       end
     end
 
+    # Review (#8345 item 1): MARK and BREAK by id on a remedy are in no log;
+    # the noun forms are, and Elanthipedia gives them.
+    it 'marks and breaks by noun, the stack held alone' do
+      crafts << 10
+      expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+      expect(commands).to include('mark my elixir at 5', 'break my elixir')
+      expect(commands.grep(/\A(mark|break) #/)).to be_empty
+    end
+
+    it 'does not cut when another stack of the remedy is in hand' do
+      crafts << 10
+      DRC.wait_for_script_to_complete('remedy', [])
+      other = ids.next.to_s
+      stacks[other] = 3
+      hold(other)
+      first = held.first
+      expect(workorders.send(:cut_remedy_stack, first, 'elixir')).to be_nil
+
+      expect(commands.grep(/\A(mark|break) /)).to be_empty
+      expect(Lich::Messaging).to have_received(:msg).with('bold', /is not the only elixir in your hands; not cutting it/)
+    end
+
+    # Review (#8345 item 2): a craft too short for one stack used to spend
+    # its attempt and end the order short without a word.
+    it 'makes another remedy when one comes out under 5 uses' do
+      crafts << 4 << 5
+      expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).twice
+      expect(uses_of(in_logbook)).to eq([5])
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: That remedy came out with fewer than 5 uses; making another (retry 1 of 2).')
+    end
+
+    it 'stops after REMEDY_SHORT_RETRIES short remedies, saying the order is short' do
+      crafts << 3 << 5 << 3 << 3
+      expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+      # Short, bundled, short, short: the third short craft stops the order.
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).exactly(4).times
+      expect(uses_of(in_logbook)).to eq([5])
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: 3 remedies came out with fewer than 5 uses, so stopping with 1 of 2 bundled.')
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: Made 1 of the 2 stacks this order needs; it is not complete.')
+    end
+
+    # Review (#8345 item 3): an order that expires mid-run used to keep
+    # crafting, buying herbs before each craft.
+    it 'stops when the order has expired at the first bundle' do
+      crafts << 10 << 10
+      first_bundle_replies << expired
+      expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).once
+      expect(workorders).to have_received(:count_combine_rem).once
+      expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be(true)
+      expect(trashed).to be_empty
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: The work order expired, so stopping with 0 of 2 bundled.')
+    end
+
+    it 'stops when the order expires while bundling a cut stack' do
+      crafts << 15 << 10
+      bundle_replies << notated << expired
+      expect { workorders.send(:remedy_items, info, {}, recipe, 3) }.not_to raise_error
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).once
+      expect(workorders).to have_received(:count_combine_rem).once
+      expect(uses_of(in_logbook)).to eq([5])
+      expect(trashed).to be_empty
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: The work order expired, so stopping with 1 of 3 bundled.')
+    end
+
     it 'puts the remedy away rather than throw it out when it cannot be counted' do
       crafts << 10
       allow(self).to receive(:answer).and_wrap_original do |original, command|
         command.start_with?('count #') ? '' : original.call(command)
       end
       DRC.wait_for_script_to_complete('remedy', [])
-      expect(workorders.send(:bundle_remedy_stacks, recipe, 'alchemy', 2).first(2)).to eq([0, false])
+      expect(workorders.send(:bundle_remedy_stacks, recipe, 'alchemy', 2).first(2)).to eq([0, :failed])
 
       expect(trashed).to be_empty
       expect(uses_of(bag)).to eq([10])
