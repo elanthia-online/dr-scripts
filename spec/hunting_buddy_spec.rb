@@ -1300,9 +1300,9 @@ RSpec.describe HuntingBuddy do
     end
 
     # "You hear ..." lines that say nothing about anyone being here. Each was
-    # caught in a hunting room by the empty-room check; the sanowret one
-    # (a crystal exhaling on its own) turned down empty rooms. The sanowret line
-    # is in the shape lich-5 hands to Flags: the crystal's object link removed.
+    # seen in a hunting room; the sanowret one (a crystal exhaling on its own)
+    # is the one logs show turning down empty rooms. The sanowret line is in the
+    # shape lich-5 hands to Flags: the crystal's object link removed.
     {
       'a sanowret crystal exhaling' =>
         'You hear in your mind a quiet recollection of wisdom.  Though you think that you could get more knowledge ' \
@@ -1316,15 +1316,45 @@ RSpec.describe HuntingBuddy do
       end
     end
 
+    # The sanowret line as the game sends it, crystal link included. lich-5
+    # strips object links before Flags see a line (DRParser.match_line, #1702);
+    # older lich-5 hands Flags the link. Both shapes must take the room.
+    raw_sanowret = 'You hear in your mind a quiet recollection of wisdom.  Though you think that you could get more ' \
+                   'knowledge if you were to GAZE into the <a exist="39237803" noun="crystal">crystal</a>, you come ' \
+                   'away from the experience with a further understanding of Arcana as the scintillating lights fade again.'
+    {
+      'with its link stripped as lich-5 does' => raw_sanowret.gsub(%r{</?a\b[^>]*>}, ''),
+      'with its link left in'                 => raw_sanowret
+    }.each do |shape, line|
+      it "takes an empty room on the raw sanowret line #{shape}" do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be true
+      end
+    end
+
     # Every other "You hear ..." line may be the only sign of someone hidden,
-    # so it still turns the room down. Real hidden-presence lines.
+    # so it still turns the room down. The last three were seen in hunting
+    # rooms; the first is a control.
     [
       'You hear footsteps nearby.',
       'You hear someone chanting.',
       'You hear the rustling of leaves nearby.',
       'You hear the wind rustling the leaves, or was that something else?'
     ].each do |line|
-      it "still leaves the room on the hidden-presence line: #{line}" do
+      it "still leaves the room on the uncatalogued line: #{line}" do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be false
+      end
+    end
+
+    # Composed near misses: each shares an opening with a skipped line but ends
+    # differently, so the skip list can't widen to the opening alone without a
+    # red spec.
+    [
+      'You hear a low growl nearby.',
+      'You hear a low growl as something pads softly past you.',
+      'You hear a brief rustle of cloth nearby.',
+      'You hear in your mind a faint whisper.'
+    ].each do |line|
+      it "still leaves the room on a near miss of a skipped line: #{line}" do
         expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be false
       end
     end
