@@ -9737,6 +9737,115 @@ RSpec.describe 'TrainerProcess#execute Recall' do
 end
 
 # ===================================================================
+# TrainerProcess -- Favor Orb ability
+#
+# Favor Orb rubs the favor orb so it soaks up experience. Once the orb is
+# full the game answers every rub with "...your sacrifice is properly
+# prepared." and further rubs do nothing, so combat-trainer takes Favor Orb
+# out of training_abilities for the run, with one message. The two replies
+# that mean the orb still wants sacrifice (the ones checkfavors,
+# coordinator and training-manager match) leave it in.
+# ===================================================================
+RSpec.describe 'TrainerProcess#execute Favor Orb' do
+  before(:each) { ct_setup }
+
+  # The game's reply to RUB MY KUNIYO ORB on a full orb, from a hunting log.
+  let(:full_orb_reply) do
+    'The Kuniyo orb feels warm to your touch and has a strong, steady glow.  ' \
+      'The strange tugging sensation is gone, leading you to believe that your sacrifice is properly prepared.'
+  end
+
+  # A Kuniyo worshipper whose only other ability is Hunt, so select_ability
+  # always has something to pick once Favor Orb is gone.
+  def build_trainer(training_abilities)
+    trainer = TrainerProcess.allocate
+    trainer.instance_variable_set(:@favor_god, 'Kuniyo')
+    trainer.instance_variable_set(:@training_abilities, training_abilities)
+    trainer.instance_variable_set(:@skill_map, { 'Favor Orb' => 'Anything', 'Hunt' => 'Perception' })
+    trainer.instance_variable_set(:@combat_training_abilities_target, 34)
+    allow(trainer).to receive(:waitrt?)
+    allow(DRSkill).to receive(:getxp).and_return(0)
+    allow(DRC).to receive(:message)
+    trainer
+  end
+
+  def idle_state
+    double('GameState', danger: false, casting: false, cooldown_timers: {}, retreating?: false)
+  end
+
+  # Answers each bput with the first line that matches one of its patterns, as
+  # DRC.bput returns the matched text ('' on a timeout).
+  def bput_replying(*lines)
+    sent = []
+    allow(DRC).to receive(:bput) do |command, *matches|
+      sent << command
+      regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
+      hit = nil
+      lines.each { |line| break if regexes.any? { |re| (hit = line.match(re)) } }
+      hit ? hit.to_a.first : ''
+    end
+    sent
+  end
+
+  it 'rubs the orb with bput and waits for one of the three rub replies' do
+    trainer = build_trainer({ 'Favor Orb' => 0 })
+    allow(trainer).to receive(:select_ability).and_return('Favor Orb')
+    bput_replying('...the orb is not yet fully prepared.')
+
+    trainer.execute(idle_state)
+
+    expect(DRC).to have_received(:bput).with(
+      'rub my Kuniyo orb',
+      'not yet fully prepared', 'lacking in the type of sacrifice the orb requires', 'your sacrifice is properly prepared'
+    )
+  end
+
+  it 'drops Favor Orb for the run with one message when the orb is full' do
+    abilities = { 'Favor Orb' => 0, 'Hunt' => 0 }
+    trainer = build_trainer(abilities)
+    allow(trainer).to receive(:select_ability).and_return('Favor Orb')
+    bput_replying(full_orb_reply)
+
+    trainer.execute(idle_state)
+
+    expect(abilities).to eq({ 'Hunt' => 0 })
+    expect(DRC).to have_received(:message).once
+    expect(DRC).to have_received(:message).with(/Kuniyo orb is full.*Favor Orb/)
+  end
+
+  it 'stops rubbing a full orb: the next pass trains Hunt instead' do
+    trainer = build_trainer({ 'Favor Orb' => 0, 'Hunt' => 0 })
+    sent = bput_replying(full_orb_reply, 'You take note of 2 creatures')
+    state = idle_state
+
+    3.times { trainer.execute(state) }
+
+    expect(sent).to eq(['rub my Kuniyo orb', 'hunt', 'hunt'])
+    expect(DRC).to have_received(:message).once
+  end
+
+  # Only the fragments checkfavors matches are known for the two not-full
+  # replies, so these lines wrap each fragment in filler.
+  [
+    ['the orb is not yet full', '...the orb is not yet fully prepared.'],
+    ['the orb lacks the right sacrifice', '...it is lacking in the type of sacrifice the orb requires.'],
+    ['the rub gets no known reply (bput timeout)', 'Roundtime: 2 sec.']
+  ].each do |condition, reply|
+    it "keeps Favor Orb and says nothing when #{condition}" do
+      abilities = { 'Favor Orb' => 0, 'Hunt' => 0 }
+      trainer = build_trainer(abilities)
+      allow(trainer).to receive(:select_ability).and_return('Favor Orb')
+      bput_replying(reply)
+
+      trainer.execute(idle_state)
+
+      expect(abilities).to eq({ 'Favor Orb' => 0, 'Hunt' => 0 })
+      expect(DRC).not_to have_received(:message)
+    end
+  end
+end
+
+# ===================================================================
 # Summoned-weapon-aware store/restore (Issue 1 regression)
 #
 # A moon mage (or warrior mage) trains with a SUMMONED weapon whose
