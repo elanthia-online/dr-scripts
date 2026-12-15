@@ -1707,9 +1707,10 @@ class LootProcess
         end
         break
       when /cannot be skinned/
+        # The reply names this creature ("The moradu cannot be skinned"), so
+        # only its noun stops being skinned; other creatures in the hunt still
+        # are, and Skinning stays in the dissection cycle for them.
         game_state.unskinnable(mob_noun)
-        @dissect_cycle_skills.delete("Skinning")
-        @skin = false
         break
       when /That creature cannot/
         # The plain arrange was refused as well: nothing left to try on this
@@ -1817,7 +1818,16 @@ class LootProcess
       game_state.construct(mob_noun) if mob_noun
       game_state.undissectable(mob_noun) if mob_noun
       return false
-    when /While likely a fascinating study/, /That'd be a waste of time./, /You do not yet possess the knowledge/
+    when /While likely a fascinating study/, /That'd be a waste of time./
+      # A construct ("While likely a fascinating study, the marble gargoyle
+      # would not be useful...") or an undead ("That'd be a waste of time. The
+      # rotted remains of the unliving...") cannot be dissected; only that noun
+      # stops, and the other creatures in the hunt are still dissected.
+      game_state.undissectable(mob_noun) if mob_noun
+      return false
+    when /You do not yet possess the knowledge/
+      # The game refuses every dissection below Circle 10, whatever the
+      # creature, so dissection stops for the rest of the run.
       game_state.undissectable(mob_noun) if mob_noun
       @dissect_cycle_skills.delete("First Aid")
       @dissect_cycle_skills.delete("Thanatology") if @dissect_for_thanatology
