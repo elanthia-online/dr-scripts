@@ -4069,7 +4069,9 @@ RSpec.describe HuntingBuddy do
   #
   # The real #find_hunting_room? runs; only lich-5's DRCT.find_empty_room is
   # stubbed, returning false as it does once hunting_room_max_searches rounds
-  # found no room.
+  # found no room. A hunt skipped this way is wound down like every other
+  # skipped hunt: its before scripts ran, so its during scripts are stopped
+  # and its after scripts run.
 
   describe '#main when the room search finds no room' do
     let(:buddy) { HuntingBuddy.allocate }
@@ -4111,7 +4113,7 @@ RSpec.describe HuntingBuddy do
 
     def messages = events.select { |event| event.first == :message }.map(&:last)
 
-    it 'says the hunt was skipped because no hunting room was found, then sets up the next hunt' do
+    it 'says the hunt was skipped because no hunting room was found, runs its after scripts, then sets up the next hunt' do
       run_main({ :zone => 'rats', 'args' => ['a'], 'before' => ['prep'], 'after' => ['wrapup'] },
                { :zone => 'goblins', 'args' => ['b'], 'before' => [], 'after' => [] })
 
@@ -4120,21 +4122,64 @@ RSpec.describe HuntingBuddy do
                              [:run, 'prep', []],
                              [:search, [1, 2]],
                              [:message, '***STATUS*** Skipping hunt because no hunting room was found'],
+                             [:message, '***STATUS*** EXECUTE wrapup'],
+                             [:run, 'wrapup', []],
                              [:search, [3, 4]],
                              [:hunt, ['b']],
                              [:message, '***STATUS*** Returning to safe room: 851']
                            ])
     end
 
-    it 'says the hunt was skipped because it has no :zone: list when the hunt names no zone' do
+    it 'says the hunt was skipped because it has no :zone: list when the hunt names no zone, and runs its after scripts' do
       run_main({ 'args' => ['a'], 'before' => ['prep'], 'after' => ['wrapup'] })
 
       expect(events).to eq([
                              [:message, '***STATUS*** EXECUTE prep'],
                              [:run, 'prep', []],
                              [:message, '***STATUS*** Skipping hunt because it has no :zone: list'],
+                             [:message, '***STATUS*** EXECUTE wrapup'],
+                             [:run, 'wrapup', []],
                              [:message, '***STATUS*** Returning to safe room: 851']
                            ])
+    end
+
+    it 'runs the before and after scripts, and no hunt, for a hunt whose :zone: list is empty' do
+      run_main({ :zone => [], 'args' => ['a'], 'before' => ['prep'], 'after' => ['wrapup'], :duration => 30 })
+
+      expect(events.reject { |event| event.first == :message }).to eq([[:run, 'prep', []], [:run, 'wrapup', []]])
+      expect(buddy).not_to have_received(:hunt)
+    end
+
+    it 'stops the during scripts before the after scripts when the search finds no room' do
+      allow(Script).to receive(:running?) { |name| name == 'tendme' }
+
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'during' => ['tendme'], 'after' => ['wrapup'] })
+
+      expect(events).to eq([
+                             [:search, [1, 2]],
+                             [:message, '***STATUS*** Skipping hunt because no hunting room was found'],
+                             [:message, '***STATUS*** STOP tendme'],
+                             [:stop, 'tendme'],
+                             [:message, '***STATUS*** EXECUTE wrapup'],
+                             [:run, 'wrapup', []],
+                             [:message, '***STATUS*** Returning to safe room: 851']
+                           ])
+      expect(buddy).not_to have_received(:start_script)
+    end
+
+    # Only a next_hunt skip stops a combat-trainer someone else started; a
+    # hunt skipped for any other reason leaves it running, as a moons or
+    # encumbrance skip does.
+    it 'leaves a combat-trainer already running alone when the search finds no room' do
+      allow(Script).to receive(:running?) { |name| name == 'combat-trainer' }
+      allow(buddy).to receive(:stop_combat_trainer).and_return(true)
+
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'after' => ['wrapup'] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because no hunting room was found',
+                              '***STATUS*** EXECUTE wrapup',
+                              '***STATUS*** Returning to safe room: 851'])
+      expect(buddy).not_to have_received(:stop_combat_trainer)
     end
 
     it 'says the hunt was skipped because it has no :zone: list when the list is empty' do
@@ -4145,15 +4190,17 @@ RSpec.describe HuntingBuddy do
       expect(buddy).not_to have_received(:hunt)
     end
 
-    it 'says no hunting room was found when a find_room plugin finds none' do
+    it 'says no hunting room was found, and runs the after scripts, when a find_room plugin finds none' do
       plugin = Object.new
       plugin.define_singleton_method(:find_room) { |*_args| false }
       HuntingBuddy.register_plugin(plugin)
 
-      run_main({ :zone => 'goblins', 'args' => ['a'], 'before' => [], 'after' => [] })
+      run_main({ :zone => 'goblins', 'args' => ['a'], 'before' => [], 'after' => ['wrapup'] })
 
       expect(messages).to eq(['***STATUS*** Skipping hunt because no hunting room was found',
+                              '***STATUS*** EXECUTE wrapup',
                               '***STATUS*** Returning to safe room: 851'])
+      expect(events).to include([:run, 'wrapup', []])
       expect(events).not_to include([:search, [3, 4]])
     ensure
       HuntingBuddy.instance_variable_set(:@registered_plugins, [])
@@ -4561,12 +4608,12 @@ RSpec.describe HuntingBuddy do
       expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
     end
 
-    it 'runs before but not after when no hunting room is found' do
+    it 'runs before and after, but not the hunt, when no hunting room is found' do
       allow(buddy).to receive(:find_hunting_room?).and_return(false)
 
       run_main(hunt_info)
 
-      expect(without_messages).to eq([[:run, 'prep', []]])
+      expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
     end
 
     it 'stops all hunting, running after, when stop_hunting was called during an earlier hunt' do

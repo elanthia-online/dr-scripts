@@ -429,7 +429,8 @@ class HuntingBuddy
   # boxes hunt you have enough boxes for (no scripts run); run the before
   # scripts; skip the hunt for moons, encumbrance or skills (running the
   # after scripts); cast prehunt buffs; find a room (always for the first
-  # hunt, later only when you aren't already in one of the hunt's zones);
+  # hunt, later only when you aren't already in one of the hunt's zones),
+  # skipping the hunt (running the after scripts) when none is found;
   # then run the during scripts around the hunt and the after scripts.
   # Checks the bundling rope and restocks first, unless stop_hunting was
   # called while #initialize ran (the first hunt then stops all hunting at
@@ -472,8 +473,10 @@ class HuntingBuddy
   # A hunt whose room search gives up (or whose find_room plugin finds no
   # room, even for a hunt with no :zone: list), or that has no :zone: to
   # search and no plugin took it, is skipped with a message saying which
-  # (NO_HUNTING_ROOM_SKIP_MESSAGE, NO_HUNTING_ZONE_SKIP_MESSAGE); its
-  # after scripts do not run, and the next hunt is set up as usual.
+  # (NO_HUNTING_ROOM_SKIP_MESSAGE, NO_HUNTING_ZONE_SKIP_MESSAGE); like a
+  # hunt skipped for moons, encumbrance or skills, its during scripts are
+  # stopped and its after scripts run (#skip_hunt), wherever the search left
+  # you, and the next hunt is set up as usual.
   #
   # A hunt's after scripts run in the hunting room, except after a safety
   # Vanish that left you unseen: then hunting-buddy walks to the safe room
@@ -567,13 +570,15 @@ class HuntingBuddy
 
       unless room_found
         # A search called off by a stop ends all hunting; one called off by
-        # a next_hunt skips this hunt (its after scripts run); one that gave
-        # up, or a hunt with no :zone: to search, says so and moves on to
-        # the next hunt.
+        # a next_hunt skips this hunt; one that gave up, or a hunt with no
+        # :zone: to search, says which and skips this hunt. Every skip stops
+        # the during scripts and runs the after scripts, as the before
+        # scripts have run.
         break if end_all_hunting_if_stopped(plan)
         next if skip_hunt_if_next_hunt(plan)
 
-        DRC.message(@no_zone_to_search ? NO_HUNTING_ZONE_SKIP_MESSAGE : NO_HUNTING_ROOM_SKIP_MESSAGE)
+        skip_hunt(@no_zone_to_search ? NO_HUNTING_ZONE_SKIP_MESSAGE : NO_HUNTING_ROOM_SKIP_MESSAGE,
+                  plan.during_actions, plan.after_actions)
         next
       end
 
