@@ -118,4 +118,153 @@ RSpec.describe Repair do
       expect(DRCC).not_to have_received(:stow_crafting_item)
     end
   end
+
+  # lich-5 DRC.get_town_name (common.rb:684) over an excerpt of
+  # $HOMETOWN_REGEX_MAP (drvariables.rb:236): the first town whose pattern
+  # matches the text, else nil.
+  let(:town_patterns) do
+    {
+      'Crossing'      => /^(cross(ing)?)$/i,
+      'Leth Deriel'   => /^(leth( deriel)?)$/i,
+      'Shard'         => /^(shard)$/i,
+      'Riverhaven'    => /^(river|haven|riverhaven)$/i,
+      'Therenborough' => /^(theren(borough)?)$/i,
+      'Langenfirth'   => /^(lang(enfirth)?)$/i,
+      "Mer'Kresh"     => /^(mer'?kresh)$/i,
+      'Hibarnhvidar'  => /^(hib(arnhvidar)?)$/i,
+      'Fang Cove'     => /^(fang( cove)?)$/i
+    }
+  end
+
+  describe '#resolve_town' do
+    before(:each) do
+      allow(DRC).to receive(:message)
+      allow(DRC).to receive(:get_town_name) { |text| town_patterns.find { |_town, pattern| pattern =~ text }&.first }
+      # Hara'jaal is a base-town.yaml key that lich-5's town map does not list.
+      $test_data = OpenStruct.new(town: { 'Crossing' => {}, "Hara'jaal" => {}, 'Knife Clan' => {} })
+      repair.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crossing'))
+    end
+
+    # Bug B1: the town was rebuilt with String#capitalize, which turns
+    # Mer'Kresh into Mer'kresh and leaves the short forms the town argument
+    # accepts (leth, theren, ...) as names base-town.yaml has no entry for.
+    {
+      'leth'   => 'Leth Deriel',
+      'theren' => 'Therenborough',
+      'lang'   => 'Langenfirth',
+      'hib'    => 'Hibarnhvidar',
+      'river'  => 'Riverhaven',
+      'fang'   => 'Fang Cove',
+      'cross'  => 'Crossing'
+    }.each do |typed, town|
+      it "reads the town argument '#{typed}' as #{town}" do
+        expect(repair.resolve_town(typed)).to eq(town)
+      end
+    end
+
+    it "keeps the hometown Mer'Kresh as Mer'Kresh" do
+      repair.instance_variable_set(:@settings, OpenStruct.new(hometown: "Mer'Kresh"))
+      expect(repair.resolve_town(nil)).to eq("Mer'Kresh")
+    end
+
+    it 'accepts a town that lich-5 does not know when base-town.yaml has it under that exact name' do
+      repair.instance_variable_set(:@settings, OpenStruct.new(hometown: "Hara'jaal"))
+      expect(repair.resolve_town(nil)).to eq("Hara'jaal")
+    end
+
+    # The old capitalize-based reading turned 'knife clan' into Knife Clan;
+    # lich-5's town map has no Knife Clan, so the base-town.yaml name is
+    # matched without regard to letter case.
+    it 'accepts a base-town.yaml name written in another letter case' do
+      repair.instance_variable_set(:@settings, OpenStruct.new(hometown: 'knife clan'))
+      expect(repair.resolve_town(nil)).to eq('Knife Clan')
+    end
+
+    it 'takes the town argument over the last drop-off town, repair_town and hometown' do
+      UserVars.last_repair_town = 'Shard'
+      repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'Riverhaven', hometown: 'Crossing'))
+      expect(repair.resolve_town('leth')).to eq('Leth Deriel')
+    end
+
+    it 'takes the last drop-off town over repair_town and hometown' do
+      UserVars.last_repair_town = 'Shard'
+      repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'Riverhaven', hometown: 'Crossing'))
+      expect(repair.resolve_town(nil)).to eq('Shard')
+    end
+
+    it 'takes repair_town over hometown, reading its short form' do
+      repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'theren', hometown: 'Crossing'))
+      expect(repair.resolve_town(nil)).to eq('Therenborough')
+    end
+
+    it 'names the setting and stops when a town setting is not a town' do
+      repair.instance_variable_set(:@settings, OpenStruct.new(repair_town: 'Crosing', hometown: 'Crossing'))
+      expect { repair.resolve_town(nil) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Could not identify town for repair_town: Crosing')
+    end
+
+    # The last drop-off town is read before repair_town and hometown, so a
+    # value that is not a town would stop every later run. The old code
+    # cleared it on the way out; this keeps that.
+    it 'clears a last drop-off town that is not a town before stopping, so the next run falls back' do
+      UserVars.last_repair_town = 'Crosing'
+      expect { repair.resolve_town(nil) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Could not identify town for last_repair_town: Crosing')
+      expect(DRC).to have_received(:message).with('Cleared last_repair_town. The next run uses repair_town or hometown.')
+      expect(UserVars.last_repair_town).to be_nil
+    end
+
+    it 'keeps the last drop-off town when the bad value came from elsewhere' do
+      UserVars.last_repair_town = 'Shard'
+      expect { repair.resolve_town('Crosing') }.to raise_error(SystemExit)
+      expect(UserVars.last_repair_town).to eq('Shard')
+    end
+
+    it 'stops when no town is set anywhere' do
+      repair.instance_variable_set(:@settings, OpenStruct.new)
+      expect { repair.resolve_town(nil) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/No town to repair in/)
+    end
+  end
+
+  # The whole start-up, from the command line to the repair shop it uses.
+  describe '.new choosing the town' do
+    let(:leth_repairer) { { 'id' => 8_888, 'name' => 'Sedreg' } }
+    let(:merkresh_repairer) { { 'id' => 9_999, 'name' => 'Ruuzik' } }
+
+    around do |example|
+      saved = $HOMETOWN_REGEX
+      $HOMETOWN_REGEX = Regexp.union(town_patterns.values)
+      example.run
+    ensure
+      $HOMETOWN_REGEX = saved
+    end
+
+    before(:each) do
+      $parse_args_model = true
+      allow(DRC).to receive(:message)
+      allow(DRC).to receive(:get_town_name) { |text| town_patterns.find { |_town, pattern| pattern =~ text }&.first }
+      allow(EquipmentManager).to receive(:new).and_return(double('EquipmentManager', empty_hands: true))
+      allow_any_instance_of(Repair).to receive(:get_settings).and_return(OpenStruct.new(hometown: "Mer'Kresh"))
+      allow_any_instance_of(Repair).to receive(:prep_full_repair).and_return(['hammer'])
+      allow_any_instance_of(Repair).to receive(:repair_gear)
+      allow_any_instance_of(Repair).to receive(:pickup_repaired_items)
+      $test_data = OpenStruct.new(
+        town: { 'Leth Deriel' => { 'metal_repair' => leth_repairer }, "Mer'Kresh" => { 'metal_repair' => merkresh_repairer } },
+        crafting: { 'blacksmithing' => {} }
+      )
+    end
+
+    it "goes to Leth Deriel's repairer for ';repair leth'" do
+      $script_vars = ArgParserModel.script_vars('leth')
+      expect_any_instance_of(Repair).to receive(:repair_gear).with(['hammer'], leth_repairer, nil)
+      Repair.new
+    end
+
+    it "goes to Mer'Kresh's repairer for a Mer'Kresh hometown" do
+      $script_vars = []
+      expect_any_instance_of(Repair).to receive(:repair_gear).with(['hammer'], merkresh_repairer, nil)
+      Repair.new
+    end
+  end
 end

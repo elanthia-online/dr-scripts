@@ -35,8 +35,7 @@ class Repair
     @bag            = @settings.crafting_container
     @bag_items      = @settings.crafting_items_in_container
     @cash_on_hand   = @settings.repair_withdrawal_amount
-    low_town        = args.town || UserVars.last_repair_town || @settings.repair_town || @settings.hometown
-    @town           = low_town.split.map(&:capitalize).join(' ')
+    @town           = resolve_town(args.town)
     @force_repair   = args.force_repair
     @repair_timer   = @settings.repair_timer
     @sort_head      = @settings.sort_auto_head
@@ -78,6 +77,42 @@ class Repair
       repair_gear(gear_list, repair_info, args.self_repair)
       pickup_repaired_items(repair_info) unless args.self_repair
     end
+  end
+
+  # The town to repair in: the town argument, else the town of the last
+  # drop-off, else the repair_town setting, else hometown. The first one set
+  # is read with DRC.get_town_name, so short forms (leth, theren, fang) and
+  # names like Mer'Kresh find their base-town.yaml entry; a town that lich-5
+  # does not list is still accepted under its base-town.yaml name, in any
+  # letter case (as the old capitalize-based reading accepted 'knife clan').
+  # A value that is neither stops the script rather than walking elsewhere
+  # (clearing it first when it was the last drop-off town).
+  # @param town_arg [String, nil] the town argument, if one was given
+  # @return [String] the base-town.yaml name of the town
+  def resolve_town(town_arg)
+    source, name = [
+      ['town argument', town_arg],
+      ['last_repair_town', UserVars.last_repair_town],
+      ['repair_town', @settings.repair_town],
+      ['hometown', @settings.hometown]
+    ].find { |_source, value| value }
+    unless name
+      DRC.message('No town to repair in: set hometown in your settings, or name a town.')
+      exit
+    end
+
+    town = DRC.get_town_name(name.to_s) || get_data('town').to_h.keys.map(&:to_s).find { |key| key.casecmp?(name.to_s) }
+    return town if town
+
+    DRC.message("Could not identify town for #{source}: #{name}")
+    DRC.message("To avoid ambiguity, please use the town's full name: https://elanthipedia.play.net/Category:Cities")
+    if source == 'last_repair_town'
+      # Read before repair_town and hometown, so leaving it would stop every
+      # later run too; the old code cleared it here as well.
+      UserVars.last_repair_town = nil
+      DRC.message('Cleared last_repair_town. The next run uses repair_town or hometown.')
+    end
+    exit
   end
 
   def prep_full_repair
