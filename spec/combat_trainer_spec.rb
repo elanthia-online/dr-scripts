@@ -1870,6 +1870,86 @@ RSpec.describe AttackProcess do
         expect(Flags['ct-powershot-ammo'][:ammo]).to eq('stone')
       end
 
+      describe 'when the game sends the message after other text on the same line' do
+        # Real game lines (logs, 2026-12): a powershot that reveals a hidden moth arrives
+        # as one line behind the reveal, and a weapon swap's unload reply puts the
+        # stop-aiming text mid-sentence. Shown as DRParser.match_line leaves them
+        # (object links removed, bold kept), which is what Flags are matched against.
+        {
+          'stone behind a void-black moth reveal' => [
+            'You point at <pushBold/>a void-black umbral moth<popBold/>, ruining <pushBold/>its<popBold/> hiding place.With a loud twang, you let fly your stone!',
+            'stone'
+          ],
+          'arrow behind a fuligin moth reveal'    => [
+            'You point at <pushBold/>a fuligin umbral moth<popBold/>, ruining <pushBold/>its<popBold/> hiding place.With a loud twang, you let fly your arrow!',
+            'arrow'
+          ],
+          'bolt behind a fuligin moth reveal'     => [
+            'You point at <pushBold/>a fuligin umbral moth<popBold/>, ruining <pushBold/>its<popBold/> hiding place.With a loud twang, you let fly your bolt!',
+            'bolt'
+          ]
+        }.each do |shape, (line, ammo)|
+          it "sets ct-powershot-ammo with the #{shape}" do
+            Flags.reset('ct-powershot-ammo')
+
+            deliver(line)
+
+            expect(Flags['ct-powershot-ammo']).to be_truthy
+            expect(Flags['ct-powershot-ammo'][:ammo]).to eq(ammo)
+          end
+        end
+
+        it 'sets ct-aim-failed when the unload reply says the full left hand stopped the aim' do
+          Flags.reset('ct-aim-failed')
+
+          deliver('Since your left hand is now full, you stop aiming.')
+
+          expect(Flags['ct-aim-failed']).to be_truthy
+        end
+
+        it 'does not set either flag when another player says the same line' do
+          ['You point at a void-black umbral moth, ruining its hiding place.With a loud twang, you let fly your stone!',
+           'Since your left hand is now full, you stop aiming.'].each do |line|
+            player_shapes(line).each do |shape, spoof|
+              Flags.reset('ct-powershot-ammo')
+              Flags.reset('ct-aim-failed')
+
+              deliver(spoof)
+
+              expect(Flags['ct-powershot-ammo']).to be_falsey, "#{shape} set ct-powershot-ammo: #{spoof}"
+              expect(Flags['ct-aim-failed']).to be_falsey, "#{shape} set ct-aim-failed: #{spoof}"
+            end
+          end
+        end
+
+        it 'stows the fired bolt and marks the latchbow unloaded after a powershot that revealed a moth' do
+          loaded = false
+          gs = gs_double(weapon_name: 'latchbow', dual_load?: false, aiming_trainables: [])
+          allow(gs).to receive(:loaded=) { |value| loaded = value }
+          allow(gs).to receive(:loaded) { loaded }
+          allow(gs).to receive(:use_charged_maneuver).with('powershot') do
+            deliver('You point at <pushBold/>a fuligin umbral moth<popBold/>, ruining <pushBold/>its<popBold/> hiding place.' \
+                    'With a loud twang, you let fly your bolt!')
+            true
+          end
+          sent = []
+          allow(DRC).to receive(:bput) do |command, *_patterns|
+            sent << command
+            reply = command.start_with?('load') ? 'You reach into your quiver to load the blackwood latchbow with your last blunt-tipped bolt.' : 'You pick up a blunt-tipped bolt.'
+            deliver(reply)
+            reply
+          end
+          ap = build_attack(firing_check: 2)
+
+          ap.send(:attack_aimed, 'powershot', gs)
+
+          expect(sent).to eq(['load my latchbow', 'stow my bolt'])
+          expect(loaded).to be false
+          expect(ap.instance_variable_get(:@firing_check)).to eq(0)
+          expect(Flags['ct-powershot-ammo']).to be_falsey
+        end
+      end
+
       it 'engages on the game "Face what?" but not on a player saying it' do
         gs = gs_double
         player_shapes('Face what?').each_value { |line| deliver(line) }
