@@ -7043,7 +7043,8 @@ class GameState
     @stances = normalize_stances(settings.stances)
     echo("Modified stances: #{@stances}") if $debug_mode_ct
 
-    @weapons_to_train = settings.weapon_training
+    # A copy: gain_check deletes suppressed skills from it for this hunt only.
+    @weapons_to_train = settings.weapon_training.dup
     echo("  @weapons_to_train: #{@weapons_to_train}") if $debug_mode_ct
     if is_brawling_ranged?
       echo('  Augmenting ranged groups due to brawling with blowgun') if $debug_mode_ct
@@ -7405,17 +7406,38 @@ class GameState
     whirlwind_trainables.include?(weapon_skill)
   end
 
+  # Stows the whirlwind offhand weapon while whirlwinding with something in the
+  # left hand. Stows nothing when the whirlwind offhand skill has no weapon in
+  # weapon_training: EquipmentManager#stow_weapon(nil) stows both hands.
+  #
+  # @return [Boolean, nil] what EquipmentManager#stow_weapon returned, or nil
+  #   when nothing was stowed
+  # @note Sends game commands through EquipmentManager.
   def sheath_whirlwind_offhand
     return unless currently_whirlwinding && DRC.left_hand
 
-    @equipment_manager.stow_weapon(whirlwind_offhand_name)
+    weapon = whirlwind_offhand_name
+    return unless weapon
+
+    @equipment_manager.stow_weapon(weapon)
   end
 
+  # Stows the offhand weapon that trains +skill+. Brawling and Tactics hold no
+  # offhand weapon, and a skill with no weapon in weapon_training stows nothing:
+  # EquipmentManager#stow_weapon(nil) stows both hands.
+  #
+  # @param skill [String] the offhand weapon skill, e.g. "Small Edged"
+  # @return [Boolean, nil] what EquipmentManager#stow_weapon returned, or nil
+  #   when nothing was stowed
+  # @note Sends game commands through EquipmentManager.
   def sheath_offhand_weapon(skill)
     return if skill.eql?('Brawling')
     return if skill.eql?('Tactics')
 
-    @equipment_manager.stow_weapon(weapon_training[skill])
+    weapon = weapon_training[skill]
+    return unless weapon
+
+    @equipment_manager.stow_weapon(weapon)
   end
 
   def engage
@@ -8526,9 +8548,12 @@ class GameState
   end
 
   # Determine the weapon skill to train offhand while aiming a ranged weapon.
+  #
+  # @return [String, nil] the skill, or nil when no aiming_trainables skill can
+  #   go in the offhand now
   def determine_aiming_skill
     damaris_weapon_options = get_damaris_weapon_options(weapon_name)
-    options = @aiming_trainables
+    options = offhand_candidates(@aiming_trainables)
     options -= [weapon_skill] # can't be your mainhand skill, it's in your main hand
     options -= $twohanded_skills # can't be a twohanded skill, you need both hands
     options -= $aim_skills # can't use aimable weapons in your offhand
@@ -8574,9 +8599,12 @@ class GameState
   end
 
   # Determine the weapon skill to equip offhand to perform a doublestrike maneuver.
+  #
+  # @return [String, nil] the skill, or nil when no doublestrike_trainables skill
+  #   can go in the offhand now
   def determine_doublestrike_skill
     damaris_weapon_options = get_damaris_weapon_options(weapon_name)
-    options = @doublestrike_trainables
+    options = offhand_candidates(@doublestrike_trainables)
     options -= [weapon_skill] # can't be your main hand skill, it's in your main hand
     options -= $twohanded_skills # can't be a twohanded skill, you need both hands
     options -= $aim_skills # can't use aimable weapons in your offhand
@@ -8602,11 +8630,14 @@ class GameState
   end
 
   # Determine the weapon skill to equip offhand to use while whirlwinding.
+  #
+  # @return [String, nil] the skill, or nil when the main hand weapon is
+  #   two-handed or no whirlwind_trainables skill can go in the offhand now
   def determine_whirlwind_weapon_skill
     return if twohanded_weapon_skill?
 
     damaris_weapon_options = get_damaris_weapon_options(weapon_name)
-    options = @whirlwind_trainables
+    options = offhand_candidates(@whirlwind_trainables)
     options -= [weapon_skill] # can't be your main hand skill, it's in your main hand
     options -= $twohanded_skills # can't be a twohanded skill, you need both hands
     options -= weapon_training.select { |_skill, weapon| weapon == weapon_training[weapon_skill] }.keys # can't be same weapon that's equipped in your mainhand
@@ -8668,6 +8699,20 @@ class GameState
   attr_reader :aiming_trainables, :summoned_weapons
 
   private
+
+  # The skills from an offhand picker's list it may still train this hunt:
+  # those with a weapon in weapon_training (Tactics needs none), minus the
+  # skills suppressed for the offhand. gain_check deletes a suppressed skill
+  # from weapon_training, so this also drops main hand suppressions; a skill
+  # with no weapon would wield nothing and then stow both hands.
+  #
+  # @param trainables [Array<String>] aiming_trainables, doublestrike_trainables
+  #   or whirlwind_trainables
+  # @return [Array<String>] a new array in the order of +trainables+
+  # @api private
+  def offhand_candidates(trainables)
+    trainables.select { |skill| skill == 'Tactics' || weapon_training.key?(skill) } - @offhand_blacklist
+  end
 
   # Builds the per-weapon-skill stance orders from the stances: setting, one list per
   # weapon skill holding each of STANCE_SKILLS once: the valid entries in the order given,
