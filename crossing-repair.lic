@@ -178,11 +178,11 @@ class CrossingRepair
     start_performance(settings)
 
     # Calls the repair prep and validation method. Makes sure we're ready and able to repair.
-    # Grabs a hash of the items to repair at leather and metal, respectively.
+    # Gets the repairer and the items to hand in there.
     repair_info = repair_prep(town, settings)
     @repairers = repair_info.keys
 
-    # Run through each item with respective metal or leather repairer, turning in items for repair.
+    # Hand each item in at the repairer.
     # Stop handing in as soon as something can't be put away (carrying on fills the other hand),
     # or a repairer can't be reached (the timer must not be reset as if the items were repaired).
     # The tickets already out are collected first, while a hand is still free, so a stopped
@@ -245,31 +245,22 @@ class CrossingRepair
   end
 
   # This method is designed to prep for repair by checking if we have a bank specified for the
-  # town in base-town.yaml, and checking if we have leather and/or metal items to repair and if
-  # there is a requisite metal or leather repair person specified in base-town.yaml.
+  # town in base-town.yaml, and checking that base-town.yaml lists a repairer for the town.
   # If we don't have the proper specifications in base-town.yaml, warn user, direct to submit issue.
-  # Returns: the hash of items to repair at either metal/leather repairer.
+  # Returns: the repairer => the items to hand in (one repairer: every repairer repairs every item).
   def repair_prep(town, settings)
     DRC.message("Validating currency, bank and repairers...") if $debug_mode_crossing_repair
 
-    # Populate a hash of leather items to repair, and metal items to repair, based on user's
-    # yaml list of equipment. While having to repair different items at leather vs. metal
-    # repair is deprecated, we still need to support the legacy settings.
-    leather_items_to_repair = @equipment_manager.items.select(&:leather).reject(&:skip_repair)
-    metal_items_to_repair = @equipment_manager.items.reject(&:leather).reject(&:skip_repair)
-
-    # Updates to DR now allow all items to be repaired at any repairer - whether historically
-    # a metal or leather repairer. In order to maintain legacy code functionality, we'll still
-    # accept specification that an item is leather or metal, but we'll be smart about towns
-    # that have only one type of repairer, and repair all items when we can, even if only one
-    # repair type is specified for the target town.
-    leather_repairer = @hometown_data['leather_repair'] || @hometown_data['metal_repair']
-    metal_repairer = @hometown_data['metal_repair'] || @hometown_data['leather_repair']
+    # Every repairer repairs every item, so every item goes to one repairer: the
+    # town's first in base-town.yaml, or the one town_repairer picks. is_leather
+    # no longer splits the gear.
+    items_to_repair = @equipment_manager.items.reject(&:skip_repair)
+    repairer = town_repairer(town || settings['hometown'], settings.town_repairer)
 
     # If we have no repairers specified for this town, message user to specify a different town.
     # If they believe a repairer should exist for this town, direct them to submit an issue. Exit.
     # Checked before the bank, so a town with no repairer doesn't withdraw coin for nothing.
-    unless leather_repairer || metal_repairer
+    unless repairer
       DRC.message("No repairers found for #{town || settings['hometown']} in base-town.yaml. Please choose a different town.")
       DRC.message("To add repairers for this town, please submit an issue on GitHub:")
       DRC.message("https://github.com/elanthia-online/dr-scripts/issues")
@@ -307,13 +298,7 @@ class CrossingRepair
     end
 
     # If we've not exited above, we're validated ready to repair.
-    # Populate a hash of items to repair at either leather or metal repairer, or both.
-    leather_repair_info = { leather_repairer => leather_items_to_repair }
-    metal_repair_info = { metal_repairer => metal_items_to_repair }
-    repair_info = leather_repair_info.merge(metal_repair_info) { |_key, old, new| old + new }
-
-    # Return our above repair info hash: leather, metal, or both.
-    return repair_info
+    { repairer => items_to_repair }
   end
 
   # Hands in each item at the repairer, who repair_handler has already walked to.
@@ -373,7 +358,8 @@ class CrossingRepair
     when "There isn't a scratch on that", "I will not repair something that isn't broken", "Lucky for you!  That isn't damaged!", "I don't repair those here", "You can't hand this weapon to another person!"
       put_away_item(item.name)
     when "I don't work on those here"
-      echo "*** ITEM HAS IMPROPER is_leather FLAG: #{item.short_name} ***"
+      # Every repairer repairs every item, so this reply is not expected any more.
+      DRC.message("*** #{repairer} does not work on your #{item.short_name}. Putting it back, unrepaired. ***")
       put_away_item(item.name)
     when REPAIR_QUOTE
       @quoted_cost = reply[REPAIR_QUOTE, :cost].delete(',').to_i
@@ -633,6 +619,61 @@ class CrossingRepair
       "To repair elsewhere, set it to a town's full name: https://elanthipedia.play.net/Category:Cities"
     ]
     nil
+  end
+
+  # The town's repairers, the town's default first: its `repairers` list, else
+  # its metal then its leather repairer (the older keys, which a
+  # data/custom/base-town.yaml copied before the list keeps). A repairer under
+  # both old keys is listed once; `repairers` written as one entry is that
+  # entry; an entry without an id and a name is skipped. The same reading as
+  # repair.lic's and lich-5's DRCT.town_repairers (lich-5 PR #2624); this copy
+  # goes when crossing-repair is retired in favour of ;repair, or a lich-5
+  # release ships the helper.
+  #
+  # @param data [Hash, nil] the town's base-town.yaml entry
+  # @return [Array<Hash>] each {'id' => room, 'name' => repairer}
+  def town_repairers(data)
+    return [] unless data.is_a?(Hash)
+
+    list = data['repairers']
+    list = [list] if list.is_a?(Hash)
+    list = [data['metal_repair'], data['leather_repair']] unless list.is_a?(Array) && !list.empty?
+    list.select { |entry| entry.is_a?(Hash) && entry['id'] && entry['name'].is_a?(String) }
+        .uniq { |entry| [entry['id'], entry['name']] }
+  end
+
+  # The repairer the items go to in the repair town: the first town_repairer
+  # name that repairs there, else the town's default (the first of
+  # town_repairers). Names of repairers in other towns are passed over
+  # quietly; a name that is no repairer in any town is named, and so is a
+  # setting that is not a name or a list of names. As repair.lic's.
+  #
+  # @param town [String] the repair town
+  # @param preferred [String, Array<String>, nil] the town_repairer setting
+  # @return [Hash, nil] {'id' => room, 'name' => repairer}; nil when the town
+  #   has no repairer
+  def town_repairer(town, preferred)
+    candidates = town_repairers(@hometown_data)
+    return nil if candidates.empty?
+
+    default = candidates.first
+    list = preferred.is_a?(Array) ? preferred.flatten : [preferred]
+    unless list.all? { |name| name.nil? || name.is_a?(String) }
+      DRC.message("town_repairer takes a name or a list of names; using #{default['name']} in #{town}.")
+      return default
+    end
+    names = list.compact.map(&:strip).reject(&:empty?).uniq(&:downcase)
+    return default if names.empty?
+
+    chosen = names.lazy.filter_map { |name| candidates.find { |entry| entry['name'].casecmp?(name) } }.first || default
+    known = get_data('town').to_h.each_value.flat_map { |data| town_repairers(data) }.map { |entry| entry['name'].downcase }
+    unknown = names.reject { |name| known.include?(name.downcase) }
+    unless unknown.empty?
+      listed = unknown.size == 1 ? unknown.first : "#{unknown[0..-2].join(', ')} and #{unknown.last}"
+      verb = unknown.size == 1 ? 'is no repairer' : 'are no repairers'
+      DRC.message("town_repairer #{listed} #{verb} in base-town.yaml; using #{chosen['name']} in #{town}.")
+    end
+    chosen
   end
 
   # @param town [String] a base-town.yaml town name

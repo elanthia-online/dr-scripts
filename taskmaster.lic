@@ -40,7 +40,7 @@
 
 class TaskMaster
   # Printed (bold) each time taskmaster starts, so a log shows which copy ran.
-  VERSION = '2026.12.13.1'
+  VERSION = '2026.12.13.2'
 
   # Stock base => [stock name, room to order it in]. restock tops up cloth,
   # leather, yarn and thread for marathon runs; thread is the cotton spool
@@ -6810,13 +6810,15 @@ class TaskMaster
     RANGU
   end
 
-  # Crossing's town repairer in base-town.yaml: metal_repair, else
-  # leather_repair (each repairs every tool).
+  # Crossing's town repairer in base-town.yaml: the first of its
+  # `repairers` list, else metal_repair, else leather_repair (the older
+  # keys, in a data/custom/base-town.yaml copied before the list); every
+  # repairer repairs every tool.
   #
   # @return [Hash{String => Object}, nil]
   def town_repairer
     data = get_data('town')&.[](REPAIR_TOWN)
-    entry = data && (data['metal_repair'] || data['leather_repair'])
+    entry = data && (data['repairers']&.first || data['metal_repair'] || data['leather_repair'])
     entry && entry['id'] && entry['name'] ? { 'id' => entry['id'], 'name' => entry['name'] } : nil
   end
 

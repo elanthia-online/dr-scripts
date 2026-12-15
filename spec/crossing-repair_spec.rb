@@ -525,6 +525,58 @@ RSpec.describe CrossingRepair do
     end
   end
 
+  # Every repairer repairs every item: one repairer per run, the town's first
+  # in base-town.yaml's repairers list or the one town_repairer picks.
+  describe '#repair_prep: the repairer' do
+    let(:dagul) { { 'id' => 12_218, 'name' => 'Dagul' } }
+    let(:kamze) { { 'id' => 12_209, 'name' => 'Kamze' } }
+    let(:hauberk) { OpenStruct.new(name: 'hauberk', short_name: 'hauberk', leather: false, skip_repair: false) }
+    let(:jerkin) { OpenStruct.new(name: 'jerkin', short_name: 'jerkin', leather: true, skip_repair: false) }
+    let(:shield) { OpenStruct.new(name: 'shield', short_name: 'shield', leather: false, skip_repair: true) }
+
+    before do
+      allow(equipment_manager).to receive(:items).and_return([hauberk, jerkin, shield])
+      repair.instance_variable_set(:@repair_withdrawal_amount, 10_000)
+      repair.instance_variable_set(:@skip_bank, false)
+      allow(DRCM).to receive(:wealth).and_return(0)
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+      $test_data = OpenStruct.new(town: { 'Therenborough' => { 'repairers' => [dagul, kamze] } })
+    end
+
+    def prep(town_repairer: nil, data: { 'repairers' => [dagul, kamze] })
+      repair.instance_variable_set(:@hometown_data, { 'currency' => 'Lirums', 'deposit' => { 'id' => 1 } }.merge(data))
+      repair.repair_prep('Therenborough', OpenStruct.new(hometown: 'Therenborough', town_repairer: town_repairer))
+    end
+
+    it "sends every item, leather-flagged or not, to the town's first repairer" do
+      expect(prep).to eq({ dagul => [hauberk, jerkin] })
+    end
+
+    it 'sends them to the repairer town_repairer names' do
+      expect(prep(town_repairer: 'kamze')).to eq({ kamze => [hauberk, jerkin] })
+    end
+
+    it 'names a town_repairer that is no repairer anywhere and uses the first' do
+      expect(prep(town_repairer: 'Kamzee')).to eq({ dagul => [hauberk, jerkin] })
+      expect(DRC).to have_received(:message).with('town_repairer Kamzee is no repairer in base-town.yaml; using Dagul in Therenborough.')
+    end
+
+    it 'reads an older data/custom copy: metal_repair first, then leather_repair' do
+      expect(prep(data: { 'metal_repair' => dagul, 'leather_repair' => kamze })).to eq({ dagul => [hauberk, jerkin] })
+    end
+
+    it 'takes a repairers written as one entry' do
+      expect(prep(data: { 'repairers' => kamze })).to eq({ kamze => [hauberk, jerkin] })
+    end
+
+    it "uses Kamze in Langenfirth, the shipped data's first repairer there" do
+      langenfirth = YAML.load_file(File.expand_path('../data/base-town.yaml', __dir__), aliases: true)['Langenfirth']
+      repair.instance_variable_set(:@hometown_data, langenfirth)
+
+      expect(repair.repair_prep('Langenfirth', OpenStruct.new(hometown: 'Langenfirth')).keys.map { |r| r['name'] }).to eq(['Kamze'])
+    end
+  end
+
   describe '#tickets_left?' do
     it 'stops the run when there is no free hand to pick up a ticket' do
       responses['get my Granzer ticket'] = 'You need a free hand'

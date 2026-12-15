@@ -13674,6 +13674,33 @@ RSpec.describe TaskMaster do
       expect(tm.repairer_for).to eq('id' => 1234, 'name' => 'Tanner')
     end
 
+    it "takes the first of Crossing's repairers list with town" do
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'repairers' => [{ 'id' => 1234, 'name' => 'Tanner' }, { 'id' => 19_093, 'name' => 'Catrox' }] } })
+
+      expect(tm.repairer_for).to eq('id' => 1234, 'name' => 'Tanner')
+    end
+
+    it "prefers the repairers list to the older keys, and the metal repairer to the leather one in an older data/custom copy" do
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'repairers'    => [{ 'id' => 1, 'name' => 'Listed' }],
+                                                                   'metal_repair' => { 'id' => 2, 'name' => 'Metal' } } })
+      expect(tm.repairer_for).to eq('id' => 1, 'name' => 'Listed')
+
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'leather_repair' => { 'id' => 3, 'name' => 'Leather' },
+                                                                   'metal_repair'   => { 'id' => 2, 'name' => 'Metal' } } })
+      expect(tm.repairer_for).to eq('id' => 2, 'name' => 'Metal')
+    end
+
+    it "says so and uses Rangu with town when Crossing's repairers list is empty" do
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'repairers' => [] } })
+
+      expect(tm.repairer_for).to eq('id' => 19_209, 'name' => 'Rangu')
+      expect(DRC).to have_received(:message).with('No repairer for Crossing in the data (task_repair_by town); using Rangu.')
+    end
+
     it "is the task's discipline repairer from base-crafting.yaml with task_type" do
       expectations = { 'nezhiri' => ['remedies', 8860], 'zasele' => ['tailoring', 16_659], 'poltu' => ['blacksmithing', 8776],
                        'bradyn' => ['shaping', 19_209], 'dorhum' => ['artificing', 19_209] }
@@ -13703,7 +13730,7 @@ RSpec.describe TaskMaster do
 
     it "leaves a tool with Crossing's repairer (town) on a bare prompt with no cost on the line (Fang Cove's wording), and notes it there" do
       tm = repairer(npc: 'zasele', task_repair_by: 'town', task_hometown: 'Fang Cove')
-      catrox = town_data['Crossing']['metal_repair']
+      catrox = town_data['Crossing']['repairers'].first
       sent = []
       replies = ["#{catrox['name']} says, \"If you agree, give it to me again.\"", "You hand #{catrox['name']} 240 Kronars and he gives you back a repair ticket."]
       allow(DRCT).to receive(:walk_to) { |room| sent << [:walk, room] }

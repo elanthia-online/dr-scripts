@@ -84,7 +84,7 @@ RSpec.describe 'base-crafting.yaml repair_replies' do
   end
 
   # A town repairer's answers to a tool, as crossing-repair's REPAIR_REPLIES match
-  # them (Fang Cove's Osmandikar among them, base-town.yaml metal_repair).
+  # them (Fang Cove's Osmandikar among them, the first of its base-town.yaml repairers).
   let(:not_damaged) { "Osmandikar says, \"Lucky for you!  That isn't damaged!\"" }
   let(:wrong_material) { 'Osmandikar says, "I don\'t work on those here."' }
 

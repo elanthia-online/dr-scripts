@@ -1256,6 +1256,15 @@ touch_self_spells:
   referenced_by:
     - touch
 
+town_repairer:
+  description: Which repairer crossing-repair and repair hand your gear to, in a repair town that base-town.yaml lists more than one repairer for (Therenborough and Langenfirth Dagul and Kamze, Aesry Shh'yris and Sefu, Fang Cove Osmandikar and Lakyan). A name or a list of names, matched ignoring case; the first that repairs in the repair town is used, else the town's first repairer (Dagul in Therenborough, Kamze in Langenfirth, Shh'yris in Aesry, Osmandikar in Fang Cove). Names of repairers in other towns are passed over, so one list can serve several towns; a name that is no repairer in any town is reported. Every repairer repairs every item.
+  example:
+    - Kamze
+    - Sefu
+  referenced_by:
+    - crossing-repair
+    - repair
+
 trade_after_scripts:
   description: For ;trade check. Scripts to run, in order, each time it leaves the caravan leading itself to an outpost. They start at the outpost the lead left from, once you have stepped away from the caravan. Each entry is a script name followed by its arguments.
   example:
