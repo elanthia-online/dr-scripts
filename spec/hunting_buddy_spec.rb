@@ -1428,17 +1428,12 @@ RSpec.describe HuntingBuddy do
       (Flags.flags.keys + Flags.matchers.keys).uniq.select { |key| key.start_with?('hunting-buddy-room-check') }
     end
 
-    it 'registers the room-check matchers while it judges a room' do
+    it 'registers the room-check matchers while it judges a room and deletes them once it takes it' do
       registered = nil
 
-      search_for_room(on_say: -> { registered = Flags.matchers.keys.sort }) { |predicate| predicate.call(1) }
+      found = search_for_room(on_say: -> { registered = Flags.matchers.keys.sort }) { |predicate| predicate.call(1) }
 
       expect(registered).to eq(%w[hunting-buddy-room-check hunting-buddy-room-check-Bob])
-    end
-
-    it 'deletes the room-check flags once it takes a room' do
-      found = search_for_room { |predicate| predicate.call(1) }
-
       expect(found).to be true
       expect(room_check_flags).to eq([])
     end
