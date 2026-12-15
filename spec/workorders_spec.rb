@@ -3206,6 +3206,10 @@ RSpec.describe WorkOrders do
     let(:notice) { 'You notice the workorder calls for stacks of 5 for each remedy, and think it best to mark and cut the remedy down to the required size before bundling.' }
     let(:notated) { 'You notate the elixir in the logbook then bundle it up for delivery.' }
     let(:refused) { 'The work order requires items of a higher quality.' }
+    let(:expired) { 'This work order has expired.' }
+    # Replies to the first `bundle my elixir with logbook` of each craft, in
+    # turn, before the game's usual answer.
+    let(:first_bundle_replies) { [] }
     # The uses of each remedy craft, in turn.
     let(:crafts) { [] }
     # Replies to `bundle my elixir with my logbook`, in turn; notated after.
@@ -3296,6 +3300,7 @@ RSpec.describe WorkOrders do
     def answer(command)
       case command
       when 'bundle my elixir with logbook'
+        return first_bundle_replies.shift unless first_bundle_replies.empty?
         return notice unless stacks[held.first] == 5
 
         in_logbook << held.first
@@ -3303,10 +3308,10 @@ RSpec.describe WorkOrders do
         notated
       when /\Acount #(\d+)\z/
         "You count out #{stacks.fetch(Regexp.last_match(1))} uses remaining."
-      when /\Amark #\d+ at 5\z/
+      when 'mark my elixir at 5'
         'You measure out 5 usable portions from the stack and mark it for cutting.'
-      when /\Abreak #(\d+)\z/
-        split(Regexp.last_match(1))
+      when 'break my elixir'
+        split(held.first)
         'You carefully break off 5 pieces from the stack.'
       when /\Acombine #(\d+) with #(\d+)\z/
         combine(Regexp.last_match(1), Regexp.last_match(2))
