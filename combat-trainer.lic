@@ -847,6 +847,14 @@ class LootProcess
     @skinned_corpse_ids = []
     @dissected_corpse_ids = []
     @looted_corpse_ids = []
+
+    # Creature nouns whose corpses refused "arrange #id for <type>" with
+    # "That creature cannot ..." (for skins: "That creature cannot produce
+    # skins."). The game answers the same for every corpse of that creature,
+    # so arrange_mob sends their corpses the plain "arrange #id" from the
+    # start instead of a refused command first.
+    # Bounded by the number of distinct creatures hunted in this run.
+    @untyped_arrange_nouns = []
   end
 
   def execute(game_state)
@@ -1686,7 +1694,7 @@ class LootProcess
     # all") silently drops the "all" and arranges only once. The noun->type
     # lookup above is unchanged.
     arrange_verb = @arrange_all ? "arrange all ##{corpse.id}" : "arrange ##{corpse.id}"
-    arrange_message = "#{arrange_verb} for #{type}"
+    arrange_message = @untyped_arrange_nouns.include?(mob_noun) ? arrange_verb : "#{arrange_verb} for #{type}"
     while arranges < @arrange_count
       arranges += 1
       case DRC.bput(arrange_message, /^[^"]*?You begin to arrange/i, /^[^"]*?You continue arranging/i, /^[^"]*?You make a mistake/i, /^[^"]*?You complete arranging/i, /^[^"]*?That creature cannot/i, /^[^"]*?That has already been arranged/i, '^Arrange what', /^[^"]*?cannot be skinned/i, /^[^"]*?already been skinned/i, /^[^"]*?You make a serious mistake in the arranging process/i, '^The .* is currently being arranged to produce')
@@ -1704,6 +1712,15 @@ class LootProcess
         @skin = false
         break
       when /That creature cannot/
+        # The plain arrange was refused as well: nothing left to try on this
+        # corpse, and retrying the same command would never end.
+        break if arrange_message == arrange_verb
+
+        # Refused the type, not the arrange: nothing was arranged, so the
+        # count starts over with the plain verb, and later corpses of this
+        # noun skip the refused command. A noun already listed starts on the
+        # plain verb, so the break above keeps it from being added twice.
+        @untyped_arrange_nouns << mob_noun
         arranges = 0
         arrange_message = arrange_verb
       end
