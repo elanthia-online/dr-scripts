@@ -2599,6 +2599,184 @@ RSpec.describe HuntingBuddy do
   end
 
   # ===========================================================================
+  # hunt: the plan's duration is minutes on the clock, not loop ticks
+  # ===========================================================================
+
+  describe '#hunt duration' do
+    let(:buddy) { HuntingBuddy.allocate }
+
+    # Stand-in for combat-trainer's $COMBAT_TRAINER: running until stopped.
+    let(:combat_trainer) do
+      Class.new do
+        def running = !@stopped
+        def stop = (@stopped = true)
+      end.new
+    end
+
+    # Every DRC.message, with the fake-clock second it was said at.
+    let(:said) { [] }
+
+    before do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: false))
+      buddy.instance_variable_set(:@stop_on_familiar_drag, false)
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 100))
+      allow(DRC).to receive(:verify_script).and_return(true)
+      allow(DRC).to receive(:retreat)
+      allow(DRStats).to receive(:health).and_return(100)
+      allow(Script).to receive(:running?).and_return(false)
+      allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+      allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = combat_trainer }
+      allow(buddy).to receive_messages(fput: nil, encumbered?: false)
+    end
+
+    after do
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      $COMBAT_TRAINER = nil
+    end
+
+    # Records every DRC.message with the fake-clock second it was said at.
+    def record_messages(clock)
+      allow(DRC).to receive(:message) { |message| said << [clock.elapsed, message] }
+    end
+
+    # A plugin whose hunt_tick takes `seconds` of the clock (as a real one
+    # does when it walks, waits on a reply or checks the room) and records
+    # the counter it is given; it returns :break on the tick given as
+    # break_on_tick. Returns the counters seen.
+    def slow_hunt_tick(clock, seconds:, break_on_tick: nil)
+      seen = []
+      plugin = Object.new
+      plugin.define_singleton_method(:hunt_tick) do |_buddy, counter:|
+        seen << counter
+        clock.now += seconds
+        :break if counter == break_on_tick
+      end
+      HuntingBuddy.register_plugin(plugin)
+      seen
+    end
+
+    # Each tick pauses one second, but the work in a tick takes time too.
+    # Counting ticks as seconds ran 60-minute hunts up to 73.5 minutes; with
+    # 10-second ticks a 1-minute hunt ran 10 minutes.
+    it 'stops a 1-minute hunt on the first tick a minute has gone by on the clock, when each tick takes 10 seconds' do
+      clock = bound_hunt_loop(buddy)
+      record_messages(clock)
+      slow_hunt_tick(clock, seconds: 9)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(said).to include([69, '***STATUS*** Stopping because time']) # tick 6: 6 x 10 s + the plugin's 9 s
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+    end
+
+    it 'still gives hunt_tick and after_hunt the count of loop ticks, not seconds or minutes, when each tick takes 10 seconds' do
+      clock = bound_hunt_loop(buddy)
+      record_messages(clock)
+      hunt_tick_counters = slow_hunt_tick(clock, seconds: 9)
+      after_hunt_counters = []
+      plugin = Object.new
+      plugin.define_singleton_method(:after_hunt) { |_buddy, counter:, **| after_hunt_counters << counter }
+      HuntingBuddy.register_plugin(plugin)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(hunt_tick_counters).to eq([0, 1, 2, 3, 4, 5, 6])
+      expect(after_hunt_counters).to eq([6])
+    end
+
+    it 'counts the minutes left in the status line on the clock, every 60th tick, when each tick takes 10 seconds' do
+      clock = bound_hunt_loop(buddy)
+      record_messages(clock)
+      slow_hunt_tick(clock, seconds: 9, break_on_tick: 61)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      status_lines = said.map(&:last).grep(/minutes of hunting/)
+      expect(status_lines).to eq(['***STATUS*** 30 minutes of hunting remaining',
+                                  '***STATUS*** 20 minutes of hunting remaining']) # tick 60: 609 s in
+    end
+
+    it 'counts the minutes hunted in the status line on the clock for a hunt with no duration, when each tick takes 10 seconds' do
+      clock = bound_hunt_loop(buddy)
+      record_messages(clock)
+      slow_hunt_tick(clock, seconds: 9, break_on_tick: 61)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: nil))
+
+      status_lines = said.map(&:last).grep(/minutes of hunting/)
+      expect(status_lines).to eq(['***STATUS*** 0 minutes of hunting',
+                                  '***STATUS*** 10 minutes of hunting']) # tick 60: 609 s in
+    end
+
+    context 'with a stop_on skill still short of the threshold' do
+      before do
+        buddy.instance_variable_set(:@stop_on_high_threshold, 32)
+        allow(DRSkill).to receive(:getskillset).and_return('Weapon')
+        allow(DRSkill).to receive(:getxp).with('Parry Ability').and_return(10)
+      end
+
+      it 'counts the minutes left in the "waiting on" status line on the clock, when each tick takes 10 seconds' do
+        clock = bound_hunt_loop(buddy)
+        record_messages(clock)
+        slow_hunt_tick(clock, seconds: 9, break_on_tick: 61)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_high_skills: ['Parry Ability']))
+
+        status_lines = said.map(&:last).grep(/minutes of hunting/)
+        expect(status_lines).to eq(['***STATUS*** 30 minutes of hunting remaining or waiting on Parry Ability',
+                                    '***STATUS*** 20 minutes of hunting remaining or waiting on Parry Ability']) # tick 60: 609 s in
+      end
+
+      it 'counts the minutes hunted in the "still waiting" status line on the clock for a hunt with no duration, when each tick takes 10 seconds' do
+        clock = bound_hunt_loop(buddy)
+        record_messages(clock)
+        slow_hunt_tick(clock, seconds: 9, break_on_tick: 61)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: nil, stop_on_high_skills: ['Parry Ability']))
+
+        status_lines = said.map(&:last).grep(/minutes of hunting/)
+        expect(status_lines).to eq(['***STATUS*** 0 minutes of hunting, still waiting on Parry Ability',
+                                    '***STATUS*** 10 minutes of hunting, still waiting on Parry Ability']) # tick 60: 609 s in
+      end
+    end
+
+    it 'does not stop a 1-minute hunt at 59 seconds, and stops it at 60, with one-second ticks' do
+      clock = bound_hunt_loop(buddy)
+      record_messages(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      stops = said.select { |_at, message| message == '***STATUS*** Stopping because time' }
+      expect(stops).to eq([[60, '***STATUS*** Stopping because time']])
+    end
+
+    it 'times the hunt from its first loop tick, not counting the wait for combat-trainer to get ready' do
+      started = false
+      allow(buddy).to receive(:start_script) { started = true }
+      # The script is up at once; CombatTrainer is ready 20 s later.
+      allow(Script).to receive(:running?).with('combat-trainer') { started && !combat_trainer.instance_variable_get(:@stopped) }
+      clock = bound_hunt_loop(buddy, on_pause: ->(c) { $COMBAT_TRAINER = combat_trainer if c.elapsed >= 20 })
+      record_messages(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(said).to include([80, '***STATUS*** Stopping because time'])
+    end
+
+    # The hunt's clock must not follow the computer's clock: setting it (by
+    # hand or by a time sync) would end a hunt early or keep it going.
+    it 'times the hunt on a clock that moves on while Time.now stands still' do
+      allow(Time).to receive(:now).and_return(Time.at(1_765_000_000))
+
+      before_wait = buddy.send(:monotonic_seconds)
+      sleep 0.002
+      after_wait = buddy.send(:monotonic_seconds)
+
+      expect(after_wait).to be > before_wait
+    end
+  end
+
+  # ===========================================================================
   # hunt: the start and stop waits, timed on the fake clock
   # ===========================================================================
 
