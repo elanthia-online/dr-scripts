@@ -1420,7 +1420,11 @@ class HuntingBuddy
   # hunting" status lines count the same minutes. The counter that
   # hunt_tick, hunt_status and after_hunt get counts loop ticks, as before;
   # hunt_status and the status lines still come every 60th tick, so with
-  # slow ticks they come less often than once a minute.
+  # slow ticks they come less often than once a minute. Time hunting-buddy
+  # spends paused (a manual ;pa, or another script's DRC.pause_all or
+  # DRC.safe_pause_list) counts toward the duration too, so a long pause
+  # shortens the hunting left, and if the duration is used up the hunt
+  # stops on the first tick after the unpause.
   #
   # When the combat-trainer script is not running (it died mid-hunt, or
   # exited before it was ready) on COMBAT_TRAINER_MISSING_TICKS ticks in a

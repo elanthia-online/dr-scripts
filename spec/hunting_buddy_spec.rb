@@ -2774,6 +2774,16 @@ RSpec.describe HuntingBuddy do
 
       expect(after_wait).to be > before_wait
     end
+
+    # CLOCK_REALTIME also moves while Time.now is stubbed, but it is the
+    # computer's clock and jumps when that is set, so pin the clock id.
+    it 'reads the hunt clock from CLOCK_MONOTONIC, not the settable CLOCK_REALTIME' do
+      allow(Process).to receive(:clock_gettime).and_call_original
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC).and_return(5.0)
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_REALTIME).and_return(99.0)
+
+      expect(buddy.send(:monotonic_seconds)).to eq(5.0)
+    end
   end
 
   # ===========================================================================
