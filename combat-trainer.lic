@@ -3825,10 +3825,16 @@ class SpellProcess
       return
     end
 
+    # The game warned that completing this pattern may shock an empath who can
+    # still be shocked. The spell and its mana are released, so the prep ends
+    # here like a failed one: setting casting would make the next ticks charge
+    # cambrinth for, wait on, or cast a spell that is no longer prepared.
     if Flags['ct-shock-warning'] && !game_state.is_permashocked?
       DRC.message('Dropping spell: Got shock warning.')
       DRC.bput('release spell', 'You let your concentration lapse', "You aren't preparing a spell")
       DRC.bput('release mana', 'You release all', "You aren't harnessing any mana")
+      reset_casting_state(game_state)
+      return
     end
 
     game_state.casting = true

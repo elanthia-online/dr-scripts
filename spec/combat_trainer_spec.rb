@@ -6749,6 +6749,74 @@ RSpec.describe SpellProcess do
       expect(gs.casting).to be false
       expect(instance.instance_variable_get(:@should_invoke)).to be_nil # no stale cambrinth intent
     end
+
+    # The game warns an empath during the prep when completing the pattern may
+    # bring shock. An empath who can still be shocked drops the spell and its
+    # mana, so the prep must end there like a failed one: marking the character
+    # as casting would make the next ticks charge cambrinth for, wait on, or cast
+    # a spell that is no longer prepared.
+    context 'when the game warns that completing the spell may bring shock' do
+      # Runs a game line through the Flags matchers, as the game stream does.
+      def deliver(line)
+        Flags.matchers.each do |key, regexes|
+          regexes.each do |regex|
+            if (match = line.match(regex))
+              Flags[key] = match
+              break
+            end
+          end
+        end
+      end
+
+      def empath_state(permashocked:, **attrs)
+        gs = build_prep_state(**attrs)
+        gs.instance_variable_set(:@is_empath, true)
+        gs.instance_variable_set(:@is_permashocked, permashocked)
+        gs
+      end
+
+      before do
+        # A real SpellProcess, so the shock-warning matcher is the one initialize registers.
+        SpellProcess.new(OpenStruct.new(buff_spells: {}, offensive_spells: [], waggle_sets: { 'regalia' => {} }), double('EquipmentManager'))
+        allow(DRC).to receive(:message)
+        allow(DRC).to receive(:bput).with('release spell', any_args).and_return('You let your concentration lapse')
+        allow(DRC).to receive(:bput).with('release mana', any_args).and_return('You release all')
+        allow(DRCA).to receive(:check_to_harness).and_return(false)
+        allow(DRCA).to receive(:prepare?) do
+          deliver('You are distinctly aware that completion of this spell pattern may bring you shock.')
+          'You trace a careful sigil'
+        end
+      end
+
+      it 'drops the spell, says why, and ends the prep without marking the character as casting' do
+        instance = build_spell_process
+        gs = empath_state(permashocked: false, casting_sorcery: true)
+        data = { 'abbrev' => 'paralysis', 'name' => 'Paralysis', 'mana' => 5, 'cambrinth' => [5] }
+
+        instance.send(:prepare_spell, data, gs)
+
+        expect(DRC).to have_received(:message).with('Dropping spell: Got shock warning.')
+        expect(DRC).to have_received(:bput).with('release spell', any_args)
+        expect(DRC).to have_received(:bput).with('release mana', any_args)
+        expect(gs.casting).to be false
+        expect(gs.cast_timer).to be_nil
+        expect(gs.casting_sorcery).to be false
+        expect(instance.instance_variable_get(:@should_invoke)).to be_nil
+        expect(instance.instance_variable_get(:@prepared_spell)).to be_nil
+      end
+
+      it 'keeps the spell for a permashocked empath, who has nothing left to lose' do
+        instance = build_spell_process
+        gs = empath_state(permashocked: true)
+        data = { 'abbrev' => 'paralysis', 'name' => 'Paralysis', 'mana' => 5, 'cambrinth' => [5] }
+
+        instance.send(:prepare_spell, data, gs)
+
+        expect(DRC).not_to have_received(:bput)
+        expect(gs.casting).to be true
+        expect(instance.instance_variable_get(:@should_invoke)).to eq([5])
+      end
+    end
   end
 
   # ===========================================================================
