@@ -40,7 +40,6 @@ class DRYamlValidator
   # base-empty.yaml's empty_values. These default to nil, and scripts test for
   # nil, so they can't be given an empty default there.
   EXTRA_SETTING_SHAPES = {
-    'backstab'                            => Array,
     'crossing_training_requires_movement' => Array,
     'cycle_armors'                        => Hash,
     'cycle_armors_regalia'                => Array,

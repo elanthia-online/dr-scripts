@@ -6001,7 +6001,8 @@ class AttackProcess
 
       game_state.sheath_offhand_weapon(skill)
     elsif game_state.loaded && (Time.now <= @firing_timer)
-      actions = game_state.next_aim_action.split(';')
+      # nil once the aim fillers are used up: nothing to do until the shot.
+      actions = game_state.next_aim_action.to_s.split(';')
       actions.each do |action|
         first_word = action.split(' ')[0].downcase
         matches = [/^You /]
@@ -7005,11 +7006,13 @@ class GameState
     @retreat_threshold = settings.retreat_threshold
     echo("  @retreat_threshold: #{@retreat_threshold}") if $debug_mode_ct
 
-    @damaris_weapon_sets = settings.damaris_weapon_sets
+    # Group name => every form that Damaris weapon can be turned into. Unset
+    # means no Damaris weapons, and a group with no forms listed has none.
+    @damaris_weapon_sets = (settings.damaris_weapon_sets || {}).transform_values { |forms| forms || [] }
     echo("  @damaris_weapon_sets: #{@damaris_weapon_sets}") if $debug_mode_ct
 
     # Identify the current state the damaris weapons are turned to.
-    echo "Identifying the current state of your Damaris weapons..." if @damaris_weapon_sets
+    echo "Identifying the current state of your Damaris weapons..." unless @damaris_weapon_sets.empty?
     @damaris_weapon_states = Hash.new
     @damaris_weapon_sets.each do |group, weapons|
       weapon = weapons.find do |each_weapon|
@@ -7078,11 +7081,12 @@ class GameState
     @ambush = settings.ambush
     echo("  @ambush: #{@ambush}") if $debug_mode_ct
 
-    @backstab = settings.backstab
+    # One weapon skill or a list of them; unset means none.
+    @backstab = settings.backstab || []
     @backstab_past_mindlock = settings.backstab_past_mindlock
     echo("  @backstab: #{@backstab}") if $debug_mode_ct
 
-    @ambush_stun_weapons = settings.ambush_stun_weapons
+    @ambush_stun_weapons = settings.ambush_stun_weapons || []
 
     @charged_maneuvers = settings.charged_maneuvers
     echo("  @charged_maneuvers: #{@charged_maneuvers}") if $debug_mode_ct
@@ -7910,12 +7914,21 @@ class GameState
     @ambush && DRSkill.getxp('Backstab') < 34 && !brawling?
   end
 
+  # Should this attack be a backstab with the weapon skill in use?
+  #
+  # @return [Boolean] true when the backstab setting names the weapon skill and
+  #   Backstab is below mindlock (or backstab_past_mindlock is on); false when
+  #   backstab is unset
   def backstab?
     return @backstab.include?(weapon_skill) if @backstab_past_mindlock
 
     @backstab.include?(weapon_skill) && DRSkill.getxp('Backstab') < 34
   end
 
+  # Should this attack be an AMBUSH STUN with the weapon skill in use?
+  #
+  # @return [Boolean] true when ambush_stun_weapons lists the weapon skill;
+  #   false when it does not or is unset
   def ambush_stun_training?
     return @ambush_stun_weapons.include?(weapon_skill)
   end
@@ -8210,10 +8223,17 @@ class GameState
     echo "Action Count reduced to #{@action_count}" if $debug_mode_ct
   end
 
+  # Refills the aim queue with a copy of the aim fillers (the stealth ones when
+  # stealth is being trained) for the weapon skill in use, dropping any actions
+  # still queued.
+  #
+  # @return [Array<String>] the new queue; empty when the weapon skill has no
+  #   aim fillers
   def set_aim_queue
     echo("set_aim_queue #{@aim_fillers}:#{@aim_fillers_stealth}") if $debug_mode_ct
 
-    @aim_queue = aim_stealth? ? @aim_fillers_stealth[weapon_skill].dup : @aim_fillers[weapon_skill].dup
+    fillers = aim_stealth? ? @aim_fillers_stealth[weapon_skill] : @aim_fillers[weapon_skill]
+    @aim_queue = (fillers || []).dup
   end
 
   def clear_aim_queue
@@ -8254,16 +8274,19 @@ class GameState
     false
   end
 
+  # Sets up the cambrinth charges for the next spell, or clears them.
+  #
+  # @param charges [Array<Integer>, Array<Array<Integer>>, nil] the spell's
+  #   cambrinth setting: the charge amounts, or a list whose first entry is the
+  #   charge amounts; nil or empty clears the charges
+  # @return [Array<Integer>, nil] a copy of the charge amounts now queued; nil
+  #   when the charges were cleared
   def cambrinth_charges(charges)
-    cambrinth = case charges.first
-                when Array
-                  charges.first
-                else
-                  charges
-                end
     @charges = nil
+    return if charges.nil?
 
-    return if cambrinth.nil? || cambrinth.empty?
+    cambrinth = charges.first.is_a?(Array) ? charges.first : charges
+    return if cambrinth.empty?
 
     @charges_total = cambrinth.inject(:+)
     @charges = cambrinth.dup
@@ -8649,6 +8672,9 @@ class GameState
   end
 
   # Determines if the given weapon name is part of a Damaris weapon group.
+  #
+  # @param weapon_name [String, nil] the weapon as named in weapon_training
+  # @return [Boolean] true when a damaris_weapon_sets group lists it
   def is_damaris_weapon?(weapon_name)
     get_damaris_weapon_group(weapon_name) != nil
   end
@@ -8656,13 +8682,21 @@ class GameState
   # Returns the Damaris weapon group the weapon name belongs to.
   # Initially designed so that we can check if two weapons
   # are part of the same set or not to know if we can `turn {x} to {y}`.
+  #
+  # @param weapon_name [String, nil] the weapon as named in weapon_training
+  # @return [String, nil] the first group that lists it; nil when none does
   def get_damaris_weapon_group(weapon_name)
-    @damaris_weapon_sets.find { |_group, weapons| weapons.find { |weapon| weapon == weapon_name } }.first
+    @damaris_weapon_sets.find { |_group, weapons| weapons.find { |weapon| weapon == weapon_name } }&.first
   end
 
   # What can the given weapon turn into?
+  #
+  # @param weapon_name [String, nil] the weapon as named in weapon_training
+  # @return [Array<String>] every form listed in its Damaris group (itself
+  #   included); empty when it is not a Damaris weapon
   def get_damaris_weapon_options(weapon_name)
-    @damaris_weapon_sets[get_damaris_weapon_group(weapon_name)]
+    group = get_damaris_weapon_group(weapon_name)
+    group ? @damaris_weapon_sets[group] : []
   end
 
   # For the given Damaris weapon group, what is the last known state it's in?

@@ -7,12 +7,14 @@ empty_values:
   almanac_no_use_rooms: []
   almanac_no_use_scripts: []
   almanac_skills: []
+  ambush_stun_weapons: []
   appraisal_training: []
   astrology_training: []
   athletics_outdoorsmanship_rooms: []
   attack_overrides: {}
   attunement_rooms: []
   avtalia_array: []
+  backstab: []
   barb_famine_healing: {}
   base_wayto_overrides: {}
   battle_cries: []
@@ -34,6 +36,7 @@ empty_values:
   crafting_training_spells: {}
   crossing_training: []
   cyclic_no_release: []
+  damaris_weapon_sets: {}
   dance_actions_stealth: []
   dance_actions: []
   divination_bones_storage: {}

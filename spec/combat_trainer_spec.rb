@@ -441,16 +441,12 @@ RSpec.describe GameState, 'offhand weapon pickers' do
 
   # The settings Lich hands combat-trainer: profiles/base.yaml with the unset
   # keys filled from base-empty.yaml's empty_values, then the overrides.
-  # damaris_weapon_sets is unset (nil) in game, where Lich's NilClass patch
-  # lets initialize skip it; this suite runs without that patch, so it gets
-  # the empty hash that means the same.
   def hunt_settings(**overrides)
     profiles = File.join(__dir__, '..', 'profiles')
     settings = YAML.unsafe_load_file(File.join(profiles, 'base.yaml'))
     YAML.unsafe_load_file(File.join(profiles, 'base-empty.yaml'))['empty_values'].each do |key, value|
       settings[key] = value if settings[key].nil?
     end
-    settings['damaris_weapon_sets'] ||= {}
     OpenStruct.new(settings.merge(overrides.transform_keys(&:to_s)))
   end
 
@@ -460,11 +456,6 @@ RSpec.describe GameState, 'offhand weapon pickers' do
     # initialize reads @aiming_trainables before it assigns it.
     game_state.instance_variable_set(:@aiming_trainables, [])
     game_state.send(:initialize, settings, equipment_manager)
-    # None of these weapons is a Damaris weapon. In game Lich's NilClass patch
-    # turns the failed Damaris group lookup into nil; this suite runs without
-    # that patch, so answer what the game sees.
-    allow(game_state).to receive(:get_damaris_weapon_options).and_return([])
-    allow(game_state).to receive(:is_damaris_weapon?).and_return(false)
     game_state
   end
 
@@ -662,6 +653,218 @@ RSpec.describe GameState, 'offhand weapon pickers' do
       game_state.sheath_whirlwind_offhand
 
       expect(equipment_manager).not_to have_received(:stow_weapon)
+    end
+  end
+end
+
+# ===================================================================
+# GameState -- list settings left unset, and spent queues
+# damaris_weapon_sets, backstab and ambush_stun_weapons had no empty
+# default, so they reached GameState as nil for almost everyone. initialize,
+# every wield (the Damaris check), the three offhand pickers, backstab?,
+# ambush_stun_training?, the end of every cambrinth charge, and an aim filler
+# list that ran out before the shot all called a method on nil. They only
+# worked because Lich's NilClass patch answers nil to any method; this suite
+# runs without that patch, as plain Ruby does.
+# ===================================================================
+RSpec.describe GameState, 'with list settings left unset' do
+  before(:each) do
+    ct_setup
+    Harness::DRSkill._reset
+    allow(DRC).to receive(:message)
+  end
+
+  # The weapons in these hunts are plain, non-swappable gear items.
+  let(:equipment_manager) do
+    double('EquipmentManager', item_by_desc: OpenStruct.new(swappable: false, short_name: 'mace', container: 'pack'),
+                               stow_weapon: true, wield_weapon_offhand?: true)
+  end
+
+  # The settings Lich hands combat-trainer: profiles/base.yaml with the unset
+  # keys filled from base-empty.yaml's empty_values, then the overrides.
+  def lich_settings(**overrides)
+    profiles = File.join(__dir__, '..', 'profiles')
+    settings = YAML.unsafe_load_file(File.join(profiles, 'base.yaml'))
+    YAML.unsafe_load_file(File.join(profiles, 'base-empty.yaml'))['empty_values'].each do |key, value|
+      settings[key] = value if settings[key].nil?
+    end
+    OpenStruct.new(settings.merge(overrides.transform_keys(&:to_s)))
+  end
+
+  # A real GameState built by its own initialize from +settings+; #echoed
+  # lists what it echoed.
+  def build_game_state(settings)
+    @echoed = []
+    game_state = GameState.allocate
+    allow(game_state).to receive(:echo) { |text| @echoed << text }
+    # initialize reads @aiming_trainables before it assigns it.
+    game_state.instance_variable_set(:@aiming_trainables, [])
+    game_state.send(:initialize, settings, equipment_manager)
+    game_state
+  end
+
+  attr_reader :echoed
+
+  it 'gets an empty Damaris set, backstab list and ambush stun list from Lich when the profile sets none' do
+    settings = lich_settings
+
+    expect(settings.damaris_weapon_sets).to eq({})
+    expect(settings.backstab).to eq([])
+    expect(settings.ambush_stun_weapons).to eq([])
+  end
+
+  context 'with no Damaris weapons' do
+    it 'builds, and does not announce a Damaris weapon check, from the shipped defaults' do
+      game_state = nil
+
+      expect { game_state = build_game_state(lich_settings) }.not_to raise_error
+
+      expect(game_state).to be_a(GameState)
+      expect(echoed).not_to include('Identifying the current state of your Damaris weapons...')
+    end
+
+    it 'builds, and does not announce a Damaris weapon check, when damaris_weapon_sets reaches it as nil' do
+      expect { build_game_state(lich_settings(damaris_weapon_sets: nil)) }.not_to raise_error
+
+      expect(echoed).not_to include('Identifying the current state of your Damaris weapons...')
+    end
+
+    it 'says a sword is not a Damaris weapon, with nothing it can turn into' do
+      game_state = build_game_state(lich_settings(damaris_weapon_sets: nil))
+
+      expect(game_state.is_damaris_weapon?('sword')).to be false
+      expect(game_state.get_damaris_weapon_group('sword')).to be_nil
+      expect(game_state.get_damaris_weapon_options('sword')).to eq([])
+    end
+
+    it 'wields a sword through the equipment manager, not as a Damaris weapon' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+      game_state = build_game_state(lich_settings(damaris_weapon_sets: nil, weapon_training: { 'Small Edged' => 'sword' }))
+
+      wielded = game_state.wield_weapon('Small Edged', true)
+
+      expect(wielded).to eq('sword')
+      expect(equipment_manager).to have_received(:wield_weapon?).with('sword', 'Small Edged')
+    end
+
+    it 'picks an offhand doublestrike weapon for a sword in the main hand' do
+      settings = lich_settings(damaris_weapon_sets: nil,
+                               weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' },
+                               doublestrike_trainables: ['Small Edged', 'Small Blunt'])
+      game_state = build_game_state(settings)
+      game_state.update_weapon_info('Small Edged')
+
+      expect(game_state.determine_doublestrike_skill).to eq('Small Blunt')
+    end
+  end
+
+  context 'with a Damaris set configured' do
+    let(:damaris_sets) { { 'morning star' => ['steel morning star', 'steel scimitar'] } }
+
+    it 'says a sword outside every set is not a Damaris weapon' do
+      game_state = build_game_state(lich_settings(damaris_weapon_sets: damaris_sets))
+
+      expect(game_state.is_damaris_weapon?('sword')).to be false
+      expect(game_state.get_damaris_weapon_options('sword')).to eq([])
+    end
+
+    it 'finds the group and every form for a weapon listed in it' do
+      game_state = build_game_state(lich_settings(damaris_weapon_sets: damaris_sets))
+
+      expect(game_state.is_damaris_weapon?('steel scimitar')).to be true
+      expect(game_state.get_damaris_weapon_group('steel scimitar')).to eq('morning star')
+      expect(game_state.get_damaris_weapon_options('steel scimitar')).to eq(['steel morning star', 'steel scimitar'])
+    end
+
+    it 'announces the Damaris weapon check' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+
+      build_game_state(lich_settings(damaris_weapon_sets: damaris_sets))
+
+      expect(echoed).to include('Identifying the current state of your Damaris weapons...')
+    end
+
+    it 'builds with a group that lists no forms, and treats that group as holding no weapon' do
+      game_state = nil
+      sets = { 'empty group' => nil, 'morning star' => ['steel morning star'] }
+      allow(DRCI).to receive(:exists?).and_return(true)
+
+      expect { game_state = build_game_state(lich_settings(damaris_weapon_sets: sets)) }.not_to raise_error
+
+      expect(game_state.is_damaris_weapon?('sword')).to be false
+      expect(game_state.get_damaris_weapon_state('empty group')).to be_nil
+      expect(game_state.get_damaris_weapon_state('morning star')).to eq('steel morning star')
+    end
+  end
+
+  context 'with backstab and ambush_stun_weapons reaching it as nil' do
+    it 'neither backstabs nor trains ambush stun with a sword' do
+      game_state = build_game_state(lich_settings(backstab: nil, ambush_stun_weapons: nil, backstab_past_mindlock: true,
+                                                  weapon_training: { 'Small Edged' => 'sword' }))
+      game_state.update_weapon_info('Small Edged')
+
+      expect(game_state.backstab?).to be false
+      expect(game_state.ambush_stun_training?).to be false
+    end
+  end
+
+  context 'with backstab written as one weapon skill rather than a list' do
+    it 'backstabs with that skill below mindlock' do
+      game_state = build_game_state(lich_settings(backstab: 'Small Edged', weapon_training: { 'Small Edged' => 'sword' }))
+      game_state.update_weapon_info('Small Edged')
+      Harness::DRSkill._set_xp('Backstab', 10)
+
+      expect(game_state.backstab?).to be true
+    end
+  end
+
+  context 'when a cambrinth charge list runs out' do
+    before do
+      allow(DRStats).to receive(:trader?).and_return(false)
+      allow(DRCA).to receive(:charge?).and_return(true)
+      allow(DRCA).to receive(:harness_mana)
+    end
+
+    it 'charges once, then reports charging done and stays done' do
+      game_state = build_game_state(lich_settings)
+      game_state.cambrinth_charges([5])
+
+      expect(game_state.check_charging?).to be true
+      expect(game_state.check_charging?).to be false
+      expect(game_state.check_charging?).to be false
+    end
+
+    it 'harnesses once, then has nothing left to harness' do
+      game_state = build_game_state(lich_settings)
+      game_state.cambrinth_charges([5])
+
+      game_state.check_harness
+      game_state.check_harness
+      game_state.check_harness
+
+      expect(DRCA).to have_received(:harness_mana).once.with([5])
+    end
+
+    it 'clears the charges when handed nil' do
+      game_state = build_game_state(lich_settings)
+      game_state.cambrinth_charges([[5, 5]])
+
+      game_state.cambrinth_charges(nil)
+
+      expect(game_state.check_charging?).to be false
+    end
+  end
+
+  context 'with no aim fillers for the weapon skill in use' do
+    it 'starts an empty aim queue: done aiming, nothing to do' do
+      game_state = build_game_state(lich_settings(aim_fillers: { 'Bow' => ['appraise'] },
+                                                  weapon_training: { 'Slings' => 'sling' }))
+      game_state.update_weapon_info('Slings')
+
+      game_state.set_aim_queue
+
+      expect(game_state.done_aiming?).to be true
+      expect(game_state.next_aim_action).to be_nil
     end
   end
 end
@@ -1982,6 +2185,36 @@ RSpec.describe AttackProcess do
     Flags.add('pounce-ready', 'ready')
     Flags.add('ct-maneuver-cooldown-reduced', 'expert skill')
     Flags.add('ct-attack-out-of-range', 'not close enough')
+  end
+
+  # Loaded and aiming, with the shot not ready yet: each pass sends the next
+  # aim filler. GameState#next_aim_action answers nil once the fillers are
+  # used up (or when the weapon skill has none).
+  describe '#attack_aimed between the load and the shot' do
+    def aiming_weapon(next_aim_action:)
+      gs_double(weapon_skill: 'Bow', weapon_name: 'longbow', loaded: true, aiming_trainables: [],
+                next_aim_action: next_aim_action)
+    end
+
+    it 'sends the next aim filler' do
+      sent = []
+      allow(DRC).to receive(:bput) { |command, *_patterns| sent << command }
+
+      build_attack(firing_timer: Time.now + 60).send(:attack_aimed, nil, aiming_weapon(next_aim_action: 'appraise'))
+
+      expect(sent).to eq(['appraise'])
+    end
+
+    it 'sends nothing and waits for the shot once the aim fillers are used up' do
+      sent = []
+      allow(DRC).to receive(:bput) { |command, *_patterns| sent << command }
+
+      expect do
+        build_attack(firing_timer: Time.now + 60).send(:attack_aimed, nil, aiming_weapon(next_aim_action: nil))
+      end.not_to raise_error
+
+      expect(sent).to be_empty
+    end
   end
 
   describe '#execute' do

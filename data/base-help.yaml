@@ -114,6 +114,14 @@ almanac_startup_delay:
   specific_descriptions:
     almanac:
 
+ambush_stun_weapons:
+  description: Weapon skills to train with AMBUSH STUN from hiding instead of a normal attack.
+  example: "- Small Blunt"
+  referenced_by:
+    - combat-trainer
+  specific_descriptions:
+    combat-trainer: While a listed weapon skill is in use, hides and attacks with AMBUSH STUN. Empty means never.
+
 appraisal_training:
   description: Specify the way to train appraisal.
   example: zills/pouches/gear/bundle/art
@@ -199,6 +207,14 @@ avtalia_array:
     - avtalia
   specific_descriptions:
     avtalia:
+
+backstab:
+  description: Weapon skill, or list of weapon skills, to backstab with from hiding.
+  example: "- Small Edged"
+  referenced_by:
+    - combat-trainer
+  specific_descriptions:
+    combat-trainer: While a listed weapon skill is in use, hides and backstabs until Backstab is mindlocked (always, with backstab_past_mindlock). Empty means never.
 
 bankbot_enabled:
   description: The name of your bankbot if you use one.
@@ -475,6 +491,14 @@ cycle_armors_time:
     - combat-trainer
   specific_descriptions:
     combat-trainer:
+
+damaris_weapon_sets:
+  description: Damaris weapons, one entry per weapon. Each entry names the weapon and lists every form it can be turned into, written as in weapon_training and gear.
+  example: "my_damaris: [steel scimitar, steel morning star]"
+  referenced_by:
+    - combat-trainer
+  specific_descriptions:
+    combat-trainer: To train a skill whose weapon is a listed form, wields the Damaris weapon in its current form and turns it into that one, and never picks two forms of one Damaris weapon for both hands. Empty means no Damaris weapons.
 
 default_armor_type:
   description: Works with cycle_armors, regalia, and hysteresis.  Which armor type to use when all others on your list are trained.
