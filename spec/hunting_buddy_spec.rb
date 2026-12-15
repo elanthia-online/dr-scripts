@@ -1299,6 +1299,55 @@ RSpec.describe HuntingBuddy do
       end
     end
 
+    # "You hear ..." lines that say nothing about anyone being here. Each was
+    # caught in a hunting room by the empty-room check; the sanowret one
+    # (a crystal exhaling on its own) turned down empty rooms. The sanowret line
+    # is in the shape lich-5 hands to Flags: the crystal's object link removed.
+    {
+      'a sanowret crystal exhaling' =>
+        'You hear in your mind a quiet recollection of wisdom.  Though you think that you could get more knowledge ' \
+        'if you were to GAZE into the crystal, you come away from the experience with a further understanding of ' \
+        'Arcana as the scintillating lights fade again.',
+      'a creature padding in'       => 'You hear a low growl as a grizzled red leucro pads heavily into the area.',
+      'a ringing in the ears'       => 'You hear a brief ringing in your ears.'
+    }.each do |source, line|
+      it "takes an empty room on the game line from #{source}: #{line[0, 60]}" do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be true
+      end
+    end
+
+    # Every other "You hear ..." line may be the only sign of someone hidden,
+    # so it still turns the room down. Real hidden-presence lines.
+    [
+      'You hear footsteps nearby.',
+      'You hear someone chanting.',
+      'You hear the rustling of leaves nearby.',
+      'You hear the wind rustling the leaves, or was that something else?'
+    ].each do |line|
+      it "still leaves the room on the hidden-presence line: #{line}" do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be false
+      end
+    end
+
+    it 'still leaves the room when a hidden-presence sentence shares the line with a creature padding in' do
+      heard = 'You hear footsteps nearby.  A grizzled red leucro pads heavily into the area.'
+
+      expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: heard)).to be false
+    end
+
+    # Composed line: someone heard but unseen, whose words only describe a creature padding in.
+    it 'still leaves the room when the creature padding in is inside quoted words after "You hear"' do
+      heard = 'You hear Brachius whisper, "A grizzled red leucro pads heavily into the area."'
+
+      expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: heard)).to be false
+    end
+
+    it 'still leaves the room when someone speaks a line it would ignore' do
+      heard = 'Bob says, "You hear a brief ringing in your ears."'
+
+      expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: heard)).to be false
+    end
+
     it 'does not take a SEARCH result quoted in an ESP thought as someone hiding' do
       reget = ['You search around for a moment.', '[General][Mallory] "You notice Byd, who is quite obviously attempting to remain hidden."']
       expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', reget_lines: reget)).to be true
