@@ -83,7 +83,7 @@ RSpec.describe 'base-crafting.yaml repair_replies' do
     expect { patterns.each { |pattern| Regexp.new(pattern) } }.not_to raise_error
   end
 
-  # A town repairer's answers to a tool, as crossing-repair.lic:218 matches
+  # A town repairer's answers to a tool, as crossing-repair's REPAIR_REPLIES match
   # them (Fang Cove's Osmandikar among them, base-town.yaml metal_repair).
   let(:not_damaged) { "Osmandikar says, \"Lucky for you!  That isn't damaged!\"" }
   let(:wrong_material) { 'Osmandikar says, "I don\'t work on those here."' }
@@ -99,7 +99,7 @@ RSpec.describe 'base-crafting.yaml repair_replies' do
   end
 
   # A ticket handed in: taken (Kurtus, 2026-11-18 23:15:27; crossing-repair
-  # also takes "takes your ticket"), or not (crossing-repair.lic:277).
+  # also takes "takes your ticket"), or not (crossing-repair's turn_in_ticket).
   it 'tells a ticket taken from one not taken' do
     taken = ['You hand Catrox your ticket and are handed back a large purpleheart bowl edged with ivory.', 'The clerk takes your ticket and hands you a hammer.']
     not_taken = ['The clerk says, "That one is almost done."', 'Rangu says, "Well that isn\'t gonna be done for a while yet."', "That's not ready yet.", "What is it you're trying to give?"]

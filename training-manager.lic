@@ -111,12 +111,12 @@ class TrainingManager
   #
   # The count starts again only when the forced run finished. That is read from
   # UserVars.repair_timer_snap changing across the call: the repair script sets
-  # it as the last step of a finished run (crossing-repair.lic:175). A forced
+  # it as the last step of a finished run (crossing-repair's repair_handler). A forced
   # run that stopped early, was killed, never started, or was already running
   # (started elsewhere) is forced again after the next hunt, and every hunt
   # after that until one finishes. An unforced run that finishes does not
   # restart the count. Two known edges: a character's first-ever run seeds the
-  # snapshot before deciding (crossing-repair.lic:113), so it counts as
+  # snapshot before deciding (crossing-repair's initialize), so it counts as
   # finished even if it stops; and a forced run started by hand between hunts
   # finishes outside this window, so the next hunt forces once more.
   def check_repair

@@ -26,7 +26,7 @@ RSpec.describe TrainingManager do
   end
 
   # The repair script finishes: its last step records when it finished
-  # (crossing-repair.lic:175, UserVars.repair_timer_snap = Time.now).
+  # (crossing-repair's repair_handler, UserVars.repair_timer_snap = Time.now).
   def repair_runs_finish
     allow(DRC).to receive(:wait_for_script_to_complete) do |_name, args|
       runs << args.dup
@@ -160,7 +160,7 @@ RSpec.describe TrainingManager do
         expect(UserVars.repair_every_counter).to eq(2)
       end
 
-      # crossing-repair.lic:113 seeds the snapshot (||= Time.now) before it
+      # crossing-repair's initialize seeds the snapshot (||= Time.now) before it
       # decides whether to repair, so a character's first-ever forced run looks
       # finished even if it then stops: one early restart of the count, once.
       it 'treats the first snapshot ever written as a finished run' do

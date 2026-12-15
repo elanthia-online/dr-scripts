@@ -12942,7 +12942,7 @@ RSpec.describe TaskMaster do
     end
 
     # Stand-ins for the repairer's past-repair and no-wear lines (only the
-    # quoted words are known: crossing-repair.lic:218), spoken as NPCs speak.
+    # quoted words are known: crossing-repair's REPAIR_REPLIES), spoken as NPCs speak.
     ['Rangu says, "I can\'t fix those.  They only have so many uses and then you must buy another."', 'Rangu says, "I will not repair something that isn\'t broken."'].each do |reply|
       it "puts the tool away, saying nothing, on #{reply[0, 42]}...\"" do
         drop(reply)
@@ -13386,7 +13386,7 @@ RSpec.describe TaskMaster do
     end
 
     # A town repairer's no-wear reply and wrong-material refusal, as
-    # crossing-repair.lic:218 matches them: each is answered by a data
+    # crossing-repair's REPAIR_REPLIES match them: each is answered by a data
     # pattern (bput hands it back at once, not '' after its 15 s), and the
     # tool is put away with no second give.
     ["Osmandikar says, \"Lucky for you!  That isn't damaged!\"", 'Osmandikar says, "I don\'t work on those here."'].each do |line|
