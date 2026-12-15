@@ -6663,6 +6663,17 @@ class GameState
   # the count is kept per maneuver for the whole call, nested rushes included: a rush
   # that keeps drawing "You aren't close enough to attack" stops at this many.
   CHARGED_MANEUVER_ATTEMPTS = 3
+  # Seconds a charged maneuver is held back after a reply that will not change on the
+  # next pass (wrong or missing weapon or shield, left hand busy, not grappled): one
+  # full maneuver cooldown. A missing weapon can come back after a re-wield, so the
+  # maneuver is tried again after this, not dropped for the run.
+  CHARGED_MANEUVER_FAILURE_BACKOFF = 90
+  # Seconds a charged maneuver is held back when none of its listed replies came back
+  # (DRC.bput timed out), so the next pass does not stall on it again at once.
+  CHARGED_MANEUVER_NO_REPLY_BACKOFF = 15
+  # Seconds added to a maneuver's ready time when the game says "You must rest a bit
+  # longer": the optimistic 45 second reduced cooldown was not enough.
+  CHARGED_MANEUVER_REST_LONGER = 15
 
   attr_accessor :action_count, :aim_queue, :analyze_combo_array, :blessed_room, :cast_timer,
                 :casting, :casting_cfb, :casting_cfw, :casting_nr, :casting_consume, :casting_cyclic, :casting_moonblade,
@@ -7707,7 +7718,16 @@ class GameState
   # engage -> #rush -> #use_charged_maneuver loop cannot start the count again at zero.
   # The count is cleared when the outermost call returns or raises. Using up the attempts
   # is echoed once per outermost call, and only when $debug_mode_ct is on (it gives up
-  # silently otherwise, as it always did). When the rush
+  # silently otherwise, as it always did).
+  #
+  # A reply that will not change on the next pass (no suitable weapon, empty hands, no
+  # shield, left hand busy, not grappled) holds the maneuver back for
+  # CHARGED_MANEUVER_FAILURE_BACKOFF seconds and tells the user once (see
+  # #report_charged_maneuver_failure). No listed reply at all (a bput timeout) holds it
+  # back for CHARGED_MANEUVER_NO_REPLY_BACKOFF seconds. "You must rest a bit longer"
+  # moves the ready time CHARGED_MANEUVER_REST_LONGER seconds past the later of the
+  # stored ready time and now. No target to face, an unloaded ranged weapon and aiming
+  # return false and leave the ready time alone. When the rush
   # #engage sends is this maneuver and returns true (landed, or deferred by
   # rush_retreat_skip), the out-of-range retry stops there and returns true; when that
   # rush fails (for example "rest a bit longer"), the retry goes on.
@@ -7722,7 +7742,8 @@ class GameState
   #   example "rest a bit longer") or it used up its attempts; nil when the reply matched
   #   nothing (a bput timeout)
   # @note Sends game commands (maneuver, engage, retreat), wields and stows the rush
-  #   shield, and waits for roundtime.
+  #   shield, waits for roundtime, moves this maneuver's entry in #cooldown_timers on
+  #   success and on the failures above, and may print one DRC.message.
   def use_charged_maneuver(maneuver, attempts = 0)
     return false unless maneuver
 
@@ -7768,6 +7789,13 @@ class GameState
       /^You prepare the shot, but stop when you realize/,
       # Maneuver is still on cooldown
       /^You must rest a bit longer before attempting that maneuver again/,
+      # You can't aim and perform a maneuver
+      /^You are unable to focus on performing a maneuver while aiming at an enemy/
+    ]
+
+    # Failures that the next pass would only meet again, until the character's gear (or
+    # grapple) changes: held back for a full cooldown, and the user is told.
+    maneuver_backoff_messages = [
       # Trying to suplex but you're not grappled
       /^You must first be grappled with an enemy/,
       # Trying to doublestrike with a weapon that requires two hands (e.g. quarterstaff or long polearm)
@@ -7775,10 +7803,9 @@ class GameState
       # Trying to doublestrike without wielding two, one-handed melee weapons
       /^This works best when you use a suitable weapon/,
       /^This works best when you are dual wielding suitable weapons/,
-      # Maneuver requires a weapon but you're not wielding any
-      /^With your fist? That might hurt/,
-      # You can't aim and perform a maneuver
-      /^You are unable to focus on performing a maneuver while aiming at an enemy/,
+      # Maneuver requires a weapon but you're not wielding any. The game puts two spaces
+      # after the question mark: "With your fist?  That might hurt."
+      /^With your fist\?\s+That might hurt/,
       # Trying to rush without holding a shield
       /^You must be holding a shield in your left hand to accomplish this maneuver/
     ]
@@ -7795,7 +7822,7 @@ class GameState
     wield_specific_weapon(@rush_shield, 'Shield Usage', false) if is_shield_rush
 
     @charged_maneuver_sends[maneuver.downcase] = sends + 1
-    attempt = DRC.bput("maneuver #{maneuver}", *maneuver_success_messages, *maneuver_failure_messages, *maneuver_retreat_retry_messages)
+    attempt = DRC.bput("maneuver #{maneuver}", *maneuver_success_messages, *maneuver_failure_messages, *maneuver_backoff_messages, *maneuver_retreat_retry_messages)
 
     waitrt?
 
@@ -7817,8 +7844,13 @@ class GameState
       # Characters who reduced the cooldown on this maneuver last time
       # could have reduced it to anywhere between 45-55 seconds.
       # We optimistically assumed 45 seconds. If that wasn't enough then
-      # we'll wait another 15 seconds and retry.
-      @cooldown_timers[maneuver.downcase] += 15
+      # we'll wait another 15 seconds and retry. The stored time can already be past
+      # (it starts at the script's start time), so count from now in that case.
+      @cooldown_timers[maneuver.downcase] = [@cooldown_timers[maneuver.downcase], Time.now].compact.max + CHARGED_MANEUVER_REST_LONGER
+      return false
+    when *maneuver_backoff_messages
+      @cooldown_timers[maneuver.downcase] = Time.now + CHARGED_MANEUVER_FAILURE_BACKOFF
+      report_charged_maneuver_failure(maneuver, attempt)
       return false
     when *maneuver_failure_messages
       return false
@@ -7856,14 +7888,40 @@ class GameState
       # training ability process toggles it back for training
       @use_charged_maneuvers = false
 
+      @charged_maneuver_failures_reported&.delete(maneuver.downcase)
       @charged_maneuver_settled[maneuver.downcase] = true
       return true
+    else
+      # No listed reply: DRC.bput timed out (and said so). Wait a little before the next
+      # pass sends it again rather than stalling on it every pass.
+      @cooldown_timers[maneuver.downcase] = Time.now + CHARGED_MANEUVER_NO_REPLY_BACKOFF
+      return nil
     end
   ensure
     if outermost_call
       @charged_maneuver_sends = nil
       @charged_maneuver_settled = nil
     end
+  end
+
+  # Tells the user a charged maneuver failed in a way the next pass would only meet
+  # again, and that it is held back. Said once per maneuver and reply: the same reply
+  # again stays quiet until the maneuver lands (#use_charged_maneuver clears it then)
+  # or the reply changes.
+  #
+  # @param maneuver [String] the maneuver name as sent ('doublestrike', 'cleave', ...)
+  # @param reply [String] the matched game reply
+  # @return [void]
+  # @note Prints a DRC.message naming the maneuver, the weapon skill being trained (left
+  #   out when there is none) and the reply.
+  def report_charged_maneuver_failure(maneuver, reply)
+    @charged_maneuver_failures_reported ||= {}
+    return if @charged_maneuver_failures_reported[maneuver.downcase] == reply
+
+    @charged_maneuver_failures_reported[maneuver.downcase] = reply
+    training = weapon_skill ? " while training #{weapon_skill}" : ''
+    DRC.message("*** combat-trainer: maneuver #{maneuver} failed#{training} (\"#{reply}\"); " \
+                "trying it again every #{CHARGED_MANEUVER_FAILURE_BACKOFF} seconds until it works.")
   end
 
   def fatigue_low?
