@@ -593,6 +593,14 @@ class LootProcess
     /^[^"]*?rapidly decays away/i, /^[^"]*?cracks and rots away/i, "^That can't be picked up"
   ].freeze
 
+  # The stow replies that mean the item is now in the character's inventory,
+  # so a box counts toward box_loot_limit. The game answers "stow <box>" from
+  # the ground with "You put your <box> in your <container>."; the pick-up and
+  # get lines are the ones the count went by before. Matched against the text
+  # bput returns, which STOW_LOOT_REPLIES' anchors already tie to the game's own
+  # line.
+  BOX_STOWED_REPLY = /\AYou (?:put|pick up|get)/i
+
   def initialize(settings, equipment_manager)
     @equipment_manager = equipment_manager
     echo('New LootProcess') if $debug_mode_ct
@@ -859,7 +867,22 @@ class LootProcess
     game_state.wield_whirlwind_offhand if game_state.currently_whirlwinding
   end
 
-  def stow_loot(item, game_state)
+  # Stows one item from the ground, then handles what the stow set off: a full
+  # container (drop it, mark it unlootable), a gem pouch that needs tying (tie
+  # it, stow again) or a full gem pouch (drop the gem, swap the pouch, pick the
+  # gem up again). A box the game puts away counts toward box_loot_limit, which
+  # {#at_box_limit?} reports to hunting-buddy.
+  #
+  # @param item [String] the item as the stow command names it: a box, gem or
+  #   loot noun from the lists, or "<adjective> <noun>" when it re-stows a box
+  # @param game_state [GameState] told which items cannot be looted
+  #   (GameState#unlootable)
+  # @param box [Boolean] whether a stow of this item counts toward
+  #   box_loot_limit. Defaults to item being one of the box nouns. The re-stow
+  #   after "already in your inventory" names the box by its last two words
+  #   ("ironwood crate"), which is not a box noun, so it passes true.
+  # @return [void]
+  def stow_loot(item, game_state, box: @box_nouns.include?(item))
     Flags.reset('pouch-full')
     Flags.reset('pouch-needs-tie')
     Flags.reset('container-full')
@@ -869,19 +892,18 @@ class LootProcess
       return if DRCI.put_away_item?(item, special['bag'])
     end
 
-    case DRC.bput("stow #{item}", *STOW_LOOT_REPLIES)
-    when /already in your inventory/
+    reply = DRC.bput("stow #{item}", *STOW_LOOT_REPLIES)
+    if /already in your inventory/.match?(reply)
       if @gem_nouns.include?(item)
         DRC.bput('stow gem', 'You pick up', 'You get', 'You need a free hand', 'You just can\'t', 'push you over the item limit', 'You stop as you realize the .* is not yours', 'Stow what', 'already in your inventory')
       elsif @box_nouns.include?(item)
         item_reg = item.split.join('.*')
-        return stow_loot(DRRoom.room_objs.grep(/\b#{item_reg}$/).first.split.last(2).join(' '), game_state)
+        return stow_loot(DRRoom.room_objs.grep(/\b#{item_reg}$/).first.split.last(2).join(' '), game_state, box: true)
       else
-        DRC.bput("stow other #{item}", *STOW_LOOT_REPLIES)
+        reply = DRC.bput("stow other #{item}", *STOW_LOOT_REPLIES)
       end
-    when 'You pick up', 'You get'
-      @current_box_count += 1 if @box_loot_limit && @box_nouns.include?(item)
     end
+    @current_box_count += 1 if @box_loot_limit && box && BOX_STOWED_REPLY.match?(reply)
     pause 0.25
     if Flags['container-full']
       DRC.bput("drop #{item}", 'You drop')

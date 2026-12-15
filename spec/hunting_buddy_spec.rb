@@ -14,6 +14,8 @@ require_relative 'support/hunt_loop_harness'
 # helpers (DAMP principle).
 
 load_lic_class('hunting-buddy.lic', 'HuntingBuddy')
+# The real loot process, for over_box_limit?'s box count.
+load_lic_class('combat-trainer.lic', 'LootProcess')
 
 RSpec.describe HuntingBuddy do
   # ===========================================================================
@@ -5407,6 +5409,27 @@ RSpec.describe HuntingBuddy do
       $COMBAT_TRAINER = double('CombatTrainer')
       allow($COMBAT_TRAINER).to receive(:get_process).with('loot').and_return(double('LootProcess', at_box_limit?: true))
 
+      expect(buddy.over_box_limit?).to be(true)
+    end
+
+    # The real LootProcess, so the box count is the one combat-trainer keeps.
+    # The game answers a ground box's "stow <box>" with "You put your <box> in
+    # your <container>.", and that stow has to bring the count to the limit.
+    it "turns true once combat-trainer's loot process puts away the box that makes 30 of 30 (\"You put your coffer in your traveler's pack.\")" do
+      loot = LootProcess.allocate
+      { loot_specials: [], gem_nouns: [], box_nouns: %w[coffer strongbox], box_loot_limit: 30, current_box_count: 29 }
+        .each { |name, value| loot.instance_variable_set(:"@#{name}", value) }
+      %w[container-full pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      allow(loot).to receive(:pause)
+      allow(DRC).to receive(:bput).with('stow coffer', any_args) do |_command, *patterns|
+        line = "You put your coffer in your traveler's pack."
+        patterns.flatten.lazy.map { |p| line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself).to_a.first.to_s
+      end
+      $COMBAT_TRAINER = double('CombatTrainer')
+      allow($COMBAT_TRAINER).to receive(:get_process).with('loot').and_return(loot)
+
+      expect(buddy.over_box_limit?).to be(false)
+      loot.stow_loot('coffer', double('GameState'))
       expect(buddy.over_box_limit?).to be(true)
     end
   end

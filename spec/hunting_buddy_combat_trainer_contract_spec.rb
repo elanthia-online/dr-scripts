@@ -733,10 +733,15 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
       expect(trainers.first.running).to be(false)
     end
 
-    it 'stops with :boxes_full on the next tick when CombatTrainer stows the box that reaches the limit partway through the hunt (29, then 30 of 30)' do
+    it "stops with :boxes_full on the next tick when CombatTrainer stows the box that reaches the limit partway through the hunt (29, then 30 of 30), the game answering \"You put your coffer in your traveler's pack.\"" do
       $test_settings = base_settings(box_loot_limit: 30)
       allow(DRCI).to receive(:count_all_boxes).and_return(29)
-      allow(DRC).to receive(:bput).with('stow coffer', any_args).and_return('You pick up')
+      # lich-5 DRC.bput: the first reply pattern that matches the game's line
+      # returns its matched text.
+      allow(DRC).to receive(:bput).with('stow coffer', any_args) do |_command, *patterns|
+        line = "You put your coffer in your traveler's pack."
+        patterns.flatten.lazy.map { |p| line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself).to_a.first.to_s
+      end
       clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
         loot_on_the_ground << 'coffer' if clock.elapsed == 10
         run_combat_trainer_script
