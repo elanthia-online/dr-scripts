@@ -8318,6 +8318,8 @@ RSpec.describe 'Spell and ability flags match only the game line' do
         'ct-barbarian-whirlwind'         => 'Your inner fire roils with a rising desire to unleash a whirlwind attack!',
         'ct-barbarian-whirlwind-expired' => 'The whirlwind moment passes.'
       }.each { |key, game_line| expect_game_line_only(key, game_line) }
+      expect_game_line_only('ct-barbarian-whirlwind-window', 'Your inner fire roils with a rising desire to unleash a whirlwind attack!')
+      expect_game_line_only('ct-barbarian-whirlwind-window', 'The whirlwind moment passes.')
     end
   end
 
@@ -8331,6 +8333,151 @@ RSpec.describe 'Spell and ability flags match only the game line' do
       trainer.setup(OpenStruct.new(default_stance: 'custom'))
       expect_game_line_only('ct-spellcast', 'Your target pattern has finished forming around the area.')
       expect(fires?('ct-spellcast', 'You feel fully prepared to cast your spell.')).to be true
+    end
+  end
+end
+
+# ===========================================================================
+# GameState improved whirlwind window
+#
+# The game opens an improved-whirlwind window with 'Your inner fire roils
+# ...' and closes it, unused, with 'The whirlwind moment passes.' Both lines
+# can arrive while combat-trainer is busy elsewhere (skinning, looting), with
+# no attack pass between them, and a new window can open right after. A real
+# trace (a barbarian with a greatsword): roils 20:17:21, passes 20:17:31,
+# roils 20:17:37, then the attack pass sent analyze accuracy and thrust
+# until that window passed too at 20:17:47. The window to use is the one the
+# last of the two lines describes.
+# ===========================================================================
+RSpec.describe GameState do
+  describe 'improved whirlwind window' do
+    let(:window_opens) { 'Your inner fire roils with a rising desire to unleash a whirlwind attack!' }
+    let(:window_passes) { 'The whirlwind moment passes.' }
+
+    # Feed a server line through the registered Flags matchers, the way
+    # lich-5's DRParser.check_events does for every downstream line.
+    def deliver(line)
+      Flags.matchers.each do |key, regexes|
+        match = regexes.lazy.map { |regex| line.match(regex) }.find(&:itself)
+        Flags[key] = match if match
+      end
+    end
+
+    # A whirlwinding barbarian's real GameState, so the matchers are the ones
+    # initialize registers. One creature in the room, so the plain (room-wide)
+    # whirlwind is never picked and analyze combos are off.
+    def whirlwinding_barbarian
+      DRStats.guild = 'Barbarian'
+      DRRoom.npcs = ['goblin']
+      settings = OpenStruct.new(use_analyze_combos: false, damaris_weapon_sets: {}, stances: {}, weapon_training: {},
+                                charged_maneuvers: {}, doublestrike_trainables: [], aiming_trainables: [])
+      game_state = GameState.allocate
+      # initialize reads @aiming_trainables before it assigns it.
+      game_state.instance_variable_set(:@aiming_trainables, [])
+      game_state.send(:initialize, settings, double('EquipmentManager'))
+      game_state.currently_whirlwinding = true
+      game_state
+    end
+
+    # What AttackProcess does with the window each attack pass: the reset
+    # first, then the melee verb.
+    def attack_pass(game_state)
+      game_state.reset_barb_whirlwind_flags_if_needed
+      game_state.determine_whirlwind_action
+    end
+
+    after(:each) { Flags.matchers.keys.each { |key| Flags.delete(key) } }
+
+    it 'whirlwinds on the next attack pass after the window opens' do
+      game_state = whirlwinding_barbarian
+      deliver(window_opens)
+
+      expect(attack_pass(game_state)).to eq('whirlwind')
+    end
+
+    it 'whirlwinds in a window that opened after an earlier one passed with no attack pass between' do
+      game_state = whirlwinding_barbarian
+      deliver(window_opens)
+      deliver(window_passes)
+      deliver(window_opens)
+
+      expect(attack_pass(game_state)).to eq('whirlwind')
+    end
+
+    it 'does not whirlwind once the window has passed with no attack pass in it' do
+      game_state = whirlwinding_barbarian
+      deliver(window_opens)
+      deliver(window_passes)
+
+      expect(attack_pass(game_state)).to match(/\A(?:jab|feint)\z/)
+    end
+
+    it 'does not whirlwind when the window passes after the attack pass reset, before the verb is picked' do
+      game_state = whirlwinding_barbarian
+      deliver(window_opens)
+      game_state.reset_barb_whirlwind_flags_if_needed
+      deliver(window_passes)
+
+      expect(game_state.determine_whirlwind_action).to match(/\A(?:jab|feint)\z/)
+    end
+
+    it 'whirlwinds once per window, also after an earlier window passed unused' do
+      game_state = whirlwinding_barbarian
+      deliver(window_opens)
+      deliver(window_passes)
+      deliver(window_opens)
+
+      expect(attack_pass(game_state)).to eq('whirlwind')
+      expect(attack_pass(game_state)).to match(/\A(?:jab|feint)\z/)
+    end
+
+    it 'whirlwinds in the next window after a used one passes' do
+      game_state = whirlwinding_barbarian
+      deliver(window_opens)
+      attack_pass(game_state)
+      deliver(window_passes)
+      attack_pass(game_state)
+      deliver(window_opens)
+
+      expect(attack_pass(game_state)).to eq('whirlwind')
+    end
+
+    it 'clears the roils and passes flags at the next attack pass once a window has passed' do
+      game_state = whirlwinding_barbarian
+      deliver(window_opens)
+      deliver(window_passes)
+
+      game_state.reset_barb_whirlwind_flags_if_needed
+
+      expect(Flags['ct-barbarian-whirlwind']).to be false
+      expect(Flags['ct-barbarian-whirlwind-expired']).to be false
+    end
+
+    it 'leaves the whirlwind flags alone at the attack pass of a character who is not a barbarian' do
+      DRStats.guild = 'Warrior Mage'
+      game_state = GameState.allocate
+
+      game_state.reset_barb_whirlwind_flags_if_needed
+
+      expect(Flags.flags.keys.grep(/whirlwind/)).to be_empty
+    end
+
+    it 'leaves no whirlwind matcher registered once the script ends' do
+      whirlwinding_barbarian
+      at_exit_blocks = []
+      allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
+      # Another spec redefines the top-level before_dying as a no-op; hand the
+      # block to Script.at_exit as the harness's own does.
+      allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
+      stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
+      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
+
+      run_lic_entry('combat-trainer.lic', 'GameState')
+      at_exit_blocks.each(&:call)
+
+      expect(Flags.matchers.keys.grep(/whirlwind/)).to be_empty
+    ensure
+      $COMBAT_TRAINER = nil
     end
   end
 end
