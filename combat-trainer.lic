@@ -622,6 +622,21 @@ class LootProcess
   # The DownstreamHook that reads other players' corpse lines.
   CORPSE_WATCH_HOOK = 'combat-trainer-corpse-watch'
 
+  # Another player searching a corpse, in the raw XML: "<a exist="-10208088"
+  # noun="Fidon">Fidon</a> bends over the <pushBold/><a exist="37699919"
+  # noun="moth">moth</a><popBold/>'s corpse briefly." The id is the corpse's,
+  # from the link right after "bends over the". The line ends at "briefly.":
+  # a skinner's "...'s corpse briefly, before plunging her knife..." is not a
+  # search. Anchored with FLAG_NO_QUOTE, so speech, whispers and ESP that
+  # quote the line never count.
+  OTHERS_CORPSE_SEARCH = %r{#{FLAG_NO_QUOTE}bends over the (?:<pushBold/>)*<a exist="(?<id>\d+)"[^>]*>[^<]*</a>(?:<popBold/>)*'s corpse briefly\.}
+
+  # How long another player's search of a corpse is remembered. A searched
+  # corpse decays within seconds (a moradu Evro searched in December 2026 was
+  # gone 3 s later), so two minutes outlasts it; the limit only keeps the
+  # table small.
+  CORPSE_SEARCH_MEMORY_SECONDS = 120
+
   def initialize(settings, equipment_manager)
     @equipment_manager = equipment_manager
     echo('New LootProcess') if $debug_mode_ct
@@ -1292,6 +1307,13 @@ class LootProcess
   # A corpse another player is arranging or skinning ({#corpse_in_use?}) is
   # skipped; the room's other corpses are worked as usual.
   #
+  # A corpse another player has already searched
+  # ({#searched_by_another_player?}) is still skinned or dissected, but not
+  # searched again: a second plain LOOT of it only gets "The <mob> has already
+  # been searched for that!". It is then counted as looted. With
+  # custom_loot_type set, the typed LOOT is still sent, since the other
+  # player's line does not say what they searched for.
+  #
   # @param game_state [GameState] the current hunt state; mob_died is set when a
   #   corpse is present and the loot delay has passed.
   # @return [void]
@@ -1306,6 +1328,7 @@ class LootProcess
       echo("corpse feeds disagree: Creature roster #{roster} vs DRRoom.dead_npcs #{DRRoom.dead_npcs}; going by the roster")
     end
     forget_expired_corpse_use
+    forget_old_searches
     if dead_corpses.empty?
       @last_ritual = nil
       return
@@ -1386,17 +1409,24 @@ class LootProcess
     unless game_state.necro_casting?
       # Loot the specific corpse by its <crtrStatus> id so we know exactly which
       # body we consumed -- a looted corpse disappears very shortly after. The
-      # corpse selected above is always one we have NOT looted yet, so we loot it
-      # unconditionally here and record its id. @custom_loot_type, when set,
-      # still selects the LOOT type (treasure/equipment/all).
+      # corpse selected above is always one we have NOT looted yet; we loot it
+      # here unless another player already searched it, and record its id
+      # either way. @custom_loot_type, when set, still selects the LOOT type
+      # (treasure/equipment/all).
       loot_command = ['loot', "##{corpse.id}", @custom_loot_type].compact.reject(&:empty?).join(' ')
-      # 'already been searched' terminates the loop too: with loot-by-id a
-      # group-mate can search the corpse first, and the game replies "The <mob>
-      # has already been searched for that!" -- unmatched, that hangs bput for
-      # its full 15s timeout mid-combat.
-      while DRC.bput(loot_command, 'You search', 'I could not find what you were referring to', 'and get ready to search it', 'already been searched') == 'and get ready to search it'
-        pause
-        waitrt?
+      # Checked here, after skinning, so a search another player made while we
+      # skinned still counts.
+      if @custom_loot_type.to_s.empty? && searched_by_another_player?(corpse)
+        echo("corpse-track: skip loot ##{corpse.id} (another player already searched it)") if $debug_mode_ct
+      else
+        # 'already been searched' terminates the loop too: another player's
+        # search line can go unseen, and the game replies "The <mob> has
+        # already been searched for that!" -- unmatched, that hangs bput for
+        # its full 15s timeout mid-combat.
+        while DRC.bput(loot_command, 'You search', 'I could not find what you were referring to', 'and get ready to search it', 'already been searched') == 'and get ready to search it'
+          pause
+          waitrt?
+        end
       end
       @looted_corpse_ids << corpse.id
       echo("corpse-track: mark ##{corpse.id} looted") if $debug_mode_ct
@@ -1418,16 +1448,17 @@ class LootProcess
     Lich::DragonRealms::Creature.in_room(:dead)
   end
 
-  # Starts reading other players' corpse lines: sets up the empty in-use table
-  # and its lock, and adds the CORPSE_WATCH_HOOK DownstreamHook (replacing a
-  # hook of that name left by an earlier run). The hook passes every line on
-  # unchanged. It is removed when the script dies (persist: false, and the
-  # before_dying block).
+  # Starts reading other players' corpse lines: sets up the empty in-use and
+  # searched tables and their lock, and adds the CORPSE_WATCH_HOOK
+  # DownstreamHook (replacing a hook of that name left by an earlier run). The
+  # hook passes every line on unchanged. It is removed when the script dies
+  # (persist: false, and the before_dying block).
   #
   # @api private
   # @return [void]
   def watch_others_corpse_work
     @corpses_in_use = {}
+    @corpses_searched_by_others = {}
     @corpses_in_use_lock = Mutex.new
     DownstreamHook.add(CORPSE_WATCH_HOOK, proc { |server_string|
       note_others_corpse_work(server_string)
@@ -1435,12 +1466,15 @@ class LootProcess
     }, persist: false)
   end
 
-  # Marks the corpse a server line shows another player arranging or skinning
-  # (OTHERS_CORPSE_WORK) as in use from now, by the exist id in the line's
+  # Notes what a server line shows another player doing to a corpse, by the
+  # corpse's exist id in the raw XML. A search (OTHERS_CORPSE_SEARCH) marks
+  # the corpse as searched from now. Arranging or skinning
+  # (OTHERS_CORPSE_WORK) marks it as in use from now, by the id in the line's
   # corpse link (CORPSE_LINK_ID). The legacy stream (lich-5 with
-  # --keep-fe-string) sends no links, so a line there names its corpse only by
-  # noun; with no id to go by, every dead creature in the roster is marked
-  # instead. Each line of a multi-line server string is read on its own.
+  # --keep-fe-string) sends no links, so a corpse-work line there names its
+  # corpse only by noun; with no id to go by, every dead creature in the
+  # roster is marked in use instead. Each line of a multi-line server string
+  # is read on its own.
   #
   # @api private
   # @param server_string [String] raw XML from the game, as a DownstreamHook
@@ -1452,6 +1486,9 @@ class LootProcess
     return unless server_string.include?("'s corpse")
 
     server_string.each_line do |line|
+      if (search = OTHERS_CORPSE_SEARCH.match(line))
+        @corpses_in_use_lock.synchronize { @corpses_searched_by_others[search[:id].to_i] = Time.now }
+      end
       next unless line.match?(OTHERS_CORPSE_WORK)
 
       link = CORPSE_LINK_ID.match(line)
@@ -1473,6 +1510,30 @@ class LootProcess
     @corpses_in_use_lock.synchronize do
       drop_expired_corpse_marks(now)
       ids.each { |id| @corpses_in_use[id] = now }
+    end
+  end
+
+  # Whether another player was seen searching this corpse
+  # (OTHERS_CORPSE_SEARCH). {#forget_old_searches} drops each search
+  # CORPSE_SEARCH_MEMORY_SECONDS after it was seen.
+  #
+  # @api private
+  # @param corpse [#id] a dead roster entry
+  # @return [Boolean]
+  def searched_by_another_player?(corpse)
+    @corpses_in_use_lock.synchronize { @corpses_searched_by_others.key?(corpse.id.to_i) }
+  end
+
+  # Drops searches seen CORPSE_SEARCH_MEMORY_SECONDS ago or more. Marks are
+  # not dropped when their corpse leaves the dead roster: the search line can
+  # come before the roster shows the corpse dead.
+  #
+  # @api private
+  # @return [void]
+  def forget_old_searches
+    now = Time.now
+    @corpses_in_use_lock.synchronize do
+      @corpses_searched_by_others.delete_if { |_id, seen| now - seen >= CORPSE_SEARCH_MEMORY_SECONDS }
     end
   end
 
