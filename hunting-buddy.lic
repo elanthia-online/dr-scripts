@@ -197,7 +197,8 @@ class HuntingBuddy
   NO_HUNTING_ROOM_SKIP_MESSAGE = '***STATUS*** Skipping hunt because no hunting room was found'.freeze
 
   # What hunting-buddy says when it skips a hunt whose :zone: is missing or
-  # an empty list, so there is nowhere to search.
+  # an empty list, so there is nowhere to search (and no find_room plugin
+  # took the hunt).
   NO_HUNTING_ZONE_SKIP_MESSAGE = '***STATUS*** Skipping hunt because it has no :zone: list'.freeze
 
   # start_script calls #hunt makes for combat-trainer, one second apart,
@@ -469,8 +470,9 @@ class HuntingBuddy
   # the hunt that follows.
   #
   # A hunt whose room search gives up (or whose find_room plugin finds no
-  # room), or that has no :zone: to search, is skipped with a message saying
-  # which (NO_HUNTING_ROOM_SKIP_MESSAGE, NO_HUNTING_ZONE_SKIP_MESSAGE); its
+  # room, even for a hunt with no :zone: list), or that has no :zone: to
+  # search and no plugin took it, is skipped with a message saying which
+  # (NO_HUNTING_ROOM_SKIP_MESSAGE, NO_HUNTING_ZONE_SKIP_MESSAGE); its
   # after scripts do not run, and the next hunt is set up as usual.
   #
   # A hunt's after scripts run in the hunting room, except after a safety
@@ -571,7 +573,7 @@ class HuntingBuddy
         break if end_all_hunting_if_stopped(plan)
         next if skip_hunt_if_next_hunt(plan)
 
-        DRC.message(plan.hunting_zones.empty? ? NO_HUNTING_ZONE_SKIP_MESSAGE : NO_HUNTING_ROOM_SKIP_MESSAGE)
+        DRC.message(@no_zone_to_search ? NO_HUNTING_ZONE_SKIP_MESSAGE : NO_HUNTING_ROOM_SKIP_MESSAGE)
         next
       end
 
@@ -1010,7 +1012,8 @@ class HuntingBuddy
   # every ordinary zone are searched together, in list order, with the first
   # escort zone as the fallback. Exits the script if no ordinary zone has any
   # rooms and there is no escort zone to fall back on; an empty list skips
-  # the hunt.
+  # the hunt. Sets @no_zone_to_search to whether it gave up only because the
+  # list was empty (no plugin took the hunt), so main can say why it skipped.
   #
   # @param zones_to_search [Array<String>] the hunt's :zone: list
   # @param waiting_room [Integer] room to wait in between search attempts
@@ -1030,12 +1033,16 @@ class HuntingBuddy
 
     # Forget the previous hunt's escort zone, whoever finds this hunt's room.
     @exit = nil
+    @no_zone_to_search = false
 
     # Let plugins handle room finding first; the hook can walk (#walking).
     plugin_result = walking { fire_hook(:find_room, self, zones_to_search, waiting_room) }
     return plugin_result unless plugin_result.nil?
 
-    return false if zones_to_search.empty?
+    if zones_to_search.empty?
+      @no_zone_to_search = true
+      return false
+    end
 
     # Entering an escort zone succeeds unless a stop comes during the walk to
     # it, so a leading escort zone is simply entered. Otherwise the rooms of every ordinary zone are searched

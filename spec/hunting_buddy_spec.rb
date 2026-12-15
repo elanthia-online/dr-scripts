@@ -4159,6 +4159,41 @@ RSpec.describe HuntingBuddy do
       HuntingBuddy.instance_variable_set(:@registered_plugins, [])
     end
 
+    it 'says no hunting room was found when a find_room plugin takes a hunt with no :zone: list and finds none' do
+      plugin = Object.new
+      plugin.define_singleton_method(:find_room) { |*_args| false }
+      HuntingBuddy.register_plugin(plugin)
+
+      run_main({ 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because no hunting room was found',
+                              '***STATUS*** Returning to safe room: 851'])
+    ensure
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    it 'says the hunt has no :zone: list when a find_room plugin passes on a hunt with no zone' do
+      plugin = Object.new
+      plugin.define_singleton_method(:find_room) { |*_args| nil }
+      HuntingBuddy.register_plugin(plugin)
+
+      run_main({ 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because it has no :zone: list',
+                              '***STATUS*** Returning to safe room: 851'])
+    ensure
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    it 'does not carry a no-zone skip over to the next hunt whose search finds no room' do
+      run_main({ 'args' => ['a'], 'before' => [], 'after' => [] },
+               { :zone => 'rats', 'args' => ['b'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because it has no :zone: list',
+                              '***STATUS*** Skipping hunt because no hunting room was found',
+                              '***STATUS*** Returning to safe room: 851'])
+    end
+
     it 'gives only the next_hunt reason when a next_hunt called the search off' do
       allow(DRCT).to receive(:find_empty_room) do |rooms, *_rest|
         buddy.next_hunt
