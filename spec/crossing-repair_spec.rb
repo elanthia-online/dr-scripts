@@ -30,6 +30,16 @@ RSpec.describe CrossingRepair do
     $left_hand = nil
   end
 
+  # Each command answers with the next game line, matched against the script's
+  # own match list the way bput does: the matched text, or '' (a timeout).
+  def game_says(lines_by_command)
+    allow(DRC).to receive(:bput) do |command, *matches|
+      line = Array(lines_by_command[command]).shift.to_s
+      hit = matches.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }.lazy.map { |m| line.match(m) }.find(&:itself)
+      hit ? hit[0] : ''
+    end
+  end
+
   describe '#repair' do
     it 'reports failure when an undamaged item cannot be put back' do
       responses['give my mortar to Granzer'] = "I will not repair something that isn't broken"
@@ -70,6 +80,39 @@ RSpec.describe CrossingRepair do
 
       expect(repair.repair('Granzer', mortar)).to be false
     end
+
+    # The "You hand ... <repairer>" match was compared as a plain String, ".*"
+    # and all, so it never took its branch. The line is illustrative (no logged
+    # reply of this shape is on file); any reply that reaches only this pattern
+    # now stows the ticket.
+    it "stows the ticket when the reply is a 'You hand <repairer>' line" do
+      game_says('give my mortar to Granzer' => 'You hand Granzer a marble mortar.')
+      allow(DRCI).to receive(:stow_item?).with('ticket').and_return(true)
+
+      expect(repair.repair('Granzer', mortar)).to be true
+      expect(DRCI).to have_received(:stow_item?).with('ticket')
+      expect(equipment_manager).not_to have_received(:empty_hands)
+    end
+
+    it "matches the 'You hand' line on the repairer's name taken literally" do
+      game_says('give my mortar to Shh.yris' => "You hand Shh'yris a marble mortar.")
+      allow(DRCI).to receive(:stow_item?).with('ticket')
+
+      repair.repair('Shh.yris', mortar)
+      expect(DRCI).not_to have_received(:stow_item?)
+    end
+
+    it 'gives at most four times, then puts the item back, while the repairer keeps asking for it again' do
+      game_says('give my mortar to Granzer' => 'Just give it to me again', 'give Granzer' => 'Just give it to me again')
+      $right_hand = 'marble mortar'
+      allow(repair).to receive(:fput)
+
+      expect(repair.repair('Granzer', mortar)).to be true
+      expect(DRC).to have_received(:bput).with('give my mortar to Granzer', any_args).once
+      expect(DRC).to have_received(:bput).with('give Granzer', any_args).exactly(3).times
+      expect(DRC).to have_received(:message).with('*** Granzer still asked for your mortar again after 4 gives. Putting it back, unrepaired. ***')
+      expect(equipment_manager).to have_received(:empty_hands)
+    end
   end
 
   # Evro 2026-12-11: Verrys quoted 243,909 Kronars for a hauberk, the second
@@ -87,16 +130,6 @@ RSpec.describe CrossingRepair do
         %(She says, "This should be ready in about 10 roisaen.  Please don't lose this ticket!")
     end
     let(:settings) { OpenStruct.new(hometown: 'Crossing') }
-
-    # Each command answers with the next game line, matched against the script's
-    # own match list the way bput does: the matched text, or '' (a timeout).
-    def game_says(lines_by_command)
-      allow(DRC).to receive(:bput) do |command, *matches|
-        line = Array(lines_by_command[command]).shift.to_s
-        hit = matches.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }.lazy.map { |m| line.match(m) }.find(&:itself)
-        hit ? hit[0] : ''
-      end
-    end
 
     before do
       repair.instance_variable_set(:@settings, settings)
@@ -419,6 +452,18 @@ RSpec.describe CrossingRepair do
       end
     end
 
+    it 'keeps the repair timer when a ticket is still not ready after 20 minutes' do
+      allow(repair).to receive(:repair_prep).and_return({ granzer => [mortar] })
+      allow(repair).to receive(:repair_at).and_return(true)
+      allow(repair).to receive(:pause)
+      responses['get my Granzer ticket'] = 'You get'
+      responses['give my ticket to Granzer'] = "That's not ready yet"
+
+      expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Your Granzer ticket was still not ready after 20 minutes. Stopping repair.')
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
     it 'names the town in the rerun command when one was given' do
       repair.instance_variable_set(:@town_arg, 'river')
       allow(repair).to receive(:repair_at) { stuck_in_hand('marble mortar') }
@@ -599,6 +644,25 @@ RSpec.describe CrossingRepair do
       expect { result = repair.tickets_left?(granzer) }.not_to raise_error
       expect(result).to be true
       expect(DRCT).to have_received(:walk_to).with(2_102_051)
+    end
+
+    # lich-5 lists "I could not find what you were referring to." among GET's
+    # not-found replies (common-crafting.rb CONSUMABLE_GET_COULD_NOT_FIND); not
+    # seen in a log as the reply to this GET.
+    it "is done, quietly, when GET says it could not find a ticket" do
+      game_says('get my Granzer ticket' => 'I could not find what you were referring to.')
+
+      result = nil
+      expect { result = repair.tickets_left?(granzer) }.not_to raise_error
+      expect(result).to be false
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it "does not take room speech for GET's 'could not find' reply" do
+      game_says('get my Granzer ticket' => 'Bob says, "I could not find what you were referring to."')
+
+      expect { repair.tickets_left?(granzer) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/No response getting your Granzer ticket/)
     end
 
     it 'is done, quietly, when there are no tickets left' do
@@ -860,6 +924,32 @@ RSpec.describe CrossingRepair do
 
     it 'is not taken when the give gets no response' do
       expect(repair.turn_in_ticket('Granzer')).to be false
+    end
+
+    it 'stops, naming the ticket, when it is still not ready after 20 minutes of tries 30 s apart' do
+      responses['give my ticket to Granzer'] = "That's not ready yet"
+
+      expect { repair.turn_in_ticket('Granzer') }.to raise_error(SystemExit)
+      expect(repair).to have_received(:pause).with(30).exactly(40).times
+      expect(DRC).to have_received(:bput).with('give my ticket to Granzer', any_args).exactly(41).times
+      expect(DRC).to have_received(:message).with('Your Granzer ticket was still not ready after 20 minutes. Stopping repair.')
+    end
+
+    it 'counts the wait for each ticket afresh' do
+      replies = (["That's not ready yet"] * 39) + ['takes your ticket'] + (["That's not ready yet"] * 39) + ['takes your ticket']
+      allow(DRC).to receive(:bput).with('give my ticket to Granzer', any_args) { replies.shift }
+
+      expect(repair.turn_in_ticket('Granzer')).to be true
+      expect(repair.turn_in_ticket('Granzer')).to be true
+    end
+
+    it "gives up when the bare give is answered \"You don't need to specify the object\" too" do
+      responses['give my ticket to Granzer'] = "You don't need to specify the object"
+      responses['give Granzer'] = "You don't need to specify the object"
+      $right_hand = 'Granzer ticket'
+
+      expect(repair.turn_in_ticket('Granzer')).to be false
+      expect(DRC).to have_received(:bput).with('give Granzer', any_args).once
     end
   end
 end

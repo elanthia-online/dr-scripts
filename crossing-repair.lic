@@ -19,6 +19,12 @@ class CrossingRepair
   TICKET_ITEM = /it is for (?:an? |some |the )?(?<item>.+?)\.(?:\s\s|\s*\z)/
   NO_TICKET = [/^I could not find/, /^What were you referring to/].freeze
 
+  # GET's other reply when no ticket is left: "I could not find what you were referring
+  # to." lich-5 lists it among GET's not-found replies (common-crafting.rb,
+  # CONSUMABLE_GET_COULD_NOT_FIND); not yet seen in a log as the reply to this GET.
+  # Anchored, so room speech can't end the ticket collection.
+  GET_NOT_FOUND = /^I could not find what you were referring/
+
   # The repairer's price for an item, in one of two wordings. Most repairers
   # (Catrox, Granzer, Ylono, the clerks): "Catrox looks over the hauberk and
   # says, "That will cost 243909 Kronars to repair.  Just give it to me again
@@ -54,6 +60,16 @@ class CrossingRepair
     "Please don't lose this ticket!", "Lucky for you!  That isn't damaged!", NO_COIN,
     "You can't hand this weapon to another person!"
   ].freeze
+
+  # Gives of one item in one hand-in (the first give and each "give it to me again"),
+  # after which it is put back unrepaired. A quote and the ticket take two. Fetching
+  # coin starts a new hand-in, once.
+  MAX_GIVES = 4
+
+  # Tries to hand in a ticket the repairer says is not ready, TICKET_WAIT seconds
+  # apart: 40 tries, 20 minutes, before the run stops.
+  TICKET_WAIT = 30
+  TICKET_WAIT_TRIES = 40
 
   # Settings that name the town to repair in, in the order they are read.
   TOWN_SETTINGS = %w[force_repair_town fang_cove_override_town].freeze
@@ -312,6 +328,11 @@ class CrossingRepair
 
     DRC.release_invisibility
     if repeat
+      if @gives >= MAX_GIVES
+        DRC.message("*** #{repairer} still asked for your #{item.short_name} again after #{MAX_GIVES} gives. Putting it back, unrepaired. ***")
+        return put_away_item(item.name)
+      end
+
       fput('swap') unless DRC.right_hand
       command = "give #{repairer}"
     else
@@ -324,8 +345,12 @@ class CrossingRepair
       end
       command = "give my #{item.short_name} to #{repairer}"
     end
+    @gives = repeat ? @gives + 1 : 1
 
-    reply = DRC.bput(command, *REPAIR_REPLIES, "You hand.*#{repairer}")
+    # The repairer's name is matched literally. No logged reply that reaches this
+    # pattern alone is on file; it is kept from the original match list.
+    handed = /You hand.*#{Regexp.escape(repairer)}/i
+    reply = DRC.bput(command, *REPAIR_REPLIES, handed)
     case reply
     when NO_COIN
       repair_short_of_coin(repairer, item, coin_fetched)
@@ -339,7 +364,7 @@ class CrossingRepair
       repair(repairer, item, true, coin_fetched: coin_fetched)
     when "You don't need to specify the object", 'Just give it to me again', 'If you agree, give it to me again'
       repair(repairer, item, true, coin_fetched: coin_fetched)
-    when "Please don't lose this ticket!", "You hand.*#{repairer}"
+    when "Please don't lose this ticket!", handed
       DRCI.stow_item?('ticket')
     else
       put_away_item(item.name)
@@ -429,13 +454,13 @@ class CrossingRepair
   def tickets_left?(repairer)
     name = repairer['name']
     held_before = held
-    case DRC.bput("get my #{name} ticket", 'What were you referring', 'You get', 'You need a free hand')
+    case DRC.bput("get my #{name} ticket", 'What were you referring', GET_NOT_FOUND, 'You get', 'You need a free hand')
     when 'You get'
       DRCT.walk_to(repairer['id'])
       stop_repair("Could not hand in your #{name} ticket (holding #{held_items}).") unless turn_in_ticket(name)
       stop_repair("Could not put away #{held_items}.") unless put_away_returned?(held_before)
       true
-    when 'What were you referring'
+    when 'What were you referring', GET_NOT_FOUND
       false
     when 'You need a free hand'
       stop_repair("No free hand to get your #{name} ticket (holding #{held_items}).")
@@ -513,24 +538,40 @@ class CrossingRepair
 
   # A bare GIVE offers the right hand, so the ticket goes there first: it is in the
   # left hand when an item is stuck in the right one.
+  #
+  # While the repairer says it is not ready, tries again every TICKET_WAIT seconds; still
+  # not ready after TICKET_WAIT_TRIES waits, stops the run (stop_repair), so the timer is
+  # not reset and the ticket is named among those still carried.
+  #
+  # @param repairer [String] the repairer's name
+  # @param failed [Boolean] give with a bare GIVE (the game asked not to name the object)
+  # @return [Boolean] true when the ticket was taken
   def turn_in_ticket(repairer, failed = false)
-    if failed
-      fput('swap') unless DRC.right_hand_noun == 'ticket'
-      command = "give #{repairer}"
-    else
-      command = "give my ticket to #{repairer}"
-    end
+    waits = 0
+    loop do
+      if failed
+        fput('swap') unless DRC.right_hand_noun == 'ticket'
+        command = "give #{repairer}"
+      else
+        command = "give my ticket to #{repairer}"
+      end
 
-    case DRC.bput(command, 'You hand', 'takes your ticket', "You don't need to specify the object", 'almost done', "Well that isn't gonna be done", "That's not ready yet")
-    when 'You hand', 'takes your ticket'
-      true
-    when "You don't need to specify the object"
-      turn_in_ticket(repairer, true)
-    when 'almost done', "Well that isn't gonna be done", "That's not ready yet"
-      pause 30
-      turn_in_ticket(repairer)
-    else
-      false
+      case DRC.bput(command, 'You hand', 'takes your ticket', "You don't need to specify the object", 'almost done', "Well that isn't gonna be done", "That's not ready yet")
+      when 'You hand', 'takes your ticket'
+        return true
+      when "You don't need to specify the object"
+        # Asked again after a bare GIVE: nothing left to try.
+        return false if failed
+
+        failed = true
+      when 'almost done', "Well that isn't gonna be done", "That's not ready yet"
+        stop_repair("Your #{repairer} ticket was still not ready after #{TICKET_WAIT * TICKET_WAIT_TRIES / 60} minutes.") if waits >= TICKET_WAIT_TRIES
+        waits += 1
+        pause TICKET_WAIT
+        failed = false
+      else
+        return false
+      end
     end
   end
 
