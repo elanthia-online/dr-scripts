@@ -1303,6 +1303,13 @@ workorder_cash_on_hand:
 # Whether to retain unused crafting materials or dispose of them.
 #   Only implemented for remedies
 retain_crafting_materials: false
+# Container to keep remedy work order leftovers in for later orders (optional).
+# When set, the uses left after bundling (a mastercrafted craft's sixth use, a
+# stack the order does not need) go here, combined up to 100 uses a stack;
+# remedy orders bundle from it before crafting; and ;workorders remedies turnin
+# asks only for an order it covers. Give it a container of its own: every stack
+# of an order's remedy in it counts as stock. Empty: leftovers are thrown away.
+workorders_remedy_container:
 # Whether you want to repair your crafting tools after completing workorders or not. For those with tools setup under gear, set to false in your yaml.
 # After leaving the tools (back from the bank first, should it run short of coin; a tool it cannot get is skipped, saying so;
 # each tool goes to your right hand before it is given, as a give hands over the right hand, and one that cannot is put away,
