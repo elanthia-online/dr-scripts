@@ -191,8 +191,9 @@ class CrossingRepair
       DRC.message("Repairing at #{repairer}") if $debug_mode_crossing_repair
       next if items.nil? || items.empty?
 
+      walked = DRCT.walk_to(repairer['id'])
       problem =
-        if !DRCT.walk_to(repairer['id'])
+        if !walked
           left = repair_info.values.drop(index).flatten.compact.map(&:short_name)
           "Could not walk to #{repairer['name']} (room #{repairer['id']}); not handed in: #{left.join(', ')}."
         elsif !repair_at(repairer['name'], repairer['id'], items)
@@ -200,7 +201,11 @@ class CrossingRepair
         end
       next unless problem
 
-      collect_tickets(repair_info)
+      # A repairer the run could not reach is left out: walking there again would
+      # fail too, and its tickets are named among those still carried. A stop
+      # while collecting names this problem too (#stop_repair).
+      @stop_problem = problem
+      collect_tickets(walked ? repair_info : repair_info.reject { |other, _items| other.equal?(repairer) })
       stop_repair(problem)
     end
 
@@ -458,7 +463,8 @@ class CrossingRepair
     held_before = held
     case DRC.bput("get my #{name} ticket", 'What were you referring', GET_NOT_FOUND, 'You get', 'You need a free hand')
     when 'You get'
-      DRCT.walk_to(repairer['id'])
+      stop_repair("Could not walk to #{name} (room #{repairer['id']}) to hand in your #{name} ticket.") unless DRCT.walk_to(repairer['id'])
+      DRC.release_invisibility
       stop_repair("Could not hand in your #{name} ticket (holding #{held_items}).") unless turn_in_ticket(name)
       stop_repair("Could not put away #{held_items}.") unless put_away_returned?(held_before)
       true
@@ -473,9 +479,10 @@ class CrossingRepair
 
   # Exits before the repair timer is reset, so the tickets still out are not forgotten.
   # Names each ticket still carried and what it is for, so whoever sorts it out knows
-  # what is still at the repairer.
+  # what is still at the repairer. A stop while collecting the tickets of an earlier
+  # stop names that earlier problem first, so it is not lost.
   def stop_repair(problem)
-    DRC.message("#{problem} Stopping repair.")
+    DRC.message("#{[@stop_problem, problem].compact.uniq.join(' ')} Stopping repair.")
     carried = carried_tickets
     DRC.message("Still carrying #{carried.join('; ')}.") unless carried.empty?
     DRC.message("Once that is sorted out, run ;#{['crossing-repair', @town_arg, *@settings_files, 'force'].compact.join(' ')} to finish repairing and collect any tickets.")

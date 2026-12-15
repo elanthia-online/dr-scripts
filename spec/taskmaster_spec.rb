@@ -13706,6 +13706,18 @@ RSpec.describe TaskMaster do
       expect(tm.repairer_for).to eq('id' => 2, 'name' => 'Metal')
     end
 
+    # Review of #8296: a data/custom copy may write repairers as one entry;
+    # Hash#first gave ["id", 19093] and entry['id'] raised TypeError.
+    it 'takes a repairers written as one entry, not a list, and passes over an entry with no id or name' do
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'repairers' => { 'id' => 19_093, 'name' => 'Catrox' } } })
+      expect(tm.repairer_for).to eq('id' => 19_093, 'name' => 'Catrox')
+
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'repairers' => [{ 'name' => 'Nobody' }, { 'id' => 2, 'name' => 'Second' }] } })
+      expect(tm.repairer_for).to eq('id' => 2, 'name' => 'Second')
+    end
+
     it "says so and uses Rangu with town when Crossing's repairers list is empty" do
       tm = repairer(npc: 'zasele', task_repair_by: 'town')
       allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'repairers' => [] } })

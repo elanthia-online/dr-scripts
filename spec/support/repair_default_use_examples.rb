@@ -250,12 +250,19 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
   end
 
   describe 'the repair timer' do
-    it 'sends nothing to the game, and says nothing, while repair_timer has not run out' do
+    # Nothing is sent to the game either way. crossing-repair says nothing;
+    # ;repair prints one line (user decision, review of #8292).
+    it 'sends nothing to the game while repair_timer has not run out, and says at most that it is not due' do
       UserVars.repair_timer_snap = Time.now - 600
 
       expect { run_script }.to raise_error(SystemExit)
       expect(steps).to be_empty
-      expect(messages).to be_empty
+      if script_name == 'repair'
+        expect(messages.size).to eq(1)
+        expect(messages.first).to start_with('Repair not due: ')
+      else
+        expect(messages).to be_empty
+      end
       expect($started_scripts).to be_empty
     end
 
@@ -493,14 +500,16 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
       game['look at my first Catrox ticket'] = ['I could not find what you were referring to.']
     end
 
-    it 'hands nothing in, looks for tickets already out, and stops naming every item not handed in' do
+    # The repairer it could not reach is not collected from (walking there again
+    # would fail too, and a GIVE to someone not there hid this message, review of
+    # #8284); its tickets are named among those carried.
+    it 'hands nothing in, does not collect at the repairer it could not reach, and stops naming every item not handed in' do
       expect { run_script }.to raise_error(SystemExit)
 
       expect(steps).to eq([
                             'wear standard set', 'empty hands',
                             'withdraw 20000 copper in Crossing',
                             'walk to 19093',
-                            'get my Catrox ticket',
                             'look at my first Catrox ticket'
                           ])
       expect(messages).to eq([

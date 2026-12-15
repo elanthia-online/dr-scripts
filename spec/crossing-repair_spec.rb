@@ -439,10 +439,20 @@ RSpec.describe CrossingRepair do
         expect(DRC).not_to have_received(:bput).with('give my bowl to Ragge', any_args)
       end
 
-      it 'collects the tickets already out before it stops' do
+      it 'collects the tickets already out at the repairers it can reach before it stops' do
         expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
-        expect(DRC).to have_received(:bput).with('get my Ragge ticket', any_args).ordered
-        expect(DRC).to have_received(:bput).with('get my Granzer ticket', any_args).ordered
+        expect(DRC).to have_received(:bput).with('get my Ragge ticket', any_args)
+        expect(DRC).not_to have_received(:bput).with('get my Granzer ticket', any_args)
+      end
+
+      # Review of #8284: a Granzer ticket left from an earlier stopped run was
+      # handed to a Granzer who is not there, and that stop hid the walk message.
+      it 'gives no ticket to the repairer it could not reach, and still says the walk failed' do
+        responses['get my Granzer ticket'] = 'You get'
+
+        expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+        expect(DRC).not_to have_received(:bput).with('give my ticket to Granzer', any_args)
+        expect(DRC).to have_received(:message).with('Could not walk to Granzer (room 2102051); not handed in: mortar, bowl. Stopping repair.')
       end
 
       it 'keeps the repair timer and the coin on hand, so the next run tries again' do
@@ -463,6 +473,21 @@ RSpec.describe CrossingRepair do
       expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
       expect(DRC).to have_received(:message).with('Your Granzer ticket was still not ready after 20 minutes. Stopping repair.')
       expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
+    # Review of #8304 (mrhoribu): a stop whose ticket collection stopped too
+    # printed only the second problem, so what first went wrong was lost.
+    it 'names the first problem too when collecting the tickets after it stops as well' do
+      allow(repair).to receive(:repair_prep).and_return({ granzer => [mortar] })
+      allow(repair).to receive(:repair_at) { stuck_in_hand('marble mortar') }
+      allow(repair).to receive(:pause)
+      responses['get my Granzer ticket'] = 'You get'
+      responses['give my ticket to Granzer'] = "That's not ready yet"
+
+      expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message)
+        .with('Could not put away marble mortar. Your Granzer ticket was still not ready after 20 minutes. Stopping repair.')
+      expect(DRC).not_to have_received(:message).with('Could not put away marble mortar. Stopping repair.')
     end
 
     it 'names the town in the rerun command when one was given' do
@@ -578,6 +603,15 @@ RSpec.describe CrossingRepair do
   end
 
   describe '#tickets_left?' do
+    it 'stops, naming the repairer, when the walk to it fails with a ticket in hand' do
+      responses['get my Granzer ticket'] = 'You get'
+      allow(DRCT).to receive(:walk_to).and_return(false)
+
+      expect { repair.tickets_left?(granzer) }.to raise_error(SystemExit)
+      expect(DRC).not_to have_received(:bput).with('give my ticket to Granzer', any_args)
+      expect(DRC).to have_received(:message).with('Could not walk to Granzer (room 2102051) to hand in your Granzer ticket. Stopping repair.')
+    end
+
     it 'stops the run when there is no free hand to pick up a ticket' do
       responses['get my Granzer ticket'] = 'You need a free hand'
       $right_hand = 'marble mortar'
