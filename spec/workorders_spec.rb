@@ -3572,7 +3572,24 @@ RSpec.describe WorkOrders do
         expect(bag).to be_empty
         expect(trashed).to be_empty
         expect(uses_of(in_logbook)).to eq([5])
-        expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: The logbook refused your stored refreshment elixir for quality; keeping it in your herb pouch for an easier order.')
+        expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: The logbook refused some of your stored refreshment elixir for quality; keeping it in your herb pouch for an easier order.')
+      end
+
+      # Review (#8346 round 2): a full stack takes no more, so stock of two
+      # qualities can sit in two stacks however COMBINE treats quality. A
+      # refused stack in front must not hide good stock behind it.
+      it 'skips a refused stored stack, putting it back whole, and bundles from the next' do
+        stash('900').then { stacks['900'] = 100 }
+        stash('901').then { stacks['901'] = 10 }
+        bundle_replies << refused
+        expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+        expect(DRC).not_to have_received(:wait_for_script_to_complete)
+        expect(uses_of(in_logbook)).to eq([5])
+        # The refused 100 went back as one stack, not 95 and 5.
+        expect(uses_of(store).sort).to eq([5, 100])
+        expect(trashed).to be_empty
+        expect(Lich::Messaging).to have_received(:msg).with('bold', /refused some of your stored refreshment elixir for quality/)
       end
 
       it "keeps a craft's uses in the store when the order expires mid-cut" do
