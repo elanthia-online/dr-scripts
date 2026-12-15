@@ -470,6 +470,17 @@ class SetupProcess
     check_stance(game_state, Regexp.last_match(1).to_i)
   end
 
+  # On a change of weapon skill, puts the last weapon away and gets out the
+  # weapon for the new one. Whirlwind mode is turned on only when the new skill
+  # is in whirlwind_trainables and its weapon really went into a hand: with
+  # empty hands every 'whirlwind' draws "With your fist?  That might hurt."
+  # (#8344).
+  #
+  # @param game_state [GameState] the hunt's state; its weapon skill is the one
+  #   to train next
+  # @return [void]
+  # @note Sends game commands (stow, wield, aim stop, invoke) through
+  #   EquipmentManager and DRC.
   def check_weapon(game_state)
     return if @last_seen_weapon_skill == game_state.weapon_skill
 
@@ -502,8 +513,8 @@ class SetupProcess
       game_state.prepare_summoned_weapon(last_summoned)
     else
       DRC.bput('aim stop', "But you're not aiming", 'You stop concentrating', 'You are already') if game_state.aimed_skill?
-      game_state.wield_weapon
-      if game_state.whirlwind_trainable?
+      wielded = game_state.wield_weapon
+      if wielded && game_state.whirlwind_trainable?
         game_state.currently_whirlwinding = true
         determine_whirlwind_weapon(game_state)
         echo("Combat-Trainer:: Whirlwinding with -=== MAIN: #{game_state.weapon_skill}  OFF: #{game_state.whirlwind_offhand_skill} ===-") if $debug_mode_ct
@@ -5987,6 +5998,8 @@ class AttackProcess
         break unless execute_aiming_action?(action, game_state)
         next if atk.include?('whip')
         next unless skill.include?('Thrown')
+        # Nothing was thrown when the offhand wield failed.
+        next unless weapon_name
 
         retrieve_action = "get my #{weapon_name}"
         retrieve_action = 'invoke' if action.include?('hurl')
@@ -7558,39 +7571,43 @@ class GameState
   # so the weapon you want to use may differ from your regular weapon
   # for the same skill.
   #
-  # @param weapon_name
-  #   The <adj> + <noun> of the weapon to wield as configured in your gear.
-  # @param skill
-  #   The weapon skill to train.
-  # @param equip_main_hand
-  #   Which hand to equip the weapon into?
-  #   True to equip in main hand, false to equip in offhand.
-  #   If not specified then defaults to true unless currently training 'Offhand Weapon' skill.
-  # @returns name of the wielded weapon
+  # @param weapon_name [String, nil] the <adj> + <noun> of the weapon to wield
+  #   as configured in your gear
+  # @param skill [String, nil] the weapon skill to train; EquipmentManager swaps
+  #   a swappable weapon to it
+  # @param equip_main_hand [Boolean] true to wield into the main hand, false for
+  #   the offhand; defaults to true unless training 'Offhand Weapon'
+  # @return [String, nil] the name of the weapon now in hand (for a Damaris
+  #   weapon, see {#wield_damaris_weapon}); nil when the wield failed, that is
+  #   when EquipmentManager could not match the name to your gear, could not
+  #   get the weapon or could not get it into the asked-for hand, or when
+  #   +weapon_name+ is nil or empty
+  # @note Sends game commands through EquipmentManager.
   def wield_specific_weapon(weapon_name, skill, equip_main_hand = !offhand?)
     echo "wield_specific_weapon: weapon_name=#{weapon_name}, skill=#{skill}, equip_main_hand=#{equip_main_hand}" if $debug_mode_ct
     if is_damaris_weapon?(weapon_name)
       return wield_damaris_weapon(weapon_name, equip_main_hand)
     end
 
-    if equip_main_hand
-      @equipment_manager.wield_weapon?(weapon_name, skill)
-    else
-      @equipment_manager.wield_weapon_offhand?(weapon_name, skill)
-    end
-    return weapon_name
+    wielded = if equip_main_hand
+                @equipment_manager.wield_weapon?(weapon_name, skill)
+              else
+                @equipment_manager.wield_weapon_offhand?(weapon_name, skill)
+              end
+    weapon_name if wielded
   end
 
-  # Wields a weapon to train the specified skill.
+  # Wields the weapon weapon_training names for the specified skill.
   #
-  # @param skill
-  #   The weapon skill to train. We infer the weapon to wield based on this.
-  #   If not specified then defaults to current `weapon_skill` being trained.
-  # @param equip_main_hand
-  #   Which hand to equip the weapon into?
-  #   True to equip in main hand, false to equip in offhand.
-  #   If not specified then defaults to true unless currently training 'Offhand Weapon' skill.
-  # @returns name of the wielded weapon
+  # @param skill [String, nil] the weapon skill to train; the weapon to wield
+  #   comes from weapon_training. Defaults to the weapon skill being trained.
+  # @param equip_main_hand [Boolean] true to wield into the main hand, false for
+  #   the offhand; defaults to true unless training 'Offhand Weapon'
+  # @return [String, nil] the name of the weapon now in hand; nil when there is
+  #   no skill, the skill holds no weapon (Brawling without a blowgun, Tactics),
+  #   weapon_training has no weapon for it, or the wield failed (see
+  #   {#wield_specific_weapon})
+  # @note Sends game commands through EquipmentManager.
   def wield_weapon(skill = weapon_skill, equip_main_hand = !offhand?)
     return unless skill
     return if skill.eql?('Brawling') && !is_brawling_ranged?
@@ -7600,30 +7617,42 @@ class GameState
     wield_specific_weapon(weapon_name, skill, equip_main_hand)
   end
 
+  # Wields the weapon weapon_training names for +skill+ into the offhand.
+  #
+  # @param skill [String, nil] the weapon skill to train; defaults to the weapon
+  #   skill being trained
+  # @return [String, nil] the name of the weapon now in hand, or nil as
+  #   {#wield_weapon} answers it
+  # @note Sends game commands through EquipmentManager.
   def wield_offhand_weapon(skill = weapon_skill)
     return wield_weapon(skill, false)
   end
 
-  # Assumes the weapon name is a Damaris weapon.
+  # Wields a Damaris weapon in its last known form, then turns it into
+  # +weapon_name+. Assumes the weapon name is a Damaris weapon.
   # Designed to be called from `wield_weapon(skill)`.
   #
-  # @param weapon_name
-  #   The <adj> + <noun> of the weapon to wield as configured in your gear.
-  # @param equip_main_hand
-  #   Which hand to equip the weapon into?
-  #   True to equip in main hand, false to equip in offhand.
-  #   If not specified then defaults to true unless currently training 'Offhand Weapon' skill.
-  # @returns name of the wielded weapon
+  # @param weapon_name [String] the <adj> + <noun> of the form to wield, as
+  #   configured in damaris_weapon_sets
+  # @param equip_main_hand [Boolean] true to wield into the main hand, false for
+  #   the offhand; defaults to true unless training 'Offhand Weapon'
+  # @return [String, nil] +weapon_name+ when the weapon was wielded and turned;
+  #   the form it was wielded in when it could not be turned (a message says
+  #   so); nil when the wield failed (nothing is turned and the known form is
+  #   kept)
+  # @note Sends game commands through EquipmentManager.
   def wield_damaris_weapon(weapon_name, equip_main_hand = !offhand?)
     # We need to wield based on the weapon's last known state then turn it to the desired noun.
     damaris_weapon_group = get_damaris_weapon_group(weapon_name)
     damaris_weapon_state = get_damaris_weapon_state(damaris_weapon_group)
     echo "wield_damaris_weapon: weapon_to_wield=#{weapon_name}, damaris_group=#{damaris_weapon_group}, damaris_state=#{damaris_weapon_state}, equip_main_hand=#{equip_main_hand}" if $debug_mode_ct
-    if equip_main_hand
-      @equipment_manager.wield_weapon?(damaris_weapon_state)
-    else
-      @equipment_manager.wield_weapon_offhand?(damaris_weapon_state)
-    end
+    wielded = if equip_main_hand
+                @equipment_manager.wield_weapon?(damaris_weapon_state)
+              else
+                @equipment_manager.wield_weapon_offhand?(damaris_weapon_state)
+              end
+    return unless wielded
+
     # Damaris weapons can be turned until a certain date then need an infuser stone for more time.
     # Only if we successfully turn the weapon to the new noun do we update the damaris weapon state for the group.
     # Otherwise combat-trainer will be confused thinking we're using a different weapon than we really are.
@@ -7636,12 +7665,24 @@ class GameState
     end
   end
 
-  # Assumes the weapon name is a Damaris weapon.
-  # Designed to be called from `wield_offhand_weapon(skill)`.
+  # Wields a Damaris weapon into the offhand. Assumes the weapon name is a
+  # Damaris weapon. Designed to be called from `wield_offhand_weapon(skill)`.
+  #
+  # @param weapon_name [String] the <adj> + <noun> of the form to wield
+  # @return [String, nil] as {#wield_damaris_weapon} answers it
+  # @note Sends game commands through EquipmentManager.
   def wield_offhand_damaris_weapon(weapon_name)
     return wield_damaris_weapon(weapon_name, false)
   end
 
+  # Wields the whirlwind offhand weapon while whirlwinding with a one-handed
+  # main weapon.
+  #
+  # @return [String, nil] the name of the offhand weapon now in hand (for a
+  #   Damaris weapon, see {#wield_damaris_weapon}); nil when the main weapon
+  #   skill is two-handed, when not whirlwinding, when the whirlwind offhand
+  #   skill has no weapon in weapon_training, or when the wield failed
+  # @note Sends game commands through EquipmentManager.
   def wield_whirlwind_offhand
     return if twohanded_weapon_skill?
     return unless currently_whirlwinding
@@ -7650,11 +7691,9 @@ class GameState
     echo "wield_whirlwind_offhand: weapon_name=#{weapon_name}" if $debug_mode_ct
     if is_damaris_weapon?(weapon_name)
       return wield_offhand_damaris_weapon(weapon_name)
-    else
-      @equipment_manager.wield_weapon_offhand?(weapon_name)
     end
 
-    return weapon_name
+    weapon_name if @equipment_manager.wield_weapon_offhand?(weapon_name)
   end
 
   def determine_whirlwind_action

@@ -918,6 +918,226 @@ RSpec.describe GameState, 'with list settings left unset' do
 end
 
 # ===================================================================
+# A weapon that cannot be wielded (#8344)
+# The GameState wield helpers dropped EquipmentManager's answer and always
+# returned the configured weapon name, so a failed wield looked like a
+# success. A Barbarian whose yaml named a morning star he did not carry moved
+# to Large Blunt with empty hands:
+#   [combat-trainer]>get my morning.star
+#   EquipmentManager: Could not find morning.star anywhere
+# check_weapon still turned whirlwind on, and every 'whirlwind' drew
+#   With your fist?  That might hurt.
+# and a 15 s timeout. A failed wield now returns nil, check_weapon only
+# whirlwinds with the main weapon in hand, and the callers that use the
+# returned name cope with nil.
+# ===================================================================
+RSpec.describe "combat-trainer when a weapon cannot be wielded" do
+  before(:each) do
+    ct_setup
+    Harness::DRSkill._reset
+    allow(DRC).to receive(:message)
+  end
+
+  # Plain, non-swappable gear items. Each example says whether the wield works.
+  let(:equipment_manager) do
+    double('EquipmentManager', item_by_desc: OpenStruct.new(swappable: false, short_name: 'morning star', container: 'pack'),
+                               stow_weapon: true, turn_to_weapon?: true)
+  end
+
+  # The settings Lich hands combat-trainer: profiles/base.yaml with the unset
+  # keys filled from base-empty.yaml's empty_values, then the overrides.
+  def hunt_settings(**overrides)
+    profiles = File.join(__dir__, '..', 'profiles')
+    settings = YAML.unsafe_load_file(File.join(profiles, 'base.yaml'))
+    YAML.unsafe_load_file(File.join(profiles, 'base-empty.yaml'))['empty_values'].each do |key, value|
+      settings[key] = value if settings[key].nil?
+    end
+    OpenStruct.new(settings.merge(overrides.transform_keys(&:to_s)))
+  end
+
+  # A real GameState built by its own initialize from +settings+.
+  def real_game_state(settings)
+    game_state = GameState.allocate
+    # initialize reads @aiming_trainables before it assigns it.
+    game_state.instance_variable_set(:@aiming_trainables, [])
+    game_state.send(:initialize, settings, equipment_manager)
+    game_state
+  end
+
+  describe "GameState#wield_weapon" do
+    it 'returns nil when the equipment manager cannot find the main weapon' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Large Blunt' => 'morning star' }))
+
+      wielded = game_state.wield_weapon('Large Blunt', true)
+
+      expect(wielded).to be_nil
+      expect(equipment_manager).to have_received(:wield_weapon?).with('morning star', 'Large Blunt')
+    end
+  end
+
+  describe "GameState#wield_offhand_weapon" do
+    it 'returns nil when the offhand wield fails' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Small Blunt' => 'mace' }))
+
+      expect(game_state.wield_offhand_weapon('Small Blunt')).to be_nil
+    end
+
+    it 'returns the weapon name when the offhand wield works' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(true)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Small Blunt' => 'mace' }))
+
+      expect(game_state.wield_offhand_weapon('Small Blunt')).to eq('mace')
+    end
+  end
+
+  context "with a Damaris weapon (GameState#wield_weapon)" do
+    let(:damaris_sets) { { 'morning star' => ['steel morning star', 'steel scimitar'] } }
+
+    it 'returns nil, turns nothing and keeps the known form when the weapon cannot be got' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+      game_state = real_game_state(hunt_settings(damaris_weapon_sets: damaris_sets,
+                                                 weapon_training: { 'Large Edged' => 'steel scimitar' }))
+
+      wielded = game_state.wield_weapon('Large Edged', true)
+
+      expect(wielded).to be_nil
+      expect(equipment_manager).not_to have_received(:turn_to_weapon?)
+      expect(game_state.get_damaris_weapon_state('morning star')).to eq('steel morning star')
+    end
+
+    it 'turns it and returns the new form when the wield works' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+      game_state = real_game_state(hunt_settings(damaris_weapon_sets: damaris_sets,
+                                                 weapon_training: { 'Large Edged' => 'steel scimitar' }))
+
+      wielded = game_state.wield_weapon('Large Edged', true)
+
+      expect(wielded).to eq('steel scimitar')
+      expect(equipment_manager).to have_received(:turn_to_weapon?).with('star', 'scimitar')
+    end
+  end
+
+  describe "GameState#wield_whirlwind_offhand" do
+    def whirlwinding_with_mace_offhand
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' }))
+      game_state.update_weapon_info('Small Edged')
+      game_state.currently_whirlwinding = true
+      game_state.update_whirlwind_weapon_info('Small Blunt')
+      game_state
+    end
+
+    it 'returns nil when the whirlwind offhand cannot be wielded' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+
+      expect(whirlwinding_with_mace_offhand.wield_whirlwind_offhand).to be_nil
+    end
+
+    it 'returns the offhand name when it is wielded' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(true)
+
+      expect(whirlwinding_with_mace_offhand.wield_whirlwind_offhand).to eq('mace')
+    end
+  end
+
+  describe 'SetupProcess#check_weapon' do
+    let(:barbarian_settings) do
+      hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Large Blunt' => 'morning star', 'Small Blunt' => 'mace' },
+                    whirlwind_trainables: ['Small Edged', 'Large Blunt', 'Small Blunt'])
+    end
+
+    def setup_process
+      setup = SetupProcess.allocate
+      setup.instance_variable_set(:@equipment_manager, equipment_manager)
+      setup.instance_variable_set(:@firing_check, 0)
+      setup
+    end
+
+    it 'does not turn whirlwind on when the Large Blunt weapon cannot be wielded' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(true)
+      game_state = real_game_state(barbarian_settings)
+      game_state.update_weapon_info('Large Blunt')
+
+      setup_process.send(:check_weapon, game_state)
+
+      expect(game_state.currently_whirlwinding).to be false
+      expect(equipment_manager).not_to have_received(:wield_weapon_offhand?)
+    end
+
+    it 'turns whirlwind off when it was on for the last weapon and the next one cannot be wielded' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(true)
+      game_state = real_game_state(barbarian_settings)
+      game_state.update_weapon_info('Small Edged')
+      game_state.currently_whirlwinding = true
+      game_state.update_weapon_info('Large Blunt')
+
+      setup_process.send(:check_weapon, game_state)
+
+      expect(game_state.currently_whirlwinding).to be false
+    end
+
+    it 'turns whirlwind on and wields the offhand when the Large Blunt weapon is in hand' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(true)
+      Harness::DRSkill._set_xp('Small Edged', 30)
+      Harness::DRSkill._set_xp('Small Blunt', 0)
+      game_state = real_game_state(barbarian_settings)
+      game_state.update_weapon_info('Large Blunt')
+
+      setup_process.send(:check_weapon, game_state)
+
+      expect(game_state.currently_whirlwinding).to be true
+      expect(equipment_manager).to have_received(:wield_weapon_offhand?).with('mace')
+    end
+  end
+
+  describe 'AttackProcess' do
+    def attack_process(**ivars)
+      ap = AttackProcess.allocate
+      { hide_type: 'hide', firing_timer: Time.now + 60, firing_check: 0, use_overrides_for_aiming_trainables: false }
+        .merge(ivars).each { |k, v| ap.instance_variable_set(:"@#{k}", v) }
+      allow(ap).to receive(:waitrt?)
+      ap
+    end
+
+    it 'puts nothing away after a doublestrike when the offhand weapon could not be wielded' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' },
+                                                 doublestrike_trainables: ['Small Edged', 'Small Blunt']))
+      game_state.update_weapon_info('Small Edged')
+      allow(game_state).to receive(:use_charged_maneuver).with('doublestrike').and_return(true)
+
+      attack_process.send(:attack_melee, 'doublestrike', game_state)
+
+      expect(equipment_manager).to have_received(:wield_weapon_offhand?).with('mace', 'Small Blunt')
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+    end
+
+    it 'does not try to pick up a thrown aiming trainable that could not be wielded' do
+      Flags.add('ct-aim-failed', 'stop aiming')
+      Flags.add('ct-ranged-ready', 'best shot')
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'dart' },
+                                                 aiming_trainables: ['Light Thrown'], using_light_crossbow: true,
+                                                 attack_overrides: { 'Light Thrown' => 'throw' }))
+      game_state.update_weapon_info('Crossbow')
+      game_state.loaded = true
+      sent = []
+      allow(DRC).to receive(:bput) { |command, *_patterns| (sent << command) && 'Roundtime' }
+
+      attack_process(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq(['throw left', 'throw left', 'throw left'])
+    end
+  end
+end
+
+# ===================================================================
 # GameState -- offense/defense gates
 # These methods control whether an empath can attack. Getting them
 # wrong causes empathic shock (permanent character penalty).
