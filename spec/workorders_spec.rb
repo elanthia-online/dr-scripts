@@ -201,7 +201,7 @@ RSpec.describe WorkOrders do
 
     it 'defines VERSION as frozen string' do
       expect(described_class::VERSION).to be_frozen
-      expect(described_class::VERSION).to eq('1.0.5')
+      expect(described_class::VERSION).to eq('1.0.6')
     end
   end
 
@@ -3100,6 +3100,10 @@ RSpec.describe WorkOrders do
     let(:notice) { 'You notice the workorder calls for stacks of 5 for each remedy, and think it best to mark and cut the remedy down to the required size before bundling.' }
     let(:notated) { 'You notate the elixir in the logbook then bundle it up for delivery.' }
     let(:refused) { 'The work order requires items of a higher quality.' }
+    let(:expired) { 'This work order has expired.' }
+    # Replies to the first `bundle my elixir with logbook` of each craft, in
+    # turn, before the game's usual answer.
+    let(:first_bundle_replies) { [] }
     # The uses of each remedy craft, in turn.
     let(:crafts) { [] }
     # Replies to `bundle my elixir with my logbook`, in turn; notated after.
@@ -3150,6 +3154,7 @@ RSpec.describe WorkOrders do
     def answer(command)
       case command
       when 'bundle my elixir with logbook'
+        return first_bundle_replies.shift unless first_bundle_replies.empty?
         return notice unless stacks[held.first] == 5
 
         in_logbook << held.first
@@ -3157,10 +3162,10 @@ RSpec.describe WorkOrders do
         notated
       when /\Acount #(\d+)\z/
         "You count out #{stacks.fetch(Regexp.last_match(1))} uses remaining."
-      when /\Amark #\d+ at 5\z/
+      when 'mark my elixir at 5'
         'You measure out 5 usable portions from the stack and mark it for cutting.'
-      when /\Abreak #(\d+)\z/
-        split(Regexp.last_match(1))
+      when 'break my elixir'
+        split(held.first)
         'You carefully break off 5 pieces from the stack.'
       when 'bundle my elixir with my logbook'
         reply = bundle_replies.shift || notated
@@ -3299,13 +3304,84 @@ RSpec.describe WorkOrders do
       expect(Lich::Messaging).to have_received(:msg).with('bold', /refused that remedy for quality; making it again \(retry 1 of/)
     end
 
+    # Review (#8345 item 1): MARK and BREAK by id on a remedy are in no log;
+    # the noun forms are, and Elanthipedia gives them.
+    it 'marks and breaks by noun, the stack held alone' do
+      crafts << 10
+      expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+      expect(commands).to include('mark my elixir at 5', 'break my elixir')
+      expect(commands.grep(/\A(mark|break) #/)).to be_empty
+    end
+
+    it 'does not cut when another stack of the remedy is in hand' do
+      crafts << 10
+      DRC.wait_for_script_to_complete('remedy', [])
+      other = ids.next.to_s
+      stacks[other] = 3
+      hold(other)
+      first = held.first
+      expect(workorders.send(:cut_remedy_stack, first, 'elixir')).to be_nil
+
+      expect(commands.grep(/\A(mark|break) /)).to be_empty
+      expect(Lich::Messaging).to have_received(:msg).with('bold', /is not the only elixir in your hands; not cutting it/)
+    end
+
+    # Review (#8345 item 2): a craft too short for one stack used to spend
+    # its attempt and end the order short without a word.
+    it 'makes another remedy when one comes out under 5 uses' do
+      crafts << 4 << 5
+      expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).twice
+      expect(uses_of(in_logbook)).to eq([5])
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: That remedy came out with fewer than 5 uses; making another (retry 1 of 2).')
+    end
+
+    it 'stops after REMEDY_SHORT_RETRIES short remedies, saying the order is short' do
+      crafts << 3 << 5 << 3 << 3
+      expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+      # Short, bundled, short, short: the third short craft stops the order.
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).exactly(4).times
+      expect(uses_of(in_logbook)).to eq([5])
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: 3 remedies came out with fewer than 5 uses, so stopping with 1 of 2 bundled.')
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: Made 1 of the 2 stacks this order needs; it is not complete.')
+    end
+
+    # Review (#8345 item 3): an order that expires mid-run used to keep
+    # crafting, buying herbs before each craft.
+    it 'stops when the order has expired at the first bundle' do
+      crafts << 10 << 10
+      first_bundle_replies << expired
+      expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).once
+      expect(workorders).to have_received(:count_combine_rem).once
+      expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be(true)
+      expect(trashed).to be_empty
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: The work order expired, so stopping with 0 of 2 bundled.')
+    end
+
+    it 'stops when the order expires while bundling a cut stack' do
+      crafts << 15 << 10
+      bundle_replies << notated << expired
+      expect { workorders.send(:remedy_items, info, {}, recipe, 3) }.not_to raise_error
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).once
+      expect(workorders).to have_received(:count_combine_rem).once
+      expect(uses_of(in_logbook)).to eq([5])
+      expect(trashed).to be_empty
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: The work order expired, so stopping with 1 of 3 bundled.')
+    end
+
     it 'puts the remedy away rather than throw it out when it cannot be counted' do
       crafts << 10
       allow(self).to receive(:answer).and_wrap_original do |original, command|
         command.start_with?('count #') ? '' : original.call(command)
       end
       DRC.wait_for_script_to_complete('remedy', [])
-      expect(workorders.send(:bundle_remedy_stacks, 'elixir', 'alchemy', 2)).to eq([0, false])
+      expect(workorders.send(:bundle_remedy_stacks, 'elixir', 'alchemy', 2)).to eq([0, :failed])
 
       expect(trashed).to be_empty
       expect(uses_of(bag)).to eq([10])
