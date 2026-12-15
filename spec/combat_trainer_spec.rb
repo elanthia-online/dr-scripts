@@ -12253,7 +12253,7 @@ RSpec.describe LootProcess do
 
     # DRRoom says a body is present, but no id is available yet (roster divergence
     # / name-less window). We must NOT fall back to the noun -- that reintroduces
-    # the live/dead collision -- so we skip dead-body actions this tick.
+    # the live/dead collision -- so we skip every dead-body action this tick.
     it 'skips pray/dissect when no corpse id is available' do
       DRRoom.dead_npcs = ['rat']
       Lich::DragonRealms::Creature._set_room([])
@@ -12369,8 +12369,8 @@ RSpec.describe LootProcess do
 
     # The all-looted no-op must not fall back to a bare LOOT: with every roster
     # corpse already searched, a bare `loot` would re-search a decaying body
-    # every tick. (A genuinely empty roster still uses the bare-loot fallback --
-    # covered by 'skips pray/dissect when no corpse id is available'.)
+    # every tick. (An empty roster sends nothing either -- see 'corpse presence
+    # follows the Creature roster'.)
     it 'issues no loot command when every roster corpse is already looted' do
       other = OpenStruct.new(id: 222, noun: 'rat', name: 'a giant rat')
       DRRoom.dead_npcs = %w[rat rat]
@@ -12428,6 +12428,133 @@ RSpec.describe LootProcess do
       expect(lp.instance_variable_get(:@looted_corpse_ids)).to eq([corpse.id])
       expect(lp.instance_variable_get(:@skinned_corpse_ids)).to eq([corpse.id])
       expect(lp.instance_variable_get(:@dissected_corpse_ids)).to eq([])
+    end
+  end
+
+  # DRRoom.dead_npcs (room-objs names) and Creature.in_room(:dead) (the
+  # <crtrStatus> roster) can disagree. Corpse presence follows the roster, the
+  # same feed the loot target comes from: with no roster corpse there is no id
+  # to loot, and a bare `loot` mostly drew "I could not find what you were
+  # referring to." in hunting logs.
+  describe 'corpse presence follows the Creature roster' do
+    def presence_game_state
+      gs = double('GameState', blessed_room: false, necro_casting?: false)
+      allow(gs).to receive(:mob_died=)
+      allow(gs).to receive(:sheath_whirlwind_offhand)
+      allow(gs).to receive(:wield_whirlwind_offhand)
+      gs
+    end
+
+    after(:each) do
+      Flags.delete('using-corpse')
+      $debug_mode_ct = false
+    end
+
+    it 'sends no loot at all when DRRoom.dead_npcs lists a body but the roster has no corpse' do
+      DRRoom.dead_npcs = ['moth']
+      Lich::DragonRealms::Creature._set_room([])
+      allow(DRC).to receive(:bput).and_return('I could not find what you were referring to.')
+      gs = presence_game_state
+      lp = build_dispose_loot(last_rites: false)
+      allow(lp).to receive(:check_rituals?).and_return(true)
+
+      lp.dispose_body(gs)
+
+      expect(DRC).not_to have_received(:bput)
+      expect(gs).not_to have_received(:mob_died=)
+      expect(Lich::DragonRealms::Creature._in_room_filters).to eq([[:dead]])
+    end
+
+    it 'clears the using-corpse flag and the last ritual when the roster has no corpse, whatever DRRoom.dead_npcs says' do
+      DRRoom.dead_npcs = ['moth']
+      Lich::DragonRealms::Creature._set_room([])
+      Flags['using-corpse'] = true
+      lp = build_dispose_loot(last_ritual: 'consume')
+
+      lp.dispose_body(presence_game_state)
+
+      expect(Flags['using-corpse']).to be_falsey
+      expect(lp.instance_variable_get(:@last_ritual)).to be_nil
+    end
+
+    it 'loots the roster corpse by id when DRRoom.dead_npcs is empty' do
+      DRRoom.dead_npcs = []
+      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 9, noun: 'moth', name: 'a void-black umbral moth')])
+      allow(DRC).to receive(:bput).and_return('You search')
+      lp = build_dispose_loot(last_rites: false)
+      allow(lp).to receive(:check_rituals?).and_return(false)
+
+      lp.dispose_body(presence_game_state)
+
+      expect(DRC).to have_received(:bput).with('loot #9', any_args)
+      expect(lp.instance_variable_get(:@looted_corpse_ids)).to eq([9])
+    end
+
+    it 'says in debug mode what each feed holds when DRRoom.dead_npcs lists a body the roster lacks' do
+      $debug_mode_ct = true
+      DRRoom.dead_npcs = ['moth']
+      Lich::DragonRealms::Creature._set_room([])
+
+      build_dispose_loot.dispose_body(presence_game_state)
+
+      expect(displayed_messages).to include('corpse feeds disagree: Creature roster [] vs DRRoom.dead_npcs ["moth"]; going by the roster')
+    end
+
+    it 'says in debug mode what each feed holds when the roster has a corpse DRRoom.dead_npcs lacks' do
+      $debug_mode_ct = true
+      DRRoom.dead_npcs = []
+      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 9, noun: 'moth', name: 'a void-black umbral moth')])
+      allow(DRC).to receive(:bput).and_return('You search')
+      lp = build_dispose_loot(last_rites: false)
+      allow(lp).to receive(:check_rituals?).and_return(false)
+
+      lp.dispose_body(presence_game_state)
+
+      expect(displayed_messages).to include('corpse feeds disagree: Creature roster ["#9 moth"] vs DRRoom.dead_npcs []; going by the roster')
+    end
+
+    it 'prints no disagreement line in debug mode when both feeds have a body' do
+      $debug_mode_ct = true
+      DRRoom.dead_npcs = ['moth']
+      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 9, noun: 'moth', name: 'a void-black umbral moth')])
+      allow(DRC).to receive(:bput).and_return('You search')
+      lp = build_dispose_loot(last_rites: false)
+      allow(lp).to receive(:check_rituals?).and_return(false)
+
+      lp.dispose_body(presence_game_state)
+
+      expect(displayed_messages.grep(/corpse feeds disagree/)).to be_empty
+    end
+
+    it 'prints no disagreement line outside debug mode, even when the feeds disagree' do
+      $debug_mode_ct = false
+      DRRoom.dead_npcs = ['moth']
+      Lich::DragonRealms::Creature._set_room([])
+
+      build_dispose_loot.dispose_body(presence_game_state)
+
+      expect(displayed_messages).to be_empty
+    end
+
+    # The clean-up wait in #execute holds off while another player works a
+    # corpse; with no roster corpse there is nothing left to wait for.
+    it 'does not wait out the using-corpse flag in clean-up when the roster has no corpse' do
+      DRRoom.dead_npcs = ['moth']
+      Lich::DragonRealms::Creature._set_room([])
+      Flags['using-corpse'] = true
+      gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
+                               finish_spell_casting?: false, stowing?: false)
+      allow(gs).to receive(:mob_died=)
+      allow(gs).to receive(:next_clean_up_step)
+      lp = build_dispose_loot(dump_timer: Time.now, dump_junk: false, dump_item_count: 10, autoloot_container: nil)
+      allow(lp).to receive(:dispose_body)
+      allow(lp).to receive(:stow_lootables)
+      allow(lp).to receive(:pause)
+
+      lp.execute(gs)
+
+      expect(lp).not_to have_received(:pause)
+      expect(gs).to have_received(:next_clean_up_step)
     end
   end
 

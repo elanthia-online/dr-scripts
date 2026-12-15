@@ -827,7 +827,7 @@ class LootProcess
     if (game_state.mob_died || game_state.npcs.empty?) && game_state.finish_killing?
       15.times do
         break unless Flags['using-corpse']
-        break if DRRoom.dead_npcs.empty?
+        break if dead_corpses_in_room.empty?
 
         pause
       end
@@ -1034,7 +1034,7 @@ class LootProcess
   def check_rituals?(game_state)
     return true unless DRStats.necromancer?
 
-    corpse = Lich::DragonRealms::Creature.in_room(:dead).first
+    corpse = dead_corpses_in_room.first
     return true if corpse.nil?
     return true if game_state.construct?(corpse.noun)
 
@@ -1262,10 +1262,29 @@ class LootProcess
     DRC.bput('drop material', 'you discard it') if result =~ /material doesn't seem to fit/
   end
 
+  # Searches, skins/dissects or prays over the next dead creature in the room.
+  #
+  # Corpse presence and the loot target both come from the Creature roster
+  # (Creature.in_room(:dead), keyed by <crtrStatus> id). DRRoom.dead_npcs (the
+  # room-objs names) can disagree with it; when it does, the roster wins and a
+  # debug line shows both. With no roster corpse nothing is sent: there is no id
+  # to loot, and a bare LOOT mostly drew "I could not find what you were
+  # referring to."
+  #
+  # @param game_state [GameState] the current hunt state; mob_died is set when a
+  #   corpse is present and the loot delay has passed.
+  # @return [void]
+  # @note Sends game commands (pray, recite, skin, arrange, dissect, loot) and
+  #   waits for roundtime.
   def dispose_body(game_state)
     return unless @loot_bodies
 
-    if DRRoom.dead_npcs.empty?
+    dead_corpses = dead_corpses_in_room
+    if $debug_mode_ct && dead_corpses.empty? != DRRoom.dead_npcs.empty?
+      roster = dead_corpses.map { |c| "##{c.id} #{c.noun}" }
+      echo("corpse feeds disagree: Creature roster #{roster} vs DRRoom.dead_npcs #{DRRoom.dead_npcs}; going by the roster")
+    end
+    if dead_corpses.empty?
       Flags.reset('using-corpse')
       @last_ritual = nil
       return
@@ -1276,9 +1295,9 @@ class LootProcess
     waitrt?
     return if Flags['using-corpse']
 
-    # Target the specific dead body by its stable <crtrStatus> id, not the bare
-    # DRRoom.dead_npcs noun -- with a live same-noun mob in the room the noun can
-    # bind to the living creature. DRRoom.dead_npcs still gates presence above.
+    # Target the specific dead body by its stable <crtrStatus> id, not a noun --
+    # with a live same-noun mob in the room the noun can bind to the living
+    # creature.
     #
     # Pick the first corpse we have NOT already looted, not just the roster's
     # first. A looted corpse lingers dead in the roster (~6-7s until it decays),
@@ -1288,8 +1307,7 @@ class LootProcess
     # as they fall. Skipping looted ids here advances to the next lootable corpse
     # each pass (necromancer corpses are consumed by rituals, never looted, so
     # they are never in @looted_corpse_ids and this reject leaves them untouched).
-    dead_corpses = Lich::DragonRealms::Creature.in_room(:dead)
-
+    #
     # Prune the per-corpse action trackers to corpses still present. Every pulse
     # rebuilds the dead roster, so an id we recorded that is no longer in it is a
     # corpse that has decayed away and is done with -- drop it. This only sheds
@@ -1305,11 +1323,8 @@ class LootProcess
 
     # Every corpse the roster still knows about is one we have already looted (a
     # looted body lingers dead until it decays). Nothing left to do this pass --
-    # return rather than fall through, so we do not re-fire a bare `loot` at an
-    # already-searched corpse every tick. A genuinely empty roster (corpse nil
-    # AND no dead corpses) still falls through: DRRoom.dead_npcs said a body is
-    # here, so the two feeds disagree and the bare-loot fallback below covers it.
-    if corpse.nil? && !dead_corpses.empty?
+    # return rather than re-search an already-searched corpse every tick.
+    if corpse.nil?
       @last_ritual = nil
       # Reset the loot timer like every other exit that gets past the gate above,
       # so @loot_delay throttles this no-op path too. Without it, at loot_delay > 0
@@ -1320,7 +1335,7 @@ class LootProcess
       return
     end
 
-    if corpse && (Time.now - @last_rites_timer > 600) && @last_rites && game_state.blessed_room
+    if (Time.now - @last_rites_timer > 600) && @last_rites && game_state.blessed_room
       DRC.bput("pray ##{corpse.id}", 'You beseech your god for mercy', 'You pray fervently', 'You continue praying for guidance', 'Quietly touching your lips with the tips of your fingers', 'murmur a brief prayer for')
       waitrt?
       fput "recite Meraud, power the holy fires that unleash my righteous vengeance;Chadatru, guide my sword to swing in justice;Everild, give me the power to conquer my enemies;Truffenyi, let me not lose sight of compassion and mercy;Else, I will become like those I despise;Urrem'tier, receive into your fetid grasp these wicked souls;May the Tamsine's realms never know their evil ways again;May all the Immortals guide your faithful soldier #{checkname}."
@@ -1331,8 +1346,8 @@ class LootProcess
 
     game_state.sheath_whirlwind_offhand
 
-    echo("corpse: #{corpse&.name || corpse&.noun} (##{corpse&.id})") if $debug_mode_ct
-    skin_or_dissect(corpse, game_state) if corpse && check_rituals?(game_state)
+    echo("corpse: #{corpse.name || corpse.noun} (##{corpse.id})") if $debug_mode_ct
+    skin_or_dissect(corpse, game_state) if check_rituals?(game_state)
 
     game_state.wield_whirlwind_offhand
 
@@ -1340,12 +1355,9 @@ class LootProcess
       # Loot the specific corpse by its <crtrStatus> id so we know exactly which
       # body we consumed -- a looted corpse disappears very shortly after. The
       # corpse selected above is always one we have NOT looted yet, so we loot it
-      # unconditionally here and record its id. Fall back to a bare/typed loot
-      # when no id is known (corpse nil: the Creature roster and DRRoom.dead_npcs
-      # can disagree). @custom_loot_type, when set, still selects the LOOT type
-      # (treasure/equipment/all).
-      loot_target = corpse ? "##{corpse.id}" : nil
-      loot_command = ['loot', loot_target, @custom_loot_type].compact.reject(&:empty?).join(' ')
+      # unconditionally here and record its id. @custom_loot_type, when set,
+      # still selects the LOOT type (treasure/equipment/all).
+      loot_command = ['loot', "##{corpse.id}", @custom_loot_type].compact.reject(&:empty?).join(' ')
       # 'already been searched' terminates the loop too: with loot-by-id a
       # group-mate can search the corpse first, and the game replies "The <mob>
       # has already been searched for that!" -- unmatched, that hangs bput for
@@ -1354,13 +1366,24 @@ class LootProcess
         pause
         waitrt?
       end
-      if corpse
-        @looted_corpse_ids << corpse.id
-        echo("corpse-track: mark ##{corpse.id} looted") if $debug_mode_ct
-      end
+      @looted_corpse_ids << corpse.id
+      echo("corpse-track: mark ##{corpse.id} looted") if $debug_mode_ct
       @last_ritual = nil
     end
     @loot_timer = Time.now
+  end
+
+  # Dead creatures in the room, from the Creature roster (Creature.in_room(:dead),
+  # keyed by <crtrStatus> id, in the order the room feed listed them). The one
+  # source LootProcess uses for whether a corpse is present and which corpse to
+  # act on; DRRoom.dead_npcs is never consulted for that, as its room-objs names
+  # can disagree with the roster.
+  #
+  # @api private
+  # @return [Array<Lich::DragonRealms::CreatureInstance>] dead roster entries;
+  #   empty when no corpse is in the room.
+  def dead_corpses_in_room
+    Lich::DragonRealms::Creature.in_room(:dead)
   end
 
   # Whether a specific corpse (by its <crtrStatus> id) is still present in the
@@ -1371,7 +1394,7 @@ class LootProcess
   def corpse_present?(corpse)
     return false unless corpse
 
-    Lich::DragonRealms::Creature.in_room(:dead).any? { |c| c.id == corpse.id }
+    dead_corpses_in_room.any? { |c| c.id == corpse.id }
   end
 
   def arrange_mob(mob_noun, game_state, corpse)
