@@ -600,6 +600,14 @@ module Harness
       $running_scripts.include?(script_name)
     end
 
+    # Lich's Script.paused?: true for a running script that is paused; nil
+    # when it is not running. Specs list paused scripts in $paused_scripts.
+    def self.paused?(script_name)
+      return nil unless $running_scripts.include?(script_name)
+
+      $paused_scripts.include?(script_name)
+    end
+
     def self.current
       OpenStruct.new(name: 'test-script')
     end
@@ -1070,6 +1078,7 @@ module Harness
     $server_buffer = []
     $displayed_messages = []
     $running_scripts = []
+    $paused_scripts = []
 
     # Captures for the Lich script seams (respond/start_script/stop_script).
     $respond_messages = []
