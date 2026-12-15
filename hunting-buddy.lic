@@ -192,6 +192,14 @@ class HuntingBuddy
   # was being built) at the top of the next hunt.
   NEXT_HUNT_IGNORED_MESSAGE = '***STATUS*** Ignoring next_hunt called between hunts'.freeze
 
+  # What hunting-buddy says when it skips a hunt because the room search
+  # (or a find_room plugin) found no room to hunt in.
+  NO_HUNTING_ROOM_SKIP_MESSAGE = '***STATUS*** Skipping hunt because no hunting room was found'.freeze
+
+  # What hunting-buddy says when it skips a hunt whose :zone: is missing or
+  # an empty list, so there is nowhere to search.
+  NO_HUNTING_ZONE_SKIP_MESSAGE = '***STATUS*** Skipping hunt because it has no :zone: list'.freeze
+
   # start_script calls #hunt makes for combat-trainer, one second apart,
   # before it gives up on a start Lich keeps refusing (a stopped copy whose
   # cleanup is still finishing; lich-5 normally clears it in milliseconds).
@@ -460,6 +468,11 @@ class HuntingBuddy
   # each hunt, saying so (NEXT_HUNT_IGNORED_MESSAGE): it does not skip or end
   # the hunt that follows.
   #
+  # A hunt whose room search gives up (or whose find_room plugin finds no
+  # room), or that has no :zone: to search, is skipped with a message saying
+  # which (NO_HUNTING_ROOM_SKIP_MESSAGE, NO_HUNTING_ZONE_SKIP_MESSAGE); its
+  # after scripts do not run, and the next hunt is set up as usual.
+  #
   # A hunt's after scripts run in the hunting room, except after a safety
   # Vanish that left you unseen: then hunting-buddy walks to the safe room
   # first (#leave_unseen_before_after_scripts).
@@ -553,10 +566,12 @@ class HuntingBuddy
       unless room_found
         # A search called off by a stop ends all hunting; one called off by
         # a next_hunt skips this hunt (its after scripts run); one that gave
-        # up moves on to the next hunt.
+        # up, or a hunt with no :zone: to search, says so and moves on to
+        # the next hunt.
         break if end_all_hunting_if_stopped(plan)
         next if skip_hunt_if_next_hunt(plan)
 
+        DRC.message(plan.hunting_zones.empty? ? NO_HUNTING_ZONE_SKIP_MESSAGE : NO_HUNTING_ROOM_SKIP_MESSAGE)
         next
       end
 
