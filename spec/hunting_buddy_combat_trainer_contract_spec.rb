@@ -288,9 +288,6 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
     @debug_mode_ct = $debug_mode_ct # the debug arg sets it in CombatTrainer#setup
     # The entry point's plugin glob finds no plugin file under this directory.
     stub_const('SCRIPT_DIR', File.join(Dir.tmpdir, 'hb-ct-contract-no-scripts'))
-    # before_dying reads it; the harness's XMLData lacks it (lich-5 answers
-    # nil when no spell is prepared).
-    allow(XMLData).to receive(:prepared_spell).and_return(nil)
     $test_settings = base_settings
     $test_data = { spells: base_data('spells'), items: base_data('items') }
     # A double, not the harness class: other specs reopen EquipmentManager.
@@ -859,9 +856,10 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
           end
           vanish_works
         end
-        # The game's prepared-spell indicator with nothing prepared: lich-5
-        # XMLData.prepared_spell starts as 'None' and holds the <spell> text.
-        allow(XMLData).to receive(:prepared_spell).and_return('None')
+        # A spell prepared when the stop comes, so the before_dying block has
+        # one to release: lich-5 XMLData.prepared_spell holds the game's
+        # <spell> text, 'None' when nothing is prepared.
+        XMLData.prepared_spell = 'Fire Shards'
         clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
           allow(DRStats).to receive(:health).and_return(87) if clock.elapsed == 5
           if clock.elapsed == seen_again_at
@@ -955,7 +953,7 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
         # hunting-buddy clears the handle before start_script; CombatTrainer.new
         # raising leaves it nil when the before_dying block runs.
         $COMBAT_TRAINER = nil
-        allow(XMLData).to receive(:prepared_spell).and_return('None')
+        XMLData.prepared_spell = 'Fire Shards'
         start_combat_trainer_script([])
         allow(CombatTrainer).to receive(:new).and_raise(RuntimeError, 'setup failed')
 
