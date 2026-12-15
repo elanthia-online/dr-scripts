@@ -3154,3 +3154,45 @@ end
 RSpec.describe ';repair in default use' do
   it_behaves_like 'the repair default use', Repair, 'repair'
 end
+
+# Lich keeps Repair between runs and evaluates the class body again on each
+# start (reload_lic_class). An older repair.lic defined every method on the
+# class itself; such a method must not win over the unit that holds it now.
+RSpec.describe 'Repair started in Lich after an older repair.lic ran' do
+  def define_on_class(name, body)
+    Repair.class_eval { define_method(name, &body) }
+  end
+
+  def owner_of(name)
+    Repair.instance_method(name).owner
+  end
+
+  around do |example|
+    verbose = $VERBOSE
+    $VERBOSE = nil # the second run re-assigns every constant, which only warns
+    example.run
+  ensure
+    $VERBOSE = verbose
+    %i[should_repair? unknown_repairer_names].each do |name|
+      Repair.send(:remove_method, name) if owner_of(name) == Repair
+    end
+  end
+
+  it 'runs the unit body of a method the older run defined on the class' do
+    define_on_class(:should_repair?, -> { :older_body })
+
+    reload_lic_class('repair.lic', 'Repair')
+
+    expect(owner_of(:should_repair?)).to eq(Repair::Schedule)
+  end
+
+  it 'runs the unit body of a private method the older run defined on the class' do
+    define_on_class(:unknown_repairer_names, ->(_names) { :older_body })
+    Repair.send(:private, :unknown_repairer_names)
+
+    reload_lic_class('repair.lic', 'Repair')
+
+    expect(owner_of(:unknown_repairer_names)).to eq(Repair::Repairers)
+    expect(Repair.private_method_defined?(:unknown_repairer_names)).to be(true)
+  end
+end
