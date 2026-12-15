@@ -3355,16 +3355,65 @@ class SpellProcess
     @moon_data_unavailable
   end
 
-  # A moon spell is cast at a moon taken from moonwatch's data, so it cannot be
-  # cast while that data is unavailable. Cage of Light is the exception: it is
-  # cast at the ambient light, as when no moon is up. The check_* selects filter
-  # on this, as they do on spell_disabled?, so a skipped moon spell is not chosen
-  # again every pass ahead of the spells after it.
+  # Whether a moon spell cannot be cast now. A moon spell is cast at a moon
+  # taken from moonwatch's data, so it cannot be cast while that data is
+  # unavailable, nor while the data lists no moon as up. Cage of Light is the
+  # exception to both: it is cast at the ambient light when no moon is up.
+  # Moonblade is the exception to the second: it keeps its own handling for no
+  # moon in prepare_spell.
+  #
+  # The check_* selects filter on this, as they do on spell_disabled?, so a
+  # skipped moon spell is not chosen again every pass ahead of the spells after
+  # it, and prepare_spell checks it before any prep side effect for the callers
+  # that do not filter.
+  #
+  # When the answer is "no moon is up", the user is told once (see
+  # {#note_no_moon_up}); seeing a moon up again re-arms that message.
+  #
+  # @param data [Hash] the spell's settings hash; reads 'moon', 'name' and 'abbrev'
+  # @return [Boolean] true when the spell must be skipped for now
   def moon_spell_uncastable?(data)
     return false unless data['moon']
-    return false if data['name'].to_s.downcase == 'cage of light'
 
-    moon_data_unavailable?
+    name = data['name'].to_s.downcase
+    return false if name == 'cage of light'
+    return true if moon_data_unavailable?
+
+    if moon_up?
+      @no_moon_noted = nil
+      return false
+    end
+    return false if name == 'moonblade'
+
+    note_no_moon_up(data['abbrev'])
+    true
+  end
+
+  # Whether moonwatch's data lists at least one moon as up.
+  # UserVars.moons may lack the 'visible' list (moonwatch has not published
+  # yet, or the data was cleared), which counts as no moon up.
+  #
+  # @return [Boolean] true when UserVars.moons['visible'] is a non-empty list
+  def moon_up?
+    !Array(UserVars.moons&.dig('visible')).empty?
+  end
+
+  # Tells the user, once per spell until a moon is seen up again, that a moon
+  # spell is skipped because no moon is up. The first time, it asks the game
+  # for the WEATHER (kept for the session) to say whether being inside is the
+  # cause.
+  #
+  # @param abbrev [String] the skipped spell's abbreviation, used in the message
+  # @return [void]
+  def note_no_moon_up(abbrev)
+    @no_moon_noted ||= Set.new
+    return unless @no_moon_noted.add?(abbrev)
+
+    # Only the game's reply, not other players' speech/ESP (which always has a quote before
+    # the text); \K keeps the returned text 'inside' as before.
+    @weather ||= DRC.bput('weather', '^[^"]*?\Kinside', '^You glance up at the sky.', '^You glance outside')
+    where = @weather =~ /inside/ ? "You're inside and no moon is up" : 'No moon is up'
+    DRC.message("*** combat-trainer: #{where}, so #{abbrev} waits until one rises.")
   end
 
   def disable_spell(data)
@@ -3760,10 +3809,11 @@ class SpellProcess
 
     # Backstop for callers that do not filter on moon_spell_uncastable?. When
     # moonwatch's moon data is unavailable, UserVars.moons is empty or out of
-    # date, so no moon can be picked from it. Skip the spell before any prep
-    # side-effects (release_cyclics, drop_moon_weapon?).
+    # date, so no moon can be picked from it; when it lists no moon as up, there
+    # is none to cast at. Skip the spell before any prep side-effects
+    # (cast_timer, release_cyclics, the recast_every timer, drop_moon_weapon?).
     if moon_spell_uncastable?(data)
-      echo "Moon data is unavailable, not casting #{data['abbrev']}" if $debug_mode_ct
+      echo "No moon to cast #{data['abbrev']} at, not casting it" if $debug_mode_ct
       reset_casting_state(game_state)
       return
     end
@@ -3821,19 +3871,11 @@ class SpellProcess
       elsif !moon && data['name'].downcase == 'cage of light'
         data['cast'] = "cast ambient"
       elsif !moon
-        echo "No moon available to cast #{data['abbrev']}" if $debug_mode_ct
-
-        # Only the game's reply, not other players' speech/ESP (which always has a quote before
-        # the text); \K keeps the returned text 'inside' as before.
-        @weather ||= DRC.bput('weather', '^[^"]*?\Kinside', '^You glance up at the sky.', '^You glance outside')
-        if @weather =~ /inside/
-          DRC.message "*** You're inside and there are no available moons. You're going to have a hard time casting #{data['abbrev']}"
-        end
-
-        unless UserVars.moons['visible'].first
-          echo "Couldn't find any moons to cast #{data['abbrev']} with" if $debug_mode_ct
-          return
-        end
+        # moon_spell_uncastable? above saw a moon up, but moonwatch rewrote the
+        # list before this read. Abandon the prep as that check would have.
+        echo "Couldn't find any moons to cast #{data['abbrev']} with" if $debug_mode_ct
+        reset_casting_state(game_state)
+        return
       else
         data['cast'] = "cast #{moon}"
       end

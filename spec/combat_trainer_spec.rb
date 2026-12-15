@@ -7555,6 +7555,259 @@ RSpec.describe SpellProcess do
   end
 
   # ===========================================================================
+  # Moon spells while moonwatch's data is ready but no moon is up.
+  #
+  # A moon spell other than Moonblade and Cage of Light is cast at a visible
+  # moon, so with none up it cannot be cast. prepare_spell used to find that out
+  # only after its prep side effects: it released every active cyclic (Mask of
+  # the Moons is the cyclic moon spell in base-spells), stamped cast_timer and
+  # the recast_every timer, and returned with the casting sub-flags still set.
+  # The check_* selects then chose the same spell again on every pass, ahead of
+  # the spells after it, so Mask of the Moons dropped every cyclic each pass.
+  # ===========================================================================
+  describe 'moon spells while no moon is up' do
+    def moon_spell(name, abbrev, **extra)
+      { 'abbrev' => abbrev, 'name' => name, 'mana' => 5, 'moon' => true, 'cambrinth' => [] }.merge(extra)
+    end
+
+    def plain_spell(name, abbrev, **extra)
+      { 'abbrev' => abbrev, 'name' => name, 'mana' => 5, 'cambrinth' => [] }.merge(extra)
+    end
+
+    # Moon data as moonwatch publishes it: every moon with a timer, plus the
+    # list of moons that are up.
+    def published_moons(visible)
+      {
+        'katamba' => { 'timer' => 30 },
+        'yavash'  => { 'timer' => 30 },
+        'xibar'   => { 'timer' => 30 },
+        'visible' => visible
+      }
+    end
+
+    def pass_state(**stubs)
+      gs = GameState.allocate
+      gs.casting = false
+      gs.cast_timer = nil
+      stubs.each { |name, value| allow(gs).to receive(name).and_return(value) }
+      gs
+    end
+
+    def buff_process(buffs)
+      build_spell_process(buff_spells: buffs, buff_spell_mana_threshold: 0, buff_force_cambrinth: false,
+                          spell_timers: {})
+    end
+
+    before(:each) do
+      @prepared = []
+      allow(DRCA).to receive(:prepare?) do |abbrev, *_rest|
+        @prepared << abbrev
+        'You feel fully prepared to cast your spell.'
+      end
+      allow(DRCA).to receive(:release_cyclics)
+      allow(DRCMM).to receive(:drop_moon_weapon?).and_return(false)
+      allow(DRCMM).to receive(:hold_moon_weapon?).and_return(false)
+      allow(DRCMM).to receive(:check_moonwatch).and_return(true)
+      allow(DRC).to receive(:bput).and_return('You glance up at the sky.')
+      allow(DRC).to receive(:message)
+      DRStats.mana = 100
+      DRSpells._set_active_spells({})
+      UserVars.moons = published_moons([])
+    end
+
+    describe '#check_buffs' do
+      let(:buffs) do
+        {
+          'Mask of the Moons' => moon_spell('Mask of the Moons', 'MOM', 'cyclic' => true, 'recast' => 1),
+          'Shadows'           => plain_spell('Shadows', 'shadows', 'recast' => 1)
+        }
+      end
+
+      it 'casts the buff after Mask of the Moons and leaves the active cyclics alone, over several passes' do
+        instance = buff_process(buffs)
+        gs = pass_state
+
+        3.times do
+          gs.casting = false
+          instance.send(:check_buffs, gs)
+          DRSpells._set_active_spells(@prepared.include?('shadows') ? { 'Shadows' => 10 } : {})
+        end
+
+        expect(@prepared).to eq(['shadows'])
+        expect(DRCA).not_to have_received(:release_cyclics)
+        expect(DRC).to have_received(:message).with(/No moon is up.*MOM/).once
+      end
+
+      it 'casts Mask of the Moons at the moon once one is up' do
+        UserVars.moons = published_moons(['yavash'])
+        instance = buff_process(buffs)
+
+        instance.send(:check_buffs, pass_state)
+
+        expect(@prepared).to eq(['MOM'])
+        expect(instance.instance_variable_get(:@custom_cast)).to eq('cast yavash')
+        expect(DRCA).to have_received(:release_cyclics)
+      end
+
+      # cast_ritual stows the weapon and asks DRCMM.update_astral_data for a
+      # moon, which has none to give either.
+      it 'does not start a moon ritual and casts the buff after it' do
+        instance = buff_process({
+          'Focus Moonbeam' => moon_spell('Focus Moonbeam', 'fm', 'recast' => 1, 'ritual' => true),
+          'Shadows'        => plain_spell('Shadows', 'shadows', 'recast' => 1)
+        })
+        allow(instance).to receive(:cast_ritual)
+
+        instance.send(:check_buffs, pass_state)
+
+        expect(instance).not_to have_received(:cast_ritual)
+        expect(@prepared).to eq(['shadows'])
+      end
+    end
+
+    describe '#check_training' do
+      it 'trains the next skill instead of choosing the moon spell again' do
+        instance = build_spell_process(
+          training_spells: {
+            'Utility'      => moon_spell('Focus Moonbeam', 'fm'),
+            'Augmentation' => plain_spell('Shadows', 'shadows')
+          },
+          training_spells_max_threshold: nil, release_cyclic_on_low_mana: nil, training_spell_mana_threshold: 0,
+          magic_exp_training_max_threshold: 100, training_spells_wait: 0, training_cast_timer: Time.now - 1,
+          training_cyclic_timer: Time.now - 1, training_spells_combat_sorcery: nil
+        )
+        gs = pass_state(is_offense_allowed?: true, npcs: [])
+        allow(gs).to receive(:sort_by_rate_then_rank) { |skills| skills }
+
+        instance.send(:check_training, gs)
+
+        expect(@prepared).to eq(['shadows'])
+      end
+    end
+
+    describe '#check_offensive' do
+      it 'casts the next ready spell instead of choosing the moon spell again' do
+        instance = build_spell_process(
+          offensive_spells: [
+            moon_spell('Whole Displacement', 'wd', 'skill' => 'Utility'),
+            plain_spell('Fire Spirit', 'fire', 'skill' => 'Targeted Magic')
+          ],
+          offensive_spell_cycle: [], offensive_spell_mana_threshold: 0
+        )
+        gs = pass_state(npcs: ['a kobold'], is_offense_allowed?: true, dancing?: false)
+        allow(gs).to receive(:sort_by_rate_then_rank) { |skills| skills }
+
+        instance.send(:check_offensive, gs)
+
+        expect(@prepared).to eq(['fire'])
+      end
+    end
+
+    # prepare_spell's own check, for the callers that do not filter first.
+    describe '#prepare_spell' do
+      def prep_state(**attrs)
+        gs = GameState.allocate
+        { casting: false, cast_timer: nil }.merge(attrs).each { |k, v| gs.send(:"#{k}=", v) }
+        gs
+      end
+
+      it 'releases no cyclic, stamps no timer and clears the casting flags a caller set' do
+        instance = build_spell_process(spell_timers: {})
+        gs = prep_state(casting_sorcery: true, hide_on_cast: true)
+
+        instance.send(:prepare_spell, moon_spell('Mask of the Moons', 'MOM', 'cyclic' => true, 'recast_every' => 600), gs)
+
+        expect(DRCA).not_to have_received(:release_cyclics)
+        expect(DRCA).not_to have_received(:prepare?)
+        expect(instance.instance_variable_get(:@spell_timers)).to eq({})
+        expect(gs.cast_timer).to be_nil
+        expect(gs.casting).to be false
+        expect(gs.casting_cyclic).to be false
+        expect(gs.casting_sorcery).to be false
+        expect(gs.hide_on_cast).to be false
+      end
+
+      it 'skips the spell, without error, when UserVars.moons has no visible list' do
+        UserVars.moons = {}
+        instance = build_spell_process(spell_timers: {})
+        gs = prep_state
+
+        expect { instance.send(:prepare_spell, moon_spell('Focus Moonbeam', 'FM'), gs) }.not_to raise_error
+
+        expect(DRCA).not_to have_received(:prepare?)
+        expect(gs.casting).to be false
+      end
+
+      it 'says once, not on every pass, that the spell waits for a moon' do
+        instance = build_spell_process(spell_timers: {})
+
+        3.times { instance.send(:prepare_spell, moon_spell('Focus Moonbeam', 'FM'), prep_state) }
+
+        expect(DRC).to have_received(:message).with('*** combat-trainer: No moon is up, so FM waits until one rises.').once
+      end
+
+      it 'says it again after a moon has risen and set' do
+        instance = build_spell_process(spell_timers: {})
+
+        instance.send(:prepare_spell, moon_spell('Focus Moonbeam', 'FM'), prep_state)
+        UserVars.moons = published_moons(['xibar'])
+        instance.send(:prepare_spell, moon_spell('Focus Moonbeam', 'FM'), prep_state)
+        UserVars.moons = published_moons([])
+        instance.send(:prepare_spell, moon_spell('Focus Moonbeam', 'FM'), prep_state)
+
+        expect(@prepared).to eq(['FM'])
+        expect(DRC).to have_received(:message).with(/No moon is up, so FM waits/).twice
+      end
+
+      it 'names being inside in the one message when the weather reply says so' do
+        allow(DRC).to receive(:bput).with('weather', any_args).and_return('inside')
+        instance = build_spell_process(spell_timers: {})
+
+        2.times { instance.send(:prepare_spell, moon_spell('Focus Moonbeam', 'FM'), prep_state) }
+
+        expect(DRC).to have_received(:message)
+          .with("*** combat-trainer: You're inside and no moon is up, so FM waits until one rises.").once
+        expect(DRC).not_to have_received(:message).with(/No moon is up/)
+      end
+
+      it 'casts Cage of Light at the ambient light, without a message' do
+        instance = build_spell_process(spell_timers: {})
+        gs = prep_state
+
+        instance.send(:prepare_spell, moon_spell('Cage of Light', 'COL'), gs)
+
+        expect(instance.instance_variable_get(:@custom_cast)).to eq('cast ambient')
+        expect(gs.casting).to be true
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'leaves Moonblade to its own handling: still prepared, without a message' do
+        instance = build_spell_process(spell_timers: {})
+        gs = prep_state
+
+        instance.send(:prepare_spell, moon_spell('Moonblade', 'MOONBLADE'), gs)
+
+        expect(@prepared).to eq(['MOONBLADE'])
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'skips the spell and clears the casting flags when moonwatch empties the list during the prep' do
+        # The check sees a moon up; moonwatch rewrites the list before the
+        # moon is read for the cast command.
+        allow(UserVars).to receive(:moons).and_return(published_moons(['katamba']), published_moons([]))
+        instance = build_spell_process(spell_timers: {})
+        gs = prep_state
+
+        instance.send(:prepare_spell, moon_spell('Mask of the Moons', 'MOM', 'cyclic' => true), gs)
+
+        expect(DRCA).not_to have_received(:prepare?)
+        expect(gs.casting_cyclic).to be false
+        expect(gs.cast_timer).to be_nil
+      end
+    end
+  end
+
+  # ===========================================================================
   # target_enemy -> live-creature migration. An offensive spell's configured
   # target_enemy stays a NOUN in config (ids are not stable across hunts), but at
   # runtime we resolve that noun to a LIVE + HOSTILE Lich::DragonRealms::Creature
