@@ -38,119 +38,102 @@ hunting_buddies:
 gear:
 - :adjective: plate
   :name: gauntlets
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: scale
   :name: vambraces
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: target
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: insulated
   :name: vest
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: ring
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective:
   :name: sallet
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective:
   :name: tasset
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: light
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: bastard
   :name: sword
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: true
   :tie_to:
 - :adjective:
   :name: spear
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: horseman
   :name: flail
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: throwing
   :name: spike
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true
   :tie_to:
 - :adjective:
   :name: akabo
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective:
   :name: nightstick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false

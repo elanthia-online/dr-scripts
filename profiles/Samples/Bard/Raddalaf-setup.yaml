@@ -63,110 +63,90 @@ hunting_buddies:
 gear:
 - :adjective: quilted
   :name: shirt
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: quilted
   :name: pants
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: ring
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective:
   :name: sallet
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: plate
   :name: gauntlets
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: target
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: throwing
   :name: hammer
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: throwing
   :name: spike
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true
   :tie_to:
 - :adjective: light
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective:
   :name: nightstick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
 - :adjective:
   :name: cinquedea
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
 - :adjective:
   :name: javelin
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
 - :adjective:
   :name: greataxe
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
 - :adjective:
   :name: akabo
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false

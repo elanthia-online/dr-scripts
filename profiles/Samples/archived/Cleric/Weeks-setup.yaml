@@ -27,84 +27,72 @@ dance_threshold: 0
 gear:
 - :adjective: ring
   :name: shirt
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: plate
   :name: mask
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective:
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective:
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective:
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: 
   :name: gladius
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: light
   :name: spear
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: 
   :name: shortbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective:
   :name: nightstick
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: bar
   :name: mace
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true
   :tie_to:
 - :adjective: throwing
   :name: dagger
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
@@ -112,7 +100,6 @@ gear:
   :bound: true
 - :adjective: coarse
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false

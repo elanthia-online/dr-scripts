@@ -213,7 +213,6 @@ gear:
 # a white oak steppe bow with an agate-beaded bird skull set at each tip
 - :adjective: steppe
   :name: bow
-  :is_leather: true
   :is_worn: true
   :swappable: false
   :tie_to:
@@ -221,7 +220,6 @@ gear:
 # a razor-edged dueling iltesh
 - :adjective: dueling
   :name: iltesh
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :tie_to:
@@ -234,7 +232,6 @@ gear:
 - :adjective: parry
   :name: stick
   :hinders_lockpicking: false
-  :is_leather: false
   :is_worn: true
   :swappable: false
   :tie_to:
@@ -247,7 +244,6 @@ gear:
 - :adjective: triangular
   :name: sipar
   :hinders_lockpicking: true
-  :is_leather: false
   :is_worn: true
   :swappable: false
   :tie_to:
@@ -260,7 +256,6 @@ gear:
 - :adjective: chain
   :name: coif
   :hinders_lockpicking: true
-  :is_leather: false
   :is_worn: true
   :swappable: false
   :tie_to:
@@ -269,7 +264,6 @@ gear:
 - :adjective: chain
   :name: gloves
   :hinders_lockpicking: true
-  :is_leather: false
   :is_worn: true
   :swappable: false
   :tie_to:
@@ -278,7 +272,6 @@ gear:
 - :adjective: hunting
   :name: leathers
   :hinders_lockpicking: true
-  :is_leather: true
   :is_worn: true
   :swappable: false
   :tie_to:

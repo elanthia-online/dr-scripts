@@ -537,7 +537,7 @@ shaping_tools:
 
 #every piece of armor, weapon, or tool needs to be declared to be used by various scripts
 #be specific with adjective, name.  
-#Does it hinder lockpicking? is it worn? is it leather? Swappable like a throwing spike or riste?
+#Does it hinder lockpicking? is it worn? Swappable like a throwing spike or riste?
 #Is it tied to something?  Do you need to wield/sheathe to manage large weapons?
   
 # Gear settings
@@ -545,46 +545,37 @@ gear:
 # ARMOR
 # - :adjective: example
 #   :name: gear
-#   :is_leather: true #This determines if the item is repaired by the leather repair NPC or the metal repair NPC.  Wood is repaired by the leather repair NPC.
 #   :hinders_lockpicking: false
 #   :is_worn: true
 - :adjective: chain
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: chain
   :name: hauberk
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: chain
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: target
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 # WEAPONS
 - :adjective: steel
   :name: scimitar
-  :is_leather: false
   :is_worn: false
 - :adjective: light
   :name: crossbow
-  :is_leather: true #Some wooden weapons are repaired by leather repair NPCs
   :is_worn: false
 - :adjective: triple-weighted
   :name: bola
-  :is_leather: false
   :is_worn: false
 ## TOOLS
 - :name: rasp
@@ -596,13 +587,10 @@ gear:
 - :name: carving knife
 #  :tie_to: shaper.toolbelt
 #- :name: burin
-#  :is_leather: true
 #- :name: brazier
 #- :name: loop
-#  :is_leather: true
 #- :name: rod
 #  :adjective: imbuement
-#  :is_leather: true  
 
 #anything that is to be worn must be listed below - armor or weapons
 gear_sets:

@@ -237,25 +237,20 @@ gear:
 - :name: blade
   :adjective: icy-blue
   :tie_to: strap
-  :is_leather: true #lolwhat
 - :name: cheesecake
   :adjective: metal
   :swappable: true
 - :name: longbow
   :adjective: azurelle
-  :is_leather: true
 - :name: staff
   :adjective: oaken
-  :is_leather: true
   :is_worn: true
 - :name: sling
   :adjective: hide
-  :is_leather: true
 - :name: tetractys
   :adjective: haledroth
   :is_worn: true
 - :name: crossbow
-  :is_leather: true
   :is_worn: true
 - :name: footwraps
   :adjective: steel-toed
@@ -281,7 +276,6 @@ gear:
   :hinders_lockpicking: true
 - :name: pants
   :adjective: quilted
-  :is_leather: true
   :is_worn: true
 - :name: aventail
   :adjective: plate
@@ -301,14 +295,12 @@ gear:
   :name: shield
   :hinders_lockpicking: true
   :is_worn: true
-  :is_leather: true
 - :adjective: ring
   :name: helm
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
 - :adjective: parry
   :name: stick
@@ -323,7 +315,6 @@ gear:
 - :name: staff
   :adjective: oaken
   :is_worn: true
-  :is_leather: true
 - :name: vambraces
   :adjective: plate
   :is_worn: true

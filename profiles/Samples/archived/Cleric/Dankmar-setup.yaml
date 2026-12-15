@@ -420,12 +420,10 @@ gear:
   :is_worn: true
 - :adjective: padded
   :name: sleeves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: black
   :name: leathers
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 #BRAWLING

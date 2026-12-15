@@ -60,91 +60,74 @@ hunting_buddies:
 gear:
 - :adjective: quilted
   :name: hauberk
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: ring
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective:
   :name: sallet
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: plate
   :name: gauntlets
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: target
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: throwing
   :name: spike
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true
   :tie_to:
 - :adjective:
   :name: spear
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective: nisha
   :name: shortbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective:
   :name: nightstick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
 - :adjective: bastard
   :name: sword
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true
 - :adjective: bar
   :name: mace
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true

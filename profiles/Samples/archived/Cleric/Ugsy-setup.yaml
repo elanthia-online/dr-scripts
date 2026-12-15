@@ -383,52 +383,42 @@ gear:
   :is_worn: true
 - :adjective: silverweave
   :name: cowl
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: black
   :name: leathers
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: leather
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: plate
   :name: gauntlets
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: chain
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 # BRAWLING
 - :adjective: steel
   :name: scorpion
-  :is_leather: false
   :is_worn: true
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :is_worn: true
 # WEAPONS
 - :adjective:
   :name: bola
-  :is_leather: true
   :wield: true
 - :adjective: kertig
   :name: maul
@@ -454,15 +444,12 @@ gear:
   :wield: true
 - :adjective: leather
   :name: sling
-  :is_leather: true
   :wield: true
 - :adjective: nisha
   :name: shortbow
-  :is_leather: true
   :wield: true
 - :adjective: forester
   :name: stonebow
-  :is_leather: true
   :wield: true
 
   # T2 Settings

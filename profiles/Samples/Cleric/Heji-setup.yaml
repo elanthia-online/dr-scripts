@@ -67,77 +67,61 @@ hunting_info:
 gear:
 # - :adjective: example
 #   :name: gear
-#   :is_leather: true
 #   :hinders_lockpicking: false
 #   :is_worn: true
 - :adjective: black
   :name: leathers
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: ring
   :name: helm
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: plate
   :name: mask
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective:
   :name: sipar
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: throwing
   :name: spike
-  :is_leather: false
   :hinders_lockpicking: false
   :swappable: true
   :is_worn: false
 - :adjective: competition
   :name: shortbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective: forest
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective: bastard
   :name: sword
-  :is_leather: false
   :swappable: true
 - :adjective: bar
   :name: mace
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true
 - :adjective:
   :name: nightstick
-  :is_leather: false
 - :adjective: 
   :name: sling
-  :is_leather: true
 - :adjective: light
   :name: spear
-  :is_leather: false
 - :adjective: knitting
   :name: needles
-  :is_leather: false
 
 gear_sets:
   standard:

@@ -22,57 +22,46 @@ hunting_info:
 gear:
 - :adjective: rugged
   :name: leathers
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: rugged
   :name: cowl
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: rugged
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: target
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: triple-weighted
   :name: bola
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective: pine-handled
   :name: sledgehammer
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective: oak-hafted
   :name: halberd
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: yew
   :name: shortbow
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 gear_sets:

@@ -295,113 +295,94 @@ waggle_sets:
 gear:
 # - :adjective: example
 #   :name: gear
-#   :is_leather: true
 #   :hinders_lockpicking: false
 #   :is_worn: true
 
 ####ARMOR########
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: insulated
   :name: hauberk
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: cap
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: mask
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: small
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 ######## Weapons
 - :adjective: green
   :name: staff
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: false
   :wield: true
 - :adjective: bastard
   :name: sword
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: false
   :wield: true  
   :swappable: true
 - :adjective: sterak    
   :name: axe
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: false
   :wield: true
 - :adjective: kiralan
   :name: khopesh
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: false
   :wield: true
 - :adjective: throwing
   :name: hammer
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: false
   :wield: true
 - :adjective: throwing
   :name: club
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: false
   :wield: true
 - :adjective: 
   :name: pelletbow
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: false
   :wield: true
 - :adjective:  triple-weighted
   :name: bola
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: false
   :wield: true
 - :adjective: splitting  
   :name: maul
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: false
   :wield: true
   :swappable: true
 - :adjective:  nisha
   :name: shortbow
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: false
   :wield: true
 - :adjective: staff 
   :name: sling
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: false
   :wield: true
 - :adjective:  goldwood
   :name: pike
-  :is_leather: false
   :hinders_lockpicking: true
   :tie_to: studded toolstrap
   :is_worn: false
@@ -409,13 +390,11 @@ gear:
 ########Misc########
 - :name: needles
   :adjective: knitting
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :tie_to: seam belt
 - :adjective:  gnarled
   :name: branch
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: false
   :wield: false    

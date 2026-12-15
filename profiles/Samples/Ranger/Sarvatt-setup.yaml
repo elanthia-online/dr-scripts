@@ -90,60 +90,49 @@ hunting_buddies:
 gear:
 - :name: shackle
   :adjective: animite
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
 - :name: balaclava
   :adjective: chainmail
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :name: balaclava
   :adjective: lamellar
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :name: leathers
   :adjective: black
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :name: sallet
   :adjective:
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :name: gauntlet
   :adjective: plate
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :name: sipar
   :adjective: round
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: spikes
   :adjective: elbow
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :name: spike
   :adjective: knee
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :name: footwraps
   :adjective: steel
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
 - :name: cutlass
   :adjective:
-  :is_leather: false
   :is_worn: false
   :wield: true
 - :name: allarh
@@ -154,13 +143,11 @@ gear:
   :swappable: true
   :wield: true
 - :name: greataxe
-  :is_leather: false
   :hinders_lockpicking: false
   :wield: false
   :tie_to: odaj
 - :name: shortbow
   :adjective: nisha
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
@@ -170,32 +157,26 @@ gear:
   :wield: true
 - :name: nightstick
   :adjective:
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :wield: true
 - :name: sling
   :adjective: dark-scale
-  :is_leather: true
   :is_worn: false
 - :name: crossbow
   :adjective: forest
-  :is_leather: true
   :is_worn: true
 - :name: shoe
   :adjective: leather
-  :is_leather: false
 # This is added to work around a bug with needles being discarded
 - :name: needles
   :adjective: knitting
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :tie_to: out belt
   :skip_repair: true
 - :name: stamp
   :adjective: basic
-  :is_leather: false
 
 gear_sets:
   standard:

@@ -11,7 +11,6 @@ hunting_info:
 gear:
 - :name: leathers
   :adjective: coarse
-  :is_leather: true
   :is_worn: true
   :hinders_lockpicking: false
 - :name: shield
@@ -20,16 +19,13 @@ gear:
   :hinders_lockpicking: true
 - :name: gloves
   :adjective: coarse
-  :is_leather: true
   :is_worn: true
   :hinders_lockpicking: true
 - :name: cowl
   :adjective: coarse
-  :is_leather: true
   :is_worn: true
   :hinders_lockpicking: true
 - :name: club
-  :is_leather: false
   :is_worn: false
 gear_sets:
   standard:

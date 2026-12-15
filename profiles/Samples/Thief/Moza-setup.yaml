@@ -546,7 +546,6 @@ gear:
 #ARMOR
 - :name: targe
   :hinders_lockpicking: true
-  :is_leather: true
   :is_worn: true
 - :adjective: scale
   :name: helm
@@ -563,7 +562,6 @@ gear:
 - :adjective: quilted
   :name: shirt
   :hinders_lockpicking: true
-  :is_leather: true
   :is_worn: true
 - :adjective: ring
   :name: greaves
@@ -615,17 +613,14 @@ gear:
 # Sling
 - :adjective: staff
   :name: sling
-  :is_leather: true
   :wield: true
 # Bows
 - :adjective: cypress
   :name: bow
-  :is_leather: true
   :wield: true
 # Crossbows
 - :adjective: battle
   :name: stonebow
-  :is_leather: true
   :wield: true
 #CRAFTING
 #Alchemy
@@ -647,65 +642,49 @@ gear:
   :tie_to: forger belt
 - :name: bellows
   :tie_to: forger belt
-  :is_leather: true
 - :adjective: wide
   :name: shovel
   :tie_to: forger belt
 - :adjective: stirring
   :name: rod
-  :is_leather: true
   :tie_to: forger belt
 #ENGINEERING
 - :name: drawknife
-  :is_leather: true
   :tie_to: odaj
 - :name: chisels
-  :is_leather: true
   :tie_to: odaj
 - :name: rifflers
-  :is_leather: true
   :tie_to: odaj
 - :name: grip
-  :is_leather: true
   :tie_to: odaj
 - :name: rasp
-  :is_leather: true
   :tie_to: odaj
 - :adjective: carving
   :name: knife
-  :is_leather: true
   :tie_to: odaj
 - :adjective: bone
   :name: saw
-  :is_leather: true
   :tie_to: odaj
 - :adjective: curved
   :name: saw
-  :is_leather: true
   :tie_to: odaj
 - :adjective: bone
   :name: saw
-  :is_leather: true
   :tie_to: odaj
 - :name: pliers
-  :is_leather: true
   :tie_to: odaj
 - :name: shaper
-  :is_leather: true
   :tie_to: odaj
 #Outfitting
 - :name: scissors
   :tie_to: seamstress belt
 - :name: yardstick
-  :is_leather: true
   :tie_to: seamstress belt
 - :name: awl
-  :is_leather: true
   :tie_to: seamstress belt
 - :name: needles
   :tie_to: seamstress belt
 - :name: scraper
-  :is_leather: true
   :tie_to: seamstress belt
 
 ##################################################################
