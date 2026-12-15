@@ -3239,6 +3239,9 @@ RSpec.describe WorkOrders do
     let(:refuse_combine) { false }
     # Whether a put into the store fails.
     let(:store_full) { false }
+    # GETs by id of the last piece BREAK made that fail, before they work.
+    let(:piece_get_failures) { [0] }
+    let(:last_piece) { [nil] }
     let(:commands) { [] }
     let(:ids) { (60_000..).each }
 
@@ -3302,6 +3305,7 @@ RSpec.describe WorkOrders do
         stacks[piece] = 5
         stacks[id] -= 5
       end
+      last_piece[0] = old_id_keeps_piece ? id : piece
       hold(piece)
     end
 
@@ -3390,6 +3394,10 @@ RSpec.describe WorkOrders do
       allow(DRCI).to receive(:get_item_if_not_held?) do |item|
         id = item[/\A#(\d+)\z/, 1]
         next true if held.include?(id)
+        if id == last_piece[0] && piece_get_failures[0].positive?
+          piece_get_failures[0] -= 1
+          next false
+        end
         next false unless bag.include?(id) || store.include?(id)
 
         hold(id)
@@ -3578,6 +3586,22 @@ RSpec.describe WorkOrders do
       # Review (#8346 round 2): a full stack takes no more, so stock of two
       # qualities can sit in two stacks however COMBINE treats quality. A
       # refused stack in front must not hide good stock behind it.
+      # Review (#8346 round 3): when the refused stack's two parts can't be
+      # got to rejoin, both go back apart. The walk must still move past
+      # both, not re-get the refused stock and miss the good stack.
+      it 'moves past both parts of a refused stack put back apart' do
+        stash('900').then { stacks['900'] = 100 }
+        stash('901').then { stacks['901'] = 10 }
+        bundle_replies << refused
+        piece_get_failures[0] = 1
+        expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+        expect(DRC).not_to have_received(:wait_for_script_to_complete)
+        expect(uses_of(in_logbook)).to eq([5])
+        expect(commands.grep(/\Amark /).size).to eq(2)
+        expect(uses_of(store).sort).to eq([5, 5, 95])
+      end
+
       it 'skips a refused stored stack, putting it back whole, and bundles from the next' do
         stash('900').then { stacks['900'] = 100 }
         stash('901').then { stacks['901'] = 10 }

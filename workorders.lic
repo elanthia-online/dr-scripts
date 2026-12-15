@@ -1663,15 +1663,18 @@ class WorkOrders
   end
 
   # Walks the stored stacks of the remedy +name+, yielding each one got into
-  # a hand by its id. The block returns whether it put a stack back in front
-  # of the others (so the next get asks for the next place), and may break
-  # to stop. Anything else the name brings is put back and skipped without
-  # using up a turn. Ends after as many stacks as LOOK IN lists, or when the
-  # ordinals run out, so it always ends.
+  # a hand by its id; the block may break to stop. Every stack the block
+  # puts into the store (put_remedy_in counts them) goes in front of the
+  # others, so the next get asks that many places further on: a refused
+  # stack put back whole is one, its two parts put back apart two, a combine
+  # that left one full one. Counting the puts, not trusting each block to
+  # say, keeps a fallback from sending the walk back to stock it has seen
+  # (review of #8346, round 3). Anything else the name brings is put back
+  # and skipped without using up a turn. Ends after as many stacks as LOOK
+  # IN lists, or when the ordinals run out, so it always ends.
   #
   # @param name [String] the remedy's name
   # @yieldparam stack [String] the id of the stack in hand
-  # @yieldreturn [Boolean] whether a stack went back in front
   # @return [void]
   def each_stored_remedy(name)
     listed = stored_remedy_stacks(name)
@@ -1686,8 +1689,16 @@ class WorkOrders
         next
       end
       got += 1
-      skip += 1 if yield(stack)
+      before = remedy_store_puts
+      yield(stack)
+      skip += remedy_store_puts - before
     end
+  end
+
+  # @return [Integer] stacks put into the remedy store so far this run
+  #   (put_remedy_in), for each_stored_remedy's ordinals
+  def remedy_store_puts
+    @remedy_store_puts || 0
   end
 
   # Combines the stacks of the remedy +name+ kept in the remedy store into
@@ -1708,7 +1719,7 @@ class WorkOrders
       if stack.nil?
         stack = piece
         held_uses = piece_uses
-        next false
+        next
       end
       stack, back_uses, kept_uses = combine_remedy_stacks(stack, piece, name)
       break unless stack
@@ -1716,10 +1727,8 @@ class WorkOrders
       if back_uses
         stacks << back_uses
         held_uses = kept_uses
-        true
       else
         held_uses += piece_uses
-        false
       end
     end
     stacks << held_uses if stack
@@ -1760,7 +1769,10 @@ class WorkOrders
   def put_remedy_in(id, container, label)
     ref = "##{id}"
     got = DRCI.get_item_if_not_held?(ref)
-    return true if got && DRCI.put_away_item?(ref, container)
+    if got && DRCI.put_away_item?(ref, container)
+      @remedy_store_puts = remedy_store_puts + 1 if container == remedy_store
+      return true
+    end
 
     unless held_objects.any? { |obj| obj.id == id }
       Lich::Messaging.msg('bold', "WorkOrders: Could not get the #{label} (#{ref}) to put it in your #{container}; it is in your bags.")
@@ -1798,7 +1810,7 @@ class WorkOrders
     refused = false
     label = short_remedy_name(recipe['name'])
     each_stored_remedy(recipe['name']) do |stack|
-      stacks, status, rest = bundle_remedy_stacks(recipe, logbook, needed - bundled, stack: stack, from_store: true)
+      stacks, status, = bundle_remedy_stacks(recipe, logbook, needed - bundled, stack: stack, from_store: true)
       bundled += stacks
       if status == :expired
         ended = :expired
@@ -1807,8 +1819,6 @@ class WorkOrders
       # A refused stack went back in front; the walk tries the next.
       refused ||= status == :refused
       break if bundled >= needed
-
-      !rest.nil?
     end
     Lich::Messaging.msg('bold', "WorkOrders: The logbook refused some of your stored #{label} for quality; keeping it in your #{remedy_store} for an easier order.") if refused
     Lich::Messaging.msg('plain', "WorkOrders: Bundled #{bundled} of #{needed} stacks from your stored #{label}.") if bundled.positive?
