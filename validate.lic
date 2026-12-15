@@ -191,7 +191,7 @@ class DRYamlValidator
 
     unless warn_gear_entries.none?
       warn_gear_entries.each do |entry|
-        warn("Gear entry #{entry} has deprecated is_leather setting.")
+        warn("Gear entry #{entry} has is_leather set. is_leather is ignored: every repairer repairs every item, so you can remove the is_leather line.")
       end
     end
   end
