@@ -227,10 +227,11 @@ RSpec.describe Repair do
     end
   end
 
-  # The whole start-up, from the command line to the repair shop it uses.
-  describe '.new choosing the town' do
-    let(:leth_repairer) { { 'id' => 8_888, 'name' => 'Sedreg' } }
-    let(:merkresh_repairer) { { 'id' => 9_999, 'name' => 'Ruuzik' } }
+  # The whole start-up, from the command line to the first step of the run.
+  describe '.new' do
+    # base-town.yaml entries
+    let(:leth_repairer) { { 'id' => 51_797, 'name' => 'Verrys' } }
+    let(:merkresh_repairer) { { 'id' => 11_807, 'name' => 'Diwitt' } }
 
     around do |example|
       saved = $HOMETOWN_REGEX
@@ -242,6 +243,7 @@ RSpec.describe Repair do
 
     before(:each) do
       $parse_args_model = true
+      $script_vars = []
       allow(DRC).to receive(:message)
       allow(DRC).to receive(:get_town_name) { |text| town_patterns.find { |_town, pattern| pattern =~ text }&.first }
       allow(EquipmentManager).to receive(:new).and_return(double('EquipmentManager', empty_hands: true))
@@ -255,16 +257,153 @@ RSpec.describe Repair do
       )
     end
 
-    it "goes to Leth Deriel's repairer for ';repair leth'" do
-      $script_vars = ArgParserModel.script_vars('leth')
-      expect_any_instance_of(Repair).to receive(:repair_gear).with(['hammer'], leth_repairer, nil)
-      Repair.new
+    context 'choosing the town' do
+      it "goes to Leth Deriel's repairer for ';repair leth'" do
+        $script_vars = ArgParserModel.script_vars('leth')
+        expect_any_instance_of(Repair).to receive(:repair_gear).with(['hammer'], leth_repairer, nil)
+        Repair.new
+      end
+
+      it "goes to Mer'Kresh's repairer for a Mer'Kresh hometown" do
+        expect_any_instance_of(Repair).to receive(:repair_gear).with(['hammer'], merkresh_repairer, nil)
+        Repair.new
+      end
     end
 
-    it "goes to Mer'Kresh's repairer for a Mer'Kresh hometown" do
-      $script_vars = []
-      expect_any_instance_of(Repair).to receive(:repair_gear).with(['hammer'], merkresh_repairer, nil)
-      Repair.new
+    # Bug A7: the flag was 'proper-repair', the name workorders and
+    # mining-buddy also use, with an unanchored pattern.
+    context 'the Proper Forging Tool Care flag' do
+      let(:game_line) { 'Your excellent training in the ways of tool repair' }
+      let(:speech) { 'Someone says, "Your excellent training in the ways of tool repair is legendary."' }
+      let(:workorders_pattern) { /^(?:<[^>]+>)*Your excellent training in the ways of tool repair/i }
+
+      it 'watches for the game line under its own flag, not for speech that quotes it' do
+        Repair.new
+        matchers = Harness::Flags.matchers['repair-proper-repair']
+        expect(matchers).not_to be_nil
+        expect(matchers.any? { |pattern| pattern.match?(game_line) }).to be true
+        expect(matchers.any? { |pattern| pattern.match?(speech) }).to be false
+      end
+
+      it "leaves the 'proper-repair' flag another script set up as it was" do
+        Flags.add('proper-repair', workorders_pattern)
+        Repair.new
+        expect(Harness::Flags.matchers['proper-repair']).to eq([workorders_pattern])
+      end
+    end
+  end
+
+  describe '#self_repair' do
+    let(:replies) { [] }
+    let(:commands) { [] }
+
+    before(:each) do
+      repair.instance_variable_set(:@bag, 'backpack')
+      repair.instance_variable_set(:@bag_items, [])
+      # base-crafting.yaml blacksmithing entries carry these keys
+      repair.instance_variable_set(:@craft_data, { 'finisher-room' => 8_775, 'finisher-number' => 7 })
+      allow(DRC).to receive(:message)
+      allow(DRCI).to receive(:get_item)
+      allow(DRCI).to receive(:put_away_item?).and_return(true)
+      allow(DRCC).to receive(:check_consumables)
+      allow(repair).to receive(:smart_stow_gear)
+      allow(repair).to receive(:set_immune)
+      # One reply per command, in order; a guard turns an endless loop into a failure.
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        commands << command
+        raise 'self_repair still sending commands after 100' if commands.size > 100
+
+        replies.shift || ''
+      end
+    end
+
+    it 'stops with the item stowed once the game says it is not damaged enough' do
+      replies.push('Roundtime', 'Roundtime', 'not damaged enough')
+      repair.self_repair('hammer')
+      expect(commands).to eq(['rub my hammer with my wire brush', 'pour my oil on my hammer', 'rub my hammer with my wire brush'])
+      expect(repair).to have_received(:smart_stow_gear).with('hammer')
+    end
+
+    # Bug B2: the 'Pour what' branch read an undefined local `info`.
+    it "fetches more oil from the town's finisher on 'Pour what' and pours it" do
+      replies.push('Roundtime', 'Pour what', 'Roundtime', 'not damaged enough')
+      repair.self_repair('hammer')
+      expect(DRCC).to have_received(:check_consumables).with('oil', 8_775, 7, 'backpack', [], nil)
+      expect(commands).to eq(['rub my hammer with my wire brush', 'pour my oil on my hammer', 'pour my oil on my hammer', 'rub my hammer with my wire brush'])
+    end
+
+    # Bug B3: DRC.bput returns '' when no pattern matches before its timeout,
+    # which no branch handled, so the loop repeated forever.
+    it 'gives up on the item with a message when a command gets no reply it knows' do
+      repair.self_repair('hammer')
+      expect(commands).to eq(['rub my hammer with my wire brush'])
+      expect(DRC).to have_received(:message).with('No reply to: rub my hammer with my wire brush. Moving to the next item.')
+      expect(DRCI).to have_received(:put_away_item?).with('wire brush', 'backpack')
+      expect(repair).to have_received(:smart_stow_gear).with('hammer')
+    end
+
+    it 'gives up on the item with a message after 20 brush-and-oil passes' do
+      replies.concat(['Roundtime'] * 100)
+      repair.self_repair('hammer')
+      expect(commands.size).to eq(40)
+      expect(DRC).to have_received(:message).with('hammer is still not repaired after 20 passes. Moving to the next item.')
+      expect(repair).to have_received(:smart_stow_gear).with('hammer')
+    end
+  end
+
+  describe 'immunity after Proper Forging Tool Care' do
+    # Bug B7: the script never set up UserVars.immune_list (only lich-5's
+    # DRCC.repair_own_tools does), so is_immune? crashed outside Lich and, in
+    # Lich (where nil answers every method), immunity was never stored for a
+    # character without that list.
+    it 'reports no immunity when no list exists yet' do
+      expect(repair.is_immune?('hammer')).to be false
+    end
+
+    it 'records the item for about two hours when its own flag fired' do
+      Flags['repair-proper-repair'] = true
+      repair.set_immune('hammer')
+      expect(UserVars.immune_list['hammer']).to be_within(5).of(Time.now + 7000)
+      expect(repair.is_immune?('hammer')).to be true
+      expect(Flags['repair-proper-repair']).to be false
+    end
+
+    it 'drops expired entries and keeps current ones' do
+      UserVars.immune_list = { 'hammer' => Time.now - 10, 'tongs' => Time.now + 600 }
+      expect(repair.is_immune?('hammer')).to be false
+      expect(repair.is_immune?('tongs')).to be true
+      expect(UserVars.immune_list.keys).to eq(['tongs'])
+    end
+
+    # Bug A7: workorders and mining-buddy set 'proper-repair' for their own
+    # repairs; this script must read only its own flag.
+    it "ignores the 'proper-repair' flag other scripts use" do
+      Flags['proper-repair'] = true
+      repair.set_immune('hammer')
+      expect(repair.is_immune?('hammer')).to be false
+      expect(Flags['proper-repair']).to be true
+    end
+  end
+
+  describe 'when the script ends' do
+    let(:cleanups) { [] }
+
+    before(:each) do
+      # Stubbed on the top-level object the entry code runs as, so another
+      # spec's top-level before_dying stub cannot swallow the block.
+      allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&cleanup| cleanups << cleanup }
+      allow(Repair).to receive(:new)
+    end
+
+    # Bug A7: it deleted 'proper-repair', which workorders or mining-buddy
+    # may be using at the same time.
+    it "deletes its own flag and leaves 'proper-repair' in place" do
+      Flags.add('proper-repair', /^(?:<[^>]+>)*Your excellent training in the ways of tool repair/i)
+      Flags.add('repair-proper-repair', /^(?:<[^>]+>)*Your excellent training in the ways of tool repair/)
+      run_lic_entry('repair.lic', 'Repair')
+      cleanups.each(&:call)
+      expect(Harness::Flags.matchers).to have_key('proper-repair')
+      expect(Harness::Flags.matchers).not_to have_key('repair-proper-repair')
     end
   end
 end
