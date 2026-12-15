@@ -12991,6 +12991,144 @@ RSpec.describe LootProcess do
         expect(lp.instance_variable_get(:@corpses_searched_by_others)).to eq(37699919 => first_search_at + 3600)
       end
     end
+
+    # A teammate's kill: the game answers 'loot #<id>' by moving us over to the
+    # corpse ("... and get ready to search it!", with a roundtime), and then
+    # usually searches it by itself. Looting again after that only draws "has
+    # already been searched" or, once the searched corpse has decayed, "I could
+    # not find what you were referring to." Real lines: a hunter's log beside
+    # Mailicyian, 2026-12-10 02:55:36-38 UTC, jeol moradu 37702776. The game's
+    # search came 0.9 s into the 3 s roundtime; the 'loot #37702776' sent after
+    # the roundtime drew "I could not find what you were referring to."
+    context "when the game moves us over to a teammate's kill to search it" do
+      get_ready_line = "You move over to Mailicyian's kill, a jeol moradu, and get ready to search it!"
+      roundtime_line = 'Roundtime: 3 sec.'
+      feint_line = '* A jeol moradu feints to the side at you.  You knock aside nearly all the sword ' \
+                   'with a Dwarven iron bracer studded with kertig spikes.  '
+      search_line = 'You search the jeol moradu.'
+      trunk_line = 'The moradu was carrying a poorly made driftwood trunk!'
+      not_found_line = 'I could not find what you were referring to.'
+
+      # Answers each command with the next group of lines: they arrive (Flags
+      # see them), and bput returns the text the first matching line matched,
+      # the way lich-5 DRC.bput does. Each reply starts a new roundtime.
+      def game_replies(*replies)
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          @roundtime_over = false
+          lines = replies.shift || []
+          lines.each { |line| game_sends(line) }
+          lines.lazy.filter_map { |line| patterns.lazy.filter_map { |pattern| line[/#{pattern}/i] }.first }.first || ''
+        end
+      end
+
+      # What the game sends while the script waits after the move: the
+      # during_roundtime lines arrive during the first pause before the
+      # reply's roundtime is over (waitrt?); each after_roundtime group during
+      # the next pause after it. Returns the seconds paused once a reply's
+      # roundtime was over.
+      def game_while_waiting(lp, during_roundtime: [], after_roundtime: [])
+        paused_after_roundtime = []
+        allow(lp).to receive(:waitrt?) { @roundtime_over = true }
+        allow(lp).to receive(:pause) do |seconds = 1|
+          if @roundtime_over
+            paused_after_roundtime << seconds
+            (after_roundtime.shift || []).each { |line| game_sends(line) }
+          else
+            during_roundtime.each { |line| game_sends(line) }
+            during_roundtime = []
+          end
+        end
+        paused_after_roundtime
+      end
+
+      it "does not loot Mailicyian's moradu again when the game searches it during the roundtime" do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(37702776)])
+        game_replies([get_ready_line, roundtime_line], [not_found_line])
+        game_while_waiting(lp, during_roundtime: [feint_line, search_line, trunk_line])
+
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #37702776'])
+        expect(lp.instance_variable_get(:@looted_corpse_ids)).to eq([37702776])
+      end
+
+      it 'does not loot again when the search comes just after the roundtime, and stops watching then' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(37702776)])
+        game_replies([get_ready_line, roundtime_line], [not_found_line])
+        paused_after_roundtime = game_while_waiting(lp, during_roundtime: [feint_line],
+                                                        after_roundtime: [[], [search_line, trunk_line]])
+
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #37702776'])
+        expect(paused_after_roundtime).to eq([0.25, 0.25])
+      end
+
+      it 'does not loot again when the search comes in the last quarter second of the wait' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(37702776)])
+        game_replies([get_ready_line, roundtime_line], [not_found_line])
+        game_while_waiting(lp, during_roundtime: [feint_line], after_roundtime: [[], [], [], [search_line, trunk_line]])
+
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #37702776'])
+      end
+
+      it 'loots once more when no search has come a second after the roundtime' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(37702776)])
+        game_replies([get_ready_line, roundtime_line], [search_line, trunk_line])
+        paused_after_roundtime = game_while_waiting(lp, during_roundtime: [feint_line])
+
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #37702776', 'loot #37702776'])
+        expect(paused_after_roundtime.sum).to eq(1)
+        expect(lp.instance_variable_get(:@looted_corpse_ids)).to eq([37702776])
+      end
+
+      it 'does not take the search of the corpse looted before for a search of this one' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(37702776), moradu(37702790)])
+        game_replies([search_line, trunk_line], [get_ready_line, roundtime_line], [not_found_line])
+        game_while_waiting(lp, during_roundtime: [feint_line])
+
+        lp.dispose_body(loot_game_state)
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #37702776', 'loot #37702790', 'loot #37702790'])
+      end
+
+      it 'does not take speech or ESP quoting the search line for the search' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(37702776)])
+        game_replies([get_ready_line, roundtime_line], [search_line, trunk_line])
+        game_while_waiting(lp, during_roundtime: [%(<preset id='speech'>Mailicyian says</preset>, "You search the jeol moradu."),
+                                                  %(<pushStream id="thoughts"/>[General][Mallory] "You search the jeol moradu."<popStream/>)])
+
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #37702776', 'loot #37702776'])
+      end
+
+      it 'says in debug mode when it loots again because no search came' do
+        $debug_mode_ct = true
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(37702776)])
+        game_replies([get_ready_line, roundtime_line], [search_line, trunk_line])
+        game_while_waiting(lp)
+
+        lp.dispose_body(loot_game_state)
+
+        expect(displayed_messages).to include("corpse-track: no search of #37702776 after 'get ready to search it'; looting it again")
+      ensure
+        $debug_mode_ct = false
+      end
+    end
   end
 
   # DRRoom.dead_npcs (room-objs names) and Creature.in_room(:dead) (the
