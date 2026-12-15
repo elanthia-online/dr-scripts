@@ -201,7 +201,7 @@ RSpec.describe WorkOrders do
 
     it 'defines VERSION as frozen string' do
       expect(described_class::VERSION).to be_frozen
-      expect(described_class::VERSION).to eq('1.0.5')
+      expect(described_class::VERSION).to eq('1.1.0')
     end
   end
 
@@ -2827,6 +2827,112 @@ RSpec.describe WorkOrders do
         workorders.send(:request_work_order, recipes, [100], 'Jakke', 'Jakke', 'tailoring', 'outfitting', 'challenging')
       end
     end
+
+    # turnin for remedies passes the most stacks the remedy store covers for
+    # each remedy (stored_remedy_limits). The orders are the master's own
+    # wording from a player's log ("Alright, this is an order for some
+    # refreshment elixir. I need 6 stacks (5 uses each) of exceptional
+    # quality ...").
+    describe 'request_work_order with stored remedy limits' do
+      let(:recipes) { [{ 'name' => 'some refreshment elixir' }] }
+      let(:orders) do
+        [6, 4, 2].map { |n| %(Thynik shuffles through some notes and says, "Alright, this is an order for some refreshment elixir. I need #{n} stacks (5 uses each) of exceptional quality, made from any material and due in 115 roisaen.) }
+      end
+
+      before do
+        workorders.instance_variable_set(:@min_items, 1)
+        workorders.instance_variable_set(:@max_items, 10)
+        allow(workorders).to receive(:find_npc).and_return(true)
+        allow(workorders).to receive(:stow_tool)
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        queue = orders.dup
+        allow(DRC).to receive(:bput) { |_cmd, *_patterns| queue.shift[/order for .*/] }
+      end
+
+      it 'turns down orders bigger than the stored stock covers' do
+        result = workorders.send(:request_work_order, recipes, [100], 'Thynik', 'Thynik', 'remedies', 'alchemy', 'hard', limits: { 'some refreshment elixir' => 2 })
+        expect(result).to eq(['some refreshment elixir', 2])
+      end
+
+      it 'keeps the max items limit when no limits are given' do
+        result = workorders.send(:request_work_order, recipes, [100], 'Thynik', 'Thynik', 'remedies', 'alchemy', 'hard')
+        expect(result).to eq(['some refreshment elixir', 6])
+      end
+    end
+  end
+
+  # ===========================================================================
+  # #work_order turnin for remedies
+  # ===========================================================================
+  # turnin for remedies asks only for an order the remedy store covers and
+  # bundles it from there, crafting nothing. The crafting data and recipes
+  # are the real ones.
+  describe '#work_order turnin for remedies' do
+    let(:crafting) { YAML.unsafe_load_file(File.expand_path('../data/base-crafting.yaml', __dir__)) }
+    let(:recipes) { YAML.load_file(File.expand_path('../data/base-recipes.yaml', __dir__), aliases: true)['crafting_recipes'] }
+    # The first remedy base-recipes offers for work orders.
+    let(:elixir) { recipes.find { |recipe| recipe['type'] == 'remedies' && recipe['work_order'] && !recipe['instructions'] } }
+
+    before do
+      allow(workorders).to receive(:get_settings).and_return(OpenStruct.new(
+                                                               crafting_container: 'backpack', hometown: 'Crossing', workorders_remedy_container: 'herb pouch',
+                                                               workorder_min_items: 1, workorder_max_items: 4, workorder_diff: 'hard',
+                                                               craft_max_mindstate: 34, alchemy_tools: []
+                                                             ))
+      allow(workorders).to receive(:get_data).with('crafting').and_return(OpenStruct.new(crafting))
+      allow(workorders).to receive(:get_data).with('recipes').and_return(OpenStruct.new('crafting_recipes' => recipes))
+      allow(Flags).to receive(:add)
+      allow(DRSkill).to receive(:getxp).and_return(0)
+      allow(workorders).to receive(:stored_remedy_limits).and_return({ elixir['name'] => 2 })
+      allow(workorders).to receive(:request_work_order).and_return([elixir['name'], 2])
+      allow(workorders).to receive(:bundle_stored_remedy).and_return(2)
+      allow(workorders).to receive(:complete_work_order)
+      allow(workorders).to receive(:remedy_items)
+      allow(Lich::Messaging).to receive(:msg)
+    end
+
+    it 'asks only for remedies in store, within what it covers, and bundles from the store' do
+      workorders.send(:work_order, 'remedies', nil, true)
+
+      expect(workorders).to have_received(:request_work_order)
+        .with([elixir], anything, anything, anything, 'remedies', 'alchemy', 'hard', limits: { elixir['name'] => 2 })
+      expect(workorders).to have_received(:bundle_stored_remedy).with(elixir, 'alchemy', 2)
+      expect(workorders).not_to have_received(:remedy_items)
+      expect(workorders).to have_received(:complete_work_order)
+      expect(workorders.instance_variable_get(:@remedy_store)).to eq('herb pouch')
+    end
+
+    it 'does not hand in a logbook the store could not fill, and says what to run' do
+      allow(workorders).to receive(:bundle_stored_remedy).and_return(1)
+      workorders.send(:work_order, 'remedies', nil, true)
+
+      expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be(true)
+      expect(Lich::Messaging).to have_received(:msg)
+        .with('bold', 'WorkOrders: Bundled 1 of 2 stacks from your herb pouch, so not turning the order in. Run ;workorders remedies continue to make the rest.')
+    end
+
+    it 'keeps the old turnin without workorders_remedy_container' do
+      workorders.send(:get_settings).workorders_remedy_container = nil
+      allow(workorders).to receive(:request_work_order).and_return([elixir['name'], 1])
+      allow(DRCI).to receive(:get_item)
+      allow(workorders).to receive(:bundle_item)
+      workorders.send(:work_order, 'remedies', nil, true)
+
+      expect(workorders).not_to have_received(:stored_remedy_limits)
+      expect(workorders).not_to have_received(:bundle_stored_remedy)
+      expect(workorders).to have_received(:request_work_order).with(anything, anything, anything, anything, 'remedies', 'alchemy', 'hard', limits: nil)
+      expect(DRCI).to have_received(:get_item).with(elixir['noun'], nil)
+      expect(workorders).to have_received(:bundle_item).with(elixir['noun'], 'alchemy')
+    end
+
+    it 'stops before asking when no stored remedy covers an order' do
+      allow(workorders).to receive(:stored_remedy_limits).and_return({})
+      allow(workorders).to receive(:exit).and_raise(SystemExit)
+
+      expect { workorders.send(:work_order, 'remedies', nil, true) }.to raise_error(SystemExit)
+      expect(workorders).not_to have_received(:request_work_order)
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: No remedy in your herb pouch has enough uses for a work order of 1 or more stacks of 5.')
+    end
   end
 
   # ===========================================================================
@@ -3111,19 +3217,59 @@ RSpec.describe WorkOrders do
     let(:bag) { [] }
     let(:in_logbook) { [] }
     let(:trashed) { [] }
+    # [id, container] of each put away into a named container.
+    let(:stored) { [] }
+    # The remedy store's stacks, front first (a stack put back goes first).
+    let(:store) { [] }
+    # id => name, for items other than the elixir.
+    let(:names) { {} }
+    # Whether COMBINE refuses ("Those items cannot be combined.").
+    let(:refuse_combine) { false }
+    # Whether a put into the store fails.
+    let(:store_full) { false }
     let(:commands) { [] }
     let(:ids) { (60_000..).each }
 
+    def name_of(id)
+      names.fetch(id, 'refreshment elixir')
+    end
+
     def show_hands
-      $right_hand = hands[:right] && elixir
-      $left_hand = hands[:left] && elixir
-      $hand_item_ids = { right: [elixir, hands[:right]], left: [elixir, hands[:left]] }
+      $right_hand = hands[:right] && name_of(hands[:right])
+      $left_hand = hands[:left] && name_of(hands[:left])
+      $hand_item_ids = { right: [$right_hand, hands[:right]], left: [$left_hand, hands[:left]] }
     end
 
     def hold(id)
       hands[hands[:right] ? :left : :right] = id
       bag.delete(id)
+      store.delete(id)
       show_hands
+    end
+
+    def stash(id)
+      stacks[id] ||= 0
+      store << id
+    end
+
+    def combine(first, second)
+      return 'Those items cannot be combined.' if refuse_combine
+
+      total = stacks[first] + stacks[second]
+      if total <= 100
+        merged = ids.next.to_s
+        stacks[merged] = total
+        let_go(first)
+        let_go(second)
+        hold(merged)
+        'You combine the stacks of remedies together.'
+      elsif [stacks[first], stacks[second]].include?(100)
+        "You just can't make that stack any larger."
+      else
+        stacks[first] = 100
+        stacks[second] = total - 100
+        'You combine the stacks as much as possible, and have some left over.'
+      end
     end
 
     def let_go(id)
@@ -3162,6 +3308,8 @@ RSpec.describe WorkOrders do
       when /\Abreak #(\d+)\z/
         split(Regexp.last_match(1))
         'You carefully break off 5 pieces from the stack.'
+      when /\Acombine #(\d+) with #(\d+)\z/
+        combine(Regexp.last_match(1), Regexp.last_match(2))
       when 'bundle my elixir with my logbook'
         reply = bundle_replies.shift || notated
         if reply == notated
@@ -3186,24 +3334,52 @@ RSpec.describe WorkOrders do
         stacks[id] = crafts.shift
         hold(id)
       end
-      allow(DRCI).to receive(:in_hands?) { |noun| noun == 'elixir' && !held.empty? }
-      allow(DRCI).to receive(:in_right_hand?) { |noun| noun == 'elixir' && !hands[:right].nil? }
-      allow(DRCI).to receive(:in_left_hand?) { |noun| noun == 'elixir' && !hands[:left].nil? }
-      allow(DRCI).to receive(:get_item?) do |item|
+      allow(DRCI).to receive(:in_hands?) { |noun| noun == 'elixir' && held.any? { |id| name_of(id).end_with?('elixir') } }
+      allow(DRCI).to receive(:in_right_hand?) { |noun| noun == 'elixir' && hands[:right] && name_of(hands[:right]).end_with?('elixir') }
+      allow(DRCI).to receive(:in_left_hand?) { |noun| noun == 'elixir' && hands[:left] && name_of(hands[:left]).end_with?('elixir') }
+      allow(DRCI).to receive(:get_item?) do |item, container = nil|
         next true if item == 'alchemy logbook'
 
         id = item[/\A#(\d+)\z/, 1]
-        next false unless id && bag.include?(id)
-
+        if id
+          next false unless bag.include?(id) || store.include?(id)
+        else
+          # By name from the store: "[ordinal ]<words>", each word the start
+          # of a word of the item's name.
+          ordinal, words = item.match(/\A(?:(\w+) )?(.+)\z/).captures
+          words = item unless $ORDINALS.include?(ordinal)
+          place = $ORDINALS.include?(ordinal) ? $ORDINALS.index(ordinal) : 0
+          matching = store.select { |sid| words.split.all? { |word| name_of(sid).split.any? { |part| part.start_with?(word) } } }
+          id = matching[place]
+          next false unless container == 'herb pouch' && id
+        end
         hold(id)
         true
       end
-      allow(DRCI).to receive(:put_away_item?) do |item|
+      allow(DRCI).to receive(:put_away_item?) do |item, container = nil|
         id = item[/\A#(\d+)\z/, 1]
+        next false if id && container == 'herb pouch' && store_full
+
         if id
           let_go(id)
-          bag << id
+          if container == 'herb pouch'
+            store.unshift(id)
+            stored << [id, container]
+          else
+            bag << id
+          end
         end
+        true
+      end
+      allow(DRCI).to receive(:get_item_list) do |container, _verb|
+        container == 'herb pouch' ? store.map { |id| name_of(id) } : []
+      end
+      allow(DRCI).to receive(:get_item_if_not_held?) do |item|
+        id = item[/\A#(\d+)\z/, 1]
+        next true if held.include?(id)
+        next false unless bag.include?(id) || store.include?(id)
+
+        hold(id)
         true
       end
       allow(DRCI).to receive(:stow_hands) do
@@ -3299,13 +3475,198 @@ RSpec.describe WorkOrders do
       expect(Lich::Messaging).to have_received(:msg).with('bold', /refused that remedy for quality; making it again \(retry 1 of/)
     end
 
+    context 'with workorders_remedy_container' do
+      before do
+        workorders.instance_variable_set(:@remedy_store, 'herb pouch')
+      end
+
+      it 'keeps the stack the order does not need in the remedy store' do
+        crafts << 10
+        expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+        expect(uses_of(in_logbook)).to eq([5])
+        expect(trashed).to be_empty
+        expect(uses_of(store)).to eq([5])
+      end
+
+      it "keeps a mastercrafted craft's sixth use" do
+        crafts << 6
+        expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+        expect(uses_of(in_logbook)).to eq([5])
+        expect(uses_of(store)).to eq([1])
+      end
+
+      it 'still throws away the rest of a craft the logbook refused for quality' do
+        crafts << 10 << 10
+        bundle_replies << refused
+        expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+        expect(uses_of(trashed)).to eq([5, 5])
+        expect(store).to be_empty
+      end
+
+      it 'combines the leftover into the stack already stored' do
+        stash('900').then { stacks['900'] = 3 }
+        names['901'] = 'healing salve'
+        stash('901').then { stacks['901'] = 4 }
+        crafts << 6
+        # The stored 3 can't make a stack; the craft covers the order.
+        expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+        expect(uses_of(in_logbook)).to eq([5])
+        elixirs = store.reject { |id| names.key?(id) }
+        expect(uses_of(elixirs)).to eq([4])
+        expect(store).to include('901')
+        expect(trashed).to be_empty
+      end
+
+      it 'bundles from stored stacks before crafting, crafting none when they cover the order' do
+        stash('900').then { stacks['900'] = 12 }
+        expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+        expect(DRC).not_to have_received(:wait_for_script_to_complete)
+        expect(workorders).not_to have_received(:count_combine_rem)
+        expect(uses_of(in_logbook)).to eq([5, 5])
+        expect(uses_of(store)).to eq([2])
+        expect(Lich::Messaging).to have_received(:msg).with('plain', 'WorkOrders: Bundled 2 of 2 stacks from your stored refreshment elixir.')
+      end
+
+      it 'crafts only the stacks stored ones do not cover, buying herbs for those' do
+        stash('900').then { stacks['900'] = 7 }
+        crafts << 10
+        expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+        expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).once
+        expect(workorders).to have_received(:count_combine_rem).with(100, 1, 'blue flower', nil).once
+        expect(uses_of(in_logbook)).to eq([5, 5])
+        # The stored rest of 2 and the craft's spare 5 end as one stack.
+        expect(uses_of(store)).to eq([7])
+      end
+
+      it 'moves a stored stack the logbook refuses for quality to the crafting bag, then crafts' do
+        stash('900').then { stacks['900'] = 10 }
+        bundle_replies << refused
+        crafts << 10
+        expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+        # The refused 10 (cut into 5 and 5) is kept, out of the store; the
+        # craft's spare 5 is stored, not combined with it.
+        expect(uses_of(bag).sort).to eq([5, 5])
+        expect(uses_of(store)).to eq([5])
+        expect(trashed).to be_empty
+        expect(uses_of(in_logbook)).to eq([5])
+        expect(Lich::Messaging).to have_received(:msg).with('bold', /refused your stored refreshment elixir for quality; moved it from your herb pouch to your backpack/)
+      end
+
+      it 'skips another item the name brings and finds the stack after it' do
+        names['950'] = 'refreshments elixir'
+        stash('900').then { stacks['900'] = 12 }
+        store.unshift('950')
+        stacks['950'] = 0
+        expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+        expect(uses_of(in_logbook)).to eq([5, 5])
+        expect(commands).to(be_none { |command| command.include?('950') && command.start_with?('mark') })
+        expect(store).to include('950')
+      end
+
+      context 'when the store will not take the rest' do
+        let(:store_full) { true }
+
+        it 'puts it in the crafting bag rather than leave it in hand' do
+          crafts << 6
+          expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+          expect(held).to be_empty
+          expect(uses_of(bag)).to eq([1])
+          expect(Lich::Messaging).to have_received(:msg).with('bold', /Could not put the refreshment elixir \(#\d+\) in your herb pouch; it is in your backpack\./)
+        end
+      end
+    end
+
+    describe '#store_remedy and the 100-use cap' do
+      before do
+        workorders.instance_variable_set(:@remedy_store, 'herb pouch')
+      end
+
+      def store_held(uses)
+        id = ids.next.to_s
+        stacks[id] = uses
+        hold(id)
+        workorders.send(:store_remedy, id, 'some refreshment elixir')
+      end
+
+      it 'puts a full stack back and combines the rest with the next one' do
+        stash('900').then { stacks['900'] = 100 }
+        stash('901').then { stacks['901'] = 3 }
+        store_held(1)
+
+        expect(uses_of(store).sort).to eq([4, 100])
+        expect(held).to be_empty
+      end
+
+      it 'tops a stack up to 100 and keeps the overflow as its own stack' do
+        stash('900').then { stacks['900'] = 80 }
+        store_held(50)
+
+        expect(uses_of(store).sort).to eq([30, 100])
+      end
+
+      it 'always ends, getting no more stacks than the store lists' do
+        3.times { |n| stash("90#{n}").then { stacks["90#{n}"] = 100 } }
+        store_held(100)
+
+        expect(uses_of(store)).to eq([100, 100, 100, 100])
+        expect(commands.grep(/\Acombine /).size).to eq(3)
+      end
+    end
+
+    describe '#stored_remedy_limits' do
+      let(:salve) { { 'name' => 'some itch salve', 'noun' => 'salve' } }
+
+      before do
+        workorders.instance_variable_set(:@remedy_store, 'herb pouch')
+        workorders.instance_variable_set(:@min_items, 1)
+        workorders.instance_variable_set(:@max_items, 3)
+      end
+
+      it 'offers each stored remedy up to the stacks it covers, within max items' do
+        stash('900').then { stacks['900'] = 9 }
+        stash('901').then { stacks['901'] = 3 }
+        expect(workorders.send(:stored_remedy_limits, [recipe, salve])).to eq({ 'some refreshment elixir' => 2 })
+
+        # Gathered into one stack and put back.
+        expect(uses_of(store)).to eq([12])
+      end
+
+      context 'when the stored stacks will not combine' do
+        let(:refuse_combine) { true }
+
+        it 'counts 5-use stacks stack by stack, so 4 and 4 make none' do
+          stash('900').then { stacks['900'] = 4 }
+          stash('901').then { stacks['901'] = 4 }
+          expect(workorders.send(:stored_remedy_limits, [recipe])).to eq({})
+          expect(uses_of(store).sort).to eq([4, 4])
+        end
+      end
+
+      it 'caps a big stock at max items and leaves out one under min items' do
+        stash('900').then { stacks['900'] = 100 }
+        expect(workorders.send(:stored_remedy_limits, [recipe])).to eq({ 'some refreshment elixir' => 3 })
+
+        stacks['900'] = 4
+        expect(workorders.send(:stored_remedy_limits, [recipe])).to eq({})
+      end
+    end
+
     it 'puts the remedy away rather than throw it out when it cannot be counted' do
       crafts << 10
       allow(self).to receive(:answer).and_wrap_original do |original, command|
         command.start_with?('count #') ? '' : original.call(command)
       end
       DRC.wait_for_script_to_complete('remedy', [])
-      expect(workorders.send(:bundle_remedy_stacks, 'elixir', 'alchemy', 2)).to eq([0, false])
+      expect(workorders.send(:bundle_remedy_stacks, recipe, 'alchemy', 2).first(2)).to eq([0, false])
 
       expect(trashed).to be_empty
       expect(uses_of(bag)).to eq([10])
