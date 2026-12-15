@@ -72,7 +72,7 @@ RSpec.describe Repair do
       belt = { 'name' => 'engineering belt', 'items' => ['shaper', 'carving knife'] }
       repair.instance_variable_set(:@toolbelts_list, [belt])
       repair.smart_get_gear('shaper')
-      expect(DRCC).to have_received(:get_crafting_item).with('shaper', 'backpack', [], belt)
+      expect(DRCC).to have_received(:get_crafting_item).with('shaper', 'backpack', [], belt, true)
     end
 
     it 'returns false for a nil gear_item without touching the belts' do
@@ -94,7 +94,88 @@ RSpec.describe Repair do
       repair.instance_variable_set(:@toolbelts_list, toolbelts)
       repair.instance_variable_set(:@toolset_list, toolsets)
       expect { repair.smart_get_gear('shaper') }.not_to raise_error
-      expect(DRCC).to have_received(:get_crafting_item).with('shaper', 'backpack', [], hash_including('name' => 'engineering belt'))
+      expect(DRCC).to have_received(:get_crafting_item).with('shaper', 'backpack', [], hash_including('name' => 'engineering belt'), true)
+    end
+
+    # A longer name than the belt entry (a full item name typed on the command
+    # line) used to miss the belt and fall through to a bare GET.
+    it 'finds the belt entry inside a longer item name and gets the tool by the name given' do
+      belt = { 'name' => 'apron', 'items' => %w[bowl mortar] }
+      repair.instance_variable_set(:@toolbelts_list, [belt])
+      repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+      repair.smart_get_gear('purpleheart bowl')
+      expect(DRCC).to have_received(:get_crafting_item).with('purpleheart bowl', 'backpack', [], belt, true)
+    end
+
+    it 'finds the toolset entry inside a longer item name and gets the tool from the crafting container' do
+      repair.instance_variable_set(:@toolbelts_list, [])
+      repair.instance_variable_set(:@toolset_list, [%w[bowl mortar]])
+      repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      expect(repair.smart_get_gear('purpleheart bowl')).to be true
+      expect(DRCI).to have_received(:get_item?).with('purpleheart bowl', 'backpack')
+    end
+
+    # lich-5's DRCC.get_crafting_item and stow_crafting_item put the name into
+    # a regexp unescaped (common-crafting.rb, v5.25.1), so a name that is not
+    # a valid regexp must not be handed to them even when it holds a belt entry.
+    it 'does not hand a name lich-5 cannot match to the belt, and gets it plainly' do
+      repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['rod'] }])
+      repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      expect(repair.smart_get_gear('rod (blue')).to be true
+      expect(DRCC).not_to have_received(:get_crafting_item)
+      expect(DRCI).to have_received(:get_item?).with('rod (blue')
+    end
+
+    it 'does not hand a name lich-5 cannot match to a belt whose entry holds it' do
+      repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['rod (blue)'] }])
+      repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      expect(repair.smart_get_gear('rod (blue')).to be true
+      expect(DRCC).not_to have_received(:get_crafting_item)
+    end
+
+    it 'gets worn gear whose name holds a belt entry from EquipmentManager, not from the belt' do
+      hammer = OpenStruct.new(name: 'hammer', short_regex: /\blight.*\bhammer/i)
+      equipmanager = double('EquipmentManager', items: [hammer], get_item?: true)
+      repair.instance_variable_set(:@equipmanager, equipmanager)
+      repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['hammer'] }])
+      repair.smart_get_gear('light hammer')
+      expect(equipmanager).to have_received(:get_item?).with(hammer)
+      expect(DRCC).not_to have_received(:get_crafting_item)
+    end
+
+    # Bug B9: the item name went into a regexp unescaped. A toolset that does
+    # not name the item makes the name reach the toolset match.
+    it 'takes an item name holding regexp characters as plain text' do
+      repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['hammer'] }])
+      repair.instance_variable_set(:@toolset_list, [%w[tongs]])
+      repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      expect(repair.smart_get_gear('rod (blue')).to be true
+      expect(DRCI).to have_received(:get_item?).with('rod (blue')
+    end
+
+    it 'does not read a dot in an item name as any character' do
+      repair.instance_variable_set(:@toolbelts_list, [])
+      repair.instance_variable_set(:@toolset_list, [%w[rodXblue]])
+      repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      repair.smart_get_gear('rod.blue')
+      expect(DRCI).to have_received(:get_item?).with('rod.blue')
+      expect(DRCI).not_to have_received(:get_item?).with('rodXblue', 'backpack')
+    end
+
+    # The old first check: a short name a toolset entry holds gets that entry
+    # from the crafting container, before the inside-name fallback.
+    it 'gets the toolset entry that holds a shorter name from the crafting container' do
+      repair.instance_variable_set(:@toolbelts_list, [])
+      repair.instance_variable_set(:@toolset_list, [['carving knife']])
+      repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      repair.smart_get_gear('knife')
+      expect(DRCI).to have_received(:get_item?).with('carving knife', 'backpack')
     end
   end
 
@@ -116,6 +197,124 @@ RSpec.describe Repair do
       repair.instance_variable_set(:@toolbelts_list, [])
       expect(repair.smart_stow_gear(nil)).to be true
       expect(DRCC).not_to have_received(:stow_crafting_item)
+    end
+
+    context 'with the full name the item has in hand' do
+      # A logged hand name (see base-crafting.yaml repair_replies comments)
+      let(:hand_name) { 'large purpleheart bowl edged with ivory' }
+      let(:equipmanager) { double('EquipmentManager', items: [], return_held_gear: false) }
+
+      before(:each) do
+        repair.instance_variable_set(:@equipmanager, equipmanager)
+        allow(DRCI).to receive(:put_away_item?).and_return(true)
+      end
+
+      # Bug A1: the setting name was matched against the hand name the wrong
+      # way round, so a repaired tool was left in hand.
+      it 'ties it back to the belt whose entry the name holds, by that entry' do
+        belt = { 'name' => 'apron', 'items' => %w[bowl mortar] }
+        repair.instance_variable_set(:@toolbelts_list, [belt])
+        repair.smart_stow_gear(hand_name)
+        expect(DRCC).to have_received(:stow_crafting_item).with('bowl', 'backpack', belt)
+        expect(equipmanager).not_to have_received(:return_held_gear)
+      end
+
+      it 'puts it in the crafting container when a toolset entry names it' do
+        repair.instance_variable_set(:@toolbelts_list, [])
+        repair.instance_variable_set(:@toolset_list, [%w[bowl mortar]])
+        repair.smart_stow_gear(hand_name)
+        expect(DRCI).to have_received(:put_away_item?).with('bowl', 'backpack')
+        expect(equipmanager).not_to have_received(:return_held_gear)
+      end
+    end
+
+    it 'returns worn gear whose name holds a belt entry through EquipmentManager, not to the belt' do
+      hammer = OpenStruct.new(name: 'hammer', short_regex: /\blight.*\bhammer/i)
+      equipmanager = double('EquipmentManager', items: [hammer], return_held_gear: true)
+      repair.instance_variable_set(:@equipmanager, equipmanager)
+      repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['hammer'] }])
+      repair.smart_stow_gear('light hammer')
+      expect(equipmanager).to have_received(:return_held_gear)
+      expect(DRCC).not_to have_received(:stow_crafting_item)
+    end
+
+    it 'takes an item name holding regexp characters as plain text' do
+      equipmanager = double('EquipmentManager', items: [], return_held_gear: true)
+      repair.instance_variable_set(:@equipmanager, equipmanager)
+      repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['hammer'] }])
+      repair.instance_variable_set(:@toolset_list, [%w[tongs]])
+      expect { repair.smart_stow_gear('rod (blue') }.not_to raise_error
+      expect(equipmanager).to have_received(:return_held_gear)
+    end
+
+    # The tie goes by the belt entry, which lich-5 can match; the name itself
+    # (not a valid regexp) never reaches lich-5's unescaped belt match.
+    it 'ties a name lich-5 cannot match back to its belt by the entry the name holds' do
+      belt = { 'name' => 'forging belt', 'items' => ['rod'] }
+      repair.instance_variable_set(:@equipmanager, double('EquipmentManager', items: []))
+      repair.instance_variable_set(:@toolbelts_list, [belt])
+      repair.smart_stow_gear('rod (blue')
+      expect(DRCC).to have_received(:stow_crafting_item).with('rod', 'backpack', belt)
+    end
+
+    it 'does not hand a name lich-5 cannot match to a belt whose entry holds it' do
+      equipmanager = double('EquipmentManager', items: [], return_held_gear: true)
+      repair.instance_variable_set(:@equipmanager, equipmanager)
+      repair.instance_variable_set(:@toolbelts_list, [{ 'name' => 'forging belt', 'items' => ['rod (blue)'] }])
+      repair.smart_stow_gear('rod (blue')
+      expect(DRCC).not_to have_received(:stow_crafting_item)
+      expect(equipmanager).to have_received(:return_held_gear)
+    end
+  end
+
+  describe '#repair_gear' do
+    let(:belt) { { 'name' => 'apron', 'items' => %w[bowl mortar] } }
+    let(:catrox) { { 'name' => 'Catrox', 'id' => 19_093 } } # base-town.yaml Crossing
+
+    before(:each) do
+      repair.instance_variable_set(:@toolbelts_list, [belt])
+      repair.instance_variable_set(:@toolset_list, [])
+      repair.instance_variable_set(:@bag, 'backpack')
+      repair.instance_variable_set(:@bag_items, [])
+      allow(repair).to receive(:is_immune?).and_return(false)
+      allow(repair).to receive(:verify_funds)
+      allow(repair).to receive(:shop_repair)
+      allow(DRC).to receive(:message)
+      allow(DRCT).to receive(:walk_to)
+    end
+
+    # Bug A3: get_crafting_item was called without skip_exit, and lich-5
+    # stops the script when it cannot get the tool unless skip_exit is true.
+    it 'reports a tool it cannot get and goes on with the rest' do
+      allow(DRCC).to receive(:get_crafting_item) do |name, _bag, _bag_items, _belt, skip_exit|
+        raise SystemExit unless skip_exit
+
+        name == 'mortar'
+      end
+      repair.repair_gear(%w[bowl mortar], catrox)
+      expect(DRC).to have_received(:message).with('Missing bowl, skipping')
+      expect(repair).to have_received(:shop_repair).with('mortar', catrox)
+      expect(repair).not_to have_received(:shop_repair).with('bowl', anything)
+    end
+  end
+
+  describe '#build_list' do
+    before(:each) do
+      repair.instance_variable_set(:@disciplines, disciplines)
+      allow(DRC).to receive(:message)
+    end
+
+    it "queues a discipline's tools and keeps the other words as item names" do
+      repair.instance_variable_set(:@settings, OpenStruct.new(forging_tools: %w[hammer tongs]))
+      expect(repair.build_list(%w[forging shield])).to eq(%w[hammer tongs shield])
+    end
+
+    # Bug B8: an unset <discipline>_tools put nil in the list, which became
+    # "Missing , skipping".
+    it 'says so and queues nothing for a discipline with no tools set' do
+      repair.instance_variable_set(:@settings, OpenStruct.new(forging_tools: %w[hammer tongs]))
+      expect(repair.build_list(%w[carving forging])).to eq(%w[hammer tongs])
+      expect(DRC).to have_received(:message).with('No carving_tools in your settings, skipping carving.')
     end
   end
 
