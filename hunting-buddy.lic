@@ -1160,6 +1160,10 @@ class HuntingBuddy
   # once the pass has walked every room, at the first room of the
   # empty-room pass. Ending the buddy pass sooner needs a change in lich-5.
   #
+  # The room check's Flags (hunting-buddy-room-check and one
+  # hunting-buddy-room-check-<buddy> per buddy) are deleted when the search
+  # ends, however it ends (room found, stopped, or an exception).
+  #
   # @param rooms_to_search [Array<Integer>] candidate rooms, in priority order
   # @param waiting_room [Integer] room to wait in between search attempts
   # @param prefer_buddies [Boolean] look first for a room a hunting buddy is in
@@ -1274,6 +1278,14 @@ class HuntingBuddy
     end
     @walking = false
     found
+  ensure
+    # The room check reads its flags only while the search runs. Left
+    # registered, Lich would match their patterns against every game line for
+    # the rest of the run. By prefix, so a buddy taken off the friends list
+    # mid-search goes too.
+    Flags.flags.keys
+         .select { |flag_name| flag_name.start_with?('hunting-buddy-room-check') }
+         .each   { |flag_name| Flags.delete(flag_name) }
   end
 
   # ------------------------------------------------------------
