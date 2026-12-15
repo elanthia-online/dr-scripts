@@ -390,6 +390,35 @@ RSpec.describe CrossingRepair do
       expect(UserVars.repair_timer_snap).not_to eq(last_repair)
     end
 
+    # A failed walk used to skip that repairer's items without a word; the run then
+    # deposited, collected and reset the repair timer as if it had repaired.
+    context 'when it cannot walk to a repairer' do
+      before do
+        allow(DRCT).to receive(:walk_to).with(2_102_051).and_return(false)
+        responses['get my Granzer ticket'] = 'What were you referring'
+        responses['get my Ragge ticket'] = 'What were you referring'
+      end
+
+      it 'stops, naming the repairer and every item not handed in' do
+        expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+        expect(DRC).to have_received(:message).with('Could not walk to Granzer (room 2102051); not handed in: mortar, bowl. Stopping repair.')
+        expect(DRC).not_to have_received(:bput).with('give my bowl to Ragge', any_args)
+      end
+
+      it 'collects the tickets already out before it stops' do
+        expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+        expect(DRC).to have_received(:bput).with('get my Ragge ticket', any_args).ordered
+        expect(DRC).to have_received(:bput).with('get my Granzer ticket', any_args).ordered
+      end
+
+      it 'keeps the repair timer and the coin on hand, so the next run tries again' do
+        expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
+        expect(UserVars.repair_timer_snap).to eq(last_repair)
+        expect(DRCM).not_to have_received(:deposit_coins)
+        expect(DRC).to have_received(:message).with(/run ;crossing-repair force/)
+      end
+    end
+
     it 'names the town in the rerun command when one was given' do
       repair.instance_variable_set(:@town_arg, 'river')
       allow(repair).to receive(:repair_at) { stuck_in_hand('marble mortar') }
@@ -403,6 +432,50 @@ RSpec.describe CrossingRepair do
 
       expect { repair.repair_handler('Shard', settings) }.to raise_error(SystemExit)
       expect(DRC).to have_received(:message).with(/;crossing-repair force/)
+    end
+  end
+
+  describe '#repair_prep' do
+    let(:settings) { OpenStruct.new(hometown: 'Throne City') }
+
+    before do
+      allow(equipment_manager).to receive(:items).and_return([])
+      repair.instance_variable_set(:@repair_withdrawal_amount, 10_000)
+      repair.instance_variable_set(:@skip_bank, false)
+      allow(DRCM).to receive(:wealth).and_return(0)
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+    end
+
+    # Throne City, Raven's Point, Ain Ghazal, Dirge, Knife Clan and Chyolvea have a
+    # bank and no repairer in base-town.yaml: the run used to withdraw first.
+    it 'stops before the bank in a town with a bank but no repairer' do
+      repair.instance_variable_set(:@hometown_data, { 'currency' => 'Lirums', 'deposit' => { 'id' => 1 } })
+
+      expect { repair.repair_prep('Throne City', settings) }.to raise_error(SystemExit)
+      expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+      expect(DRC).to have_received(:message).with('No repairers found for Throne City in base-town.yaml. Please choose a different town.')
+    end
+
+    it 'names the hometown when no town was given' do
+      repair.instance_variable_set(:@hometown_data, { 'currency' => 'Lirums', 'deposit' => { 'id' => 1 } })
+
+      expect { repair.repair_prep(nil, settings) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/No repairers found for Throne City in/)
+    end
+
+    it 'says there is no repairer, not no bank, in a town with neither' do
+      repair.instance_variable_set(:@hometown_data, { 'currency' => 'Kronars' })
+
+      expect { repair.repair_prep('Arthe Dale', settings) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/No repairers found for Arthe Dale/)
+      expect(DRC).not_to have_received(:message).with(/No bank specified/)
+    end
+
+    it 'withdraws the repair money in a town with a repairer' do
+      repair.instance_variable_set(:@hometown_data, { 'currency' => 'Kronars', 'deposit' => { 'id' => 1 }, 'metal_repair' => granzer })
+
+      expect(repair.repair_prep('Steelclaw Clan', settings)).to eq({ granzer => [] })
+      expect(DRCM).to have_received(:ensure_copper_on_hand).with(10_000, settings)
     end
   end
 
