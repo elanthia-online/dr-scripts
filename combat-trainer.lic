@@ -7006,9 +7006,8 @@ class GameState
     @retreat_threshold = settings.retreat_threshold
     echo("  @retreat_threshold: #{@retreat_threshold}") if $debug_mode_ct
 
-    # Group name => every form that Damaris weapon can be turned into. Unset
-    # means no Damaris weapons, and a group with no forms listed has none.
-    @damaris_weapon_sets = (settings.damaris_weapon_sets || {}).transform_values { |forms| forms || [] }
+    # Group name => every form that Damaris weapon can be turned into.
+    @damaris_weapon_sets = normalize_damaris_weapon_sets(settings.damaris_weapon_sets)
     echo("  @damaris_weapon_sets: #{@damaris_weapon_sets}") if $debug_mode_ct
 
     # Identify the current state the damaris weapons are turned to.
@@ -8746,6 +8745,29 @@ class GameState
   # @api private
   def offhand_candidates(trainables)
     trainables.select { |skill| skill == 'Tactics' || weapon_training.key?(skill) } - @offhand_blacklist
+  end
+
+  # Builds the Damaris weapon groups from the damaris_weapon_sets: setting, group name =>
+  # every form that Damaris weapon can be turned into. Unset (nil) or empty means no
+  # Damaris weapons, and a group with no forms listed holds none. A setting that is not a
+  # hash (a list of forms with no group name, a single name) is ignored, so it means no
+  # Damaris weapons rather than stopping combat-trainer when it starts; one that is not
+  # empty gets a warning, while an empty placeholder (damaris_weapon_sets: []) is silent.
+  # The setting itself is left untouched.
+  #
+  # @param setting [Hash{String => Array<String>, nil}, Object, nil] the
+  #   damaris_weapon_sets: setting
+  # @return [Hash{String => Array<String>}] each group => its forms ([] for a group with
+  #   none listed); empty when the setting is nil, empty or not a hash
+  # @note Prints one DRC.message for a setting that is neither a hash nor empty.
+  # @api private
+  def normalize_damaris_weapon_sets(setting)
+    return setting.transform_values { |forms| forms || [] } if setting.is_a?(Hash)
+
+    unless setting.nil? || (setting.respond_to?(:empty?) && setting.empty?)
+      DRC.message("*** combat-trainer: damaris_weapon_sets: expected weapon => list of forms, got #{setting.class}; ignoring it")
+    end
+    {}
   end
 
   # Builds the per-weapon-skill stance orders from the stances: setting, one list per

@@ -797,6 +797,54 @@ RSpec.describe GameState, 'with list settings left unset' do
     end
   end
 
+  # damaris_weapon_sets takes group name => list of forms. Before, a list here
+  # (a 'damaris_weapon_sets: []' placeholder, or forms with no group name)
+  # raised NoMethodError for transform_values and combat-trainer never started.
+  context 'with damaris_weapon_sets written as something other than a hash' do
+    it 'builds with no Damaris weapons, and says nothing, from an empty list placeholder' do
+      game_state = nil
+
+      expect { game_state = build_game_state(lich_settings(damaris_weapon_sets: [])) }.not_to raise_error
+
+      expect(game_state.is_damaris_weapon?('steel scimitar')).to be false
+      expect(echoed).not_to include('Identifying the current state of your Damaris weapons...')
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'builds with no Damaris weapons, and says once that the setting is ignored, from a list of forms' do
+      game_state = nil
+
+      expect { game_state = build_game_state(lich_settings(damaris_weapon_sets: ['steel scimitar'])) }.not_to raise_error
+
+      expect(game_state.is_damaris_weapon?('steel scimitar')).to be false
+      expect(echoed).not_to include('Identifying the current state of your Damaris weapons...')
+      expect(DRC).to have_received(:message).once
+      expect(DRC).to have_received(:message)
+        .with('*** combat-trainer: damaris_weapon_sets: expected weapon => list of forms, got Array; ignoring it')
+    end
+
+    it 'builds with no Damaris weapons, and says once that the setting is ignored, from a single name' do
+      game_state = nil
+
+      expect { game_state = build_game_state(lich_settings(damaris_weapon_sets: 'foo')) }.not_to raise_error
+
+      expect(game_state.is_damaris_weapon?('foo')).to be false
+      expect(DRC).to have_received(:message).once
+      expect(DRC).to have_received(:message)
+        .with('*** combat-trainer: damaris_weapon_sets: expected weapon => list of forms, got String; ignoring it')
+    end
+
+    it 'keeps a correct set unchanged, and says nothing' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+
+      game_state = build_game_state(lich_settings(damaris_weapon_sets: { 'morning star' => ['steel morning star', 'steel scimitar'] }))
+
+      expect(game_state.get_damaris_weapon_group('steel scimitar')).to eq('morning star')
+      expect(game_state.get_damaris_weapon_options('steel scimitar')).to eq(['steel morning star', 'steel scimitar'])
+      expect(DRC).not_to have_received(:message)
+    end
+  end
+
   context 'with backstab and ambush_stun_weapons reaching it as nil' do
     it 'neither backstabs nor trains ambush stun with a sword' do
       game_state = build_game_state(lich_settings(backstab: nil, ambush_stun_weapons: nil, backstab_past_mindlock: true,
