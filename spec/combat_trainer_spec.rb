@@ -12919,14 +12919,20 @@ RSpec.describe LootProcess do
         expect(sent).to eq(['loot #37699919'])
       end
 
-      it 'goes on searching when the line names no corpse by id' do
+      # The legacy stream (lich-5 with --keep-fe-string) sends no <a exist>
+      # links, so a search line names its corpse only by noun, the way
+      # lich-5's dr_legacy_hunt.xml fixture shows it. With no id there is no
+      # telling which corpse was searched, and skipping a corpse nobody
+      # searched would lose its loot, so the search is sent as before.
+      it 'marks nothing and goes on searching when the search line names no corpse by id (the legacy stream)' do
         lp = started_loot_process
-        Lich::DragonRealms::Creature._set_room([moth(37699919)])
+        Lich::DragonRealms::Creature._set_room([moradu(44308409)])
 
-        game_sends("Fidon bends over the moth's corpse briefly.")
+        game_sends("Corwin bends over the moradu's corpse briefly.")
         lp.dispose_body(loot_game_state)
 
-        expect(sent).to eq(['loot #37699919'])
+        expect(lp.instance_variable_get(:@corpses_searched_by_others)).to eq({})
+        expect(sent).to eq(['loot #44308409'])
       end
 
       it 'does not take the searcher for the corpse' do
@@ -12966,6 +12972,23 @@ RSpec.describe LootProcess do
         allow(Time).to receive(:now).and_return(searched_at + 120)
         lp.dispose_body(loot_game_state)
         expect(lp.instance_variable_get(:@corpses_searched_by_others)).to eq({})
+      end
+
+      # With loot_bodies off dispose_body never runs, but the hook still reads
+      # every search line, so the hook itself drops searches that have run
+      # out. Otherwise every other player's search in a session would stay in
+      # the table.
+      it 'drops run-out searches as new lines come in, with loot_bodies off' do
+        lp = started_loot_process(loot_bodies: false)
+        Lich::DragonRealms::Creature._set_room([])
+        first_search_at = Time.now
+        allow(Time).to receive(:now).and_return(first_search_at)
+        (1..500).each { |n| game_sends(fidon_search_line.sub('37699919', (37_600_000 + n).to_s)) }
+
+        allow(Time).to receive(:now).and_return(first_search_at + 3600)
+        game_sends(fidon_search_line)
+
+        expect(lp.instance_variable_get(:@corpses_searched_by_others)).to eq(37699919 => first_search_at + 3600)
       end
     end
   end

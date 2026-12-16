@@ -1471,10 +1471,11 @@ class LootProcess
   # the corpse as searched from now. Arranging or skinning
   # (OTHERS_CORPSE_WORK) marks it as in use from now, by the id in the line's
   # corpse link (CORPSE_LINK_ID). The legacy stream (lich-5 with
-  # --keep-fe-string) sends no links, so a corpse-work line there names its
-  # corpse only by noun; with no id to go by, every dead creature in the
-  # roster is marked in use instead. Each line of a multi-line server string
-  # is read on its own.
+  # --keep-fe-string) sends no links, so a line there names its corpse only
+  # by noun. With no id to go by, a corpse-work line marks every dead
+  # creature in the roster in use, but a search line marks nothing, so each
+  # corpse is still searched. Each line of a multi-line server string is
+  # read on its own.
   #
   # @api private
   # @param server_string [String] raw XML from the game, as a DownstreamHook
@@ -1486,8 +1487,13 @@ class LootProcess
     return unless server_string.include?("'s corpse")
 
     server_string.each_line do |line|
+      # On the legacy stream (lich-5 with --keep-fe-string) a search line has
+      # no corpse link, so OTHERS_CORPSE_SEARCH does not match and nothing is
+      # marked. Unlike arranging or skinning, a search is not marked on every
+      # corpse in the room: skipping a corpse nobody searched would lose its
+      # loot, so with no id each corpse is still searched as before.
       if (search = OTHERS_CORPSE_SEARCH.match(line))
-        @corpses_in_use_lock.synchronize { @corpses_searched_by_others[search[:id].to_i] = Time.now }
+        mark_corpse_searched(search[:id].to_i)
       end
       next unless line.match?(OTHERS_CORPSE_WORK)
 
@@ -1513,9 +1519,26 @@ class LootProcess
     end
   end
 
+  # Marks a corpse as searched by another player from now, and drops
+  # searches seen CORPSE_SEARCH_MEMORY_SECONDS ago or more. Dropping them
+  # here, and not only in {#dispose_body}, keeps the table bounded to the
+  # window even when loot_bodies is off and dispose_body never gets that far.
+  #
+  # @api private
+  # @param id [Integer] exist id of the corpse another player searched
+  # @return [void]
+  def mark_corpse_searched(id)
+    now = Time.now
+    @corpses_in_use_lock.synchronize do
+      drop_old_searches(now)
+      @corpses_searched_by_others[id] = now
+    end
+  end
+
   # Whether another player was seen searching this corpse
-  # (OTHERS_CORPSE_SEARCH). {#forget_old_searches} drops each search
-  # CORPSE_SEARCH_MEMORY_SECONDS after it was seen.
+  # (OTHERS_CORPSE_SEARCH). {#forget_old_searches} and
+  # {#mark_corpse_searched} drop each search CORPSE_SEARCH_MEMORY_SECONDS
+  # after it was seen.
   #
   # @api private
   # @param corpse [#id] a dead roster entry
@@ -1532,9 +1555,17 @@ class LootProcess
   # @return [void]
   def forget_old_searches
     now = Time.now
-    @corpses_in_use_lock.synchronize do
-      @corpses_searched_by_others.delete_if { |_id, seen| now - seen >= CORPSE_SEARCH_MEMORY_SECONDS }
-    end
+    @corpses_in_use_lock.synchronize { drop_old_searches(now) }
+  end
+
+  # Deletes the searches seen CORPSE_SEARCH_MEMORY_SECONDS or more before
+  # now. The caller must hold @corpses_in_use_lock.
+  #
+  # @api private
+  # @param now [Time] the time to measure the searches against
+  # @return [void]
+  def drop_old_searches(now)
+    @corpses_searched_by_others.delete_if { |_id, seen| now - seen >= CORPSE_SEARCH_MEMORY_SECONDS }
   end
 
   # Whether another player was seen arranging or skinning this corpse less
