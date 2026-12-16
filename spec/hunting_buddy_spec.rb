@@ -14,7 +14,9 @@ require_relative 'support/hunt_loop_harness'
 # helpers (DAMP principle).
 
 load_lic_class('hunting-buddy.lic', 'HuntingBuddy')
-# The real loot process, for over_box_limit?'s box count.
+# The real loot process, for over_box_limit?'s box count. LootProcess's class
+# body reads CTGameLine::LINE_START, so CTGameLine loads first, as in the script.
+load_lic_module('combat-trainer.lic', 'CTGameLine')
 load_lic_class('combat-trainer.lic', 'LootProcess')
 
 RSpec.describe HuntingBuddy do
