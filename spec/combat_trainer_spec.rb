@@ -1385,13 +1385,35 @@ RSpec.describe ManipulateProcess do
       expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1', 'manipulate friendship #2'])
     end
 
-    it 'does not count a manipulate that got no reply and manipulates the next id instead' do
+    it 'ends the pass without counting it when a manipulate gets no reply (bput timed out)' do
       seed_targets(creature(id: '1'), creature(id: '2'))
       play_manipulate('1' => nil, '2' => took_hold)
 
       build_manipulate(threshold: 1).execute(live_gs)
 
-      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1', 'manipulate friendship #2'])
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1'])
+    end
+
+    it 'sends one manipulate, not one per target, when five targets would all time out' do
+      # Each timeout blocks the main loop for bput's 15 seconds; going on to
+      # the next id would cost 5 x 15 seconds for a pass that took nobody.
+      seed_targets(creature(id: '1'), creature(id: '2'), creature(id: '3'), creature(id: '4'), creature(id: '5'))
+      play_manipulate({})
+
+      build_manipulate(threshold: 2).execute(live_gs)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1'])
+    end
+
+    it 'still starts the 120 second cooldown when a pass ends on a timeout' do
+      seed_targets(creature(id: '1'), creature(id: '2'))
+      play_manipulate({})
+      mp = build_manipulate(threshold: 1)
+
+      mp.execute(live_gs)
+      mp.execute(live_gs)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1'])
     end
 
     it 'stops once the threshold of real attempts has landed, however many dead or gone ids came first' do

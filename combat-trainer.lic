@@ -4410,11 +4410,14 @@ class ManipulateProcess
   #
   # Only a manipulate attempt counts toward the threshold: 'You attempt to
   # empathically manipulate', and, as before, 'You're already manipulating'
-  # and 'You strain'. 'beyond your ken' (the creature has just died),
-  # 'Manipulate what?' (it is no longer there) and a reply that never came are
-  # not counted, so the next live id is tried in its place. The target list is read once, before the
-  # first command; a creature flagged dead since then is skipped without
-  # sending anything. Nothing is remembered between calls.
+  # and 'You strain'. 'beyond your ken' (the creature has just died) and
+  # 'Manipulate what?' (it is no longer there) are not counted, so the next
+  # live id is tried in its place. A manipulate that gets no matching reply
+  # (DRC.bput returns '' after its timeout) is not counted either, and ends
+  # the pass: each further timeout would block the main loop for the whole
+  # bput timeout again. The target list is read once, before the first
+  # command; a creature flagged dead since then is skipped without sending
+  # anything. Nothing is remembered between calls.
   #
   # @param game_state [GameState] read for constructs, and told about a new one
   #   when the game says the creature has no life essence
@@ -4442,6 +4445,8 @@ class ManipulateProcess
       when 'deep sense of loss'
         DRC.message("***WARNING*** Too shocked to manipulate -- disabling manipulation for this hunt")
         @threshold = nil
+        break
+      when ''
         break
       end
     end
