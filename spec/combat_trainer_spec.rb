@@ -550,6 +550,24 @@ RSpec.describe GameState, 'offhand weapon pickers' do
       expect(pick).to eq('Large Edged')
     end
 
+    it 'does not aim with Tactics in the offhand once it is suppressed in the main hand' do
+      # Tactics needs no weapon, so the offhand pickers offer it whether or not
+      # it is in weapon_training; only the offhand blacklist keeps it out.
+      settings = hunt_settings(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'sword', 'Tactics' => '' },
+                               combat_trainer_gain_check: 1, aiming_trainables: ['Small Edged', 'Tactics'],
+                               using_light_crossbow: true)
+      game_state = offhand_game_state(settings)
+      suppress_in_main_hand(game_state, 'Tactics')
+      game_state.update_weapon_info('Crossbow')
+      Harness::DRSkill._set_xp('Tactics', 0)
+      Harness::DRSkill._set_xp('Small Edged', 30)
+
+      pick = game_state.determine_aiming_skill
+
+      expect(DRC).to have_received(:message).with('***STATUS*** Suppressing Tactics due to skill not training')
+      expect(pick).to eq('Small Edged')
+    end
+
     it 'does not stow both hands when told to sheath it from the offhand' do
       settings = hunt_settings(weapon_training: weapons, combat_trainer_gain_check: 1)
       game_state = offhand_game_state(settings)
@@ -1238,6 +1256,21 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       expect(game_state.currently_whirlwinding).to be false
     end
 
+    it 'drops Large Blunt on the next weapon check when the morning star cannot be wielded again' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true, false)
+      setup = setup_process
+      game_state = whirlwinding_barbarian(setup)
+      game_replies(fist)
+      attack_process.send(:attack_melee, nil, game_state)
+
+      dropped = setup.send(:check_weapon, game_state)
+
+      expect(dropped).to be true
+      expect(game_state.weapon_training.keys).to eq(['Small Blunt'])
+      expect(DRC).to have_received(:message)
+        .with('*** combat-trainer: Could not wield morning star for Large Blunt. Not training Large Blunt for the rest of this hunt.')
+    end
+
     it 'puts nothing away and keeps the skill on the re-wield' do
       allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
       setup = setup_process
@@ -1356,6 +1389,261 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
         game_state.use_charged_maneuver('cleave')
 
         expect(game_state.weapon_out_of_hand?).to be false
+      end
+    end
+  end
+
+  # dr-scripts #8344: a skill whose weapon could not be wielded stayed in the
+  # rotation, so combat-trainer fought bare-handed on it for the whole hunt
+  # instead of moving to a skill whose weapon the character has. It is now
+  # dropped for the rest of the hunt, the way gain_check suppresses a skill that
+  # does not train.
+  describe 'SetupProcess when the weapon for a weapon skill cannot be wielded' do
+    let(:morning_star_dropped) do
+      '*** combat-trainer: Could not wield morning star for Large Blunt. Not training Large Blunt for the rest of this hunt.'
+    end
+
+    before(:each) do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(true)
+    end
+
+    def setup_process
+      setup = SetupProcess.allocate
+      { equipment_manager: equipment_manager, firing_check: 0, ignore_weapon_mindstate: false,
+        offhand_trainables: false, priority_weapons: [] }.each { |k, v| setup.instance_variable_set(:"@#{k}", v) }
+      setup
+    end
+
+    # The Barbarian from the issue: every weapon skill capped (34/34), and a
+    # hunting yaml naming a morning star he does not carry. Every other weapon
+    # wields.
+    def capped_barbarian(weapons, **settings)
+      weapons.each_key { |skill| Harness::DRSkill._set_xp(skill, 34) }
+      allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| name != 'morning star' }
+      real_game_state(hunt_settings(weapon_training: weapons, **settings))
+    end
+
+    it 'drops the skill for the rest of the hunt with one bold message naming the skill and the weapon' do
+      game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star', 'Small Blunt' => 'mace' })
+      game_state.update_weapon_info('Large Blunt')
+
+      dropped = setup_process.send(:check_weapon, game_state)
+
+      expect(dropped).to be true
+      expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Small Blunt'])
+      expect(DRC).to have_received(:message).with(morning_star_dropped).once
+    end
+
+    it 'leaves the settings hash alone' do
+      settings = hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
+      allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| name != 'morning star' }
+      game_state = real_game_state(settings)
+      game_state.update_weapon_info('Large Blunt')
+
+      setup_process.send(:check_weapon, game_state)
+
+      expect(settings.weapon_training.keys).to eq(['Small Edged', 'Large Blunt'])
+    end
+
+    it 'moves to a skill whose weapon he has on the next pass, though every skill is capped' do
+      game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
+      game_state.update_weapon_info('Large Blunt')
+      setup = setup_process
+      setup.send(:check_weapon, game_state)
+
+      setup.send(:determine_next_to_train, game_state, game_state.weapon_training, false)
+      dropped = setup.send(:check_weapon, game_state)
+
+      expect(game_state.weapon_skill).to eq('Small Edged')
+      expect(dropped).to be false
+      expect(equipment_manager).to have_received(:wield_weapon?).with('sword', 'Small Edged')
+    end
+
+    it 'never aims with it in the offhand afterwards' do
+      game_state = capped_barbarian({ 'Crossbow' => 'latchbow', 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' },
+                                    aiming_trainables: ['Small Edged', 'Large Blunt'], using_light_crossbow: true)
+      game_state.update_weapon_info('Large Blunt')
+      setup_process.send(:check_weapon, game_state)
+      game_state.update_weapon_info('Crossbow')
+      Harness::DRSkill._set_xp('Large Blunt', 0)
+      Harness::DRSkill._set_xp('Small Edged', 30)
+
+      expect(game_state.determine_aiming_skill).to eq('Small Edged')
+    end
+
+    it 'sends no second wield and no second message when the same skill comes round again' do
+      game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
+      setup = setup_process
+      game_state.update_weapon_info('Large Blunt')
+      setup.send(:check_weapon, game_state)
+      game_state.update_weapon_info('Small Edged')
+      setup.send(:check_weapon, game_state)
+      game_state.update_weapon_info('Large Blunt') # a fixed dance_skill puts it back
+
+      dropped = setup.send(:check_weapon, game_state)
+
+      expect(dropped).to be false
+      expect(equipment_manager).to have_received(:wield_weapon?).with('morning star', 'Large Blunt').once
+      expect(DRC).to have_received(:message).with(morning_star_dropped).once
+    end
+
+    it 'neither drops a summoned weapon skill nor ends the tick for it' do
+      allow(DRStats).to receive(:moon_mage?).and_return(false)
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Large Blunt' => 'hammer' },
+                                                 summoned_weapons: [{ 'name' => 'Large Blunt' }]))
+      allow(game_state).to receive(:prepare_summoned_weapon)
+      game_state.update_weapon_info('Large Blunt')
+
+      dropped = setup_process.send(:check_weapon, game_state)
+
+      expect(dropped).to be false
+      expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Large Blunt'])
+    end
+
+    it 'drops a Damaris weapon skill whose weapon cannot be got' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+      game_state = real_game_state(hunt_settings(damaris_weapon_sets: { 'morning star' => ['steel morning star', 'steel scimitar'] },
+                                                 weapon_training: { 'Small Edged' => 'sword', 'Large Edged' => 'steel scimitar' }))
+      game_state.update_weapon_info('Large Edged')
+
+      setup_process.send(:check_weapon, game_state)
+
+      expect(game_state.weapon_training.keys).to eq(['Small Edged'])
+    end
+
+    it 'drops Brawling when its blowgun cannot be wielded' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Brawling' => 'blowgun' }))
+      game_state.update_weapon_info('Brawling')
+
+      setup_process.send(:check_weapon, game_state)
+
+      expect(game_state.weapon_training.keys).to eq(['Small Edged'])
+      expect(DRC).to have_received(:message)
+        .with('*** combat-trainer: Could not wield blowgun for Brawling. Not training Brawling for the rest of this hunt.')
+    end
+
+    context 'with a skill that holds no weapon' do
+      {
+        'Brawling with empty hands'                   => ['Brawling', ''],
+        'Brawling with a weapon named but no blowgun' => ['Brawling', 'brass knuckles'],
+        'Tactics'                                     => ['Tactics', ''],
+        'Tactics with a weapon named'                 => ['Tactics', 'sword'],
+        'a weapon skill with no weapon (nil)'         => ['Small Blunt', nil],
+        'a weapon skill with no weapon (empty)'       => ['Small Blunt', '']
+      }.each do |what, (skill, weapon)|
+        it "keeps #{what} in the rotation and says nothing" do
+          # EquipmentManager#wield_weapon? answers nil for a nil or empty name.
+          allow(equipment_manager).to receive(:wield_weapon?).and_return(nil)
+          game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', skill => weapon }))
+          game_state.update_weapon_info(skill)
+
+          dropped = setup_process.send(:check_weapon, game_state)
+
+          expect(dropped).to be false
+          expect(game_state.weapon_training.keys).to eq(['Small Edged', skill])
+          expect(DRC).not_to have_received(:message)
+        end
+      end
+
+      it 'keeps Targeted Magic when its focus cannot be wielded (a focus is not needed to cast)' do
+        allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+        allow(DRCI).to receive(:get_item?).and_return(false)
+        game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Targeted Magic' => 'crystal' }))
+        game_state.update_weapon_info('Targeted Magic')
+
+        dropped = setup_process.send(:check_weapon, game_state)
+
+        expect(dropped).to be false
+        expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Targeted Magic'])
+      end
+    end
+
+    context 'when every weapon skill has been dropped' do
+      it 'says so once and trains what is left' do
+        game_state = capped_barbarian({ 'Large Blunt' => 'morning star', 'Brawling' => '', 'Tactics' => '' })
+        game_state.update_weapon_info('Large Blunt')
+        setup = setup_process
+
+        setup.send(:check_weapon, game_state)
+        3.times do
+          setup.send(:determine_next_to_train, game_state, game_state.weapon_training, false)
+          setup.send(:check_weapon, game_state)
+        end
+
+        expect(DRC).to have_received(:message)
+          .with('*** combat-trainer: No weapon in weapon_training could be wielded. Training only Brawling, Tactics.').once
+        expect(['Brawling', 'Tactics']).to include(game_state.weapon_skill)
+        expect(equipment_manager).to have_received(:wield_weapon?).once
+      end
+
+      it 'says so once, stops attacking (no weapon skill left) and does not spin when nothing is left' do
+        game_state = capped_barbarian({ 'Large Blunt' => 'morning star' })
+        game_state.update_weapon_info('Large Blunt')
+        setup = setup_process
+
+        setup.send(:check_weapon, game_state)
+        3.times do
+          setup.send(:determine_next_to_train, game_state, game_state.weapon_training, false)
+          setup.send(:check_weapon, game_state)
+        end
+
+        expect(game_state.weapon_skill).to be_nil
+        expect(game_state.weapon_training).to be_empty
+        expect(equipment_manager).to have_received(:wield_weapon?).once
+        expect(DRC).to have_received(:message).with(morning_star_dropped).once
+        expect(DRC).to have_received(:message)
+          .with('*** combat-trainer: No weapon in weapon_training could be wielded. Attacks are disabled. ' \
+                'Only defensive dance actions (bob/weave/circle) will be used.').once
+        expect(DRC).not_to have_received(:message).with('*** combat-trainer: No weapons configured in weapon_training.')
+      end
+
+      it 'does not say so while a weapon skill is left' do
+        game_state = capped_barbarian({ 'Large Blunt' => 'morning star', 'Small Edged' => 'sword', 'Brawling' => '' })
+        game_state.update_weapon_info('Large Blunt')
+
+        setup_process.send(:check_weapon, game_state)
+
+        expect(DRC).not_to have_received(:message).with(/No weapon in weapon_training could be wielded/)
+      end
+    end
+
+    describe '#execute' do
+      # One SetupProcess tick in a room with two goblins (not dancing, not
+      # retreating), stance left alone and no armor to swap.
+      def tick_process
+        setup = setup_process
+        { stance_override: nil, override_done: true, cycle_regalia: nil, cycle_armors: {},
+          armor_hysteresis: false, cycle_armors_time: 0, last_cycle_time: Time.now }
+          .each { |k, v| setup.instance_variable_set(:"@#{k}", v) }
+        allow(setup).to receive(:waitrt?)
+        allow(DRRoom).to receive(:unignored_npcs).and_return(['goblin', 'goblin'])
+        setup
+      end
+
+      [true, false].each do |parrying|
+        it "ends the tick after dropping a skill, so nothing attacks on it empty-handed (parrying: #{parrying})" do
+          game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
+          game_state.update_weapon_info('Large Blunt')
+          game_state.parrying = parrying
+          setup = tick_process
+          allow(setup).to receive(:determine_next_to_train)
+
+          expect(setup.execute(game_state)).to be true
+          expect(game_state.weapon_training.keys).to eq(['Small Edged'])
+        end
+
+        it "lets the tick go on when the weapon is wielded (parrying: #{parrying})" do
+          game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
+          game_state.update_weapon_info('Small Edged')
+          game_state.parrying = parrying
+          setup = tick_process
+          allow(setup).to receive(:determine_next_to_train)
+
+          expect(setup.execute(game_state)).to be false
+        end
       end
     end
   end
@@ -13059,7 +13347,10 @@ RSpec.describe 'CombatTrainer after a SafetyProcess stop' do
       setup.instance_variable_set(:@cycle_regalia, false)
       allow(setup).to receive(:waitrt?)
       %i[determine_next_to_train check_weapon check_stance check_armor_swap].each do |step|
-        allow(setup).to receive(step) { calls << step }
+        allow(setup).to receive(step) do
+          calls << step
+          false # what check_weapon answers when it dropped no skill
+        end
       end
       [setup, calls]
     end
