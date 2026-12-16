@@ -1256,12 +1256,27 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       expect(game_state.currently_whirlwinding).to be false
     end
 
-    it 'drops Large Blunt on the next weapon check when the morning star cannot be wielded again' do
+    it 'keeps Large Blunt and ends the tick when the re-wield fails once' do
       allow(equipment_manager).to receive(:wield_weapon?).and_return(true, false)
       setup = setup_process
       game_state = whirlwinding_barbarian(setup)
       game_replies(fist)
       attack_process.send(:attack_melee, nil, game_state)
+
+      tick_ended = setup.send(:check_weapon, game_state)
+
+      expect(tick_ended).to be true
+      expect(game_state.weapon_training.keys).to eq(['Large Blunt', 'Small Blunt'])
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'drops Large Blunt when the morning star cannot be wielded again on the check after that' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true, false)
+      setup = setup_process
+      game_state = whirlwinding_barbarian(setup)
+      game_replies(fist)
+      attack_process.send(:attack_melee, nil, game_state)
+      setup.send(:check_weapon, game_state)
 
       dropped = setup.send(:check_weapon, game_state)
 
@@ -1284,8 +1299,20 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       expect(game_state.weapon_skill).to eq('Large Blunt')
     end
 
-    it 'tries the re-wield once, not on every later weapon check' do
+    it 'tries the re-wield twice after a failure, then drops the skill and tries no more' do
       allow(equipment_manager).to receive(:wield_weapon?).and_return(true, false)
+      setup = setup_process
+      game_state = whirlwinding_barbarian(setup)
+      game_replies(fist)
+      attack_process.send(:attack_melee, nil, game_state)
+
+      4.times { setup.send(:check_weapon, game_state) }
+
+      expect(equipment_manager).to have_received(:wield_weapon?).exactly(3).times # the first check's, then two re-wields
+    end
+
+    it 'tries the re-wield once, not on every later weapon check, when it works' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
       setup = setup_process
       game_state = whirlwinding_barbarian(setup)
       game_replies(fist)
@@ -1395,9 +1422,9 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
   # dr-scripts #8344: a skill whose weapon could not be wielded stayed in the
   # rotation, so combat-trainer fought bare-handed on it for the whole hunt
-  # instead of moving to a skill whose weapon the character has. It is now
-  # dropped for the rest of the hunt, the way gain_check suppresses a skill that
-  # does not train.
+  # instead of moving to a skill whose weapon the character has. Once its weapon
+  # has failed to wield twice in a row it is now dropped for the rest of the
+  # hunt, the way gain_check suppresses a skill that does not train.
   describe 'SetupProcess when the weapon for a weapon skill cannot be wielded' do
     let(:morning_star_dropped) do
       '*** combat-trainer: Could not wield morning star for Large Blunt. Not training Large Blunt for the rest of this hunt.'
@@ -1423,11 +1450,94 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       real_game_state(hunt_settings(weapon_training: weapons, **settings))
     end
 
+    # EquipmentManager#wield_weapon? also fails for a moment's reason: a hand
+    # too injured, a hand still full after a failed stow, a stun or web, a
+    # timeout. One such failure must not cost the skill for the whole hunt, so
+    # a skill is dropped only when its weapon fails to wield twice in a row.
+    context 'when a wield fails once (a hurt or full hand, a stun)' do
+      it 'keeps the skill, says nothing and ends the tick on the first failure' do
+        game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
+        game_state.update_weapon_info('Large Blunt')
+
+        tick_ended = setup_process.send(:check_weapon, game_state)
+
+        expect(tick_ended).to be true
+        expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Large Blunt'])
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'tries the wield again on the next check and drops the skill, with one message, when that fails too' do
+        game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
+        game_state.update_weapon_info('Large Blunt')
+        setup = setup_process
+        setup.send(:check_weapon, game_state)
+
+        dropped = setup.send(:check_weapon, game_state)
+        setup.send(:check_weapon, game_state)
+
+        expect(dropped).to be true
+        expect(game_state.weapon_training.keys).to eq(['Small Edged'])
+        expect(equipment_manager).to have_received(:wield_weapon?).with('morning star', 'Large Blunt').twice
+        expect(DRC).to have_received(:message).with(morning_star_dropped).once
+      end
+
+      it 'keeps the skill after a failure, a wield that works and another failure' do
+        game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
+        allow(equipment_manager).to receive(:wield_weapon?).and_return(false, true, false)
+        game_state.update_weapon_info('Large Blunt')
+        setup = setup_process
+        setup.send(:check_weapon, game_state) # fails
+        setup.send(:check_weapon, game_state) # works
+        game_state.weapon_out_of_hand!        # "With your fist?" on a later attack
+
+        tick_ended = setup.send(:check_weapon, game_state) # fails
+
+        expect(tick_ended).to be true
+        expect(equipment_manager).to have_received(:wield_weapon?).with('morning star', 'Large Blunt').exactly(3).times
+        expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Large Blunt'])
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'keeps both skills when two different skills each fail once' do
+        game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star', 'Small Blunt' => 'mace' })
+        attempts = Hash.new(0)
+        allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| (attempts[name] += 1) > 1 }
+        setup = setup_process
+        game_state.update_weapon_info('Large Blunt')
+        setup.send(:check_weapon, game_state)
+        game_state.update_weapon_info('Small Edged')
+
+        setup.send(:check_weapon, game_state)
+
+        expect(attempts).to eq('morning star' => 1, 'sword' => 1)
+        expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Large Blunt', 'Small Blunt'])
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'ends the tick and keeps the skill in SetupProcess#execute' do
+        game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
+        game_state.update_weapon_info('Large Blunt')
+        setup = setup_process
+        { stance_override: nil, override_done: true, cycle_regalia: nil, cycle_armors: {},
+          armor_hysteresis: false, cycle_armors_time: 0, last_cycle_time: Time.now }
+          .each { |k, v| setup.instance_variable_set(:"@#{k}", v) }
+        allow(setup).to receive(:waitrt?)
+        allow(setup).to receive(:determine_next_to_train)
+        allow(DRRoom).to receive(:unignored_npcs).and_return(['goblin', 'goblin'])
+
+        expect(setup.execute(game_state)).to be true
+        expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Large Blunt'])
+        expect(DRC).not_to have_received(:message)
+      end
+    end
+
     it 'drops the skill for the rest of the hunt with one bold message naming the skill and the weapon' do
       game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star', 'Small Blunt' => 'mace' })
       game_state.update_weapon_info('Large Blunt')
+      setup = setup_process
+      setup.send(:check_weapon, game_state) # the first failure keeps it
 
-      dropped = setup_process.send(:check_weapon, game_state)
+      dropped = setup.send(:check_weapon, game_state)
 
       expect(dropped).to be true
       expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Small Blunt'])
@@ -1439,9 +1549,11 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| name != 'morning star' }
       game_state = real_game_state(settings)
       game_state.update_weapon_info('Large Blunt')
+      setup = setup_process
 
-      setup_process.send(:check_weapon, game_state)
+      2.times { setup.send(:check_weapon, game_state) }
 
+      expect(game_state.weapon_training.keys).to eq(['Small Edged'])
       expect(settings.weapon_training.keys).to eq(['Small Edged', 'Large Blunt'])
     end
 
@@ -1449,7 +1561,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
       game_state.update_weapon_info('Large Blunt')
       setup = setup_process
-      setup.send(:check_weapon, game_state)
+      2.times { setup.send(:check_weapon, game_state) }
 
       setup.send(:determine_next_to_train, game_state, game_state.weapon_training, false)
       dropped = setup.send(:check_weapon, game_state)
@@ -1463,7 +1575,8 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       game_state = capped_barbarian({ 'Crossbow' => 'latchbow', 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' },
                                     aiming_trainables: ['Small Edged', 'Large Blunt'], using_light_crossbow: true)
       game_state.update_weapon_info('Large Blunt')
-      setup_process.send(:check_weapon, game_state)
+      setup = setup_process
+      2.times { setup.send(:check_weapon, game_state) }
       game_state.update_weapon_info('Crossbow')
       Harness::DRSkill._set_xp('Large Blunt', 0)
       Harness::DRSkill._set_xp('Small Edged', 30)
@@ -1475,7 +1588,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
       setup = setup_process
       game_state.update_weapon_info('Large Blunt')
-      setup.send(:check_weapon, game_state)
+      2.times { setup.send(:check_weapon, game_state) }
       game_state.update_weapon_info('Small Edged')
       setup.send(:check_weapon, game_state)
       game_state.update_weapon_info('Large Blunt') # a fixed dance_skill puts it back
@@ -1483,7 +1596,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       dropped = setup.send(:check_weapon, game_state)
 
       expect(dropped).to be false
-      expect(equipment_manager).to have_received(:wield_weapon?).with('morning star', 'Large Blunt').once
+      expect(equipment_manager).to have_received(:wield_weapon?).with('morning star', 'Large Blunt').twice
       expect(DRC).to have_received(:message).with(morning_star_dropped).once
     end
 
@@ -1507,8 +1620,9 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       game_state = real_game_state(hunt_settings(damaris_weapon_sets: { 'morning star' => ['steel morning star', 'steel scimitar'] },
                                                  weapon_training: { 'Small Edged' => 'sword', 'Large Edged' => 'steel scimitar' }))
       game_state.update_weapon_info('Large Edged')
+      setup = setup_process
 
-      setup_process.send(:check_weapon, game_state)
+      2.times { setup.send(:check_weapon, game_state) }
 
       expect(game_state.weapon_training.keys).to eq(['Small Edged'])
     end
@@ -1517,8 +1631,9 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
       game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Brawling' => 'blowgun' }))
       game_state.update_weapon_info('Brawling')
+      setup = setup_process
 
-      setup_process.send(:check_weapon, game_state)
+      2.times { setup.send(:check_weapon, game_state) }
 
       expect(game_state.weapon_training.keys).to eq(['Small Edged'])
       expect(DRC).to have_received(:message)
@@ -1567,7 +1682,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
         game_state.update_weapon_info('Large Blunt')
         setup = setup_process
 
-        setup.send(:check_weapon, game_state)
+        2.times { setup.send(:check_weapon, game_state) }
         3.times do
           setup.send(:determine_next_to_train, game_state, game_state.weapon_training, false)
           setup.send(:check_weapon, game_state)
@@ -1576,7 +1691,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
         expect(DRC).to have_received(:message)
           .with('*** combat-trainer: No weapon in weapon_training could be wielded. Training only Brawling, Tactics.').once
         expect(['Brawling', 'Tactics']).to include(game_state.weapon_skill)
-        expect(equipment_manager).to have_received(:wield_weapon?).once
+        expect(equipment_manager).to have_received(:wield_weapon?).twice
       end
 
       it 'says so once, stops attacking (no weapon skill left) and does not spin when nothing is left' do
@@ -1584,7 +1699,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
         game_state.update_weapon_info('Large Blunt')
         setup = setup_process
 
-        setup.send(:check_weapon, game_state)
+        2.times { setup.send(:check_weapon, game_state) }
         3.times do
           setup.send(:determine_next_to_train, game_state, game_state.weapon_training, false)
           setup.send(:check_weapon, game_state)
@@ -1592,7 +1707,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
         expect(game_state.weapon_skill).to be_nil
         expect(game_state.weapon_training).to be_empty
-        expect(equipment_manager).to have_received(:wield_weapon?).once
+        expect(equipment_manager).to have_received(:wield_weapon?).twice
         expect(DRC).to have_received(:message).with(morning_star_dropped).once
         expect(DRC).to have_received(:message)
           .with('*** combat-trainer: No weapon in weapon_training could be wielded. Attacks are disabled. ' \
@@ -1603,9 +1718,11 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       it 'does not say so while a weapon skill is left' do
         game_state = capped_barbarian({ 'Large Blunt' => 'morning star', 'Small Edged' => 'sword', 'Brawling' => '' })
         game_state.update_weapon_info('Large Blunt')
+        setup = setup_process
 
-        setup_process.send(:check_weapon, game_state)
+        2.times { setup.send(:check_weapon, game_state) }
 
+        expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Brawling'])
         expect(DRC).not_to have_received(:message).with(/No weapon in weapon_training could be wielded/)
       end
     end
@@ -1624,13 +1741,15 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       end
 
       [true, false].each do |parrying|
-        it "ends the tick after dropping a skill, so nothing attacks on it empty-handed (parrying: #{parrying})" do
+        it "ends the tick on each failed wield, so nothing attacks empty-handed, and drops the skill on the second (parrying: #{parrying})" do
           game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
           game_state.update_weapon_info('Large Blunt')
           game_state.parrying = parrying
           setup = tick_process
           allow(setup).to receive(:determine_next_to_train)
 
+          expect(setup.execute(game_state)).to be true
+          expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Large Blunt'])
           expect(setup.execute(game_state)).to be true
           expect(game_state.weapon_training.keys).to eq(['Small Edged'])
         end
@@ -1673,12 +1792,12 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
           sent = []
           allow(DRC).to receive(:bput) { |command, *_patterns| (sent << command) && 'Roundtime' }
 
-          first_tick = setup.execute(game_state)
+          first_ticks = Array.new(2) { setup.execute(game_state) } # the bow fails twice
           setup.execute(game_state)
           attack.execute(game_state)
 
           expect(sent).not_to include('load my ')
-          expect(first_tick).to be true
+          expect(first_ticks).to eq([true, true])
           expect(DRC).to have_received(:message)
             .with('*** combat-trainer: Could not wield longbow for Bow. Not training Bow for the rest of this hunt.')
           expect(game_state.weapon_skill).to eq('Small Edged')
