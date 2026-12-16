@@ -4123,6 +4123,9 @@ class AbilityProcess
   # tired" reply no other horn is tried; horns are tried again, in order,
   # {WARHORN_LUNGS_RETRY} seconds later. Both times are saved in
   # +UserVars.warhorn+ (see {lungs_tired?}), so a restart honours them.
+  # Only the sound line rests the lungs: an exhale that got no reply (the
+  # bput timed out) may not have sounded, so it starts that horn's own
+  # +warhorn_cooldown+ but leaves the other horns free.
   # @param game_state [GameState] current combat game state
   # @return [Boolean] true if a warhorn was successfully used
   def use_warhorn?(game_state)
@@ -4174,7 +4177,7 @@ class AbilityProcess
 
         waitrt?
         @item_cooldowns[id] = Time.now
-        rest_lungs_after_sound
+        rest_lungs_after_sound if /You sound a series of bursts from the/ =~ activation
         stow_warhorn_item(item)
         game_state.wield_whirlwind_offhand
         return true

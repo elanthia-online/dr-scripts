@@ -5065,6 +5065,45 @@ RSpec.describe AbilityProcess do
       expect(DRC).not_to have_received(:bput).with('get #40772504', anything, anything, anything, anything, anything, anything)
     end
 
+    # A bput that sees none of its matches returns '' after its timeout. The
+    # exhale may not have happened, so it must not lock every horn for
+    # warhorn_cooldown seconds.
+    it 'takes out the other horn 601 s after an exhale that got no reply' do
+      exhaled_at = Time.now
+      allow(Time).to receive(:now).and_return(exhaled_at)
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {}, warhorn_cooldown: 1200)
+      allow(instance).to receive(:waitrt?)
+      stub_horn('40772505', '')
+      stub_horn('40772504', sound_reply)
+      instance.send(:use_warhorn?, game_state)
+
+      allow(Time).to receive(:now).and_return(exhaled_at + 601)
+
+      expect(instance.send(:use_warhorn?, game_state)).to be true
+      expect(DRC).to have_received(:bput).with('get #40772504', anything, anything, anything, anything, anything, anything)
+      expect(DRC).to have_received(:bput).with('exhale #40772504 lure', anything, anything, anything, anything)
+    end
+
+    it 'saves no lungs rest after an exhale that got no reply' do
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {}, warhorn_cooldown: 1200)
+      allow(instance).to receive(:waitrt?)
+      stub_horn('40772505', '')
+
+      instance.send(:use_warhorn?, game_state)
+
+      expect(UserVars.warhorn['lungs_tired_until']).to be_nil
+    end
+
+    it 'still rests the lungs for warhorn_cooldown seconds when the horn sounds' do
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {}, warhorn_cooldown: 1200)
+      allow(instance).to receive(:waitrt?)
+      stub_horn('40772505', sound_reply)
+
+      instance.send(:use_warhorn?, game_state)
+
+      expect(UserVars.warhorn['lungs_tired_until']).to be_within(2).of(Time.now + 1200)
+    end
+
     it 'uses a horn again once warhorn_cooldown has passed since the sound' do
       sounded_at = Time.now
       allow(Time).to receive(:now).and_return(sounded_at)
