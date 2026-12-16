@@ -1423,8 +1423,9 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
   # dr-scripts #8344: a skill whose weapon could not be wielded stayed in the
   # rotation, so combat-trainer fought bare-handed on it for the whole hunt
   # instead of moving to a skill whose weapon the character has. Once its weapon
-  # has failed to wield twice in a row it is now dropped for the rest of the
-  # hunt, the way gain_check suppresses a skill that does not train.
+  # has failed to wield twice, on consecutive attempts while training that
+  # skill, it is now dropped for the rest of the hunt, the way gain_check
+  # suppresses a skill that does not train.
   describe 'SetupProcess when the weapon for a weapon skill cannot be wielded' do
     let(:morning_star_dropped) do
       '*** combat-trainer: Could not wield morning star for Large Blunt. Not training Large Blunt for the rest of this hunt.'
@@ -1453,7 +1454,8 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
     # EquipmentManager#wield_weapon? also fails for a moment's reason: a hand
     # too injured, a hand still full after a failed stow, a stun or web, a
     # timeout. One such failure must not cost the skill for the whole hunt, so
-    # a skill is dropped only when its weapon fails to wield twice in a row.
+    # a skill is dropped only when its weapon fails to wield twice on
+    # consecutive attempts while training it.
     context 'when a wield fails once (a hurt or full hand, a stun)' do
       it 'keeps the skill, says nothing and ends the tick on the first failure' do
         game_state = capped_barbarian({ 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' })
@@ -1528,6 +1530,126 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
         expect(setup.execute(game_state)).to be true
         expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Large Blunt'])
         expect(DRC).not_to have_received(:message)
+      end
+    end
+
+    # Failed wields count only on consecutive attempts while training that
+    # skill: moving to another skill after the weapon was in hand starts the
+    # count again, so two moment's failures an hour apart do not drop it. A
+    # skill whose weapon has not been in hand since training moved to it keeps
+    # its count, so a weapon that is not carried is still dropped however the
+    # skills alternate.
+    context 'when training moves to another skill between failed wields' do
+      # One SetupProcess tick in a room with two goblins (not dancing, not
+      # retreating), stance left alone and no armor to swap.
+      def goblin_tick_process
+        setup = setup_process
+        { stance_override: nil, override_done: true, cycle_regalia: nil, cycle_armors: {},
+          armor_hysteresis: false, cycle_armors_time: 0, last_cycle_time: Time.now }
+          .each { |k, v| setup.instance_variable_set(:"@#{k}", v) }
+        allow(setup).to receive(:waitrt?)
+        allow(DRRoom).to receive(:unignored_npcs).and_return(['goblin', 'goblin'])
+        setup
+      end
+
+      it 'keeps Small Edged after a failed re-wield, a turn on Large Blunt and one more failure' do
+        sword_answers = [true, false, false] # wields; fails after a fist reply; fails on the way back
+        allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| name == 'mace' || sword_answers.shift }
+        game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Large Blunt' => 'mace' }))
+        setup = setup_process
+        game_state.update_weapon_info('Small Edged')
+        setup.send(:check_weapon, game_state) # the sword is wielded
+        game_state.weapon_out_of_hand!        # "With your fist?" on a later attack
+        setup.send(:check_weapon, game_state) # the sword fails once
+        game_state.update_weapon_info('Large Blunt')
+        setup.send(:check_weapon, game_state) # the mace is wielded
+        game_state.update_weapon_info('Small Edged')
+
+        tick_ended = setup.send(:check_weapon, game_state) # the sword fails once more
+
+        expect(tick_ended).to be true
+        expect(equipment_manager).to have_received(:wield_weapon?).with('sword', 'Small Edged').exactly(3).times
+        expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Large Blunt'])
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'drops a sword that is not carried when it fails, the retry on the next tick fails too, with one message' do
+        allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| name == 'mace' }
+        Harness::DRSkill._set_xp('Small Edged', 0)
+        Harness::DRSkill._set_xp('Large Blunt', 10)
+        game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Large Blunt' => 'mace' }))
+        setup = goblin_tick_process
+
+        ticks = Array.new(3) { setup.execute(game_state) } # picks Small Edged, retries it, moves on
+
+        expect(ticks).to eq([true, true, false])
+        expect(game_state.weapon_training.keys).to eq(['Large Blunt'])
+        expect(game_state.weapon_skill).to eq('Large Blunt')
+        expect(equipment_manager).to have_received(:wield_weapon?).with('sword', 'Small Edged').twice
+        expect(DRC).to have_received(:message)
+          .with('*** combat-trainer: Could not wield sword for Small Edged. Not training Small Edged for the rest of this hunt.').once
+      end
+
+      # A capped Small Edged (34/34) in a two-skill rotation is picked each time
+      # Large Blunt is done and is done again on the very next tick, so training
+      # moves off it before the retry of its failed wield. Clearing its count
+      # there would cost one empty-handed tick per Large Blunt turn all hunt.
+      it 'drops a capped skill whose weapon is not carried though training moves off it before every retry' do
+        allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| name == 'mace' }
+        Harness::DRSkill._set_xp('Small Edged', 34)
+        Harness::DRSkill._set_xp('Large Blunt', 0)
+        game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Large Blunt' => 'mace' }))
+        setup = goblin_tick_process
+        setup.execute(game_state) # picks Large Blunt and wields the mace
+        game_state.action_taken(10) # Large Blunt is done (combat_trainer_action_count 10)
+        setup.execute(game_state) # picks Small Edged: the sword fails once
+        setup.execute(game_state) # Small Edged (34) is done: back to Large Blunt
+        game_state.action_taken(10)
+
+        tick_ended = setup.execute(game_state) # picks Small Edged: the sword fails again
+
+        expect(tick_ended).to be true
+        expect(game_state.weapon_training.keys).to eq(['Large Blunt'])
+        expect(equipment_manager).to have_received(:wield_weapon?).with('sword', 'Small Edged').twice
+        expect(DRC).to have_received(:message)
+          .with('*** combat-trainer: Could not wield sword for Small Edged. Not training Small Edged for the rest of this hunt.').once
+      end
+
+      it 'keeps the failed wields of a dropped skill when training moves on, so a dance on it does not put it back' do
+        scimitar_answers = [true, false, false] # wields; then fails twice after a fist reply
+        allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| name == 'mace' || scimitar_answers.shift }
+        game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'scimitar', 'Large Blunt' => 'mace' },
+                                                   dance_skill: 'Small Edged', dynamic_dance_skill: false))
+        setup = setup_process
+        game_state.update_weapon_info('Small Edged')
+        setup.send(:check_weapon, game_state) # the scimitar is wielded
+        game_state.weapon_out_of_hand!        # "With your fist?" on a later attack
+        2.times { setup.send(:check_weapon, game_state) } # fails twice: Small Edged is dropped
+        game_state.update_weapon_info('Large Blunt')
+        setup.send(:check_weapon, game_state)
+        game_state.instance_variable_set(:@dance_skill, 'Small Edged') # a dance pick made before the drop
+
+        game_state.dance
+
+        expect(game_state.dropped_as_unwieldable?('Small Edged')).to be true
+        expect(game_state.weapon_skill).to be_nil
+      end
+
+      it 'still puts back a dance_skill that gain_check suppressed after one failed wield' do
+        allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| name == 'mace' }
+        game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'scimitar', 'Large Blunt' => 'mace' },
+                                                   dance_skill: 'Small Edged', dynamic_dance_skill: false))
+        setup = setup_process
+        game_state.update_weapon_info('Small Edged')
+        setup.send(:check_weapon, game_state) # the scimitar fails once
+        game_state.send(:suppress_weapon_skill, 'Small Edged')
+        game_state.update_weapon_info('Large Blunt')
+        setup.send(:check_weapon, game_state)
+
+        game_state.dance
+
+        expect(game_state.dropped_as_unwieldable?('Small Edged')).to be false
+        expect(game_state.weapon_skill).to eq('Small Edged')
       end
     end
 

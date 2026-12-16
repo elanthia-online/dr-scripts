@@ -578,8 +578,10 @@ class SetupProcess
   # tried once per "With your fist?" reply, not on every pass. When the wield
   # fails for a skill that needs its weapon in hand, #drop_unwieldable_skill
   # counts the failure: the first marks the weapon out of hand again so the next
-  # check retries it, and the second in a row drops the skill for the rest of
-  # the hunt. A wield that works clears the count for its skill.
+  # check retries it, and the second on consecutive attempts while training that
+  # skill drops it for the rest of the hunt. A wield that works clears the count
+  # for its skill (GameState#clear_failed_wields), and so does moving to another
+  # skill after that (GameState#update_weapon_info).
   #
   # @param game_state [GameState] the hunt's state; its weapon skill is the one
   #   whose weapon to get out
@@ -619,10 +621,12 @@ class SetupProcess
   end
 
   # Counts a failed wield of the weapon for the weapon skill being trained
-  # (GameState#drop_unwieldable_skill). The first failure in a row keeps the
-  # skill and marks its weapon out of hand (GameState#weapon_out_of_hand!), so
-  # the next #check_weapon tries the wield again: a hurt or full hand or a stun
-  # passes. The second drops the skill for the rest of the hunt, so the next
+  # (GameState#drop_unwieldable_skill). The first failure keeps the skill and
+  # marks its weapon out of hand (GameState#weapon_out_of_hand!), so the next
+  # #check_weapon tries the wield again: a hurt or full hand or a stun passes.
+  # The second on consecutive attempts while training that skill drops it for
+  # the rest of the hunt (a successful wield, or moving to another skill after
+  # one, starts the count again; see GameState#update_weapon_info), so the next
   # tick picks a skill whose weapon the character has. When that leaves no skill
   # that needs a weapon, it says so once and combat-trainer carries on with what
   # is left (Brawling, Tactics, ...). When nothing at all is left, the weapon
@@ -7046,10 +7050,12 @@ class GameState
   # question mark: "With your fist?  That might hurt." Anchored, so another player
   # saying it does not match. AttackProcess's melee attack matches it too.
   EMPTY_HANDED_REPLY = /^With your fist\?\s+That might hurt/
-  # How many times in a row the weapon for a weapon skill may fail to wield before
-  # #drop_unwieldable_skill drops the skill for the rest of the hunt. A weapon that is
-  # not carried fails every time; a hand too injured, a hand still full after a failed
-  # stow, a stun or a timeout usually passes by the next try.
+  # How many times the weapon for a weapon skill may fail to wield, on consecutive
+  # attempts while training that skill, before #drop_unwieldable_skill drops the skill
+  # for the rest of the hunt; a successful wield, or moving to another skill after one,
+  # starts the count again (#update_weapon_info). A weapon that is not carried fails
+  # every time; a hand too injured, a hand still full after a failed stow, a stun or a
+  # timeout usually passes by the next try.
   WIELD_FAILURES_TO_DROP = 2
   # The game line that opens an improved-whirlwind window.
   WHIRLWIND_OPENS = '^Your inner fire roils with a rising desire to unleash a whirlwind attack!'
@@ -7213,8 +7219,12 @@ class GameState
     @offhand_last_exp = -1
     @last_offhand_skill = String.new
     @offhand_blacklist = Array.new
-    # skill => failed wields in a row of its weapon (#drop_unwieldable_skill)
+    # skill => failed wields of its weapon on consecutive attempts while training
+    # that skill (#drop_unwieldable_skill, #update_weapon_info)
     @failed_wields = Hash.new(0)
+    # whether the weapon skill's weapon has been wielded since training moved to
+    # it (#clear_failed_wields, #update_weapon_info)
+    @wielded_since_switch = false
 
     @offhand_no_gain_list = Hash.new(0)
     @aiming_trainables.each { |skill_name| @offhand_no_gain_list[skill_name] = 0 }
@@ -7535,7 +7545,7 @@ class GameState
   # might hurt." (EMPTY_HANDED_REPLY): the training weapon is not in hand, so the next
   # SetupProcess#check_weapon gets it out again even though the weapon skill has not
   # changed. SetupProcess#drop_unwieldable_skill sets it too after the first failed
-  # wield in a row, so the wield is tried once more before the skill is dropped.
+  # wield, so the wield is tried once more before the skill is dropped.
   #
   # @return [true]
   def weapon_out_of_hand!
@@ -7576,9 +7586,11 @@ class GameState
   end
 
   # Counts a failed wield of the weapon for +skill+ and, once its weapon has
-  # failed WIELD_FAILURES_TO_DROP times in a row (#clear_failed_wields resets
-  # the count on a wield that works), takes +skill+ out of the training
-  # rotation for the rest of the hunt (#8344), the way gain_check suppresses a
+  # failed WIELD_FAILURES_TO_DROP times on consecutive attempts while training
+  # +skill+ (a wield that works, #clear_failed_wields, or moving to another
+  # skill after one, #update_weapon_info, starts the count again), takes
+  # +skill+ out of the training rotation for the rest of the hunt (#8344),
+  # the way gain_check suppresses a
   # skill that does not train: it leaves weapon_training (a copy, so the
   # settings are untouched) and the offhand pickers skip it. One failure is not
   # enough because EquipmentManager#wield_weapon? also fails for a moment's
@@ -7593,7 +7605,7 @@ class GameState
   #
   # @param skill [String, nil] the weapon skill whose wield failed
   # @return [Boolean] true when +skill+ was dropped; false when it was kept
-  #   (fewer than WIELD_FAILURES_TO_DROP failures in a row), holds no weapon or
+  #   (fewer than WIELD_FAILURES_TO_DROP failures counted), holds no weapon or
   #   is no longer in weapon_training
   # @note Prints a DRC.message.
   def drop_unwieldable_skill(skill)
@@ -7609,8 +7621,10 @@ class GameState
   end
 
   # Whether +skill+ left weapon_training because its weapon failed to wield
-  # WIELD_FAILURES_TO_DROP times in a row (#drop_unwieldable_skill), as opposed
-  # to gain_check's suppression (#skill_done?) or never being in it.
+  # WIELD_FAILURES_TO_DROP times (#drop_unwieldable_skill), as opposed to
+  # gain_check's suppression (#skill_done?) or never being in it. Relies on
+  # #update_weapon_info never forgetting the failed wields of a skill that has
+  # left weapon_training.
   #
   # @param skill [String, nil] a weapon skill
   # @return [Boolean] true when +skill+ was dropped as unwieldable this hunt
@@ -7619,15 +7633,40 @@ class GameState
   end
 
   # Forgets the failed wields counted for +skill+ (#drop_unwieldable_skill)
-  # after its weapon was wielded, so only failures in a row drop it.
+  # after its weapon was wielded, and notes that the weapon skill's weapon has
+  # been in hand since training moved to it, so moving to another skill later
+  # starts its count again too (#update_weapon_info).
   #
-  # @param skill [String, nil] the weapon skill whose weapon was wielded
+  # @param skill [String, nil] the weapon skill being trained, whose weapon
+  #   was wielded
   # @return [void]
   def clear_failed_wields(skill)
     @failed_wields.delete(skill)
+    @wielded_since_switch = true
   end
 
+  # Makes +weapon_skill+ the skill being trained, keeping the one before as
+  # #last_weapon_skill. Moving to a different skill forgets the failed wields
+  # counted for the one left (#drop_unwieldable_skill), so only failures on
+  # consecutive attempts while training a skill drop it, but only when both
+  # hold:
+  # - its weapon was wielded since training moved to it (#clear_failed_wields).
+  #   A skill whose weapon has not been in hand since keeps its count, so its
+  #   next attempt is the retry: a weapon that is not carried is still dropped
+  #   when training moves off before the retry (an empty room dancing on
+  #   another skill, a retreat, a capped skill that is done on the next tick).
+  # - it is still in weapon_training. A dropped skill keeps its count, which
+  #   #dropped_as_unwieldable? and #dance rely on to keep it out.
+  # Giving the skill being trained again changes nothing.
+  #
+  # @param weapon_skill [String, nil] the weapon skill to train next; nil for
+  #   none (only dancing)
+  # @return [String, nil] +weapon_skill+
   def update_weapon_info(weapon_skill)
+    if weapon_skill != @current_weapon_skill
+      @failed_wields.delete(@current_weapon_skill) if @wielded_since_switch && weapon_training.key?(@current_weapon_skill)
+      @wielded_since_switch = false
+    end
     @last_weapon_skill = @current_weapon_skill
     @current_weapon_skill = weapon_skill
   end
