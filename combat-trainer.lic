@@ -1437,8 +1437,10 @@ class LootProcess
 
   # Marks the corpse a server line shows another player arranging or skinning
   # (OTHERS_CORPSE_WORK) as in use from now, by the exist id in the line's
-  # corpse link (CORPSE_LINK_ID). A line without such a link marks nothing.
-  # Each line of a multi-line server string is read on its own.
+  # corpse link (CORPSE_LINK_ID). The legacy stream (lich-5 with
+  # --keep-fe-string) sends no links, so a line there names its corpse only by
+  # noun; with no id to go by, every dead creature in the roster is marked
+  # instead. Each line of a multi-line server string is read on its own.
   #
   # @api private
   # @param server_string [String] raw XML from the game, as a DownstreamHook
@@ -1451,9 +1453,26 @@ class LootProcess
 
     server_string.each_line do |line|
       next unless line.match?(OTHERS_CORPSE_WORK)
-      next unless (link = CORPSE_LINK_ID.match(line))
 
-      @corpses_in_use_lock.synchronize { @corpses_in_use[link[:id].to_i] = Time.now }
+      link = CORPSE_LINK_ID.match(line)
+      mark_corpses_in_use(link ? [link[:id].to_i] : dead_corpses_in_room.map { |c| c.id.to_i })
+    end
+  end
+
+  # Marks corpses as in use from now, and drops marks that have already run
+  # out (CORPSE_IN_USE_SECONDS). Dropping them here, and not only in
+  # {#dispose_body}, keeps the table bounded to the window even when
+  # loot_bodies is off and dispose_body never gets that far.
+  #
+  # @api private
+  # @param ids [Array<Integer>] exist ids of the corpses another player is
+  #   working; may be empty
+  # @return [void]
+  def mark_corpses_in_use(ids)
+    now = Time.now
+    @corpses_in_use_lock.synchronize do
+      drop_expired_corpse_marks(now)
+      ids.each { |id| @corpses_in_use[id] = now }
     end
   end
 
@@ -1475,9 +1494,17 @@ class LootProcess
   # @return [void]
   def forget_expired_corpse_use
     now = Time.now
-    @corpses_in_use_lock.synchronize do
-      @corpses_in_use.delete_if { |_id, seen| now - seen >= CORPSE_IN_USE_SECONDS }
-    end
+    @corpses_in_use_lock.synchronize { drop_expired_corpse_marks(now) }
+  end
+
+  # Deletes the in-use marks CORPSE_IN_USE_SECONDS or more older than now.
+  # The caller must hold @corpses_in_use_lock.
+  #
+  # @api private
+  # @param now [Time] the time to measure the marks against
+  # @return [void]
+  def drop_expired_corpse_marks(now)
+    @corpses_in_use.delete_if { |_id, seen| now - seen >= CORPSE_IN_USE_SECONDS }
   end
 
   # Whether a specific corpse (by its <crtrStatus> id) is still present in the
