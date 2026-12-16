@@ -77,6 +77,8 @@ $non_dance_skills ||= $ranged_skills + ['Brawling', 'Offhand Weapon']
 $tactics_actions ||= %w[bob weave circle]
 $weapon_buffs ||= ['Ignite', "Rutilor's Edge", 'Resonance']
 
+# CTGameLine first, as in the script: LootProcess's class body reads CTGameLine::LINE_START.
+load_lic_module('combat-trainer.lic', 'CTGameLine')
 load_lic_class('combat-trainer.lic', 'LootProcess')
 load_lic_class('combat-trainer.lic', 'GameState')
 load_lic_class('combat-trainer.lic', 'SetupProcess')
@@ -88,7 +90,6 @@ load_lic_class('combat-trainer.lic', 'SpellProcess')
 load_lic_class('combat-trainer.lic', 'PetProcess')
 load_lic_class('combat-trainer.lic', 'TrainerProcess')
 load_lic_class('combat-trainer.lic', 'CombatTrainer')
-load_lic_module('combat-trainer.lic', 'CTGameLine')
 load_lic_module('combat-trainer.lic', 'CTTargets')
 load_lic_module('combat-trainer.lic', 'CTChildScript')
 
@@ -1489,9 +1490,9 @@ RSpec.describe AttackProcess do
         'ct-attack-out-of-range'       => ["You aren't close enough to attack."]
       }.each do |flag, game_lines|
         describe flag do
-          it 'is set by the game line, bare, behind leading tags and behind the spell status' do
+          it 'is set by the game line, bare, behind leading tags and behind either shape of the spell status' do
             game_lines.each do |line|
-              ['', '<pushBold/>', '<spell>None</spell>'].each do |prefix|
+              ['', '<pushBold/>', '<spell>None</spell>', "<spell exist='spell'>Gauge Flow</spell>"].each do |prefix|
                 Flags.reset(flag)
                 deliver("#{prefix}#{line}")
                 expect(Flags[flag]).to be_truthy, "expected #{flag} to match #{prefix}#{line}"
@@ -1499,10 +1500,10 @@ RSpec.describe AttackProcess do
             end
           end
 
-          it 'is not set by the same text from another player, even behind the spell status' do
+          it 'is not set by the same text from another player, even behind either shape of the spell status' do
             game_lines.each do |line|
               player_shapes(line.sub(/\A<[^>]*>&lt; /, '')).each do |shape, spoof|
-                ['', '<spell>None</spell>'].each do |prefix|
+                ['', '<spell>None</spell>', "<spell exist='spell'>Gauge Flow</spell>"].each do |prefix|
                   Flags.reset(flag)
                   deliver("#{prefix}#{spoof}")
                   expect(Flags[flag]).to be_falsey, "#{shape} set #{flag}: #{prefix}#{spoof}"
@@ -1800,6 +1801,7 @@ RSpec.describe AbilityProcess do
         expect(roar_with_reply('You are not facing an enemy!')).to eq(['face next'])
         expect(roar_with_reply('<pushBold/>You are not facing an enemy!')).to eq(['face next'])
         expect(roar_with_reply('<spell>None</spell>You are not facing an enemy!')).to eq(['face next'])
+        expect(roar_with_reply("<spell exist='spell'>Gauge Flow</spell>You are not facing an enemy!")).to eq(['face next'])
       end
 
       it 'does not turn when another player says it' do
@@ -3964,6 +3966,10 @@ RSpec.describe SafetyProcess do
       expect(commands_after("<spell>None</spell>#{sentence}")).to eq(['duck leucro'])
     end
 
+    it 'still matches the game line when it arrives behind the spell status that names the spell' do
+      expect(commands_after("<spell exist='spell'>Gauge Flow</spell>#{sentence}")).to eq(['duck leucro'])
+    end
+
     it 'accepts every dodge verb the game uses' do
       %w[dip jump duck lean dive].each do |verb|
         line = "You believe you could #{verb} out of the way of the leucro, if you act quickly enough."
@@ -6054,8 +6060,8 @@ RSpec.describe SpellProcess do
       SpellProcess.new(OpenStruct.new(buff_spells: {}, offensive_spells: [], waggle_sets: { 'regalia' => {} }), double('EquipmentManager'))
     end
 
-    it 'is set by the game line, bare, behind leading tags and behind the spell status' do
-      ['', '<pushBold/>', '<spell>None</spell>'].each do |prefix|
+    it 'is set by the game line, bare, behind leading tags and behind either shape of the spell status' do
+      ['', '<pushBold/>', '<spell>None</spell>', "<spell exist='spell'>Gauge Flow</spell>"].each do |prefix|
         Flags.reset('need-tkt-ammo')
         deliver("#{prefix}There is nothing here that can be thrown.")
         expect(Flags['need-tkt-ammo']).to be_truthy
@@ -7187,15 +7193,20 @@ RSpec.describe 'Spell and ability flags match only the game line' do
   end
 
   # Asserts the flag fires on the game line (bare, behind leading tags, and behind
-  # the spell status element the game puts before some lines) and on none of the
-  # player shapes of the same text, even when that element comes first.
+  # the spell status element the game puts before some lines, in both its shapes:
+  # '<spell>None</spell>' and '<spell exist='spell'>Gauge Flow</spell>') and on
+  # none of the player shapes of the same text, even when that element comes first.
   def expect_game_line_only(key, game_line)
     expect(fires?(key, game_line)).to be(true), "#{key} missed the game line"
     expect(fires?(key, "<pushBold/>#{game_line}")).to be(true), "#{key} missed the game line behind a tag"
-    expect(fires?(key, "<spell>None</spell>#{game_line}")).to be(true), "#{key} missed the game line behind the spell status"
+    ['<spell>None</spell>', "<spell exist='spell'>Gauge Flow</spell>"].each do |status|
+      expect(fires?(key, "#{status}#{game_line}")).to be(true), "#{key} missed the game line behind #{status}"
+    end
     player_shapes(game_line).each do |shape, line|
       expect(fires?(key, line)).to be(false), "#{key} fired on #{shape}: #{line}"
-      expect(fires?(key, "<spell>None</spell>#{line}")).to be(false), "#{key} fired on #{shape} behind the spell status: #{line}"
+      ['<spell>None</spell>', "<spell exist='spell'>Gauge Flow</spell>"].each do |status|
+        expect(fires?(key, "#{status}#{line}")).to be(false), "#{key} fired on #{shape} behind #{status}: #{line}"
+      end
     end
   end
 
@@ -7308,6 +7319,15 @@ RSpec.describe 'Spell and ability flags match only the game line' do
         registered_spell_process
         expect_game_line_only(key, game_line)
       end
+    end
+
+    # The empath safety gate. While a spell is prepared the game sends the spell
+    # status element with an attribute and the spell's name, as in
+    # "<spell exist='spell'>Gauge Flow</spell>Since you're not feeding...".
+    it 'ct-shock-warning fires on the warning behind the spell status that names the prepared spell' do
+      registered_spell_process
+
+      expect(fires?('ct-shock-warning', "<spell exist='spell'>Heal</spell>You are distinctly aware that completion of this spell pattern may bring you shock.")).to be true
     end
 
     # The loss line as the game sends it: 195 of 195 logged loss lines start with
@@ -7750,10 +7770,16 @@ RSpec.describe LootProcess do
         expect(Flags[key]).to be_truthy
       end
 
-      it "leaves #{key} unset on ESP, say and whisper lines, even behind the spell status" do
+      it "sets #{key} on the game's line behind the spell status that names the spell" do
+        deliver("<spell exist='spell'>Gauge Flow</spell>#{game_line}")
+        expect(Flags[key]).to be_truthy
+      end
+
+      it "leaves #{key} unset on ESP, say and whisper lines, even behind either shape of the spell status" do
         player_shapes(spoken).each do |line|
           deliver(line)
           deliver("<spell>None</spell>#{line}")
+          deliver("<spell exist='spell'>Gauge Flow</spell>#{line}")
         end
         expect(Flags[key]).to be_falsey
       end

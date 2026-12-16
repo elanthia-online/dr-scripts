@@ -18,10 +18,13 @@ end
 # speech, whispers or ESP, which always put a quote before the player's text.
 module CTGameLine
   # Leading XML tags, then the message at the start of the line. The spell
-  # status element is allowed with its text: the game puts it before a line that
-  # changes the prepared spell ('<spell>None</spell>Your pattern dissipates...').
+  # status element is allowed with its text, in both shapes the game sends:
+  # bare ('<spell>None</spell>Your pattern dissipates...') and with an attribute
+  # ("<spell exist='spell'>Gauge Flow</spell>Since you're not feeding...").
   # Players cannot send tags, so their speech and ESP still can't start this way.
-  LINE_START = '^(?:<spell>[^<]*</spell>|<[^>]+>)*'
+  # The one definition of this prefix: every start-of-line matcher in this
+  # script interpolates it.
+  LINE_START = '^(?:<spell\b[^>]*>[^<]*</spell>|<[^>]+>)*'
   # Any text before the message, as long as no quote appears outside a tag.
   NO_QUOTE_BEFORE = '^(?:<[^>]*>|[^"<])*?'
 
@@ -557,12 +560,12 @@ class LootProcess
   # Flags and bput see every game line, other players' speech, whispers and ESP
   # included, and those always have a double quote before the spoken text, so
   # the loot matchers only match the game's own line. Flags read the raw XML:
-  # FLAG_LINE_START allows leading tags (and the spell status element with its
-  # text, see CTGameLine::LINE_START) before a message that starts the line;
+  # FLAG_LINE_START (CTGameLine::LINE_START) allows leading tags and the spell
+  # status element with its text before a message that starts the line;
   # FLAG_NO_QUOTE allows other text before the message, but no double quote
   # outside a tag. bput reads tag-stripped text: '^Message', or /^[^"]*?message/
   # for a message that follows other text.
-  FLAG_LINE_START = '^(?:<spell>[^<]*</spell>|<[^>]+>)*'
+  FLAG_LINE_START = CTGameLine::LINE_START
   FLAG_NO_QUOTE = '^(?:<[^>]*>|[^"<])*?'
 
   # What a player can do when skins are left behind because the bundle isn't
@@ -1696,7 +1699,7 @@ class SafetyProcess
     Flags.add('ct-germshieldlost', '^(?:<[^>]*>|[^"<])*?It jerks the.* (?<shield>\w+) out of your hands')
     # Anchored to the start of the line (leading tags allowed) so it only matches the
     # game's own line, not other players' speech/ESP; the verbs are the game's.
-    Flags.add('active-mitigation', "^(?:<spell>[^<]*</spell>|<[^>]+>)*You believe you could (?<action>#{ACTIVE_MITIGATION_ACTIONS.join('|')}) out of the way of the (?<obstacle>\\w+)")
+    Flags.add('active-mitigation', "#{CTGameLine::LINE_START}You believe you could (?<action>#{ACTIVE_MITIGATION_ACTIONS.join('|')}) out of the way of the (?<obstacle>\\w+)")
     Flags.add('ct-parasite', '^(?:<[^>]*>|[^"<])*?blood mite on your (?<body_part>.*)\.')
     @equipment_manager = equipment_manager
     @health_threshold = settings.health_threshold
@@ -2224,7 +2227,7 @@ class SpellProcess
     drop_tkt_ammo
     # Anchored to the start of the line (leading tags allowed) so only the game's own line
     # sets it, not other players' speech/ESP.
-    Flags.add('need-tkt-ammo', '^(?:<spell>[^<]*</spell>|<[^>]+>)*There is nothing here that can be thrown')
+    Flags.add('need-tkt-ammo', "#{CTGameLine::LINE_START}There is nothing here that can be thrown")
 
     # Minimum seconds between recreating telekinetic slivers (see #check_slivers).
     # Without a throttle, slivers are remade the instant they deplete, which can
@@ -3486,7 +3489,7 @@ class AbilityProcess
 
     setup_barb_buff_flags
     # Anchored to the start of the line (leading tags allowed): the game's line, not speech/ESP.
-    Flags.add('ct-battle-cry-not-facing', '^(?:<spell>[^<]*</spell>|<[^>]+>)*You are not facing an enemy')
+    Flags.add('ct-battle-cry-not-facing', "#{CTGameLine::LINE_START}You are not facing an enemy")
 
     @paladin_use_badge = settings.paladin_use_badge
     echo("  @paladin_use_badge: #{@paladin_use_badge}") if $debug_mode_ct
@@ -4894,21 +4897,21 @@ class AttackProcess
     # IMPORTANT: 'stone shard' must be listed before 'shard' and 'stone' in the pattern else won't match 'senci stone shard' correctly.
     ammo_pattern = "(?<ammo>arrow|bolt|stone shard|shard|rock|sphere|clump|coral|fist|holder|lump|patella|pellet|pulzone|quadrello|quarrel|quill|stone|stopper|verretto|blowgun dart|crumb|spine|mantrap spike|tiny dragon|icicle|fang|scale|grey-black spike|bacon strip|page|naga|thorn|fragment|talon|cork|button|core|pebble|geode|stub|pit|thimble|doorknob|cone|bell|hunk|piece|present|sleighbell|sprig|star|toy|spiral|tile|marble)s?"
     # Each matcher only matches the game's own line, not other players' speech, whispers or
-    # ESP: '^(?:<spell>[^<]*</spell>|<[^>]+>)*' = the message starts the line (leading tags and the
-    # spell status element allowed, see CTGameLine::LINE_START);
+    # ESP: CTGameLine::LINE_START = the message starts the line (leading tags and the
+    # spell status element allowed);
     # '^(?:<[^>]*>|[^"<])*?' = the message may follow other game text, but no quote may come
     # before it, and player text always starts with a quote.
     Flags.add('ct-ranged-ammo', "^(?:<[^>]*>|[^\"<])*?(you (?<action>fire|poach|snipe) an?|your) (?<prefix>[^\.!]*? )?#{ammo_pattern}(?<altered_poststring>.*)?(?<suffix> [^\.!]*?)?? (at|passes through)")
-    Flags.add('ct-powershot-ammo', "^(?:<spell>[^<]*</spell>|<[^>]+>)*With a loud twang, you let fly your #{ammo_pattern}!")
-    Flags.add('ct-ranged-loaded', '^(?:<spell>[^<]*</spell>|<[^>]+>)*You reach into', '^(?:<spell>[^<]*</spell>|<[^>]+>)*You load', '^(?:<spell>[^<]*</spell>|<[^>]+>)*You carefully load', '^(?:<[^>]*>|[^"<])*?already loaded', '^(?:<[^>]*>|[^"<])*?in your hand')
-    Flags.add('ct-using-repeating-crossbow', /^(?:<[^>]*>|[^"<])*?Your repeating crossbow/i, /^(?:<[^>]*>|[^"<])*?Your repeating arbalest/i, /^(?:<[^>]*>|[^"<])*?Your marksman's arbalest/i, /^(?:<[^>]*>|[^"<])*?Your assassin's crossbow/i, /^(?:<[^>]*>|[^"<])*?Your riot crossbow/i, /^(?:<[^>]*>|[^"<])*?You .* ammunition (chamber|store)/, /^(?:<[^>]*>|[^"<])*?already loaded with as much ammunition as it can hold/, /^(?:<spell>[^<]*<\/spell>|<[^>]+>)*You realize readying more than one/)
-    Flags.add('ct-aim-failed', '^(?:<spell>[^<]*</spell>|<[^>]+>)*you stop aiming', '^(?:<[^>]*>|[^"<])*?stop concentrating on aiming')
-    Flags.add('ct-ranged-ready', '^(?:<spell>[^<]*</spell>|<[^>]+>)*You think you have your best shot possible now.')
-    Flags.add('ct-face-what', '^(?:<spell>[^<]*</spell>|<[^>]+>)*Face what')
-    Flags.add('war-stomp-ready', '^(?:<spell>[^<]*</spell>|<[^>]+>)*You feel ready to perform another War Stomp'); Flags['war-stomp-ready'] = true
-    Flags.add('pounce-ready', '^(?:<spell>[^<]*</spell>|<[^>]+>)*You think you have the strength to pounce upon prey once again.'); Flags['pounce-ready'] = true
-    Flags.add('ct-maneuver-cooldown-reduced', "^(?:<spell>[^<]*</spell>|<[^>]+>)*With expert skill you end the attack and maneuver into a better position")
-    Flags.add('ct-attack-out-of-range', "^(?:<spell>[^<]*</spell>|<[^>]+>)*You aren't close enough to attack")
+    Flags.add('ct-powershot-ammo', "#{CTGameLine::LINE_START}With a loud twang, you let fly your #{ammo_pattern}!")
+    Flags.add('ct-ranged-loaded', "#{CTGameLine::LINE_START}You reach into", "#{CTGameLine::LINE_START}You load", "#{CTGameLine::LINE_START}You carefully load", '^(?:<[^>]*>|[^"<])*?already loaded', '^(?:<[^>]*>|[^"<])*?in your hand')
+    Flags.add('ct-using-repeating-crossbow', /^(?:<[^>]*>|[^"<])*?Your repeating crossbow/i, /^(?:<[^>]*>|[^"<])*?Your repeating arbalest/i, /^(?:<[^>]*>|[^"<])*?Your marksman's arbalest/i, /^(?:<[^>]*>|[^"<])*?Your assassin's crossbow/i, /^(?:<[^>]*>|[^"<])*?Your riot crossbow/i, /^(?:<[^>]*>|[^"<])*?You .* ammunition (chamber|store)/, /^(?:<[^>]*>|[^"<])*?already loaded with as much ammunition as it can hold/, /#{CTGameLine::LINE_START}You realize readying more than one/)
+    Flags.add('ct-aim-failed', "#{CTGameLine::LINE_START}you stop aiming", '^(?:<[^>]*>|[^"<])*?stop concentrating on aiming')
+    Flags.add('ct-ranged-ready', "#{CTGameLine::LINE_START}You think you have your best shot possible now.")
+    Flags.add('ct-face-what', "#{CTGameLine::LINE_START}Face what")
+    Flags.add('war-stomp-ready', "#{CTGameLine::LINE_START}You feel ready to perform another War Stomp"); Flags['war-stomp-ready'] = true
+    Flags.add('pounce-ready', "#{CTGameLine::LINE_START}You think you have the strength to pounce upon prey once again."); Flags['pounce-ready'] = true
+    Flags.add('ct-maneuver-cooldown-reduced', "#{CTGameLine::LINE_START}With expert skill you end the attack and maneuver into a better position")
+    Flags.add('ct-attack-out-of-range', "#{CTGameLine::LINE_START}You aren't close enough to attack")
   end
 
   def execute(game_state)
