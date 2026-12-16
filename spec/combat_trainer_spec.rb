@@ -1700,6 +1700,17 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
           expect(DRC).not_to have_received(:message).with(no_weapons_configured)
         end
 
+        it 'picks no skill when it starts out retreating with no ranged weapon in the yaml' do
+          allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+          game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword' }, retreat_threshold: 3))
+          setup = retreating_tick_process
+
+          setup.execute(game_state)
+
+          expect(game_state.weapon_skill).to be_nil
+          expect(equipment_manager).not_to have_received(:wield_weapon?)
+        end
+
         it 'still gives the setup hint, once, when weapon_training is empty in the yaml' do
           game_state = real_game_state(hunt_settings(weapon_training: {}, retreat_threshold: 3))
           setup = retreating_tick_process
