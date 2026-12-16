@@ -290,10 +290,42 @@ class SetupProcess
     game_state.swap_regalia_type = next_armor_type # Mark for SpellProcess casting in check_regalia
   end
 
+  # Picks the weapon skill to train next from +weapon_training+ when the one
+  # being trained is done (GameState#skill_done?), is no longer in that list,
+  # or a retreat has just ended (+ending_ranged+), and updates the target
+  # mindstate for it.
+  #
+  # While retreating, +weapon_training+ is the ranged subset
+  # (GameState#retreat_weapons). When it is empty, the character stays on the
+  # skill it is training, as a hunt with no ranged weapon in its yaml always
+  # has; a skill that has left the hunt's weapon_training since (dropped as
+  # unwieldable, or suppressed by gain_check) is replaced from the whole
+  # weapon_training, so no process acts on a skill that has no weapon name.
+  # Only when the hunt's weapon_training itself is empty does it give the setup
+  # hint for an empty weapon_training (once, and not after #drop_unwieldable_skill
+  # has said that no weapon could be wielded); the character then only dances.
+  #
+  # @param game_state [GameState] the hunt's state; its weapon skill is the one
+  #   being trained
+  # @param weapon_training [Hash{String => String}, nil] the skills to choose
+  #   from, skill => weapon name: the hunt's weapon_training, or its ranged
+  #   subset while retreating
+  # @param ending_ranged [Boolean] true on the first tick after a retreat, to
+  #   pick again even though the skill is not done
+  # @return [void]
+  # @note Prints DRC.message lines (the empty weapon_training hint, the
+  #   all-mindlocked notices).
   def determine_next_to_train(game_state, weapon_training, ending_ranged)
-    # No weapons configured: nothing to equip or train. The character will
-    # dance (bob/weave/circle) for defensive skills only.
     unless weapon_training&.any?
+      hunt_weapons = game_state.weapon_training
+      if hunt_weapons&.any?
+        # Retreating with no ranged skill to train.
+        determine_next_to_train(game_state, hunt_weapons, false) if game_state.weapon_skill && !hunt_weapons.key?(game_state.weapon_skill)
+        return
+      end
+
+      # No weapons configured: nothing to equip or train. The character will
+      # dance (bob/weave/circle) for defensive skills only.
       unless @no_weapons_warned
         @no_weapons_warned = true
         DRC.message('*** combat-trainer: No weapons configured in weapon_training.')

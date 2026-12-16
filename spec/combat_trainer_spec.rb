@@ -1645,6 +1645,81 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
           expect(setup.execute(game_state)).to be false
         end
       end
+
+      # While retreating, the weapon skill comes from the ranged skills in
+      # weapon_training only. With the bow dropped none was left, and the next
+      # tick kept the dropped Bow selected with no weapon name (AttackProcess
+      # sent 'load my ') and printed the setup hint for an empty
+      # weapon_training, though the yaml has weapons.
+      context 'when retreating' do
+        let(:no_weapons_configured) { '*** combat-trainer: No weapons configured in weapon_training.' }
+
+        # Three goblins, retreat_threshold 3: retreating.
+        def retreating_tick_process
+          setup = tick_process
+          allow(DRRoom).to receive(:unignored_npcs).and_return(['goblin', 'goblin', 'goblin'])
+          setup
+        end
+
+        it 'trains a melee skill once the only ranged skill is dropped, never the dropped Bow with no weapon' do
+          allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| name != 'longbow' }
+          game_state = real_game_state(hunt_settings(weapon_training: { 'Bow' => 'longbow', 'Small Edged' => 'sword' },
+                                                     retreat_threshold: 3))
+          setup = retreating_tick_process
+          attack = AttackProcess.allocate
+          { hide_type: 'hide', firing_timer: Time.now + 60, firing_check: 0 }.each { |k, v| attack.instance_variable_set(:"@#{k}", v) }
+          allow(attack).to receive(:waitrt?)
+          allow(DRStats).to receive(:fatigue).and_return(100)
+          sent = []
+          allow(DRC).to receive(:bput) { |command, *_patterns| (sent << command) && 'Roundtime' }
+
+          first_tick = setup.execute(game_state)
+          setup.execute(game_state)
+          attack.execute(game_state)
+
+          expect(sent).not_to include('load my ')
+          expect(first_tick).to be true
+          expect(DRC).to have_received(:message)
+            .with('*** combat-trainer: Could not wield longbow for Bow. Not training Bow for the rest of this hunt.')
+          expect(game_state.weapon_skill).to eq('Small Edged')
+          expect(game_state.weapon_name).to eq('sword')
+          expect(equipment_manager).to have_received(:wield_weapon?).with('sword', 'Small Edged')
+          expect(DRC).not_to have_received(:message).with(no_weapons_configured)
+        end
+
+        it 'stays on its melee skill with no ranged weapon in the yaml, without the empty weapon_training hint' do
+          allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+          game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' },
+                                                     retreat_threshold: 3))
+          game_state.update_weapon_info('Large Blunt')
+          setup = retreating_tick_process
+
+          2.times { setup.execute(game_state) }
+
+          expect(game_state.weapon_skill).to eq('Large Blunt')
+          expect(DRC).not_to have_received(:message).with(no_weapons_configured)
+        end
+
+        it 'still gives the setup hint, once, when weapon_training is empty in the yaml' do
+          game_state = real_game_state(hunt_settings(weapon_training: {}, retreat_threshold: 3))
+          setup = retreating_tick_process
+
+          2.times { setup.execute(game_state) }
+
+          expect(game_state.weapon_skill).to be_nil
+          expect(DRC).to have_received(:message).with(no_weapons_configured).once
+        end
+      end
+
+      it 'gives the setup hint, once, when weapon_training is empty in the yaml' do
+        game_state = real_game_state(hunt_settings(weapon_training: {}))
+        setup = tick_process
+
+        2.times { setup.execute(game_state) }
+
+        expect(game_state.weapon_skill).to be_nil
+        expect(DRC).to have_received(:message).with('*** combat-trainer: No weapons configured in weapon_training.').once
+      end
     end
   end
 end
@@ -4221,10 +4296,12 @@ RSpec.describe SetupProcess do
     sp
   end
 
-  def gs_double(weapon_skill:, skill_done: true)
+  # +weapon_training+ is the hunt's own weapon_training (GameState#weapon_training).
+  def gs_double(weapon_skill:, skill_done: true, weapon_training: nil)
     state = double('GameState')
     allow(state).to receive(:skill_done?).and_return(skill_done)
     allow(state).to receive(:weapon_skill).and_return(weapon_skill)
+    allow(state).to receive(:weapon_training).and_return(weapon_training)
     allow(state).to receive(:skip_all_weapon_max_check).and_return(false)
     allow(state).to receive(:skip_all_weapon_max_check=)
     allow(state).to receive(:reset_action_count)
@@ -4282,14 +4359,14 @@ RSpec.describe SetupProcess do
     # BUG-FINDING: nil weapon_training should not crash
     it 'handles nil weapon_training without error' do
       allow(DRC).to receive(:message)
-      gs = gs_double(weapon_skill: nil)
+      gs = gs_double(weapon_skill: nil, weapon_training: nil)
       expect { build_setup.send(:determine_next_to_train, gs, nil, false) }.not_to raise_error
     end
 
     # BUG-FINDING: empty weapon_training should warn user
     it 'warns user when weapon_training is empty' do
       allow(DRC).to receive(:message)
-      gs = gs_double(weapon_skill: nil)
+      gs = gs_double(weapon_skill: nil, weapon_training: {})
       build_setup.send(:determine_next_to_train, gs, {}, false)
       expect(DRC).to have_received(:message).with(/No weapons configured/)
     end
@@ -4616,6 +4693,7 @@ RSpec.describe 'Nil and type-confused settings' do
     gs = double('GameState')
     allow(gs).to receive(:skill_done?).and_return(true)
     allow(gs).to receive(:weapon_skill).and_return(nil)
+    allow(gs).to receive(:weapon_training).and_return(nil)
 
     sp = SetupProcess.allocate
     sp.instance_variable_set(:@ignore_weapon_mindstate, false)
