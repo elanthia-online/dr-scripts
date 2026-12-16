@@ -7587,7 +7587,9 @@ class GameState
   # skill and the weapon. Nothing happens for a skill that holds no weapon (see
   # #wields_training_weapon?), so empty-handed Brawling, Tactics and a skill
   # with no weapon configured are never counted or dropped, and a skill already
-  # dropped is not dropped or reported again.
+  # dropped is not dropped or reported again. A dropped skill that is the
+  # dance_skill is forgotten as the dance_skill too, so an empty room (#dance)
+  # does not put it back with no weapon name.
   #
   # @param skill [String, nil] the weapon skill whose wield failed
   # @return [Boolean] true when +skill+ was dropped; false when it was kept
@@ -7602,7 +7604,18 @@ class GameState
 
     DRC.message("*** combat-trainer: Could not wield #{weapon_training[skill]} for #{skill}. Not training #{skill} for the rest of this hunt.")
     suppress_weapon_skill(skill)
+    @dance_skill = nil if @dance_skill == skill
     true
+  end
+
+  # Whether +skill+ left weapon_training because its weapon failed to wield
+  # WIELD_FAILURES_TO_DROP times in a row (#drop_unwieldable_skill), as opposed
+  # to gain_check's suppression (#skill_done?) or never being in it.
+  #
+  # @param skill [String, nil] a weapon skill
+  # @return [Boolean] true when +skill+ was dropped as unwieldable this hunt
+  def dropped_as_unwieldable?(skill)
+    @failed_wields[skill] >= WIELD_FAILURES_TO_DROP && !weapon_training.key?(skill)
   end
 
   # Forgets the failed wields counted for +skill+ (#drop_unwieldable_skill)
@@ -7976,6 +7989,15 @@ class GameState
     /(?:\b|^)blowgun(?:\b|$)/i.match(weapon_training['Brawling'])
   end
 
+  # Sets the weapon skill for a room with nothing to fight (see #dancing?): the
+  # fixed dance_skill setting, or, with dynamic_dance_skill on, the
+  # weapon_training skill (bar the non-dance skills) with the best learning
+  # rate, picked again at most every 5 seconds. A dance skill dropped as
+  # unwieldable (#dropped_as_unwieldable?) is never put back: the weapon skill
+  # becomes nil instead, so the character dances with no weapon skill, as after
+  # the drop of its last skill, rather than fight on it later with an empty hand.
+  #
+  # @return [void]
   def dance
     # Recompute the dynamic dance skill at most every few seconds rather than every
     # tick -- relative learning rates barely move in that window, and re-picking each
@@ -7985,7 +8007,7 @@ class GameState
       @dance_skill = sort_by_rate_then_rank(filtered_skills).first
       @dance_skill_timer = Time.now
     end
-    update_weapon_info(@dance_skill)
+    update_weapon_info(dropped_as_unwieldable?(@dance_skill) ? nil : @dance_skill)
   end
 
   def skill_done?

@@ -1841,6 +1841,104 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
         end
       end
 
+      # With dynamic_dance_skill off, an empty room puts the fixed dance_skill
+      # (base.yaml: Small Edged) back as the weapon skill. Once Small Edged had
+      # been dropped that brought it back with no weapon name, and the next
+      # occupied ticks sent 'attack' with nothing in hand.
+      context 'when the dropped skill is the fixed dance_skill' do
+        def attack_process
+          attack = AttackProcess.allocate
+          { hide_type: 'hide', firing_timer: Time.now + 60, firing_check: 0 }.each { |k, v| attack.instance_variable_set(:"@#{k}", v) }
+          allow(attack).to receive(:waitrt?)
+          attack
+        end
+
+        it 'does not put it back when the room empties, so nothing attacks with an empty hand when creatures return' do
+          allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+          game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'scimitar' },
+                                                     dance_skill: 'Small Edged', dynamic_dance_skill: false))
+          setup = tick_process
+          attack = attack_process
+          allow(DRStats).to receive(:fatigue).and_return(100)
+          sent = []
+          allow(DRC).to receive(:bput) { |command, *_patterns| (sent << command) && 'Roundtime' }
+          2.times { setup.execute(game_state) } # the scimitar fails twice: Small Edged is dropped
+          allow(DRRoom).to receive(:unignored_npcs).and_return([])
+          setup.execute(game_state) # the room is empty: dance
+          allow(DRRoom).to receive(:unignored_npcs).and_return(['goblin', 'goblin'])
+
+          3.times do
+            setup.execute(game_state)
+            attack.execute(game_state)
+          end
+
+          expect(sent.grep(/\Aattack\b/)).to be_empty
+          expect(game_state.weapon_skill).to be_nil
+          expect(equipment_manager).to have_received(:wield_weapon?).twice
+        end
+
+        it 'forgets the dance_skill when it is the skill dropped' do
+          allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+          game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'scimitar', 'Large Blunt' => 'morning star' },
+                                                     dance_skill: 'Small Edged', dynamic_dance_skill: false))
+
+          2.times { game_state.drop_unwieldable_skill('Small Edged') }
+
+          expect(game_state.instance_variable_get(:@dance_skill)).to be_nil
+        end
+
+        it 'keeps the dance_skill when another skill is dropped' do
+          allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+          game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'scimitar', 'Large Blunt' => 'morning star' },
+                                                     dance_skill: 'Small Edged', dynamic_dance_skill: false))
+
+          2.times { game_state.drop_unwieldable_skill('Large Blunt') }
+
+          expect(game_state.instance_variable_get(:@dance_skill)).to eq('Small Edged')
+        end
+
+        # A dance skill picked before the drop (the dynamic pick is cached for a
+        # few seconds) must not come back either.
+        it 'dances with no weapon skill when the dance_skill it holds was dropped' do
+          allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+          game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'scimitar', 'Large Blunt' => 'morning star' },
+                                                     dance_skill: 'Small Edged', dynamic_dance_skill: false))
+          2.times { game_state.drop_unwieldable_skill('Small Edged') }
+          game_state.instance_variable_set(:@dance_skill, 'Small Edged')
+
+          game_state.dance
+
+          expect(game_state.weapon_skill).to be_nil
+        end
+
+        it 'still dances on a dance_skill that is in weapon_training' do
+          allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| name != 'scimitar' }
+          game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'scimitar', 'Large Blunt' => 'morning star' },
+                                                     dance_skill: 'Large Blunt', dynamic_dance_skill: false))
+          game_state.update_weapon_info('Small Edged')
+          setup = tick_process
+          2.times { setup.execute(game_state) } # Small Edged is dropped
+          allow(DRRoom).to receive(:unignored_npcs).and_return([])
+
+          setup.execute(game_state)
+
+          expect(game_state.weapon_skill).to eq('Large Blunt')
+          expect(game_state.weapon_name).to eq('morning star')
+        end
+
+        # gain_check's suppression is not a drop: the fixed dance_skill still
+        # comes back for it, as it always has.
+        it 'still puts back a dance_skill that gain_check suppressed' do
+          game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'scimitar', 'Large Blunt' => 'morning star' },
+                                                     dance_skill: 'Small Edged', dynamic_dance_skill: false))
+          game_state.send(:suppress_weapon_skill, 'Small Edged')
+
+          game_state.dance
+
+          expect(game_state.weapon_skill).to eq('Small Edged')
+        end
+      end
+
       it 'gives the setup hint, once, when weapon_training is empty in the yaml' do
         game_state = real_game_state(hunt_settings(weapon_training: {}))
         setup = tick_process
