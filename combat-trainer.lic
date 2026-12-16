@@ -339,8 +339,11 @@ class SetupProcess
     return unless game_state.skill_done? || !weapon_training[game_state.weapon_skill] || ending_ranged
 
     # skip_all_weapon_max_check is a kludge for a transient condition from blacklisting a skill with
-    # all remaining skills at 34
-    unless @ignore_weapon_mindstate || game_state.skip_all_weapon_max_check
+    # all remaining skills at 34. A current skill dropped as unwieldable must not be kept either:
+    # while retreating the list is the ranged skills only, so a mindlocked sling would keep a
+    # dropped bow selected with no weapon name.
+    unless @ignore_weapon_mindstate || game_state.skip_all_weapon_max_check ||
+           game_state.dropped_as_unwieldable?(game_state.weapon_skill)
       # All weapons at 34: stay on current weapon to prevent rapid cycling.
       # If no weapon is equipped yet (script startup with all capped), fall
       # through to weapon selection so one gets picked (5b becomes 5a).

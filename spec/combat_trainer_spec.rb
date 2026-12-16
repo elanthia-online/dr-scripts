@@ -1928,6 +1928,33 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
           expect(DRC).not_to have_received(:message).with(no_weapons_configured)
         end
 
+        # The all-mindlocked check keeps the current skill when every skill it is
+        # handed is at 34. While retreating that list is the ranged skills only,
+        # so with Slings mindlocked it kept the dropped Bow, with no weapon name.
+        it 'switches off a dropped bow to the sling when only the ranged skills it may pick are mindlocked' do
+          allow(equipment_manager).to receive(:wield_weapon?) { |name, _skill| name != 'longbow' }
+          Harness::DRSkill._set_xp('Bow', 0)
+          Harness::DRSkill._set_xp('Slings', 34)
+          Harness::DRSkill._set_xp('Small Edged', 5)
+          weapons = { 'Bow' => 'longbow', 'Slings' => 'sling', 'Small Edged' => 'sword' }
+          game_state = real_game_state(hunt_settings(weapon_training: weapons, retreat_threshold: 3))
+          setup = retreating_tick_process
+          attack = AttackProcess.allocate
+          { hide_type: 'hide', firing_timer: Time.now + 60, firing_check: 0 }.each { |k, v| attack.instance_variable_set(:"@#{k}", v) }
+          allow(attack).to receive(:waitrt?)
+          allow(DRStats).to receive(:fatigue).and_return(100)
+          sent = []
+          allow(DRC).to receive(:bput) { |command, *_patterns| (sent << command) && 'Roundtime' }
+
+          2.times { expect(setup.execute(game_state)).to be true } # the bow fails twice
+          expect(setup.execute(game_state)).to be false
+          attack.execute(game_state)
+
+          expect(game_state.weapon_skill).to eq('Slings')
+          expect(game_state.weapon_name).to eq('sling')
+          expect(sent).not_to include('load my ')
+        end
+
         it 'stays on its melee skill with no ranged weapon in the yaml, without the empty weapon_training hint' do
           allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
           game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Large Blunt' => 'morning star' },
@@ -4654,6 +4681,7 @@ RSpec.describe SetupProcess do
     allow(state).to receive(:weapon_training).and_return(weapon_training)
     allow(state).to receive(:skip_all_weapon_max_check).and_return(false)
     allow(state).to receive(:skip_all_weapon_max_check=)
+    allow(state).to receive(:dropped_as_unwieldable?).and_return(false)
     allow(state).to receive(:reset_action_count)
     allow(state).to receive(:last_exp=)
     allow(state).to receive(:last_action_count=)
