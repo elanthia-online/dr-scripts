@@ -637,6 +637,19 @@ class LootProcess
   # table small.
   CORPSE_SEARCH_MEMORY_SECONDS = 120
 
+  # Flag set by the game's own search of a corpse, "You search the jeol
+  # moradu.", at the start of the line (FLAG_LINE_START), so speech, whispers
+  # and ESP that quote it never set it. #loot_corpse reads it after the game
+  # has moved us over to a teammate's kill: the game then searches the corpse
+  # by itself.
+  OWN_SEARCH_FLAG = 'ct-own-corpse-search'
+
+  # After the roundtime of "... and get ready to search it!", how many seconds
+  # #loot_corpse keeps watching for the game's own search before it loots
+  # again, and how often it looks.
+  OWN_SEARCH_GRACE_SECONDS = 1
+  OWN_SEARCH_POLL_SECONDS = 0.25
+
   def initialize(settings, equipment_manager)
     @equipment_manager = equipment_manager
     echo('New LootProcess') if $debug_mode_ct
@@ -820,6 +833,7 @@ class LootProcess
     Flags.add('pouch-needs-tie', /#{FLAG_NO_QUOTE}You'd better tie it up before putting/)
     Flags.add('container-full', /#{FLAG_LINE_START}There isn't any more room/i)
     Flags.add('ct-successful-skin', '^You carefully fit .* into your bundle')
+    Flags.add(OWN_SEARCH_FLAG, /#{FLAG_LINE_START}You search /)
 
     # Corpse ids we've finished a given action on. A looted corpse lingers in
     # Creature.in_room(:dead) until it DECAYS (~6-7s after loot, several
@@ -1419,20 +1433,62 @@ class LootProcess
       if @custom_loot_type.to_s.empty? && searched_by_another_player?(corpse)
         echo("corpse-track: skip loot ##{corpse.id} (another player already searched it)") if $debug_mode_ct
       else
-        # 'already been searched' terminates the loop too: another player's
-        # search line can go unseen, and the game replies "The <mob> has
-        # already been searched for that!" -- unmatched, that hangs bput for
-        # its full 15s timeout mid-combat.
-        while DRC.bput(loot_command, 'You search', 'I could not find what you were referring to', 'and get ready to search it', 'already been searched') == 'and get ready to search it'
-          pause
-          waitrt?
-        end
+        loot_corpse(corpse, loot_command)
       end
       @looted_corpse_ids << corpse.id
       echo("corpse-track: mark ##{corpse.id} looted") if $debug_mode_ct
       @last_ritual = nil
     end
     @loot_timer = Time.now
+  end
+
+  # Sends the loot command for a corpse, and waits out a move to a teammate's
+  # kill. The game answers 'loot #<id>' for a teammate's kill with "You move
+  # over to Mailicyian's kill, a jeol moradu, and get ready to search it!" and
+  # a roundtime, and then usually searches the corpse by itself ("You search
+  # the jeol moradu."). Looting again after that only draws "has already been
+  # searched" or, once the searched corpse has decayed, "I could not find what
+  # you were referring to." So the loot command goes out again only when the
+  # game's own search (OWN_SEARCH_FLAG) has not come by the end of the
+  # roundtime plus OWN_SEARCH_GRACE_SECONDS. 'already been searched' ends the
+  # loop too: another player's search line can go unseen, and unmatched, that
+  # reply would hang bput for its full 15 s timeout mid-combat.
+  #
+  # @api private
+  # @param corpse [Lich::DragonRealms::CreatureInstance] the corpse being
+  #   looted, named in the debug line
+  # @param loot_command [String] the command, e.g. 'loot #37702776' or
+  #   'loot #37702776 treasure'
+  # @return [void]
+  # @note Sends game commands and waits for roundtime.
+  def loot_corpse(corpse, loot_command)
+    Flags.reset(OWN_SEARCH_FLAG)
+    while DRC.bput(loot_command, 'You search', 'I could not find what you were referring to', 'and get ready to search it', 'already been searched') == 'and get ready to search it'
+      break if game_searched_corpse?
+
+      echo("corpse-track: no search of ##{corpse.id} after 'get ready to search it'; looting it again") if $debug_mode_ct
+    end
+  end
+
+  # Waits for the game's own search of the corpse it has just moved us over
+  # to: a one-second pause and the roundtime, as the loop always waited before
+  # looting again, then up to OWN_SEARCH_GRACE_SECONDS more, looking every
+  # OWN_SEARCH_POLL_SECONDS and returning as soon as the search has come.
+  #
+  # @api private
+  # @return [Boolean] true when the game's search line (OWN_SEARCH_FLAG) has
+  #   come since #loot_corpse sent the corpse's first loot command; false when
+  #   it did not come in time
+  # @note Pauses the script for at least the roundtime.
+  def game_searched_corpse?
+    pause
+    waitrt?
+    (OWN_SEARCH_GRACE_SECONDS / OWN_SEARCH_POLL_SECONDS).round.times do
+      return true if Flags[OWN_SEARCH_FLAG]
+
+      pause OWN_SEARCH_POLL_SECONDS
+    end
+    Flags[OWN_SEARCH_FLAG] ? true : false
   end
 
   # Dead creatures in the room, from the Creature roster (Creature.in_room(:dead),
@@ -8415,6 +8471,7 @@ before_dying do
   Flags.delete('pouch-needs-tie')
   Flags.delete('container-full')
   Flags.delete('ct-successful-skin')
+  Flags.delete(LootProcess::OWN_SEARCH_FLAG)
   Flags.delete('ct-lodged')
   Flags.delete('ct-parasite')
   Flags.delete('ct-engaged')
