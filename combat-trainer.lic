@@ -5420,10 +5420,13 @@ class AttackProcess
     # '^(?:<[^>]*>|[^"<])*?' = the message may follow other game text, but no quote may come
     # before it, and player text always starts with a quote.
     Flags.add('ct-ranged-ammo', "^(?:<[^>]*>|[^\"<])*?(you (?<action>fire|poach|snipe) an?|your) (?<prefix>[^\.!]*? )?#{ammo_pattern}(?<altered_poststring>.*)?(?<suffix> [^\.!]*?)?? (at|passes through)")
-    Flags.add('ct-powershot-ammo', "#{CTGameLine::LINE_START}With a loud twang, you let fly your #{ammo_pattern}!")
+    # The twang may follow other game text: a powershot that reveals a hidden creature arrives as
+    # 'You point at <creature>, ruining its hiding place.With a loud twang, you let fly your stone!'.
+    Flags.add('ct-powershot-ammo', CTGameLine.matcher("With a loud twang, you let fly your #{ammo_pattern}!"))
     Flags.add('ct-ranged-loaded', "#{CTGameLine::LINE_START}You reach into", "#{CTGameLine::LINE_START}You load", "#{CTGameLine::LINE_START}You carefully load", '^(?:<[^>]*>|[^"<])*?already loaded', '^(?:<[^>]*>|[^"<])*?in your hand')
     Flags.add('ct-using-repeating-crossbow', /^(?:<[^>]*>|[^"<])*?Your repeating crossbow/i, /^(?:<[^>]*>|[^"<])*?Your repeating arbalest/i, /^(?:<[^>]*>|[^"<])*?Your marksman's arbalest/i, /^(?:<[^>]*>|[^"<])*?Your assassin's crossbow/i, /^(?:<[^>]*>|[^"<])*?Your riot crossbow/i, /^(?:<[^>]*>|[^"<])*?You .* ammunition (chamber|store)/, /^(?:<[^>]*>|[^"<])*?already loaded with as much ammunition as it can hold/, /#{CTGameLine::LINE_START}You realize readying more than one/)
-    Flags.add('ct-aim-failed', "#{CTGameLine::LINE_START}you stop aiming", '^(?:<[^>]*>|[^"<])*?stop concentrating on aiming')
+    # 'you stop aiming' may end a sentence: 'Since your left hand is now full, you stop aiming.'
+    Flags.add('ct-aim-failed', CTGameLine.matcher('you stop aiming'), CTGameLine.matcher('stop concentrating on aiming'))
     Flags.add('ct-ranged-ready', "#{CTGameLine::LINE_START}You think you have your best shot possible now.")
     Flags.add('ct-face-what', "#{CTGameLine::LINE_START}Face what")
     Flags.add('war-stomp-ready', "#{CTGameLine::LINE_START}You feel ready to perform another War Stomp"); Flags['war-stomp-ready'] = true
