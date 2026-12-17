@@ -3765,6 +3765,10 @@ class PetProcess
 end
 
 class AbilityProcess
+  # Seconds to wait before sounding a warhorn again after the game answers
+  # "Your lungs are tired": the reply does not say how long is left.
+  WARHORN_LUNGS_RETRY = 60
+
   def initialize(settings)
     echo('New AbilityProcess') if $debug_mode_ct
 
@@ -4113,9 +4117,20 @@ class AbilityProcess
 
   # Iterates through discovered warhorns, skipping those on cooldown, and
   # exhales the first available one by game ID.
+  #
+  # Tired lungs belong to the character, not the horn: after a sound no horn
+  # is taken out for +warhorn_cooldown+ seconds, and after a "Your lungs are
+  # tired" reply no other horn is tried; horns are tried again, in order,
+  # {WARHORN_LUNGS_RETRY} seconds later. Both times are saved in
+  # +UserVars.warhorn+ (see {lungs_tired?}), so a restart honours them.
+  # Only the sound line rests the lungs: an exhale that got no reply (the
+  # bput timed out) may not have sounded, so it starts that horn's own
+  # +warhorn_cooldown+ but leaves the other horns free.
   # @param game_state [GameState] current combat game state
   # @return [Boolean] true if a warhorn was successfully used
   def use_warhorn?(game_state)
+    return false if lungs_tired?
+
     game_state.sheath_whirlwind_offhand
 
     @warhorn_items.dup.each do |item|
@@ -4143,8 +4158,9 @@ class AbilityProcess
 
         if /Your lungs are tired/ =~ activation
           stow_warhorn_item(item)
-          @item_cooldowns[id] = Time.now - @warhorn_cooldown + 60
-          next
+          rest_lungs_after_tired_reply
+          game_state.wield_whirlwind_offhand
+          return false
         elsif /Something about the area inhibits/ =~ activation
           DRC.message "Can't use warhorn in this area. Removing from hunt."
           stow_warhorn_item(item)
@@ -4161,6 +4177,7 @@ class AbilityProcess
 
         waitrt?
         @item_cooldowns[id] = Time.now
+        rest_lungs_after_sound if /You sound a series of bursts from the/ =~ activation
         stow_warhorn_item(item)
         game_state.wield_whirlwind_offhand
         return true
@@ -4177,6 +4194,40 @@ class AbilityProcess
 
     game_state.wield_whirlwind_offhand
     false
+  end
+
+  # Whether the character's lungs are still tired from the last warhorn.
+  #
+  # Reads +UserVars.warhorn["lungs_tired_until"]+, the time written by
+  # {rest_lungs_after_sound} and {rest_lungs_after_tired_reply}. It is saved
+  # with the character's variables, so a combat-trainer started again (with
+  # no per-horn timers) still waits it out.
+  # @return [Boolean] true while that time is in the future; false when it
+  #   has passed or was never written.
+  def lungs_tired?
+    tired_until = (UserVars.warhorn || {})['lungs_tired_until']
+    !tired_until.nil? && Time.now < tired_until
+  end
+
+  # Rests the lungs for +warhorn_cooldown+ seconds after a horn sounded, so
+  # no other horn is taken out in that time (each would only get "Your lungs
+  # are tired"). Also re-arms the tired-lungs message for the next cooldown.
+  # @return [void]
+  def rest_lungs_after_sound
+    (UserVars.warhorn ||= {})['lungs_tired_until'] = Time.now + @warhorn_cooldown
+    @lungs_tired_reported = false
+  end
+
+  # Rests the lungs for {WARHORN_LUNGS_RETRY} seconds after a "Your lungs are
+  # tired" reply, which does not say how long is left. Tells the user once
+  # per cooldown, not on every retry.
+  # @return [void]
+  def rest_lungs_after_tired_reply
+    (UserVars.warhorn ||= {})['lungs_tired_until'] = Time.now + WARHORN_LUNGS_RETRY
+    return if @lungs_tired_reported
+
+    @lungs_tired_reported = true
+    DRC.message("*** combat-trainer: Your lungs are tired from a recent warhorn; trying one horn again every #{WARHORN_LUNGS_RETRY} seconds until it sounds.")
   end
 
   # Stows or re-wears a warhorn item based on how it was originally equipped.

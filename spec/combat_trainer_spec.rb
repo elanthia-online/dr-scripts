@@ -4822,7 +4822,7 @@ RSpec.describe AbilityProcess do
       expect(DRC).not_to have_received(:bput).with("get #20", anything, anything, anything, anything, anything, anything)
     end
 
-    it 'sets a 60s retry cooldown when lungs are tired' do
+    it "leaves the horn's own recharge timer alone when lungs are tired" do
       instance = build_ability_process(
         warhorn_items: [{ id: '20', worn: false }],
         item_cooldowns: {},
@@ -4837,8 +4837,7 @@ RSpec.describe AbilityProcess do
 
       instance.send(:use_warhorn?, game_state)
 
-      cooldown = instance.instance_variable_get(:@item_cooldowns)['20']
-      expect(cooldown).to be_within(2).of(Time.now - 1200 + 60)
+      expect(instance.instance_variable_get(:@item_cooldowns)).not_to have_key('20')
     end
 
     it 'returns false and removes warhorn type when area inhibits' do
@@ -4931,6 +4930,247 @@ RSpec.describe AbilityProcess do
       instance.send(:use_warhorn?, game_state)
 
       expect(game_state).to have_received(:wield_whirlwind_offhand)
+    end
+  end
+
+  # ===========================================================================
+  # #use_warhorn? -- tired lungs are one cooldown for the whole character
+  #
+  # "Your lungs are tired from having sounded a warhorn so recently." is about
+  # the character, not the horn. Mailicyian carries two stowed horns
+  # (#40772505, #40772504); 2026-12-11 00:18:23-27 combat-trainer sent
+  # get/exhale/stow for the first, got the tired reply, then did the same for
+  # the second and got it again, every 75 s or so: 523 tired replies against
+  # 120 sounds from 2026-12-09 to 2026-12-11. No sound ever came less than
+  # 1201 s after the previous one, from either horn, and tired replies came up
+  # to 1201 s after it, which matches the default warhorn_cooldown of 1200.
+  # ===========================================================================
+  describe '#use_warhorn? when the lungs are tired' do
+    let(:game_state) { build_game_state }
+    let(:tired_reply) { 'Your lungs are tired from having sounded a warhorn so recently.' }
+    let(:sound_reply) { 'You sound a series of bursts from the warhorn, attempting to lure anything within earshot to your location.' }
+    let(:mailicyian_horns) { [{ id: '40772505', worn: false }, { id: '40772504', worn: false }] }
+
+    def stub_horn(id, exhale_reply)
+      allow(DRC).to receive(:bput).with("get ##{id}", anything, anything, anything, anything, anything, anything)
+                                  .and_return('You get')
+      allow(DRC).to receive(:bput).with("exhale ##{id} lure", anything, anything, anything, anything)
+                                  .and_return(exhale_reply)
+      allow(DRC).to receive(:bput).with("stow ##{id}", anything, anything, anything, anything)
+                                  .and_return('You put')
+    end
+
+    before(:each) do
+      UserVars.warhorn = { 'last_warhorn_or_egg' => Time.now - 601 }
+    end
+
+    it 'does not try the second horn after the first one gets a tired reply' do
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {})
+      stub_horn('40772505', tired_reply)
+      stub_horn('40772504', tired_reply)
+
+      expect(instance.send(:use_warhorn?, game_state)).to be false
+
+      expect(DRC).to have_received(:bput).with('exhale #40772505 lure', anything, anything, anything, anything)
+      expect(DRC).not_to have_received(:bput).with('get #40772504', anything, anything, anything, anything, anything, anything)
+    end
+
+    it 'puts the tired horn away and wields the whirlwind offhand again' do
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {})
+      stub_horn('40772505', tired_reply)
+
+      instance.send(:use_warhorn?, game_state)
+
+      expect(DRC).to have_received(:bput).with('stow #40772505', anything, anything, anything, anything)
+      expect(game_state).to have_received(:wield_whirlwind_offhand)
+    end
+
+    it 'saves when to try again, 60 s on, in UserVars.warhorn' do
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {})
+      stub_horn('40772505', tired_reply)
+
+      instance.send(:use_warhorn?, game_state)
+
+      expect(UserVars.warhorn['lungs_tired_until']).to be_within(2).of(Time.now + 60)
+    end
+
+    it 'keeps the room-effect timer it already had' do
+      last_effect = UserVars.warhorn['last_warhorn_or_egg']
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {})
+      stub_horn('40772505', tired_reply)
+
+      instance.send(:use_warhorn?, game_state)
+
+      expect(UserVars.warhorn['last_warhorn_or_egg']).to eq(last_effect)
+    end
+
+    it 'sends nothing at all while the lungs are still tired' do
+      UserVars.warhorn['lungs_tired_until'] = Time.now + 30
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {})
+      stub_horn('40772505', sound_reply)
+      stub_horn('40772504', sound_reply)
+
+      expect(instance.send(:use_warhorn?, game_state)).to be false
+
+      expect(DRC).not_to have_received(:bput)
+      expect(game_state).not_to have_received(:sheath_whirlwind_offhand)
+    end
+
+    # The saved time outlives the run: a restarted combat-trainer starts with
+    # no per-horn timers, and still must not send get/exhale/stow.
+    it 'honours a time saved by an earlier run, with no per-horn timers' do
+      UserVars.warhorn['lungs_tired_until'] = Time.now + 900
+      fresh_run = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {})
+
+      fresh_run.send(:use_warhorn?, game_state)
+
+      expect(DRC).not_to have_received(:bput)
+    end
+
+    it 'tries the first horn again once the saved time has passed' do
+      UserVars.warhorn['lungs_tired_until'] = Time.now - 1
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {})
+      allow(instance).to receive(:waitrt?)
+      stub_horn('40772505', sound_reply)
+
+      expect(instance.send(:use_warhorn?, game_state)).to be true
+      expect(DRC).not_to have_received(:bput).with('get #40772504', anything, anything, anything, anything, anything, anything)
+    end
+
+    # Mailicyian, 2026-12-11 00:08:09: #40772505 sounded; the next sound
+    # from either horn could only come 1201 s or more later.
+    it 'after a sound, rests the lungs for warhorn_cooldown seconds for every horn' do
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {}, warhorn_cooldown: 1200)
+      allow(instance).to receive(:waitrt?)
+      stub_horn('40772505', sound_reply)
+
+      expect(instance.send(:use_warhorn?, game_state)).to be true
+
+      expect(UserVars.warhorn['lungs_tired_until']).to be_within(2).of(Time.now + 1200)
+    end
+
+    it 'does not take out the other horn when the room effect runs out 601 s after a sound' do
+      sounded_at = Time.now
+      allow(Time).to receive(:now).and_return(sounded_at)
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {}, warhorn_cooldown: 1200)
+      allow(instance).to receive(:waitrt?)
+      stub_horn('40772505', sound_reply)
+      stub_horn('40772504', sound_reply)
+      instance.send(:use_warhorn?, game_state)
+
+      allow(Time).to receive(:now).and_return(sounded_at + 601)
+
+      expect(instance.send(:use_warhorn?, game_state)).to be false
+      expect(DRC).to have_received(:bput).with('get #40772505', anything, anything, anything, anything, anything, anything).once
+      expect(DRC).not_to have_received(:bput).with('get #40772504', anything, anything, anything, anything, anything, anything)
+    end
+
+    # A bput that sees none of its matches returns '' after its timeout. The
+    # exhale may not have happened, so it must not lock every horn for
+    # warhorn_cooldown seconds.
+    it 'takes out the other horn 601 s after an exhale that got no reply' do
+      exhaled_at = Time.now
+      allow(Time).to receive(:now).and_return(exhaled_at)
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {}, warhorn_cooldown: 1200)
+      allow(instance).to receive(:waitrt?)
+      stub_horn('40772505', '')
+      stub_horn('40772504', sound_reply)
+      instance.send(:use_warhorn?, game_state)
+
+      allow(Time).to receive(:now).and_return(exhaled_at + 601)
+
+      expect(instance.send(:use_warhorn?, game_state)).to be true
+      expect(DRC).to have_received(:bput).with('get #40772504', anything, anything, anything, anything, anything, anything)
+      expect(DRC).to have_received(:bput).with('exhale #40772504 lure', anything, anything, anything, anything)
+    end
+
+    it 'saves no lungs rest after an exhale that got no reply' do
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {}, warhorn_cooldown: 1200)
+      allow(instance).to receive(:waitrt?)
+      stub_horn('40772505', '')
+
+      instance.send(:use_warhorn?, game_state)
+
+      expect(UserVars.warhorn['lungs_tired_until']).to be_nil
+    end
+
+    it 'still rests the lungs for warhorn_cooldown seconds when the horn sounds' do
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {}, warhorn_cooldown: 1200)
+      allow(instance).to receive(:waitrt?)
+      stub_horn('40772505', sound_reply)
+
+      instance.send(:use_warhorn?, game_state)
+
+      expect(UserVars.warhorn['lungs_tired_until']).to be_within(2).of(Time.now + 1200)
+    end
+
+    it 'uses a horn again once warhorn_cooldown has passed since the sound' do
+      sounded_at = Time.now
+      allow(Time).to receive(:now).and_return(sounded_at)
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {}, warhorn_cooldown: 1200)
+      allow(instance).to receive(:waitrt?)
+      stub_horn('40772505', sound_reply)
+      stub_horn('40772504', sound_reply)
+      instance.send(:use_warhorn?, game_state)
+
+      allow(Time).to receive(:now).and_return(sounded_at + 1201)
+
+      expect(instance.send(:use_warhorn?, game_state)).to be true
+      expect(DRC).to have_received(:bput).with('exhale #40772505 lure', anything, anything, anything, anything).twice
+    end
+
+    it 'tells the user once, not on every 60 s retry' do
+      started = Time.now
+      allow(Time).to receive(:now).and_return(started)
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {})
+      stub_horn('40772505', tired_reply)
+      stub_horn('40772504', tired_reply)
+
+      instance.send(:use_warhorn?, game_state)
+      allow(Time).to receive(:now).and_return(started + 61)
+      instance.send(:use_warhorn?, game_state)
+      allow(Time).to receive(:now).and_return(started + 122)
+      instance.send(:use_warhorn?, game_state)
+
+      expect(DRC).to have_received(:message).with(/\A\*\*\* combat-trainer: .*lungs are tired/).once
+    end
+
+    it 'tells the user again for the next cooldown, after a horn has sounded' do
+      started = Time.now
+      allow(Time).to receive(:now).and_return(started)
+      instance = build_ability_process(warhorn_items: mailicyian_horns, item_cooldowns: {}, warhorn_cooldown: 1200)
+      allow(instance).to receive(:waitrt?)
+      stub_horn('40772505', tired_reply)
+      instance.send(:use_warhorn?, game_state)
+
+      stub_horn('40772505', sound_reply)
+      allow(Time).to receive(:now).and_return(started + 61)
+      instance.send(:use_warhorn?, game_state)
+
+      stub_horn('40772505', tired_reply)
+      allow(Time).to receive(:now).and_return(started + 61 + 1201)
+      instance.send(:use_warhorn?, game_state)
+
+      expect(DRC).to have_received(:message).with(/lungs are tired/).twice
+    end
+
+    it 'still invokes the egg in the rotation while the lungs are tired' do
+      UserVars.warhorn['lungs_tired_until'] = Time.now + 300
+      instance = build_ability_process(
+        warhorn_or_egg: %w[warhorn egg],
+        warhorn_items: mailicyian_horns,
+        egg_ids: ['116118694'],
+        item_cooldowns: {}
+      )
+      allow(DRC).to receive(:bput).with('invoke #116118694', anything, anything, anything, anything, anything)
+                                  .and_return('light envelops the area briefly')
+
+      instance.send(:use_warhorn_or_egg, game_state)
+      UserVars.warhorn['last_warhorn_or_egg'] = Time.now - 601
+      instance.send(:use_warhorn_or_egg, game_state)
+
+      expect(DRC).to have_received(:bput).with('invoke #116118694', anything, anything, anything, anything, anything)
+      expect(DRC).not_to have_received(:bput).with(/\A(get|exhale) #4077250/, any_args)
     end
   end
 
@@ -5203,7 +5443,7 @@ RSpec.describe AbilityProcess do
         expect(instance.send(:use_warhorn?, game_state)).to be true
       end
 
-      it 'lungs-tired retry with cooldown 0 sets retry ~60s from now' do
+      it 'lungs-tired retry with cooldown 0 still waits ~60s' do
         instance = build_ability_process(
           warhorn_items: [{ id: '20', worn: false }],
           item_cooldowns: {},
@@ -5218,9 +5458,26 @@ RSpec.describe AbilityProcess do
 
         instance.send(:use_warhorn?, game_state)
 
-        cooldown = instance.instance_variable_get(:@item_cooldowns)['20']
-        # Time.now - 0 + 60 = ~60s from now
-        expect(cooldown).to be_within(2).of(Time.now + 60)
+        expect(UserVars.warhorn['lungs_tired_until']).to be_within(2).of(Time.now + 60)
+      end
+
+      it 'warhorn_cooldown 0 leaves the lungs rested right after a sound' do
+        instance = build_ability_process(
+          warhorn_items: [{ id: '20', worn: false }],
+          item_cooldowns: {},
+          warhorn_cooldown: 0
+        )
+        allow(DRC).to receive(:bput).with("get #20", anything, anything, anything, anything, anything, anything)
+                                    .and_return('You get')
+        allow(DRC).to receive(:bput).with("exhale #20 lure", anything, anything, anything, anything)
+                                    .and_return('You sound a series of bursts from the')
+        allow(instance).to receive(:waitrt?)
+        allow(DRC).to receive(:bput).with("stow #20", anything, anything, anything, anything)
+                                    .and_return('You put')
+
+        instance.send(:use_warhorn?, game_state)
+
+        expect(instance.send(:lungs_tired?)).to be false
       end
     end
 
@@ -5297,7 +5554,7 @@ RSpec.describe AbilityProcess do
 
         game_state = build_game_state
         expect(instance.send(:use_warhorn?, game_state)).to be false
-        expect(instance.instance_variable_get(:@item_cooldowns)['30']).not_to be_nil
+        expect(UserVars.warhorn['lungs_tired_until']).to be_within(2).of(Time.now + 60)
       end
     end
   end
