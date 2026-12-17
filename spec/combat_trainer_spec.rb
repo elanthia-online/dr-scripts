@@ -6119,7 +6119,7 @@ RSpec.describe AttackProcess do
       action_taken: nil, can_engage?: true, use_weak_attacks?: false,
       attack_override: 'attack', melee_attack_verb: 'attack',
       engage: nil, set_dance_queue: nil, next_dance_action: 'bob',
-      next_clean_up_step: nil
+      next_clean_up_step: nil, ignored_npcs: []
     }
     instance_double(GameState, defaults.merge(attrs))
   end
@@ -6846,8 +6846,10 @@ RSpec.describe AttackProcess do
     describe 'melee attack follow-up checks (reget)' do
       after(:each) { $server_buffer = [] }
 
-      # Runs one melee attack with +line+ as the latest game output reget reads back.
+      # Runs one melee attack with +line+ as the latest game output reget reads back. A
+      # jeol moradu that is not flying is in the room, for a re-face to turn to.
       def attack_after(line)
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'moradu', 'jeol moradu')])
         $server_buffer = [line]
         $left_hand = 'steel shield'
         $right_hand = 'sword'
@@ -6869,7 +6871,7 @@ RSpec.describe AttackProcess do
         'You need two hands to wield this weapon.'      => ->(_gs, ap, _sent) { expect(ap).to have_received(:fput).with('stow left') },
         "You aren't close enough to attack."            => ->(gs, _ap, _sent) { expect(gs).to have_received(:engage) },
         'It would help if you were closer.'             => ->(gs, _ap, _sent) { expect(gs).to have_received(:engage) },
-        'The bat is flying too high for you to attack.' => ->(_gs, _ap, sent) { expect(sent).to include('face next') }
+        'The bat is flying too high for you to attack.' => ->(_gs, _ap, sent) { expect(sent).to include('face #901') }
       }.each do |game_line, acted|
         it "acts on the game's \"#{game_line}\"" do
           instance_exec(*attack_after(game_line), &acted)
@@ -6881,7 +6883,7 @@ RSpec.describe AttackProcess do
             expect(gs).not_to have_received(:unstabbable), shape
             expect(ap).not_to have_received(:fput), shape
             expect(gs).not_to have_received(:engage), shape
-            expect(sent).not_to include('face next'), shape
+            expect(sent.grep(/^face/)).to be_empty, shape
           end
         end
       end
@@ -7078,30 +7080,78 @@ RSpec.describe AttackProcess do
         expect(sent).to eq(['attack'])
       end
 
-      # 'flying too high for you to attack' and 'There is nothing else to face!'
-      # are the script's own patterns; no log line is quoted for either.
-      it "sends 'face next' and waits 5 seconds when the creature flies too high and nothing else is there" do
-        attack, = attack_recording_fput
-        gs = gs_double
-        sent = game_answers('attack'    => 'The bat is flying too high for you to attack.',
-                            'face next' => 'There is nothing else to face!')
+      # 'flying too high for you to attack' is the script's own pattern; no log line is
+      # quoted for it. The FACE #id replies are real (Gorkus at the jeol moradus,
+      # 2026-12-12). A creature is flying when its <crtrStatus> says so.
+      context 'when the creature flies too high to attack' do
+        def flying_bat(id = 801)
+          Lich::DragonRealms::CreatureInstance.new(id, 'bat', 'cave bat', statuses: ['flying'])
+        end
 
-        attack.send(:attack_melee, nil, gs)
+        def moradu(id)
+          Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
+        end
 
-        expect(sent).to eq(['attack', 'face next'])
-        expect(attack).to have_received(:pause).with(5)
-      end
+        let(:turned) { 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!' }
 
-      it "sends 'face next' and does not wait when it turns to another creature" do
-        attack, = attack_recording_fput
-        gs = gs_double
-        sent = game_answers('attack'    => 'The bat is flying too high for you to attack.',
-                            'face next' => 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!')
+        it 'turns to a creature that is not flying, by id, and does not wait' do
+          Lich::DragonRealms::Creature._set_room([flying_bat, moradu(46502830)])
+          attack, = attack_recording_fput
+          sent = game_answers('attack'         => 'The bat is flying too high for you to attack.',
+                              'face #46502830' => turned)
 
-        attack.send(:attack_melee, nil, gs)
+          attack.send(:attack_melee, nil, gs_double)
 
-        expect(sent).to eq(['attack', 'face next'])
-        expect(attack).not_to have_received(:pause)
+          expect(sent).to eq(['attack', 'face #46502830'])
+          expect(attack).not_to have_received(:pause)
+        end
+
+        it 'never turns to a creature the ignored_npcs setting names, or to another flying one' do
+          pet = Lich::DragonRealms::CreatureInstance.new(905, 'warrior', 'lean alfar warrior')
+          Lich::DragonRealms::Creature._set_room([pet, flying_bat, flying_bat(802), moradu(46502830)])
+          attack, = attack_recording_fput
+          sent = game_answers('attack'         => 'The bat is flying too high for you to attack.',
+                              'face #46502830' => turned)
+
+          attack.send(:attack_melee, nil, gs_double(ignored_npcs: ['alfar warrior']))
+
+          expect(sent).to eq(['attack', 'face #46502830'])
+        end
+
+        it 'sends nothing more and waits 5 seconds when every other creature is flying or ignored' do
+          pet = Lich::DragonRealms::CreatureInstance.new(905, 'warrior', 'lean alfar warrior')
+          Lich::DragonRealms::Creature._set_room([pet, flying_bat])
+          attack, = attack_recording_fput
+          sent = game_answers('attack' => 'The bat is flying too high for you to attack.')
+
+          attack.send(:attack_melee, nil, gs_double(ignored_npcs: ['alfar warrior']))
+
+          expect(sent).to eq(['attack'])
+          expect(attack).to have_received(:pause).with(5)
+        end
+
+        it 'sends nothing more and waits 5 seconds when the only other creature is hidden' do
+          Lich::DragonRealms::Creature._set_room([flying_bat, Lich::DragonRealms::CreatureInstance.new(46502831, 'moradu', 'jeol moradu', statuses: ['hidden'])])
+          attack, = attack_recording_fput
+          sent = game_answers('attack' => 'The bat is flying too high for you to attack.')
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack'])
+          expect(attack).to have_received(:pause).with(5)
+        end
+
+        it 'waits 5 seconds when the creature it turns to has melted away and none is left' do
+          Lich::DragonRealms::Creature._set_room([flying_bat, moradu(46502894)])
+          attack, = attack_recording_fput
+          sent = game_answers('attack'         => 'The bat is flying too high for you to attack.',
+                              'face #46502894' => 'Face what?')
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack', 'face #46502894'])
+          expect(attack).to have_received(:pause).with(5)
+        end
       end
 
       it 'marks only the current creature not stabbable when it refuses a backstab among two kinds of creature' do
@@ -22545,6 +22595,20 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
       expect(CTTargets.target_reply('face', '')).to be_nil
       expect(CTTargets.target_reply('face', 'Evro says, "Face what?"')).to be_nil
     end
+
+    it 'is nil for every failure reply when another player quotes it, by speech or ESP' do
+      quoted = {
+        'face'     => "What's the point in facing a dead moradu?",
+        'engage'   => 'The jeol moradu is already quite dead.',
+        'analyze'  => 'You must be closer to use tactical abilities on your opponent.',
+        'maneuver' => 'You cannot figure out how to do that.'
+      }
+
+      quoted.each do |verb, line|
+        expect(CTTargets.target_reply(verb, %(Evro says, "#{line}"))).to be_nil, "#{verb} said"
+        expect(CTTargets.target_reply(verb, %([General][Evro] "#{line}"))).to be_nil, "#{verb} over ESP"
+      end
+    end
   end
 
   describe '.at_live' do
@@ -22638,6 +22702,17 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
       expect(sent).to eq(['face #46502830'])
     end
 
+    it 'waits FACE_REPLY_TIMEOUT seconds, not the bput default, for the turn, gone and dead replies' do
+      Lich::DragonRealms::Creature._set_room([moradu(901)])
+      allow(DRC).to receive(:bput).and_return('')
+
+      CTTargets.face_live([])
+
+      expect(CTTargets::FACE_REPLY_TIMEOUT).to eq(3)
+      expect(DRC).to have_received(:bput).with('face #901', { 'timeout' => 3 }, CTTargets::FACE_TURNED_REPLY,
+                                               CTTargets::FACE_GONE_REPLY, CTTargets::FACE_DEAD_REPLY)
+    end
+
     it 'turns to the next creature when the first has melted away or died' do
       Lich::DragonRealms::Creature._set_room([moradu(46502894), moradu(46506465), moradu(46502830)])
       sent = face_replies('face #46502894' => ['Face what?'],
@@ -22725,6 +22800,30 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
       sent = face_replies('face #901' => [''])
 
       expect(CTTargets.face_live([])).to eq([:none, nil])
+      expect(sent).to eq(['face #901'])
+    end
+
+    it 'is :none, not :hidden, when a FACE got no reply in time and a hidden creature is in the room' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902, statuses: ['hidden'])])
+      sent = face_replies('face #901' => [''])
+
+      expect(CTTargets.face_live([])).to eq([:none, nil])
+      expect(sent).to eq(['face #901'])
+    end
+
+    it 'is :none, not :hidden, when every allowed FACE draws a gone reply and a hidden creature is in the room' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902), moradu(903), moradu(904, statuses: ['hidden'])])
+      sent = face_replies('face #901' => ['Face what?'], 'face #902' => ['Face what?'], 'face #903' => ['Face what?'])
+
+      expect(CTTargets.face_live([])).to eq([:none, nil])
+      expect(sent).to eq(['face #901', 'face #902', 'face #903'])
+    end
+
+    it 'is :hidden when the one visible creature has melted away and a hidden one is left' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902, statuses: ['hidden'])])
+      sent = face_replies('face #901' => ['Face what?'])
+
+      expect(CTTargets.face_live([])).to eq([:hidden, nil])
       expect(sent).to eq(['face #901'])
     end
 
