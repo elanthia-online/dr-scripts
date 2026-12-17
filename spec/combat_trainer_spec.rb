@@ -6749,6 +6749,142 @@ RSpec.describe SpellProcess do
       expect(gs.casting).to be false
       expect(instance.instance_variable_get(:@should_invoke)).to be_nil # no stale cambrinth intent
     end
+
+    # The game warns an empath during the prep when completing the pattern may
+    # bring shock. An empath who can still be shocked drops the spell and its
+    # mana, so the prep must end there like a failed one: marking the character
+    # as casting would make the next ticks charge cambrinth for, wait on, or cast
+    # a spell that is no longer prepared.
+    context 'when the game warns that completing the spell may bring shock' do
+      # Runs a game line through the Flags matchers, as the game stream does.
+      def deliver(line)
+        Flags.matchers.each do |key, regexes|
+          regexes.each do |regex|
+            if (match = line.match(regex))
+              Flags[key] = match
+              break
+            end
+          end
+        end
+      end
+
+      def empath_state(permashocked:, **attrs)
+        gs = build_prep_state(**attrs)
+        gs.instance_variable_set(:@is_empath, true)
+        gs.instance_variable_set(:@is_permashocked, permashocked)
+        gs
+      end
+
+      before do
+        # A real SpellProcess, so the shock-warning matcher is the one initialize registers.
+        SpellProcess.new(OpenStruct.new(buff_spells: {}, offensive_spells: [], waggle_sets: { 'regalia' => {} }), double('EquipmentManager'))
+        allow(DRC).to receive(:message)
+        allow(DRC).to receive(:bput).with('release spell', any_args).and_return('You let your concentration lapse')
+        allow(DRC).to receive(:bput).with('release mana', any_args).and_return('You release all')
+        allow(DRCA).to receive(:check_to_harness).and_return(false)
+        allow(DRCA).to receive(:prepare?) do
+          deliver('You are distinctly aware that completion of this spell pattern may bring you shock.')
+          'You trace a careful sigil'
+        end
+      end
+
+      it 'drops the spell, says why, and ends the prep without marking the character as casting' do
+        instance = build_spell_process
+        gs = empath_state(permashocked: false, casting_sorcery: true)
+        data = { 'abbrev' => 'paralysis', 'name' => 'Paralysis', 'mana' => 5, 'cambrinth' => [5] }
+
+        instance.send(:prepare_spell, data, gs)
+
+        expect(DRC).to have_received(:message).with('Dropping spell: Got shock warning.')
+        expect(DRC).to have_received(:bput).with('release spell', any_args)
+        expect(DRC).to have_received(:bput).with('release mana', any_args)
+        expect(gs.casting).to be false
+        expect(gs.cast_timer).to be_nil
+        expect(gs.casting_sorcery).to be false
+        expect(instance.instance_variable_get(:@should_invoke)).to be_nil
+        expect(instance.instance_variable_get(:@prepared_spell)).to be_nil
+      end
+
+      it 'keeps the spell for a permashocked empath, who has nothing left to lose' do
+        instance = build_spell_process
+        gs = empath_state(permashocked: true)
+        data = { 'abbrev' => 'paralysis', 'name' => 'Paralysis', 'mana' => 5, 'cambrinth' => [5] }
+
+        instance.send(:prepare_spell, data, gs)
+
+        expect(DRC).not_to have_received(:bput)
+        expect(gs.casting).to be true
+        expect(instance.instance_variable_get(:@should_invoke)).to eq([5])
+      end
+
+      # Dropping the spell clears the casting state, so without a cooldown the
+      # next check_offensive pass picks the same spell and draws the warning
+      # again: a prep and two releases every tick. The warning depends on the
+      # target, so the spell is held back for a while, not for the whole hunt.
+      context 'when check_offensive comes round again' do
+        # An empath who can still be shocked, hunting constructs, so offense is
+        # allowed outside permashock.
+        def construct_hunting_empath
+          gs = empath_state(permashocked: false)
+          gs.instance_variable_set(:@construct_mode, true)
+          gs.instance_variable_set(:@cached_npcs, ['a granite gargoyle'])
+          gs.instance_variable_set(:@dancing, false)
+          gs
+        end
+
+        def offensive_caster(*spells)
+          build_spell_process(offensive_spells: spells, offensive_spell_cycle: [], offensive_spell_mana_threshold: 0)
+        end
+
+        before { DRStats.mana = 100 }
+
+        it 'prepares the warned spell once, not on every pass within the cooldown' do
+          started = Time.now
+          paralysis = { 'abbrev' => 'paralysis', 'name' => 'Paralysis', 'mana' => 5, 'skill' => 'Debilitation' }
+          instance = offensive_caster(paralysis)
+          gs = construct_hunting_empath
+
+          [0, 10, 20, 40, 59].each do |seconds_later|
+            allow(Time).to receive(:now).and_return(started + seconds_later)
+            instance.send(:check_offensive, gs)
+          end
+
+          expect(DRCA).to have_received(:prepare?).once
+          expect(DRC).to have_received(:bput).with('release spell', any_args).once
+          expect(gs.casting).to be false
+        end
+
+        it 'chooses the warned spell again once the cooldown has passed' do
+          started = Time.now
+          paralysis = { 'abbrev' => 'paralysis', 'name' => 'Paralysis', 'mana' => 5, 'skill' => 'Debilitation' }
+          instance = offensive_caster(paralysis)
+          gs = construct_hunting_empath
+
+          allow(Time).to receive(:now).and_return(started)
+          instance.send(:check_offensive, gs)
+          allow(Time).to receive(:now).and_return(started + 60)
+          instance.send(:check_offensive, gs)
+
+          expect(DRCA).to have_received(:prepare?).with('paralysis', any_args).twice
+        end
+
+        it 'still chooses another ready spell while the warned one cools down' do
+          paralysis = { 'abbrev' => 'paralysis', 'name' => 'Paralysis', 'mana' => 5, 'skill' => 'Debilitation' }
+          fire = { 'abbrev' => 'fire', 'name' => 'Fire Spirit', 'mana' => 5, 'skill' => 'Targeted Magic' }
+          instance = offensive_caster(paralysis, fire)
+          gs = construct_hunting_empath
+          # Debilitation learns slower, so Paralysis is the first choice.
+          allow(DRSkill).to receive(:getxp).with('Debilitation').and_return(0)
+          allow(DRSkill).to receive(:getxp).with('Targeted Magic').and_return(10)
+
+          instance.send(:check_offensive, gs)
+          instance.send(:check_offensive, gs)
+
+          expect(DRCA).to have_received(:prepare?).with('paralysis', any_args).once
+          expect(DRCA).to have_received(:prepare?).with('fire', any_args).once
+        end
+      end
+    end
   end
 
   # ===========================================================================

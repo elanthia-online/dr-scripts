@@ -2451,6 +2451,14 @@ class SpellProcess
   # The DownstreamHook that reads the target pattern's creature.
   PATTERN_TARGET_HOOK = 'combat-trainer-pattern-target'
 
+  # Seconds an offensive spell that drew the shock warning is kept from being
+  # chosen again. The warning depends on the creature the pattern lands on, so
+  # the spell is held back for a while, not for the whole hunt; combat-trainer
+  # does not track which creature that is, so a timer stands in for "until the
+  # room has changed". A minute lets a few kills or arrivals go by, and turns a
+  # prep and two releases every pass into one wasted prep a minute at most.
+  SHOCK_WARNING_COOLDOWN_SECONDS = 60
+
   def initialize(settings, equipment_manager)
     @equipment_manager = equipment_manager
     echo('New SpellProcess') if $debug_mode_ct
@@ -3304,6 +3312,37 @@ class SpellProcess
     !!(abbrev && @disabled_spells&.include?(abbrev.downcase))
   end
 
+  # Records that the spell drew the shock warning, starting its
+  # SHOCK_WARNING_COOLDOWN_SECONDS cooldown. Keyed by abbrev (any case), like
+  # {#spell_disabled?}, because some callers rebuild the spell hash each tick.
+  #
+  # @param abbrev [String, nil] the spell's abbrev; nil records nothing
+  # @return [void]
+  def note_shock_warning(abbrev)
+    return unless abbrev
+
+    @shock_warned_spells ||= {}
+    @shock_warned_spells[abbrev.downcase] = Time.now
+  end
+
+  # Whether the spell drew the shock warning less than
+  # SHOCK_WARNING_COOLDOWN_SECONDS ago. An expired entry is dropped when it is
+  # asked about, so the table holds at most one entry per offensive spell.
+  #
+  # @param abbrev [String, nil] the spell's abbrev, in any case
+  # @return [Boolean] true while the cooldown runs; false for nil, a spell
+  #   never warned, or one whose cooldown has passed
+  def shock_warning_cooldown?(abbrev)
+    return false unless abbrev && @shock_warned_spells
+
+    warned_at = @shock_warned_spells[abbrev.downcase]
+    return false unless warned_at
+    return true if Time.now - warned_at < SHOCK_WARNING_COOLDOWN_SECONDS
+
+    @shock_warned_spells.delete(abbrev.downcase)
+    false
+  end
+
   # Whether moonwatch's moon data is unavailable: DRCMM.check_moonwatch returned
   # false. Older lich-5 releases return nil, which is not a failure. The answer
   # is asked at most once per execute pass (execute clears it), so the selection
@@ -3626,6 +3665,7 @@ class SpellProcess
     echo "Figuring out ready offensive spells..." if $debug_mode_ct
     ready_spells = @offensive_spells.select do |spell|
       next false if spell_disabled?(spell['abbrev'])
+      next false if shock_warning_cooldown?(spell['abbrev'])
       next false if spell['target_enemy'] && CTTargets.unignored(@ignored_npcs).none? { |c| c.noun == spell['target_enemy'] }
       next false if spell['min_threshold'] && game_state.npcs.length < spell['min_threshold']
       next false if spell['max_threshold'] && game_state.npcs.length > spell['max_threshold']
@@ -3825,10 +3865,18 @@ class SpellProcess
       return
     end
 
+    # The game warned that completing this pattern may shock an empath who can
+    # still be shocked. The spell and its mana are released, so the prep ends
+    # here like a failed one: setting casting would make the next ticks charge
+    # cambrinth for, wait on, or cast a spell that is no longer prepared. The
+    # cooldown keeps check_offensive from choosing the same spell next pass.
     if Flags['ct-shock-warning'] && !game_state.is_permashocked?
       DRC.message('Dropping spell: Got shock warning.')
       DRC.bput('release spell', 'You let your concentration lapse', "You aren't preparing a spell")
       DRC.bput('release mana', 'You release all', "You aren't harnessing any mana")
+      note_shock_warning(data['abbrev'])
+      reset_casting_state(game_state)
+      return
     end
 
     game_state.casting = true
