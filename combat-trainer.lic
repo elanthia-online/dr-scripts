@@ -125,11 +125,22 @@ module CTHands
   #   DRC.bput("skin ##{corpse.id}", 'Roundtime')
   #   CTHands.new_since(before).map(&:name) # => ["marble hide"]
   def self.new_since(ids_before)
+    held.reject { |item| ids_before.include?(item.id) }
+  end
+
+  # The items in hand now, left hand first. An empty hand gives no item.
+  # Reads the hands only; sends no game command, so it is safe in
+  # roundtime.
+  #
+  # @return [Array<HeldItem>] none, one or two items
+  # @example
+  #   CTHands.held.map(&:noun) # => ["shield", "broadsword"]
+  def self.held
     [
       [id_of(GameObj.left_hand), DRC.left_hand, DRC.left_hand_noun],
       [id_of(GameObj.right_hand), DRC.right_hand, DRC.right_hand_noun]
     ].filter_map do |id, name, noun|
-      HeldItem.new(id: id, name: name, noun: noun) if id && !ids_before.include?(id)
+      HeldItem.new(id: id, name: name, noun: noun) if id
     end
   end
 
@@ -2599,6 +2610,9 @@ class SafetyProcess
     Flags.add('active-mitigation', "#{CTGameLine::LINE_START}You believe you could (?<action>#{ACTIVE_MITIGATION_ACTIONS.join('|')}) out of the way of the (?<obstacle>\\w+)")
     Flags.add('ct-parasite', '^(?:<[^>]*>|[^"<])*?blood mite on your (?<body_part>.*)\.')
     @equipment_manager = equipment_manager
+    # The hands as check_item_recovery last saw them (CTHands.held): a drop line
+    # names the item, and the item that has left the hand since is the one it means.
+    @held_at_last_check = []
     @health_threshold = settings.health_threshold
     @stop_on_bleeding = settings.stop_hunting_if_bleeding
     @safety_exit_when_stunned = settings.safety_exit_when_stunned || false
@@ -2838,12 +2852,31 @@ class SafetyProcess
     bleeding? && !Script.running?('tendme') && !heal_over_time_active?
   end
 
+  # Gets back an item the game took from a hand: a shield a creature jerked away
+  # (ct-germshieldlost) is picked up and worn, an item dropped from a hurt hand or a
+  # lost grip (ct-itemdropped) is picked up, with the other hand emptied for it first
+  # and refilled after. Each flag is reset once handled, so an item is recovered once.
+  #
+  # The game line names the item, and a name can also mean another item of that
+  # name. So the item is named by id when the hands as this method last saw them, a
+  # tick earlier, held exactly one item that has left the hand since and whose noun
+  # the line names (#dropped_item_id). Otherwise, as on the first tick, it is named
+  # as the line names it. Last, the hands are noted for the next tick.
+  #
+  # @param game_state [GameState] sheathes and wields the whirlwind offhand around
+  #   the pick-up
+  # @return [void]
+  # @note Sends game commands (get, wear, stow, swap) when a flag is set.
   def check_item_recovery(game_state)
     if Flags['ct-germshieldlost']
-      recover_item(game_state, Flags['ct-germshieldlost'][:shield], 'wear')
+      shield = Flags['ct-germshieldlost'][:shield]
+      recover_item(game_state, shield, 'wear', id: dropped_item_id(shield))
       Flags.reset('ct-germshieldlost')
     end
     if Flags['ct-itemdropped']
+      item = Flags['ct-itemdropped'][:item]
+      # Before the other hand is emptied below: what it held leaves the hand too.
+      item_id = dropped_item_id(item)
       # You dropped an item because either your hand is too injured to hold it or stolen or *tingle*.
       # Since one hand might be useless, free up the other hand so you can pick something up with it.
       temp_left_item = DRC.left_hand
@@ -2854,7 +2887,7 @@ class SafetyProcess
         @equipment_manager.stow_weapon(temp_item) || DRCI.put_away_item?(temp_item)
       end
       # Try to recover the item you lost.
-      recover_item(game_state, Flags['ct-itemdropped'][:item], 'pickup')
+      recover_item(game_state, item, 'pickup', id: item_id)
       Flags.reset('ct-itemdropped')
       # If put an item away then get it back out.
       if temp_item
@@ -2864,22 +2897,60 @@ class SafetyProcess
         fput('swap') if (DRC.left_hand != temp_left_item && DRC.right_hand != temp_right_item)
       end
     end
+    @held_at_last_check = CTHands.held
   end
 
-  def recover_item(game_state, item, action = 'pickup')
+  # The GameObj id of the item a drop or snatch line names: of the items the hands
+  # held when #check_item_recovery last looked, the one that no hand holds now and
+  # whose noun is a word of +name+. Reads the hands only; sends no game command.
+  #
+  # @param name [String] the item as the game line names it ("steel broadsword", or
+  #   the one word "shield")
+  # @return [String, nil] the id, without "#"; nil when no item, or more than one,
+  #   fits
+  # @example
+  #   # last tick: a steel broadsword (id 41000011) in the right hand; now: empty
+  #   dropped_item_id('steel broadsword') # => "41000011"
+  def dropped_item_id(name)
+    in_hand = CTHands.ids
+    gone = @held_at_last_check.select do |held|
+      noun = held.noun.to_s
+      !in_hand.include?(held.id) && !noun.empty? &&
+        name.match?(/(?<![\w-])#{Regexp.escape(noun)}(?![\w-])/i)
+    end
+    gone.one? ? gone.first.id : nil
+  end
+
+  # Gets an item the character lost back into hand, then keeps it there, wears it or
+  # stows it. The whirlwind offhand is put away first and wielded again after. When
+  # the item does not come back, the loss alarm goes off (#warn_failed_item_recovery);
+  # there is no retry.
+  #
+  # @param game_state [GameState] sheathes and wields the whirlwind offhand
+  # @param item [String, nil] the item's name, as the game line gave it; shown in the
+  #   messages. nil does nothing.
+  # @param action [String] 'pickup' keeps it in hand, 'wear' wears it, 'stow' puts it
+  #   away (the equipment manager's stow for its name first)
+  # @param id [String, nil] the item's GameObj id, without "#". When given, the get,
+  #   the wear and the put-away name the item "#<id>", so the game takes that item and
+  #   no other of its name; when nil they name +item+.
+  # @return [void]
+  # @note Sends game commands (get, wear or stow).
+  def recover_item(game_state, item, action = 'pickup', id: nil)
     return unless item
 
     echo "*** Recovering #{item}"
     recovered = false
+    ref = id ? "##{id}" : item
     game_state.sheath_whirlwind_offhand
-    if DRCI.get_item_unsafe(item)
+    if DRCI.get_item_unsafe(ref)
       case action
       when 'pickup'
         recovered = true
       when 'wear'
-        recovered = DRCI.wear_item?(item)
+        recovered = DRCI.wear_item?(ref)
       when 'stow'
-        recovered = @equipment_manager.stow_weapon(item) || DRCI.put_away_item?(item)
+        recovered = @equipment_manager.stow_weapon(item) || DRCI.put_away_item?(ref)
       end
     end
     warn_failed_item_recovery(item) unless recovered
