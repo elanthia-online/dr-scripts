@@ -1000,6 +1000,221 @@ RSpec.describe GameState do
     end
   end
 
+  describe '#use_charged_maneuver failure replies' do
+    # DRC.bput the way lich-5 runs it: the first reply line matching any pattern returns
+    # the matched text; '' when none matches (a timeout, after 15 seconds in the game).
+    def bput_replying(*lines)
+      allow(DRC).to receive(:bput) do |_command, *matches|
+        regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
+        hit = nil
+        lines.each { |line| break if regexes.any? { |re| (hit = line.match(re)) } }
+        hit ? hit.to_a.first : ''
+      end
+    end
+
+    # A Large Blunt trainer with cleave and doublestrike set up; the cooldown timers are
+    # the start time, as #initialize sets them, so both are ready.
+    def maneuver_state(started: Time.now - 120, weapon_skill: 'Large Blunt')
+      gs = GameState.allocate
+      gs.instance_variable_set(:@charged_maneuvers, { 'Large Blunt' => 'cleave', 'Dual Wield' => 'doublestrike' })
+      gs.instance_variable_set(:@cooldown_timers, { 'cleave' => started, 'doublestrike' => started })
+      gs.instance_variable_set(:@current_weapon_skill, weapon_skill)
+      gs.instance_variable_set(:@rush_shield, nil)
+      gs.instance_variable_set(:@use_charged_maneuvers, true)
+      allow(gs).to receive(:waitrt?)
+      @told = []
+      allow(DRC).to receive(:message) { |text| @told << text }
+      gs
+    end
+
+    # What DRC.message showed the user, in order.
+    def told
+      @told
+    end
+
+    # Logged by Barrask on 2026-11-17 with empty hands: two spaces after the question mark.
+    let(:fist) { 'With your fist?  That might hurt.' }
+    # Logged by Barrask on 2026-11-17 after 'Failed to match a weapon for morning star:Large Blunt'.
+    let(:no_suitable_weapon) { 'This works best when you use a suitable weapon.' }
+    let(:rest_longer) { 'You must rest a bit longer before attempting that maneuver again.' }
+
+    it 'treats the real two-space "With your fist?  That might hurt." as a failure, not a timeout' do
+      gs = maneuver_state
+      bput_replying(fist)
+
+      result = gs.use_charged_maneuver('cleave')
+
+      expect(result).to be false
+      expect(gs.instance_variable_get(:@cooldown_timers)['cleave']).to be_within(2).of(Time.now + 90)
+    end
+
+    context 'when the reply will not change until the gear or grapple does' do
+      # The first two were captured in logs; the rest are the stems the method lists.
+      {
+        'empty hands'                => 'With your fist?  That might hurt.',
+        'no suitable weapon'         => 'This works best when you use a suitable weapon.',
+        'not dual wielding'          => 'This works best when you are dual wielding suitable weapons.',
+        'left hand busy'             => 'You must free up your left hand first.',
+        'not grappled'               => 'You must first be grappled with an enemy.',
+        'no shield in the left hand' => 'You must be holding a shield in your left hand to accomplish this maneuver.'
+      }.each do |why, reply|
+        it "holds the maneuver back for 90 seconds and returns false (#{why})" do
+          gs = maneuver_state
+          bput_replying(reply)
+
+          result = gs.use_charged_maneuver('doublestrike')
+
+          expect(result).to be false
+          expect(gs.instance_variable_get(:@cooldown_timers)['doublestrike']).to be_within(2).of(Time.now + 90)
+          expect(gs.charged_maneuver_off_cooldown?('doublestrike')).to be false
+          expect(gs.instance_variable_get(:@use_charged_maneuvers)).to be true
+        end
+      end
+
+      it 'says which maneuver failed, the skill being trained and the reply, once' do
+        gs = maneuver_state
+        bput_replying(no_suitable_weapon)
+
+        gs.use_charged_maneuver('doublestrike')
+
+        expect(told).to eq(['*** combat-trainer: maneuver doublestrike failed while training Large Blunt ' \
+                            '("This works best when you use a suitable weapon"); trying it again every 90 seconds until it works.'])
+      end
+
+      it 'leaves the skill out of the message when no weapon skill is being trained' do
+        gs = maneuver_state(weapon_skill: nil)
+        bput_replying(fist)
+
+        gs.use_charged_maneuver('cleave')
+
+        expect(told).to eq(['*** combat-trainer: maneuver cleave failed ("With your fist?  That might hurt"); ' \
+                            'trying it again every 90 seconds until it works.'])
+      end
+
+      it 'does not say it again while the same reply keeps coming back' do
+        gs = maneuver_state
+        bput_replying(no_suitable_weapon)
+        gs.use_charged_maneuver('doublestrike')
+        gs.instance_variable_get(:@cooldown_timers)['doublestrike'] = Time.now - 1 # the 90 seconds are up
+
+        gs.use_charged_maneuver('doublestrike')
+
+        expect(told.size).to eq(1)
+        expect(gs.instance_variable_get(:@cooldown_timers)['doublestrike']).to be_within(2).of(Time.now + 90)
+      end
+
+      it 'says it again when the reply changes' do
+        gs = maneuver_state
+        bput_replying(no_suitable_weapon)
+        gs.use_charged_maneuver('doublestrike')
+        bput_replying(fist)
+
+        gs.use_charged_maneuver('doublestrike')
+
+        expect(told.size).to eq(2)
+        expect(told.last).to include('"With your fist?  That might hurt"')
+      end
+
+      it 'says it again after the maneuver has landed in between' do
+        gs = maneuver_state
+        bput_replying(no_suitable_weapon)
+        gs.use_charged_maneuver('doublestrike')
+        bput_replying('You raise your weapons before you and prepare to strike.')
+        gs.use_charged_maneuver('doublestrike')
+        bput_replying(no_suitable_weapon)
+
+        gs.use_charged_maneuver('doublestrike')
+
+        expect(told.size).to eq(2)
+      end
+
+      it 'keeps reporting each maneuver on its own' do
+        gs = maneuver_state
+        bput_replying(fist)
+        gs.use_charged_maneuver('cleave')
+
+        gs.use_charged_maneuver('doublestrike')
+
+        expect(told.map { |m| m[/maneuver (\w+)/, 1] }).to eq(%w[cleave doublestrike])
+      end
+    end
+
+    it 'holds the maneuver back 15 seconds, silently, and returns nil when no listed reply comes' do
+      gs = maneuver_state
+      bput_replying('A void-black umbral moth glides in, shadows seeming to warp as it passes.')
+
+      result = gs.use_charged_maneuver('cleave')
+
+      expect(result).to be_nil
+      expect(gs.instance_variable_get(:@cooldown_timers)['cleave']).to be_within(2).of(Time.now + 15)
+      expect(told).to be_empty
+    end
+
+    context 'when the reply can change by the next pass' do
+      # The stems the method lists for these replies.
+      {
+        'nothing else to face'   => 'There is nothing else to face.',
+        'nothing to attack'      => 'What are you trying to attack?',
+        'nothing to face'        => 'Face what?',
+        'ranged weapon unloaded' => 'You prepare the shot, but stop when you realize your weapon is not loaded.',
+        'aiming at an enemy'     => 'You are unable to focus on performing a maneuver while aiming at an enemy.'
+      }.each do |why, reply|
+        it "returns false, silently, and leaves the ready time alone (#{why})" do
+          started = Time.now - 120
+          gs = maneuver_state(started: started)
+          bput_replying(reply)
+
+          result = gs.use_charged_maneuver('cleave')
+
+          expect(result).to be false
+          expect(gs.instance_variable_get(:@cooldown_timers)['cleave']).to eq(started)
+          expect(told).to be_empty
+        end
+      end
+    end
+
+    context 'when the game says to rest a bit longer' do
+      it 'waits 15 seconds from now when the stored ready time is already past' do
+        gs = maneuver_state(started: Time.now - 120)
+        bput_replying(rest_longer)
+
+        result = gs.use_charged_maneuver('cleave')
+
+        expect(result).to be false
+        expect(gs.instance_variable_get(:@cooldown_timers)['cleave']).to be_within(2).of(Time.now + 15)
+        expect(gs.charged_maneuver_off_cooldown?('cleave')).to be false
+      end
+
+      it 'adds 15 seconds to a ready time still in the future' do
+        gs = maneuver_state(started: Time.now + 5)
+        bput_replying(rest_longer)
+
+        gs.use_charged_maneuver('cleave')
+
+        expect(gs.instance_variable_get(:@cooldown_timers)['cleave']).to be_within(2).of(Time.now + 20)
+      end
+
+      it 'waits 15 seconds from now for a maneuver with no stored ready time' do
+        gs = maneuver_state
+        gs.instance_variable_get(:@cooldown_timers).delete('cleave')
+        bput_replying(rest_longer)
+
+        gs.use_charged_maneuver('cleave')
+
+        expect(gs.instance_variable_get(:@cooldown_timers)['cleave']).to be_within(2).of(Time.now + 15)
+      end
+
+      it 'says nothing' do
+        gs = maneuver_state
+        bput_replying(rest_longer)
+
+        gs.use_charged_maneuver('cleave')
+
+        expect(told).to be_empty
+      end
+    end
+  end
+
   describe '#stomp' do
     def build_stomp_state(guild: 'Barbarian', circle: 100, stomp_to_engage: true)
       DRStats.guild = guild
