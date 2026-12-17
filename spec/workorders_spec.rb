@@ -935,16 +935,14 @@ RSpec.describe WorkOrders do
           allow(workorders).to receive(:gather_process_herb)
         end
 
-        # The feed lists the pack holding these stacks.
+        # The feed answers, and GameObj holds the pack's contents as the
+        # feed mirrors them: the long name's article dropped (lich-5
+        # Inventory::Item#descriptive_parts).
         #
         # @param stacks [Hash{String => String}] id => full name
         def pack_holds(stacks)
-          items = stacks.map { |id, long| double("feed item #{long}", id: id, long: long, name: long) }
-          bag = double('feed mining pack')
-          allow(bag).to receive(:contents).with(:in).and_return(items)
-          snapshot = double('feed snapshot')
-          allow(snapshot).to receive(:[]) { |id| id == pack.id ? bag : nil }
-          allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
+          $containers = { pack.id => stacks.map { |id, long| OpenStruct.new(id: id, name: long.sub(/\Asome /, ''), noun: long.split.last) } }
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot'))
         end
 
         # 2026-12-17 player log: two stacks of 6 fresh blue flowers were
@@ -991,17 +989,60 @@ RSpec.describe WorkOrders do
           expect(DRCT).to have_received(:order_item).with(100, 12).once
         end
 
-        it 'lists the crafting container once for both herbs of a purchase, and again for the next purchase' do
+        # The feed is asked once a run; later counts read GameObj, which
+        # follows the stow events, and ids workorders tracks itself.
+        it 'asks the inventory feed once a run, whatever the purchases' do
           pack_holds('20' => 'some crushed blue flowers', '30' => 'some crushed ojhenik')
           reply('count #20', ['You count out 75 pieces of material there.'])
           reply('count #30', ['You count out 75 pieces of material there.'])
           recipe = { 'herb1' => 'blue flower', 'herb1_stock' => nil, 'herb2' => 'ojhenik', 'herb2_stock' => 12 }
           workorders.send(:buy_remedy_herbs, { 'stock-room' => 100 }, recipe, 1)
-          expect(Lich::Common::Inventory).to have_received(:refresh).once
           workorders.send(:buy_remedy_herbs, { 'stock-room' => 100 }, recipe, 1)
-          expect(Lich::Common::Inventory).to have_received(:refresh).twice
+          expect(Lich::Common::Inventory).to have_received(:refresh).once
           expect(workorders).not_to have_received(:gather_process_herb)
           expect(DRCT).not_to have_received(:order_item)
+        end
+
+        it 'counts a stack it bought by the id read off the hand, though GameObj does not list it' do
+          pack_holds('30' => 'some crushed ojhenik')
+          reply('count #30', ['I could not find what you were referring to.'])
+          reply('count #31', ['You count out 25 pieces of material there.'])
+          allow(DRCI).to receive(:held_ids).and_return(['31'])
+          workorders.send(:count_combine_rem, 100, 1, 'ojhenik', 12, true)
+          expect(DRCT).to have_received(:order_item).with(100, 12).once
+          workorders.send(:count_combine_rem, 100, 1, 'ojhenik', 12, true)
+          expect(DRCT).to have_received(:order_item).once
+          expect(sent?('count #31')).to be(true)
+        end
+
+        it 'drops a stack used up since the listing: its id counts 0' do
+          pack_holds('20' => 'some crushed blue flowers')
+          reply('count #20', ['I could not find what you were referring to.'])
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(workorders).to have_received(:gather_process_herb).with('blue flower', 25)
+        end
+
+        it 'counts a one-piece stack as 1' do
+          pack_holds('20' => 'some crushed ojhenik')
+          reply('count #20', ['There is only one part left of the crushed ojhenik.'])
+          workorders.send(:count_combine_rem, 100, 1, 'ojhenik', 12, true)
+          expect(DRCT).to have_received(:order_item).with(100, 12).once
+          expect(workorders.send(:prepared_herb_stacks, 'ojhenik')).to eq('20' => 1)
+        end
+
+        # Review of #8404 (item 4): a stack of the herb's noun matching
+        # neither of its full names is reported, not skipped silently.
+        it 'reports a stack of the herb\'s noun that matches neither of its full names, once' do
+          pack_holds('20' => 'some dried jadice flowers')
+          workorders.send(:count_combine_rem, 100, 1, 'jadice', 11)
+          workorders.send(:count_combine_rem, 100, 1, 'jadice', 11)
+          expect(Lich::Messaging).to have_received(:msg).with('bold', /holds dried jadice flowers, which matches neither jadice flowers nor dried jadice/).once
+        end
+
+        it 'reports nothing for a stack of the herb\'s other form' do
+          pack_holds('11' => 'some blue flowers')
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(Lich::Messaging).not_to have_received(:msg).with('bold', /matches neither/)
         end
 
         it 'names one prepared herb for every herb a remedy recipe uses' do
