@@ -6758,6 +6758,19 @@ class AttackProcess
     fput('stow right') if DRC.right_hand && DRC.right_hand !~ /\b#{game_state.weapon_name}/i
   end
 
+  # Throws the thrown weapon at a live creature by id, `<verb>[ left] #<id>`, then gets it
+  # back: 'stow blade' first for blades, then the retrieve verb (get my <weapon>, or
+  # invoke for a bonded weapon), and a pick-up from the ground when the weapon is not at
+  # your feet. A whip leaves nothing to get back. The creature is the first in
+  # CTTargets.pickable (no ignored, hidden or nameless creature), picked right before the
+  # send. With no creature to pick nothing is sent: no throw, no retrieve, and the attack
+  # is not counted.
+  #
+  # @param game_state [GameState] the shared combat state (thrown_attack_verb, offhand?,
+  #   ignored_npcs, weapon_name, thrown_retrieve_verb, action_taken)
+  # @return [void]
+  # @note Sends game commands (the throw, 'stow blade', the retrieve, get, swap) and waits
+  #   for roundtime.
   def attack_thrown(game_state)
     attack_action = game_state.thrown_attack_verb
     attack_action += ' left' if game_state.offhand?
@@ -6766,7 +6779,13 @@ class AttackProcess
     # full timeout. Also match the throw's own success text so we return promptly and
     # let waitrt? handle the actual roundtime from XML. See issue #7529.
     attack_verb = attack_action.split(' ').first
-    DRC.bput(attack_action, /you #{Regexp.escape(attack_verb)}/i, 'roundtime', 'What are you trying to')
+    target, = CTTargets.at_live(game_state.ignored_npcs, attack_verb) do |creature|
+      DRC.bput(CTTargets.command_at(attack_action, creature.id), /you #{Regexp.escape(attack_verb)}/i, 'roundtime', 'What are you trying to')
+    end
+    unless target
+      echo("attack_thrown: no creature to #{attack_verb} at by id") if $debug_mode_ct
+      return
+    end
     waitrt?
     return game_state.action_taken if attack_action.include?('whip')
 
