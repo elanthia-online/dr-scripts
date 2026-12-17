@@ -885,6 +885,20 @@ RSpec.describe WorkOrders do
       before do
         workorders.instance_variable_set(:@workorders_override_store, nil)
         allow(workorders).to receive(:stow_tool)
+        $test_data[:ingredients] = OpenStruct.new(ingredients: YAML.unsafe_load_file(File.expand_path('../data/base-ingredients.yaml', __dir__))['ingredients'])
+      end
+
+      # The game's own count reply (2026-12-17 player log). The count by
+      # name's bput pattern hands back "You count out 77 pieces " (its dot
+      # matched the space); HERB_COUNT_PATTERN once needed "pieces." and read
+      # 0, so workorders gathered with 77 crushed blue flowers on hand.
+      it 'reads the count from the game reply "pieces of material there."' do
+        reply('tap first flower', ['You tap some crushed blue flowers inside your mining pack.'])
+        reply('tap second flower', ['I could not find what you were referring to.'])
+        reply('count first flower', ['You count out 77 pieces of material there.'])
+        allow(workorders).to receive(:gather_process_herb)
+        workorders.send(:count_combine_rem, 100, 3, 'blue flower', nil)
+        expect(workorders).not_to have_received(:gather_process_herb)
       end
 
       it 'does not buy herbs when another player says "you tap ... inside your" before the real tap' do
@@ -909,6 +923,147 @@ RSpec.describe WorkOrders do
         reply('count first flower', ['You count out 5 pieces.'])
         workorders.send(:count_combine_rem, 100, 1, 'jadice flower', 11)
         expect(DRCT).to have_received(:order_item).with(100, 11).once
+      end
+
+      # The stacks come from one inventory feed listing of the crafting
+      # container, matched by their exact full name and counted by id.
+      context 'with an inventory feed listing' do
+        let(:pack) { OpenStruct.new(name: 'mining pack', noun: 'pack', id: '72628683') }
+        before do
+          $worn_items = [pack]
+          workorders.instance_variable_set(:@bag, 'mining pack')
+          allow(workorders).to receive(:gather_process_herb)
+        end
+
+        # The feed answers, and GameObj holds the pack's contents as the
+        # feed mirrors them: the long name's article dropped (lich-5
+        # Inventory::Item#descriptive_parts).
+        #
+        # @param stacks [Hash{String => String}] id => full name
+        def pack_holds(stacks)
+          $containers = { pack.id => stacks.map { |id, long| OpenStruct.new(id: id, name: long.sub(/\Asome /, ''), noun: long.split.last) } }
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot'))
+        end
+
+        # 2026-12-17 player log: two stacks of 6 fresh blue flowers were
+        # counted as herb on hand, so nothing was gathered and remedy got the
+        # fresh flowers ("The flowers must first be prepared before it can be
+        # combined with anything else.").
+        it 'counts no fresh blue flowers, so it gathers the whole amount' do
+          pack_holds('11' => 'some blue flowers', '12' => 'some blue flowers')
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(workorders).to have_received(:gather_process_herb).with('blue flower', 25)
+          expect(sent?('count')).to be(false)
+          expect(sent?('tap')).to be(false)
+        end
+
+        # The second 2026-12-17 log: 2 and 75 crushed blue flowers.
+        it 'counts the crushed blue flowers by id, past a fresh stack, and gathers only what is short' do
+          pack_holds('11' => 'some blue flowers', '20' => 'some crushed blue flowers', '21' => 'some crushed blue flowers')
+          reply('count #20', ['You count out 2 pieces of material there.'])
+          reply('count #21', ['You count out 75 pieces of material there.'])
+          workorders.send(:count_combine_rem, 100, 4, 'blue flower', nil)
+          expect(workorders).to have_received(:gather_process_herb).with('blue flower', 23)
+          expect(sent?('count #11')).to be(false)
+          expect(sent?('combine')).to be(false)
+        end
+
+        it 'combines two small stacks by id and puts the merged one back' do
+          pack_holds('20' => 'some crushed junliar', '21' => 'some crushed junliar')
+          reply('count #20', ['You count out 10 pieces of material there.'])
+          reply('count #21', ['You count out 20 pieces of material there.'])
+          reply('combine #20 with #21', ['You combine the stacks of herbs together.'])
+          allow(DRCI).to receive(:held_ids).and_return(['21'])
+          workorders.send(:count_combine_rem, 100, 10, 'jun', 22, true)
+          expect(DRCI).to have_received(:get_item?).with('#20', 'mining pack')
+          expect(DRCI).to have_received(:get_item?).with('#21', 'mining pack')
+          expect(sent?('combine #20 with #21')).to be(true)
+          expect(DRCI).to have_received(:put_away_item?).with('#21', 'mining pack')
+          expect(DRCT).not_to have_received(:order_item)
+        end
+
+        it 'buys a bought herb2 by its stock number when its prepared stacks are short' do
+          pack_holds('20' => 'some crushed ojhenik')
+          reply('count #20', ['You count out 1 pieces of material there.'])
+          workorders.send(:count_combine_rem, 100, 1, 'ojhenik', 12, true)
+          expect(DRCT).to have_received(:order_item).with(100, 12).once
+        end
+
+        # The feed is asked once a run; later counts read GameObj, which
+        # follows the stow events, and ids workorders tracks itself.
+        it 'asks the inventory feed once a run, whatever the purchases' do
+          pack_holds('20' => 'some crushed blue flowers', '30' => 'some crushed ojhenik')
+          reply('count #20', ['You count out 75 pieces of material there.'])
+          reply('count #30', ['You count out 75 pieces of material there.'])
+          recipe = { 'herb1' => 'blue flower', 'herb1_stock' => nil, 'herb2' => 'ojhenik', 'herb2_stock' => 12 }
+          workorders.send(:buy_remedy_herbs, { 'stock-room' => 100 }, recipe, 1)
+          workorders.send(:buy_remedy_herbs, { 'stock-room' => 100 }, recipe, 1)
+          expect(Lich::Common::Inventory).to have_received(:refresh).once
+          expect(workorders).not_to have_received(:gather_process_herb)
+          expect(DRCT).not_to have_received(:order_item)
+        end
+
+        it 'counts a stack it bought by the id read off the hand, though GameObj does not list it' do
+          pack_holds('30' => 'some crushed ojhenik')
+          reply('count #30', ['I could not find what you were referring to.'])
+          reply('count #31', ['You count out 25 pieces of material there.'])
+          allow(DRCI).to receive(:held_ids).and_return(['31'])
+          workorders.send(:count_combine_rem, 100, 1, 'ojhenik', 12, true)
+          expect(DRCT).to have_received(:order_item).with(100, 12).once
+          workorders.send(:count_combine_rem, 100, 1, 'ojhenik', 12, true)
+          expect(DRCT).to have_received(:order_item).once
+          expect(sent?('count #31')).to be(true)
+        end
+
+        it 'drops a stack used up since the listing: its id counts 0' do
+          pack_holds('20' => 'some crushed blue flowers')
+          reply('count #20', ['I could not find what you were referring to.'])
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(workorders).to have_received(:gather_process_herb).with('blue flower', 25)
+        end
+
+        it 'counts a one-piece stack as 1' do
+          pack_holds('20' => 'some crushed ojhenik')
+          reply('count #20', ['There is only one part left of the crushed ojhenik.'])
+          workorders.send(:count_combine_rem, 100, 1, 'ojhenik', 12, true)
+          expect(DRCT).to have_received(:order_item).with(100, 12).once
+          expect(workorders.send(:prepared_herb_stacks, 'ojhenik')).to eq('20' => 1)
+        end
+
+        # Review of #8404 (item 4): a stack of the herb's noun matching
+        # neither of its full names is reported, not skipped silently.
+        it 'reports a stack of the herb\'s noun that matches neither of its full names, once' do
+          pack_holds('20' => 'some dried jadice flowers')
+          workorders.send(:count_combine_rem, 100, 1, 'jadice', 11)
+          workorders.send(:count_combine_rem, 100, 1, 'jadice', 11)
+          expect(Lich::Messaging).to have_received(:msg).with('bold', /holds dried jadice flowers, which matches neither jadice flowers nor dried jadice/).once
+        end
+
+        it 'reports nothing for a stack of the herb\'s other form' do
+          pack_holds('11' => 'some blue flowers')
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(Lich::Messaging).not_to have_received(:msg).with('bold', /matches neither/)
+        end
+
+        it 'names one prepared herb for every herb a remedy recipe uses' do
+          recipes = YAML.unsafe_load_file(File.expand_path('../data/base-recipes.yaml', __dir__))['crafting_recipes']
+          herbs = recipes.select { |recipe| recipe['type'] == 'remedies' }.flat_map { |recipe| [recipe['herb1'], recipe['herb2']] }.compact.uniq
+          unnamed = herbs.reject { |herb| workorders.send(:prepared_herb_name, herb) }
+          expect(unnamed).to be_empty
+          expect(workorders.send(:prepared_herb_name, 'blue flower')).to eq('crushed blue flowers')
+          expect(workorders.send(:prepared_herb_name, 'red flower')).to eq('dried red flowers')
+          expect(workorders.send(:prepared_herb_name, 'jun')).to eq('crushed junliar')
+        end
+
+        it 'falls back to the count by name when crafting_container is no single worn container' do
+          $worn_items = []
+          reply('tap first flower', ['You tap some crushed blue flowers inside your mining pack.'])
+          reply('tap second flower', ['I could not find what you were referring to.'])
+          reply('count first flower', ['You count out 25 pieces.'])
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(sent?('tap first flower')).to be(true)
+          expect(workorders).not_to have_received(:gather_process_herb)
+        end
       end
     end
 
