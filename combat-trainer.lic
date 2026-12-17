@@ -840,10 +840,10 @@ class LootProcess
   # quote the line never count.
   OTHERS_CORPSE_SEARCH = %r{#{FLAG_NO_QUOTE}bends over the (?:<pushBold/>)*<a exist="(?<id>\d+)"[^>]*>[^<]*</a>(?:<popBold/>)*'s corpse briefly\.}
 
-  # How long another player's search of a corpse is remembered. A searched
-  # corpse decays within seconds (a moradu Evro searched in December 2026 was
-  # gone 3 s later), so two minutes outlasts it; the limit only keeps the
-  # table small.
+  # How long a search of a corpse, another player's or the game's for us, is
+  # remembered. A searched corpse decays within seconds (a moradu Evro
+  # searched in December 2026 was gone 3 s later), so two minutes outlasts
+  # it; the limit only keeps the tables small.
   CORPSE_SEARCH_MEMORY_SECONDS = 120
 
   # Flag set by the game's own search of a corpse, "You search the jeol
@@ -852,6 +852,22 @@ class LootProcess
   # has moved us over to a teammate's kill: the game then searches the corpse
   # by itself.
   OWN_SEARCH_FLAG = 'ct-own-corpse-search'
+
+  # The game's own search of a corpse, in the raw XML, with the id of the
+  # corpse it actually searched: "You search the <pushBold/><a
+  # exist="38979093" noun="moth">void-black moth</a><popBold/>." A loot of a
+  # corpse that decayed a moment before is answered with a search of another
+  # corpse in the room, so the id here is not always the one looted. Anchored
+  # at the start of the line (FLAG_LINE_START), so speech, whispers and ESP
+  # that quote it never count. The legacy stream sends no link, so nothing
+  # matches there.
+  OWN_CORPSE_SEARCH = %r{#{FLAG_LINE_START}You search the (?:<pushBold/>)*<a exist="(?<id>\d+)"}
+
+  # How many times #loot_corpse sends the loot command for one corpse while
+  # the game keeps answering "... and get ready to search it!" without
+  # searching it. Each try waits out the roundtime and a second more, so a
+  # give-up costs a few seconds per try.
+  LOOT_GET_READY_ATTEMPTS = 3
 
   # After the roundtime of "... and get ready to search it!", how many seconds
   # #loot_corpse keeps watching for the game's own search before it loots
@@ -1058,6 +1074,10 @@ class LootProcess
     @skinned_corpse_ids = []
     @dissected_corpse_ids = []
     @looted_corpse_ids = []
+    # Corpses the game said were gone when we tried to dissect them ("What
+    # exactly are you trying to dissect?"). dispose_body sends them no loot
+    # and prunes this list with the others.
+    @gone_corpse_ids = []
 
     # Creature nouns whose corpses refused "arrange #id for <type>" with
     # "That creature cannot ..." (for skins: "That creature cannot produce
@@ -1571,7 +1591,11 @@ class LootProcess
   # searched again: a second plain LOOT of it only gets "The <mob> has already
   # been searched for that!". It is then counted as looted. With
   # custom_loot_type set, the typed LOOT is still sent, since the other
-  # player's line does not say what they searched for.
+  # player's line does not say what they searched for. A corpse the game
+  # searched when we looted another one ({#searched_by_us?}: the corpse we
+  # asked for had decayed) is skinned or dissected the same way and not
+  # searched again, under the same custom_loot_type rule. A corpse the game
+  # said was gone when we tried to dissect it gets no loot command either.
   #
   # @param game_state [GameState] the current hunt state; mob_died is set when a
   #   corpse is present and the loot delay has passed.
@@ -1621,6 +1645,7 @@ class LootProcess
     @looted_corpse_ids &= present_ids
     @skinned_corpse_ids &= present_ids
     @dissected_corpse_ids &= present_ids
+    @gone_corpse_ids &= present_ids
 
     unlooted = dead_corpses.reject { |c| @looted_corpse_ids.include?(c.id) }
     # A corpse another player is arranging or skinning is left to them until
@@ -1676,8 +1701,12 @@ class LootProcess
       loot_command = ['loot', "##{corpse.id}", @custom_loot_type].compact.reject(&:empty?).join(' ')
       # Checked here, after skinning, so a search another player made while we
       # skinned still counts.
-      if @custom_loot_type.to_s.empty? && searched_by_another_player?(corpse)
+      if @gone_corpse_ids.include?(corpse.id)
+        echo("corpse-track: skip loot ##{corpse.id} (gone when we tried to dissect it)") if $debug_mode_ct
+      elsif @custom_loot_type.to_s.empty? && searched_by_another_player?(corpse)
         echo("corpse-track: skip loot ##{corpse.id} (another player already searched it)") if $debug_mode_ct
+      elsif @custom_loot_type.to_s.empty? && searched_by_us?(corpse)
+        echo("corpse-track: skip loot ##{corpse.id} (the game searched it when we looted another corpse)") if $debug_mode_ct
       else
         loot_corpse(corpse, loot_command)
       end
@@ -1698,19 +1727,31 @@ class LootProcess
   # game's own search (OWN_SEARCH_FLAG) has not come by the end of the
   # roundtime plus OWN_SEARCH_GRACE_SECONDS. 'already been searched' ends the
   # loop too: another player's search line can go unseen, and unmatched, that
-  # reply would hang bput for its full 15 s timeout mid-combat.
+  # reply would hang bput for its full 15 s timeout mid-combat. The loot
+  # command goes out at most LOOT_GET_READY_ATTEMPTS times; when the game
+  # still has not searched the corpse after the last one, a message says the
+  # corpse was left unsearched.
   #
   # @api private
   # @param corpse [Lich::DragonRealms::CreatureInstance] the corpse being
-  #   looted, named in the debug line
+  #   looted, named in the debug line and the give-up message
   # @param loot_command [String] the command, e.g. 'loot #37702776' or
   #   'loot #37702776 treasure'
   # @return [void]
   # @note Sends game commands and waits for roundtime.
   def loot_corpse(corpse, loot_command)
     Flags.reset(OWN_SEARCH_FLAG)
-    while DRC.bput(loot_command, 'You search', 'I could not find what you were referring to', 'and get ready to search it', 'already been searched') == 'and get ready to search it'
+    tries = 0
+    loop do
+      tries += 1
+      break unless DRC.bput(loot_command, 'You search', 'I could not find what you were referring to', 'and get ready to search it', 'already been searched') == 'and get ready to search it'
       break if game_searched_corpse?
+
+      if tries >= LOOT_GET_READY_ATTEMPTS
+        DRC.message("*** combat-trainer: '#{loot_command}' still got 'get ready to search it' and no search after " \
+                    "#{LOOT_GET_READY_ATTEMPTS} tries; leaving the corpse unsearched.")
+        break
+      end
 
       echo("corpse-track: no search of ##{corpse.id} after 'get ready to search it'; looting it again") if $debug_mode_ct
     end
@@ -1750,8 +1791,9 @@ class LootProcess
     Lich::DragonRealms::Creature.in_room(:dead)
   end
 
-  # Starts reading other players' corpse lines: sets up the empty in-use and
-  # searched tables and their lock, and adds the CORPSE_WATCH_HOOK
+  # Starts reading the corpse lines: sets up the empty in-use and searched
+  # tables (other players' searches and the game's searches for us) and their
+  # lock, and adds the CORPSE_WATCH_HOOK
   # DownstreamHook (replacing a hook of that name left by an earlier run). The
   # hook passes every line on unchanged. It is removed when the script dies
   # (persist: false, and the before_dying block).
@@ -1761,6 +1803,7 @@ class LootProcess
   def watch_others_corpse_work
     @corpses_in_use = {}
     @corpses_searched_by_others = {}
+    @corpses_searched_by_us = {}
     @corpses_in_use_lock = Mutex.new
     DownstreamHook.add(CORPSE_WATCH_HOOK, proc { |server_string|
       note_others_corpse_work(server_string)
@@ -1768,8 +1811,12 @@ class LootProcess
     }, persist: false)
   end
 
-  # Notes what a server line shows another player doing to a corpse, by the
-  # corpse's exist id in the raw XML. A search (OTHERS_CORPSE_SEARCH) marks
+  # Notes what a server line shows another player, or the game for us, doing
+  # to a corpse, by the corpse's exist id in the raw XML. The game's own
+  # search for us (OWN_CORPSE_SEARCH) marks the corpse it searched as
+  # searched by us from now: a loot of a corpse that has just decayed draws a
+  # search of another corpse, and Flags and bput only see the line with its
+  # links removed. A search by another player (OTHERS_CORPSE_SEARCH) marks
   # the corpse as searched from now. Arranging or skinning
   # (OTHERS_CORPSE_WORK) marks it as in use from now, by the id in the line's
   # corpse link (CORPSE_LINK_ID). The legacy stream (lich-5 with
@@ -1784,11 +1831,16 @@ class LootProcess
   #   receives it
   # @return [void]
   # @note Runs on the thread that reads the game, for every server string, so
-  #   it returns at once unless the string names a corpse.
+  #   it returns at once unless the string names a corpse or holds our own
+  #   search line.
   def note_others_corpse_work(server_string)
-    return unless server_string.include?("'s corpse")
+    return unless server_string.include?("'s corpse") || server_string.include?('You search the ')
 
     server_string.each_line do |line|
+      if (own = OWN_CORPSE_SEARCH.match(line))
+        mark_corpse_searched(own[:id].to_i, by_us: true)
+      end
+
       # On the legacy stream (lich-5 with --keep-fe-string) a search line has
       # no corpse link, so OTHERS_CORPSE_SEARCH does not match and nothing is
       # marked. Unlike arranging or skinning, a search is not marked on every
@@ -1821,19 +1873,23 @@ class LootProcess
     end
   end
 
-  # Marks a corpse as searched by another player from now, and drops
-  # searches seen CORPSE_SEARCH_MEMORY_SECONDS ago or more. Dropping them
-  # here, and not only in {#dispose_body}, keeps the table bounded to the
-  # window even when loot_bodies is off and dispose_body never gets that far.
+  # Marks a corpse as searched from now, by another player or by the game
+  # for us, and drops searches seen CORPSE_SEARCH_MEMORY_SECONDS ago or more.
+  # Dropping them here, and not only in {#dispose_body}, keeps the tables
+  # bounded to the window even when loot_bodies is off and dispose_body
+  # never gets that far.
   #
   # @api private
-  # @param id [Integer] exist id of the corpse another player searched
+  # @param id [Integer] exist id of the searched corpse
+  # @param by_us [Boolean] true for the game's search for us
+  #   (OWN_CORPSE_SEARCH), read by {#searched_by_us?}; false for another
+  #   player's, read by {#searched_by_another_player?}
   # @return [void]
-  def mark_corpse_searched(id)
+  def mark_corpse_searched(id, by_us: false)
     now = Time.now
     @corpses_in_use_lock.synchronize do
       drop_old_searches(now)
-      @corpses_searched_by_others[id] = now
+      (by_us ? @corpses_searched_by_us : @corpses_searched_by_others)[id] = now
     end
   end
 
@@ -1849,6 +1905,20 @@ class LootProcess
     @corpses_in_use_lock.synchronize { @corpses_searched_by_others.key?(corpse.id.to_i) }
   end
 
+  # Whether the game was seen searching this corpse for us
+  # (OWN_CORPSE_SEARCH). That happens when we looted another corpse that had
+  # just decayed: the game searched this one in its place. Read when the
+  # corpse comes up for its own loot, so the hook has long since seen the
+  # line. {#forget_old_searches} and {#mark_corpse_searched} drop each search
+  # CORPSE_SEARCH_MEMORY_SECONDS after it was seen.
+  #
+  # @api private
+  # @param corpse [#id] a dead roster entry
+  # @return [Boolean]
+  def searched_by_us?(corpse)
+    @corpses_in_use_lock.synchronize { @corpses_searched_by_us.key?(corpse.id.to_i) }
+  end
+
   # Drops searches seen CORPSE_SEARCH_MEMORY_SECONDS ago or more. Marks are
   # not dropped when their corpse leaves the dead roster: the search line can
   # come before the roster shows the corpse dead.
@@ -1860,14 +1930,16 @@ class LootProcess
     @corpses_in_use_lock.synchronize { drop_old_searches(now) }
   end
 
-  # Deletes the searches seen CORPSE_SEARCH_MEMORY_SECONDS or more before
-  # now. The caller must hold @corpses_in_use_lock.
+  # Deletes the searches, other players' and the game's for us, seen
+  # CORPSE_SEARCH_MEMORY_SECONDS or more before now. The caller must hold
+  # @corpses_in_use_lock.
   #
   # @api private
   # @param now [Time] the time to measure the searches against
   # @return [void]
   def drop_old_searches(now)
     @corpses_searched_by_others.delete_if { |_id, seen| now - seen >= CORPSE_SEARCH_MEMORY_SECONDS }
+    @corpses_searched_by_us.delete_if { |_id, seen| now - seen >= CORPSE_SEARCH_MEMORY_SECONDS }
   end
 
   # Whether another player was seen arranging or skinning this corpse less
@@ -2016,7 +2088,9 @@ class LootProcess
   # learn nothing further of value from the ... mutilated remains", already
   # skinned or dissected) or no longer there ("What exactly are you trying to
   # dissect?") is recorded like a success, so the caller does not go on to
-  # arrange and skin it.
+  # arrange and skin it. A corpse that is no longer there is also recorded as
+  # gone, so {#dispose_body} sends it no loot command; one with nothing left to
+  # dissect is still looted.
   #
   # @api private
   # @param corpse [#id, #noun, nil] the dead roster entry to dissect; nil sends
@@ -2073,16 +2147,25 @@ class LootProcess
       @dissected_corpse_ids << corpse.id
       echo("corpse-track: mark ##{corpse.id} dissected") if $debug_mode_ct
       return true
-    when /You'll learn nothing/i, /What exactly are you trying to dissect/
+    when /You'll learn nothing/i
       # Nothing is left to do with this corpse. "You'll learn nothing further of
       # value from the <creature>'s mutilated remains" comes once the corpse has
       # already been skinned or dissected (seen after another player skinned
-      # it), and a skin then only gets "has already been skinned". "What exactly
-      # are you trying to dissect?" comes when the corpse decayed before the
-      # dissect. Record it as done, so it is not dissected again, nor arranged
-      # and skinned.
+      # it), and a skin then only gets "has already been skinned". Record it as
+      # done, so it is not dissected again, nor arranged and skinned. The corpse
+      # is still there, so it is still looted.
       @dissected_corpse_ids << corpse.id
       echo("corpse-track: mark ##{corpse.id} done (nothing left to dissect)") if $debug_mode_ct
+      return true
+    when /What exactly are you trying to dissect/
+      # The corpse decayed before the dissect. Record it as done, so it is not
+      # dissected again, nor arranged and skinned, and as gone, so it is not
+      # looted either: the loot that followed drew "I could not find what you
+      # were referring to."
+      @dissected_corpse_ids << corpse.id
+      @gone_corpse_ids << corpse.id
+      echo("corpse-track: mark ##{corpse.id} done (nothing left to dissect)") if $debug_mode_ct
+      echo("corpse-track: mark ##{corpse.id} gone") if $debug_mode_ct
       return true
     when /You'll gain no insights from this attempt/
       return false unless retry_fumble && @dissect_retry_once
