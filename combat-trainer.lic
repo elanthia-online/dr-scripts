@@ -421,6 +421,7 @@ module CTTargets
   def self.at_live(ignored_npcs, verb, skip_ids = [], prefer: nil, noun: nil)
     tried = Array(skip_ids).dup
     RETARGET_LIMIT.times do |send_number|
+      await_room_roster
       target = pickable(ignored_npcs, tried, prefer: prefer, noun: noun)
       return nil unless target
 
@@ -496,6 +497,95 @@ module CTTargets
   # @return [Boolean] false for nil (nothing sent) and '' (no reply)
   def self.advancing?(reply)
     ADVANCING_REPLIES.any? { |pattern| pattern.match?(reply) }
+  end
+
+  # The DownstreamHook that notes each room arrival and the prompt that
+  # closes the new room's refresh ({.watch_room_refresh}).
+  ROOM_REFRESH_HOOK = 'combat-trainer-room-refresh'
+
+  # How many seconds {.await_room_roster} waits at most for that prompt.
+  # The game closes a room's refresh within a fraction of a second, so this
+  # only bounds a refresh that never closes.
+  ROOM_ROSTER_WAIT = 2
+
+  # Seconds {.await_room_roster} pauses between looks at the roster.
+  ROOM_ROSTER_POLL = 0.05
+
+  # The most looks {.await_room_roster} takes: ROOM_ROSTER_WAIT in steps of
+  # ROOM_ROSTER_POLL. The wait ends on this count as well as on the clock, so
+  # it ends even where the clock does not move.
+  ROOM_ROSTER_POLLS = (ROOM_ROSTER_WAIT / ROOM_ROSTER_POLL).ceil
+
+  # Starts noting room arrivals and the prompt after each one, so
+  # {.await_room_roster} can tell whether the roster is the new room's yet
+  # (replacing a hook of that name left by an earlier run). Removed when the
+  # script dies (persist: false, and the before_dying block).
+  #
+  # @return [void]
+  def self.watch_room_refresh
+    @room_roster_ready = true
+    DownstreamHook.add(ROOM_REFRESH_HOOK, proc { |server_string|
+      note_room_refresh(server_string)
+      server_string
+    }, persist: false)
+  end
+
+  # Stops noting room arrivals: removes the hook {.watch_room_refresh} added
+  # and forgets an arrival still waiting for its prompt, so a later pick does
+  # not wait for a room refresh nobody is watching.
+  #
+  # @return [void]
+  def self.stop_watching_room_refresh
+    DownstreamHook.remove(ROOM_REFRESH_HOOK)
+    @room_roster_ready = nil
+  end
+
+  # Reads a server string for a room arrival (`<nav`) and a prompt. A new
+  # room's creature roster is rebuilt from the <crtrStatus> batch that follows
+  # its room objects and named at the prompt that closes that refresh, and
+  # lich-5 parses a server string before its DownstreamHooks see it, so a
+  # prompt after the last arrival means the roster is the new room's.
+  #
+  # @param server_string [String] raw XML from the game, as a DownstreamHook
+  #   receives it
+  # @return [void]
+  # @note Runs on the thread that reads the game, for every server string.
+  def self.note_room_refresh(server_string)
+    arrival = server_string.rindex('<nav')
+    prompt = server_string.rindex('<prompt')
+    if arrival && (prompt.nil? || prompt < arrival)
+      @room_roster_ready = false
+    elsif prompt
+      @room_roster_ready = true
+    end
+  end
+
+  # Whether the roster is the current room's: no arrival since the last
+  # prompt. True when the room watch is not running.
+  #
+  # @return [Boolean]
+  def self.room_roster_ready?
+    @room_roster_ready != false
+  end
+
+  # Waits for what a creature pick must not be left behind by: the
+  # roundtime first, so DRC.bput's own wait for it cannot fall between the
+  # pick and the send (a pause there, such as hunting-buddy moving to
+  # another room, sent the picked id after the move: 'bob #<id>' at a
+  # creature in the room left behind, no reply, 15 s); then, after a room arrival, the prompt that closes the
+  # new room's refresh, at most {ROOM_ROSTER_WAIT} seconds and at most
+  # {ROOM_ROSTER_POLLS} looks.
+  #
+  # @return [void]
+  # @note Waits for roundtime and pauses {ROOM_ROSTER_POLL} s at a time.
+  def self.await_room_roster
+    waitrt?
+    deadline = Time.now + ROOM_ROSTER_WAIT
+    ROOM_ROSTER_POLLS.times do
+      break if room_roster_ready? || Time.now >= deadline
+
+      pause ROOM_ROSTER_POLL
+    end
   end
 end
 
@@ -6871,6 +6961,7 @@ class TrainerProcess
     end
     return if DRSkill.getxp('Tactics') >= @combat_training_abilities_target
 
+    CTTargets.await_room_roster
     target = CTTargets.pickable(@ignored_npcs, gone_ids)
     unless target
       game_state.engage unless CTTargets.unignored(@ignored_npcs).any? { |creature| CTTargets.hidden?(creature) }
@@ -8539,7 +8630,8 @@ class CombatTrainer
     settings.retreat_threshold = Regexp.last_match(1).to_i
   end
 
-  # Builds the rest of the run from the settings: adds the ct-spellcast and last-stance
+  # Builds the rest of the run from the settings: starts the room watch creature picks wait
+  # on (CTTargets.watch_room_refresh), adds the ct-spellcast and last-stance
   # flags, sets the default stance, reads the loop tick and debug mode, and builds the
   # GameState, the SafetyProcess and the combat processes (#make_processes). It leaves
   # #running and the stop flags alone: #initialize owns them, so a stop sent while this
@@ -8549,6 +8641,7 @@ class CombatTrainer
   # @return [void]
   # @note Sends a game command (stance set) and adds two Flags.
   def setup(settings)
+    CTTargets.watch_room_refresh
     Flags.add('ct-spellcast', '^Your formation of a targeting pattern around .+ has completed\.', CTGameLine.matcher('^Your target pattern has finished forming around the area'), '^You feel fully prepared to cast your spell\.', '^Your spell pattern snaps into shape with little preparation!')
 
     Flags.add('last-stance', /^Setting your Evasion stance to (?<evasion>\d+)%,.*your Parry stance to (?<parry>\d+)%,.*your Shield stance to (?<shield>\d+)%.*?You have (?<spare>\d+) stance points left/)
@@ -11430,6 +11523,7 @@ class GameState
   #   the next try picks another creature, or finds none and returns :no_target)
   # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
   def analyze_once(combo_type, gone_ids = [])
+    CTTargets.await_room_roster
     target = CTTargets.pickable(@ignored_npcs, gone_ids)
     unless target
       echo("analyze #{combo_type}: no creature to analyze by id") if $debug_mode_ct
@@ -11556,6 +11650,7 @@ before_dying do
   fput("release spell") if DRCA.spell_preparing? && !$COMBAT_TRAINER&.hidden_after_vanish?
   DownstreamHook.remove(LootProcess::CORPSE_WATCH_HOOK)
   DownstreamHook.remove(SpellProcess::PATTERN_TARGET_HOOK)
+  CTTargets.stop_watching_room_refresh
   Flags.delete('ct-pouch-full')
   Flags.delete('pouch-needs-tie')
   Flags.delete('container-full')
