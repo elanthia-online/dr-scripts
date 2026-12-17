@@ -85,8 +85,16 @@ module CTTargets
   # been seen in game yet.
   FACE_ALREADY_REPLY = /^[^"]*?You are already facing/.freeze
 
-  # ENGAGE #<id> at a dead creature: 'The jeol moradu is already quite dead.'.
-  ENGAGE_DEAD_REPLY = /^[^"]*?is already quite dead/.freeze
+  # Any command aimed at the id of a creature that has died: 'The jeol moradu
+  # is already quite dead.'. The game gives this answer to ENGAGE, ATTACK, JAB,
+  # GOUGE, SHOOT, ANALYZE and BOB #<id> alike, most often when another
+  # character's blow killed the creature between the pick and the send. {.target_reply} reads
+  # it as :dead for every verb, so {.at_live} moves on to the next creature
+  # instead of waiting out DRC.bput's timeout.
+  DEAD_REPLY = /^[^"]*?is already quite dead/.freeze
+
+  # ENGAGE #<id> at a dead creature; the same answer as {DEAD_REPLY}.
+  ENGAGE_DEAD_REPLY = DEAD_REPLY
 
   # ENGAGE #<id> at an id the game does not know: 'What do you want to advance
   # towards?', the game's answer to ENGAGE with nothing to advance on. Its
@@ -103,6 +111,16 @@ module CTTargets
   # ENGAGE with nothing left to advance on: 'There is nothing else ...', a
   # shape the script has always waited for; it is not in a log yet.
   ENGAGE_NOTHING_REPLY = /^[^"]*?There is nothing else/.freeze
+
+  # ENGAGE #<id> at a creature already at melee that was not faced: the game
+  # turns to it and does not advance: 'You spin around to face a jeol
+  # moradu.'.
+  ENGAGE_FACED_REPLY = /^[^"]*?You spin around to face/.freeze
+
+  # ENGAGE #<id> at a creature while at melee with another one: 'You will
+  # have to retreat from your current melee first.'. Nothing to advance on,
+  # so no pause follows.
+  ENGAGE_IN_MELEE_REPLY = /^[^"]*?You will have to retreat from your current melee first/.freeze
 
   # ANALYZE, BOB, WEAVE or CIRCLE #<id> at a creature out of reach: 'You must
   # be closer to use tactical abilities on your opponent.'.
@@ -195,9 +213,10 @@ module CTTargets
   FACE_REPLY_TIMEOUT = 3
 
   # Every reply ENGAGE #<id> waits for: advancing or already at melee,
-  # nothing to advance on, a dead target, or an id the game does not know.
+  # nothing to advance on, a dead target, an id the game does not know, a
+  # turn to a creature already at melee, or melee with another creature.
   # None matches a line another player quotes, by speech or ESP.
-  ENGAGE_REPLIES = [ENGAGE_ADVANCE_REPLY, ENGAGE_NOTHING_REPLY, ENGAGE_DEAD_REPLY, ENGAGE_GONE_REPLY].freeze
+  ENGAGE_REPLIES = [ENGAGE_ADVANCE_REPLY, ENGAGE_NOTHING_REPLY, ENGAGE_DEAD_REPLY, ENGAGE_GONE_REPLY, ENGAGE_FACED_REPLY, ENGAGE_IN_MELEE_REPLY].freeze
 
   # The ENGAGE replies that mean the advance is under way, as the bput
   # result (the matched text) reads.
@@ -265,23 +284,27 @@ module CTTargets
   # @param verb [String] the command's verb, e.g. 'face'
   # @param reply [String] what DRC.bput matched
   # @return [Symbol, nil] :gone, :dead or :out_of_range from
-  #   {TARGET_REPLIES}, :syntax for {SYNTAX_REPLY}; nil for any other reply,
+  #   {TARGET_REPLIES}, :syntax for {SYNTAX_REPLY}, :dead for {DEAD_REPLY}
+  #   whatever the verb; nil for any other reply,
   #   including '' (no reply in time)
   def self.target_reply(verb, reply)
     return :syntax if SYNTAX_REPLY.match?(reply)
+    return :dead if DEAD_REPLY.match?(reply)
 
     TARGET_REPLIES.fetch(verb, {}).find { |pattern, _meaning| pattern.match?(reply) }&.last
   end
 
-  # The {TARGET_REPLIES} patterns that tell {.at_live} to drop a verb's id
-  # (gone or dead), for a caller to wait for ahead of its own replies.
+  # The patterns that tell {.at_live} to drop a verb's id (gone or dead), for
+  # a caller to wait for ahead of its own replies: the verb's own from
+  # {TARGET_REPLIES}, then {DEAD_REPLY}, which every verb can draw.
   #
   # @param verb [String, nil] a {TARGET_REPLIES} verb, e.g. 'bob'
-  # @return [Array<Regexp>] empty for nil or a verb with no such reply
+  # @return [Array<Regexp>] {DEAD_REPLY} alone for nil or a verb with no reply
+  #   of its own
   # @example
-  #   CTTargets.drop_replies('bob') # => [CTTargets::FACE_GONE_REPLY]
+  #   CTTargets.drop_replies('bob') # => [CTTargets::FACE_GONE_REPLY, CTTargets::DEAD_REPLY]
   def self.drop_replies(verb)
-    TARGET_REPLIES.fetch(verb, {}).select { |_pattern, meaning| DROP_TARGET.include?(meaning) }.keys
+    TARGET_REPLIES.fetch(verb, {}).select { |_pattern, meaning| DROP_TARGET.include?(meaning) }.keys | [DEAD_REPLY]
   end
 
   # The verb a dance, Tactics or fatigue action acts on a creature with,
@@ -6532,7 +6555,8 @@ class TrainerProcess
                  'Try being out of sight',
                  'You move into position',
                  'already stalking',
-                 'discovers you, ruining your hiding place')
+                 'discovers you, ruining your hiding place',
+                 CTTargets::DEAD_REPLY)
       end
       echo('hide_action: no creature to stalk by id') if reply.nil? && $debug_mode_ct
       DRC.bput('stop stalk', "You're not stalking anything though", 'You stop stalking') if ['You move into position', 'already stalking'].include?(reply)
@@ -6615,7 +6639,7 @@ class TrainerProcess
     return if DRC.right_hand.nil?
 
     target, = CTTargets.at_live(@ignored_npcs, 'smite') do |creature|
-      DRC.bput(CTTargets.command_at('smite', creature.id), "Drawing strength from your conviction", "Drawing upon holy wrath", "You aren't close enough", CTTargets::SMITE_GONE_REPLY)
+      DRC.bput(CTTargets.command_at('smite', creature.id), "Drawing strength from your conviction", "Drawing upon holy wrath", "You aren't close enough", CTTargets::SMITE_GONE_REPLY, CTTargets::DEAD_REPLY)
     end
     echo('smite: no creature to smite by id') if target.nil? && $debug_mode_ct
   end
@@ -6730,7 +6754,7 @@ class TrainerProcess
     stunned = nil
     if wielded && DRC.hide?
       stunned, = CTTargets.at_live(@ignored_npcs, 'ambush') do |creature|
-        DRC.bput(CTTargets.command_at('ambush stun', creature.id), 'Wouldn\'t it be better if you used a melee weapon?', 'You must be hidden or invisible to ambush', 'You aren\'t close enough to attack', 'You don\'t have enough focus', 'You don\'t think you have enough focus', 'Roundtime', 'is already out cold')
+        DRC.bput(CTTargets.command_at('ambush stun', creature.id), 'Wouldn\'t it be better if you used a melee weapon?', 'You must be hidden or invisible to ambush', 'You aren\'t close enough to attack', 'You don\'t have enough focus', 'You don\'t think you have enough focus', 'Roundtime', 'is already out cold', CTTargets::DEAD_REPLY)
       end
       waitrt?
     end
@@ -6782,7 +6806,8 @@ class TrainerProcess
           'You don\'t have enough focus',
           'You don\'t think you have enough focus',
           'Snipe dirt at somebody',
-          'Roundtime'
+          'Roundtime',
+          CTTargets::DEAD_REPLY
         )
       end
       dirt_in_hand = reply != 'Roundtime'
@@ -6852,7 +6877,7 @@ class TrainerProcess
       return
     end
 
-    reply = DRC.bput(CTTargets.command_at('analyze', target.id), 'roundtime', CTTargets::ANALYZE_GONE_REPLY, 'Your analysis reveals a massive opening', /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/, 'You fail to find any holes', 'There is nothing else', 'Face what', 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack', 'Bumbling, you slip')
+    reply = DRC.bput(CTTargets.command_at('analyze', target.id), 'roundtime', CTTargets::ANALYZE_GONE_REPLY, CTTargets::DEAD_REPLY, 'Your analysis reveals a massive opening', /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/, 'You fail to find any holes', 'There is nothing else', 'Face what', 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack', 'Bumbling, you slip')
     if CTTargets::DROP_TARGET.include?(CTTargets.target_reply('analyze', reply))
       next_count = gone_ids.empty? ? fail_count : fail_count + 1
       warn_nothing_to_analyze if next_count > @analyze_retry_count
@@ -7107,7 +7132,9 @@ class AttackProcess
 
   # The other replies that end #dance's wait. dance_actions can name any verb, so an
   # action the game performed is recognised by its Roundtime line; "Analyze what?" is
-  # analyze's reply when nothing is faced. The rest are the replies with no Roundtime
+  # analyze's reply when nothing is faced, and "You fail to find any holes in the
+  # moradu's defenses." its reply when it finds no opening, which has no roundtime
+  # (seen in game, 2026-12-18). The rest are the replies with no Roundtime
   # line of the other verbs the sample profiles dance with, as the script and lich-5
   # already match them for those verbs: stalk ('You move into position', 'Stalk what',
   # 'Try being out of sight', 'already stalking'), engage ('You begin to advance' and
@@ -7116,7 +7143,7 @@ class AttackProcess
   # arrives first matches neither list and is read past. A verb whose reply is in
   # neither list and has no roundtime waits DANCE_REPLY_TIMEOUT seconds.
   DANCE_DONE_REPLIES = [
-    'Roundtime', 'Analyze what',
+    'Roundtime', 'Analyze what', 'You fail to find any holes',
     /^[^"]*?You move into position/, /^[^"]*?Stalk what/, /^[^"]*?Try being out of sight/,
     /^[^"]*?already stalking/,
     /^[^"]*?You begin to (?:stealthily )?advance/, /^[^"]*?You are already advancing/,
@@ -7396,7 +7423,7 @@ class AttackProcess
       # Whether it can be backstabbed is judged for that creature.
       target, reply = CTTargets.at_live(game_state.ignored_npcs, command.split.first, skip_ids) do |creature|
         sent = backstabbing && !game_state.stabbable?(creature.noun) ? location_command : command
-        DRC.bput(CTTargets.command_at(sent, creature.id), 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY)
+        DRC.bput(CTTargets.command_at(sent, creature.id), 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, CTTargets::DEAD_REPLY)
       end
       unless target
         echo('attack_melee: the creature to attack is gone') if $debug_mode_ct
@@ -7462,7 +7489,7 @@ class AttackProcess
     # let waitrt? handle the actual roundtime from XML. See issue #7529.
     attack_verb = attack_action.split(' ').first
     target, = CTTargets.at_live(game_state.ignored_npcs, attack_verb) do |creature|
-      DRC.bput(CTTargets.command_at(attack_action, creature.id), /you #{Regexp.escape(attack_verb)}/i, 'roundtime', 'What are you trying to')
+      DRC.bput(CTTargets.command_at(attack_action, creature.id), /you #{Regexp.escape(attack_verb)}/i, 'roundtime', 'What are you trying to', CTTargets::DEAD_REPLY)
     end
     unless target
       echo("attack_thrown: no creature to #{attack_verb} at by id") if $debug_mode_ct
@@ -7600,8 +7627,16 @@ class AttackProcess
     # rather than relying on the first message returned from bput.
     Flags.reset('ct-ranged-ammo')
 
-    target, result = CTTargets.at_live(game_state.ignored_npcs, command, prefer: @aim_target_id) do |creature|
-      DRC.bput(CTTargets.command_at(command, creature.id), FIRE_REPLY, /isn't loaded/i, /There is nothing/i, /But your/i, /I could not find/i, /with no effect and falls (to the ground|to your feet)/i, /Face what/i, /How can you (poach|snipe)/i, /you don't feel like fighting right now/i, /That weapon must be in your right hand to fire/i, /But you don't have a ranged weapon in your hand to fire with/i)
+    fire_replies = [FIRE_REPLY, /isn't loaded/i, /There is nothing/i, /But your/i, /I could not find/i, /with no effect and falls (to the ground|to your feet)/i, /Face what/i, /How can you (poach|snipe)/i, /you don't feel like fighting right now/i, /That weapon must be in your right hand to fire/i, /But you don't have a ranged weapon in your hand to fire with/i]
+    if @aimed_bare
+      # #aim fell back to a bare AIM at the creature faced, whose id is not known, so the
+      # shot goes bare too and lands on that creature.
+      target = true
+      result = DRC.bput(command, *fire_replies)
+    else
+      target, result = CTTargets.at_live(game_state.ignored_npcs, command, prefer: @aim_target_id) do |creature|
+        DRC.bput(CTTargets.command_at(command, creature.id), *fire_replies, CTTargets::DEAD_REPLY)
+      end
     end
     unless target
       echo("shoot_aimed: no creature to #{command} by id") if $debug_mode_ct
@@ -7756,7 +7791,7 @@ class AttackProcess
         if @rt_actions.include?(first_word)
           # An attack filler goes to the aimed creature (or the next live one) by id, last.
           target, = CTTargets.at_live(game_state.ignored_npcs, first_word, prefer: @aim_target_id) do |creature|
-            DRC.bput(CTTargets.command_at(action, creature.id), matches)
+            DRC.bput(CTTargets.command_at(action, creature.id), matches + [CTTargets::DEAD_REPLY])
           end
           echo("attack_aimed: no creature for the aim filler '#{action.strip}'") if target.nil? && $debug_mode_ct
         else
@@ -7891,7 +7926,7 @@ class AttackProcess
   # @note Sends game commands (the action, and engage or face #<id>).
   def execute_aiming_action?(action, game_state)
     target, reply = CTTargets.at_live(game_state.ignored_npcs, action.split.first, prefer: @aim_target_id) do |creature|
-      DRC.bput(CTTargets.command_at(action, creature.id), 'Roundtime', 'close enough', 'What are you', 'There is nothing', 'must be closer', 'Bumbling, you slip')
+      DRC.bput(CTTargets.command_at(action, creature.id), 'Roundtime', 'close enough', 'What are you', 'There is nothing', 'must be closer', 'Bumbling, you slip', CTTargets::DEAD_REPLY)
     end
     return false unless target
 
@@ -7980,8 +8015,18 @@ class AttackProcess
       /You don't seem to be able to move to do that/
     ]
 
+    # AIM #<id> at a creature other than the one faced while at melee: 'You are too
+    # closely engaged and will have to retreat first.', then 'You are unable to aim at
+    # the void-black moth because you cannot face it.'. A bare AIM aims at the creature faced, as aim did before
+    # it named an id, so that is sent once instead.
+    faced_only_messages = [
+      /You are too closely engaged and will have to retreat first/,
+      /You are unable to aim at .* because you cannot face it/
+    ]
+
+    @aimed_bare = false
     target, result = CTTargets.at_live(game_state.ignored_npcs, 'aim', prefer: @aim_target_id) do |creature|
-      DRC.bput(CTTargets.command_at('aim', creature.id), *aim_success_messages, *unloaded_messages, *no_enemy_messages, *wait_and_retry_messages)
+      DRC.bput(CTTargets.command_at('aim', creature.id), *aim_success_messages, *unloaded_messages, *no_enemy_messages, *wait_and_retry_messages, *faced_only_messages, CTTargets::DEAD_REPLY)
     end
     unless target
       echo('aim: no creature to aim at by id') if $debug_mode_ct
@@ -7989,9 +8034,18 @@ class AttackProcess
       return
     end
 
+    if faced_only_messages.any? { |pattern| pattern.match?(result.to_s) }
+      echo("aim: ##{target.id} is not the creature faced at melee, aiming at the one faced") if $debug_mode_ct
+      result = DRC.bput('aim', *aim_success_messages, *unloaded_messages, *no_enemy_messages, *wait_and_retry_messages)
+      # The bare AIM went to the creature faced, whose id is not known here; the shot
+      # that follows goes bare as well (see #shoot_aimed).
+      target = nil
+      @aimed_bare = true
+    end
+
     case result
     when *aim_success_messages
-      @aim_target_id = target.id
+      @aim_target_id = target&.id
       game_state.loaded = true
       @aimed_give_up_warned = false
       check_firing_time
@@ -8687,7 +8741,7 @@ class GameState
   ANALYZE_ATTEMPTS = 3
   # The replies #analyze_for_combo waits for after ANALYZE <combo> #<id>.
   ANALYZE_COMBO_REPLIES = ['cannot repeat', CTTargets::ANALYZE_GONE_REPLY, 'by landing an? .*', 'You need to hold', 'You must be closer',
-                           'You fail to find any', 'What are you trying to attack\?'].freeze
+                           'You fail to find any', 'What are you trying to attack\?', CTTargets::DEAD_REPLY].freeze
   # The moves of a revealed combo in an analyze reply ("... by landing a punch, a gouge,
   # and a gouge.").
   ANALYZE_COMBO_MOVES = /by landing an? (.*)\.$/
@@ -8770,7 +8824,7 @@ class GameState
   # The game's answer to STOMP or POUNCE when there is nothing to attack.
   NOTHING_TO_ATTACK_REPLY = /^What are you trying to attack/
   # Every reply #stomp waits for after STOMP.
-  STOMP_REPLIES = (STOMP_SUCCESS_REPLIES + STOMP_NOT_READY_REPLIES + [NOTHING_TO_ATTACK_REPLY] + STOMP_NOT_KNOWN_REPLIES).freeze
+  STOMP_REPLIES = (STOMP_SUCCESS_REPLIES + STOMP_NOT_READY_REPLIES + [NOTHING_TO_ATTACK_REPLY] + STOMP_NOT_KNOWN_REPLIES + [CTTargets::DEAD_REPLY]).freeze
   # The replies to POUNCE that mean the pounce landed. No pounce success line has been
   # logged by the fleet; these are the shapes the script has always matched. Anchored
   # as STOMP_SUCCESS_REPLIES are.
@@ -8781,7 +8835,7 @@ class GameState
   POUNCE_NOT_READY_REPLY = /^[^"]*?You're too tired from the last time you pounced on some prey/
   # Every reply #pounce waits for after POUNCE, CTTargets::SYNTAX_REPLY included: no
   # `pounce #<id>` has been logged, so a refusal of the id form must end the wait too.
-  POUNCE_REPLIES = (POUNCE_SUCCESS_REPLIES + [NOTHING_TO_ATTACK_REPLY, POUNCE_NOT_KNOWN_REPLY, POUNCE_NOT_READY_REPLY, CTTargets::SYNTAX_REPLY]).freeze
+  POUNCE_REPLIES = (POUNCE_SUCCESS_REPLIES + [NOTHING_TO_ATTACK_REPLY, POUNCE_NOT_KNOWN_REPLY, POUNCE_NOT_READY_REPLY, CTTargets::DEAD_REPLY, CTTargets::SYNTAX_REPLY]).freeze
   # Seconds after a POUNCE that #pounce tries again even when the game's ready line has
   # not come (a pounce that did not go off sends none). A ranger's ready lines came 154
   # seconds apart while pouncing on cooldown (2026-10-31); a retry that finds the ability
@@ -10323,6 +10377,8 @@ class GameState
       # Nothing to attack or face: the id is passed over for the next creature
       CTTargets::SMITE_GONE_REPLY,
       CTTargets::FACE_GONE_REPLY,
+      # The creature died before the maneuver landed: the id is passed over too
+      CTTargets::DEAD_REPLY,
       # Your ranged weapon is unloaded
       /^You prepare the shot, but stop when you realize/,
       # Maneuver is still on cooldown
