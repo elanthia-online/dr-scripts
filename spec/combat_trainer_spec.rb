@@ -13529,7 +13529,7 @@ RSpec.describe LootProcess do
       lp = LootProcess.allocate
       { skin: true, dissect: true, dissect_for_thanatology: false, arrange_for_dissect: false, arrange_count: 1,
         arrange_all: false, arrange_types: {}, tie_bundle: false, dissect_cycle_skills: ['Skinning', 'First Aid'],
-        skinned_corpse_ids: [], dissected_corpse_ids: [], looted_corpse_ids: [],
+        skinned_corpse_ids: [], dissected_corpse_ids: [], looted_corpse_ids: [], untyped_arrange_nouns: [],
         corpses_in_use: {}, corpses_searched_by_others: {}, corpses_in_use_lock: Mutex.new, loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0, last_rites: false, last_rites_timer: Time.now,
         custom_loot_type: '', necro_store: true, necro_count: 5, current_harvest_count: 0, necro_container: 'satchel',
         equipment_manager: double('EquipmentManager', stow_weapon: nil, wield_weapon?: nil, is_listed_item?: false) }
@@ -14736,7 +14736,7 @@ RSpec.describe LootProcess do
     def build_gate_loot
       lp = LootProcess.allocate
       { skin: true, arrange_for_dissect: true, arrange_count: 1, arrange_all: false,
-        arrange_types: {}, tie_bundle: false, skinned_corpse_ids: [] }.each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
+        arrange_types: {}, tie_bundle: false, skinned_corpse_ids: [], untyped_arrange_nouns: [] }.each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
       lp
     end
 
@@ -14835,6 +14835,120 @@ RSpec.describe LootProcess do
       lp = build_gate_loot
       lp.send(:arrange_mob, 'rat', gate_game_state, corpse)
       expect(lp.instance_variable_get(:@skinned_corpse_ids)).to include(111)
+    end
+  end
+
+  # "arrange #id for skin" on a creature that has no skin answers "That
+  # creature cannot produce skins." and arranges nothing; arrange_mob then
+  # falls back to a plain "arrange #id". The game gives the same answer for
+  # every corpse of that creature, so once a noun has said it, later corpses
+  # of that noun go straight to the plain arrange instead of spending a
+  # command on the refused one first. Real lines: Mahe's log 2026-12-10
+  # 00:29:37 NZDT (void-black umbral moth 33946259).
+  describe 'creature that cannot produce the arrange type' do
+    moth_refusal = 'That creature cannot produce skins.'
+    moth_arranged = "You begin to arrange the moth's corpse in a manner that, while making the process of " \
+                    'obtaining a part more difficult, guarantees a greater reward.'
+
+    let(:sent) { [] }
+
+    after(:each) { DownstreamHook.remove(LootProcess::CORPSE_WATCH_HOOK) }
+
+    # A LootProcess built by its own initialize, so the state arrange_mob reads
+    # is whatever the real constructor sets up.
+    def skinning_loot_process(skinning)
+      $test_data = OpenStruct.new(spells: OpenStruct.new(rituals: {}), items: OpenStruct.new(gem_nouns: []))
+      settings = OpenStruct.new(skinning: skinning, thanatology: { 'ritual_type' => 'cycle' }, zombie: {}, bonebug: {},
+                                necromancer_healing: {}, loot_bodies: true, loot_delay: 0)
+      LootProcess.new(settings, double('EquipmentManager', stow_weapon: nil, wield_weapon?: nil, is_listed_item?: false))
+    end
+
+    def skinnable_game_state
+      double('GameState', skinnable?: true, necro_casting?: false)
+    end
+
+    # Answer each command with the lines listed for its exact text, the way
+    # lich-5 DRC.bput does (the first line any pattern matches returns that
+    # pattern's matched text). Stops a runaway loop instead of hanging.
+    def game_answers(map)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        raise "arrange loop did not stop: #{sent.first(4).inspect}..." if sent.size > 8
+
+        regexes = patterns.flatten.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
+        line = map.fetch(command, '')
+        regexes.lazy.map { |regex| line.match(regex) }.find(&:itself).to_a.first || ''
+      end
+    end
+
+    def moth(id) = OpenStruct.new(id: id, noun: 'moth', name: 'void-black umbral moth')
+
+    it 'arranges the second moth plainly at once after the first moth said it cannot produce skins' do
+      first = moth(33_946_259)
+      second = moth(33_946_260)
+      Lich::DragonRealms::Creature._set_room([first, second])
+      lp = skinning_loot_process('skin' => true, 'arrange_count' => 1)
+      game_answers('arrange #33946259 for skin' => moth_refusal, 'arrange #33946259' => moth_arranged,
+                   'arrange #33946260 for skin' => moth_refusal, 'arrange #33946260' => moth_arranged)
+
+      lp.send(:arrange_mob, 'moth', skinnable_game_state, first)
+      lp.send(:arrange_mob, 'moth', skinnable_game_state, second)
+
+      expect(sent).to eq(['arrange #33946259 for skin', 'arrange #33946259', 'arrange #33946260'])
+    end
+
+    it 'still asks a different creature for skins after the moth refused' do
+      moth_corpse = moth(33_946_259)
+      rat_corpse = OpenStruct.new(id: 111, noun: 'rat', name: 'a giant rat')
+      Lich::DragonRealms::Creature._set_room([moth_corpse, rat_corpse])
+      lp = skinning_loot_process('skin' => true, 'arrange_count' => 1)
+      game_answers('arrange #33946259 for skin' => moth_refusal, 'arrange #33946259' => moth_arranged,
+                   'arrange #111 for skin' => 'You begin to arrange the rat\'s corpse.')
+
+      lp.send(:arrange_mob, 'moth', skinnable_game_state, moth_corpse)
+      lp.send(:arrange_mob, 'rat', skinnable_game_state, rat_corpse)
+
+      expect(sent.last).to eq('arrange #111 for skin')
+    end
+
+    it 'keeps the all-variant for a moth already known to refuse skins' do
+      first = moth(33_946_259)
+      second = moth(33_946_260)
+      Lich::DragonRealms::Creature._set_room([first, second])
+      lp = skinning_loot_process('skin' => true, 'arrange_all' => true)
+      game_answers('arrange all #33946259 for skin' => moth_refusal, 'arrange all #33946259' => moth_arranged,
+                   'arrange all #33946260' => moth_arranged)
+
+      lp.send(:arrange_mob, 'moth', skinnable_game_state, first)
+      lp.send(:arrange_mob, 'moth', skinnable_game_state, second)
+
+      expect(sent).to eq(['arrange all #33946259 for skin', 'arrange all #33946259', 'arrange all #33946260'])
+    end
+
+    it 'still spends every configured arrange on a moth already known to refuse skins' do
+      first = moth(33_946_259)
+      second = moth(33_946_260)
+      Lich::DragonRealms::Creature._set_room([first, second])
+      lp = skinning_loot_process('skin' => true, 'arrange_count' => 2)
+      game_answers('arrange #33946259 for skin' => moth_refusal, 'arrange #33946259' => moth_arranged,
+                   'arrange #33946260' => moth_arranged)
+
+      lp.send(:arrange_mob, 'moth', skinnable_game_state, first)
+      lp.send(:arrange_mob, 'moth', skinnable_game_state, second)
+
+      expect(sent).to eq(['arrange #33946259 for skin', 'arrange #33946259', 'arrange #33946259',
+                          'arrange #33946260', 'arrange #33946260'])
+    end
+
+    it 'gives up on the corpse instead of looping when the plain arrange is refused too' do
+      first = moth(33_946_259)
+      Lich::DragonRealms::Creature._set_room([first])
+      lp = skinning_loot_process('skin' => true, 'arrange_count' => 1)
+      game_answers('arrange #33946259 for skin' => moth_refusal, 'arrange #33946259' => moth_refusal)
+
+      lp.send(:arrange_mob, 'moth', skinnable_game_state, first)
+
+      expect(sent).to eq(['arrange #33946259 for skin', 'arrange #33946259'])
     end
   end
 
