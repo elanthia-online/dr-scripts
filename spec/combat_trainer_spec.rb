@@ -150,7 +150,7 @@ def build_game_state(**attrs)
   defaults = {
     currently_whirlwinding: false
   }
-  state = double('GameState', defaults.merge(attrs))
+  state = instance_double(GameState, defaults.merge(attrs))
   allow(state).to receive(:sheath_whirlwind_offhand)
   allow(state).to receive(:wield_whirlwind_offhand)
   state
@@ -3814,7 +3814,7 @@ RSpec.describe ManipulateProcess do
 
   def gs_double(**attrs)
     defaults = { danger: false, construct_mode?: false }
-    double('GameState', defaults.merge(attrs))
+    instance_double(GameState, defaults.merge(attrs))
   end
 
   # Live, hostile creatures are now sourced from Creature.targets, keyed by id.
@@ -4158,7 +4158,7 @@ RSpec.describe AttackProcess do
       engage: nil, set_dance_queue: nil, next_dance_action: 'bob',
       next_clean_up_step: nil
     }
-    double('GameState', defaults.merge(attrs))
+    instance_double(GameState, defaults.merge(attrs))
   end
 
   before(:each) do
@@ -4775,7 +4775,7 @@ RSpec.describe AbilityProcess do
 
   def gs_double(**attrs)
     defaults = { npcs: ['rat'], cooldown_timers: {}, can_face?: true, danger: false, stomp: nil, pounce: nil, melee_weapon_skill?: true }
-    double('GameState', defaults.merge(attrs))
+    instance_double(GameState, defaults.merge(attrs))
   end
 
   describe '#execute' do
@@ -5015,7 +5015,7 @@ RSpec.describe LootProcess do
       stowing?: false, currently_whirlwinding: false,
       summoned_info: nil, weapon_name: 'javelin', weapon_skill: 'Polearms'
     }
-    state = double('GameState', defaults.merge(attrs))
+    state = instance_double(GameState, defaults.merge(attrs))
     allow(state).to receive(:need_bundle=) { |val| allow(state).to receive(:need_bundle).and_return(val) }
     allow(state).to receive(:mob_died=)
     state
@@ -5394,7 +5394,7 @@ RSpec.describe SetupProcess do
 
   # +weapon_training+ is the hunt's own weapon_training (GameState#weapon_training).
   def gs_double(weapon_skill:, skill_done: true, weapon_training: nil)
-    state = double('GameState')
+    state = instance_double(GameState)
     allow(state).to receive(:skill_done?).and_return(skill_done)
     allow(state).to receive(:weapon_skill).and_return(weapon_skill)
     allow(state).to receive(:weapon_training).and_return(weapon_training)
@@ -5685,7 +5685,7 @@ RSpec.describe 'Multi-tick simulation' do
     mp.instance_variable_set(:@ignored_npcs, [])
     Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(1, 'rat', 'a giant rat')])
 
-    gs = double('GameState', danger: false, construct_mode?: false)
+    gs = instance_double(GameState, danger: false, construct_mode?: false)
     allow(gs).to receive(:construct?).and_return(false)
 
     manip_count = 0
@@ -5787,7 +5787,7 @@ RSpec.describe 'Nil and type-confused settings' do
     allow(DRC).to receive(:message)
     allow(DRSkill).to receive(:getxp).and_return(0)
     allow(DRSkill).to receive(:getrank).and_return(100)
-    gs = double('GameState')
+    gs = instance_double(GameState)
     allow(gs).to receive(:skill_done?).and_return(true)
     allow(gs).to receive(:weapon_skill).and_return(nil)
     allow(gs).to receive(:weapon_training).and_return(nil)
@@ -5816,7 +5816,7 @@ RSpec.describe 'Nil and type-confused settings' do
                                              Lich::DragonRealms::CreatureInstance.new(2, 'kobold', 'a kobold')
                                            ])
 
-    gs = double('GameState', danger: false, construct_mode?: false)
+    gs = instance_double(GameState, danger: false, construct_mode?: false)
     allow(gs).to receive(:construct?).and_return(false)
 
     expect { mp.execute(gs) }.not_to raise_error
@@ -6046,7 +6046,7 @@ RSpec.describe ManipulateProcess do
   end
 
   def build_game_state(**attrs)
-    state = double('GameState', { danger: false, construct_mode?: false }.merge(attrs))
+    state = instance_double(GameState, { danger: false, construct_mode?: false }.merge(attrs))
     allow(state).to receive(:construct?).and_return(false)
     allow(state).to receive(:construct)
     state
@@ -6327,7 +6327,7 @@ RSpec.describe CTChildScript do
 
     it "TrainerProcess runs Locksmithing as combat-trainer's child" do
       trainer = TrainerProcess.allocate
-      game_state = double('GameState', danger: false)
+      game_state = instance_double(GameState, danger: false)
       allow(trainer).to receive(:select_ability).with(game_state).and_return('Locksmithing')
       allow(trainer).to receive(:waitrt?)
       allow(Script).to receive(:start_child).and_return(nil)
@@ -6370,7 +6370,7 @@ RSpec.describe SafetyProcess do
       finish_killing?: false,
       hidden_after_vanish?: false
     }
-    state = double('GameState', defaults.merge(attrs))
+    state = instance_double(GameState, defaults.merge(attrs))
     allow(state).to receive(:danger=)
     allow(state).to receive(:note_vanish_escape)
     state
@@ -8604,7 +8604,7 @@ RSpec.describe SpellProcess do
 
   def build_game_state(**attrs)
     defaults = { casting: false }
-    double('GameState', defaults.merge(attrs))
+    instance_double(GameState, defaults.merge(attrs))
   end
 
   def setup_moon_mage_with_moonblade
@@ -9006,7 +9006,7 @@ RSpec.describe SpellProcess do
     it 'stores the weapon before the ritual and restores it after' do
       allow(DRCMM).to receive(:update_astral_data).and_return(nil)
       instance = build_spell_process
-      gs = double('GameState')
+      gs = instance_double(GameState)
       allow(gs).to receive(:reset_stance=)
       expect(gs).to receive(:stow_or_store_weapon).ordered
       expect(gs).to receive(:restore_weapon).ordered
@@ -9019,7 +9019,7 @@ RSpec.describe SpellProcess do
       allow(DRCA).to receive(:ritual)
       instance = build_spell_process
       allow(instance).to receive(:check_invoke)
-      gs = double('GameState', stow_or_store_weapon: nil, restore_weapon: nil)
+      gs = instance_double(GameState, stow_or_store_weapon: nil, restore_weapon: nil)
       allow(gs).to receive(:reset_stance=)
 
       instance.send(:cast_ritual, data, gs)
@@ -9037,7 +9037,7 @@ RSpec.describe SpellProcess do
       allow(DRCA).to receive(:ritual)
       instance = build_spell_process
       allow(instance).to receive(:check_invoke)
-      gs = double('GameState', stow_or_store_weapon: nil, restore_weapon: nil)
+      gs = instance_double(GameState, stow_or_store_weapon: nil, restore_weapon: nil)
       allow(gs).to receive(:reset_stance=)
 
       instance.send(:cast_ritual, data, gs)
@@ -9053,7 +9053,7 @@ RSpec.describe SpellProcess do
       allow(DRCA).to receive(:ritual)
       instance = build_spell_process
       allow(instance).to receive(:check_invoke)
-      gs = double('GameState', stow_or_store_weapon: nil, restore_weapon: nil)
+      gs = instance_double(GameState, stow_or_store_weapon: nil, restore_weapon: nil)
       allow(gs).to receive(:reset_stance=)
 
       instance.send(:cast_ritual, data, gs)
@@ -9067,7 +9067,7 @@ RSpec.describe SpellProcess do
       allow(DRCA).to receive(:ritual)
       instance = build_spell_process
       allow(instance).to receive(:check_invoke)
-      gs = double('GameState', stow_or_store_weapon: nil, restore_weapon: nil)
+      gs = instance_double(GameState, stow_or_store_weapon: nil, restore_weapon: nil)
       allow(gs).to receive(:reset_stance=)
 
       instance.send(:cast_ritual, { 'ritual' => true }, gs)
@@ -9080,7 +9080,7 @@ RSpec.describe SpellProcess do
     it 'resets stance after the ritual' do
       allow(DRCMM).to receive(:update_astral_data).and_return(nil)
       instance = build_spell_process
-      gs = double('GameState', stow_or_store_weapon: nil, restore_weapon: nil)
+      gs = instance_double(GameState, stow_or_store_weapon: nil, restore_weapon: nil)
       expect(gs).to receive(:reset_stance=).with(true)
       instance.send(:cast_ritual, { 'ritual' => true }, gs)
     end
@@ -10283,7 +10283,7 @@ RSpec.describe SpellProcess do
 
     describe '#check_offensive selection gate' do
       def build_offensive_state
-        double('GameState', casting: false, npcs: ['a kobold'],
+        instance_double(GameState, casting: false, npcs: ['a kobold'],
                             is_offense_allowed?: true, dancing?: false,
                             sort_by_rate_then_rank: ['Warding'])
       end
@@ -10433,7 +10433,7 @@ RSpec.describe SpellProcess do
         buff_force_cambrinth: nil,
         disabled_spells: Set.new(['bad'])
       )
-      gs = double('GameState', casting: false)
+      gs = instance_double(GameState, casting: false)
       allow(gs).to receive(:casting_weapon_buff=)
 
       # Must prepare the healthy buff, never the disabled one.
@@ -10460,7 +10460,7 @@ RSpec.describe SpellProcess do
         training_cyclic_timer: Time.now,
         disabled_spells: Set.new(['ward'])
       )
-      gs = double('GameState', casting: false, is_offense_allowed?: false)
+      gs = instance_double(GameState, casting: false, is_offense_allowed?: false)
       # Returns its input so, if the filter let 'Warding' through, it would be
       # selected and prepare_spell would run -- the filter is what prevents it.
       allow(gs).to receive(:sort_by_rate_then_rank) { |arr| arr }
@@ -10488,7 +10488,7 @@ RSpec.describe SpellProcess do
       # let the disabled spell through, `data` would resolve to it and
       # prepare_spell would be called -- i.e. the filter, not `return unless data`,
       # is what keeps prepare_spell from running.
-      gs = double('GameState', casting: false, npcs: ['an orc'],
+      gs = instance_double(GameState, casting: false, npcs: ['an orc'],
                                is_offense_allowed?: true, dancing?: false,
                                sort_by_rate_then_rank: ['Debilitation'])
 
@@ -11358,7 +11358,7 @@ RSpec.describe 'Spell and ability flags match only the game line' do
       it 'keeps the starlight spells when another player talks about starlight' do
         buffs = { 'Blur' => { 'abbrev' => 'blur', 'starlight_threshold' => 0 } }
         instance = registered_spell_process(buff_spells: buffs)
-        game_state = double('GameState', casting_regalia: false)
+        game_state = instance_double(GameState, casting_regalia: false)
         allow(game_state).to receive(:regalia_cancel=)
         allow(DRC).to receive(:message)
         player_shapes('I do not have enough starlight').each_value do |line|
@@ -11372,7 +11372,7 @@ RSpec.describe 'Spell and ability flags match only the game line' do
       it 'drops the starlight spells on the game line' do
         buffs = { 'Blur' => { 'abbrev' => 'blur', 'starlight_threshold' => 0 } }
         instance = registered_spell_process(buff_spells: buffs)
-        game_state = double('GameState', casting_regalia: false)
+        game_state = instance_double(GameState, casting_regalia: false)
         allow(game_state).to receive(:regalia_cancel=)
         allow(DRC).to receive(:message)
         deliver('You do not have enough starlight to cast that.')
@@ -11681,7 +11681,7 @@ RSpec.describe LootProcess do
       stowing?: false,
       currently_whirlwinding: false
     }
-    state = double('GameState', defaults.merge(attrs))
+    state = instance_double(GameState, defaults.merge(attrs))
     allow(state).to receive(:unlootable)
     allow(state).to receive(:lootable?).and_return(true)
     state
@@ -12553,7 +12553,7 @@ RSpec.describe TrainerProcess do
       currently_whirlwinding: false,
       npcs: []
     }
-    state = double('GameState', defaults.merge(attrs))
+    state = instance_double(GameState, defaults.merge(attrs))
     allow(state).to receive(:sheath_whirlwind_offhand)
     allow(state).to receive(:wield_whirlwind_offhand)
     allow(state).to receive(:engage_slow)
@@ -12884,7 +12884,7 @@ RSpec.describe 'TrainerProcess#execute Recall' do
       .and_return([OpenStruct.new(id: 333, noun: 'goblin', name: 'a goblin')])
     allow(DRC).to receive(:bput)
 
-    build_trainer.execute(double('GameState', danger: false))
+    build_trainer.execute(instance_double(GameState, danger: false))
 
     expect(DRC).to have_received(:bput)
       .with('recall #333', 'Roundtime', 'You are far too occupied', 'You search your mind')
@@ -12895,7 +12895,7 @@ RSpec.describe 'TrainerProcess#execute Recall' do
     allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([])
     allow(DRC).to receive(:bput)
 
-    build_trainer.execute(double('GameState', danger: false))
+    build_trainer.execute(instance_double(GameState, danger: false))
 
     expect(DRC).not_to have_received(:bput)
   end
@@ -12914,7 +12914,7 @@ RSpec.describe 'TrainerProcess#execute Recall' do
       allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([pet, mob])
       allow(DRC).to receive(:bput)
 
-      build_pet_trainer.execute(double('GameState', danger: false))
+      build_pet_trainer.execute(instance_double(GameState, danger: false))
 
       expect(DRC).to have_received(:bput)
         .with('recall #333', 'Roundtime', 'You are far too occupied', 'You search your mind')
@@ -12925,7 +12925,7 @@ RSpec.describe 'TrainerProcess#execute Recall' do
       allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([pet])
       allow(DRC).to receive(:bput)
 
-      build_pet_trainer.execute(double('GameState', danger: false))
+      build_pet_trainer.execute(instance_double(GameState, danger: false))
 
       expect(DRC).not_to have_received(:bput)
     end
@@ -12966,7 +12966,7 @@ RSpec.describe 'TrainerProcess#execute Favor Orb' do
   end
 
   def idle_state
-    double('GameState', danger: false, casting: false, cooldown_timers: {}, retreating?: false)
+    instance_double(GameState, danger: false, casting: false, cooldown_timers: {}, retreating?: false)
   end
 
   include GameLineFeed
@@ -13208,7 +13208,7 @@ RSpec.describe 'GameState summoned-weapon store/restore' do
     end
 
     def appraise_state(retreating: false)
-      double('GameState', retreating?: retreating)
+      instance_double(GameState, retreating?: retreating)
     end
 
     before(:each) do
@@ -13408,7 +13408,7 @@ RSpec.describe 'TrainerProcess#check_heavens' do
     tp = build_heavens_trainer
     allow(tp).to receive(:determine_time)
     allow(DRCMM).to receive(:get_telescope?).and_return(true)
-    gs = double('GameState')
+    gs = instance_double(GameState)
     expect(gs).to receive(:stow_or_store_weapon).ordered
     expect(gs).to receive(:restore_weapon).ordered
     tp.send(:check_heavens, gs)
@@ -13417,7 +13417,7 @@ RSpec.describe 'TrainerProcess#check_heavens' do
   it 'observes the sky when a telescope is retrieved' do
     tp = build_heavens_trainer(have_telescope: true)
     allow(DRCMM).to receive(:get_telescope?).and_return(true)
-    gs = double('GameState', stow_or_store_weapon: nil, restore_weapon: nil)
+    gs = instance_double(GameState, stow_or_store_weapon: nil, restore_weapon: nil)
     expect(tp).to receive(:determine_time)
     tp.send(:check_heavens, gs)
   end
@@ -13425,7 +13425,7 @@ RSpec.describe 'TrainerProcess#check_heavens' do
   it 'skips observing but still restores the weapon when the telescope cannot be retrieved' do
     tp = build_heavens_trainer(have_telescope: true)
     allow(DRCMM).to receive(:get_telescope?).and_return(false)
-    gs = double('GameState')
+    gs = instance_double(GameState)
     expect(gs).to receive(:stow_or_store_weapon)
     expect(tp).not_to receive(:determine_time)
     expect(gs).to receive(:restore_weapon)
@@ -13434,7 +13434,7 @@ RSpec.describe 'TrainerProcess#check_heavens' do
 
   it 'observes without a telescope check when have_telescope is false' do
     tp = build_heavens_trainer(have_telescope: false)
-    gs = double('GameState', stow_or_store_weapon: nil, restore_weapon: nil)
+    gs = instance_double(GameState, stow_or_store_weapon: nil, restore_weapon: nil)
     expect(DRCMM).not_to receive(:get_telescope?)
     expect(tp).to receive(:determine_time)
     tp.send(:check_heavens, gs)
@@ -13446,7 +13446,7 @@ RSpec.describe 'TrainerProcess#check_heavens' do
     tp = build_heavens_trainer(have_telescope: true, equipment_manager: em)
     allow(tp).to receive(:determine_time)
     allow(DRCMM).to receive(:get_telescope?).and_return(true)
-    gs = double('GameState', stow_or_store_weapon: nil, restore_weapon: nil)
+    gs = instance_double(GameState, stow_or_store_weapon: nil, restore_weapon: nil)
     expect { tp.send(:check_heavens, gs) }.not_to raise_error
   end
 
@@ -13519,7 +13519,7 @@ RSpec.describe 'TrainerProcess#meraud_commune' do
       weapon_skill: 'Large Edged',
       cooldown_timers: {}
     }
-    state = double('GameState', defaults.merge(attrs))
+    state = instance_double(GameState, defaults.merge(attrs))
     allow(state).to receive(:blessed_room=)
     state
   end
@@ -16058,7 +16058,7 @@ RSpec.describe LootProcess do
   end
 
   def necro_game_state(construct: false)
-    state = double('GameState', necro_casting?: false, cfb_active?: false, cfw_active?: false,
+    state = instance_double(GameState, necro_casting?: false, cfb_active?: false, cfw_active?: false,
                                 weapon_name: 'javelin', weapon_skill: 'Polearms')
     allow(state).to receive(:construct?).and_return(construct)
     allow(state).to receive(:construct)
@@ -16186,7 +16186,7 @@ RSpec.describe LootProcess do
   let(:corpse) { OpenStruct.new(id: 111, noun: 'rat', name: 'a giant rat') }
 
   def dissect_game_state
-    state = double('GameState')
+    state = instance_double(GameState)
     allow(state).to receive(:dissectable?).and_return(true)
     allow(state).to receive(:construct)
     allow(state).to receive(:undissectable)
@@ -16470,7 +16470,7 @@ RSpec.describe LootProcess do
     def player_shapes(text) = [%([General][Mallory] "#{text}"), %(Mallory says, "#{text}"), %(Mallory whispers, "#{text}")]
 
     def corpse_game_state
-      gs = double('GameState', skinnable?: true, necro_casting?: false, need_bundle: false, blessed_room: false)
+      gs = instance_double(GameState, skinnable?: true, necro_casting?: false, need_bundle: false, blessed_room: false)
       allow(gs).to receive(:dissectable?).and_return(true)
       allow(gs).to receive(:unskinnable)
       allow(gs).to receive(:undissectable)
@@ -16795,7 +16795,7 @@ RSpec.describe LootProcess do
     let(:fumble) { "With all the grace of a crocodile in dancer's shoes, you utterly fumble the attempt.  You'll gain no insights from this attempt." }
 
     def finished_game_state
-      gs = double('GameState', skinnable?: true, dissectable?: true, necro_casting?: false, need_bundle: false)
+      gs = instance_double(GameState, skinnable?: true, dissectable?: true, necro_casting?: false, need_bundle: false)
       allow(gs).to receive(:sort_by_rate_then_rank) { |skills, _priority| skills }
       allow(gs).to receive(:undissectable)
       allow(gs).to receive(:unskinnable)
@@ -16939,7 +16939,7 @@ RSpec.describe LootProcess do
       DRRoom.dead_npcs = ['rat']
       Lich::DragonRealms::Creature._set_room([corpse])
       allow(DRC).to receive(:bput).and_return('You pray fervently')
-      gs = double('GameState', blessed_room: true)
+      gs = instance_double(GameState, blessed_room: true)
       allow(gs).to receive(:mob_died=)
       build_dispose_loot.dispose_body(gs)
       expect(DRC).to have_received(:bput).with('pray #111', any_args)
@@ -16952,7 +16952,7 @@ RSpec.describe LootProcess do
       DRRoom.dead_npcs = ['rat']
       Lich::DragonRealms::Creature._set_room([])
       allow(DRC).to receive(:bput).and_return('Roundtime')
-      gs = double('GameState', blessed_room: true, necro_casting?: false)
+      gs = instance_double(GameState, blessed_room: true, necro_casting?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -16967,7 +16967,7 @@ RSpec.describe LootProcess do
       DRRoom.dead_npcs = ['rat']
       Lich::DragonRealms::Creature._set_room([corpse])
       allow(DRC).to receive(:bput).and_return('You search')
-      gs = double('GameState', blessed_room: false, necro_casting?: false)
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -16981,7 +16981,7 @@ RSpec.describe LootProcess do
       DRRoom.dead_npcs = ['rat']
       Lich::DragonRealms::Creature._set_room([corpse])
       allow(DRC).to receive(:bput).and_return('You search')
-      gs = double('GameState', blessed_room: false, necro_casting?: false)
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -16995,7 +16995,7 @@ RSpec.describe LootProcess do
       DRRoom.dead_npcs = ['rat']
       Lich::DragonRealms::Creature._set_room([corpse])
       allow(DRC).to receive(:bput).and_return('You search')
-      gs = double('GameState', blessed_room: false, necro_casting?: false)
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -17012,7 +17012,7 @@ RSpec.describe LootProcess do
       DRRoom.dead_npcs = ['rat']
       Lich::DragonRealms::Creature._set_room([corpse])
       allow(DRC).to receive(:bput).and_return('already been searched')
-      gs = double('GameState', blessed_room: false, necro_casting?: false)
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -17028,7 +17028,7 @@ RSpec.describe LootProcess do
       DRRoom.dead_npcs = ['rat']
       Lich::DragonRealms::Creature._set_room([corpse])
       allow(DRC).to receive(:bput).and_return('You search')
-      gs = double('GameState', blessed_room: false, necro_casting?: false)
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -17049,7 +17049,7 @@ RSpec.describe LootProcess do
       DRRoom.dead_npcs = %w[rat rat]
       Lich::DragonRealms::Creature._set_room([corpse, fresh])
       allow(DRC).to receive(:bput).and_return('You search')
-      gs = double('GameState', blessed_room: false, necro_casting?: false)
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -17070,7 +17070,7 @@ RSpec.describe LootProcess do
       DRRoom.dead_npcs = %w[rat rat]
       Lich::DragonRealms::Creature._set_room([corpse, other])
       allow(DRC).to receive(:bput).and_return('You search')
-      gs = double('GameState', blessed_room: false, necro_casting?: false)
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -17089,7 +17089,7 @@ RSpec.describe LootProcess do
       DRRoom.dead_npcs = %w[rat rat]
       Lich::DragonRealms::Creature._set_room([corpse, other])
       allow(DRC).to receive(:bput).and_return('You search')
-      gs = double('GameState', blessed_room: false, necro_casting?: false)
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -17108,7 +17108,7 @@ RSpec.describe LootProcess do
       # Only #111 is still present; 999/888/777 are ids of corpses that decayed.
       Lich::DragonRealms::Creature._set_room([corpse])
       allow(DRC).to receive(:bput).and_return('You search')
-      gs = double('GameState', blessed_room: false, necro_casting?: false)
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -17156,7 +17156,7 @@ RSpec.describe LootProcess do
     def moradu(id) = OpenStruct.new(id: id, noun: 'moradu', name: 'jeol moradu')
 
     def loot_game_state
-      gs = double('GameState', necro_casting?: false, blessed_room: false, skinnable?: false, dissectable?: false)
+      gs = instance_double(GameState, necro_casting?: false, blessed_room: false, skinnable?: false, dissectable?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -17302,7 +17302,7 @@ RSpec.describe LootProcess do
         skinned_at = Time.now
         allow(Time).to receive(:now).and_return(skinned_at)
         deliver(legacy_knife_line)
-        gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
+        gs = instance_double(GameState, mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
                                  finish_spell_casting?: false, stowing?: false)
         allow(gs).to receive(:mob_died=)
         allow(gs).to receive(:next_clean_up_step)
@@ -17431,7 +17431,7 @@ RSpec.describe LootProcess do
       lp = started_loot_process
       deliver(qizhan_knife_line)
       Lich::DragonRealms::Creature._set_room([moradu(44308433)])
-      gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
+      gs = instance_double(GameState, mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
                                finish_spell_casting?: false, stowing?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:next_clean_up_step)
@@ -17452,7 +17452,7 @@ RSpec.describe LootProcess do
       allow(Time).to receive(:now).and_return(skinned_at)
       deliver(qizhan_knife_line)
       allow(Time).to receive(:now).and_return(skinned_at + 15)
-      gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
+      gs = instance_double(GameState, mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
                                finish_spell_casting?: false, stowing?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:next_clean_up_step)
@@ -17471,7 +17471,7 @@ RSpec.describe LootProcess do
       skinned_at = Time.now
       allow(Time).to receive(:now).and_return(skinned_at)
       deliver(qizhan_knife_line)
-      gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
+      gs = instance_double(GameState, mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
                                finish_spell_casting?: false, stowing?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:next_clean_up_step)
@@ -17839,7 +17839,7 @@ RSpec.describe LootProcess do
   # referring to." in hunting logs.
   describe 'corpse presence follows the Creature roster' do
     def presence_game_state
-      gs = double('GameState', blessed_room: false, necro_casting?: false)
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:sheath_whirlwind_offhand)
       allow(gs).to receive(:wield_whirlwind_offhand)
@@ -17937,7 +17937,7 @@ RSpec.describe LootProcess do
     it 'does not wait in clean-up for a corpse another player was working when the roster has no corpse' do
       DRRoom.dead_npcs = ['moth']
       Lich::DragonRealms::Creature._set_room([])
-      gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
+      gs = instance_double(GameState, mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
                                finish_spell_casting?: false, stowing?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:next_clean_up_step)
@@ -17956,7 +17956,7 @@ RSpec.describe LootProcess do
 
   describe 'corpse-existence gates' do
     def gate_game_state
-      gs = double('GameState')
+      gs = instance_double(GameState)
       allow(gs).to receive(:skinnable?).and_return(true)
       allow(gs).to receive(:necro_casting?).and_return(false)
       allow(gs).to receive(:need_bundle).and_return(false)
@@ -18096,7 +18096,7 @@ RSpec.describe LootProcess do
     end
 
     def skinnable_game_state
-      double('GameState', skinnable?: true, necro_casting?: false)
+      instance_double(GameState, skinnable?: true, necro_casting?: false)
     end
 
     # Answer each command with the line listed for its exact text, picked as
@@ -18193,7 +18193,7 @@ RSpec.describe LootProcess do
 
     def bundle_game_state
       need_bundle = true
-      gs = double('GameState', skinnable?: true, necro_casting?: false)
+      gs = instance_double(GameState, skinnable?: true, necro_casting?: false)
       allow(gs).to receive(:need_bundle) { need_bundle }
       allow(gs).to receive(:need_bundle=) { |value| need_bundle = value }
       allow(gs).to receive(:summoned_info).and_return(nil)
@@ -18436,7 +18436,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'stops after combat_analyze_retry_count retries when nothing can be faced (hidden creatures)' do
       trainer = build_trainer(analyze_retry_count: 3)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       sent = record_bput('analyze' => 'Analyze what', 'face next' => 'Face what')
 
       trainer.send(:analyze, game_state, 0)
@@ -18447,7 +18447,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'engages and stops after combat_analyze_retry_count retries when face next says there is nothing else' do
       trainer = build_trainer(analyze_retry_count: 2)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       sent = record_bput('analyze' => 'Analyze what', 'face next' => 'There is nothing else')
 
       trainer.send(:analyze, game_state, 0)
@@ -18458,7 +18458,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'analyzes the new target once face next turns to one' do
       trainer = build_trainer(analyze_retry_count: 3)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       sent = record_bput('analyze' => ['Analyze what', 'roundtime'], 'face next' => 'You turn')
 
       trainer.send(:analyze, game_state, 0)
@@ -18468,7 +18468,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'analyzes the target face next turns to even with combat_analyze_retry_count 0' do
       trainer = build_trainer(analyze_retry_count: 0)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       sent = record_bput('analyze' => ['Analyze what', 'roundtime'], 'face next' => 'You turn')
 
       trainer.send(:analyze, game_state, 0)
@@ -18478,7 +18478,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'does not count the first turn to a new target as a failed try' do
       trainer = build_trainer(analyze_retry_count: 1)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'], 'face next' => 'You turn')
 
       trainer.send(:analyze, game_state, 0)
@@ -18488,7 +18488,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'counts face-next misses and "no holes" retries against one shared limit' do
       trainer = build_trainer(analyze_retry_count: 1)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'], 'face next' => 'Face what')
 
       trainer.send(:analyze, game_state, 0)
@@ -18498,7 +18498,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'still stops when every turn lands on a target that answers "Analyze what?"' do
       trainer = build_trainer(analyze_retry_count: 3)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       sent = record_bput('analyze' => 'Analyze what', 'face next' => 'You turn')
 
       trainer.send(:analyze, game_state, 0)
@@ -18509,7 +18509,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'gives only one free turn per call, even when misses come between turns' do
       trainer = build_trainer(analyze_retry_count: 1)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       sent = record_bput('analyze' => 'Analyze what', 'face next' => ['You turn', 'Face what', 'You turn', 'Face what'])
 
       trainer.send(:analyze, game_state, 0)
@@ -18519,7 +18519,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'counts later turns even when a weakness comes between them (no uncapped turn/weakness cycle)' do
       trainer = build_trainer(analyze_retry_count: 3)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       weakness = 'You reveal a slight weakness'
       sent = record_bput('analyze' => ['Analyze what', weakness] * 20, 'face next' => 'You turn')
 
@@ -18531,7 +18531,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'counts later turns even when a "no holes" miss comes between them' do
       trainer = build_trainer(analyze_retry_count: 3)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'] * 20, 'face next' => 'You turn')
 
       trainer.send(:analyze, game_state, 0)
@@ -18542,7 +18542,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'tells the player once per run when it gives up with nothing to face' do
       trainer = build_trainer(analyze_retry_count: 1)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       allow(DRC).to receive(:message)
       record_bput('analyze' => 'Analyze what', 'face next' => 'Face what')
 
@@ -18553,7 +18553,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'words the give-up message to fit when every face next turned to a target that answered "Analyze what?"' do
       trainer = build_trainer(analyze_retry_count: 0)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       allow(DRC).to receive(:message)
       sent = record_bput('analyze' => 'Analyze what', 'face next' => 'You turn')
 
@@ -18566,7 +18566,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'gives up quietly when the last try found no holes' do
       trainer = build_trainer(analyze_retry_count: 1)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       allow(DRC).to receive(:message)
       record_bput('analyze' => 'You fail to find any holes')
 
@@ -18577,7 +18577,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
     it 'keeps a weakness combo going past the retry limit until the massive opening (the intended combo)' do
       trainer = build_trainer(analyze_retry_count: 1)
-      game_state = double('GameState', can_engage?: true, engage: nil)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
       weakness = 'You reveal a slight weakness'
       sent = record_bput('analyze' => [weakness, weakness, weakness, weakness, 'Your analysis reveals a massive opening'])
 
@@ -18606,7 +18606,7 @@ RSpec.describe 'Retry caps inside one tick' do
     describe '#aim' do
       it "gives up after 3 retries a second apart when the game keeps saying you can't move" do
         attack = build_attack
-        game_state = double('GameState', 'loaded=': nil)
+        game_state = instance_double(GameState, 'loaded=': nil)
         sent = record_bput(default: "You don't seem to be able to move to do that")
 
         attack.send(:aim, game_state)
@@ -18619,7 +18619,7 @@ RSpec.describe 'Retry caps inside one tick' do
       it 'marks the weapon for a reload check on the next tick when it gives up' do
         attack = build_attack
         attack.instance_variable_set(:@firing_check, 2)
-        game_state = double('GameState', 'loaded=': nil)
+        game_state = instance_double(GameState, 'loaded=': nil)
         record_bput(default: "Strangely, you don't feel like fighting right now")
 
         attack.send(:aim, game_state)
@@ -18630,7 +18630,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
       it 'prints the give-up message once until an aim succeeds' do
         attack = build_attack
-        game_state = double('GameState', 'loaded=': nil)
+        game_state = instance_double(GameState, 'loaded=': nil)
         stuck = "Strangely, you don't feel like fighting right now"
         record_bput('aim' => [stuck, stuck, stuck, stuck, stuck, stuck, stuck, stuck, 'You begin to target', stuck])
 
@@ -18643,7 +18643,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
       it 'aims once the status clears within the retries' do
         attack = build_attack
-        game_state = double('GameState', 'loaded=': nil)
+        game_state = instance_double(GameState, 'loaded=': nil)
         sent = record_bput('aim' => ["Strangely, you don't feel like fighting right now", 'You begin to target'])
 
         attack.send(:aim, game_state)
@@ -18657,7 +18657,7 @@ RSpec.describe 'Retry caps inside one tick' do
     describe '#shoot_aimed' do
       it "gives up after 3 retries a second apart when the game keeps saying you don't feel like fighting" do
         attack = build_attack
-        game_state = double('GameState', action_taken: nil)
+        game_state = instance_double(GameState, action_taken: nil)
         sent = record_bput(default: "Strangely, you don't feel like fighting right now")
 
         attack.send(:shoot_aimed, 'shoot', game_state)
@@ -18670,7 +18670,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
       it 'stops swapping when the weapon keeps reporting it is not in the right hand' do
         attack = build_attack
-        game_state = double('GameState', action_taken: nil)
+        game_state = instance_double(GameState, action_taken: nil)
         allow(attack).to receive(:fput).with('swap right').and_return('You swap')
         sent = record_bput(default: 'That weapon must be in your right hand to fire')
 
@@ -18682,7 +18682,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
       it 'counts the snipe-to-shoot fallback against the same retry budget' do
         attack = build_attack
-        game_state = double('GameState', action_taken: nil)
+        game_state = instance_double(GameState, action_taken: nil)
         sent = record_bput('snipe' => 'How can you snipe', 'shoot' => "Strangely, you don't feel like fighting right now")
 
         attack.send(:shoot_aimed, 'snipe', game_state)
@@ -18693,7 +18693,7 @@ RSpec.describe 'Retry caps inside one tick' do
 
       it 'falls back to a plain shoot once when a snipe is refused' do
         attack = build_attack
-        game_state = double('GameState', action_taken: nil)
+        game_state = instance_double(GameState, action_taken: nil)
         sent = record_bput('snipe' => 'How can you snipe', 'shoot' => 'You fire')
 
         attack.send(:shoot_aimed, 'snipe', game_state)
