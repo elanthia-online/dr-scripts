@@ -109,15 +109,28 @@ module CTTargets
   }.freeze
 
   # The {.target_reply} answers that mean the id is no use any more, so
-  # {.at_live} drops it and tries the next creature.
+  # {.at_live} drops it and tries the next creature. :out_of_range is not
+  # one: the creature is still there, so {.at_live} hands that reply back
+  # and the caller engages, as it does for the plain out-of-reach replies.
+  # :syntax is not one either: it is a fault in the command, which another
+  # id would not fix.
   DROP_TARGET = %i[gone dead].freeze
 
   # How many creatures {.at_live} sends to in one call when each answers
   # gone or dead, so a roster that lags the game cannot hold the caller.
   RETARGET_LIMIT = 3
 
+  # How many seconds {.face_live} waits for a reply to FACE #<id>. The game
+  # answers FACE at once, so a reply it does not list is not worth the
+  # default 15 seconds of DRC.bput, which in TrainerProcess#analyze can
+  # come several times in one tick.
+  FACE_REPLY_TIMEOUT = 3
+
   # Every reply ENGAGE waits for: advancing or already at melee, nothing to
-  # advance on, or a dead target.
+  # advance on, or a dead target. The dead pattern here is still the
+  # unanchored one, so a quoted line can end the wait; it moves to
+  # {ENGAGE_DEAD_REPLY} with the rest of this list once every pattern in it
+  # is anchored, which changes the text the bput returns.
   ENGAGE_REPLIES = [/^You (are already|begin to) (stealthily )?(advanc(e|ing)|at melee)/, /^There is nothing else/, /is already quite dead/, /^What do you want to advance towards/].freeze
 
   # The ENGAGE replies that mean the advance is under way, as the bput
@@ -228,6 +241,23 @@ module CTTargets
     creature.flag_active?('hidden')
   end
 
+  # Whether the creature's <crtrStatus> says it is flying, as a creature
+  # that is 'flying too high for you to attack' should be.
+  #
+  # @param creature [Lich::DragonRealms::CreatureInstance]
+  # @return [Boolean]
+  def self.flying?(creature)
+    creature.flag_active?('flying')
+  end
+
+  # The ids of the live creatures that are flying, for a caller that must
+  # turn away from them (as skip_ids to {.face_live}).
+  #
+  # @return [Array<Integer>]
+  def self.flying_ids
+    Lich::DragonRealms::Creature.targets.select { |creature| flying?(creature) }.map(&:id)
+  end
+
   # Sends a command at a live creature by id, picking the creature right
   # before each send: the first in {.unignored} that is not hidden and not
   # in +skip_ids+. When {.target_reply} says the creature is gone or dead,
@@ -244,7 +274,9 @@ module CTTargets
   # @return [Array(Lich::DragonRealms::CreatureInstance, String), nil] the
   #   creature last sent to and its reply, which can still be a gone or dead
   #   reply when the last allowed send got one; nil when no creature was left
-  #   to send to
+  #   to send to. An out-of-reach (:out_of_range) or :syntax reply comes back
+  #   here as it is, with no other creature tried: an out-of-reach creature
+  #   is there to engage, and the caller does that.
   # @example
   #   target, reply = CTTargets.at_live(@ignored_npcs, 'face') do |creature|
   #     DRC.bput(CTTargets.command_at('face', creature.id), CTTargets::FACE_TURNED_REPLY)
@@ -275,11 +307,11 @@ module CTTargets
   #   when no creature is left to turn to and a hidden one is in the room
   #   (skipped or not), so FACE would not help; [:none, nil] when there is
   #   nothing to turn to, every send drew a gone or dead reply, or no reply
-  #   came in time
+  #   it knows came within {FACE_REPLY_TIMEOUT} seconds
   # @note Sends game commands (FACE #<id>).
   def self.face_live(ignored_npcs, skip_ids = [])
     target, reply = at_live(ignored_npcs, 'face', skip_ids) do |creature|
-      face_reply = DRC.bput(command_at('face', creature.id), FACE_TURNED_REPLY, FACE_GONE_REPLY, FACE_DEAD_REPLY)
+      face_reply = DRC.bput(command_at('face', creature.id), { 'timeout' => FACE_REPLY_TIMEOUT }, FACE_TURNED_REPLY, FACE_GONE_REPLY, FACE_DEAD_REPLY)
       Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(face_reply)
       face_reply
     end
@@ -6626,11 +6658,11 @@ class AttackProcess
     waitrt?
 
     # reget patterns only match the game's own lines, not other players' speech/ESP.
+    # Out of reach in the air: turn to a live creature that is not flying, by id, and wait
+    # 5 seconds when there is none to turn to.
     if reget(5, '^[^"]*?flying too high for you to attack')
-      case CTTargets.face_next('There is nothing', 'You turn to face', 'Face what')
-      when 'There is nothing'
-        pause 5
-      end
+      outcome, = CTTargets.face_live(game_state.ignored_npcs, CTTargets.flying_ids)
+      pause 5 unless outcome == :faced
     end
 
     if reget(5, '^You can\'t backstab that')
