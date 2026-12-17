@@ -286,7 +286,7 @@ RSpec.describe Restock do
   end
 
   # ===========================================================================
-  # #purchase_item -- clerk vs buy flow (foot gun fix)
+  # #purchase_item -- wandering-NPC, clerk and buy flows (foot gun fix)
   # ===========================================================================
   describe '#purchase_item' do
     it 'uses ask-for flow when item has a clerk' do
@@ -314,139 +314,49 @@ RSpec.describe Restock do
       expect(DRCT).to have_received(:buy_item).with(5678, 'arrow')
       expect(DRCT).not_to have_received(:walk_to)
     end
-  end
 
-  # ===========================================================================
-  # #order_from_wandering_npc? -- find the NPC, then ORDER from it
-  # Replies from Emeshest's 2026-12-04 log (theurgist, Shard):
-  #   "You decide to purchase the primer and pay the black-robed theurgist 250 Dokoras."
-  #   "You realize you don't have that much."
-  # ===========================================================================
-  describe '#order_from_wandering_npc?' do
-    let(:item) do
-      make_item('name' => 'wolf primer', 'wandering_npc' => 'theurgist', 'order_number' => 103, 'size' => 1, 'price' => 250)
-    end
-    let(:instance) { build_instance }
-    let(:theurgist) { 'pale black-robed theurgist' }
+    context 'with a wandering_npc item' do
+      let(:item) do
+        make_item('name' => 'wolf primer', 'wandering_npc' => 'theurgist', 'order_number' => 103, 'size' => 1, 'price' => 250)
+      end
+      let(:instance) { build_instance }
 
-    before do
-      DRRoom.npcs = [theurgist]
-      allow(DRC).to receive(:wait_for_script_to_complete)
-      allow(DRC).to receive(:message)
-    end
-
-    after { DRRoom.npcs = [] }
-
-    it 'is the purchase flow purchase_item uses for a wandering_npc item' do
-      allow(instance).to receive(:order_from_wandering_npc?).and_return(false)
-      allow(DRCT).to receive(:buy_item)
-
-      expect(instance.send(:purchase_item, item, 'Shard')).to be false
-      expect(instance).to have_received(:order_from_wandering_npc?).with(item, 'Shard')
-      expect(DRCT).not_to have_received(:buy_item)
-    end
-
-    it 'runs find with the town and NPC, then orders the menu number' do
-      allow(DRC).to receive(:bput)
-        .and_return('You decide to purchase the primer and pay the black-robed theurgist 250 Dokoras.')
-
-      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be true
-      expect(DRC).to have_received(:wait_for_script_to_complete).with('find', %w[shard theurgist])
-      expect(DRC).to have_received(:bput).with('order 103 from theurgist', { 'no_resend' => true }, anything, anything)
-    end
-
-    it 'passes "boar" for Boar Clan, the form find accepts' do
-      allow(DRC).to receive(:bput).and_return('You decide to purchase the primer')
-
-      instance.send(:order_from_wandering_npc?, item, 'Boar Clan')
-
-      expect(DRC).to have_received(:wait_for_script_to_complete).with('find', %w[boar theurgist])
-    end
-
-    it 'leaves the town out for a town find does not know' do
-      allow(DRC).to receive(:bput).and_return('You decide to purchase the primer')
-
-      instance.send(:order_from_wandering_npc?, item, 'Hibarnhvidar')
-
-      expect(DRC).to have_received(:wait_for_script_to_complete).with('find', ['theurgist'])
-    end
-
-    it 'does not order when find did not put the NPC in the room' do
-      DRRoom.npcs = ['Sentinel Janeros']
-      allow(DRC).to receive(:bput)
-
-      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
-      expect(DRC).not_to have_received(:bput)
-    end
-
-    it 'does not match a longer word that contains the NPC noun' do
-      DRRoom.npcs = ['theurgists']
-      allow(DRC).to receive(:bput)
-
-      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
-      expect(DRC).not_to have_received(:bput)
-    end
-
-    it 'sends the paid ORDER with no_resend, so a type-ahead or wait line never buys twice' do
-      allow(DRC).to receive(:bput).and_return('You decide to purchase the primer')
-
-      instance.send(:order_from_wandering_npc?, item, 'Shard')
-
-      expect(DRC).to have_received(:bput).with('order 103 from theurgist', { 'no_resend' => true }, anything, anything)
-    end
-
-    it "treats the monk's \"don't have enough\" reply as short of coin" do
-      DRRoom.npcs = ['monk']
-      monk_item = item.merge('wandering_npc' => 'monk', 'order_number' => 4)
-      allow(DRC).to receive(:bput) do |_command, _options, *patterns|
-        "You realize you don't have enough coins." if patterns.any? { |p| p.match?("You realize you don't have enough coins.") }
+      before do
+        allow(DRC).to receive(:message)
+        allow(DRCT).to receive(:buy_item)
+        allow(DRCT).to receive(:walk_to)
       end
 
-      expect(instance.send(:order_from_wandering_npc?, monk_item, 'Boar Clan')).to be false
-      expect(DRC).to have_received(:message).with(/Not enough coin/)
-    end
+      it 'orders the menu number from the NPC in the town being restocked' do
+        allow(DRCT).to receive(:order_from_npc_result).and_return(:bought)
 
-    it 'returns false without retrying when short of coin' do
-      allow(DRC).to receive(:bput).and_return("You realize you don't have that much.")
+        instance.send(:purchase_item, item, 'Shard')
 
-      expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
-      expect(DRC).to have_received(:bput).once
-    end
-
-    # One ORDER per item purchase: any reply the patterns don't settle stops
-    # buying, never a second ORDER and never inferred from the hands
-    # (OSXLich-Doug on lich-5#2537: Q1 on the retry, F4 on hand inference).
-    context 'when the outcome is unknown' do
-      it 'stops after one ORDER when it times out with the NPC still present' do
-        allow(DRC).to receive(:bput).and_return('')
-
-        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
-        expect(DRC).to have_received(:bput).once
-        expect(DRC).to have_received(:message).with(/No known reply from theurgist/)
+        expect(DRCT).to have_received(:order_from_npc_result).with('theurgist', 103, 'Shard').once
+        expect(DRCT).not_to have_received(:buy_item)
+        expect(DRCT).not_to have_received(:walk_to)
       end
 
-      it 'stops after one ORDER and one search when the NPC walked off during the order' do
-        allow(DRC).to receive(:bput) do
-          DRRoom.npcs = []
-          ''
+      it 'returns true without a message when the NPC sold the item' do
+        allow(DRCT).to receive(:order_from_npc_result).and_return(:bought)
+
+        expect(instance.send(:purchase_item, item, 'Shard')).to be true
+        expect(DRC).not_to have_received(:message)
+      end
+
+      {
+        no_coins: /Not enough coin to buy wolf primer from theurgist/,
+        hands_full: /Hands are full; not buying wolf primer from theurgist/,
+        not_found: /Could not find theurgist in Shard; not buying wolf primer/,
+        timeout: /No known reply from theurgist to the order for wolf primer; not buying more/
+      }.each do |result, message|
+        it "returns false with its own message when the result is :#{result}" do
+          allow(DRCT).to receive(:order_from_npc_result).and_return(result)
+
+          expect(instance.send(:purchase_item, item, 'Shard')).to be false
+          expect(DRC).to have_received(:message).with(message)
+          expect(DRCT).to have_received(:order_from_npc_result).once
         end
-        allow(DRC).to receive(:wait_for_script_to_complete) { DRRoom.npcs = [theurgist] }
-
-        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
-        expect(DRC).to have_received(:wait_for_script_to_complete).once
-        expect(DRC).to have_received(:bput).once
-      end
-
-      it 'returns false for an unmatched reply even when an item is now in hand' do
-        held = []
-        allow(DRCI).to receive(:held_ids) { held.dup }
-        allow(DRC).to receive(:bput) do
-          held << '4400001' # an unrelated GET, or a sale in wording we don't know
-          'Sorry, you may only type ahead 1 command.'
-        end
-
-        expect(instance.send(:order_from_wandering_npc?, item, 'Shard')).to be false
-        expect(DRC).to have_received(:bput).once
       end
     end
   end
