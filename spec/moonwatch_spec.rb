@@ -1416,13 +1416,12 @@ RSpec.describe 'moonwatch.lic' do
           end
         end
 
-        # Lich.open_sqlite_db with its Ruby busy handler (lich-5 5.23.0+).
+        # Lich.open_sqlite_db with its Ruby busy handler.
         def stub_busy_wait_helper(&open)
-          stub_const('Lich::SQLiteBusyWait', Module.new)
           allow(Lich).to receive(:open_sqlite_db, &open)
         end
 
-        it 'opens the DB with Lich.open_sqlite_db when Lich has the Ruby busy handler, and closes it' do
+        it 'opens the DB with Lich.open_sqlite_db, and closes it' do
           opened = []
           stub_busy_wait_helper { |path| SQLite3::Database.new(path).tap { |db| opened << db } }
           expect(SQLite3::Database).to receive(:new).once.and_call_original # only the stub's
@@ -1431,23 +1430,6 @@ RSpec.describe 'moonwatch.lic' do
           expect(Lich).to have_received(:open_sqlite_db).with(@path)
           expect(opened.size).to eq(1)
           expect(opened.first).to be_closed
-        end
-
-        it 'opens a plain connection when Lich has no open_sqlite_db' do
-          expect(Lich.respond_to?(:open_sqlite_db)).to be false
-          expect(SQLite3::Database).to receive(:new).with(@path).once.and_call_original
-          expect(described_class.existing_target('moon', db_path: @path)).to eq(';eq respond("hi")')
-        end
-
-        # Lich 5.17.3-5.22.0: open_sqlite_db only sets SQLite's C busy timeout,
-        # which holds the GVL while it waits for a lock.
-        it 'opens a plain connection when Lich.open_sqlite_db has no Ruby busy handler' do
-          expect(defined?(Lich::SQLiteBusyWait)).to be_nil
-          allow(Lich).to receive(:open_sqlite_db)
-          expect(SQLite3::Database).to receive(:new).with(@path).once.and_call_original
-
-          expect(described_class.existing_target('moon', db_path: @path)).to eq(';eq respond("hi")')
-          expect(Lich).not_to have_received(:open_sqlite_db)
         end
 
         it 'returns nil after waiting out a lock the alias service holds' do

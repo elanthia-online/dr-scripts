@@ -469,9 +469,7 @@ class SmeltDeeds
   # @param settings [OpenStruct] get_settings
   # @return [String]
   def self.crafting_town(settings)
-    return DRCC.crafting_hometown(settings) if defined?(DRCC) && DRCC.respond_to?(:crafting_hometown)
-
-    settings.force_crafting_town || settings.hometown
+    DRCC.crafting_hometown(settings)
   end
 
   # @return [String] noun and name together, for matching
@@ -955,7 +953,7 @@ class SmeltDeeds
   def reach_crucible(town)
     ref = nil
     settings = load_settings
-    if DRCC.respond_to?(:use_private_forge?) && DRCC.use_private_forge?(settings) && DRCC.go_to_private_forge(town, settings)
+    if DRCC.use_private_forge?(settings) && DRCC.go_to_private_forge(town, settings)
       ref = self.class.crucible_ref(Array(GameObj.loot) + Array(GameObj.room_desc), XMLData.room_description)
       echo 'The private forge has no crucible; using a society crucible.' unless ref
     end

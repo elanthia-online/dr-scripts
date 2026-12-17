@@ -133,6 +133,10 @@
   from Katamba, which the v4.5.5 sweep had seen from one other moon only. The
   pattern already matched any moon, so readings are unchanged.
 
+  v4.5.8 always opens alias.db3 with Lich.open_sqlite_db. Every Lich that
+  dr-scripts supports (5.26.0+) has it with the Ruby busy handler, so the
+  plain-connection fallback for older Lich is gone. Behaviour is unchanged.
+
   Architecture (SOLID principles applied):
   - DRTime: Single responsibility for DR calendar calculations
   - Moons: Single responsibility for moon position calculations
@@ -173,7 +177,7 @@
 no_pause_all
 no_kill_all
 
-$MOONWATCH_VERSION = '4.5.7'
+$MOONWATCH_VERSION = '4.5.8'
 
 # =============================================================================
 # CONSTANTS: Game Event Patterns
@@ -1283,21 +1287,15 @@ module MoonwatchAlias
     nil
   end
 
-  # Open the alias DB with Lich's SQLite helper when it has the Ruby busy
-  # handler (Lich::SQLiteBusyWait, lich-5 5.23.0+), which waits out a lock
-  # without holding the GVL and defers interrupts around each SQLite call.
-  # Lich 5.17.3-5.22.0 also has Lich.open_sqlite_db, but there it only sets
-  # SQLite's C busy timeout, which holds the GVL and would freeze every thread
-  # for up to 5 s on a locked DB; those versions, and older ones, get a plain
-  # connection, which gives up on a lock at once.
+  # Open the alias DB with Lich's SQLite helper, whose Ruby busy handler
+  # (Lich::SQLiteBusyWait) waits out a lock without holding the GVL and
+  # defers interrupts around each SQLite call.
   #
   # @param path [String]
   # @return [SQLite3::Database]
   #
   def self.open_alias_db(path)
-    return Lich.open_sqlite_db(path) if defined?(Lich::SQLiteBusyWait) && Lich.respond_to?(:open_sqlite_db)
-
-    SQLite3::Database.new(path)
+    Lich.open_sqlite_db(path)
   end
 
   # Does this stored alias target look like one moonwatch installed (vs. a user's
