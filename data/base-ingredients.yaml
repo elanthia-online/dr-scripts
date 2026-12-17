@@ -16,6 +16,7 @@ ingredients:
   ranks: 25
 - name: jadice flower
   output: dried jadice
+  full_name: jadice flowers
   Crossing: 8243
   Riverhaven:
   Shard:
@@ -86,6 +87,7 @@ ingredients:
   ranks: 181
 - name: hisan flower
   output: crushed hisan
+  full_name: hisan flowers
   Crossing: 1130
   ranks: 220 #250
 - name: cebi root

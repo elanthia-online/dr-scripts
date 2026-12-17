@@ -51,7 +51,7 @@ RSpec.describe Alchemy do
   # @param contents [Array] what is inside it
   # @return [RSpec::Mocks::Double]
   def feed_item(id, long, contents: [])
-    item = double("feed item #{long}", id: id, long: long, name: long)
+    item = double("feed item #{long}", id: id, long: long, name: long, noun: long.split.last)
     allow(item).to receive(:contents).with(:in).and_return(contents)
     item
   end
@@ -95,7 +95,8 @@ RSpec.describe Alchemy do
   def reply_to(command)
     case command
     when /\Acount #(\d+)\z/
-      "You count out #{stack_sizes.fetch(Regexp.last_match(1))} pieces of material there."
+      pieces = stack_sizes.fetch(Regexp.last_match(1))
+      pieces == 1 ? 'There is only one part left of the crushed blue flowers.' : "You count out #{pieces} pieces of material there."
     when /\Acombine #(\d+) with #(\d+)\z/
       made, partial = Regexp.last_match.captures
       return 'That stack of herbs is too large to add more to.' if stack_sizes[made] + stack_sizes[partial] > Alchemy::FULL_STACK
@@ -200,6 +201,73 @@ RSpec.describe Alchemy do
       alchemy.prepare_ingredient(belradi)
 
       expect(sent.first(3)).to eq(['count #20', 'get #11 from mining pack', 'put #11 in grinder'])
+    end
+
+    # Review of #8404 (item 3): a forage and a prepare in one run. The
+    # snapshot is taken before the forage, so the foraged stacks' ids are
+    # carried over from the hand, not listed again.
+    it 'grinds the stacks foraged earlier in the same run, by the ids read off the hand' do
+      pack_holds('20' => 'some crushed blue flowers')
+      stack_sizes.merge!('20' => 30)
+      grinder_makes('51' => '41')
+      instance = alchemy
+      instance.instance_variable_set(:@foraged, ['51'])
+      stack_sizes['51'] = 6
+
+      instance.prepare_ingredient(blue_flower)
+
+      expect(sent.first(3)).to eq(['count #20', 'get #51 from mining pack', 'put #51 in grinder'])
+    end
+
+    # Review of #8404 (item 4): the game lists fresh jadice as "some jadice
+    # flowers" (room listings), so base-ingredients.yaml names it.
+    it 'grinds fresh jadice flowers by their plural full name' do
+      jadice = ingredients.find { |ingredient| ingredient['name'] == 'jadice flower' }
+      pack_holds('11' => 'some jadice flowers', '20' => 'some dried jadice')
+      stack_sizes.merge!('11' => 6, '20' => 30)
+      allow_any_instance_of(Alchemy).to receive(:fput) { |_instance, command| sent << command }
+      allow_any_instance_of(Alchemy).to receive(:waitrt?)
+
+      alchemy.prepare_ingredient(jadice)
+
+      expect(sent).to include('put #11 in press')
+    end
+
+    it 'says so when the container holds the herb by a full name base-ingredients.yaml does not give' do
+      unnamed = blue_flower.merge('full_name' => nil)
+      pack_holds('11' => 'some blue flowers', '20' => 'some crushed blue flowers')
+      stack_sizes.merge!('11' => 6, '20' => 30)
+
+      alchemy.prepare_ingredient(unnamed)
+
+      expect(DRC).to have_received(:message).with(/holds blue flowers, which matches neither blue flower nor crushed blue flowers/)
+    end
+
+    it 'reports a stack with the noun of the herb\'s other full name, such as dried jadice flowers' do
+      jadice = ingredients.find { |ingredient| ingredient['name'] == 'jadice flower' }
+      pack_holds('20' => 'some dried jadice flowers')
+
+      alchemy.prepare_ingredient(jadice)
+
+      expect(DRC).to have_received(:message).with(/holds dried jadice flowers, which matches neither jadice flowers nor dried jadice/).once
+    end
+
+    it 'says nothing when the container holds only the herb\'s other form' do
+      pack_holds('20' => 'some crushed blue flowers')
+      stack_sizes.merge!('20' => 30)
+
+      alchemy.prepare_ingredient(blue_flower)
+
+      expect(DRC).not_to have_received(:message)
+    end
+
+    # The by-id count reads DR's one-piece reply ("There is only one part
+    # left of ..."), so a one-piece stack counts 1, not 0.
+    it 'counts a one-piece stack as 1' do
+      pack_holds('20' => 'some crushed blue flowers')
+      stack_sizes.merge!('20' => 1)
+
+      expect { alchemy(prep_quantity: 1).prepare_ingredient(blue_flower) }.to raise_error(SystemExit)
     end
 
     it 'falls back to finding herbs by name when the inventory feed does not answer' do
