@@ -375,4 +375,35 @@ RSpec.describe TheurgyActions do
       end
     end
   end
+
+  # Each purchase pays as it is sent, so bput must send it once: with a
+  # resend, a "...wait" or type-ahead line read in place of the reply would
+  # buy and pay for a second one.
+  describe 'paid purchases go out once' do
+    let(:actions) { described_class.allocate }
+
+    before do
+      allow(DRC).to receive(:bput).and_return('')
+      allow(actions).to receive(:fput)
+      allow(actions).to receive(:pause)
+    end
+
+    {
+      buy_taffelberries: 'order 14',
+      buy_parchment: 'order 4 from monk',
+      buy_wine_shard: 'order 10',
+      buy_oil_hib: 'buy oil in chest'
+    }.each do |method, command|
+      it "#{method} sends '#{command}' with no_resend" do
+        actions.send(method)
+        expect(DRC).to have_received(:bput).with(command, hash_including('no_resend' => true), any_args).once
+      end
+    end
+
+    it 'leaves the free commands around them resendable' do
+      actions.buy_parchment
+      expect(DRC).to have_received(:bput).with('read placard', 'The placard reads')
+      expect(DRC).to have_received(:bput).with('unroll my parchment', 'You reverently unroll', 'I could not find', 'What were you referring to')
+    end
+  end
 end
