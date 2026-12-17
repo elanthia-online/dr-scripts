@@ -1095,6 +1095,29 @@ RSpec.describe Remedy do
           end
         end
 
+        # 2026-12-17 player log (remedies2.txt): workorders combined two
+        # stacks of 25 into one of 50, the bowl took 25 ("The bowl can only
+        # hold 25 pieces of material.  So you count off and place only that
+        # many inside."), and the 25 left in hand were never put back: remedy
+        # looked for the stack's old id in hand, but the rest sits there
+        # under another id, so the stirrer found no free hand ("You need a
+        # free hand to pick that up."). The new id is made up (code-derived).
+        context 'with a stack of 50, more than the vessel takes' do
+          let(:stacks) { [%w[201 crushed\ blue\ flowers]] }
+          let(:can_only_hold) { code('The bowl can only hold 25 pieces of material.  So you count off and place only that many inside.', from: 'remedies2.txt:409') }
+
+          it 'puts back the rest left in hand by its new id, and crafts' do
+            game.script('count #201', merged_count(50))
+            game.script('put #201 in my large mortar', can_only_hold, after: lambda { |_game|
+              commons.release('#201')
+              commons.hold('crushed blue flowers', id: '203')
+            })
+            run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
+            expect(commons.calls).to include(['DRCI.put_away_item?', '#203', toolbag])
+            expect(game.sent[2]).to eq('crush my crushed flower with my rounded pestle')
+          end
+        end
+
         context 'with a one-piece stack' do
           let(:stacks) { [%w[201 crushed\ blue\ flowers]] }
 

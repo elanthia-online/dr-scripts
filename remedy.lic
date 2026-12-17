@@ -2332,7 +2332,7 @@ class Remedy
         DRC.bput("tilt my #{vessel}", *Patterns::TILT_AGAIN_REPLIES)
         put_herb(herb, vessel, Patterns::HERB_PUT_AGAIN_REPLIES, id: held)
       end
-      put_back_leftover(stacks.name, vessel, held, container)
+      put_back_leftover(stacks.name, vessel, container)
       @inventory.pick_up(vessel)
     end
 
@@ -2437,15 +2437,21 @@ class Remedy
     # find no free hand for the stirrer, so remedy picks the vessel up and
     # stops.
     #
+    # The vessel is lowered and the hands were emptied before the gather, so
+    # whatever a hand holds now is the herb left over. It is put back by the
+    # id the hand shows, not the stack's id before the put: after "The bowl
+    # can only hold 25 pieces of material.  So you count off and place only
+    # that many inside." the rest sits in hand under another id
+    # (remedies2.txt, 2026-12-17: the old id was never seen in hand, nothing
+    # was put back, and the stirrer's get found no free hand).
+    #
     # @param name [String] the herb's full name
     # @param vessel [String] the alchemy_tools entry, lowered
-    # @param held [String] the stack's id
-    # @param container [String] where it came from
+    # @param container [String] where the stack came from
     # @return [void]
     # @raise [SystemExit] when the leftover is still in hand
-    def put_back_leftover(name, vessel, held, container)
-      return unless DRCI.held_ids.include?(held)
-      return if DRCI.put_away_item?("##{held}", container)
+    def put_back_leftover(name, vessel, container)
+      return if DRCI.held_ids.all? { |id| DRCI.put_away_item?("##{id}", container) }
 
       @inventory.pick_up(vessel)
       Remedy.stop("could not put away the #{name} left in hand after the put, and crafting needs that hand.")
