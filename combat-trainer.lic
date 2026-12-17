@@ -58,9 +58,8 @@ end
 # picked in that window. It becomes selectable on the first tick after its
 # name lands.
 #
-# The FACE and ENGAGE commands go out through DRC.bput here, with the reply
-# patterns each caller waits for. A caller that sends FACE without waiting
-# for a reply (fput) takes the command from here and sends it itself.
+# The FACE and ENGAGE commands go out through DRC.bput, with the reply
+# patterns each caller waits for.
 #
 # A command aimed at a creature names it by id, last: `<verb> [modifiers]
 # #<id>` (the game refuses an id in the middle). {.at_live} picks the
@@ -83,6 +82,11 @@ module CTTargets
 
   # FACE #<id> at a dead creature: "What's the point in facing a dead moradu?".
   FACE_DEAD_REPLY = /^[^"]*?What's the point in facing a dead/.freeze
+
+  # FACE at the creature already faced: 'You are already facing ...'. The
+  # cast script waits for this reply to FACE; its reply to FACE #<id> has not
+  # been seen in game yet.
+  FACE_ALREADY_REPLY = /^[^"]*?You are already facing/.freeze
 
   # ENGAGE #<id> at a dead creature: 'The jeol moradu is already quite dead.'.
   ENGAGE_DEAD_REPLY = /^[^"]*?is already quite dead/.freeze
@@ -142,12 +146,20 @@ module CTTargets
   # @return [Array<Lich::DragonRealms::CreatureInstance>] the live, hostile,
   #   named creatures no entry ignores, in roster order.
   def self.unignored(ignored_npcs)
-    ignored = Array(ignored_npcs)
     Lich::DragonRealms::Creature.targets.reject do |creature|
-      creature.name.to_s.strip.empty? ||
-        (creature.noun && ignored.include?(creature.noun)) ||
-        ignored.any? { |entry| creature.matches?(entry) }
+      creature.name.to_s.strip.empty? || ignored?(ignored_npcs, creature)
     end
+  end
+
+  # Whether an `ignored_npcs` entry leaves this creature alone: its noun is an
+  # entry, or an entry matches its name (CreatureInstance#matches?).
+  #
+  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
+  # @param creature [Lich::DragonRealms::CreatureInstance]
+  # @return [Boolean]
+  def self.ignored?(ignored_npcs, creature)
+    ignored = Array(ignored_npcs)
+    (creature.noun && ignored.include?(creature.noun)) || ignored.any? { |entry| creature.matches?(entry) } || false
   end
 
   # The next creature to act on: the first in {.unignored} whose id is not in
@@ -231,21 +243,25 @@ module CTTargets
 
   # The creature {.at_live} would send to next: the creature with id
   # +prefer+ when it can be picked, else the first in {.unignored} that is
-  # not hidden and whose id is not in +skip_ids+. Reads the roster only;
-  # sends nothing.
+  # not hidden, has the noun +noun+ when one is given, and whose id is not in
+  # +skip_ids+. Reads the roster only; sends nothing.
   #
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
   # @param skip_ids [Array<Integer>] ids not to pick
   # @param prefer [Integer, nil] the id to pick first, e.g. the creature an
   #   aim named, as long as it is live, not ignored, not hidden and not in
   #   +skip_ids+; nil picks the first creature
+  # @param noun [String, nil] pick only a creature with exactly this noun,
+  #   e.g. a spell's target_enemy setting; nil picks any noun
   # @return [Lich::DragonRealms::CreatureInstance, nil] nil when no creature
   #   can be picked
   # @example
   #   CTTargets.pickable(@ignored_npcs, [46502818]) # => the first creature other than #46502818
   #   CTTargets.pickable(@ignored_npcs, prefer: 46502830) # => that creature while it can be picked
-  def self.pickable(ignored_npcs, skip_ids = [], prefer: nil)
-    candidates = unignored(ignored_npcs).select { |creature| !skip_ids.include?(creature.id) && !hidden?(creature) }
+  def self.pickable(ignored_npcs, skip_ids = [], prefer: nil, noun: nil)
+    candidates = unignored(ignored_npcs).select do |creature|
+      !skip_ids.include?(creature.id) && !hidden?(creature) && (noun.nil? || creature.noun == noun)
+    end
     candidates.find { |creature| creature.id == prefer } || candidates.first
   end
 
@@ -262,6 +278,8 @@ module CTTargets
   #   changed
   # @param prefer [Integer, nil] the id to send to first while it can be
   #   picked (see {.pickable}); a dropped id is not preferred again
+  # @param noun [String, nil] send only to creatures with exactly this noun
+  #   (see {.pickable}); nil sends to any
   # @yieldparam creature [Lich::DragonRealms::CreatureInstance] the creature
   #   to send to
   # @yieldreturn [String] the reply (what DRC.bput matched)
@@ -275,10 +293,10 @@ module CTTargets
   #   target, reply = CTTargets.at_live(@ignored_npcs, 'face') do |creature|
   #     DRC.bput(CTTargets.command_at('face', creature.id), CTTargets::FACE_TURNED_REPLY)
   #   end
-  def self.at_live(ignored_npcs, verb, skip_ids = [], prefer: nil)
+  def self.at_live(ignored_npcs, verb, skip_ids = [], prefer: nil, noun: nil)
     tried = Array(skip_ids).dup
     RETARGET_LIMIT.times do |send_number|
-      target = pickable(ignored_npcs, tried, prefer: prefer)
+      target = pickable(ignored_npcs, tried, prefer: prefer, noun: noun)
       return nil unless target
 
       reply = yield(target)
@@ -3324,6 +3342,26 @@ class SpellProcess
   # it does not list is not worth DRC.bput's default 15 seconds.
   RETARGET_REPLY_TIMEOUT = 3
 
+  # The RETARGET_REPLIES that mean the game put the pattern on a creature.
+  RETARGET_PATTERN_REPLIES = RETARGET_REPLIES.first(2).freeze
+
+  # How many times one prepared spell's target pattern is moved
+  # (#retarget_pattern) before the spell is dropped. Each move is one
+  # TARGET #<id>, so a creature roster that lags the game, or a TARGET the
+  # game does not take, cannot hold a prepared spell for long.
+  PATTERN_RETARGET_LIMIT = 3
+
+  # Why a prepared target spell is not cast at the creature its pattern sits
+  # on, as #pattern_target_unusable gives it, and how the messages say it.
+  PATTERN_TARGET_UNUSABLE = {
+    dead: 'is dead',
+    ignored: 'is one ignored_npcs leaves alone'
+  }.freeze
+
+  # The FACE #<id> replies after which a target_enemy spell is prepared: the
+  # game turned to that creature, or already faces it.
+  TARGET_ENEMY_FACED_REPLIES = [CTTargets::FACE_TURNED_REPLY, CTTargets::FACE_ALREADY_REPLY].freeze
+
   # Seconds an offensive spell that drew the shock warning is kept from being
   # chosen again. The warning depends on the creature the pattern lands on, so
   # the spell is held back for a while, not for the whole hunt; combat-trainer
@@ -3846,14 +3884,24 @@ class SpellProcess
     pause 1
   end
 
+  # Whether the prepared spell is ready to cast: the game said its pattern
+  # has formed (the ct-spellcast flag), or prep_time seconds have passed since
+  # it was prepared or since its target pattern was last moved
+  # (#retarget_pattern), whichever is later.
+  #
+  # @param game_state [GameState] the shared combat state (cast_timer)
+  # @return [Boolean, MatchData, nil] truthy when ready
   def ready_to_cast?(game_state)
-    Flags['ct-spellcast'] || (@prep_time && Time.now - game_state.cast_timer >= @prep_time)
+    return Flags['ct-spellcast'] if Flags['ct-spellcast'] || !@prep_time
+
+    pattern_started = [game_state.cast_timer, @pattern_moved_at].compact.max
+    Time.now - pattern_started >= @prep_time
   end
 
   # Looks after the prepared spell on each tick: moves a target pattern off a
-  # dead creature (#retarget_pattern), or drops the spell when it cannot;
-  # feeds a cyclic spell, waits for cambrinth charging, and casts once the
-  # spell is ready.
+  # dead creature, or off one ignored_npcs leaves alone (#retarget_pattern),
+  # or drops the spell when it cannot; feeds a cyclic spell, waits for
+  # cambrinth charging, and casts once the spell is ready.
   #
   # @param game_state [GameState] the shared combat state
   # @return [void]
@@ -3861,8 +3909,8 @@ class SpellProcess
   def check_current(game_state)
     return unless game_state.casting
 
-    if pattern_target_dead?
-      drop_spell_at_dead_target(game_state) unless retarget_pattern(game_state)
+    if (unusable = pattern_target_unusable)
+      drop_spell_at_pattern_target(game_state, unusable) unless retarget_pattern(game_state, unusable)
       return
     end
 
@@ -3932,10 +3980,41 @@ class SpellProcess
     CTTargets.dead?(@pattern_target_id)
   end
 
+  # Whether the creature the prepared spell's target pattern sits on is one
+  # the ignored_npcs setting leaves alone (CTTargets.ignored?). A bare
+  # 'target' prep lets the game choose the creature, so the pattern can land
+  # on one. False when no creature was read for the spell, when the creature
+  # registry does not know it, and while it has no name yet (its
+  # <crtrStatus> came before the room named it).
+  #
+  # @return [Boolean]
+  def pattern_target_ignored?
+    id = @pattern_target_id
+    creature = id && Lich::DragonRealms::Creature[id]
+    return false unless creature && !creature.name.to_s.strip.empty?
+
+    CTTargets.ignored?(@ignored_npcs, creature)
+  end
+
+  # Why the prepared spell must not be cast at the creature its target
+  # pattern sits on. A creature that has left the room is not one of these:
+  # the registry cannot tell it from one whose status has not arrived yet, so
+  # the cast goes out bare to the pattern, as before.
+  #
+  # @return [Symbol, nil] :dead or :ignored (keys of
+  #   PATTERN_TARGET_UNUSABLE); nil when the cast can go ahead
+  def pattern_target_unusable
+    return :dead if pattern_target_dead?
+
+    :ignored if pattern_target_ignored?
+  end
+
   # The id of the creature the prepared spell's target pattern sits on, while
   # it is a live creature in the room that combat-trainer may act on
-  # (CTTargets.unignored). Read right before the cast, so a creature that died
-  # or left since the pattern formed is not named.
+  # (CTTargets.unignored). Read when the cast command is built, right before
+  # DRCA.cast?, so a creature that died or left since the pattern formed is
+  # not named. DRCA.cast? runs the spell's before actions after this read, so
+  # a creature can still die during those.
   #
   # @return [Integer, nil] nil when no creature was read for the spell (not a
   #   target spell, or an area pattern), or it is dead, gone or ignored
@@ -3967,48 +4046,78 @@ class SpellProcess
     CTTargets.command_at(@custom_cast || 'cast', target_id)
   end
 
-  # Moves the prepared spell's target pattern off its dead creature onto a
-  # live one with TARGET #<id>, so the spell is not dropped while there is
-  # another creature to cast it at. The creature is picked with
-  # CTTargets.at_live, so it is live (never the dead pattern creature), not
-  # ignored and not hidden. The pattern creature is read again from the
-  # game's own pattern line (see PATTERN_TARGET_LINK); while the line names
-  # none, the pattern still reads dead on the next tick, which tries again.
-  # At most CTTargets::RETARGET_LIMIT moves per prepared spell, and none when
-  # the cast would not go ahead (offensive magic not allowed and the spell
-  # not harmless); the caller drops the spell then.
+  # Moves the prepared spell's target pattern off a creature it must not be
+  # cast at (dead, or one ignored_npcs leaves alone) onto another with
+  # TARGET #<id>, so the spell is not dropped while there is another
+  # creature to cast it at. The creature is picked with CTTargets.at_live, so
+  # it is live (never a dead pattern creature), not ignored and not hidden.
+  # The pattern creature is read again from the game's own pattern line (see
+  # PATTERN_TARGET_LINK); while the line names none, the pattern still reads
+  # as before on the next tick, which tries again. At most
+  # PATTERN_RETARGET_LIMIT moves per prepared spell, and none when the cast
+  # would not go ahead (offensive magic not allowed and the spell not
+  # harmless); the caller drops the spell then.
+  #
+  # The ct-spellcast flag is cleared before each TARGET and the prep_time
+  # clock (#ready_to_cast?) starts again, so the spell is not cast at the
+  # moved pattern on the strength of the first pattern having formed: it
+  # waits for the game to say the moved pattern has formed, or for prep_time
+  # to pass again. A spell with no prep_time whose moved pattern never draws
+  # a formed line is released by #check_timer.
   #
   # @param game_state [GameState] the shared combat state (is_offense_allowed?)
+  # @param reason [Symbol] why the pattern creature is unusable, a key of
+  #   PATTERN_TARGET_UNUSABLE
   # @return [Boolean] true when TARGET #<id> was sent and the spell stays
   #   prepared; false when no creature can be picked or no move is left
   # @note Sends a game command (TARGET #<id>) and waits up to
   #   RETARGET_REPLY_TIMEOUT seconds for its reply.
-  def retarget_pattern(game_state)
-    return false if @pattern_retargets.to_i >= CTTargets::RETARGET_LIMIT
+  def retarget_pattern(game_state, reason)
+    return false if @pattern_retargets.to_i >= PATTERN_RETARGET_LIMIT
     return false unless game_state.is_offense_allowed? || @prepared_spell&.[]('harmless')
 
     target, reply = CTTargets.at_live(@ignored_npcs, 'target') do |creature|
+      Flags.reset('ct-spellcast')
+      @pattern_moved_at = Time.now
       DRC.bput(CTTargets.command_at('target', creature.id), { 'timeout' => RETARGET_REPLY_TIMEOUT }, *RETARGET_REPLIES)
     end
     return false unless target
 
     @pattern_retargets = @pattern_retargets.to_i + 1
-    DRC.message("Re-targeting spell #{@abbrev}: the creature its target pattern was on is dead.")
-    echo("retarget_pattern: target ##{target.id} replied #{reply.inspect}") if $debug_mode_ct
+    DRC.message(retarget_message(target, reply, reason))
     true
   end
 
-  # Drops a prepared spell whose target pattern sits on a dead creature and
-  # cannot be moved to another (#retarget_pattern), instead of casting it:
-  # releases the spell, the harnessed mana and any symbiosis, as lich-5's
-  # cast? does after the target-dead reply, says why, and abandons the spell
-  # so the next one can be prepared.
+  # What #retarget_pattern tells the player: the pattern moved when the
+  # game's reply was a pattern line, else what came back instead.
+  #
+  # @param target [Lich::DragonRealms::CreatureInstance] the creature TARGET
+  #   named
+  # @param reply [String] what DRC.bput matched, '' when nothing came in time
+  # @param reason [Symbol] a key of PATTERN_TARGET_UNUSABLE
+  # @return [String]
+  def retarget_message(target, reply, reason)
+    why = PATTERN_TARGET_UNUSABLE.fetch(reason)
+    if RETARGET_PATTERN_REPLIES.any? { |pattern| pattern.match?(reply) }
+      return "Re-targeting spell #{@abbrev} at #{target.name} (##{target.id}): the creature its target pattern was on #{why}."
+    end
+
+    answer = reply.to_s.empty? ? "no reply in #{RETARGET_REPLY_TIMEOUT} seconds" : "got '#{reply}'"
+    "Spell #{@abbrev}: TARGET ##{target.id} moved no pattern (#{answer}); the creature its target pattern is on #{why}, trying again next tick."
+  end
+
+  # Drops a prepared spell whose target pattern sits on a creature it must
+  # not be cast at and cannot be moved to another (#retarget_pattern),
+  # instead of casting it: releases the spell, the harnessed mana and any
+  # symbiosis, as lich-5's cast? does after the target-dead reply, says why,
+  # and abandons the spell so the next one can be prepared.
   #
   # @param game_state [GameState] the shared combat state; casting is cleared
+  # @param reason [Symbol] a key of PATTERN_TARGET_UNUSABLE
   # @return [void]
   # @note Sends game commands.
-  def drop_spell_at_dead_target(game_state)
-    DRC.message("Dropping spell #{@abbrev}: the creature its target pattern is on is dead.")
+  def drop_spell_at_pattern_target(game_state, reason)
+    DRC.message("Dropping spell #{@abbrev}: the creature its target pattern is on #{PATTERN_TARGET_UNUSABLE.fetch(reason)}.")
     DRC.bput('release spell', 'You let your concentration lapse', "You aren't preparing a spell")
     DRC.bput('release mana', 'You release all', "You aren't harnessing any mana")
     DRC.bput('release symb', 'You release the', "But you haven't prepared a symbiosis") if @symbiosis
@@ -4661,7 +4770,9 @@ class SpellProcess
     ready_spells = @offensive_spells.select do |spell|
       next false if spell_disabled?(spell['abbrev'])
       next false if shock_warning_cooldown?(spell['abbrev'])
-      next false if spell['target_enemy'] && CTTargets.with_noun(@ignored_npcs, spell['target_enemy']).nil?
+      # The creature prepare_spell would face (face_target_enemy): live, not
+      # ignored, not hidden.
+      next false if spell['target_enemy'] && CTTargets.pickable(@ignored_npcs, noun: spell['target_enemy']).nil?
       next false if spell['min_threshold'] && game_state.npcs.length < spell['min_threshold']
       next false if spell['max_threshold'] && game_state.npcs.length > spell['max_threshold']
       next false if spell['expire'] && !Flags["ct-#{spell['abbrev']}"]
@@ -4741,6 +4852,31 @@ class SpellProcess
     game_state.reset_stance = true
   end
 
+  # Turns to a creature with this noun by id (FACE #<id>) for a target_enemy
+  # spell, through CTTargets.at_live: the creature is live, not ignored and
+  # not hidden, picked right before each FACE, and a gone or dead one is
+  # passed over for the next with the noun. A 'Face what?' reply also sets
+  # the 'ct-face-what' flag AttackProcess engages on; here it only means the
+  # id was gone, so the flag is cleared.
+  #
+  # @param noun [String] the spell's target_enemy setting
+  # @return [Lich::DragonRealms::CreatureInstance, nil] the creature faced
+  #   when the game says it turned to it or already faces it
+  #   (TARGET_ENEMY_FACED_REPLIES); nil when no creature with the noun can be
+  #   picked, every FACE drew a gone or dead reply, or no reply it knows came
+  #   within CTTargets::FACE_REPLY_TIMEOUT seconds
+  # @note Sends game commands (FACE #<id>).
+  def face_target_enemy(noun)
+    target, reply = CTTargets.at_live(@ignored_npcs, 'face', noun: noun) do |creature|
+      face_reply = DRC.bput(CTTargets.command_at('face', creature.id), { 'timeout' => CTTargets::FACE_REPLY_TIMEOUT },
+                            *TARGET_ENEMY_FACED_REPLIES, CTTargets::FACE_GONE_REPLY, CTTargets::FACE_DEAD_REPLY)
+      Flags.reset('ct-face-what') if CTTargets::FACE_GONE_REPLY.match?(face_reply)
+      face_reply
+    end
+    echo("face_target_enemy: #{noun} ##{target&.id} replied #{reply.inspect}") if $debug_mode_ct
+    target if target && TARGET_ENEMY_FACED_REPLIES.any? { |pattern| pattern.match?(reply) }
+  end
+
   def prepare_spell(data, game_state, force_cambrinth = false)
     return unless data
     # Central guard: a spell the game said we cannot cast is skipped here, so every
@@ -4772,17 +4908,14 @@ class SpellProcess
     @prep_time = data['prep_time']
     echo("prepare spell: #{data}") if $debug_mode_ct
     if data['target_enemy']
-      # The spell is for this kind of creature only: face one by id, picked
-      # right before the FACE, and prepare nothing when none is left (it can
-      # die between choosing the spell and preparing it).
-      face_target = CTTargets.with_noun(@ignored_npcs, data['target_enemy'])
-      unless face_target
-        echo("No #{data['target_enemy']} left to face for #{data['abbrev']}, not preparing it") if $debug_mode_ct
+      # The spell is for this kind of creature only: prepare nothing unless
+      # the game turned to one (it can die or leave between choosing the
+      # spell and preparing it).
+      unless face_target_enemy(data['target_enemy'])
+        echo("No #{data['target_enemy']} faced for #{data['abbrev']}, not preparing it") if $debug_mode_ct
         reset_casting_state(game_state)
         return
       end
-      echo("  Target found: #{data['target_enemy']} ##{face_target.id}") if $debug_mode_ct
-      fput(CTTargets.command_at('face', face_target.id))
     end
 
     command = 'prep'
@@ -4848,6 +4981,7 @@ class SpellProcess
     # carry over to this one.
     @pattern_target_id = nil
     @pattern_retargets = 0
+    @pattern_moved_at = nil
     prepared = DRCA.prepare?(data['abbrev'], data['mana'], data['symbiosis'], command, data['tattoo_tm'], data['runestone_name'], data['runestone_tm'], custom_prep)
 
     # The character does not know this spell (e.g. a scroll-memorized spell lost on
