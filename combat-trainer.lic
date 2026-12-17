@@ -5357,6 +5357,40 @@ class TrainerProcess
 end
 
 class AttackProcess
+  # Replies to 'load arrows' / 'load my <weapon>' (and the repeating crossbow 'push') that
+  # mean the weapon is loaded. See #load_ranged_weapon.
+  LOAD_WEAPON_SUCCESS = [
+    /You reach into/,
+    /You reach down to your feet to load/,
+    /You load/,
+    /You carefully load/,
+    /already loaded/,
+    /in your hand/,
+    /A rapid series of clicks/,
+    /into firing position/,
+    /You realize readying/,
+    /As you draw back the string/
+  ].freeze
+
+  # Replies to the same commands that mean the weapon did not load. See #load_ranged_weapon.
+  LOAD_WEAPON_FAILURE = [
+    /As you try to reach/,
+    /You don't have the proper ammunition/,
+    /You don't have enough .* to load two at once/,
+    /What weapon are you trying to load/,
+    /You can't do that .* because you aren't trained in the ways of magic/, # energy bow that requires mana
+    /you probably need to be more specific on what you are loading/, # energy bows require `load <weapon>` syntax, set `dual_load: false`
+    /Such a feat would be impossible without the winds to guide/, # unable to dual load without ability
+    /but are unable to draw upon its majesty/, # unable to dual load without ability
+    /without steadier hands/, # unable to dual load without ability
+    /You can not load .* in your left hand/,
+    /You need to hold the .* in your right hand to load it/,
+    /You attempt to ready your/,
+    /Push what?/,
+    /It's best to hold/,
+    /pushing that would have any effect/
+  ].freeze
+
   # How many times #aim and #shoot_aimed retry, a second apart, on a reply that says
   # to try again (e.g. "you don't feel like fighting right now") before they give up
   # for this tick, so SafetyProcess and a stop request get their turn.
@@ -5423,7 +5457,7 @@ class AttackProcess
     # The twang may follow other game text: a powershot that reveals a hidden creature arrives as
     # 'You point at <creature>, ruining its hiding place.With a loud twang, you let fly your stone!'.
     Flags.add('ct-powershot-ammo', CTGameLine.matcher("With a loud twang, you let fly your #{ammo_pattern}!"))
-    Flags.add('ct-ranged-loaded', "#{CTGameLine::LINE_START}You reach into", "#{CTGameLine::LINE_START}You load", "#{CTGameLine::LINE_START}You carefully load", '^(?:<[^>]*>|[^"<])*?already loaded', '^(?:<[^>]*>|[^"<])*?in your hand')
+    Flags.add('ct-ranged-loaded', "#{CTGameLine::LINE_START}You reach into", "#{CTGameLine::LINE_START}You reach down to your feet to load", "#{CTGameLine::LINE_START}You load", "#{CTGameLine::LINE_START}You carefully load", '^(?:<[^>]*>|[^"<])*?already loaded', '^(?:<[^>]*>|[^"<])*?in your hand')
     Flags.add('ct-using-repeating-crossbow', /^(?:<[^>]*>|[^"<])*?Your repeating crossbow/i, /^(?:<[^>]*>|[^"<])*?Your repeating arbalest/i, /^(?:<[^>]*>|[^"<])*?Your marksman's arbalest/i, /^(?:<[^>]*>|[^"<])*?Your assassin's crossbow/i, /^(?:<[^>]*>|[^"<])*?Your riot crossbow/i, /^(?:<[^>]*>|[^"<])*?You .* ammunition (chamber|store)/, /^(?:<[^>]*>|[^"<])*?already loaded with as much ammunition as it can hold/, /#{CTGameLine::LINE_START}You realize readying more than one/)
     # 'you stop aiming' may end a sentence: 'Since your left hand is now full, you stop aiming.'
     Flags.add('ct-aim-failed', CTGameLine.matcher('you stop aiming'), CTGameLine.matcher('stop concentrating on aiming'))
@@ -5803,73 +5837,35 @@ class AttackProcess
         waitrt?
       end
     else
-      load_weapon_success = [
-        /You reach into/,
-        /You load/,
-        /You carefully load/,
-        /already loaded/,
-        /in your hand/,
-        /A rapid series of clicks/,
-        /into firing position/,
-        /You realize readying/,
-        /As you draw back the string/
-      ]
-
-      load_weapon_failure = [
-        /As you try to reach/,
-        /You don't have the proper ammunition/,
-        /You don't have enough .* to load two at once/,
-        /What weapon are you trying to load/,
-        /You can't do that .* because you aren't trained in the ways of magic/, # energy bow that requires mana
-        /you probably need to be more specific on what you are loading/, # energy bows require `load <weapon>` syntax, set `dual_load: false`
-        /Such a feat would be impossible without the winds to guide/, # unable to dual load without ability
-        /but are unable to draw upon its majesty/, # unable to dual load without ability
-        /without steadier hands/, # unable to dual load without ability
-        /You can not load .* in your left hand/,
-        /You need to hold the .* in your right hand to load it/,
-        /You attempt to ready your/,
-        /Push what?/,
-        /It's best to hold/,
-        /pushing that would have any effect/
-      ]
-
       dual_load = game_state.dual_load?
 
       if dual_load
-        # Occasionally, there may be no game output after loading.
-        # To be on the safe side, we do two attempts to get output.
-        Flags.reset('ct-ranged-loaded')
-        load_weapon_result = DRC.bput('load arrows', { 'timeout' => 1, 'suppress_no_match' => true }, *load_weapon_success, *load_weapon_failure)
-        load_weapon_result = DRC.bput('load arrows', *load_weapon_success, *load_weapon_failure) unless Flags['ct-ranged-loaded']
-        case load_weapon_result
-        when *load_weapon_failure
+        case load_ranged_weapon('load arrows')
+        when :failed
           dual_load = false # fallback to single load
           game_state.loaded = false
           @firing_check = 0
-        else
+        when :loaded
           game_state.loaded = true
         end
+        # :no_reply leaves the weapon unloaded; the next pass loads again.
       end
 
       unless dual_load
-        # Occasionally, there may be no game output after loading.
-        # To be on the safe side, we do two attempts to get output.
-        Flags.reset('ct-ranged-loaded')
         Flags.reset('ct-using-repeating-crossbow')
 
-        load_weapon_result = DRC.bput("load my #{game_state.weapon_name}", { 'timeout' => 1, 'suppress_no_match' => true }, *load_weapon_success, *load_weapon_failure)
-        load_weapon_result = DRC.bput("load my #{game_state.weapon_name}", *load_weapon_success, *load_weapon_failure) unless Flags['ct-ranged-loaded']
+        load_result = load_ranged_weapon("load my #{game_state.weapon_name}")
         waitrt?
 
-        case load_weapon_result
-        when *load_weapon_failure
+        case load_result
+        when :failed
           abort_attack_aimed(game_state)
           return
-        when *load_weapon_success
+        when :loaded
           # Check if loading a repeating crossbow because we need to then push ammo into the chamber
           if Flags['ct-using-repeating-crossbow']
-            case DRC.bput("push my #{game_state.weapon_name}", *load_weapon_success, *load_weapon_failure)
-            when *load_weapon_failure
+            case DRC.bput("push my #{game_state.weapon_name}", *LOAD_WEAPON_SUCCESS, *LOAD_WEAPON_FAILURE)
+            when *LOAD_WEAPON_FAILURE
               abort_attack_aimed(game_state)
               return
             end
@@ -5909,6 +5905,35 @@ class AttackProcess
           Flags.reset('ct-ranged-ready')
         end
       end
+    end
+  end
+
+  # Loads the aimed weapon with +command+ and says how it went.
+  #
+  # The game sometimes sends nothing back after a load, so the first attempt waits 1 s and,
+  # unless the ct-ranged-loaded flag has seen a load line by then, the command is sent a
+  # second time with bput's full timeout. The later reply decides. A reply that matches no
+  # pattern counts as loaded only when the flag saw a load line: that line arrived after
+  # the first attempt gave up, so bput never returned it.
+  #
+  # @param command [String] the load command: 'load arrows' (dual load) or 'load my <weapon>'
+  # @return [Symbol] :failed when the reply matches LOAD_WEAPON_FAILURE; :loaded when it
+  #   matches LOAD_WEAPON_SUCCESS, or matches nothing while the ct-ranged-loaded flag is set;
+  #   :no_reply otherwise (the weapon is not known to be loaded)
+  # @note Sends the command once or twice; the first attempt blocks up to 1 s, the second up
+  #   to bput's default timeout.
+  def load_ranged_weapon(command)
+    Flags.reset('ct-ranged-loaded')
+    result = DRC.bput(command, { 'timeout' => 1, 'suppress_no_match' => true }, *LOAD_WEAPON_SUCCESS, *LOAD_WEAPON_FAILURE)
+    result = DRC.bput(command, *LOAD_WEAPON_SUCCESS, *LOAD_WEAPON_FAILURE) unless Flags['ct-ranged-loaded']
+
+    case result
+    when *LOAD_WEAPON_FAILURE
+      :failed
+    when *LOAD_WEAPON_SUCCESS
+      :loaded
+    else
+      Flags['ct-ranged-loaded'] ? :loaded : :no_reply
     end
   end
 

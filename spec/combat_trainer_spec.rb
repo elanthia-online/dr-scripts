@@ -1823,6 +1823,7 @@ RSpec.describe AttackProcess do
         'ct-ranged-ammo'               => ['<pushStream id="combat" />&lt; You fire a blunt-tipped bolt with ashy grey chevrons at a void-black umbral moth.'],
         'ct-powershot-ammo'            => ['With a loud twang, you let fly your bolt!'],
         'ct-ranged-loaded'             => ['You reach into your quiver to load the blackwood latchbow with your last blunt-tipped bolt.',
+                                           'You reach down to your feet to load the blue sling with your last blunt stone.',
                                            'You load the bolt.', 'You carefully load the bolt.', 'The latchbow is already loaded.',
                                            'The bolt in your hand slides home.'],
         'ct-using-repeating-crossbow'  => ['Your repeating crossbow clicks.', 'Your repeating arbalest clicks.', "Your marksman's arbalest clicks.",
@@ -1947,6 +1948,168 @@ RSpec.describe AttackProcess do
           expect(loaded).to be false
           expect(ap.instance_variable_get(:@firing_check)).to eq(0)
           expect(Flags['ct-powershot-ammo']).to be_falsey
+        end
+      end
+
+      describe 'loading the aimed weapon' do
+        # Plays the load commands: each send takes the next entry from +replies+ for that
+        # command. A String is the game's reply, nil is no game output before bput gives up,
+        # and { late: line } is a reply that arrives after the 1 s first attempt gave up (the
+        # flags see it, bput does not). bput returns the first pattern the reply matches, or ''.
+        # Returns the commands sent, in order; #unmatched_replies lists the replies that matched
+        # no pattern (bput waits out its whole timeout on each).
+        def play_load(replies)
+          sent = []
+          @unmatched_replies = []
+          allow(DRC).to receive(:bput) do |command, *matches|
+            sent << command
+            raise "runaway: #{sent.size} commands sent" if sent.size > 10
+
+            entry = replies.fetch(command).shift
+            line = entry.is_a?(Hash) ? entry[:late] : entry
+            deliver(line) if line
+            next '' if line.nil? || entry.is_a?(Hash)
+
+            regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
+            hit = regexes.lazy.map { |re| line.match(re) }.find(&:itself)
+            @unmatched_replies << line unless hit
+            hit ? hit[0] : ''
+          end
+          sent
+        end
+
+        attr_reader :unmatched_replies
+
+        # An unloaded ranged weapon; #loaded reads back what attack_aimed set.
+        def unloaded_weapon(weapon_name, dual_load:)
+          state = { loaded: false }
+          gs = gs_double(weapon_name: weapon_name, dual_load?: dual_load, aiming_trainables: [], set_aim_queue: nil)
+          allow(gs).to receive(:loaded) { state[:loaded] }
+          allow(gs).to receive(:loaded=) { |value| state[:loaded] = value }
+          gs
+        end
+
+        def aiming_attack
+          ap = build_attack(firing_timer: Time.now + 60)
+          allow(ap).to receive(:aim)
+          ap
+        end
+
+        it 'takes the last stone from the feet as loaded and sends the load once' do
+          gs = unloaded_weapon('sling', dual_load: false)
+          sent = play_load('load my sling' => ['You reach down to your feet to load the blue sling with your last blunt stone.',
+                                               'Your blue sling is already loaded with a blunt stone with copper banding.'])
+          ap = aiming_attack
+
+          ap.send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['load my sling'])
+          expect(unmatched_replies).to be_empty
+          expect(gs.loaded).to be true
+          expect(ap).to have_received(:aim).with(gs)
+        end
+
+        it 'does not take a load line from an earlier pass as this load, when neither attempt gets a reply' do
+          deliver('You reach into your quiver to load the blackwood latchbow with your last blunt-tipped bolt.')
+          gs = unloaded_weapon('latchbow', dual_load: false)
+          sent = play_load('load my latchbow' => [nil, nil])
+          ap = aiming_attack
+
+          ap.send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['load my latchbow', 'load my latchbow'])
+          expect(gs.loaded).to be false
+          expect(ap).not_to have_received(:aim)
+        end
+
+        it 'leaves a dual load unloaded, and does not aim, when neither attempt gets a reply' do
+          gs = unloaded_weapon('shortbow', dual_load: true)
+          sent = play_load('load arrows' => [nil, nil])
+          ap = aiming_attack
+
+          ap.send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['load arrows', 'load arrows'])
+          expect(gs.loaded).to be false
+          expect(ap).not_to have_received(:aim)
+        end
+
+        it 'leaves a single load unloaded, and does not aim, when neither attempt gets a reply' do
+          gs = unloaded_weapon('latchbow', dual_load: false)
+          sent = play_load('load my latchbow' => [nil, nil])
+          ap = aiming_attack
+
+          ap.send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['load my latchbow', 'load my latchbow'])
+          expect(gs.loaded).to be false
+          expect(ap).not_to have_received(:aim)
+        end
+
+        it 'takes a single load as loaded, and aims, when the load line arrives after the first attempt gave up' do
+          gs = unloaded_weapon('latchbow', dual_load: false)
+          sent = play_load('load my latchbow' => [{ late: 'You reach into your quiver to load the blackwood latchbow with your last blunt-tipped bolt.' }])
+          ap = aiming_attack
+
+          ap.send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['load my latchbow'])
+          expect(gs.loaded).to be true
+          expect(ap).to have_received(:aim).with(gs)
+        end
+
+        # The refusal and repeating crossbow lines below use the wording the patterns expect.
+        it 'falls back to a single load when the dual load is refused, and aims' do
+          gs = unloaded_weapon('shortbow', dual_load: true)
+          sent = play_load('load arrows'      => ["You don't have enough arrows to load two at once."] * 2,
+                           'load my shortbow' => ['You reach down to your feet to load the Nisha shortbow with your last blunt-tipped arrow.'])
+          ap = aiming_attack
+
+          ap.send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['load arrows', 'load arrows', 'load my shortbow'])
+          expect(gs.loaded).to be true
+          expect(ap).to have_received(:aim).with(gs)
+        end
+
+        it 'pushes the bolt into the chamber of a repeating crossbow after a reply the loaded flag does not know, and aims' do
+          gs = unloaded_weapon('crossbow', dual_load: false)
+          sent = play_load('load my crossbow' => ['You realize readying more than one bolt is not possible.'] * 2,
+                           'push my crossbow' => ['You push a bolt into the ammunition chamber.'])
+          ap = aiming_attack
+
+          ap.send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['load my crossbow', 'load my crossbow', 'push my crossbow'])
+          expect(gs.loaded).to be true
+          expect(ap).to have_received(:aim).with(gs)
+        end
+
+        it 'gives up on the weapon, and does not aim, when the single load is refused' do
+          gs = unloaded_weapon('sling', dual_load: false)
+          sent = play_load('load my sling' => ['What weapon are you trying to load?'] * 2)
+          ap = aiming_attack
+          allow(ap).to receive(:abort_attack_aimed)
+
+          ap.send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['load my sling', 'load my sling'])
+          expect(ap).to have_received(:abort_attack_aimed).with(gs)
+          expect(gs.loaded).to be false
+          expect(ap).not_to have_received(:aim)
+        end
+
+        it 'takes a dual load as loaded, and aims, when the load line arrives after the first attempt gave up' do
+          gs = unloaded_weapon('shortbow', dual_load: true)
+          # A real single-load reply stands in for the dual-load one: the flag reads only its opening words.
+          sent = play_load('load arrows' => [{ late: 'You reach down to your feet to load the Nisha shortbow with your last blunt-tipped arrow.' }])
+          ap = aiming_attack
+
+          ap.send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['load arrows'])
+          expect(gs.loaded).to be true
+          expect(ap).to have_received(:aim).with(gs)
         end
       end
 
