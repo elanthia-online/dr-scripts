@@ -101,6 +101,12 @@ module CTTargets
   # read as the id being gone.
   ANALYZE_GONE_REPLY = /^[^"]*?Analyze what\?/.freeze
 
+  # SMITE #<id> at an id the game does not know: 'What are you trying to
+  # attack?', the game's answer to SMITE with nothing faced. Its answer to
+  # SMITE at an id that is gone has not been seen yet; until it has, this
+  # reply is read as the id being gone.
+  SMITE_GONE_REPLY = /^[^"]*?What are you trying to attack/.freeze
+
   # Any command with the id somewhere other than last: 'You cannot figure
   # out how to do that.'.
   SYNTAX_REPLY = /^[^"]*?You cannot figure out how to do that/.freeze
@@ -113,6 +119,7 @@ module CTTargets
     'face'    => { FACE_GONE_REPLY => :gone, FACE_DEAD_REPLY => :dead }.freeze,
     'engage'  => { ENGAGE_DEAD_REPLY => :dead }.freeze,
     'analyze' => { ANALYZE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'smite'   => { SMITE_GONE_REPLY => :gone }.freeze,
     'bob'     => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'weave'   => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'circle'  => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze
@@ -6271,12 +6278,25 @@ class TrainerProcess
     game_state.wield_whirlwind_offhand if game_state.currently_whirlwinding
   end
 
+  # Smites a live creature by id, `smite #<id>`, with the weapon in the right hand. Not
+  # while training Brawling, Offhand Weapon or an aimed weapon, nor with an empty right hand.
+  #
+  # The creature is picked with CTTargets.at_live (no ignored, hidden or nameless creature)
+  # right before the send. "What are you trying to attack?" to an id
+  # (CTTargets::SMITE_GONE_REPLY) is read as the id being gone: it is dropped and the next
+  # creature is smitten, a few creatures at most. With no creature to pick nothing is sent.
+  #
+  # @param game_state [GameState] the shared combat state (brawling?, offhand?, aimed_skill?)
+  # @return [void]
+  # @note Sends game commands (smite #<id>).
   def smite(game_state)
-    return if game_state.npcs.empty?
     return if game_state.brawling? || game_state.offhand? || game_state.aimed_skill?
     return if DRC.right_hand.nil?
 
-    DRC.bput("smite", "Drawing strength from your conviction", "Drawing upon holy wrath", "You aren't close enough", "What are you trying to attack")
+    target, = CTTargets.at_live(@ignored_npcs, 'smite') do |creature|
+      DRC.bput(CTTargets.command_at('smite', creature.id), "Drawing strength from your conviction", "Drawing upon holy wrath", "You aren't close enough", CTTargets::SMITE_GONE_REPLY)
+    end
+    echo('smite: no creature to smite by id') if target.nil? && $debug_mode_ct
   end
 
   def meraud_commune(game_state)
@@ -6375,10 +6395,28 @@ class TrainerProcess
     DRRoom.dead_npcs.size > dead_count
   end
 
+  # Chokes a live creature by id from hiding, `ambush choke #<id>`: pushes dirt out of the
+  # dirt_stacker, hides, chokes, and puts the dirt back unless the choke answered
+  # 'Roundtime'.
+  #
+  # The creature is picked with CTTargets.pickable (no ignored, hidden or nameless creature)
+  # before any dirt is pushed, so with none to choke nothing is sent, and picked again with
+  # CTTargets.at_live right before the choke, since one can die while hiding. When none is
+  # left by then, no choke is sent and the dirt goes back. A stacker with no dirt, or one
+  # that cannot be pushed, stops Ambush Choke for the run.
+  #
+  # @param game_state [GameState] the shared combat state (can_ambush_stun?)
+  # @return [void]
+  # @note Sends game commands (push, hide, ambush choke #<id>, put) and waits for roundtime.
   def ambush_choke(game_state)
     return unless game_state.can_ambush_stun?
     return unless @dirt_stacker
     return if @dirt_empty
+
+    unless CTTargets.pickable(@ignored_npcs)
+      echo('ambush_choke: no creature to choke by id') if $debug_mode_ct
+      return
+    end
 
     unless DRC.bput("push my #{@dirt_stacker}",
                     'You push', 'have any dirt', "I don't think pushing") == 'You push'
@@ -6388,16 +6426,19 @@ class TrainerProcess
 
     dirt_in_hand = true
     if DRC.hide?
-      dirt_in_hand = DRC.bput(
-        'ambush choke',
-        'Wouldn\'t it be better if you used a melee weapon?',
-        'You must be hidden or invisible to ambush',
-        'You aren\'t close enough to attack',
-        'You don\'t have enough focus',
-        'You don\'t think you have enough focus',
-        'Snipe dirt at somebody',
-        'Roundtime'
-      ) != 'Roundtime'
+      _target, reply = CTTargets.at_live(@ignored_npcs, 'ambush') do |creature|
+        DRC.bput(
+          CTTargets.command_at('ambush choke', creature.id),
+          'Wouldn\'t it be better if you used a melee weapon?',
+          'You must be hidden or invisible to ambush',
+          'You aren\'t close enough to attack',
+          'You don\'t have enough focus',
+          'You don\'t think you have enough focus',
+          'Snipe dirt at somebody',
+          'Roundtime'
+        )
+      end
+      dirt_in_hand = reply != 'Roundtime'
       waitrt?
     end
 
