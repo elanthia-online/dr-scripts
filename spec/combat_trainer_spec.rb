@@ -9608,53 +9608,65 @@ RSpec.describe AbilityProcess do
   end
 
   # -----------------------------------------------------------------
-  # #check_battle_cries -- DRRoom->Creature target migration.
-  # A target_enemy battle cry now resolves its NOUN to a live creature
-  # id (#<id>) at command time, falling back to the noun when no live
-  # match exists. The readiness gate likewise uses live creatures.
+  # #check_battle_cries -- a target_enemy battle cry goes only to a live
+  # creature with that noun, by id (at #<id>). With none to pick, the cry
+  # is not ready, and nothing is sent: not even "at <noun>".
   # -----------------------------------------------------------------
   describe '#check_battle_cries live-creature targeting' do
-    def build_cry_ability
+    def build_cry_ability(**overrides)
       ap = build_ability(
         battle_cries: [{ 'name' => 'Roar', 'command' => 'roar', 'target_enemy' => 'orc' }],
-        battle_cry_cycle: ['Roar']
+        battle_cry_cycle: ['Roar'],
+        **overrides
       )
       allow(ap).to receive(:waitrt?)
       allow(ap).to receive(:fput)
       ap
     end
 
+    def orc(id = 222, **flags)
+      Lich::DragonRealms::CreatureInstance.new(id, 'orc', 'an orc', **flags)
+    end
+
     it 'targets a live orc by creature id (at #222), not the noun' do
-      allow(Lich::DragonRealms::Creature).to receive(:targets)
-        .and_return([OpenStruct.new(id: 222, noun: 'orc', name: 'an orc')])
+      Lich::DragonRealms::Creature._set_room([orc])
       ap = build_cry_ability
+
       ap.send(:check_battle_cries, gs_double)
+
       expect(ap).to have_received(:fput).with('roar at #222')
     end
 
-    # Fallback: the gate saw a live orc, but by command time the creature
-    # is gone (e.g. died, or the name-less window). find returns nil, so
-    # the command falls back to the configured noun.
-    it 'falls back to the noun (at orc) when no live creature matches' do
-      allow(Lich::DragonRealms::Creature).to receive(:targets)
-        .and_return([OpenStruct.new(id: 222, noun: 'orc', name: 'an orc')], [])
-      ap = build_cry_ability
-      ap.send(:check_battle_cries, gs_double)
-      expect(ap).to have_received(:fput).with('roar at orc')
-    end
+    # The orc was there when the cry was picked, and died while the character
+    # screamed into the roar helm: the cry has no creature left to go to.
+    it 'sends no "roar at orc" when the orc is gone by the time the cry goes out' do
+      Lich::DragonRealms::Creature._set_room([orc])
+      ap = build_cry_ability(roar_helm_noun: 'helm')
+      allow(ap).to receive(:fput) { |command| Lich::DragonRealms::Creature._set_room([]) if command == 'scream helm' }
+      gs = gs_double
 
-    it 'gate keeps a target_enemy battle cry when a live match exists' do
-      allow(Lich::DragonRealms::Creature).to receive(:targets)
-        .and_return([OpenStruct.new(id: 222, noun: 'orc', name: 'an orc')])
-      ap = build_cry_ability
-      ap.send(:check_battle_cries, gs_double)
-      expect(ap).to have_received(:fput).with('roar at #222')
+      ap.send(:check_battle_cries, gs)
+
+      expect(ap).to have_received(:fput).with('scream helm')
+      expect(ap).not_to have_received(:fput).with(/roar/)
+      expect(gs.cooldown_timers).not_to have_key('Battle Cry')
     end
 
     it 'gate drops a target_enemy battle cry when no live creature matches' do
-      allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([])
+      Lich::DragonRealms::Creature._set_room([])
       ap = build_cry_ability
+
       ap.send(:check_battle_cries, gs_double)
+
+      expect(ap).not_to have_received(:fput)
+    end
+
+    it 'gate drops a target_enemy battle cry when the only orc is dead or hidden' do
+      Lich::DragonRealms::Creature._set_room([orc(222, dead: true), orc(223, statuses: ['hidden'])])
+      ap = build_cry_ability
+
+      ap.send(:check_battle_cries, gs_double)
+
       expect(ap).not_to have_received(:fput)
     end
 
@@ -9676,17 +9688,280 @@ RSpec.describe AbilityProcess do
       end
 
       it 'roars at the creature, not the ignored pet listed first' do
-        allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([pet, mob])
+        Lich::DragonRealms::Creature._set_room([pet, mob])
         ap = build_spawn_cry_ability
         ap.send(:check_battle_cries, gs_double)
         expect(ap).to have_received(:fput).with('roar at #904')
       end
 
       it 'drops the battle cry when the ignored pet is the only match' do
-        allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([pet])
+        Lich::DragonRealms::Creature._set_room([pet])
         ap = build_spawn_cry_ability
         ap.send(:check_battle_cries, gs_double)
         expect(ap).not_to have_received(:fput)
+      end
+    end
+  end
+
+  # Every battle cry names the creature it goes to by id, last: `<command> at #<id>`, the
+  # form target_enemy cries already used. A cry with no target_enemy goes to the first live
+  # creature that is not ignored, dead, hidden or nameless. "You are not facing an enemy!"
+  # is the reply the script has always watched for after a cry; "You turn to face a jeol
+  # moradu, ..." and "Face what?" are real replies to FACE #<id> (Gorkus, 2026-12).
+  describe '#check_battle_cries at a creature id' do
+    include GameLineFeed
+
+    let(:turned) { 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!' }
+
+    def moradu(id, **flags)
+      Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+    end
+
+    # A process with the real 'ct-battle-cry-not-facing' matcher; its fput commands are
+    # recorded in +cried+, and each cry whose number is in +not_facing+ (1 for the first
+    # cry, 2 for the second) gets "You are not facing an enemy!" back.
+    def cry_ability(cried, battle_cries:, battle_cry_cycle: ['Roar'], not_facing: [], **overrides)
+      AbilityProcess.new(OpenStruct.new(buff_nonspells: {}, battle_cries: [], battle_cry_cycle: []))
+      ap = build_ability(battle_cries: battle_cries, battle_cry_cycle: battle_cry_cycle, **overrides)
+      allow(ap).to receive(:waitrt?)
+      cries = 0
+      allow(ap).to receive(:fput) do |command|
+        cried << command
+        next if command.start_with?('scream helm')
+
+        cries += 1
+        deliver('You are not facing an enemy!') if not_facing.include?(cries)
+      end
+      ap
+    end
+
+    let(:roar) { [{ 'name' => 'Roar', 'command' => 'roar quiet screech' }] }
+
+    it 'sends a cry with no target_enemy at the first live creature, the id last after its words' do
+      Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513979)])
+      cried = []
+
+      cry_ability(cried, battle_cries: roar).send(:check_battle_cries, gs_double)
+
+      expect(cried).to eq(['roar quiet screech at #46513978'])
+    end
+
+    it 'passes over ignored, dead, hidden and nameless creatures' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'warrior', 'alfar warrior'),
+                                              moradu(802, dead: true), moradu(803, statuses: ['hidden']),
+                                              Lich::DragonRealms::CreatureInstance.new(804, nil, nil), moradu(46513978)])
+      cried = []
+
+      cry_ability(cried, battle_cries: roar, ignored_npcs: ['alfar warrior']).send(:check_battle_cries, gs_double)
+
+      expect(cried).to eq(['roar quiet screech at #46513978'])
+    end
+
+    it 'sends nothing, not even the roar helm scream, and starts no cooldown with no creature to cry at' do
+      Lich::DragonRealms::Creature._set_room([moradu(802, dead: true)])
+      cried = []
+      gs = gs_double
+
+      cry_ability(cried, battle_cries: roar, roar_helm_noun: 'helm').send(:check_battle_cries, gs)
+
+      expect(cried).to be_empty
+      expect(gs.cooldown_timers).not_to have_key('Battle Cry')
+    end
+
+    it 'uses the next ready cry in the cycle when the only creature with the first cry\'s noun is hidden' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(222, 'orc', 'an orc', statuses: ['hidden']), moradu(46513978)])
+      cried = []
+      cries = [{ 'name' => 'Roar A', 'command' => 'roar a', 'target_enemy' => 'orc' }, { 'name' => 'Roar B', 'command' => 'roar b' }]
+
+      cry_ability(cried, battle_cries: cries, battle_cry_cycle: ['Roar A', 'Roar B']).send(:check_battle_cries, gs_double)
+
+      expect(cried).to eq(['roar b at #46513978'])
+    end
+
+    it 'uses the next ready cry in the cycle when only that one has a creature to go to' do
+      Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+      cried = []
+      cries = [{ 'name' => 'Roar A', 'command' => 'roar a', 'target_enemy' => 'orc' }, { 'name' => 'Roar B', 'command' => 'roar b' }]
+
+      cry_ability(cried, battle_cries: cries, battle_cry_cycle: ['Roar A', 'Roar B']).send(:check_battle_cries, gs_double)
+
+      expect(cried).to eq(['roar b at #46513978'])
+    end
+
+    it 'sends the cry once, and does not raise, when fput returns false rather than a line' do
+      Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513979)])
+      ap = cry_ability([], battle_cries: roar)
+      allow(ap).to receive(:fput).and_return(false)
+
+      expect { ap.send(:check_battle_cries, gs_double) }.not_to raise_error
+
+      expect(ap).to have_received(:fput).once
+    end
+
+    # No reply to a cry at a gone id is known yet, so none is listed. Once the in-game check
+    # finds one and it is listed for the verb, the line fput returns is read (a stand-in line here).
+    it "moves on to the next creature when the cry's reply is listed as the id being gone" do
+      stub_const('CTTargets::TARGET_REPLIES', CTTargets::TARGET_REPLIES.merge('roar' => { /listed gone reply/ => :gone }))
+      Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513979)])
+      cried = []
+      ap = cry_ability(cried, battle_cries: roar)
+      allow(ap).to receive(:fput) do |command|
+        cried << command
+        command.end_with?('#46513978') ? 'a listed gone reply' : 'Roundtime: 2 sec.'
+      end
+
+      ap.send(:check_battle_cries, gs_double)
+
+      expect(cried).to eq(['roar quiet screech at #46513978', 'roar quiet screech at #46513979'])
+    end
+
+    context 'when the game says the cry had no enemy to face' do
+      it 'faces that creature by id and cries once more, screaming into the helm only once' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        cried = []
+        faced = bput_replying(turned)
+        gs = gs_double
+        ap = cry_ability(cried, battle_cries: roar, not_facing: [1], roar_helm_noun: 'helm')
+
+        ap.send(:check_battle_cries, gs)
+
+        expect(cried).to eq(['scream helm', 'roar quiet screech at #46513978', 'roar quiet screech at #46513978'])
+        expect(faced).to eq(['face #46513978'])
+        expect(gs.cooldown_timers).to have_key('Battle Cry')
+      end
+
+      it "faces the target_enemy creature the cry went to, not the first creature in the room" do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978), Lich::DragonRealms::CreatureInstance.new(222, 'orc', 'an orc')])
+        cried = []
+        faced = bput_replying(turned)
+        orc_roar = [{ 'name' => 'Roar', 'command' => 'roar', 'target_enemy' => 'orc' }]
+
+        cry_ability(cried, battle_cries: orc_roar, not_facing: [1]).send(:check_battle_cries, gs_double)
+
+        expect(faced).to eq(['face #222'])
+        expect(cried).to eq(['roar at #222', 'roar at #222'])
+      end
+
+      it 'turns only to creatures with the target_enemy noun when the one the cry went to has melted away' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978), Lich::DragonRealms::CreatureInstance.new(222, 'orc', 'an orc'),
+                                                Lich::DragonRealms::CreatureInstance.new(223, 'orc', 'an orc')])
+        cried = []
+        faced = bput_replying_to('face #222' => ['Face what?'], 'face #223' => [turned], 'face #46513978' => [turned])
+        orc_roar = [{ 'name' => 'Roar', 'command' => 'roar', 'target_enemy' => 'orc' }]
+
+        cry_ability(cried, battle_cries: orc_roar, not_facing: [1]).send(:check_battle_cries, gs_double)
+
+        expect(faced).to eq(['face #222', 'face #223'])
+        expect(cried).to eq(['roar at #222', 'roar at #223'])
+      end
+
+      it 'turns to the creature the cry went to even when another walks in ahead of it in the room' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        cried = []
+        faced = bput_replying(turned)
+        ap = cry_ability(cried, battle_cries: roar)
+        allow(ap).to receive(:fput) do |command|
+          cried << command
+          next unless cried.size == 1
+
+          Lich::DragonRealms::Creature._set_room([moradu(46513900), moradu(46513978)])
+          deliver('You are not facing an enemy!')
+        end
+
+        ap.send(:check_battle_cries, gs_double)
+
+        expect(faced).to eq(['face #46513978'])
+        expect(cried).to eq(['roar quiet screech at #46513978', 'roar quiet screech at #46513978'])
+      end
+
+      it 'cries the second time at the creature it turned to, when the first melted away' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513979)])
+        cried = []
+        faced = bput_replying_to('face #46513978' => ['Face what?'], 'face #46513979' => [turned])
+
+        cry_ability(cried, battle_cries: roar, not_facing: [1]).send(:check_battle_cries, gs_double)
+
+        expect(faced).to eq(['face #46513978', 'face #46513979'])
+        expect(cried).to eq(['roar quiet screech at #46513978', 'roar quiet screech at #46513979'])
+      end
+
+      it 'backs off: starts the cooldown, leaves the cycle, and cries no more when FACE finds the creature gone' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        cried = []
+        faced = bput_replying('Face what?')
+        gs = gs_double
+        ap = cry_ability(cried, battle_cries: roar + [{ 'name' => 'Roar 2', 'command' => 'roar 2' }],
+                                battle_cry_cycle: ['Roar', 'Roar 2'], not_facing: [1])
+
+        ap.send(:check_battle_cries, gs)
+
+        expect(cried).to eq(['roar quiet screech at #46513978'])
+        expect(faced).to eq(['face #46513978'])
+        expect(gs.cooldown_timers).to have_key('Battle Cry')
+        expect(ap.instance_variable_get(:@battle_cry_cycle)).to eq(['Roar', 'Roar 2'])
+      end
+
+      it 'backs off when no reply to FACE comes in time' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        cried = []
+        faced = bput_replying
+        gs = gs_double
+
+        cry_ability(cried, battle_cries: roar, not_facing: [1]).send(:check_battle_cries, gs)
+
+        expect(cried).to eq(['roar quiet screech at #46513978'])
+        expect(faced).to eq(['face #46513978'])
+        expect(gs.cooldown_timers).to have_key('Battle Cry')
+      end
+
+      it 'backs off, crying no third time, when the second cry is not facing an enemy either' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        cried = []
+        faced = bput_replying(turned)
+        gs = gs_double
+        ap = cry_ability(cried, battle_cries: roar + [{ 'name' => 'Roar 2', 'command' => 'roar 2' }],
+                                battle_cry_cycle: ['Roar', 'Roar 2'], not_facing: [1, 2])
+
+        ap.send(:check_battle_cries, gs)
+
+        expect(cried).to eq(['roar quiet screech at #46513978'] * 2)
+        expect(faced).to eq(['face #46513978'])
+        expect(gs.cooldown_timers).to have_key('Battle Cry')
+        expect(ap.instance_variable_get(:@battle_cry_cycle)).to eq(['Roar', 'Roar 2'])
+      end
+
+      it 'backs off without a second cry when the creature it turned to dies before the cry' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        cried = []
+        allow(DRC).to receive(:bput) do |_command, *patterns|
+          Lich::DragonRealms::Creature._set_room([moradu(46513978, dead: true)])
+          game_reply([turned], patterns)
+        end
+        gs = gs_double
+
+        cry_ability(cried, battle_cries: roar, not_facing: [1]).send(:check_battle_cries, gs)
+
+        expect(cried).to eq(['roar quiet screech at #46513978'])
+        expect(gs.cooldown_timers).to have_key('Battle Cry')
+      end
+
+      it 'tries again only after battle_cry_cooldown once it has backed off' do
+        start = Time.now
+        allow(Time).to receive(:now).and_return(start)
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        cried = []
+        bput_replying('Face what?')
+        gs = gs_double(cooldown_timers: {})
+        ap = cry_ability(cried, battle_cries: roar, not_facing: [1], battle_cry_cooldown: 90)
+
+        ap.send(:check_battle_cries, gs)
+        allow(Time).to receive(:now).and_return(start + 90)
+        ap.send(:check_battle_cries, gs)
+        expect(cried).to eq(['roar quiet screech at #46513978'])
+
+        allow(Time).to receive(:now).and_return(start + 91)
+        ap.send(:check_battle_cries, gs)
+        expect(cried).to eq(['roar quiet screech at #46513978'] * 2)
       end
     end
   end
@@ -9697,7 +9972,8 @@ RSpec.describe AbilityProcess do
   describe '#check_battle_cries with a battle_cry_cycle' do
     include GameLineFeed
 
-    # Roar A only works at an orc; no orc is in the room, so it is never ready.
+    # Roar A only works at an orc; no orc is in the room, so it is never ready. Roar B and
+    # Roar C go to the jeol moradu that is.
     def cycle_ability
       ap = build_ability(
         battle_cries: [
@@ -9712,7 +9988,7 @@ RSpec.describe AbilityProcess do
       ap
     end
 
-    before { allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([]) }
+    before { Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46513978, 'moradu', 'jeol moradu')]) }
 
     it 'alternates Roar B and Roar C, never using one twice in a row, while Roar A has no orc to target' do
       ap = cycle_ability
@@ -9721,7 +9997,7 @@ RSpec.describe AbilityProcess do
 
       4.times { ap.send(:check_battle_cries, gs_double(cooldown_timers: {})) }
 
-      expect(roared).to eq(['roar b', 'roar c', 'roar b', 'roar c'])
+      expect(roared).to eq(['roar b at #46513978', 'roar c at #46513978', 'roar b at #46513978', 'roar c at #46513978'])
     end
 
     it 'moves Roar B to the back of the cycle after using it in place of Roar A' do
@@ -9732,28 +10008,28 @@ RSpec.describe AbilityProcess do
       expect(ap.instance_variable_get(:@battle_cry_cycle)).to eq(['Roar C', 'Roar A', 'Roar B'])
     end
 
-    it 'moves Roar B to the back once it lands after the face-next retry' do
+    it 'moves Roar B to the back once it lands after facing the creature by id' do
       AbilityProcess.new(OpenStruct.new(buff_nonspells: {}, battle_cries: [], battle_cry_cycle: []))
       ap = cycle_ability
       roars = 0
       allow(ap).to receive(:fput) do |command|
-        roars += 1 if command == 'roar b'
+        roars += 1 if command == 'roar b at #46513978'
         deliver('You are not facing an enemy!') if roars == 1
       end
       sent = bput_replying('You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!')
 
       ap.send(:check_battle_cries, gs_double(cooldown_timers: {}))
 
-      expect(sent).to eq(['face next'])
+      expect(sent).to eq(['face #46513978'])
       expect(roars).to eq(2)
       expect(ap.instance_variable_get(:@battle_cry_cycle)).to eq(['Roar C', 'Roar A', 'Roar B'])
     end
 
-    it 'leaves the cycle where it was when the cry is not facing anything and there is nothing else to face' do
+    it 'leaves the cycle where it was when the cry is not facing anything and FACE finds the creature gone' do
       AbilityProcess.new(OpenStruct.new(buff_nonspells: {}, battle_cries: [], battle_cry_cycle: []))
       ap = cycle_ability
-      allow(ap).to receive(:fput) { |command| deliver('You are not facing an enemy!') if command == 'roar b' }
-      bput_replying('There is nothing else to face!')
+      allow(ap).to receive(:fput) { |command| deliver('You are not facing an enemy!') if command == 'roar b at #46513978' }
+      bput_replying('Face what?')
 
       ap.send(:check_battle_cries, gs_double(cooldown_timers: {}))
 
@@ -9783,7 +10059,7 @@ RSpec.describe AbilityProcess do
 
       ap.send(:check_battle_cries, gs_double(cooldown_timers: {}))
 
-      expect(ap).to have_received(:fput).with('roar')
+      expect(ap).to have_received(:fput).with('roar at #46513978')
       expect(ap.instance_variable_get(:@battle_cry_cycle)).to eq([])
     end
   end
@@ -9803,22 +10079,28 @@ RSpec.describe AbilityProcess do
     end
 
     describe 'ct-battle-cry-not-facing' do
-      # Registers the real matcher, then roars with +line+ arriving as the game's answer.
+      # Registers the real matcher, then roars at the one jeol moradu in the room with +line+
+      # arriving as the game's answer to the first cry. Returns the FACE commands sent.
       def roar_with_reply(line)
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46513978, 'moradu', 'jeol moradu')])
         AbilityProcess.new(OpenStruct.new(buff_nonspells: {}, battle_cries: [], battle_cry_cycle: []))
         ap = build_ability(battle_cries: [{ 'name' => 'Roar', 'command' => 'roar' }], battle_cry_cycle: ['Roar'])
         allow(ap).to receive(:waitrt?)
-        allow(ap).to receive(:fput) { |command| deliver(line) if command == 'roar' }
-        sent = bput_replying('There is nothing else to face!')
+        cries = 0
+        allow(ap).to receive(:fput) do |command|
+          cries += 1 if command == 'roar at #46513978'
+          deliver(line) if cries == 1
+        end
+        sent = bput_replying('Face what?')
         ap.send(:check_battle_cries, gs_double)
         sent
       end
 
-      it 'faces the next enemy when the game says the cry had no target' do
-        expect(roar_with_reply('You are not facing an enemy!')).to eq(['face next'])
-        expect(roar_with_reply('<pushBold/>You are not facing an enemy!')).to eq(['face next'])
-        expect(roar_with_reply('<spell>None</spell>You are not facing an enemy!')).to eq(['face next'])
-        expect(roar_with_reply("<spell exist='spell'>Gauge Flow</spell>You are not facing an enemy!")).to eq(['face next'])
+      it 'faces the creature by id when the game says the cry had no target' do
+        expect(roar_with_reply('You are not facing an enemy!')).to eq(['face #46513978'])
+        expect(roar_with_reply('<pushBold/>You are not facing an enemy!')).to eq(['face #46513978'])
+        expect(roar_with_reply('<spell>None</spell>You are not facing an enemy!')).to eq(['face #46513978'])
+        expect(roar_with_reply("<spell exist='spell'>Gauge Flow</spell>You are not facing an enemy!")).to eq(['face #46513978'])
       end
 
       it 'does not turn when another player says it' do
@@ -10411,7 +10693,8 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
   end
 
   describe 'battle cries' do
-    before { allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([]) }
+    # One jeol moradu is in the room, so every cry goes to it by id.
+    before { Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46513978, 'moradu', 'jeol moradu')]) }
 
     let(:roars) do
       [{ 'name' => 'Roar A', 'command' => 'roar a' }, { 'name' => 'Roar B', 'command' => 'roar b' }]
@@ -10426,7 +10709,7 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
 
       3.times { ability.send(:check_battle_cries, game_state) }
 
-      expect(cries_sent).to eq(['roar a', 'roar b', 'roar a'])
+      expect(cries_sent).to eq(['roar a at #46513978', 'roar b at #46513978', 'roar a at #46513978'])
     end
 
     # Today's behaviour: profiles/base-empty.yaml makes an unset
@@ -10449,11 +10732,11 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
       ability.send(:check_battle_cries, state)
       at(start, 90)
       ability.send(:check_battle_cries, state)
-      expect(cries_sent).to eq(['roar a'])
+      expect(cries_sent).to eq(['roar a at #46513978'])
 
       at(start, 91)
       ability.send(:check_battle_cries, state)
-      expect(cries_sent).to eq(['roar a', 'roar b'])
+      expect(cries_sent).to eq(['roar a at #46513978', 'roar b at #46513978'])
     end
 
     it 'sends nothing while the character cannot face anything' do
@@ -10471,7 +10754,7 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
       expect(cries_sent).to be_empty
 
       ability.send(:check_battle_cries, game_state(npcs: %w[goblin goblin]))
-      expect(cries_sent).to eq(['roar'])
+      expect(cries_sent).to eq(['roar at #46513978'])
     end
 
     it 'uses a max_threshold cry with that many creatures in the room, and not with one more' do
@@ -10481,7 +10764,7 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
       expect(cries_sent).to be_empty
 
       ability.send(:check_battle_cries, game_state(npcs: %w[goblin goblin goblin]))
-      expect(cries_sent).to eq(['roar'])
+      expect(cries_sent).to eq(['roar at #46513978'])
     end
 
     it 'screams into the roar helm before the cry when roar_helm_noun is set' do
@@ -10489,7 +10772,7 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
 
       ability.send(:check_battle_cries, game_state)
 
-      expect(cries_sent).to eq(['scream helm', 'roar a'])
+      expect(cries_sent).to eq(['scream helm', 'roar a at #46513978'])
     end
 
     context 'when the game says the cry had no enemy to face' do
@@ -10504,28 +10787,28 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
         ability
       end
 
-      it 'faces the next enemy and cries again, at most five more times, while every face turns to one' do
+      it 'faces the creature by id and cries once more, no more, while every face turns to it' do
         ability = never_facing(ability_from(battle_cries: roars, battle_cry_cycle: nil))
         faced = bput_replying(turned)
         state = game_state
 
         ability.send(:check_battle_cries, state)
 
-        expect(cries_sent).to eq(['roar a'] * 6)
-        expect(faced).to eq(['face next'] * 6)
-        expect(state.cooldown_timers).not_to have_key('Battle Cry')
+        expect(cries_sent).to eq(['roar a at #46513978'] * 2)
+        expect(faced).to eq(['face #46513978'])
+        expect(state.cooldown_timers).to have_key('Battle Cry')
       end
 
-      it 'gives up until the next tick when the game answers "Face what?"' do
+      it 'waits out battle_cry_cooldown when the game answers "Face what?"' do
         ability = never_facing(ability_from(battle_cries: roars, battle_cry_cycle: nil))
         faced = bput_replying('Face what?')
         state = game_state
 
         ability.send(:check_battle_cries, state)
 
-        expect(cries_sent).to eq(['roar a'])
-        expect(faced).to eq(['face next'])
-        expect(state.cooldown_timers).not_to have_key('Battle Cry')
+        expect(cries_sent).to eq(['roar a at #46513978'])
+        expect(faced).to eq(['face #46513978'])
+        expect(state.cooldown_timers).to have_key('Battle Cry')
       end
     end
 
@@ -25680,18 +25963,6 @@ RSpec.describe 'CTTargets creature picks and FACE/ENGAGE sends' do
     end
   end
 
-  describe '.with_noun' do
-    it 'is the first selectable creature with exactly that noun' do
-      expect(CTTargets.with_noun([], 'moradu')).to eq(moradu)
-      expect(CTTargets.with_noun([], 'moradus')).to be_nil
-    end
-
-    it 'is nil for an ignored or dead creature' do
-      expect(CTTargets.with_noun(['jeol moradu'], 'moradu')).to be_nil
-      expect(CTTargets.with_noun([], 'kobold')).to be_nil
-    end
-  end
-
   describe '.dead?' do
     it 'is true only for a creature the registry knows and flags dead' do
       expect(CTTargets.dead?(904)).to be(true)
@@ -25701,15 +25972,6 @@ RSpec.describe 'CTTargets creature picks and FACE/ENGAGE sends' do
     it 'is false for an id the registry does not know, and for nil' do
       expect(CTTargets.dead?(999)).to be(false)
       expect(CTTargets.dead?(nil)).to be(false)
-    end
-  end
-
-  describe '.face_next' do
-    it "sends 'face next' with the caller's replies and returns what bput matched" do
-      allow(DRC).to receive(:bput).and_return('You turn')
-
-      expect(CTTargets.face_next('You turn', 'Face what')).to eq('You turn')
-      expect(DRC).to have_received(:bput).with('face next', 'You turn', 'Face what')
     end
   end
 
@@ -26113,6 +26375,44 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
       face_replies('face #901' => ['Evro says, "You turn to face a jeol moradu."'])
 
       expect(CTTargets.face_live([])).to eq([:none, nil])
+    end
+  end
+
+  # A caller that has just aimed at one creature (a battle cry) turns to that creature first,
+  # and only to creatures with its noun when it names one.
+  describe '.face_live with prefer: and noun:' do
+    let(:turned) { 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!' }
+
+    it 'turns to the preferred creature rather than the first one' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+      sent = face_replies('face #902' => [turned])
+
+      expect(CTTargets.face_live([], prefer: 902)).to eq([:faced, 902])
+      expect(sent).to eq(['face #902'])
+    end
+
+    it 'turns to the first creature with the noun, passing over others listed before it' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'goblin', 'a goblin'), moradu(902)])
+      sent = face_replies('face #902' => [turned])
+
+      expect(CTTargets.face_live([], noun: 'moradu')).to eq([:faced, 902])
+      expect(sent).to eq(['face #902'])
+    end
+
+    it 'turns to the next creature with the noun when the preferred one has melted away' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), Lich::DragonRealms::CreatureInstance.new(801, 'goblin', 'a goblin'), moradu(903)])
+      sent = face_replies('face #901' => ['Face what?'], 'face #903' => [turned])
+
+      expect(CTTargets.face_live([], prefer: 901, noun: 'moradu')).to eq([:faced, 903])
+      expect(sent).to eq(['face #901', 'face #903'])
+    end
+
+    it 'is :none, sending nothing, when no creature has the noun' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'goblin', 'a goblin')])
+      sent = face_replies({})
+
+      expect(CTTargets.face_live([], prefer: 801, noun: 'moradu')).to eq([:none, nil])
+      expect(sent).to eq([])
     end
   end
 end
