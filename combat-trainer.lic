@@ -95,6 +95,12 @@ module CTTargets
   # be closer to use tactical abilities on your opponent.'.
   TACTICS_OUT_OF_RANGE_REPLY = /^[^"]*?You must be closer to use tactical abilities on your opponent/.freeze
 
+  # ANALYZE #<id> at an id the game does not know: 'Analyze what?', the
+  # game's answer to an ANALYZE with nothing faced. Its answer to ANALYZE at
+  # an id that is gone has not been seen yet; until it has, this reply is
+  # read as the id being gone.
+  ANALYZE_GONE_REPLY = /^[^"]*?Analyze what\?/.freeze
+
   # Any command with the id somewhere other than last: 'You cannot figure
   # out how to do that.'.
   SYNTAX_REPLY = /^[^"]*?You cannot figure out how to do that/.freeze
@@ -106,7 +112,7 @@ module CTTargets
   TARGET_REPLIES = {
     'face'    => { FACE_GONE_REPLY => :gone, FACE_DEAD_REPLY => :dead }.freeze,
     'engage'  => { ENGAGE_DEAD_REPLY => :dead }.freeze,
-    'analyze' => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'analyze' => { ANALYZE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'bob'     => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'weave'   => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'circle'  => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze
@@ -6401,30 +6407,33 @@ class TrainerProcess
              'dumping some dirt', 'What were you referring')
   end
 
-  # Trains Tactics with ANALYZE, retrying a failed analyze up to combat_analyze_retry_count
-  # times within this one call (one tick).
+  # Trains Tactics with ANALYZE at a live creature by id, `analyze #<id>`, retrying a failed
+  # analyze up to combat_analyze_retry_count times within this one call (one tick).
   #
-  # A failed analyze is "You fail to find any holes", or "Analyze what?" (no target faced),
-  # which first turns to a live creature by id (CTTargets.face_live), engaging when there is
-  # none to turn to. Both kinds count against the same limit, so hidden creatures (which are
-  # not turned to) no longer loop until the reply changes, holding SafetyProcess and a stop
-  # request back. Each turn in a call goes to a creature not yet turned to in that call. The
-  # first turn in a call is progress, not a failed try, so that target is analyzed even with
-  # a limit of 0; any later turn in the same call counts, even after a weakness or "no holes"
-  # in between, so turning cannot loop either. A revealed weakness or opening is the analyze
-  # combo: it continues with the same count until the game reports the massive opening.
+  # The creature is the first CTTargets.pickable gives (no ignored, hidden or nameless
+  # creature), picked right before each send. A failed analyze is "You fail to find any
+  # holes", or "Analyze what?" (CTTargets::ANALYZE_GONE_REPLY), which means the game no
+  # longer knows the id: that id is dropped for the rest of the call and the next creature
+  # is analyzed. Both kinds count against the same limit, so a reply that never changes
+  # cannot loop, holding SafetyProcess and a stop request back. The first drop in a call is
+  # progress, not a failed try, so the next creature is analyzed even with a limit of 0; any
+  # later drop in the same call counts, even after a weakness or "no holes" in between. A
+  # revealed weakness or opening is the analyze combo: it continues with the same count
+  # until the game reports the massive opening.
   #
-  # Giving up after "no holes" is routine and silent. Giving up on "Analyze what?" (nothing
-  # to face, or every turn landed on something that cannot be analyzed) says so once per run
-  # (DRC.message), since Tactics then waits until a creature shows itself.
+  # With no creature to pick nothing is sent: it engages unless a hidden creature is there
+  # (the game will not turn to one), and gives up. Giving up after "no holes" is routine and
+  # silent. Giving up with no creature left to analyze, or after "Analyze what?" used up the
+  # limit, says so once per run (#warn_nothing_to_analyze), since Tactics then waits until a
+  # creature shows itself.
   #
   # @param game_state [GameState] the shared combat state (can_engage?, engage)
   # @param fail_count [Integer] failed analyzes so far in this call; callers pass 0
-  # @param faced_ids [Array<Integer>] creature ids already turned to in this call, which are
-  #   not turned to again; callers leave the default
+  # @param gone_ids [Array<Integer>] creature ids that answered "Analyze what?" in this call,
+  #   which are not analyzed again; callers leave the default
   # @return [void]
-  # @note Sends game commands (analyze, face #<id>, engage) and waits for roundtime.
-  def analyze(game_state, fail_count, faced_ids: [])
+  # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
+  def analyze(game_state, fail_count, gone_ids: [])
     return unless game_state.can_engage?
     if fail_count > @analyze_retry_count
       echo("analyze: no target or no holes after #{fail_count} tries, trying again next time") if $debug_mode_ct
@@ -6432,38 +6441,45 @@ class TrainerProcess
     end
     return if DRSkill.getxp('Tactics') >= @combat_training_abilities_target
 
-    case DRC.bput('analyze', 'roundtime', 'Analyze what', 'Your analysis reveals a massive opening', /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/, 'You fail to find any holes', 'There is nothing else', 'Face what', 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack', 'Bumbling, you slip') # unless
-    when 'Analyze what'
-      outcome, faced_id = CTTargets.face_live(@ignored_npcs, faced_ids)
-      game_state.engage if outcome == :none
-      new_target = outcome == :faced
-      next_count = new_target && faced_ids.empty? ? fail_count : fail_count + 1
-      warn_nothing_to_analyze(next_count) if next_count > @analyze_retry_count
-      analyze(game_state, next_count, faced_ids: new_target ? faced_ids + [faced_id] : faced_ids)
-    when 'You must be closer'
-      game_state.engage
-    when 'Your analysis reveals a massive opening'
-      waitrt?
+    target = CTTargets.pickable(@ignored_npcs, gone_ids)
+    unless target
+      game_state.engage unless CTTargets.unignored(@ignored_npcs).any? { |creature| CTTargets.hidden?(creature) }
+      warn_nothing_to_analyze
       return
-    when 'You fail to find any holes'
-      analyze(game_state, fail_count + 1, faced_ids: faced_ids)
-    when /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/
-      analyze(game_state, fail_count, faced_ids: faced_ids)
+    end
+
+    reply = DRC.bput(CTTargets.command_at('analyze', target.id), 'roundtime', CTTargets::ANALYZE_GONE_REPLY, 'Your analysis reveals a massive opening', /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/, 'You fail to find any holes', 'There is nothing else', 'Face what', 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack', 'Bumbling, you slip')
+    if CTTargets::DROP_TARGET.include?(CTTargets.target_reply('analyze', reply))
+      next_count = gone_ids.empty? ? fail_count : fail_count + 1
+      warn_nothing_to_analyze if next_count > @analyze_retry_count
+      analyze(game_state, next_count, gone_ids: gone_ids + [target.id])
+    else
+      case reply
+      when 'You must be closer'
+        game_state.engage
+      when 'Your analysis reveals a massive opening'
+        waitrt?
+        return
+      when 'You fail to find any holes'
+        analyze(game_state, fail_count + 1, gone_ids: gone_ids)
+      when /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/
+        analyze(game_state, fail_count, gone_ids: gone_ids)
+      end
     end
     waitrt?
   end
 
-  # Tells the player, once per run, that #analyze gave up on "Analyze what?" because it found
-  # no target it could analyze (nothing to face, usually hidden creatures, or every creature
-  # it turned to still answered "Analyze what?"), so a hunt with no Tactics shows a reason.
+  # Tells the player, once per run, that #analyze gave up because it found no creature it
+  # could analyze (none to pick by id, usually because they are hidden, or every creature it
+  # tried answered "Analyze what?"), so a hunt with no Tactics shows a reason.
   #
-  # @param tries [Integer] how many tries the failed call made, for the message
   # @return [void]
-  def warn_nothing_to_analyze(tries)
+  # @note Prints a DRC.message the first time only.
+  def warn_nothing_to_analyze
     return if @analyze_nothing_to_face_warned
 
     @analyze_nothing_to_face_warned = true
-    DRC.message("*** combat-trainer: analyze: found no target it could analyze after #{tries} tries (hidden creatures?); Tactics waits until one shows. This shows once per run.")
+    DRC.message('*** combat-trainer: analyze: found no creature it could analyze (hidden creatures?); Tactics waits until one shows. This shows once per run.')
   end
 
   def appraise(game_state, modifier)
@@ -8208,14 +8224,14 @@ class GameState
   # name: the skill names themselves and the old names.
   STANCE_NAME_LOOKUP = STANCE_SKILLS.to_h { |skill| [skill.downcase, skill] }.merge(LEGACY_STANCE_NAMES).freeze
   # How many ANALYZE commands one #analyze_for_combo call may send. "You fail to find any
-  # holes" and an "Analyze what?" after which FACE NEXT turned to a new target both try
+  # holes" and an "Analyze what?" after which another creature can be analyzed both try
   # again. On this path real chains are short: since 2026-12-01 no run of identical
   # 'analyze ' commands was longer than 3, nor of 'analyze accuracy' longer than 2, and on
   # 2026-12-10 only 8 'analyze ' replies were "no holes". A longer chain simply tries
   # again next tick.
   ANALYZE_ATTEMPTS = 3
-  # The replies #analyze_for_combo waits for after ANALYZE <combo>.
-  ANALYZE_COMBO_REPLIES = ['cannot repeat', 'Analyze what\?', 'by landing an? .*', 'You need to hold', 'You must be closer',
+  # The replies #analyze_for_combo waits for after ANALYZE <combo> #<id>.
+  ANALYZE_COMBO_REPLIES = ['cannot repeat', CTTargets::ANALYZE_GONE_REPLY, 'by landing an? .*', 'You need to hold', 'You must be closer',
                            'You fail to find any', 'What are you trying to attack\?'].freeze
   # The moves of a revealed combo in an analyze reply ("... by landing a punch, a gouge,
   # and a gouge.").
@@ -10605,17 +10621,19 @@ class GameState
   # @param expertise_requirement [Integer] the Expertise rank the combo needs
   # @return [Boolean] true only when a combo was found and stored; false otherwise (the
   #   reason is in {#analyze_for_combo}'s outcome, traced when $debug_mode_ct is on)
-  # @note Sends game commands (analyze, face next, engage) and waits for roundtime.
+  # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
   def perform_analyze?(combo_type, expertise_requirement)
     analyze_for_combo(combo_type, expertise_requirement) == :combo
   end
 
-  # Sends ANALYZE <combo_type> (at most ANALYZE_ATTEMPTS times) and reports how it went.
+  # Sends ANALYZE <combo_type> #<id> at a live creature (at most ANALYZE_ATTEMPTS times) and
+  # reports how it went.
   #
-  # "You fail to find any holes" analyzes again. "Analyze what?" sends FACE NEXT and, when
-  # that turns to a new target, analyzes again. Both count against ANALYZE_ATTEMPTS, so a
-  # reply that never changes cannot loop, and each retry first checks there is still
-  # something to engage. A combo found on any attempt, a retry included, is stored in
+  # "You fail to find any holes" analyzes again. "Analyze what?" means the game no longer
+  # knows the id: that id is dropped for the rest of the call and, while another creature
+  # can be picked, that one is analyzed. Both count against ANALYZE_ATTEMPTS, so a reply
+  # that never changes cannot loop, and each retry first checks there is still something to
+  # engage. A combo found on any attempt, a retry included, is stored in
   # @analyze_combo_array; every other outcome leaves @analyze_combo_array as it was.
   #
   # @param combo_type [String] the barbarian combo ('accuracy', 'damage', 'balance',
@@ -10628,18 +10646,20 @@ class GameState
   #   - :cannot_repeat - the combo was used too recently (its ready flag is reset)
   #   - :too_far - "You must be closer" (engage was sent)
   #   - :no_weapon - "You need to hold"
-  #   - :no_target - "Analyze what?" with nothing new to face, or every FACE NEXT turned
-  #     to something that still answered "Analyze what?", or "What are you trying to
-  #     attack?", or nothing was left to engage before a retry
+  #   - :no_target - no creature to analyze by id (nothing sent on that attempt), or
+  #     "Analyze what?" with no other creature to analyze, or every creature tried
+  #     answered "Analyze what?", or "What are you trying to attack?", or nothing was left
+  #     to engage before a retry
   #   - :no_holes - "You fail to find any holes" on every attempt
   #   - :unreadable - a combo reply whose moves could not be read
   #   - :timeout - no recognised reply (bput returned '' and printed what it saw)
-  # @note Sends game commands (analyze, face next, engage) and waits for roundtime.
+  # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
   def analyze_for_combo(combo_type, expertise_requirement)
     return :unavailable if combo_type != 'flame' && !Flags["ct-#{combo_type}-ready"] && DRStats.barbarian?
     return :unavailable if DRSkill.getrank('Expertise') < expertise_requirement
 
     outcome = nil
+    gone_ids = []
     ANALYZE_ATTEMPTS.times do |attempt|
       unless can_engage?
         return :unavailable if attempt.zero?
@@ -10648,7 +10668,7 @@ class GameState
         return :no_target
       end
 
-      outcome = analyze_once(combo_type)
+      outcome = analyze_once(combo_type, gone_ids)
       return outcome unless %i[no_holes turned].include?(outcome)
     end
     outcome = :no_target if outcome == :turned
@@ -10656,33 +10676,61 @@ class GameState
     outcome
   end
 
-  # Sends one ANALYZE <combo_type> for {#analyze_for_combo} and handles the reply.
+  # Sends one ANALYZE <combo_type> #<id> for {#analyze_for_combo} and handles the reply. The
+  # creature is the first CTTargets.pickable gives (no ignored, hidden or nameless creature,
+  # none in +gone_ids+), picked right before the send; with none to pick nothing is sent.
   #
   # @param combo_type [String] the combo to analyze for ('' for a plain analyze)
-  # @return [Symbol] an {#analyze_for_combo} outcome, or :turned when "Analyze what?" was
-  #   answered by FACE NEXT turning to a new target (analyze again)
-  # @note Sends game commands (analyze, face next, engage) and waits for roundtime.
-  def analyze_once(combo_type)
-    reply = DRC.bput("analyze #{combo_type}", *ANALYZE_COMBO_REPLIES)
+  # @param gone_ids [Array<Integer>] creature ids that answered "Analyze what?" earlier in
+  #   this {#analyze_for_combo} call, not analyzed again; the creature analyzed here is
+  #   added when it answers "Analyze what?" too
+  # @return [Symbol] an {#analyze_for_combo} outcome (:no_target, with nothing sent, when no
+  #   creature can be picked), or :turned when "Analyze what?" dropped the id (analyze again:
+  #   the next try picks another creature, or finds none and returns :no_target)
+  # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
+  def analyze_once(combo_type, gone_ids = [])
+    target = CTTargets.pickable(@ignored_npcs, gone_ids)
+    unless target
+      echo("analyze #{combo_type}: no creature to analyze by id") if $debug_mode_ct
+      return :no_target
+    end
+
+    reply = DRC.bput(CTTargets.command_at("analyze #{combo_type}", target.id), *ANALYZE_COMBO_REPLIES)
     waitrt?
 
-    outcome = case reply
-              when 'cannot repeat'
-                Flags.reset("ct-#{combo_type}-ready")
-                :cannot_repeat
-              when 'You must be closer'
-                engage
-                :too_far
-              when 'You need to hold' then :no_weapon
-              when 'You fail to find any' then :no_holes
-              when 'Analyze what?'
-                CTTargets.face_next('There is nothing else', 'You turn', 'What are you trying', 'Face what') == 'You turn' ? :turned : :no_target
-              when 'What are you trying to attack?' then :no_target
-              when '' then :timeout
-              else store_analyze_combo(reply)
+    outcome = if CTTargets::DROP_TARGET.include?(CTTargets.target_reply('analyze', reply))
+                gone_ids << target.id
+                :turned
+              else
+                analyze_reply_outcome(combo_type, reply)
               end
-    echo("analyze #{combo_type}: #{reply.inspect} -> #{outcome}") if $debug_mode_ct
+    echo("analyze #{combo_type} ##{target.id}: #{reply.inspect} -> #{outcome}") if $debug_mode_ct
     outcome
+  end
+
+  # The {#analyze_for_combo} outcome of an ANALYZE reply other than "Analyze what?", for
+  # {#analyze_once}.
+  #
+  # @param combo_type [String] the combo analyzed for ('' for a plain analyze)
+  # @param reply [String] what DRC.bput matched, '' when no reply came in time
+  # @return [Symbol] :cannot_repeat (the combo's ready flag is reset), :too_far (engage was
+  #   sent), :no_weapon, :no_holes, :no_target, :timeout, or {#store_analyze_combo}'s
+  #   :combo or :unreadable
+  # @note Sends a game command (engage) for "You must be closer".
+  def analyze_reply_outcome(combo_type, reply)
+    case reply
+    when 'cannot repeat'
+      Flags.reset("ct-#{combo_type}-ready")
+      :cannot_repeat
+    when 'You must be closer'
+      engage
+      :too_far
+    when 'You need to hold' then :no_weapon
+    when 'You fail to find any' then :no_holes
+    when 'What are you trying to attack?' then :no_target
+    when '' then :timeout
+    else store_analyze_combo(reply)
+    end
   end
 
   # Stores the moves named in a combo reply in @analyze_combo_array.
@@ -10722,7 +10770,7 @@ class GameState
   # @param type [String, nil] the barbarian combo wanted first ('flame', 'accuracy'), or
   #   nil to let the order in @barb_analyzes decide
   # @return [void]
-  # @note Sends game commands (analyze, face next, engage) and waits for roundtime.
+  # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
   def update_analyze_array(type = nil)
     unless DRStats.barbarian?
       perform_analyze?('', 0)
