@@ -10,8 +10,14 @@ class Alchemy
   # material there."
   COUNT_PATTERN = /You count out (\d+) pieces/
 
-  # Replies to `count #<id>`: the count, or the id names nothing in reach.
-  COUNT_REPLIES = [COUNT_PATTERN, /^I could not find/, /^What were you/].freeze
+  # The reply to `count #<id>` of a stack of one piece, as DR words it for
+  # other stackables ("There is only one part left of the burnt incense.",
+  # 2022 logs); no log counts a one-piece herb stack.
+  ONE_PART = 'There is only one part'
+
+  # Replies to `count #<id>`: the count, one part, or the id names nothing
+  # in reach.
+  COUNT_REPLIES = [COUNT_PATTERN, /^#{ONE_PART}/, /^I could not find/, /^What were you/].freeze
 
   # Replies to `combine #<id> with #<id>`: "You combine the stacks of herbs
   # together.", "That stack of herbs is too large to add more to." (as in
@@ -52,8 +58,10 @@ class Alchemy
 
     ingredient = get_data('ingredients').ingredients.find { |each_ingredient| each_ingredient['name'] =~ /#{args.target}/i } unless args.craft
     # One inventory feed snapshot for the whole run: every stack this run
-    # makes or moves passes through a hand, where its id is read.
+    # makes or moves passes through a hand, where its id is read and kept
+    # (the foraged stacks in @foraged, for a forage and prepare in one run).
     @snapshot = Lich::Common::Inventory.refresh if args.forage || args.prepare
+    @foraged = []
     # Set town for foraging
     @forage_location = ingredient[@forage_override_room] || @forage_override_room || ingredient[hometown]
     echo("@forage_location = #{@forage_location}") if @debug
@@ -78,7 +86,7 @@ class Alchemy
     echo("t_quantity = #{t_quantity}") if @debug
     # The fresh stacks already in alchemy_herb_storage, by their full name
     # and id, so prepared stacks of the same noun never count.
-    fresh = stack_ids(fresh_name(ingredient), @alchemy_herb_storage)
+    fresh = stack_ids(fresh_name(ingredient), @alchemy_herb_storage, ingredient)
     on_hand = fresh ? fresh.sum { |id| count_stack(id) } : count(ingredient['name'], @alchemy_herb_storage)
     # Set this variable to help with counting past 120 = 20 * 6.
     quantity_needed = t_quantity - on_hand
@@ -95,8 +103,11 @@ class Alchemy
 
       quantity_needed -= 6 # Forage forages 6 units.
       # The foraged stack goes away by its id, so the put can't take a
-      # prepared stack of the same noun instead.
-      DRCI.put_away_item?(id ? "##{id}" : ingredient['name'], @alchemy_herb_storage)
+      # prepared stack of the same noun instead; its id is kept for a
+      # prepare in the same run, which the snapshot taken before the forage
+      # doesn't list.
+      put = DRCI.put_away_item?(id ? "##{id}" : ingredient['name'], @alchemy_herb_storage)
+      (@foraged ||= []) << id if put && id
       # Track the count down to make sure it stops when enough foraged.
       echo("quantity_needed = #{quantity_needed}") if @debug
     end
@@ -127,9 +138,11 @@ class Alchemy
   def prepare_ingredient(ingredient)
     # dry? crush?
     DRCI.stow_hands
-    fresh = stack_ids(fresh_name(ingredient), @alchemy_herb_storage)
-    prepared = stack_ids(prepared_name(ingredient), @herb_container)
+    fresh = stack_ids(fresh_name(ingredient), @alchemy_herb_storage, ingredient)
+    prepared = stack_ids(prepared_name(ingredient), @herb_container, ingredient)
     return legacy_prepare_ingredient(ingredient) unless fresh && prepared
+
+    fresh |= @foraged.to_a
 
     counts = prepared.to_h { |id| [id, count_stack(id)] }
     exit if @alchemy_prep_quantity <= counts.values.sum
@@ -200,17 +213,54 @@ class Alchemy
 
   # The stacks named +full_name+ directly in the worn container named
   # +container+, by id, from the snapshot taken at the start of the run.
+  # Reports a stack of the herb's noun that matches neither of its full
+  # names ({#report_near_misses}), so a wrong full name in
+  # base-ingredients.yaml shows up instead of the stack being skipped
+  # silently.
   #
   # @param full_name [String] e.g. "crushed blue flowers"
   # @param container [String] a container setting, e.g. "mining pack"
+  # @param ingredient [Hash] the base-ingredients entry
   # @return [Array<String>, nil] nil when the feed didn't answer, or the
   #   setting names no single worn container the feed lists
-  def stack_ids(full_name, container)
+  def stack_ids(full_name, container, ingredient)
     ref = @snapshot && container && DRCI.worn_ref(container)
     bag = ref&.start_with?('#') && @snapshot[ref.delete_prefix('#')]
     return nil unless bag
 
-    bag.contents(:in).select { |item| full_name(item) == full_name }.map(&:id)
+    items = bag.contents(:in)
+    report_near_misses(items, container, [fresh_name(ingredient), prepared_name(ingredient)])
+    items.select { |item| full_name(item) == full_name }.map(&:id)
+  end
+
+  # Says so when the container holds stacks with the noun (singular or
+  # plural) of either of the herb's full names ({#fresh_name},
+  # {#prepared_name}), whose full name is neither of them: most likely the game names the herb other than
+  # base-ingredients.yaml does. Each container and set of names is reported
+  # once a run.
+  #
+  # @param items [Array<Lich::Common::Inventory::Item>] the container's contents
+  # @param container [String] the container setting
+  # @param known [Array<String>] the herb's fresh and prepared full names
+  # @return [void]
+  def report_near_misses(items, container, known)
+    nouns = known.map { |name| singular(name.split.last) }
+    misses = items.select { |item| nouns.include?(singular(item.noun.to_s.downcase)) && !known.include?(full_name(item)) }
+    return if misses.empty?
+
+    names = misses.map { |item| full_name(item) }.uniq.join(', ')
+    @near_misses_reported ||= []
+    return if @near_misses_reported.include?([container, names])
+
+    @near_misses_reported << [container, names]
+    DRC.message("Alchemy: the #{container} holds #{names}, which matches neither #{known.uniq.join(' nor ')}; " \
+                'if that is this herb, its full_name or output_full_name in base-ingredients.yaml is wrong.')
+  end
+
+  # @param noun [String]
+  # @return [String] the noun without a trailing "s"
+  def singular(noun)
+    noun.to_s.sub(/s\z/, '')
   end
 
   # An item's full name, without its article, lowercased.
@@ -246,7 +296,10 @@ class Alchemy
   # @param id [String] the stack's id
   # @return [Integer]
   def count_stack(id)
-    DRC.bput("count ##{id}", *COUNT_REPLIES)[COUNT_PATTERN, 1].to_i
+    reply = DRC.bput("count ##{id}", *COUNT_REPLIES)
+    return 1 if reply.start_with?(ONE_PART)
+
+    reply[COUNT_PATTERN, 1].to_i
   end
 
   # The old preparation by name, for when the inventory feed didn't answer
