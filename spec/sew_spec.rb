@@ -870,65 +870,55 @@ RSpec.describe Sew do
   # #check_rental_status -- private rental expiry detection
   # ===========================================================================
   describe '#check_rental_status' do
-    # Helper: format a future time as the game would display it (ET timezone)
-    def rental_expiry_string(minutes_from_now)
-      future = Time.now + (minutes_from_now * 60)
-      est = future.getlocal('-05:00')
-      est.strftime('%a %b %d %H:%M:%S ET %Y')
+    it 'reads the notice by its noun' do
+      expect(DRCC).to receive(:private_forge_rental_minutes_left).with('notice').and_return(nil)
+
+      sew.send(:check_rental_status)
     end
 
-    context 'when notice is found with valid expiry' do
-      it 'renews if less than 10 minutes remaining' do
-        result = "It will expire #{rental_expiry_string(5)}."
-        allow(DRC).to receive(:bput).and_return(result)
-        allow(sew).to receive(:renew_rental)
+    it 'renews if less than 10 minutes remaining' do
+      allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(5)
 
-        expect(sew).to receive(:renew_rental)
-        expect(Lich::Messaging).to receive(:msg).with('bold', /RENTAL LOW.*AUTO-RENEWING/)
+      expect(sew).to receive(:renew_rental)
+      expect(Lich::Messaging).to receive(:msg).with('bold', '*** RENTAL LOW (5 min) -- AUTO-RENEWING ***')
 
-        sew.send(:check_rental_status)
-      end
-
-      it 'warns if less than 20 minutes remaining' do
-        result = "It will expire #{rental_expiry_string(15)}."
-        allow(DRC).to receive(:bput).and_return(result)
-
-        expect(sew).not_to receive(:renew_rental)
-        expect(Lich::Messaging).to receive(:msg).with('bold', /Rental has \d+ minutes remaining/)
-
-        sew.send(:check_rental_status)
-      end
-
-      it 'does nothing if more than 20 minutes remaining' do
-        result = "It will expire #{rental_expiry_string(30)}."
-        allow(DRC).to receive(:bput).and_return(result)
-
-        expect(sew).not_to receive(:renew_rental)
-        expect(Lich::Messaging).not_to receive(:msg)
-
-        sew.send(:check_rental_status)
-      end
+      sew.send(:check_rental_status)
     end
 
-    context 'when no notice is found' do
-      it 'returns early without error' do
-        allow(DRC).to receive(:bput).and_return('I could not find')
+    it 'renews a rental already past its expiry' do
+      allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(-2)
+      allow(Lich::Messaging).to receive(:msg)
 
-        expect(sew).not_to receive(:renew_rental)
-        expect(Lich::Messaging).not_to receive(:msg)
+      expect(sew).to receive(:renew_rental)
 
-        expect { sew.send(:check_rental_status) }.not_to raise_error
-      end
+      sew.send(:check_rental_status)
     end
 
-    context 'when time parsing fails' do
-      it 'catches ArgumentError and warns' do
-        allow(DRC).to receive(:bput).and_return('It will expire garbage time string.')
+    it 'warns if less than 20 minutes remaining' do
+      allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(15)
 
-        expect(Lich::Messaging).to receive(:msg).with('bold', /Could not parse rental expiry time/)
+      expect(sew).not_to receive(:renew_rental)
+      expect(Lich::Messaging).to receive(:msg).with('bold', '*** Rental has 15 minutes remaining ***')
 
-        expect { sew.send(:check_rental_status) }.not_to raise_error
-      end
+      sew.send(:check_rental_status)
+    end
+
+    it 'does nothing if 20 minutes or more remaining' do
+      allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(30)
+
+      expect(sew).not_to receive(:renew_rental)
+      expect(Lich::Messaging).not_to receive(:msg)
+
+      sew.send(:check_rental_status)
+    end
+
+    it 'does nothing when the notice cannot be read or parsed' do
+      allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(nil)
+
+      expect(sew).not_to receive(:renew_rental)
+      expect(Lich::Messaging).not_to receive(:msg)
+
+      expect { sew.send(:check_rental_status) }.not_to raise_error
     end
   end
 
@@ -952,110 +942,41 @@ RSpec.describe Sew do
           @data[key] = nil
         end
       end)
+      allow(Lich::Messaging).to receive(:msg)
     end
 
-    # The game's reply to MARK NOTICE (angua DR logs, 2026-10-12 to
-    # 2026-11-02): one line with the sentry's speech, then a bracketed line.
-    let(:renewal_reply) do
-      [
-        %(You reach to make your mark, signaling your intent to extend your forge rental.  The sentry holds out her hand, saying, "That'll be 19560 Kronars, madam."  You hand over the coins.  The sentry drops them into a nearby locked coffer.  "Right then, that's all settled.  You've got more time."),
-        '[Your private forge rental has been extended until Sat Nov 14 14:56:41 ET 2026.]'
-      ]
+    it 'marks the notice by its noun and resets the rental warning flag' do
+      Flags['sew-rental-warning'] = true
+      expect(DRCC).to receive(:renew_private_forge_rental).with('notice').and_return(:renewed)
+
+      sew.send(:renew_rental)
+
+      expect(Flags['sew-rental-warning']).to be_nil
     end
 
-    def bput_returns
-      @bput_returns ||= []
-    end
-
-    # Answers bput the way lich-5's DRC.bput does: strings become
-    # case-insensitive regexes, each line is tried against every pattern,
-    # the first match's text is returned, and '' means it timed out.
-    def reply_with(lines)
-      allow(DRC).to receive(:bput) do |_command, *matches|
-        regexes = matches.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-        hit = nil
-        lines.find { |line| regexes.find { |re| (hit = line.match(re)) } }
-        (bput_returns << (hit ? hit.to_a.first : '')).last
-      end
-    end
-
-    context 'successful renewal' do
-      it "recognizes the game's renewal reply instead of timing out" do
-        reply_with(renewal_reply)
-        allow(Lich::Messaging).to receive(:msg)
+    {
+      renewed: '*** RENTAL RENEWED ***',
+      no_coin: '*** INSUFFICIENT FUNDS TO RENEW RENTAL ***',
+      no_notice: '*** COULD NOT FIND NOTICE -- CHECK LOCATION ***',
+      no_reply: '*** RENTAL RENEWAL NOT CONFIRMED -- CHECK THE NOTICE ***'
+    }.each do |outcome, message|
+      it "announces the renewal, then reports #{message.inspect} on :#{outcome}" do
+        allow(DRCC).to receive(:renew_private_forge_rental).and_return(outcome)
 
         sew.send(:renew_rental)
 
-        expect(bput_returns).to eq(['[Your private forge rental has been extended until'])
-        expect(Lich::Messaging).to have_received(:msg).with('bold', '*** RENTAL RENEWED ***')
-        expect(Lich::Messaging).not_to have_received(:msg).with('bold', /NOT CONFIRMED/)
-      end
-
-      it 'recognizes the bracketed line with leading XML tags' do
-        reply_with(['<pushBold/>[Your private forge rental has been extended until Thu Dec  3 00:56:41 ET 2026.]'])
-        allow(Lich::Messaging).to receive(:msg)
-
-        sew.send(:renew_rental)
-
-        expect(bput_returns).to eq(['<pushBold/>[Your private forge rental has been extended until'])
-        expect(Lich::Messaging).to have_received(:msg).with('bold', '*** RENTAL RENEWED ***')
-      end
-
-      it 'resets the rental warning flag' do
-        Flags['sew-rental-warning'] = true
-        reply_with(renewal_reply)
-        allow(Lich::Messaging).to receive(:msg)
-
-        sew.send(:renew_rental)
-
-        expect(Flags['sew-rental-warning']).to be_nil
+        expect(Lich::Messaging).to have_received(:msg).with('bold', '*** RENTAL EXPIRING -- AUTO-RENEWING ***').ordered
+        expect(Lich::Messaging).to have_received(:msg).with('bold', message).ordered
       end
     end
 
-    context 'no recognized reply' do
-      it 'does not report a renewal when bput times out' do
-        reply_with(['You glance around.'])
-        allow(Lich::Messaging).to receive(:msg)
-
-        sew.send(:renew_rental)
-
-        expect(Lich::Messaging).not_to have_received(:msg).with('bold', '*** RENTAL RENEWED ***')
-        expect(Lich::Messaging).to have_received(:msg).with('bold', '*** RENTAL RENEWAL NOT CONFIRMED -- CHECK THE NOTICE ***')
-      end
-
-      it "does not take other players' text of the bracketed line as a renewal" do
-        allow(Lich::Messaging).to receive(:msg)
-        line = '[Your private forge rental has been extended until Sat Nov 14 14:56:41 ET 2026.]'
-        [%([General][Mallory] "#{line}"), %(Mallory says, "#{line}"), %(Mallory whispers, "#{line}")].each do |heard|
-          reply_with([heard])
-          sew.send(:renew_rental)
-        end
-
-        expect(Lich::Messaging).not_to have_received(:msg).with('bold', '*** RENTAL RENEWED ***')
-      end
-    end
-
-    context 'insufficient funds' do
-      # Unverified wording: no failed renewal is in the logs.
-      it 'warns about insufficient funds' do
-        allow(DRC).to receive(:bput).and_return("You don't have enough")
-
-        expect(Lich::Messaging).to receive(:msg).with('bold', '*** RENTAL EXPIRING -- AUTO-RENEWING ***')
-        expect(Lich::Messaging).to receive(:msg).with('bold', '*** INSUFFICIENT FUNDS TO RENEW RENTAL ***')
-
+    it 'does not report a renewal unless DRCC renewed' do
+      %i[no_coin no_notice no_reply].each do |outcome|
+        allow(DRCC).to receive(:renew_private_forge_rental).and_return(outcome)
         sew.send(:renew_rental)
       end
-    end
 
-    context 'notice not found' do
-      it 'warns about missing notice' do
-        allow(DRC).to receive(:bput).and_return('I could not find')
-
-        expect(Lich::Messaging).to receive(:msg).with('bold', '*** RENTAL EXPIRING -- AUTO-RENEWING ***')
-        expect(Lich::Messaging).to receive(:msg).with('bold', '*** COULD NOT FIND NOTICE -- CHECK LOCATION ***')
-
-        sew.send(:renew_rental)
-      end
+      expect(Lich::Messaging).not_to have_received(:msg).with('bold', '*** RENTAL RENEWED ***')
     end
   end
 
@@ -3016,24 +2937,32 @@ RSpec.describe Sew do
       sentry_line = 'The sentry peeks in and gruffly announces, "Your rental time is almost up.  If you want to stay longer, you gotta pay up again."'
       notice_line = '[You have less than 10 minutes remaining.  If you wish to renew your rental, simply MARK NOTICE to signal the sentry.]'
 
+      before { allow(DRCC).to receive(:renew_private_forge_rental).and_return(:renewed) }
+
+      # The rental protocol lives in lich-5 DRCC (#8220).
+      it 'keeps no copy of the DRCC private forge rental lines' do
+        expect(Sew.const_defined?(:RENTAL_RENEWED, false)).to be(false)
+        expect(Sew.const_defined?(:RENTAL_WARNING, false)).to be(false)
+      end
+
       [notice_line, "<pushBold/>#{notice_line}"].each do |line|
         it "renews the rental on the game line: #{line}" do
           run_work(line)
 
-          expect(sent).to include('mark notice')
+          expect(DRCC).to have_received(:renew_private_forge_rental).with('notice')
         end
       end
 
       it 'renews when the warning arrives as the two game lines in one chunk' do
         run_work("#{sentry_line}\r\n#{notice_line}")
 
-        expect(sent).to include('mark notice')
+        expect(DRCC).to have_received(:renew_private_forge_rental).with('notice')
       end
 
       it "does not renew when other players' text carries the warning" do
         (player_shapes(notice_line) + player_shapes('Your rental time is almost up.')).each { |line| run_work(line) }
 
-        expect(sent).not_to include('mark notice')
+        expect(DRCC).not_to have_received(:renew_private_forge_rental)
         expect(Flags['sew-rental-warning']).to be(false)
       end
     end

@@ -2,8 +2,6 @@
   Documentation: https://elanthipedia.play.net/Lich_script_repository#sew
 =end
 
-require 'time'
-
 class Sew
   CLOTH = [
     'silk', 'wool', 'burlap', 'cotton', 'felt', 'linen',
@@ -21,12 +19,6 @@ class Sew
   LINE_START = '^(?:<[^>]+>)*'
   NO_QUOTE = '^(?:<[^>]*>|[^"<])*?'
   NO_QUOTE_RUN = '(?:<[^>]*>|[^"<])*'
-
-  # Rental lines the game brackets on their own line after the sentry's
-  # speech. The sentry's speech has a quote before its text, so these are
-  # what to match; anchoring at line start keeps player text from faking them.
-  RENTAL_RENEWED = /#{LINE_START}\[Your [^\]]*rental has been extended until/
-  RENTAL_WARNING = /#{LINE_START}\[You have less than \d+ minutes remaining\.\s+If you wish to renew your rental/
 
   # Unrecognized replies before #work gives up: the crafting command's own
   # miss, then the ANALYZEs sent in its place (#work). A recognized reply to
@@ -195,7 +187,7 @@ class Sew
               /#{LINE_START}Applying the final touches/i,
               /#{NO_QUOTE}The #{NO_QUOTE_RUN} shows a slightly reduced weight/i,
               /#{LINE_START}You realize that cannot be repaired, and stop/)
-    Flags.add('sew-rental-warning', RENTAL_WARNING)
+    Flags.add('sew-rental-warning', DRCC::PRIVATE_FORGE_RENTAL_WARNING)
 
     if args.resume
       Lich::Messaging.msg('plain', "Resuming work on #{@noun} (finish mode: #{@finish}).")
@@ -1379,17 +1371,15 @@ class Sew
     DRC.bput('release symb', "But you haven't", 'You release', 'Repeat this command')
   end
 
+  # Reads the rental notice (DRCC.private_forge_rental_minutes_left) and
+  # renews the rental when fewer than 10 minutes are left, or says how many
+  # are left under 20. A notice that can't be read or parsed changes
+  # nothing; DRCC reports an unparseable time itself.
+  #
+  # @return [void]
   def check_rental_status
-    result = DRC.bput('read notice',
-                      /It will expire (.+)\./,
-                      'I could not find',
-                      'What were you referring to')
-    return unless result =~ /It will expire (.+)\./
-
-    expire_str = Regexp.last_match(1)
-    expire_str_normalized = expire_str.sub(' ET ', ' -0500 ')
-    expire_time = Time.parse(expire_str_normalized)
-    minutes_remaining = ((expire_time - Time.now) / 60).to_i
+    minutes_remaining = DRCC.private_forge_rental_minutes_left('notice')
+    return unless minutes_remaining
 
     if minutes_remaining < 10
       Lich::Messaging.msg('bold', "*** RENTAL LOW (#{minutes_remaining} min) -- AUTO-RENEWING ***")
@@ -1397,24 +1387,24 @@ class Sew
     elsif minutes_remaining < 20
       Lich::Messaging.msg('bold', "*** Rental has #{minutes_remaining} minutes remaining ***")
     end
-  rescue ArgumentError
-    Lich::Messaging.msg('bold', "Could not parse rental expiry time: #{expire_str}")
   end
 
+  # Marks the rental notice (DRCC.renew_private_forge_rental) and reports
+  # the outcome: renewed, no coin on hand, no notice here, or no reply.
+  # Sewing carries on whatever the outcome.
+  #
+  # @return [void]
   def renew_rental
     Lich::Messaging.msg('bold', '*** RENTAL EXPIRING -- AUTO-RENEWING ***')
     Flags.reset('sew-rental-warning')
-    case DRC.bput('mark notice',
-                  RENTAL_RENEWED,
-                  "You don't have enough",
-                  'I could not find')
-    when RENTAL_RENEWED
+    case DRCC.renew_private_forge_rental('notice')
+    when :renewed
       Lich::Messaging.msg('bold', '*** RENTAL RENEWED ***')
-    when "You don't have enough"
+    when :no_coin
       Lich::Messaging.msg('bold', '*** INSUFFICIENT FUNDS TO RENEW RENTAL ***')
-    when 'I could not find'
+    when :no_notice
       Lich::Messaging.msg('bold', '*** COULD NOT FIND NOTICE -- CHECK LOCATION ***')
-    else
+    else # :no_reply
       Lich::Messaging.msg('bold', '*** RENTAL RENEWAL NOT CONFIRMED -- CHECK THE NOTICE ***')
     end
   end
