@@ -7016,6 +7016,10 @@ class AttackProcess
   # line is quoted for it).
   MELEE_FLYING_TOO_HIGH = 'flying too high for you to attack'
 
+  # The game's answer to a backstab at a creature that cannot be backstabbed (the script's
+  # own wording; no log line is quoted for it).
+  MELEE_BACKSTAB_REFUSED = 'You can\'t backstab that'
+
   # The game's line that the aimed shot went off: '< You fire a blunt stone ... at a jeol
   # moradu.', or 'You were aiming at a different target, but you fire anyway.' ahead of it
   # when the shot went to another creature than the aim. The snipe and poach lines are
@@ -7102,11 +7106,8 @@ class AttackProcess
   def execute(game_state)
     waitrt?
     check_face(game_state)
-    if game_state.npcs.uniq.length == 1 && !game_state.stabbable?(game_state.npcs.uniq.first)
-      game_state.no_stab_current_mob = true
-    elsif game_state.mob_died && game_state.no_stab_current_mob
-      game_state.no_stab_current_mob = false
-    end
+    # A backstab refusal no creature could be tied to holds backstabs back until a death.
+    game_state.no_stab_current_mob = false if game_state.mob_died && game_state.no_stab_current_mob
 
     if game_state.dancing? || game_state.weapon_skill.nil? || game_state.weapon_skill == 'Targeted Magic' || !game_state.is_offense_allowed?
       if game_state.finish_killing?
@@ -7196,9 +7197,13 @@ class AttackProcess
   # creature by id, `<verb>[ left][ <location>] #<id>`. The creature is picked with
   # CTTargets.pickable, passing over the ignored and the hidden ones and, while another can
   # be picked, those that flew too high (#melee_skip_ids), and picked again right before the send. With no creature to
-  # pick nothing is sent: no hide, no verb chosen, and the attack is not counted. Then reads
-  # the replies: turns away from a creature flying too high, marks a creature that cannot
-  # be backstabbed, engages when out of reach, and stows a hand when the weapon needs two.
+  # pick nothing is sent: no hide, no verb chosen, and the attack is not counted. A creature
+  # whose noun refused a backstab before (GameState#stabbable?) gets the ambush location
+  # form instead of the backstab, judged for the creature the attack goes to. Then reads
+  # the replies: turns away from a creature flying too high, marks the noun of the creature
+  # that refused a backstab as not stabbable (or, when the refusal cannot be tied to the
+  # attack, holds backstabs back until a death through GameState#no_stab_current_mob),
+  # engages when out of reach, and stows a hand when the weapon needs two.
   #
   # @param charged_maneuver [String, nil] the maneuver to try first, e.g. 'doublestrike'
   # @param game_state [GameState] the shared combat state
@@ -7248,21 +7253,26 @@ class AttackProcess
       verb = game_state.melee_attack_verb
 
       command = game_state.offhand? ? "#{verb} left" : verb
+      location_command = "#{command} #{@ambush_location}"
+      backstabbing = false
 
       if (game_state.backstab? || game_state.ambush? || game_state.ambush_stun_training?) && hiding?
         if (game_state.backstab? && game_state.no_stab_current_mob) || (game_state.ambush? && !game_state.backstab?)
-          command += " #{@ambush_location}"
+          command = location_command
         elsif (game_state.ambush_stun_training?)
           command = command.sub(verb, 'ambush stun')
         else
           command = command.sub(verb, 'backstab')
+          backstabbing = true
         end
       end
 
       # The creature is picked again right before the send, with the id last: hiding and
       # choosing the verb (which can analyze) take time, and it may have died meanwhile.
+      # Whether it can be backstabbed is judged for that creature.
       target, reply = CTTargets.at_live(game_state.ignored_npcs, command.split.first, skip_ids) do |creature|
-        DRC.bput(CTTargets.command_at(command, creature.id), 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', 'You can\'t backstab that', 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY)
+        sent = backstabbing && !game_state.stabbable?(creature.noun) ? location_command : command
+        DRC.bput(CTTargets.command_at(sent, creature.id), 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY)
       end
       unless target
         echo('attack_melee: the creature to attack is gone') if $debug_mode_ct
@@ -7284,9 +7294,12 @@ class AttackProcess
       pause 5 unless outcome == :faced
     end
 
-    if reget(5, '^You can\'t backstab that')
-      if game_state.npcs.uniq.length == 1
-        game_state.unstabbable(game_state.npcs.first)
+    # The refusal is the attacked creature's when it is the reply to this attack: its noun is
+    # not backstabbed again this run. A refusal line the reply did not match cannot be tied
+    # to a creature, so backstabs wait for a death.
+    if reget(5, "^#{MELEE_BACKSTAB_REFUSED}")
+      if target&.noun && MELEE_BACKSTAB_REFUSED.casecmp?(reply.to_s)
+        game_state.unstabbable(target.noun)
       else
         game_state.no_stab_current_mob = true
       end
