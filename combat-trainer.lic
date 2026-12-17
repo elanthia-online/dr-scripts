@@ -147,6 +147,13 @@ module CTTargets
     # until it has, both are read as the id being gone.
     'maneuver' => { SMITE_GONE_REPLY => :gone, FACE_GONE_REPLY => :gone }.freeze,
     'stalk'    => { STALK_GONE_REPLY => :gone }.freeze,
+    # 'What are you trying to attack?' is the game's answer to a bare STOMP
+    # with nothing faced, and the one the script has always waited for after
+    # a bare POUNCE. Their answers to STOMP or POUNCE #<id> at an id that is
+    # gone have not been seen yet; until they have, it is read as the id
+    # being gone.
+    'stomp'    => { SMITE_GONE_REPLY => :gone }.freeze,
+    'pounce'   => { SMITE_GONE_REPLY => :gone }.freeze,
     'bob'      => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'weave'    => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'circle'   => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze
@@ -8452,9 +8459,6 @@ class GameState
   POUNCE_NOT_READY_REPLY = /^[^"]*?You're too tired from the last time you pounced on some prey/
   # Every reply #pounce waits for after POUNCE.
   POUNCE_REPLIES = (POUNCE_SUCCESS_REPLIES + [NOTHING_TO_ATTACK_REPLY, POUNCE_NOT_KNOWN_REPLY, POUNCE_NOT_READY_REPLY]).freeze
-  # The replies to FACE NEXT: turned to a new target, nothing else to turn to, or nothing
-  # to face at all.
-  FACE_NEXT_REPLIES = [/^You turn to face/, /^There is nothing else to face/, /^Face what/].freeze
 
   attr_accessor :action_count, :aim_queue, :analyze_combo_array, :blessed_room, :cast_timer,
                 :casting, :casting_cfb, :casting_cfw, :casting_nr, :casting_consume, :casting_cyclic, :casting_moonblade,
@@ -9190,25 +9194,27 @@ class GameState
 
   # Closes to melee when engaging is allowed: War Stomp, pounce or a shield
   # rush first when one is elected and goes off, else ENGAGE #<id> at a live
-  # creature, pausing 2 seconds while the advance runs. The shield rush goes
-  # to +prefer+ while it can be picked (see {#rush}); the ENGAGE creature is
-  # picked the same way right before the ENGAGE, after any stomp, pounce or
-  # rush (see {#advance}). Stomp and pounce name no creature.
+  # creature, pausing 2 seconds while the advance runs. The stomp, pounce
+  # and shield rush go to +prefer+ while it can be picked (see {#stomp},
+  # {#pounce} and {#rush}); the ENGAGE creature is picked the same way right
+  # before the ENGAGE, after any stomp, pounce or rush (see {#advance}).
   #
-  # @param prefer [Integer, nil] the id to rush or advance on first while it
-  #   can be picked, e.g. the creature that answered out of reach; nil picks
-  #   the first live creature that is not ignored, hidden or nameless
-  # @param skip_ids [Array<Integer>] ids not to rush or advance on, e.g. the
-  #   flying creatures a melee attack passes over
+  # @param prefer [Integer, nil] the id to stomp, pounce, rush or advance on
+  #   first while it can be picked, e.g. the creature that answered out of
+  #   reach; nil picks the first live creature that is not ignored, hidden or
+  #   nameless
+  # @param skip_ids [Array<Integer>] ids not to stomp, pounce, rush or
+  #   advance on, e.g. the flying creatures a melee attack passes over
   # @return [Object, nil] nil when engaging is not allowed or an engage
   #   ability went off; else what the pause after an advancing reply
   #   returned, or nil when the reply was not an advance or no creature
   #   could be picked
-  # @note Sends game commands (STOMP, POUNCE, MANEUVER or ENGAGE #<id>).
+  # @note Sends game commands (STOMP #<id>, POUNCE #<id>, MANEUVER or ENGAGE
+  #   #<id>).
   def engage(prefer: nil, skip_ids: [])
     return unless can_engage?
-    return if stomp
-    return if pounce
+    return if stomp(prefer: prefer, skip_ids: skip_ids)
+    return if pounce(prefer: prefer, skip_ids: skip_ids)
     return if rush(prefer: prefer, skip_ids: skip_ids)
 
     advance(prefer, skip_ids)
@@ -9252,12 +9258,18 @@ class GameState
     use_charged_maneuver(@charged_maneuvers['Shield Usage'], skip_ids: skip_ids, prefer: prefer)
   end
 
-  # Starts a War Stomp on the current target (to close to melee, or on cooldown, as the
-  # stomp_to_engage and war_stomp_on_cooldown settings choose) when the ability is ready.
+  # Starts a War Stomp at a live creature by id, `stomp #<id>` (to close to melee, or on
+  # cooldown, as the stomp_to_engage and war_stomp_on_cooldown settings choose) when the
+  # ability is ready. The creature is picked right before the send (see #stomp_live): the
+  # creature with id +prefer+ while it can be picked, else the first live, hostile creature
+  # that is not ignored, hidden, nameless or in +skip_ids+. With none to pick nothing is
+  # sent and the war-stomp-ready flag stays set. "What are you trying to attack?" to an id
+  # is read as the id being gone: it is dropped and the stomp goes to the next creature,
+  # CTTargets::RETARGET_LIMIT creatures at most.
+  #
   # Only a reply in STOMP_SUCCESS_REPLIES counts as a stomp. Then the war-stomp-ready
   # flag is reset until the game's ready line sets it again, and with Heitak active a
-  # second stomp follows: FACE NEXT, then STOMP whatever FACE NEXT answered (the follow-up
-  # replies are waited for but change nothing).
+  # second stomp follows (see #stomp_again_with_heitak).
   #
   # When the game sends none of STOMP_REPLIES (DRC.bput timed out, '') the stomp is not
   # counted and no Heitak follow-up is sent, but the flag is still reset: in the logged
@@ -9267,18 +9279,31 @@ class GameState
   # A reply that says War Stomp is not known turns it off for the rest of the run
   # (message printed).
   #
+  # @param prefer [Integer, nil] the id to stomp first while it can be picked, e.g. the
+  #   creature #engage was asked to close on; nil stomps the first creature that can be
+  #   picked
+  # @param skip_ids [Array<Integer>] ids not to stomp, e.g. the flying creatures a melee
+  #   attack passes over; not changed
   # @return [Boolean, nil] true when the stomp went off; false when it did not (not a
-  #   barbarian of circle 100 or more, nothing to attack, not elected, not ready, not
-  #   known, or no reply); nil while retreating
-  # @note Sends game commands (STOMP; with Heitak also FACE NEXT and STOMP) and waits
-  #   for roundtime before the Heitak follow-up.
-  def stomp
+  #   barbarian of circle 100 or more, not elected, not ready, no creature to stomp,
+  #   every creature named was gone, not known, or no reply); nil while retreating
+  # @note Sends game commands (STOMP #<id>; with Heitak also FACE #<id> and STOMP #<id>)
+  #   and waits for roundtime before the Heitak follow-up.
+  # @example
+  #   game_state.stomp                     # sends "stomp #46520464"
+  #   game_state.stomp(skip_ids: [801])    # passes over creature 801
+  def stomp(prefer: nil, skip_ids: [])
     return if retreating?
     return false unless DRStats.barbarian? && DRStats.circle >= 100 # basic qualifications for use
-    return false unless npcs.any? # We should have an NPC to pounce on
     return false unless (@stomp_to_engage || @stomp_on_cooldown) && Flags['war-stomp-ready'] # ability is off cooldown and we've elected to use it
 
-    case DRC.bput('stomp', *STOMP_REPLIES)
+    target, reply = stomp_live(skip_ids, prefer)
+    unless target
+      echo('stomp: no creature to stomp by id') if $debug_mode_ct
+      return false
+    end
+
+    case reply
     when *STOMP_NOT_KNOWN_REPLIES
       DRC.message("You have elected to War Stomp, but you do not know the ability. Learn it or remove war_stomp_on_cooldown from your yaml")
       @stomp_to_engage, @stomp_on_cooldown = [false, false]
@@ -9288,11 +9313,7 @@ class GameState
       false
     when *STOMP_SUCCESS_REPLIES
       Flags.reset('war-stomp-ready')
-      if DRSpells.active_spells.include?('Heitak')
-        waitrt?
-        CTTargets.face_next(*FACE_NEXT_REPLIES)
-        DRC.bput('stomp', *STOMP_REPLIES)
-      end
+      stomp_again_with_heitak(target.id) if DRSpells.active_spells.include?('Heitak')
       true
     else
       Flags.reset('war-stomp-ready')
@@ -9300,8 +9321,15 @@ class GameState
     end
   end
 
-  # Pounces on the current target (to close to melee, or on cooldown, as the
-  # pounce_to_engage and pounce_on_cooldown settings choose) when the ability is ready.
+  # Pounces on a live creature by id, `pounce #<id>` (to close to melee, or on cooldown, as
+  # the pounce_to_engage and pounce_on_cooldown settings choose) when the ability is ready.
+  # The creature is picked with CTTargets.at_live right before the send: the creature with
+  # id +prefer+ while it can be picked, else the first live, hostile creature that is not
+  # ignored, hidden, nameless or in +skip_ids+. With none to pick nothing is sent and the
+  # pounce-ready flag stays set. "What are you trying to attack?" to an id is read as the id
+  # being gone: it is dropped and the pounce goes to the next creature,
+  # CTTargets::RETARGET_LIMIT creatures at most.
+  #
   # Only a reply in POUNCE_SUCCESS_REPLIES counts as a pounce; then the pounce-ready flag
   # is reset until the game's ready line sets it again.
   #
@@ -9313,17 +9341,31 @@ class GameState
   # The game's "pounce on absolutely nothing" reply means the character cannot pounce,
   # so the flag is deleted and pouncing stops for the rest of the run.
   #
+  # @param prefer [Integer, nil] the id to pounce on first while it can be picked, e.g.
+  #   the creature #engage was asked to close on; nil pounces on the first creature that
+  #   can be picked
+  # @param skip_ids [Array<Integer>] ids not to pounce on, e.g. the flying creatures a
+  #   melee attack passes over; not changed
   # @return [Boolean, nil] true when the pounce landed; false when it did not (not a
-  #   ranger, nothing to attack, not elected, not ready, cannot pounce, or no reply); nil
-  #   while retreating
-  # @note Sends a game command (POUNCE).
-  def pounce
+  #   ranger, not elected, not ready, no creature to pounce on, every creature named was
+  #   gone, cannot pounce, or no reply); nil while retreating
+  # @note Sends game commands (POUNCE #<id>).
+  # @example
+  #   game_state.pounce                    # sends "pounce #46509316"
+  def pounce(prefer: nil, skip_ids: [])
     return if retreating?
     return false unless DRStats.ranger? # Current basic qualifications for use
-    return false unless npcs.any? # We should have an NPC to pounce on
     return false unless (@pounce_on_cooldown || @pounce_to_engage) && Flags['pounce-ready'] # ability is off cooldown and we've elected to use
 
-    case DRC.bput('pounce', *POUNCE_REPLIES)
+    target, reply = CTTargets.at_live(@ignored_npcs, 'pounce', skip_ids, prefer: prefer) do |creature|
+      DRC.bput(CTTargets.command_at('pounce', creature.id), *POUNCE_REPLIES)
+    end
+    unless target
+      echo('pounce: no creature to pounce on by id') if $debug_mode_ct
+      return false
+    end
+
+    case reply
     when POUNCE_NOT_KNOWN_REPLY
       Flags.delete('pounce-ready')
       false
@@ -10639,6 +10681,44 @@ class GameState
   # @api private
   def advance(prefer = nil, skip_ids = [])
     pause 2 if CTTargets.advancing?(CTTargets.engage(@ignored_npcs, prefer: prefer, skip_ids: skip_ids))
+  end
+
+  # Sends STOMP #<id> through CTTargets.at_live, waiting for one of STOMP_REPLIES: the
+  # creature with id +prefer+ while it can be picked, else the first live, hostile
+  # creature that is not ignored, hidden, nameless or in +skip_ids+, picked right before
+  # each send. A gone reply drops that id and the stomp goes to the next creature,
+  # CTTargets::RETARGET_LIMIT creatures at most.
+  #
+  # @param skip_ids [Array<Integer>] ids not to stomp; not changed
+  # @param prefer [Integer, nil] the id to stomp first while it can be picked
+  # @return [Array(Lich::DragonRealms::CreatureInstance, String), nil] the creature last
+  #   stomped and what DRC.bput matched for it ('' when no reply came in time); nil when
+  #   no creature could be picked, so nothing was sent
+  # @note Sends game commands (STOMP #<id>).
+  # @api private
+  def stomp_live(skip_ids = [], prefer = nil)
+    CTTargets.at_live(@ignored_npcs, 'stomp', skip_ids, prefer: prefer) do |creature|
+      DRC.bput(CTTargets.command_at('stomp', creature.id), *STOMP_REPLIES)
+    end
+  end
+
+  # The second War Stomp Heitak allows right after one went off. Waits for roundtime,
+  # turns to another live creature by id (CTTargets.face_live, passing over
+  # +stomped_id+) and stomps the creature it turned to (see #stomp_live). When it turns
+  # to none (no other creature, or no FACE reply in time) it stomps +stomped_id+ again,
+  # as the character still faces it. The creature is picked again right before the
+  # stomp, so when that one has died the stomp goes to the first creature that can be
+  # picked, and with none no second stomp is sent. The replies change nothing beyond
+  # dropping a gone id for the next creature.
+  #
+  # @param stomped_id [Integer] the id the first stomp went to
+  # @return [void]
+  # @note Sends game commands (FACE #<id>, STOMP #<id>) and waits for roundtime.
+  # @api private
+  def stomp_again_with_heitak(stomped_id)
+    waitrt?
+    _outcome, faced_id = CTTargets.face_live(@ignored_npcs, [stomped_id])
+    stomp_live([], faced_id || stomped_id)
   end
 
   # The skills from an offhand picker's list it may still train this hunt:

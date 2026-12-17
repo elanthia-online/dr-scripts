@@ -4980,9 +4980,15 @@ RSpec.describe GameState do
   end
 
   describe '#stomp' do
+    include GameLineFeed
+
+    # A jeol moradu to stomp, and a real War Stomp line (Gorkus, 2026) answering every
+    # STOMP, so only the gate under test can keep the stomp from going off.
     def build_stomp_state(guild: 'Barbarian', circle: 100, stomp_to_engage: true)
       DRStats.guild = guild
       DRStats.circle = circle
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46520464, 'moradu', 'jeol moradu')])
+      bput_replying('Bringing your prodigious Togpower to bear on a jeol moradu, you launch yourself into the air.')
       gs = GameState.allocate
       gs.instance_variable_set(:@stomp_to_engage, stomp_to_engage)
       gs.instance_variable_set(:@stomp_on_cooldown, false)
@@ -5003,10 +5009,18 @@ RSpec.describe GameState do
       expect(build_stomp_state(circle: 50).stomp).to be false
     end
 
-    it('blocks with no npcs') do
+    it('blocks with no creature to stomp') do
       DRRoom.npcs = []
       Flags['war-stomp-ready'] = true
-      expect(build_stomp_state.stomp).to be false
+      gs = build_stomp_state
+      Lich::DragonRealms::Creature._set_room([])
+      expect(gs.stomp).to be false
+    end
+
+    it('stomps when every gate is open') do
+      DRRoom.npcs = ['moradu']
+      Flags['war-stomp-ready'] = true
+      expect(build_stomp_state.stomp).to be true
     end
 
     it('blocks when stomp_to_engage false and stomp_on_cooldown false') do
@@ -5023,9 +5037,13 @@ RSpec.describe GameState do
   end
 
   describe '#pounce' do
+    include GameLineFeed
+
     it('blocks non-rangers') do
       DRStats.guild = 'Barbarian'
       DRRoom.npcs = ['rat']
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46509316, 'moradu', 'jeol moradu')])
+      sent = bput_replying('You angle yourself to knock the jeol moradu to the ground.')
       gs = GameState.allocate
       gs.instance_variable_set(:@pounce_on_cooldown, true)
       gs.instance_variable_set(:@pounce_to_engage, true)
@@ -5033,6 +5051,7 @@ RSpec.describe GameState do
       gs.instance_variable_set(:@retreating, false)
       Flags['pounce-ready'] = true
       expect(gs.pounce).to be false
+      expect(sent).to be_empty
     end
   end
 
@@ -5045,6 +5064,7 @@ RSpec.describe GameState do
       DRStats.guild = 'Barbarian'
       DRStats.circle = circle
       DRRoom.npcs = ['moradu']
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46520464, 'moradu', 'jeol moradu')])
       Flags['war-stomp-ready'] = true
       gs = GameState.allocate
       { stomp_to_engage: true, stomp_on_cooldown: false, ignored_npcs: [], retreating: false }.each do |k, v|
@@ -5072,7 +5092,7 @@ RSpec.describe GameState do
       sent = bput_replying(togpower_leap)
 
       expect(gs.stomp).to be true
-      expect(sent).to eq(['stomp'])
+      expect(sent).to eq(['stomp #46520464'])
     end
   end
 
@@ -5126,6 +5146,7 @@ RSpec.describe GameState do
       DRStats.guild = 'Barbarian'
       DRStats.circle = 150
       DRRoom.npcs = ['moradu']
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46520464, 'moradu', 'jeol moradu')])
       DRSpells._set_active_spells(heitak ? { 'Heitak' => 30 } : {})
       Flags['war-stomp-ready'] = true
       gs = GameState.allocate
@@ -5134,6 +5155,10 @@ RSpec.describe GameState do
       gs.instance_variable_set(:@ignored_npcs, [])
       gs.instance_variable_set(:@retreating, false)
       gs
+    end
+
+    def moradu(id)
+      Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
     end
 
     # Real War Stomp lines (Gorkus and Jazriel at the jeol moradu, 2026).
@@ -5153,7 +5178,7 @@ RSpec.describe GameState do
 
         expect(Flags['war-stomp-ready']).to be false
         expect(gs.stomp).to be false
-        expect(sent).to eq(['stomp'])
+        expect(sent).to eq(['stomp #46520464'])
       end
 
       it 'sends no Heitak follow-up' do
@@ -5162,7 +5187,7 @@ RSpec.describe GameState do
 
         gs.stomp
 
-        expect(sent).to eq(['stomp'])
+        expect(sent).to eq(['stomp #46520464'])
         expect(sent_messages).to be_empty
       end
 
@@ -5174,7 +5199,7 @@ RSpec.describe GameState do
 
         gs.engage
 
-        expect(sent).to eq(['stomp', 'engage #46509316'])
+        expect(sent).to eq(['stomp #46509316', 'engage #46509316'])
       end
     end
 
@@ -5186,7 +5211,7 @@ RSpec.describe GameState do
         expect(gs.stomp).to be true
 
         expect(Flags['war-stomp-ready']).to be false
-        expect(sent).to eq(['stomp'])
+        expect(sent).to eq(['stomp #46520464'])
       end
 
       it 'counts every logged flavour of the leap' do
@@ -5202,37 +5227,86 @@ RSpec.describe GameState do
         end
       end
 
-      it 'with Heitak, faces the next target and stomps again, waiting for each reply' do
+      it 'with Heitak, waits for roundtime, faces another creature by id and stomps it, waiting for each reply' do
         gs = ready_stomper(heitak: true)
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
         answered = []
+        allow(gs).to receive(:waitrt?) { answered << [:waitrt] }
         allow(DRC).to receive(:bput) do |command, *patterns|
-          reply = game_reply([togpower_leap, turned], patterns)
+          reply = game_reply(command.start_with?('face') ? [turned] : [togpower_leap], patterns)
           answered << [command, reply]
           reply
         end
 
         expect(gs.stomp).to be true
 
-        expect(answered).to eq([['stomp', 'Bringing your prodigious Togpower to bear on'],
-                                ['face next', 'You turn to face'],
-                                ['stomp', 'Bringing your prodigious Togpower to bear on']])
+        expect(answered).to eq([['stomp #46520464', 'Bringing your prodigious Togpower to bear on'],
+                                [:waitrt],
+                                ['face #46520470', 'You turn to face'],
+                                ['stomp #46520470', 'Bringing your prodigious Togpower to bear on']])
         expect(sent_messages).to be_empty
       end
 
-      it 'with Heitak, the follow-up FACE NEXT also knows there is no other target' do
-        { 'There is nothing else to face!' => 'There is nothing else to face', 'Face what?' => 'Face what' }.each do |face_line, matched|
-          gs = ready_stomper(heitak: true)
-          answered = []
-          allow(DRC).to receive(:bput) do |command, *patterns|
-            reply = game_reply(command == 'face next' ? [face_line] : [togpower_leap], patterns)
-            answered << [command, reply]
-            reply
-          end
+      it 'with Heitak, when FACE draws no reply, stomps the creature the first stomp went to, as it is still faced' do
+        gs = ready_stomper(heitak: true)
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+        sent = bput_replying_to('stomp #46520470' => [togpower_leap], 'stomp #46520464' => [togpower_leap])
 
-          gs.stomp
+        expect(gs.stomp(prefer: 46520470)).to be true
 
-          expect(answered[1]).to eq(['face next', matched])
+        expect(sent).to eq(['stomp #46520470', 'face #46520464', 'stomp #46520470'])
+      end
+
+      it 'with Heitak and no other creature, stomps the same creature again, as FACE NEXT left it faced' do
+        gs = ready_stomper(heitak: true)
+        sent = bput_replying(togpower_leap)
+
+        expect(gs.stomp).to be true
+
+        expect(sent).to eq(['stomp #46520464', 'stomp #46520464'])
+      end
+
+      it 'with Heitak, passes over a creature that answers FACE as gone or dead for the next one' do
+        gs = ready_stomper(heitak: true)
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46502894), moradu(46506465), moradu(46520470)])
+        sent = bput_replying_to('stomp #46520464' => [togpower_leap],
+                                'face #46502894'  => ['Face what?'],
+                                'face #46506465'  => ["What's the point in facing a dead moradu?"],
+                                'face #46520470'  => [turned],
+                                'stomp #46520470' => [togpower_leap])
+
+        gs.stomp
+
+        expect(sent).to eq(['stomp #46520464', 'face #46502894', 'face #46506465', 'face #46520470', 'stomp #46520470'])
+      end
+
+      it 'with Heitak, sends no second stomp when the stomped creature died and no other is left' do
+        gs = ready_stomper(heitak: true)
+        stomped = moradu(46520464)
+        Lich::DragonRealms::Creature._set_room([stomped])
+        sent = []
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          stomped.instance_variable_set(:@dead, true)
+          game_reply([togpower_leap], patterns)
         end
+
+        expect(gs.stomp).to be true
+
+        expect(sent).to eq(['stomp #46520464'])
+      end
+
+      it 'with Heitak, the follow-up stomp at a gone id goes to the next creature' do
+        gs = ready_stomper(heitak: true)
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+        sent = bput_replying_to('stomp #46520464' => [togpower_leap],
+                                'face #46520470'  => [turned],
+                                'stomp #46520470' => ['What are you trying to attack?'])
+
+        expect(gs.stomp).to be true
+
+        expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470', 'stomp #46520464'])
+        expect(Flags['war-stomp-ready']).to be false
       end
     end
 
@@ -5287,7 +5361,7 @@ RSpec.describe GameState do
 
           expect(gs.stomp).to be(false), spoof
           expect(Flags['war-stomp-ready']).to be(true), spoof
-          expect(sent).to eq(['stomp']), spoof
+          expect(sent).to eq(['stomp #46520464']), spoof
         end
       end
     end
@@ -5300,6 +5374,7 @@ RSpec.describe GameState do
     def ready_pouncer
       DRStats.guild = 'Ranger'
       DRRoom.npcs = ['moradu']
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46509316, 'moradu', 'jeol moradu')])
       Flags['pounce-ready'] = true
       gs = GameState.allocate
       gs.instance_variable_set(:@pounce_on_cooldown, false)
@@ -5321,7 +5396,7 @@ RSpec.describe GameState do
 
         expect(Flags['pounce-ready']).to be false
         expect(gs.pounce).to be false
-        expect(sent).to eq(['pounce'])
+        expect(sent).to eq(['pounce #46509316'])
       end
     end
 
@@ -5385,6 +5460,204 @@ RSpec.describe GameState do
     end
   end
 
+  # War Stomp and pounce name a live creature by id, last ('stomp #<id>', 'pounce #<id>'),
+  # picked right before the send. 'stomp #<id>' and its not-ready reply are real (Gorkus
+  # at the jeol moradus, 2026-12-12); "What are you trying to attack?" is the game's answer
+  # to a bare STOMP with nothing faced, read here as the id being gone.
+  describe '#stomp and #pounce at a creature by id' do
+    include GameLineFeed
+
+    def moradu(id, **flags)
+      Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+    end
+
+    # A circle 150 barbarian electing War Stomp to engage, and a ranger electing to pounce
+    # to engage, each with the ability ready and free to engage.
+    def ready_closer(guild)
+      DRStats.guild = guild
+      DRStats.circle = 150
+      DRRoom.npcs = ['moradu']
+      DRSpells._set_active_spells({})
+      Flags['war-stomp-ready'] = true
+      Flags['pounce-ready'] = true
+      gs = GameState.allocate
+      { stomp_to_engage: guild == 'Barbarian', stomp_on_cooldown: false, pounce_to_engage: guild == 'Ranger',
+        pounce_on_cooldown: false, ignored_npcs: [], retreating: false, innocence_mode: false, cached_npcs: ['moradu'],
+        rush_shield: nil, rush_to_engage: false }.each { |name, value| gs.instance_variable_set(:"@#{name}", value) }
+      allow(gs).to receive(:pause)
+      gs
+    end
+
+    let(:togpower_leap) { 'Bringing your prodigious Togpower to bear on a jeol moradu, you launch yourself into the air.' }
+    let(:not_ready) { 'You are not ready to perform another War Stomp.' }
+    # Script literal: no pounce landing has been logged.
+    let(:pounce_lands) { 'You angle yourself to knock the jeol moradu to the ground.' }
+    let(:nothing_to_attack) { 'What are you trying to attack?' }
+
+    context 'with War Stomp' do
+      it 'stomps the first live creature, passing over ignored, hidden, nameless and dead ones' do
+        gs = ready_closer('Barbarian')
+        gs.instance_variable_set(:@ignored_npcs, ['alfar warrior'])
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502829, 'warrior', 'alfar warrior'),
+                                                moradu(46502830, statuses: ['hidden']), Lich::DragonRealms::CreatureInstance.new(46502831, nil, nil),
+                                                moradu(46502832, dead: true), moradu(46520464)])
+        sent = bput_replying(togpower_leap)
+
+        expect(gs.stomp).to be true
+
+        expect(sent).to eq(['stomp #46520464'])
+      end
+
+      it "stomps a creature in the roster even when the room's noun list is empty" do
+        gs = ready_closer('Barbarian')
+        gs.instance_variable_set(:@cached_npcs, [])
+        DRRoom.npcs = []
+        Lich::DragonRealms::Creature._set_room([moradu(46520464)])
+        sent = bput_replying(togpower_leap)
+
+        expect(gs.stomp).to be true
+
+        expect(sent).to eq(['stomp #46520464'])
+      end
+
+      it 'stomps the preferred creature first, and never one in skip_ids' do
+        gs = ready_closer('Barbarian')
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+        sent = bput_replying(not_ready)
+
+        gs.stomp(prefer: 46520470)
+        gs.stomp(skip_ids: [46520464])
+
+        expect(sent).to eq(['stomp #46520470', 'stomp #46520470'])
+      end
+
+      it 'drops an id answered "What are you trying to attack?" and stomps the next, three creatures at most' do
+        gs = ready_closer('Barbarian')
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470), moradu(46520476), moradu(46520482)])
+        sent = bput_replying(nothing_to_attack)
+
+        expect(gs.stomp).to be false
+
+        expect(sent).to eq(['stomp #46520464', 'stomp #46520470', 'stomp #46520476'])
+        expect(Flags['war-stomp-ready']).to be true
+      end
+
+      it 'counts a stomp that lands on the next creature after a gone id' do
+        gs = ready_closer('Barbarian')
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+        sent = bput_replying_to('stomp #46520464' => [nothing_to_attack], 'stomp #46520470' => [togpower_leap])
+
+        expect(gs.stomp).to be true
+
+        expect(sent).to eq(['stomp #46520464', 'stomp #46520470'])
+        expect(Flags['war-stomp-ready']).to be false
+      end
+
+      it 'sends nothing and keeps war-stomp-ready when no creature can be stomped, and says so in debug mode' do
+        $debug_mode_ct = true
+        gs = ready_closer('Barbarian')
+        Lich::DragonRealms::Creature._set_room([moradu(46502832, dead: true)])
+        sent = bput_replying(togpower_leap)
+
+        expect(gs.stomp).to be false
+
+        expect(sent).to be_empty
+        expect(Flags['war-stomp-ready']).to be true
+        expect(displayed_messages).to include('stomp: no creature to stomp by id')
+      ensure
+        $debug_mode_ct = false
+      end
+    end
+
+    context 'with pounce' do
+      it 'pounces on the first live creature the ignored_npcs setting leaves alone' do
+        gs = ready_closer('Ranger')
+        gs.instance_variable_set(:@ignored_npcs, ['alfar warrior'])
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502829, 'warrior', 'alfar warrior'), moradu(46509316)])
+        sent = bput_replying(pounce_lands)
+
+        expect(gs.pounce).to be true
+
+        expect(sent).to eq(['pounce #46509316'])
+        expect(Flags['pounce-ready']).to be false
+      end
+
+      it "pounces on a creature in the roster even when the room's noun list is empty" do
+        gs = ready_closer('Ranger')
+        gs.instance_variable_set(:@cached_npcs, [])
+        DRRoom.npcs = []
+        Lich::DragonRealms::Creature._set_room([moradu(46509316)])
+        sent = bput_replying(pounce_lands)
+
+        expect(gs.pounce).to be true
+
+        expect(sent).to eq(['pounce #46509316'])
+      end
+
+      it 'pounces on the preferred creature first, and never one in skip_ids' do
+        gs = ready_closer('Ranger')
+        Lich::DragonRealms::Creature._set_room([moradu(46509316), moradu(46509320)])
+        sent = bput_replying("You're too tired from the last time you pounced on some prey.")
+
+        gs.pounce(prefer: 46509320)
+        gs.pounce(skip_ids: [46509316])
+
+        expect(sent).to eq(['pounce #46509320', 'pounce #46509320'])
+      end
+
+      it 'drops an id answered "What are you trying to attack?" and pounces on the next' do
+        gs = ready_closer('Ranger')
+        Lich::DragonRealms::Creature._set_room([moradu(46509316), moradu(46509320)])
+        sent = bput_replying_to('pounce #46509316' => [nothing_to_attack], 'pounce #46509320' => [pounce_lands])
+
+        expect(gs.pounce).to be true
+
+        expect(sent).to eq(['pounce #46509316', 'pounce #46509320'])
+      end
+
+      it 'sends nothing and keeps pounce-ready when no creature can be pounced on, and says so in debug mode' do
+        $debug_mode_ct = true
+        gs = ready_closer('Ranger')
+        Lich::DragonRealms::Creature._set_room([moradu(46509316, statuses: ['hidden'])])
+        sent = bput_replying(pounce_lands)
+
+        expect(gs.pounce).to be false
+
+        expect(sent).to be_empty
+        expect(Flags['pounce-ready']).to be true
+        expect(displayed_messages).to include('pounce: no creature to pounce on by id')
+      ensure
+        $debug_mode_ct = false
+      end
+    end
+
+    context 'when engage tries them first' do
+      it 'stomps the creature engage prefers, and none engage is told to pass over' do
+        gs = ready_closer('Barbarian')
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+        sent = bput_replying(togpower_leap)
+
+        gs.engage(prefer: 46520470)
+        Flags['war-stomp-ready'] = true
+        gs.engage(skip_ids: [46520464])
+
+        expect(sent).to eq(['stomp #46520470', 'stomp #46520470'])
+      end
+
+      it 'pounces on the creature engage prefers, and none engage is told to pass over' do
+        gs = ready_closer('Ranger')
+        Lich::DragonRealms::Creature._set_room([moradu(46509316), moradu(46509320)])
+        sent = bput_replying(pounce_lands)
+
+        gs.engage(prefer: 46509320)
+        Flags['pounce-ready'] = true
+        gs.engage(skip_ids: [46509316])
+
+        expect(sent).to eq(['pounce #46509320', 'pounce #46509320'])
+      end
+    end
+  end
+
   describe '#stomp "Stomp where" reply' do
     include GameLineFeed
 
@@ -5394,6 +5667,7 @@ RSpec.describe GameState do
       DRStats.guild = 'Barbarian'
       DRStats.circle = 150
       DRRoom.npcs = ['moradu']
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46520464, 'moradu', 'jeol moradu')])
       DRSpells._set_active_spells({})
       Flags['war-stomp-ready'] = true
       gs = GameState.allocate
@@ -5894,7 +6168,7 @@ RSpec.describe GameState do
         sent = []
         allow(DRC).to receive(:bput) do |command, *patterns|
           sent << command
-          next game_reply([advance], patterns) unless command == 'stomp'
+          next game_reply([advance], patterns) unless command.start_with?('stomp')
 
           # The first moradu dies while the stomp goes out.
           first.instance_variable_set(:@dead, true)
@@ -5903,7 +6177,7 @@ RSpec.describe GameState do
 
         gs.engage
 
-        expect(sent).to eq(['stomp', 'engage #46509316'])
+        expect(sent).to eq(['stomp #46513878', 'engage #46509316'])
       end
     end
   end
