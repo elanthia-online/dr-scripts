@@ -77,6 +77,8 @@ $non_dance_skills ||= $ranged_skills + ['Brawling', 'Offhand Weapon']
 $tactics_actions ||= %w[bob weave circle]
 $weapon_buffs ||= ['Ignite', "Rutilor's Edge", 'Resonance']
 
+# CTGameLine first, as in the script: LootProcess's class body reads CTGameLine::LINE_START.
+load_lic_module('combat-trainer.lic', 'CTGameLine')
 load_lic_class('combat-trainer.lic', 'LootProcess')
 load_lic_class('combat-trainer.lic', 'GameState')
 load_lic_class('combat-trainer.lic', 'SetupProcess')
@@ -88,7 +90,6 @@ load_lic_class('combat-trainer.lic', 'SpellProcess')
 load_lic_class('combat-trainer.lic', 'PetProcess')
 load_lic_class('combat-trainer.lic', 'TrainerProcess')
 load_lic_class('combat-trainer.lic', 'CombatTrainer')
-load_lic_module('combat-trainer.lic', 'CTGameLine')
 load_lic_module('combat-trainer.lic', 'CTTargets')
 load_lic_module('combat-trainer.lic', 'CTChildScript')
 
@@ -1489,9 +1490,9 @@ RSpec.describe AttackProcess do
         'ct-attack-out-of-range'       => ["You aren't close enough to attack."]
       }.each do |flag, game_lines|
         describe flag do
-          it 'is set by the game line, bare and behind leading tags' do
+          it 'is set by the game line, bare, behind leading tags and behind either shape of the spell status' do
             game_lines.each do |line|
-              ['', '<pushBold/>'].each do |prefix|
+              ['', '<pushBold/>', '<spell>None</spell>', "<spell exist='spell'>Gauge Flow</spell>"].each do |prefix|
                 Flags.reset(flag)
                 deliver("#{prefix}#{line}")
                 expect(Flags[flag]).to be_truthy, "expected #{flag} to match #{prefix}#{line}"
@@ -1499,12 +1500,14 @@ RSpec.describe AttackProcess do
             end
           end
 
-          it 'is not set by the same text from another player' do
+          it 'is not set by the same text from another player, even behind either shape of the spell status' do
             game_lines.each do |line|
               player_shapes(line.sub(/\A<[^>]*>&lt; /, '')).each do |shape, spoof|
-                Flags.reset(flag)
-                deliver(spoof)
-                expect(Flags[flag]).to be_falsey, "#{shape} set #{flag}: #{spoof}"
+                ['', '<spell>None</spell>', "<spell exist='spell'>Gauge Flow</spell>"].each do |prefix|
+                  Flags.reset(flag)
+                  deliver("#{prefix}#{spoof}")
+                  expect(Flags[flag]).to be_falsey, "#{shape} set #{flag}: #{prefix}#{spoof}"
+                end
               end
             end
           end
@@ -1797,6 +1800,8 @@ RSpec.describe AbilityProcess do
       it 'faces the next enemy when the game says the cry had no target' do
         expect(roar_with_reply('You are not facing an enemy!')).to eq(['face next'])
         expect(roar_with_reply('<pushBold/>You are not facing an enemy!')).to eq(['face next'])
+        expect(roar_with_reply('<spell>None</spell>You are not facing an enemy!')).to eq(['face next'])
+        expect(roar_with_reply("<spell exist='spell'>Gauge Flow</spell>You are not facing an enemy!")).to eq(['face next'])
       end
 
       it 'does not turn when another player says it' do
@@ -3957,6 +3962,14 @@ RSpec.describe SafetyProcess do
       expect(commands_after("<pushBold/>#{sentence}")).to eq(['duck leucro'])
     end
 
+    it 'still matches the game line when it arrives behind the spell status' do
+      expect(commands_after("<spell>None</spell>#{sentence}")).to eq(['duck leucro'])
+    end
+
+    it 'still matches the game line when it arrives behind the spell status that names the spell' do
+      expect(commands_after("<spell exist='spell'>Gauge Flow</spell>#{sentence}")).to eq(['duck leucro'])
+    end
+
     it 'accepts every dodge verb the game uses' do
       %w[dip jump duck lean dive].each do |verb|
         line = "You believe you could #{verb} out of the way of the leucro, if you act quickly enough."
@@ -6047,8 +6060,8 @@ RSpec.describe SpellProcess do
       SpellProcess.new(OpenStruct.new(buff_spells: {}, offensive_spells: [], waggle_sets: { 'regalia' => {} }), double('EquipmentManager'))
     end
 
-    it 'is set by the game line, bare and behind leading tags' do
-      ['', '<pushBold/>'].each do |prefix|
+    it 'is set by the game line, bare, behind leading tags and behind either shape of the spell status' do
+      ['', '<pushBold/>', '<spell>None</spell>', "<spell exist='spell'>Gauge Flow</spell>"].each do |prefix|
         Flags.reset('need-tkt-ammo')
         deliver("#{prefix}There is nothing here that can be thrown.")
         expect(Flags['need-tkt-ammo']).to be_truthy
@@ -7179,13 +7192,21 @@ RSpec.describe 'Spell and ability flags match only the game line' do
     Flags[key] ? true : false
   end
 
-  # Asserts the flag fires on the game line (bare and behind leading tags) and
-  # on none of the player shapes of the same text.
+  # Asserts the flag fires on the game line (bare, behind leading tags, and behind
+  # the spell status element the game puts before some lines, in both its shapes:
+  # '<spell>None</spell>' and '<spell exist='spell'>Gauge Flow</spell>') and on
+  # none of the player shapes of the same text, even when that element comes first.
   def expect_game_line_only(key, game_line)
     expect(fires?(key, game_line)).to be(true), "#{key} missed the game line"
     expect(fires?(key, "<pushBold/>#{game_line}")).to be(true), "#{key} missed the game line behind a tag"
+    ['<spell>None</spell>', "<spell exist='spell'>Gauge Flow</spell>"].each do |status|
+      expect(fires?(key, "#{status}#{game_line}")).to be(true), "#{key} missed the game line behind #{status}"
+    end
     player_shapes(game_line).each do |shape, line|
       expect(fires?(key, line)).to be(false), "#{key} fired on #{shape}: #{line}"
+      ['<spell>None</spell>', "<spell exist='spell'>Gauge Flow</spell>"].each do |status|
+        expect(fires?(key, "#{status}#{line}")).to be(false), "#{key} fired on #{shape} behind #{status}: #{line}"
+      end
     end
   end
 
@@ -7214,6 +7235,79 @@ RSpec.describe 'Spell and ability flags match only the game line' do
     end
   end
 
+  describe 'SpellProcess when the game says the spell pattern is gone' do
+    # A real SpellProcess mid-cast: a stealthy sorcery spell that was charging
+    # cambrinth and is tracked for the no-gain check. Returns [process, game_state].
+    def mid_cast
+      DRStats.mana = 100
+      settings = OpenStruct.new(buff_spells: {}, offensive_spells: [], waggle_sets: { 'regalia' => {} },
+                                gear_sets: { 'standard' => [] }, avtalia_array: [], buff_spell_mana_threshold: 40,
+                                offensive_spell_mana_threshold: 40, training_spell_mana_threshold: 50)
+      instance = SpellProcess.new(settings, double('EquipmentManager'))
+      instance.instance_variable_set(:@should_invoke, [10, 10])
+      instance.instance_variable_set(:@magic_last_spell, { 'abbrev' => 'fire', 'skill' => 'Targeted Magic' })
+      instance.instance_variable_set(:@magic_last_exp, 12)
+      game_state = GameState.allocate
+      game_state.instance_variable_set(:@clean_up_step, nil)
+      game_state.casting = true
+      game_state.cast_timer = Time.now
+      game_state.casting_sorcery = true
+      game_state.hide_on_cast = true
+      [instance, game_state]
+    end
+
+    def casting_state(instance, game_state)
+      {
+        casting: game_state.casting, cast_timer: game_state.cast_timer, casting_sorcery: game_state.casting_sorcery,
+        hide_on_cast: game_state.hide_on_cast, should_invoke: instance.instance_variable_get(:@should_invoke),
+        magic_last_spell: instance.instance_variable_get(:@magic_last_spell),
+        magic_last_exp: instance.instance_variable_get(:@magic_last_exp)
+      }
+    end
+
+    # The target-dead line leaves the main spell prepared on the game side, but
+    # combat-trainer stops waiting on it and prepares the next spell, so none of
+    # the abandoned spell's state may carry into that next spell either.
+    {
+      'the loss line (with its spell status element)' => ['ct-spelllost', '<spell>None</spell>Your pattern dissipates with the loss of your target.'],
+      'the concentration-lapse line'                  => ['ct-spelllost', 'Your concentration lapses and you lose your targeting pattern.'],
+      'the target-dead line'                          => ['ct-spell-target-dead', 'Your secondary spell pattern dissipates because your target is dead, but the main spell remains intact.']
+    }.each do |name, (flag, game_line)|
+      it "clears all of the abandoned spell's casting state on #{name}" do
+        instance, game_state = mid_cast
+        deliver(game_line)
+
+        instance.execute(game_state)
+
+        expect(casting_state(instance, game_state)).to eq(
+          casting: false, cast_timer: nil, casting_sorcery: false, hide_on_cast: false,
+          should_invoke: nil, magic_last_spell: nil, magic_last_exp: -1
+        )
+      end
+
+      # A buff prepared after the reset comes through a path that does not reset
+      # the flag itself, so execute must consume the flag on the first tick or
+      # every later tick would wipe the new spell before it can be cast.
+      it "clears the state once per #{name}, leaving a spell prepared afterwards alone" do
+        instance, game_state = mid_cast
+        deliver(game_line)
+        instance.execute(game_state)
+        expect(Flags[flag]).to be_falsey
+
+        game_state.casting = true
+        game_state.cast_timer = Time.now
+        instance.instance_variable_set(:@prepared_spell, { 'abbrev' => 'ease' })
+        instance.instance_variable_set(:@should_invoke, [5])
+        instance.execute(game_state)
+
+        expect(game_state.casting).to be true
+        expect(game_state.cast_timer).not_to be_nil
+        expect(instance.instance_variable_get(:@prepared_spell)).to eq('abbrev' => 'ease')
+        expect(instance.instance_variable_get(:@should_invoke)).to eq([5])
+      end
+    end
+  end
+
   describe 'SpellProcess flags' do
     {
       'ct-spelllost'     => 'Your concentration lapses and you lose your targeting pattern.',
@@ -7227,10 +7321,34 @@ RSpec.describe 'Spell and ability flags match only the game line' do
       end
     end
 
-    it 'ct-spelllost still hears all three game lines' do
+    # The empath safety gate. While a spell is prepared the game sends the spell
+    # status element with an attribute and the spell's name, as in
+    # "<spell exist='spell'>Gauge Flow</spell>Since you're not feeding...".
+    it 'ct-shock-warning fires on the warning behind the spell status that names the prepared spell' do
       registered_spell_process
-      expect(fires?('ct-spelllost', 'Your pattern dissipates with the loss of your target.')).to be true
-      expect(fires?('ct-spelllost', 'Your secondary spell pattern dissipates because your target is dead, but the main spell remains intact.')).to be true
+
+      expect(fires?('ct-shock-warning', "<spell exist='spell'>Heal</spell>You are distinctly aware that completion of this spell pattern may bring you shock.")).to be true
+    end
+
+    # The loss line as the game sends it: 195 of 195 logged loss lines start with
+    # the spell status element, because losing the pattern empties the prepared spell.
+    it 'ct-spelllost fires on the real loss line, which starts with the spell status element' do
+      registered_spell_process
+
+      expect(fires?('ct-spelllost', '<spell>None</spell>Your pattern dissipates with the loss of your target.')).to be true
+    end
+
+    it 'ct-spelllost fires on the loss line only from the game' do
+      registered_spell_process
+
+      expect_game_line_only('ct-spelllost', 'Your pattern dissipates with the loss of your target.')
+    end
+
+    it 'ct-spelllost stays clear on the target-dead line, which leaves the main spell prepared' do
+      registered_spell_process
+
+      expect(fires?('ct-spelllost', 'Your secondary spell pattern dissipates because your target is dead, but the main spell remains intact.')).to be false
+      expect(fires?('ct-spell-target-dead', 'Your secondary spell pattern dissipates because your target is dead, but the main spell remains intact.')).to be true
     end
 
     context 'as a Trader' do
@@ -7647,8 +7765,22 @@ RSpec.describe LootProcess do
         expect(Flags[key]).to be_truthy
       end
 
-      it "leaves #{key} unset on ESP, say and whisper lines" do
-        player_shapes(spoken).each { |line| deliver(line) }
+      it "sets #{key} on the game's line behind the spell status" do
+        deliver("<spell>None</spell>#{game_line}")
+        expect(Flags[key]).to be_truthy
+      end
+
+      it "sets #{key} on the game's line behind the spell status that names the spell" do
+        deliver("<spell exist='spell'>Gauge Flow</spell>#{game_line}")
+        expect(Flags[key]).to be_truthy
+      end
+
+      it "leaves #{key} unset on ESP, say and whisper lines, even behind either shape of the spell status" do
+        player_shapes(spoken).each do |line|
+          deliver(line)
+          deliver("<spell>None</spell>#{line}")
+          deliver("<spell exist='spell'>Gauge Flow</spell>#{line}")
+        end
         expect(Flags[key]).to be_falsey
       end
     end
