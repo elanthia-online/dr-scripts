@@ -8329,11 +8329,10 @@ RSpec.describe TaskMaster do
       end
     end
 
-    # Mahtra's private forge (task_crafting_room 16936), 2026-11-02/03.
+    # Mahtra's private forge (task_crafting_room 16936). The READ/MARK
+    # protocol is lich-5's (DRCC); taskmaster decides when to read and mark
+    # and what each outcome means.
     describe 'the rental of task_crafting_room' do
-      let(:notice) { '[It will expire Thu Dec  3 20:58:13 ET 2026.]' }
-      let(:extended) { '[Your private forge rental has been extended until Thu Dec  3 00:56:41 ET 2026.]' }
-
       def enchant_runs(count, warn_on: nil)
         runs = 0
         allow(DRC).to receive(:wait_for_script_to_complete) do
@@ -8346,45 +8345,41 @@ RSpec.describe TaskMaster do
         count
       end
 
-      it 'reads the expiry off the notice in US Eastern time, standard time in winter and daylight time in summer' do
-        tm = dorhum
-        winter = TaskMaster::RENTAL_EXPIRES.match(notice)
-        summer = TaskMaster::RENTAL_EXPIRES.match('[It will expire Fri Jul 10 12:00:00 ET 2026.]')
-
-        expect(tm.rental_minutes_left(winter, Time.utc(2026, 12, 4, 1, 48, 13))).to eq(10.0)
-        expect(tm.rental_minutes_left(summer, Time.utc(2026, 7, 10, 15, 50, 0))).to eq(10.0)
+      def minutes_left(minutes)
+        allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(minutes)
       end
 
-      it "puts the sentry's warning at ten minutes before the notice's time (2026-11-02, the day daylight time ended)" do
-        expires = TaskMaster::RENTAL_EXPIRES.match('[It will expire Sun Nov  1 18:58:13 ET 2026.]')
-
-        expect(dorhum.rental_minutes_left(expires, Time.utc(2026, 11, 1, 23, 48, 17))).to be_between(9.9, 10.0)
-      end
+      before { allow(DRCC).to receive(:renew_private_forge_rental).and_return(:renewed) }
 
       it 'checks the notice before enchanting and leaves a rental with time on it alone' do
         tm = dorhum(crafting_room: 16_936)
-        allow(Time).to receive(:now).and_return(Time.utc(2026, 11, 4, 0, 0, 0))
-        game('read notice' => notice)
+        minutes_left(45)
         tm.enchant_items('spongestone', 'rock', enchant_runs(2))
 
-        expect(DRC).to have_received(:bput).with('read notice', any_args).once
-        expect(DRC).not_to have_received(:bput).with('mark notice', any_args)
+        expect(DRCC).to have_received(:private_forge_rental_minutes_left).with('notice').once
+        expect(DRCC).not_to have_received(:renew_private_forge_rental)
+      end
+
+      it 'leaves a rental with exactly ten minutes alone' do
+        minutes_left(10)
+
+        expect(dorhum(crafting_room: 16_936).check_rental).to be(true)
+        expect(DRCC).not_to have_received(:renew_private_forge_rental)
       end
 
       it 'renews before the first item when the rental ends within ten minutes' do
         tm = dorhum(crafting_room: 16_936)
-        allow(Time).to receive(:now).and_return(Time.utc(2026, 12, 4, 1, 52, 0))
-        game('read notice' => notice, 'mark notice' => extended)
+        minutes_left(9)
         tm.enchant_items('spongestone', 'rock', enchant_runs(1))
 
-        expect(DRC).to have_received(:bput).with('mark notice', any_args).once
+        expect(DRCC).to have_received(:renew_private_forge_rental).with('notice').once
       end
 
       it "renews between items once the sentry's warning has come" do
         tm = dorhum(crafting_room: 16_936)
-        allow(Time).to receive(:now).and_return(Time.utc(2026, 11, 4, 0, 0, 0))
+        minutes_left(45)
         order = []
-        game('read notice' => notice, 'mark notice' => ->(*) { order << :mark && extended })
+        allow(DRCC).to receive(:renew_private_forge_rental) { order << :mark && :renewed }
         allow(DRC).to receive(:wait_for_script_to_complete) do
           order << :enchant
           Flags[TaskMaster::RENTAL_WARNING_FLAG] = true if order.count(:enchant) == 1
@@ -8398,36 +8393,55 @@ RSpec.describe TaskMaster do
         expect(order).to eq(%i[enchant mark enchant enchant])
       end
 
-      it 'stops before the next item when the rental is not extended' do
-        tm = dorhum(crafting_room: 16_936)
-        allow(Time).to receive(:now).and_return(Time.utc(2026, 11, 4, 0, 0, 0))
-        game('read notice' => notice, 'mark notice' => '')
+      {
+        no_coin: 'not enough coin on hand',
+        no_notice: 'no notice here',
+        no_reply: 'no reply'
+      }.each do |outcome, reason|
+        it "stops before the next item, saying why, on :#{outcome}" do
+          tm = dorhum(crafting_room: 16_936)
+          minutes_left(45)
+          allow(DRCC).to receive(:renew_private_forge_rental).and_return(outcome)
 
-        expect { tm.enchant_items('spongestone', 'rock', enchant_runs(3, warn_on: 1)) }.to raise_error(SystemExit)
+          expect { tm.enchant_items('spongestone', 'rock', enchant_runs(3, warn_on: 1)) }.to raise_error(SystemExit)
 
-        expect(DRC).to have_received(:wait_for_script_to_complete).once
-        expect(DRC).to have_received(:message).with('Could not renew the rental of room 16936; stopping before it runs out.')
+          expect(DRC).to have_received(:wait_for_script_to_complete).once
+          expect(DRC).to have_received(:message).with("Could not renew the rental of room 16936 (#{reason}); stopping before it runs out.")
+        end
       end
 
-      it 'reads no notice and marks nothing where there is no notice, or without task_crafting_room' do
+      it 'resets the warning flag when it renews' do
+        tm = dorhum(crafting_room: 16_936)
+        Flags[TaskMaster::RENTAL_WARNING_FLAG] = true
+        tm.renew_rental
+
+        expect(Flags[TaskMaster::RENTAL_WARNING_FLAG]).to be_falsey
+      end
+
+      it 'marks nothing where the notice cannot be read, or without task_crafting_room' do
         unrented = dorhum(crafting_room: 2071)
-        game('read notice' => 'I could not find what you were referring to.')
+        minutes_left(nil)
         unrented.enchant_items('spongestone', 'rock', enchant_runs(2, warn_on: 1))
         dorhum.enchant_items('spongestone', 'rock', enchant_runs(1))
 
-        expect(DRC).to have_received(:bput).with('read notice', any_args).once
-        expect(DRC).not_to have_received(:bput).with('mark notice', any_args)
+        expect(DRCC).to have_received(:private_forge_rental_minutes_left).once
+        expect(DRCC).not_to have_received(:renew_private_forge_rental)
       end
 
-      it 'takes the warning behind a leading XML tag too' do
-        expect('<pushBold/>[You have less than 10 minutes remaining.  If you wish to renew your rental, simply MARK NOTICE to signal the sentry.]').to match(TaskMaster::RENTAL_WARNING)
-      end
+      it "registers the warning flag with DRCC's rental warning and keeps no copy of the protocol" do
+        tm = dorhum(crafting_room: 16_936)
+        minutes_left(45)
+        registered = nil
+        allow(Flags).to receive(:add).and_call_original
+        allow(Flags).to receive(:add).with(TaskMaster::RENTAL_WARNING_FLAG, anything) { |_key, pattern| registered = pattern }
+        tm.enchant_items('spongestone', 'rock', enchant_runs(1))
 
-      it "takes the sentry's warning, not a player repeating it" do
-        warning = '[You have less than 10 minutes remaining.  If you wish to renew your rental, simply MARK NOTICE to signal the sentry.]'
-        expect(warning).to match(TaskMaster::RENTAL_WARNING)
-        [%(Mallory says, "#{warning}"), %([General][Mallory] "#{warning}"), %(Mallory whispers, "#{warning}")].each do |line|
-          expect(line).not_to match(TaskMaster::RENTAL_WARNING)
+        expect(registered).to be(DRCC::PRIVATE_FORGE_RENTAL_WARNING)
+        %i[RENTAL_EXPIRES RENTAL_NO_NOTICE RENTAL_WARNING RENTAL_EXTENDED MONTHS].each do |name|
+          expect(TaskMaster.const_defined?(name, false)).to be(false), "TaskMaster::#{name} is defined"
+        end
+        %i[rental_minutes_left eastern_offset].each do |name|
+          expect(TaskMaster.method_defined?(name)).to be(false), "TaskMaster##{name} is defined"
         end
       end
     end
