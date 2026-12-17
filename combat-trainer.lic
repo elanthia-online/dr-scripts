@@ -3723,12 +3723,45 @@ class SpellProcess
     @know_bespoke = DRC.bput('pre bspk', 'Bespoke Regalia', 'You have no idea', 'fully prepared', 'already preparing') == 'Bespoke Regalia' # check for bespoke regalia
   end
 
+  # Puts one piece of tk_ammo on the ground for a telekinetic spell to throw:
+  # gets it by name ("get my <tk_ammo>"), then drops the item the get put in
+  # hand by its id ("drop #<id>"), so the drop cannot take another item of
+  # that name, such as one already in the other hand. The id is kept for the
+  # clean-up's stow (see #tk_ammo_stow_target). Nothing is dropped when the
+  # get put nothing new in hand (no ammo left, or no free hand). The new item
+  # is not matched against the tk_ammo name, so a name written shorter than
+  # the item's noun still drops what the get took, rather than leaving a
+  # piece in hand on every try. DRCI.id_into_hand looks at the hands for up
+  # to a second after a get that took nothing, and drops only when exactly
+  # one new item arrived.
+  #
+  # @return [void]
+  # @note Sends game commands (fput); does nothing without tk_ammo or a
+  #   telekinetic spell (tkt/tks) among the offensive spells.
   def drop_tkt_ammo
     return unless @tk_ammo
     return unless @tk_spell
 
-    fput("get my #{@tk_ammo}")
-    fput("drop #{@tk_ammo}")
+    ammo_id = DRCI.id_into_hand { fput("get my #{@tk_ammo}") }
+    return unless ammo_id
+
+    @tk_ammo_id = ammo_id
+    fput("drop ##{ammo_id}")
+  end
+
+  # How the clean-up's stow names the tk_ammo: by id ("#<id>") when the ammo
+  # #drop_tkt_ammo last dropped is still among the room's objects
+  # (GameObj.loot), so the stow takes that piece and not another item of
+  # its name; by the tk_ammo name otherwise, as before. A room listing cut
+  # short ("and some other stuff") may leave the ammo out of GameObj.loot,
+  # and then the name is used, as it is before any drop (no id kept, which
+  # no room object's id equals).
+  #
+  # @return [String] "#<id>" or the tk_ammo setting
+  def tk_ammo_stow_target
+    return @tk_ammo unless Array(GameObj.loot).any? { |obj| obj.id.to_s == @tk_ammo_id }
+
+    "##{@tk_ammo_id}"
   end
 
   def add_spell_flag(name, expire)
@@ -3763,7 +3796,7 @@ class SpellProcess
 
       if @tk_ammo
         waitrt?
-        fput("stow #{@tk_ammo}")
+        fput("stow #{tk_ammo_stow_target}")
       end
       DRCA.shatter_regalia? if @regalia_array
       return true
@@ -3982,7 +4015,20 @@ class SpellProcess
     Flags.reset('ct-need-bless')
 
     DRCA.prepare?('Bless', 1)
-    DRCA.cast?("cast #{DRC.right_hand || DRC.left_hand}")
+    DRCA.cast?("cast #{bless_target}")
+  end
+
+  # What Bless is cast at: the item in the right hand by its id ("#<id>"),
+  # else the one in the left hand, read from the GameObj hands right before
+  # the cast. A name would bless whichever item of that name the game finds
+  # first, which may be another one than the held item.
+  #
+  # @return [String, nil] "#<id>"; nil when both hands are empty, which casts
+  #   a bare "cast " as before
+  def bless_target
+    left_id, right_id = CTHands.ids
+    held_id = right_id || left_id
+    held_id && "##{held_id}"
   end
 
   def check_ignite(game_state)
@@ -4152,8 +4198,9 @@ class SpellProcess
   # The command that casts the prepared spell. A plain CAST, or a Warrior
   # Mage's BARRAGE <verb>, names the creature the target pattern sits on by
   # id, last ('cast #<id>', 'barrage jab #<id>'), while that creature is live
-  # (#pattern_target_live_id). A cast the spell already aims (a moon,
-  # 'cast my <weapon>', a body part to consume, or a cast set in the spell's
+  # (#pattern_target_live_id). A cast the spell already aims (a moon, a
+  # weapon buff's 'cast #<weapon id>' or 'cast my <weapon>' (see
+  # #weapon_buff_target), a body part to consume, or a cast set in the spell's
   # settings) is left as it is, and so is any cast when no live creature was
   # read for the pattern: the game then casts at the pattern as before.
   #
@@ -4263,10 +4310,31 @@ class SpellProcess
     DRCA.stow_cambrinth(@cambrinth, @stored_cambrinth, @cambrinth_cap)
   end
 
+  # What a weapon buff (Ignite, Rutilor's Edge, Resonance and the like) is
+  # cast at: the weapon by its id ("#<id>") when exactly one held item is
+  # +weapon_name+ (DRCI.held_id: the name's last word is the item's noun,
+  # and its other words are words of the item's name), read as the cast
+  # starts (before a sorcery cast puts the weapon away, which keeps its id),
+  # so the buff lands on the weapon in hand and not on another item of its
+  # name in a container; "my <weapon_name>" otherwise, as before (the weapon
+  # not in hand, or both hands holding one).
+  #
+  # @param weapon_name [String, nil] the training weapon as the settings name
+  #   it (GameState#weapon_name)
+  # @return [String] "#<id>" or "my <weapon_name>"; "my " for a nil or blank
+  #   name, as before, since DRCI.held_id with no name would take any held
+  #   item
+  def weapon_buff_target(weapon_name)
+    return "my #{weapon_name}" if weapon_name.to_s.strip.empty?
+
+    weapon_id = DRCI.held_id(weapon_name)
+    weapon_id ? "##{weapon_id}" : "my #{weapon_name}"
+  end
+
   def cast_spell(game_state)
     check_invoke(game_state)
     if game_state.casting_weapon_buff
-      @custom_cast = "cast my #{game_state.weapon_name}"
+      @custom_cast = "cast #{weapon_buff_target(game_state.weapon_name)}"
       @last_seen_weapon_buff_name = game_state.weapon_name
     end
 
@@ -5758,22 +5826,53 @@ class AbilityProcess
     check_mana_glyph
   end
 
+  # Prays with the pilgrim badge once its 31-minute cooldown has passed: gets
+  # or removes it, retreats, prays, then stows or wears it again.
+  #
+  # The first time, the badge is taken by name ("my pilgrim badge"); the item
+  # that take puts in hand, the new held item whose noun is "badge", is then
+  # named by its id ("#<id>") for the prayer and the put-away, and for every
+  # later take, so no other item of that name is prayed with or put away.
+  # When no such item shows in hand, the name is used throughout, as before.
+  # When a take by id finds nothing, the id is forgotten and the next tick
+  # takes the badge by name again; only a take by name that finds nothing
+  # removes the badge from the hunt.
+  #
+  # @return [void]
+  # @note Sends game commands (DRC.bput, DRC.retreat) and writes
+  #   UserVars.paladin_last_badge_use after a prayer.
   def pray_badge
     return unless @paladin_use_badge
     return unless Time.now - UserVars.paladin_last_badge_use > @badge_reuse_cooldown
 
-    case DRC.bput("#{@paladin_badge_get_verb} my pilgrim badge", '^You take off', '^You get', '^You remove', '^What were you referring to', '^You need a free hand', '^Remove what')
+    held_before = CTHands.ids
+    case DRC.bput("#{@paladin_badge_get_verb} #{badge_target}", '^You take off', '^You get', '^You remove', '^What were you referring to', '^You need a free hand', '^Remove what')
     when 'You get', 'You remove', 'You take off'
+      @paladin_badge_id ||= CTHands.new_since(held_before).find { |held| held.noun.to_s.casecmp?('badge') }&.id
+      badge = badge_target
       DRC.retreat
-      DRC.bput('pray my pilgrim badge', 'You think upon the immortals')
+      DRC.bput("pray #{badge}", 'You think upon the immortals')
       UserVars.paladin_last_badge_use = Time.now
       waitrt?
-      DRC.bput("#{@paladin_badge_store_verb} my pilgrim badge", 'You put', 'You attach')
+      DRC.bput("#{@paladin_badge_store_verb} #{badge}", 'You put', 'You attach')
     when 'What were you referring to'
+      if @paladin_badge_id
+        @paladin_badge_id = nil
+        return
+      end
+
       DRC.message '***PILGRIM BADGE NOT FOUND! REMOVING FROM HUNT.***'
       @paladin_use_badge = false
       return
     end
+  end
+
+  # How the badge commands name the pilgrim badge: by its id ("#<id>") once
+  # #pray_badge has seen it in hand, else "my pilgrim badge".
+  #
+  # @return [String] "#<id>" or "my pilgrim badge"
+  def badge_target
+    @paladin_badge_id ? "##{@paladin_badge_id}" : 'my pilgrim badge'
   end
 
   def check_mana_glyph
