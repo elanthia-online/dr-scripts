@@ -3,6 +3,24 @@
 =end
 
 class Alchemy
+  # A leading article on an item's full name: "some crushed blue flowers".
+  ARTICLE = /\A(?:an?|some|the)\s+/i
+
+  # The reply to `count #<id>` of a herb stack: "You count out 75 pieces of
+  # material there."
+  COUNT_PATTERN = /You count out (\d+) pieces/
+
+  # Replies to `count #<id>`: the count, or the id names nothing in reach.
+  COUNT_REPLIES = [COUNT_PATTERN, /^I could not find/, /^What were you/].freeze
+
+  # Replies to `combine #<id> with #<id>`: "You combine the stacks of herbs
+  # together.", "That stack of herbs is too large to add more to." (as in
+  # remedy.lic) and "You must be holding both substances to combine them."
+  COMBINE_REPLIES = ['You combine', 'That stack of', 'You must be'].freeze
+
+  # The most pieces one stack of herbs holds.
+  FULL_STACK = 75
+
   def initialize
     arg_definitions = [
       [
@@ -33,6 +51,9 @@ class Alchemy
     @herb_quantity_needed = args.herb_quantity_needed.to_i
 
     ingredient = get_data('ingredients').ingredients.find { |each_ingredient| each_ingredient['name'] =~ /#{args.target}/i } unless args.craft
+    # One inventory feed snapshot for the whole run: every stack this run
+    # makes or moves passes through a hand, where its id is read.
+    @snapshot = Lich::Common::Inventory.refresh if args.forage || args.prepare
     # Set town for foraging
     @forage_location = ingredient[@forage_override_room] || @forage_override_room || ingredient[hometown]
     echo("@forage_location = #{@forage_location}") if @debug
@@ -55,38 +76,184 @@ class Alchemy
     # Temporary variable to use in calculation for amount to gather.
     t_quantity = (@herb_quantity_needed if @herb_quantity_needed > 0) || @alchemy_herb_quantity
     echo("t_quantity = #{t_quantity}") if @debug
+    # The fresh stacks already in alchemy_herb_storage, by their full name
+    # and id, so prepared stacks of the same noun never count.
+    fresh = stack_ids(fresh_name(ingredient), @alchemy_herb_storage)
+    on_hand = fresh ? fresh.sum { |id| count_stack(id) } : count(ingredient['name'], @alchemy_herb_storage)
     # Set this variable to help with counting past 120 = 20 * 6.
-    quantity_needed = (t_quantity - count(ingredient['name'], @alchemy_herb_storage))
-    echo("count(ingredient['name'],@alchemy_herb_storage) = #{count(ingredient['name'], @alchemy_herb_storage)}") if @debug
+    quantity_needed = t_quantity - on_hand
+    echo("on_hand = #{on_hand}") if @debug
     echo("quantity_needed = #{quantity_needed}") if @debug
     return if quantity_needed <= 0
 
     DRCI.stow_hands
     DRCT.walk_to(@forage_location)
     while quantity_needed >= 0
-      snapshot = "#{DRC.right_hand}#{DRC.left_hand}"
-      while snapshot == "#{DRC.right_hand}#{DRC.left_hand}"
-        case DRC.bput("forage #{ingredient['name']} #{@alchemy_forage_type}", 'Roundtime', 'The room is too cluttered to find anything here', 'You really need to have at least one hand free to forage properly', 'You survey the area and realize that any foraging efforts would be futile')
-        when 'The room is too cluttered to find anything here'
-          return false unless DRC.kick_pile?
-        when 'You survey the area and realize that any foraging efforts would be futile'
-          return false
-        when 'You really need to have at least one hand free to forage properly'
-          echo 'WARNING: hands not emptied properly. Stowing...'
-          fput('stow right')
-        end
-        waitrt?
-      end
+      found = nil
+      id = DRCI.id_into_hand { (found = forage_once(ingredient)) == :found }
+      return false if found == :futile
+
       quantity_needed -= 6 # Forage forages 6 units.
-      DRCI.put_away_item?(ingredient['name'], @alchemy_herb_storage)
+      # The foraged stack goes away by its id, so the put can't take a
+      # prepared stack of the same noun instead.
+      DRCI.put_away_item?(id ? "##{id}" : ingredient['name'], @alchemy_herb_storage)
       # Track the count down to make sure it stops when enough foraged.
       echo("quantity_needed = #{quantity_needed}") if @debug
     end
   end
 
+  # Forages until the hands change.
+  #
+  # @param ingredient [Hash] the base-ingredients entry
+  # @return [Symbol] :found once the hands hold something new; :futile when
+  #   the room has none left or is too cluttered to clear
+  def forage_once(ingredient)
+    snapshot = "#{DRC.right_hand}#{DRC.left_hand}"
+    while snapshot == "#{DRC.right_hand}#{DRC.left_hand}"
+      case DRC.bput("forage #{ingredient['name']} #{@alchemy_forage_type}", 'Roundtime', 'The room is too cluttered to find anything here', 'You really need to have at least one hand free to forage properly', 'You survey the area and realize that any foraging efforts would be futile')
+      when 'The room is too cluttered to find anything here'
+        return :futile unless DRC.kick_pile?
+      when 'You survey the area and realize that any foraging efforts would be futile'
+        return :futile
+      when 'You really need to have at least one hand free to forage properly'
+        echo 'WARNING: hands not emptied properly. Stowing...'
+        fput('stow right')
+      end
+      waitrt?
+    end
+    :found
+  end
+
   def prepare_ingredient(ingredient)
     # dry? crush?
     DRCI.stow_hands
+    fresh = stack_ids(fresh_name(ingredient), @alchemy_herb_storage)
+    prepared = stack_ids(prepared_name(ingredient), @herb_container)
+    return legacy_prepare_ingredient(ingredient) unless fresh && prepared
+
+    counts = prepared.to_h { |id| [id, count_stack(id)] }
+    exit if @alchemy_prep_quantity <= counts.values.sum
+    return if fresh.empty?
+
+    DRCC.find_press_grinder_room(@press_location)
+    fresh.each { |id| prepare_stack(ingredient, id, counts) }
+  end
+
+  # Prepares one fresh stack by its id, then adds what comes out to a
+  # prepared stack in herb_container that has room. The press or grinder
+  # hands the prepared herb straight back ("You then crank the grinder open
+  # and remove some crushed belradi.", Fidon 2024-04-28), so its new id is
+  # read off the hand, as is the merged stack's. A full stack goes into
+  # herb_container and a smaller one into alchemy_herb_storage, as before.
+  #
+  # @param ingredient [Hash] the base-ingredients entry
+  # @param id [String] the fresh stack's id
+  # @param counts [Hash{String => Integer}] prepared stacks in
+  #   herb_container by id, with their counts; kept up to date
+  # @return [void]
+  def prepare_stack(ingredient, id, counts)
+    return unless DRCI.get_item?("##{id}", @alchemy_herb_storage)
+
+    machine = ingredient['output'].include?('dried') ? 'press' : 'grinder'
+    made = DRCI.id_into_hand(except: id, timeout: 2) do
+      fput("put ##{id} in #{machine}")
+      waitrt?
+      true
+    end
+    unless made
+      DRC.message("Alchemy: nothing came out of the #{machine} for #{fresh_name(ingredient)} ##{id}.")
+      return
+    end
+
+    stack = merge_into_partial(made, counts)
+    size = count_stack(stack)
+    if size >= FULL_STACK
+      DRCI.put_away_item?("##{stack}", @herb_container)
+      counts[stack] = size
+    else
+      DRCI.put_away_item?("##{stack}", @alchemy_herb_storage)
+      counts[stack] = size if same_container?
+    end
+  end
+
+  # Combines the prepared stack in hand with a prepared stack from
+  # herb_container that has room, both by id.
+  #
+  # @param made [String] the id of the prepared stack in hand
+  # @param counts [Hash{String => Integer}] prepared stacks by id; the one
+  #   merged is removed
+  # @return [String] the id of the stack in hand afterwards
+  def merge_into_partial(made, counts)
+    partial = counts.keys.find { |id| counts[id] < FULL_STACK }
+    return made unless partial && DRCI.get_item?("##{partial}", @herb_container)
+
+    counts.delete(partial)
+    reply = DRC.bput("combine ##{made} with ##{partial}", *COMBINE_REPLIES)
+    held = DRCI.held_ids
+    return held.first if reply.start_with?('You combine') && held.size == 1
+
+    # Too large to add to, or not combined: the stack taken out goes back.
+    DRCI.put_away_item?("##{partial}", @herb_container)
+    counts[partial] = count_stack(partial)
+    made
+  end
+
+  # The stacks named +full_name+ directly in the worn container named
+  # +container+, by id, from the snapshot taken at the start of the run.
+  #
+  # @param full_name [String] e.g. "crushed blue flowers"
+  # @param container [String] a container setting, e.g. "mining pack"
+  # @return [Array<String>, nil] nil when the feed didn't answer, or the
+  #   setting names no single worn container the feed lists
+  def stack_ids(full_name, container)
+    ref = @snapshot && container && DRCI.worn_ref(container)
+    bag = ref&.start_with?('#') && @snapshot[ref.delete_prefix('#')]
+    return nil unless bag
+
+    bag.contents(:in).select { |item| full_name(item) == full_name }.map(&:id)
+  end
+
+  # An item's full name, without its article, lowercased.
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @return [String] e.g. "crushed blue flowers"
+  def full_name(item)
+    (item.long || item.name).to_s.sub(ARTICLE, '').strip.downcase
+  end
+
+  # @param ingredient [Hash] the base-ingredients entry
+  # @return [String] the fresh herb's full name, e.g. "blue flowers"
+  def fresh_name(ingredient)
+    (ingredient['full_name'] || ingredient['name']).strip.downcase
+  end
+
+  # @param ingredient [Hash] the base-ingredients entry
+  # @return [String] the prepared herb's full name, e.g. "crushed blue flowers"
+  def prepared_name(ingredient)
+    (ingredient['output_full_name'] || ingredient['output']).strip.downcase
+  end
+
+  # Whether alchemy_herb_storage and herb_container are one container.
+  #
+  # @return [Boolean]
+  def same_container?
+    ref = DRCI.worn_ref(@alchemy_herb_storage)
+    !ref.nil? && ref == DRCI.worn_ref(@herb_container)
+  end
+
+  # The pieces in one stack, by its id; 0 when it can't be counted.
+  #
+  # @param id [String] the stack's id
+  # @return [Integer]
+  def count_stack(id)
+    DRC.bput("count ##{id}", *COUNT_REPLIES)[COUNT_PATTERN, 1].to_i
+  end
+
+  # The old preparation by name, for when the inventory feed didn't answer
+  # or a container setting names no single worn container: with no ids, the
+  # stacks can only be reached by name.
+  def legacy_prepare_ingredient(ingredient)
+    DRC.message('Alchemy: the inventory feed gave no listing of the herb containers, so herbs are found by name.')
     exit if @alchemy_prep_quantity <= count(ingredient['output'], @herb_container)
     DRCC.find_press_grinder_room(@press_location)
     while 0 < count(ingredient['name'], @alchemy_herb_storage)
