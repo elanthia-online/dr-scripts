@@ -3524,17 +3524,33 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
         expect(sent).to eq(['lob left', 'get my dart', 'get dart'] * 3)
       end
 
-      it "sends 'face next' and stops the actions when a whip finds nothing to attack" do
+      it 'faces a live creature by id and stops the actions when a whip finds nothing to attack' do
         game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'leather whip' },
                                          aiming_trainables: ['Light Thrown'], attack_overrides: { 'Light Thrown' => 'whip' })
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502830, 'moradu', 'jeol moradu')])
         attack = attack_before_the_shot(use_overrides_for_aiming_trainables: true)
         allow(attack).to receive(:fput)
-        sent = answer_commands('whip left' => 'What are you trying to attack?')
+        sent = answer_commands('whip left'      => 'What are you trying to attack?',
+                               'face #46502830' => 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!')
 
         attack.send(:attack_aimed, nil, game_state)
 
-        expect(sent).to eq(['whip left'])
-        expect(attack).to have_received(:fput).with('face next')
+        expect(sent).to eq(['whip left', 'face #46502830'])
+        expect(attack).not_to have_received(:fput)
+      end
+
+      it 'never faces a creature the ignored_npcs setting names when a whip finds nothing to attack' do
+        game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'leather whip' },
+                                         aiming_trainables: ['Light Thrown'], attack_overrides: { 'Light Thrown' => 'whip' },
+                                         ignored_npcs: ['alfar warrior'])
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502829, 'warrior', 'alfar warrior'),
+                                                Lich::DragonRealms::CreatureInstance.new(46502830, 'moradu', 'jeol moradu')])
+        sent = answer_commands('whip left'      => 'What are you trying to attack?',
+                               'face #46502830' => 'You turn to face a jeol moradu.')
+
+        attack_before_the_shot(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
+
+        expect(sent).to eq(['whip left', 'face #46502830'])
       end
 
       it "stops the actions without 'face next' when a jab finds nothing to attack" do
@@ -22465,6 +22481,262 @@ RSpec.describe 'CTTargets creature picks and FACE/ENGAGE sends' do
   end
 end
 
+# CTTargets turning to a creature by id, and the shared handler that drops a
+# gone or dead id and tries the next one. The game lines are real (Gorkus at
+# the jeol moradus, 2026-12-12) unless an example says another player sent
+# them. Creatures are seeded into the harness roster.
+RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
+  include GameLineFeed
+
+  def moradu(id, **flags)
+    Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+  end
+
+  # Stubs DRC.bput: each FACE #<id> gets the lines listed for that command,
+  # one per send (the last repeats), matched as bput matches them.
+  def face_replies(lines_by_command)
+    sent = []
+    allow(DRC).to receive(:bput) do |command, *patterns|
+      sent << command
+      lines = lines_by_command.fetch(command, [''])
+      game_reply([lines.size > 1 ? lines.shift : lines.first], patterns)
+    end
+    sent
+  end
+
+  describe '.command_at' do
+    it 'puts the id last, after the verb and any modifiers' do
+      expect(CTTargets.command_at('face', 46502830)).to eq('face #46502830')
+      expect(CTTargets.command_at('maneuver cleave', 46518186)).to eq('maneuver cleave #46518186')
+    end
+
+    it 'drops extra spaces left by an empty modifier' do
+      expect(CTTargets.command_at('analyze  ', 46511652)).to eq('analyze #46511652')
+    end
+  end
+
+  describe '.target_reply' do
+    it 'reads the FACE replies for a gone and a dead creature' do
+      expect(CTTargets.target_reply('face', 'Face what?')).to eq(:gone)
+      expect(CTTargets.target_reply('face', "What's the point in facing a dead moradu?")).to eq(:dead)
+    end
+
+    it 'reads the ENGAGE reply for a dead creature' do
+      expect(CTTargets.target_reply('engage', 'The jeol moradu is already quite dead.')).to eq(:dead)
+    end
+
+    it 'reads the out-of-reach reply for each tactical ability' do
+      line = 'You must be closer to use tactical abilities on your opponent.'
+
+      expect(%w[analyze bob weave circle].map { |verb| CTTargets.target_reply(verb, line) }).to eq([:out_of_range] * 4)
+    end
+
+    it 'reads the id-in-the-middle refusal for any verb' do
+      expect(CTTargets.target_reply('maneuver', 'You cannot figure out how to do that.')).to eq(:syntax)
+    end
+
+    it "keeps each verb's replies to that verb" do
+      expect(CTTargets.target_reply('engage', 'Face what?')).to be_nil
+      expect(CTTargets.target_reply('attack', 'Face what?')).to be_nil
+    end
+
+    it 'is nil for a turn, no reply, and a quoted line from another player' do
+      expect(CTTargets.target_reply('face', 'You turn to face a jeol moradu.')).to be_nil
+      expect(CTTargets.target_reply('face', '')).to be_nil
+      expect(CTTargets.target_reply('face', 'Evro says, "Face what?"')).to be_nil
+    end
+  end
+
+  describe '.at_live' do
+    it 'sends to the first live creature and returns it with the reply' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+      sent = []
+
+      result = CTTargets.at_live([], 'face') { |creature| sent << creature.id; 'You turn to face' }
+
+      expect(sent).to eq([901])
+      expect(result).to eq([Lich::DragonRealms::Creature[901], 'You turn to face'])
+    end
+
+    it 'passes over skipped, hidden, dead and ignored creatures, and leaves skip_ids alone' do
+      guardian = Lich::DragonRealms::CreatureInstance.new(905, 'warrior', 'alfar warrior')
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902, statuses: ['hidden']), moradu(903, dead: true), guardian, moradu(906)])
+      skip_ids = [901].freeze
+      sent = []
+
+      CTTargets.at_live(['alfar warrior'], 'face', skip_ids) { |creature| sent << creature.id; 'You turn to face' }
+
+      expect(sent).to eq([906])
+    end
+
+    it 'drops a gone or a dead id and sends to the next creature' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902), moradu(903)])
+      replies = { 901 => 'Face what?', 902 => "What's the point in facing a dead", 903 => 'You turn to face' }
+      sent = []
+
+      target, reply = CTTargets.at_live([], 'face') { |creature| sent << creature.id; replies[creature.id] }
+
+      expect(sent).to eq([901, 902, 903])
+      expect([target.id, reply]).to eq([903, 'You turn to face'])
+    end
+
+    it "leaves the caller's skip_ids unchanged after dropping a gone id" do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902), moradu(903)])
+      skip_ids = [901]
+
+      CTTargets.at_live([], 'face', skip_ids) { |creature| creature.id == 902 ? 'Face what?' : 'You turn to face' }
+
+      expect(skip_ids).to eq([901])
+    end
+
+    it 'keeps the id on a reply that does not say it is gone or dead' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+      sent = []
+
+      target, reply = CTTargets.at_live([], 'face') { |creature| sent << creature.id; '' }
+
+      expect(sent).to eq([901])
+      expect([target.id, reply]).to eq([901, ''])
+    end
+
+    it 'stops after RETARGET_LIMIT sends and returns the last gone reply' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902), moradu(903), moradu(904)])
+      sent = []
+
+      target, reply = CTTargets.at_live([], 'face') { |creature| sent << creature.id; 'Face what?' }
+
+      expect(sent).to eq([901, 902, 903])
+      expect([target.id, reply]).to eq([903, 'Face what?'])
+    end
+
+    it 'is nil, sending nothing, when no creature is left' do
+      Lich::DragonRealms::Creature._set_room([moradu(901, statuses: ['hidden'])])
+      sent = []
+
+      expect(CTTargets.at_live([], 'face') { |creature| sent << creature.id }).to be_nil
+      expect(sent).to eq([])
+    end
+
+    it 'is nil once the gone ids run out, before the limit' do
+      Lich::DragonRealms::Creature._set_room([moradu(901)])
+      sent = []
+
+      expect(CTTargets.at_live([], 'face') { |creature| sent << creature.id; 'Face what?' }).to be_nil
+      expect(sent).to eq([901])
+    end
+  end
+
+  describe '.face_live' do
+    before(:each) { Flags.add('ct-face-what', "#{CTGameLine::LINE_START}Face what") }
+    after(:each) { Flags.delete('ct-face-what') }
+
+    it 'faces the first live creature by id' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502830), moradu(46502831)])
+      sent = face_replies('face #46502830' => ['You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!'])
+
+      expect(CTTargets.face_live([])).to eq([:faced, 46502830])
+      expect(sent).to eq(['face #46502830'])
+    end
+
+    it 'turns to the next creature when the first has melted away or died' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502894), moradu(46506465), moradu(46502830)])
+      sent = face_replies('face #46502894' => ['Face what?'],
+                          'face #46506465' => ["What's the point in facing a dead moradu?"],
+                          'face #46502830' => ['You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!'])
+
+      expect(CTTargets.face_live([])).to eq([:faced, 46502830])
+      expect(sent).to eq(['face #46502894', 'face #46506465', 'face #46502830'])
+    end
+
+    it "clears the 'ct-face-what' flag a gone id's 'Face what?' sets, so the next tick does not engage" do
+      Lich::DragonRealms::Creature._set_room([moradu(46502894), moradu(46502830)])
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        line = command == 'face #46502894' ? 'Face what?' : 'You turn to face a jeol moradu.'
+        deliver(line)
+        game_reply([line], patterns)
+      end
+
+      CTTargets.face_live([])
+
+      expect(Flags['ct-face-what']).to be(false)
+    end
+
+    it "leaves the 'ct-face-what' flag alone when the FACE turns" do
+      Lich::DragonRealms::Creature._set_room([moradu(46502830)])
+      Flags['ct-face-what'] = true
+      face_replies('face #46502830' => ['You turn to face a jeol moradu.'])
+
+      CTTargets.face_live([])
+
+      expect(Flags['ct-face-what']).to be(true)
+    end
+
+    it 'is :hidden, sending nothing, when the only creatures left are hidden' do
+      Lich::DragonRealms::Creature._set_room([moradu(901, statuses: ['hidden'])])
+      sent = face_replies({})
+
+      expect(CTTargets.face_live([])).to eq([:hidden, nil])
+      expect(sent).to eq([])
+    end
+
+    it 'is :hidden when the visible creatures are all skipped and a hidden one is left' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902, statuses: ['hidden'])])
+      sent = face_replies({})
+
+      expect(CTTargets.face_live([], [901])).to eq([:hidden, nil])
+      expect(sent).to eq([])
+    end
+
+    it 'is :hidden when the only hidden creature is one already skipped' do
+      Lich::DragonRealms::Creature._set_room([moradu(901, statuses: ['hidden'])])
+      sent = face_replies({})
+
+      expect(CTTargets.face_live([], [901])).to eq([:hidden, nil])
+      expect(sent).to eq([])
+    end
+
+    it 'is :none, sending nothing, with no creature, or only skipped, dead or ignored ones' do
+      sent = face_replies({})
+
+      expect(CTTargets.face_live([])).to eq([:none, nil])
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902, dead: true), Lich::DragonRealms::CreatureInstance.new(903, 'warrior', 'alfar warrior')])
+      expect(CTTargets.face_live(['alfar warrior'], [901])).to eq([:none, nil])
+      expect(sent).to eq([])
+    end
+
+    it 'is :none when the only creature has melted away' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502894)])
+      sent = face_replies('face #46502894' => ['Face what?'])
+
+      expect(CTTargets.face_live([])).to eq([:none, nil])
+      expect(sent).to eq(['face #46502894'])
+    end
+
+    it 'is :none when every allowed FACE draws a gone reply' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902), moradu(903), moradu(904)])
+      sent = face_replies('face #901' => ['Face what?'], 'face #902' => ['Face what?'], 'face #903' => ['Face what?'])
+
+      expect(CTTargets.face_live([])).to eq([:none, nil])
+      expect(sent).to eq(['face #901', 'face #902', 'face #903'])
+    end
+
+    it 'is :none, without trying another creature, when no reply comes in time' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+      sent = face_replies('face #901' => [''])
+
+      expect(CTTargets.face_live([])).to eq([:none, nil])
+      expect(sent).to eq(['face #901'])
+    end
+
+    it "does not take another player's quoted turn line for a turn" do
+      Lich::DragonRealms::Creature._set_room([moradu(901)])
+      face_replies('face #901' => ['Evro says, "You turn to face a jeol moradu."'])
+
+      expect(CTTargets.face_live([])).to eq([:none, nil])
+    end
+  end
+end
+
 # CTTargets and creatures whose name has not arrived yet. <crtrStatus>
 # registers a creature by id first, with no noun and no name; the name comes
 # later from the room objects or assess. Until then no ignored_npcs entry can
@@ -29025,35 +29297,47 @@ RSpec.describe TrainerProcess, '#observe' do
   end
 end
 
-# TrainerProcess#analyze turns to the next creature after "Analyze what?" and
-# reads FACE NEXT's reply from the game line, so the patterns it waits for
+# TrainerProcess#analyze turns to a live creature by id after "Analyze what?"
+# and reads FACE's reply from the game line, so the patterns it waits for
 # decide whether the turn counts.
-RSpec.describe TrainerProcess, '#analyze FACE NEXT reply' do
+RSpec.describe TrainerProcess, '#analyze FACE reply' do
   include GameLineFeed
 
   before(:each) { ct_setup }
 
-  it 'analyzes again when the game line says it turned to a new creature' do
+  def analyze_with_face_lines(face_lines)
     trainer = TrainerProcess.allocate
     trainer.instance_variable_set(:@analyze_retry_count, 0)
     trainer.instance_variable_set(:@combat_training_abilities_target, 32)
+    trainer.instance_variable_set(:@ignored_npcs, [])
     allow(trainer).to receive(:waitrt?)
     allow(DRSkill).to receive(:getxp).with('Tactics').and_return(0)
     game_state = instance_double(GameState, can_engage?: true, engage: nil)
-    lines = {
-      'analyze'   => ['Analyze what?', 'Roundtime: 1 sec.'],
-      'face next' => ['You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!']
-    }
+    lines = { 'analyze' => ['Analyze what?', 'Roundtime: 1 sec.'], 'face #46502830' => face_lines }
     sent = []
     allow(DRC).to receive(:bput) do |command, *patterns|
       sent << command
       game_reply([lines[command].size > 1 ? lines[command].shift : lines[command].first], patterns)
     end
-
     trainer.send(:analyze, game_state, 0)
+    [sent, game_state]
+  end
 
-    expect(sent).to eq(['analyze', 'face next', 'analyze'])
+  it 'analyzes again when the game line says it turned to the creature' do
+    Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502830, 'moradu', 'jeol moradu')])
+
+    sent, game_state = analyze_with_face_lines(['You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!'])
+
+    expect(sent).to eq(['analyze', 'face #46502830', 'analyze'])
     expect(game_state).not_to have_received(:engage)
+  end
+
+  it 'does not count it as a turn when another player says the turn line' do
+    Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502830, 'moradu', 'jeol moradu')])
+
+    sent, = analyze_with_face_lines(['Evro says, "You turn to face a jeol moradu."'])
+
+    expect(sent).to eq(['analyze', 'face #46502830'])
   end
 end
 
@@ -29085,137 +29369,189 @@ RSpec.describe 'Retry caps inside one tick' do
       trainer = TrainerProcess.allocate
       trainer.instance_variable_set(:@analyze_retry_count, analyze_retry_count)
       trainer.instance_variable_set(:@combat_training_abilities_target, 32)
+      trainer.instance_variable_set(:@ignored_npcs, [])
       allow(trainer).to receive(:waitrt?)
       allow(DRSkill).to receive(:getxp).with('Tactics').and_return(0)
       trainer
     end
 
-    it 'stops after combat_analyze_retry_count retries when nothing can be faced (hidden creatures)' do
+    # Seeds jeol moradus with these ids, visible ones first, then hidden ones.
+    def seed_moradus(*ids, hidden: [])
+      visible = ids.map { |id| Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu') }
+      hiding = hidden.map { |id| Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', statuses: ['hidden']) }
+      Lich::DragonRealms::Creature._set_room(visible + hiding)
+    end
+
+    # A real FACE reply (Mahe at the jeol moradus).
+    def turn_line
+      'You turn to face a jeol moradu.'
+    end
+
+    it 'stops after combat_analyze_retry_count retries, sending no FACE, when every creature is hidden' do
       trainer = build_trainer(analyze_retry_count: 3)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      sent = record_bput('analyze' => 'Analyze what', 'face next' => 'Face what')
+      seed_moradus(hidden: [801])
+      sent = record_bput('analyze' => 'Analyze what')
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face next'] * 4)
+      expect(sent).to eq(['analyze'] * 4)
       expect(game_state).not_to have_received(:engage)
     end
 
-    it 'engages and stops after combat_analyze_retry_count retries when face next says there is nothing else' do
+    it 'engages and stops after combat_analyze_retry_count retries when there is no creature to face' do
       trainer = build_trainer(analyze_retry_count: 2)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      sent = record_bput('analyze' => 'Analyze what', 'face next' => 'There is nothing else')
+      sent = record_bput('analyze' => 'Analyze what')
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face next'] * 3)
+      expect(sent).to eq(['analyze'] * 3)
       expect(game_state).to have_received(:engage).exactly(3).times
     end
 
-    it 'analyzes the new target once face next turns to one' do
+    it 'analyzes the creature once FACE turns to it' do
       trainer = build_trainer(analyze_retry_count: 3)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      sent = record_bput('analyze' => ['Analyze what', 'roundtime'], 'face next' => 'You turn')
+      seed_moradus(801)
+      sent = record_bput('analyze' => ['Analyze what', 'roundtime'], 'face #801' => turn_line)
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face next', 'analyze'])
+      expect(sent).to eq(['analyze', 'face #801', 'analyze'])
     end
 
-    it 'analyzes the target face next turns to even with combat_analyze_retry_count 0' do
+    it 'analyzes the creature FACE turns to even with combat_analyze_retry_count 0' do
       trainer = build_trainer(analyze_retry_count: 0)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      sent = record_bput('analyze' => ['Analyze what', 'roundtime'], 'face next' => 'You turn')
+      seed_moradus(801)
+      sent = record_bput('analyze' => ['Analyze what', 'roundtime'], 'face #801' => turn_line)
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face next', 'analyze'])
+      expect(sent).to eq(['analyze', 'face #801', 'analyze'])
     end
 
-    it 'does not count the first turn to a new target as a failed try' do
+    it 'does not count the first turn to a creature as a failed try' do
       trainer = build_trainer(analyze_retry_count: 1)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'], 'face next' => 'You turn')
+      seed_moradus(801)
+      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'], 'face #801' => turn_line)
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face next', 'analyze', 'analyze'])
+      expect(sent).to eq(['analyze', 'face #801', 'analyze', 'analyze'])
     end
 
-    it 'counts face-next misses and "no holes" retries against one shared limit' do
+    it 'counts hidden-only misses and "no holes" retries against one shared limit' do
       trainer = build_trainer(analyze_retry_count: 1)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'], 'face next' => 'Face what')
+      seed_moradus(hidden: [801])
+      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'])
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face next', 'analyze'])
+      expect(sent).to eq(['analyze', 'analyze'])
     end
 
-    it 'still stops when every turn lands on a target that answers "Analyze what?"' do
+    it 'still stops when every turn lands on a creature that answers "Analyze what?", turning to each id once' do
       trainer = build_trainer(analyze_retry_count: 3)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      sent = record_bput('analyze' => 'Analyze what', 'face next' => 'You turn')
+      seed_moradus(801, 802, 803, 804, 805, 806)
+      sent = record_bput('analyze' => 'Analyze what', :default => turn_line)
 
       trainer.send(:analyze, game_state, 0)
 
       # The first turn is free; every later turn in the same call counts.
-      expect(sent).to eq(['analyze', 'face next'] * 5)
+      expect(sent).to eq(['analyze', 'face #801', 'analyze', 'face #802', 'analyze', 'face #803',
+                          'analyze', 'face #804', 'analyze', 'face #805'])
     end
 
-    it 'gives only one free turn per call, even when misses come between turns' do
-      trainer = build_trainer(analyze_retry_count: 1)
+    it 'never turns to a creature the ignored_npcs setting names, such as a Guardian Spirit warrior' do
+      trainer = build_trainer(analyze_retry_count: 0)
+      trainer.instance_variable_set(:@ignored_npcs, ['alfar warrior'])
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      sent = record_bput('analyze' => 'Analyze what', 'face next' => ['You turn', 'Face what', 'You turn', 'Face what'])
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'warrior', 'alfar warrior'),
+                                              Lich::DragonRealms::CreatureInstance.new(802, 'moradu', 'jeol moradu')])
+      sent = record_bput('analyze' => ['Analyze what', 'roundtime'], :default => turn_line)
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face next'] * 3)
+      expect(sent).to eq(['analyze', 'face #802', 'analyze'])
+    end
+
+    it 'engages rather than turning back to a creature it already turned to in this call' do
+      trainer = build_trainer(analyze_retry_count: 3)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
+      seed_moradus(801)
+      sent = record_bput('analyze' => 'Analyze what', 'face #801' => turn_line)
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(sent).to eq(['analyze', 'face #801'] + (['analyze'] * 4))
+      expect(game_state).to have_received(:engage).exactly(4).times
+    end
+
+    it 'gives only one free turn per call, even when a miss comes between turns' do
+      trainer = build_trainer(analyze_retry_count: 1)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
+      seed_moradus(801, 802)
+      # The second FACE gets no reply in time (a miss); the third turns.
+      sent = record_bput('analyze' => 'Analyze what', 'face #801' => turn_line, 'face #802' => ['', turn_line])
+
+      trainer.send(:analyze, game_state, 0)
+
+      # Free turn (0), miss (1), counted turn (2): stop.
+      expect(sent).to eq(['analyze', 'face #801', 'analyze', 'face #802', 'analyze', 'face #802'])
     end
 
     it 'counts later turns even when a weakness comes between them (no uncapped turn/weakness cycle)' do
       trainer = build_trainer(analyze_retry_count: 3)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
       weakness = 'You reveal a slight weakness'
-      sent = record_bput('analyze' => ['Analyze what', weakness] * 20, 'face next' => 'You turn')
+      seed_moradus(801, 802, 803, 804, 805, 806)
+      sent = record_bput('analyze' => ['Analyze what', weakness] * 20, :default => turn_line)
 
       trainer.send(:analyze, game_state, 0)
 
       # The first turn is free; the weakness keeps the count, and each later turn adds one.
-      expect(sent).to eq(['analyze', 'face next'] + (['analyze', 'analyze', 'face next'] * 4))
+      expect(sent).to eq(['analyze', 'face #801'] + [802, 803, 804, 805].flat_map { |id| ['analyze', 'analyze', "face ##{id}"] })
     end
 
     it 'counts later turns even when a "no holes" miss comes between them' do
       trainer = build_trainer(analyze_retry_count: 3)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'] * 20, 'face next' => 'You turn')
+      seed_moradus(801, 802, 803, 804)
+      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'] * 20, :default => turn_line)
 
       trainer.send(:analyze, game_state, 0)
 
       # Free turn (0), no holes (1), counted turn (2), no holes (3), counted turn (4): stop.
-      expect(sent).to eq(['analyze', 'face next', 'analyze', 'analyze', 'face next', 'analyze', 'analyze', 'face next'])
+      expect(sent).to eq(['analyze', 'face #801', 'analyze', 'analyze', 'face #802', 'analyze', 'analyze', 'face #803'])
     end
 
     it 'tells the player once per run when it gives up with nothing to face' do
       trainer = build_trainer(analyze_retry_count: 1)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
       allow(DRC).to receive(:message)
-      record_bput('analyze' => 'Analyze what', 'face next' => 'Face what')
+      seed_moradus(hidden: [801])
+      record_bput('analyze' => 'Analyze what')
 
       2.times { trainer.send(:analyze, game_state, 0) }
 
       expect(DRC).to have_received(:message).with(/\A\*\*\* combat-trainer: analyze: found no target it could analyze after 2 tries/).once
     end
 
-    it 'words the give-up message to fit when every face next turned to a target that answered "Analyze what?"' do
+    it 'words the give-up message to fit when every creature it turned to answered "Analyze what?"' do
       trainer = build_trainer(analyze_retry_count: 0)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
       allow(DRC).to receive(:message)
-      sent = record_bput('analyze' => 'Analyze what', 'face next' => 'You turn')
+      seed_moradus(801, 802)
+      sent = record_bput('analyze' => 'Analyze what', :default => turn_line)
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face next'] * 2)
+      expect(sent).to eq(['analyze', 'face #801', 'analyze', 'face #802'])
       expect(DRC).to have_received(:message).with(/found no target it could analyze/).once
       expect(DRC).not_to have_received(:message).with(/nothing to face/)
     end

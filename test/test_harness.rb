@@ -2272,13 +2272,16 @@ module Harness
         # @param noun_from_server [Boolean] false models the legacy stream,
         #   where Lich derives the noun from the name's last word instead of
         #   reading a link noun.
-        def initialize(id, noun, name, dead: false, hostile: true, noun_from_server: true)
+        # @param statuses [Array<String>] statuses <crtrStatus> reports, e.g.
+        #   ['hidden'], as lich-5 stores them (lowercase strings).
+        def initialize(id, noun, name, dead: false, hostile: true, noun_from_server: true, statuses: [])
           @id = id
           @noun = noun
           @name = name
           @dead = dead
           @hostile = hostile
           @noun_from_server = noun_from_server
+          @statuses = statuses.map { |status| status.to_s.downcase }.freeze
         end
 
         # Classification flag check, as lich-5 CreatureInstance#crtr_flag?.
@@ -2293,14 +2296,23 @@ module Harness
           end
         end
 
+        # Whether a status is active, as lich-5 CreatureInstance#has_status?.
+        # The harness keeps the seeded statuses and never expires them.
+        #
+        # @param status [String, Symbol] canonical status name, e.g. 'hidden'.
+        # @return [Boolean]
+        def has_status?(status)
+          @statuses.include?(status.to_s.downcase)
+        end
+
         # Whether a status or classification flag is active, as lich-5
-        # CreatureInstance#flag_active?. The harness tracks no timed statuses,
-        # so this is the classification flag alone.
+        # CreatureInstance#flag_active?: a seeded status or a classification
+        # flag.
         #
         # @param key [String, Symbol] status or classification key.
         # @return [Boolean]
         def flag_active?(key)
-          crtr_flag?(key)
+          has_status?(key) || crtr_flag?(key)
         end
 
         # The DragonRealms attack rule from lich-5: not reported dead.
