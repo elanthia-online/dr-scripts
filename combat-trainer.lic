@@ -539,10 +539,8 @@ class SetupProcess
   # On a change of weapon skill, puts the last weapon away and gets out the
   # weapon for the new one. The last weapon is the one the yaml names for the
   # last skill (GameState#last_weapon_name), even when that skill has left
-  # weapon_training since. Nothing is put away when there is none (the first
-  # pick, a skill with no weapon, or after the weapon skill was cleared):
-  # EquipmentManager#stow_weapon(nil) would put away any gear item in either
-  # hand. Whirlwind mode is turned on only when the new skill
+  # weapon_training since, and it is put away only when a hand holds it (see
+  # #stow_last_weapon). Whirlwind mode is turned on only when the new skill
   # is in whirlwind_trainables and its weapon really went into a hand: with
   # empty hands every 'whirlwind' draws "With your fist?  That might hurt."
   # (#8344).
@@ -578,8 +576,7 @@ class SetupProcess
 
     # Clean up the previous weapon
     if !last_summoned
-      last_weapon_name = game_state.last_weapon_name
-      @equipment_manager.stow_weapon(last_weapon_name) unless last_weapon_name.to_s.empty?
+      stow_last_weapon(game_state.last_weapon_name)
       game_state.sheath_whirlwind_offhand
     elsif !next_summoned && !DRStats.moon_mage?
       DRCS.break_summoned_weapon(game_state.last_weapon_name)
@@ -603,6 +600,31 @@ class SetupProcess
     DRC.bput("invoke #{game_state.weapon_name}", 'You')
     waitrt?
     false
+  end
+
+  # Puts the last skill's weapon away by its name, only when a hand holds it.
+  #
+  # Nothing is put away when there is no name (the first pick, a skill with no
+  # weapon, or after the weapon skill was cleared):
+  # EquipmentManager#stow_weapon(nil) would put away any gear item in either
+  # hand. Nor when the weapon is not in hand, as after both wields of a skill
+  # dropped as unwieldable failed: EquipmentManager#stow_weapon(name) sends its
+  # sheath, tie, put or stow whether or not the weapon is held, and a sheath
+  # of a weapon that is not held can wait out the reply timeout. A name that
+  # is not in the gear list is left alone, as stow_weapon would leave it.
+  #
+  # @param name [String, nil] the weapon the yaml named for the last skill
+  #   (GameState#last_weapon_name)
+  # @return [void]
+  # @note Sends a game command through EquipmentManager when the weapon is
+  #   held.
+  def stow_last_weapon(name)
+    return if name.to_s.empty?
+
+    weapon = @equipment_manager.item_by_desc(name)
+    return unless weapon && DRCI.in_hands?(weapon)
+
+    @equipment_manager.stow_weapon(name)
   end
 
   # Gets the weapon for the weapon skill being trained into hand: summons or
