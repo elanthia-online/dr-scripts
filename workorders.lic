@@ -115,8 +115,12 @@ class WorkOrders
   # hand, gathered anyway).
   HERB_COUNT_PATTERN = /You count out (?<count>\d+) pieces\b/.freeze
 
+  # The reply to `count #<id>` of a one-piece stack, as DR words it for
+  # other stackables ("There is only one part left of the burnt incense.").
+  HERB_ONE_PART = 'There is only one part'
+
   # Replies to `count #<id>` of a herb stack.
-  HERB_ID_COUNT_REPLIES = [/^You count out \d+ pieces\b/, /^I could not find/, /^What were you/].freeze
+  HERB_ID_COUNT_REPLIES = [/^You count out \d+ pieces\b/, /^#{HERB_ONE_PART}/, /^I could not find/, /^What were you/].freeze
 
   # A leading article on an item's full name: "some crushed blue flowers".
   FULL_NAME_ARTICLE = /\A(?:an?|some|the)\s+/i
@@ -1209,13 +1213,21 @@ class WorkOrders
     stow_tool(DRC.right_hand) if @retain_crafting_materials
   end
 
+  # Buys +stock_needed+ stacks of a herb and stows each.
+  #
+  # @return [Array<String>] the ids of the stacks bought, read off the hands
+  #   before the stows, so the next herb count can find them by id
+  #   ({#prepared_herb_stacks})
   def order_rem(stock_room, stock_needed, stock_number)
+    bought = []
     stock_needed.times do
       DRCT.order_item(stock_room, stock_number)
+      bought.concat(DRCI.held_ids)
       stow_tool(DRC.left_hand)
       stow_tool(DRC.right_hand)
       next unless DRC.left_hand && DRC.right_hand
     end
+    bought.uniq
   end
 
   def gather_process_herb(herb, herb_volume_to_purchase)
@@ -1250,42 +1262,96 @@ class WorkOrders
 
     herb_to_purchase = (herb_volume_to_purchase / 25.0).ceil
     gather_process_herb(herb, herb_volume_to_purchase) if herb_stock.nil? || @workorders_override_store
-    order_rem(stock_room, herb_to_purchase, herb_stock) if herb_stock && !@workorders_override_store
+    if herb_stock && !@workorders_override_store
+      herb_ids_stowed(herb).concat(order_rem(stock_room, herb_to_purchase, herb_stock))
+    end
     stow_tool(DRC.left_hand)
     stow_tool(DRC.right_hand)
   end
 
-  # The prepared stacks of a recipe herb directly in the crafting container,
-  # by id with their counts, from the inventory feed listing taken for this
-  # purchase ({#buy_remedy_herbs} drops the last one: remedy and alchemy
-  # change the stacks between purchases).
+  # The prepared stacks of a recipe herb in the crafting container, by id
+  # with their counts.
+  #
+  # The inventory feed is asked once a run ({#herbs_listed?}); it mirrors
+  # every container's contents into GameObj, which then follows the stow
+  # events (the game re-sends the stow container's listing with each get
+  # and put on it), so each later count reads GameObj.containers with no
+  # feed exchange. The ids of stacks workorders bought and stowed itself
+  # are added, read off the hand ({#order_rem}), so a crafting container
+  # other than the stow container still shows them. Each id is counted: a
+  # stack used up since (remedy put it in a vessel) counts 0 and is dropped.
   #
   # @param herb [String] the recipe's herb
   # @return [Hash{String => Integer}, nil] id => pieces; nil when the herb has
-  #   no known full name, the feed didn't answer, or crafting_container names
-  #   no single worn container the feed lists
+  #   no known full name, crafting_container names no single worn container,
+  #   or the feed didn't answer
   def prepared_herb_stacks(herb)
-    full_name = prepared_herb_name(herb)
-    ref = full_name && DRCI.worn_ref(@bag)
-    return nil unless ref&.start_with?('#')
+    ingredient = herb_ingredient(herb)
+    ref = ingredient && DRCI.worn_ref(@bag)
+    return nil unless ref&.start_with?('#') && herbs_listed?
 
-    @herb_snapshot ||= Lich::Common::Inventory.refresh
-    bag = @herb_snapshot&.[](ref.delete_prefix('#'))
-    return nil unless bag
-
-    ids = bag.contents(:in).select { |item| item_full_name(item) == full_name }.map(&:id)
-    ids.to_h { |id| [id, count_herb_stack(id)] }
+    full_name = prepared_full_name(ingredient)
+    items = GameObj.containers[ref.delete_prefix('#')] || []
+    report_herb_near_misses(items, [fresh_full_name(ingredient), full_name])
+    ids = (items.select { |item| item_full_name(item) == full_name }.map { |item| item.id.to_s } + herb_ids_stowed(herb)).uniq
+    counts = ids.to_h { |id| [id, count_herb_stack(id)] }.select { |_id, pieces| pieces.positive? }
+    herb_ids_stowed(herb).select! { |id| counts.key?(id) }
+    counts
   end
 
-  # The full name of a recipe herb's prepared form, from
-  # base-ingredients.yaml: the one ingredient the herb names (its name, its
-  # output, or the start of one of their words: "jun" names junliar stem),
-  # by its output_full_name or else its output.
+  # Whether the inventory feed answered the one listing this run asks for.
+  #
+  # @return [Boolean]
+  def herbs_listed?
+    @herbs_listed = !Lich::Common::Inventory.refresh.nil? if @herbs_listed.nil?
+    @herbs_listed
+  end
+
+  # The ids of the stacks of +herb+ workorders bought and stowed this run.
+  #
+  # @param herb [String] the recipe's herb
+  # @return [Array<String>] kept per herb, updated in place
+  def herb_ids_stowed(herb)
+    (@herb_ids_stowed ||= Hash.new { |hash, key| hash[key] = [] })[herb]
+  end
+
+  # Says so, once a run, when the crafting container holds stacks with the
+  # noun (singular or plural) of either of the herb's full names, whose full
+  # name is neither of them: most likely the game names the herb other than
+  # base-ingredients.yaml does, and those stacks aren't counted.
+  #
+  # @param items [Array<GameObj>] the container's contents
+  # @param known [Array<String>] the herb's fresh and prepared full names
+  # @return [void]
+  def report_herb_near_misses(items, known)
+    nouns = known.map { |name| name.split.last.to_s.sub(/s\z/, '') }
+    misses = items.select { |item| nouns.include?(item.noun.to_s.downcase.sub(/s\z/, '')) && !known.include?(item_full_name(item)) }
+    names = misses.map { |item| item_full_name(item) }.uniq.join(', ')
+    @herb_near_misses_reported ||= []
+    return if names.empty? || @herb_near_misses_reported.include?(names)
+
+    @herb_near_misses_reported << names
+    Lich::Messaging.msg('bold', "WorkOrders: the #{@bag} holds #{names}, which matches neither #{known.uniq.join(' nor ')}; " \
+                                'if that is this herb, its full_name or output_full_name in base-ingredients.yaml is wrong.')
+  end
+
+  # The full name of a recipe herb's prepared form ({#herb_ingredient}).
   #
   # @param herb [String] the recipe's herb, e.g. "blue flower"
   # @return [String, nil] e.g. "crushed blue flowers"; nil when no single
   #   ingredient matches
   def prepared_herb_name(herb)
+    ingredient = herb_ingredient(herb)
+    ingredient && prepared_full_name(ingredient)
+  end
+
+  # The base-ingredients.yaml entry a recipe herb names: the one ingredient
+  # whose name or output it is, or the start of one of their words ("jun"
+  # names junliar stem).
+  #
+  # @param herb [String] the recipe's herb
+  # @return [Hash, nil] nil when no single ingredient matches
+  def herb_ingredient(herb)
     word = herb.to_s.strip.downcase
     ingredients = get_data('ingredients').ingredients
     found = ingredients.select { |each| each['name'] == word || each['output'].to_s.strip == word }
@@ -1294,17 +1360,31 @@ class WorkOrders
         "#{each['name']} #{each['output']}".split.any? { |part| part.start_with?(word) }
       end
     end
-    return nil unless found.size == 1
-
-    (found.first['output_full_name'] || found.first['output']).to_s.strip.downcase
+    found.first if found.size == 1
   end
 
-  # An inventory feed item's full name, without its article, lowercased.
+  # @param ingredient [Hash] a base-ingredients.yaml entry
+  # @return [String] its prepared full name: output_full_name, else output
+  def prepared_full_name(ingredient)
+    (ingredient['output_full_name'] || ingredient['output']).to_s.strip.downcase
+  end
+
+  # @param ingredient [Hash] a base-ingredients.yaml entry
+  # @return [String] its fresh full name: full_name, else name
+  def fresh_full_name(ingredient)
+    (ingredient['full_name'] || ingredient['name']).to_s.strip.downcase
+  end
+
+  # An item's full name, without its article, lowercased.
   #
-  # @param item [Lich::Common::Inventory::Item]
+  # @param item [GameObj] a GameObj: the feed mirrors an item's long name
+  #   into it as name (the core noun phrase, article dropped) and
+  #   after_name (any description after it), which full_name joins
   # @return [String] e.g. "crushed blue flowers"
   def item_full_name(item)
-    (item.long || item.name).to_s.sub(FULL_NAME_ARTICLE, '').strip.downcase
+    name = item.full_name if item.respond_to?(:full_name)
+    name = item.name if name.to_s.empty?
+    name.to_s.sub(FULL_NAME_ARTICLE, '').strip.downcase
   end
 
   # The pieces in one herb stack, by its id; 0 when it can't be counted.
@@ -1313,6 +1393,8 @@ class WorkOrders
   # @return [Integer]
   def count_herb_stack(id)
     reply = DRC.bput("count ##{id}", *HERB_ID_COUNT_REPLIES)
+    return 1 if reply.start_with?(HERB_ONE_PART)
+
     match = reply.match(HERB_COUNT_PATTERN)
     match ? match[:count].to_i : 0
   end
@@ -2050,7 +2132,6 @@ class WorkOrders
   # @param quantity [Integer] remedies still to make
   # @return [void]
   def buy_remedy_herbs(info, recipe, quantity)
-    @herb_snapshot = nil
     count_combine_rem(info['stock-room'], quantity, recipe['herb1'], recipe['herb1_stock'])
     count_combine_rem(info['stock-room'], quantity, recipe['herb2'], recipe['herb2_stock'], true) if recipe['herb2']
   end
