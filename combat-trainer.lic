@@ -6163,6 +6163,18 @@ class AttackProcess
       return unless skill
 
       weapon_name = game_state.wield_offhand_weapon(skill)
+      if weapon_name.nil? && game_state.wields_training_weapon?(skill)
+        # Nothing reached the left hand: send no left-hand action, put nothing
+        # away, and record no offhand training, so the next offhand gain check
+        # judges nothing rather than this skill or the one before it again.
+        # The second failure in a row keeps the offhand off this skill, and the
+        # next pass picks another.
+        game_state.drop_unwieldable_offhand_skill(skill)
+        game_state.offhand_last_exp = -1
+        game_state.last_offhand_skill = String.new
+        return
+      end
+      game_state.clear_failed_offhand_wields(skill)
 
       # get information for offhand_gain_check
       game_state.offhand_last_exp = DRSkill.getxp(skill)
@@ -6185,7 +6197,7 @@ class AttackProcess
         break unless execute_aiming_action?(action, game_state)
         next if atk.include?('whip')
         next unless skill.include?('Thrown')
-        # Nothing was thrown when the offhand wield failed.
+        # A thrown skill with no weapon configured threw nothing to pick up.
         next unless weapon_name
 
         retrieve_action = "get my #{weapon_name}"
@@ -7112,7 +7124,8 @@ class GameState
   # for the rest of the hunt; a successful wield, or moving to another skill after one,
   # starts the count again (#update_weapon_info). A weapon that is not carried fails
   # every time; a hand too injured, a hand still full after a failed stow, a stun or a
-  # timeout usually passes by the next try.
+  # timeout usually passes by the next try. #drop_unwieldable_offhand_skill uses the
+  # same limit, with a count of its own, for the offhand that trains while aiming.
   WIELD_FAILURES_TO_DROP = 2
   # The game line that opens an improved-whirlwind window.
   WHIRLWIND_OPENS = '^Your inner fire roils with a rising desire to unleash a whirlwind attack!'
@@ -7282,6 +7295,9 @@ class GameState
     # skill => failed wields of its weapon on consecutive attempts while training
     # that skill (#drop_unwieldable_skill, #update_weapon_info)
     @failed_wields = Hash.new(0)
+    # skill => failed offhand wields of its weapon in a row for the aiming offhand,
+    # kept apart from the main hand's count (#drop_unwieldable_offhand_skill)
+    @failed_offhand_wields = Hash.new(0)
     # whether the weapon skill's weapon has been wielded since training moved to
     # it (#clear_failed_wields, #update_weapon_info)
     @wielded_since_switch = false
@@ -7690,6 +7706,49 @@ class GameState
   # @return [Boolean] true when +skill+ was dropped as unwieldable this hunt
   def dropped_as_unwieldable?(skill)
     @failed_wields[skill] >= WIELD_FAILURES_TO_DROP && !weapon_training.key?(skill)
+  end
+
+  # Counts a failed offhand wield of the weapon for +skill+ (the offhand that
+  # trains while a ranged weapon is aimed, AttackProcess#attack_aimed) and, once
+  # it has failed WIELD_FAILURES_TO_DROP times in a row for +skill+ (a wield that
+  # works, #clear_failed_offhand_wields, starts the count again), keeps the
+  # offhand pickers off +skill+ for the rest of the hunt, so the next pass picks
+  # another offhand skill (#8391). One failure is not enough, for the reasons
+  # #drop_unwieldable_skill gives. Only the offhand loses the skill: it stays in
+  # weapon_training for the main hand, and these failures are counted apart from
+  # the main hand's, so they never bring a main-hand drop closer. Says so once,
+  # in bold, naming the skill and the weapon. Nothing happens for a skill that
+  # holds no weapon (see #wields_training_weapon?), so empty-handed Brawling,
+  # Tactics and a skill with no weapon configured are never counted or dropped,
+  # and a skill the offhand already skips is not dropped or reported again.
+  #
+  # @param skill [String, nil] the weapon skill whose offhand wield failed
+  # @return [Boolean] true when +skill+ was dropped from the offhand; false when
+  #   it was kept (fewer than WIELD_FAILURES_TO_DROP failures in a row), holds no
+  #   weapon or is already skipped by the offhand
+  # @note Prints a DRC.message.
+  def drop_unwieldable_offhand_skill(skill)
+    return false unless wields_training_weapon?(skill)
+    return false if @offhand_blacklist.include?(skill)
+
+    @failed_offhand_wields[skill] += 1
+    return false if @failed_offhand_wields[skill] < WIELD_FAILURES_TO_DROP
+
+    DRC.message("*** combat-trainer: Could not wield #{weapon_training[skill]} in the offhand for #{skill}. Not training #{skill} in the offhand for the rest of this hunt.")
+    @offhand_blacklist |= [skill]
+    true
+  end
+
+  # Forgets the failed offhand wields counted for +skill+
+  # (#drop_unwieldable_offhand_skill) after its weapon reached the offhand, so
+  # a failure that passed by the next try never adds up to a drop. Leaves the
+  # main hand's count and state alone.
+  #
+  # @param skill [String, nil] the weapon skill whose weapon was wielded in the
+  #   offhand
+  # @return [void]
+  def clear_failed_offhand_wields(skill)
+    @failed_offhand_wields.delete(skill)
   end
 
   # Forgets the failed wields counted for +skill+ (#drop_unwieldable_skill)
