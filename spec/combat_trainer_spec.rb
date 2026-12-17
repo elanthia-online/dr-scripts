@@ -1871,6 +1871,126 @@ RSpec.describe AttackProcess do
         expect(Flags['ct-powershot-ammo'][:ammo]).to eq('stone')
       end
 
+      describe 'ct-ranged-ammo only takes the ammo you fired' do
+        # Real game lines (logs, 2026-12) that are not a shot. Each has 'your', an ammo
+        # noun (or a word that starts with one) and a later ' at'. Flags keeps the latest
+        # match, so any of them arriving between the shot and the stow replaced the fired
+        # ammo, and the stow asked for a spine or a star.
+        {
+          'a tarantula climbing your spine'  => 'The tarantula comes alive in your hand!  It skitters to the top of your spine, moving with far more ' \
+                                                'agility than its metallic heaviness should allow.  A sharp stab of pain erupts at the base of ' \
+                                                'your neck as it injects venom',
+          'a student staring at your lesson' => 'Jazriel is paying excruciatingly close attention to your lesson, staring at you in unflinching ' \
+                                                'wonder and admiration.',
+          'readying your star'               => 'With a quick two step motion you ready your star, holding it at shoulder level before launching ' \
+                                                'into a turn that renders you as nothing more than a shade of dissolution.',
+          'spinning with your star'          => 'Attempting to draw your enemies close, you feint back and then spin forward, your star swinging ' \
+                                                'out at everything within reach.'
+        }.each do |shape, line|
+          it "is not set by #{shape}" do
+            Flags.reset('ct-ranged-ammo')
+
+            deliver(line)
+
+            expect(Flags['ct-ranged-ammo']).to be_falsey
+          end
+        end
+
+        it 'keeps the fired bolt when a line about your star arrives after the shot' do
+          Flags.reset('ct-ranged-ammo')
+          deliver('<pushStream id="combat" />&lt; You fire a blunt-tipped bolt with cornflower chevrons at a jeol moradu.  ' \
+                  'A jeol moradu dodges.  ')
+
+          deliver('With a quick two step motion you ready your star, holding it at shoulder level before launching into a ' \
+                  'turn that renders you as nothing more than a shade of dissolution.')
+
+          expect(Flags['ct-ranged-ammo'][:ammo]).to eq('bolt')
+        end
+
+        # Real fire lines (logs, 2026-12), as the combat stream sends them.
+        {
+          'stone' => '<pushStream id="combat" />&lt; You fire a blunt stone with saffron banding at a jeol moradu.  ' \
+                     'A jeol moradu barely blocks with its meaty flesh.  ',
+          'bolt'  => '<pushStream id="combat" />&lt; You fire a blunt-tipped bolt with cornflower chevrons at a jeol moradu.  ' \
+                     'A jeol moradu fails to evade.  The bolt lands a solid hit to the moradu\'s back.',
+          'arrow' => '<pushStream id="combat" />&lt; You fire a blunt-tipped arrow with maroon stripes at a jeol moradu.  ' \
+                     'A jeol moradu dodges.  '
+        }.each do |ammo, line|
+          it "takes '#{ammo}' from a real fire line" do
+            Flags.reset('ct-ranged-ammo')
+
+            deliver(line)
+
+            expect(Flags['ct-ranged-ammo'][:ammo]).to eq(ammo)
+          end
+        end
+
+        # The game's miss line for a weapon that passes through an incorporeal creature
+        # (logs, 2022: 'Your throwing club passes through the black zephyr with no effect
+        # and falls to your feet!'), here with fired ammo in place of the club.
+        it 'takes the ammo from a line that starts with your ammo passing through a creature' do
+          Flags.reset('ct-ranged-ammo')
+
+          deliver('Your blunt-tipped arrow passes through the black zephyr with no effect and falls to your feet!')
+
+          expect(Flags['ct-ranged-ammo'][:ammo]).to eq('arrow')
+        end
+
+        # Constructed lines: the miss line must start the line, and the ammo noun must be
+        # the thing that passes through.
+        it 'is not set by your ammo passing through something in the middle of another line' do
+          Flags.reset('ct-ranged-ammo')
+
+          deliver('You watch as your blunt-tipped arrow passes through the black zephyr with no effect and falls to your feet!')
+
+          expect(Flags['ct-ranged-ammo']).to be_falsey
+        end
+
+        it 'is not set when a word between your ammo and passes through makes it something else' do
+          Flags.reset('ct-ranged-ammo')
+
+          deliver('Your arrow quiver strap passes through the buckle.')
+
+          expect(Flags['ct-ranged-ammo']).to be_falsey
+        end
+
+        # Constructed fire lines: a later modifier that starts with an ammo noun ('pit',
+        # 'fist') must not be taken for the ammo.
+        {
+          'a modifier that runs on past the noun (pitted)' => ['<pushStream id="combat" />&lt; You fire a blunt pitted bolt at a jeol moradu.', 'bolt'],
+          'a hyphenated modifier (fist-sized)'             => ['<pushStream id="combat" />&lt; You fire a smooth fist-sized rock at a jeol moradu.', 'rock']
+        }.each do |shape, (line, ammo)|
+          it "takes the noun, not #{shape}" do
+            Flags.reset('ct-ranged-ammo')
+
+            deliver(line)
+
+            expect(Flags['ct-ranged-ammo'][:ammo]).to eq(ammo)
+          end
+        end
+
+        it 'stows the fired bolt, not the star, when a line about your star arrives before the stow' do
+          sent = []
+          allow(DRC).to receive(:bput) do |command, *_patterns|
+            sent << command
+            if command == 'shoot'
+              deliver('<pushStream id="combat" />&lt; You fire a blunt-tipped bolt with cornflower chevrons at a jeol moradu.  ' \
+                      'A jeol moradu dodges.  ')
+              deliver('Attempting to draw your enemies close, you feint back and then spin forward, your star swinging out at ' \
+                      'everything within reach.')
+              'You fire'
+            else
+              'You pick up'
+            end
+          end
+          gs = gs_double(dual_load?: false)
+
+          build_attack.send(:shoot_aimed, 'shoot', gs)
+
+          expect(sent).to eq(['shoot', 'stow my bolt'])
+        end
+      end
+
       describe 'when the game sends the message after other text on the same line' do
         # Real game lines (logs, 2026-12): a powershot that reveals a hidden moth arrives
         # as one line behind the reveal, and a weapon swap's unload reply puts the

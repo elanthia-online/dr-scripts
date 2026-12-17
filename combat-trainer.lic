@@ -5445,15 +5445,24 @@ class AttackProcess
     @firing_check = 0
 
     # Monitor for ammo falling to ground after firing your ranged weapon.
-    # Tests: https://regex101.com/r/HkIa8j/1
     # IMPORTANT: 'stone shard' must be listed before 'shard' and 'stone' in the pattern else won't match 'senci stone shard' correctly.
-    ammo_pattern = "(?<ammo>arrow|bolt|stone shard|shard|rock|sphere|clump|coral|fist|holder|lump|patella|pellet|pulzone|quadrello|quarrel|quill|stone|stopper|verretto|blowgun dart|crumb|spine|mantrap spike|tiny dragon|icicle|fang|scale|grey-black spike|bacon strip|page|naga|thorn|fragment|talon|cork|button|core|pebble|geode|stub|pit|thimble|doorknob|cone|bell|hunk|piece|present|sleighbell|sprig|star|toy|spiral|tile|marble)s?"
+    # '(?![\w-])' makes the noun end a word, so a modifier that starts with an ammo noun
+    # ('pitted', 'fist-sized') is not taken for the ammo.
+    ammo_pattern = "(?<ammo>arrow|bolt|stone shard|shard|rock|sphere|clump|coral|fist|holder|lump|patella|pellet|pulzone|quadrello|quarrel|quill|stone|stopper|verretto|blowgun dart|crumb|spine|mantrap spike|tiny dragon|icicle|fang|scale|grey-black spike|bacon strip|page|naga|thorn|fragment|talon|cork|button|core|pebble|geode|stub|pit|thimble|doorknob|cone|bell|hunk|piece|present|sleighbell|sprig|star|toy|spiral|tile|marble)s?(?![\\w-])"
     # Each matcher only matches the game's own line, not other players' speech, whispers or
     # ESP: CTGameLine::LINE_START = the message starts the line (leading tags and the
     # spell status element allowed);
     # '^(?:<[^>]*>|[^"<])*?' = the message may follow other game text, but no quote may come
     # before it, and player text always starts with a quote.
-    Flags.add('ct-ranged-ammo', "^(?:<[^>]*>|[^\"<])*?(you (?<action>fire|poach|snipe) an?|your) (?<prefix>[^\.!]*? )?#{ammo_pattern}(?<altered_poststring>.*)?(?<suffix> [^\.!]*?)?? (at|passes through)")
+    # Two lines carry the fired ammo: the shot ('You fire a blunt-tipped bolt with ashy grey
+    # chevrons at ...'), which may follow other game text, and a miss through an incorporeal
+    # creature, which starts its own line ('Your <ammo> passes through the black zephyr with no
+    # effect and falls to your feet!'). Other 'your <ammo> ... at' lines (readying your
+    # star, a tarantula on your spine, a student staring at your lesson) are not shots, and as
+    # Flags keeps the latest match, one arriving before the stow would replace the fired ammo.
+    Flags.add('ct-ranged-ammo',
+              CTGameLine.matcher("you (?:fire|poach|snipe) an? (?:[^.!]*? )?#{ammo_pattern}.* (?:at|passes through)"),
+              CTGameLine.matcher("^your (?:[^.!]*? )?#{ammo_pattern} passes through"))
     # The twang may follow other game text: a powershot that reveals a hidden creature arrives as
     # 'You point at <creature>, ruining its hiding place.With a loud twang, you let fly your stone!'.
     Flags.add('ct-powershot-ammo', CTGameLine.matcher("With a loud twang, you let fly your #{ammo_pattern}!"))
