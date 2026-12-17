@@ -43,9 +43,9 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
   end
 
   # Gear as EquipmentManager#items gives it. The shield is marked skip_repair.
-  let(:mortar) { OpenStruct.new(name: 'mortar', short_name: 'stone.mortar', leather: false, skip_repair: false) }
-  let(:hauberk) { OpenStruct.new(name: 'hauberk', short_name: 'mail.hauberk', leather: false, skip_repair: false) }
-  let(:shield) { OpenStruct.new(name: 'shield', short_name: 'target.shield', leather: false, skip_repair: true) }
+  let(:mortar) { OpenStruct.new(name: 'mortar', short_name: 'stone.mortar', short_regex: /\bstone.*\bmortar/i, leather: false, skip_repair: false) }
+  let(:hauberk) { OpenStruct.new(name: 'hauberk', short_name: 'mail.hauberk', short_regex: /\bmail.*\bhauberk/i, leather: false, skip_repair: false) }
+  let(:shield) { OpenStruct.new(name: 'shield', short_name: 'target.shield', short_regex: /\btarget.*\bshield/i, leather: false, skip_repair: true) }
   let(:gear) { [mortar, hauberk, shield] }
 
   # <Character>-setup.yaml: a three-hour repair_timer, 20,000 copper to take
@@ -66,6 +66,8 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
   # Game replies per command, in order; a command with none left gets no
   # reply (DRC.bput's '' after its timeout).
   let(:game) { {} }
+  # What each ticket handed in brings back, in order; then the stone mortar.
+  let(:returned_items) { [] }
 
   let(:catrox_quote) do
     %(Catrox looks over the hauberk and says, "That will cost 243909 Kronars to repair.  ) +
@@ -170,7 +172,7 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
   def answer(command, patterns)
     line = Array(game[command]).shift.to_s
     $right_hand = 'Catrox ticket' if command.start_with?('get my') && line.start_with?('You get')
-    $right_hand = 'stone mortar' if command.start_with?('give my ticket') && line.include?('takes your ticket')
+    $right_hand = returned_items.shift || 'stone mortar' if command.start_with?('give my ticket') && line.include?('takes your ticket')
     hit = patterns.flatten.lazy.map { |pattern| line.match(pattern.is_a?(Regexp) ? pattern : /#{pattern}/i) }.find(&:itself)
     hit ? hit[0] : ''
   end
@@ -522,6 +524,79 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
       expect { run_script }.to raise_error(SystemExit)
       expect(steps.grep(/deposit/)).to be_empty
       expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+  end
+
+  # Every Catrox ticket is collected, and one can be for a tool a `;repair
+  # forging drop_off` or taskmaster (task_repair_by: town) left. Its name in
+  # hand ('steel tongs', 'bellows') runs on past the default forging_tools
+  # entries ('tong', 'bellow'), as the game's parser allows, and it goes where
+  # the crafting scripts look for it, not to the STOW container (issue #8309).
+  describe 'tickets for forging tools an earlier drop_off left' do
+    let(:gear) { [shield] }
+    let(:returned_items) { ['steel tongs', 'bellows'] }
+
+    before do
+      setup.merge!(crafting_container: 'duffel bag', forging_tools: ['bellow', 'diagonal-peen hammer', 'shovel', 'tong'])
+      game['get my Catrox ticket'] = ['You get a Catrox ticket from inside your pack.', 'You get a Catrox ticket from inside your pack.', no_ticket]
+      game['give my ticket to Catrox'] = ['takes your ticket', 'takes your ticket']
+      allow(DRCI).to receive(:put_away_item?) do |item, container|
+        step("put #{item} in #{container}")
+        $right_hand = nil
+        true
+      end
+      allow(DRCC).to receive(:stow_crafting_item) do |item, _bag, belt|
+        step("tie #{item} to #{belt['name']}")
+        $right_hand = nil
+        true
+      end
+    end
+
+    # The steps from the first ticket on: the run's opening empty hands is not the put-away.
+    def after_first_ticket
+      steps.drop_while { |text| text != 'get my Catrox ticket' }
+    end
+
+    let(:collected) do
+      [
+        'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'put tong in duffel bag',
+        'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'put bellow in duffel bag',
+        'get my Catrox ticket'
+      ]
+    end
+
+    it 'puts each in the crafting container by its forging_tools entry, with no belt set' do
+      expect { run_script('force') }.not_to raise_error
+
+      expect(after_first_ticket).to eq(collected + ['sort auto head'])
+    end
+
+    it 'ties each to the forging belt whose entry names it' do
+      setup[:forging_belt] = { 'name' => 'tool belt', 'items' => ['tong', 'bellow'] }
+
+      expect { run_script('force') }.not_to raise_error
+
+      expect(after_first_ticket).to eq(
+        [
+          'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'tie tong to tool belt',
+          'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'tie bellow to tool belt',
+          'get my Catrox ticket', 'sort auto head'
+        ]
+      )
+    end
+
+    # The stone mortar is gear, and alchemy_tools names a mortar too: gear wins.
+    it 'still leaves a returned gear item to the gear settings, though a tool setting names it too' do
+      gear << mortar
+      mortar.skip_repair = true
+      setup[:alchemy_tools] = ['mortar']
+      returned_items.replace(['stone mortar'])
+      game['give my ticket to Catrox'] = ['takes your ticket']
+      game['get my Catrox ticket'] = ['You get a Catrox ticket from inside your pack.', no_ticket]
+
+      expect { run_script('force') }.not_to raise_error
+
+      expect(after_first_ticket).to eq(['get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'empty hands', 'get my Catrox ticket', 'sort auto head'])
     end
   end
 end

@@ -19,6 +19,9 @@ RSpec.describe CrossingRepair do
 
   before do
     repair.instance_variable_set(:@equipment_manager, equipment_manager)
+    # No belts or toolsets set, as #initialize builds them from such settings.
+    repair.instance_variable_set(:@toolbelts_list, [])
+    repair.instance_variable_set(:@toolset_list, [])
     allow(DRC).to receive(:bput) { |command, *_matches| responses.fetch(command, '') }
     allow(DRC).to receive(:message)
     allow(DRCT).to receive(:walk_to).and_return(true)
