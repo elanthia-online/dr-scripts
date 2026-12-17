@@ -6275,12 +6275,33 @@ class AttackProcess
     when 'What were you'
       # Workaround for a game bug when you lob an unblessed weapon at a noncorporeal mob
       # The weapon lands on the ground, not in the 'at feet' slot, and 'my' will not work
-      DRC.bput("get #{game_state.weapon_name}", 'You pick up', 'You get', 'spins back towards you, returning safely to your outstretched hand')
+      DRC.bput("get #{ground_pickup_target(game_state.weapon_name)}", 'You pick up', 'You get', 'spins back towards you, returning safely to your outstretched hand')
     when *bonded_invoke_success
       DRC.bput('swap', 'You move', 'You have nothing') if game_state.offhand?
     end
 
     game_state.action_taken
+  end
+
+  # How a pick-up from the ground names the weapon: by the id of the first object on the
+  # ground whose name holds +name+'s words in order, from a word start to the end of the
+  # name (as stow_lootables finds loot), so "throwing club" finds a "steel throwing club";
+  # by +name+ itself when no such object is there. The ground is GameObj.loot, the linked
+  # objects of the room's object list, read when called, so call it right before the
+  # send. An item lying at your feet is not in the room's object list, and a room listing
+  # cut short ("and some other stuff") links only the objects before the cut; in both
+  # cases the name is used, as before.
+  #
+  # @api private
+  # @param name [String, nil] the weapon as the settings name it (GameState#weapon_name)
+  # @return [String, nil] "#<id>" for an object on the ground, else +name+ unchanged
+  def ground_pickup_target(name)
+    words = name.to_s.split
+    return name if words.empty?
+
+    pattern = /\b#{words.map { |word| Regexp.escape(word) }.join('.*')}$/
+    item = Array(GameObj.loot).find { |obj| pattern.match?(obj.name.to_s) }
+    item ? "##{item.id}" : name
   end
 
   # Gathers a thrown 'blades' weapon before the retrieve: sends 'stow blade', which picks
@@ -6485,7 +6506,7 @@ class AttackProcess
         when 'What were you'
           # Workaround for a game bug when you lob an unblessed weapon at a noncorporeal mob
           # The weapon lands on the ground, not in the 'at feet' slot, and 'my' will not work
-          DRC.bput("get #{weapon_name}", 'You pick up', 'You get', 'What were')
+          DRC.bput("get #{ground_pickup_target(weapon_name)}", 'You pick up', 'You get', 'What were')
         end
       end
 
