@@ -36,6 +36,13 @@ class DRYamlValidator
   # adding a key; a missing key only means an error where a warning would do.
   SINGLE_ENTRY_LIST_SETTINGS = %w[backstab hunting_buddies priority_weapons].freeze
 
+  # Text that is regular-expression syntax and never part of an item's name:
+  # a group "(?", an alternation "|", a backslash class such as "\w" or "\b",
+  # ".*" or ".+", and anchors "^" and "$". A loot_additions string holding one
+  # was meant as a pattern, but the loot scripts look for a string entry as
+  # plain text, so it matches no item.
+  REGEXP_SYNTAX = /\(\?|\||\\[A-Za-z]|\.[*+]|[\^$]/
+
   # Shapes of the list/hash settings the checks read that have no entry in
   # base-empty.yaml's empty_values. These default to nil, and scripts test for
   # nil, so they can't be given an empty default there.
@@ -1004,8 +1011,25 @@ class DRYamlValidator
     unless settings.sell_loot_metals_and_stones_container
       error('You do not have a container set for selling metals and stones. Specify sell_loot_metals_and_stones_container: setting.')
     end
-    unless ['nugget', 'bar'].any? { |item| settings.loot_additions.include?(item) }
+    # A Regexp entry (!ruby/regexp) counts when it matches the noun itself.
+    unless ['nugget', 'bar'].any? { |item| settings.loot_additions.any? { |entry| entry.is_a?(Regexp) ? entry.match?(item) : entry == item } }
       warn('sell_loot_metals_and_stones setting is true. You may want to add "nugget" and "bar" to your loot_additions: setting.')
+    end
+  end
+
+  # Warns about each loot_additions string written as a regular expression
+  # (see REGEXP_SYNTAX), such as '(?:senci|tyrium) \w+'. The loot scripts look
+  # for a string entry in item names as plain text, so such an entry matches
+  # nothing and no item is looted for it. Written with the !ruby/regexp tag,
+  # the entry is a Regexp and matches as a pattern. Regexp entries are not
+  # checked (Regexp#=== is false for anything but a String or Symbol).
+  #
+  # @param settings [OpenStruct] the character's composed settings
+  # @return [void]
+  def assert_that_loot_additions_strings_are_not_regexps(settings)
+    Array(settings.loot_additions).grep(REGEXP_SYNTAX).each do |entry|
+      warn("loot_additions entry '#{entry}' is written as a regular expression, but a text entry is matched as plain text, " \
+           "so it matches no item. To match it as a pattern, write it as: - !ruby/regexp '/#{entry}/i'")
     end
   end
 
