@@ -1,14 +1,18 @@
 require 'spec_helper'
 
-# touch.lic is an empath healing window. The GTK window and the game loop need
-# the live runtime, so these specs cover the three pure pieces they are built
-# on: the TOUCH / PERCEIVE HEALTH parser, the per-patient wound model, and the
-# command builder that turns a click into TAKE / LINK / spell actions.
+# touch.lic is an empath healing window. The game loop and the windows need
+# the live runtime, so these specs cover the pure pieces they are built on --
+# the TOUCH / PERCEIVE HEALTH parser, the per-patient wound model, the command
+# builder that turns a click into TAKE / LINK / spell actions, and the figure
+# layout both windows draw -- plus which window a Lich gets, and the WebUI
+# window's page and callbacks against stand-ins for Lich's WebUI (dr-scripts
+# CI has no lich-5 WebUI code).
 describe 'touch.lic' do
   before(:all) do
     load_lic_class('touch.lic', 'TouchParser')
     load_lic_class('touch.lic', 'TouchPatient')
     load_lic_class('touch.lic', 'TouchCommands')
+    load_lic_module('touch.lic', 'TouchFigure')
   end
 
   let(:link_line) { 'You sense a successful empathic link has been forged between you and Navesi.' }
@@ -748,6 +752,535 @@ describe 'touch.lic' do
 
       expect(touch.instance_variable_get(:@pending).map { |step| step[:action] }).to eq([[:command, 'take Pazzlen chest']])
       expect(touch.instance_variable_get(:@immediate).map { |step| step[:action] }).to eq([[:command, 'touch Pazzlen']])
+    end
+  end
+
+  describe 'TouchFigure' do
+    let(:snapshot) do
+      patient = TouchPatient.new('Navesi')
+      patient.apply([:wound, 'Navesi', :fresh_external, :chest, 9])
+      patient.apply([:poison, 'Navesi', 2])
+      patient.snapshot
+    end
+    let(:options) { { include_internal: true, include_scars: true, click_amount: 'all' } }
+
+    it "lays a 165-wide tab out on Genie Crutch's own grid" do
+      layout = TouchFigure.layout(165.0)
+
+      expect(layout[:vitality]).to eq([5, 5, 135.0, 17])
+      expect(layout[:close]).to eq([144.0, 5, 17, 17])
+      expect(layout[:figures][:fresh_external]).to eq([9.75, 25, 'Fresh External'])
+      expect(layout[:figures][:scar_internal]).to eq([92.25, 175, 'Scar Internal'])
+    end
+
+    it 'spreads the figures out and widens the vitality bar on a wider tab' do
+      layout = TouchFigure.layout(330.0)
+
+      expect(layout[:vitality][2]).to eq(300.0)
+      expect(layout[:figures][:scar_external].first).to eq(216.0)
+    end
+
+    it 'says what a wound is and exactly what clicking it sends' do
+      text = TouchFigure.tooltip('Navesi', [:part, :fresh_external, :chest], snapshot, options)
+
+      expect(text).to eq("Fresh External chest: severe (9/13)\nClick: take Navesi chest\nRight-click: take part, half or most")
+    end
+
+    it 'names the Self cast and offers no right-click on the Self tab' do
+      text = TouchFigure.tooltip('Self', [:part, :scar_internal, :neck], { wounds: { scar_internal: { neck: 3 } } }, options)
+
+      expect(text).to eq("Scar Internal neck: minor (3/13)\nClick: cast Heal Scars at neck internal")
+    end
+
+    it 'says an unhurt part has no wound' do
+      expect(TouchFigure.tooltip('Navesi', [:part, :scar_external, :tail], snapshot, options)).to eq('Scar External tail: no wound')
+    end
+
+    it 'shows the poison count on P' do
+      expect(TouchFigure.tooltip('Navesi', [:poison], snapshot, options)).to eq("Poisoned (2)\nClick: take Navesi poison")
+    end
+
+    it 'colors vitality green when full and red when nearly gone' do
+      expect(TouchFigure.vitality_level(100)).to eq(1)
+      expect(TouchFigure.vitality_level(95)).to eq(2)
+      expect(TouchFigure.vitality_level(5)).to eq(11)
+      expect(TouchFigure.vitality_level(0)).to eq(11)
+    end
+
+    it "draws an unhurt eye in the head's color, and lights it with the head" do
+      levels = { head: 6 }
+
+      expect(TouchFigure.part_level(levels, :left_eye)).to eq(6)
+      expect(TouchFigure.targets_part?([:part, :fresh_external, :head], levels, :fresh_external, :left_eye)).to be true
+      expect(TouchFigure.targets_part?([:part, :fresh_external, :head], { head: 6, left_eye: 2 }, :fresh_external, :left_eye)).to be false
+    end
+  end
+
+  # The GTK window draws from TouchFigure too; its own methods are unchanged.
+  describe 'TouchWindow (GTK) reading TouchFigure' do
+    before(:all) { load_lic_class('touch.lic', 'TouchWindow') }
+
+    let(:window) do
+      instance = TouchWindow.allocate
+      patient = TouchPatient.new('Navesi')
+      patient.apply([:wound, 'Navesi', :fresh_internal, :left_leg, 7])
+      instance.instance_variable_set(:@views, { 'Navesi' => { snapshot: patient.snapshot, hover: nil, pressed: nil } })
+      instance.instance_variable_set(:@options, { include_internal: true, include_scars: true, click_amount: 'all' })
+      instance
+    end
+
+    it 'keeps its colors as Cairo channels' do
+      expect(TouchWindow::LEVEL_COLORS[11]).to eq([1.0, 0.0, 0.0])
+      expect(TouchWindow::HOVER_COLOR).to eq([127 / 255.0, 1.0, 212 / 255.0])
+    end
+
+    it "scales a widget's allocation onto the grid" do
+      layout = window.send(:tab_layout, double('area', allocated_width: 330, allocated_height: 652))
+
+      expect(layout[:scale]).to eq(2.0)
+      expect(layout[:vitality]).to eq([5, 5, 135.0, 17])
+    end
+
+    it 'finds the wound under the pointer and its tooltip' do
+      layout = window.send(:tab_layout, double('area', allocated_width: 165, allocated_height: 326))
+      left_leg = window.send(:hit_test, 'Navesi', layout, 9.75 + 38, 175 + 110)
+
+      expect(left_leg).to eq([:part, :fresh_internal, :left_leg])
+      expect(window.send(:tooltip_for, 'Navesi', left_leg)).to start_with('Fresh Internal left leg: damaging (7/13)')
+    end
+  end
+
+  # Which window a Lich gets: WebUI when it has one, else GTK, else none.
+  describe 'TouchView.kind' do
+    before(:all) { load_lic_module('touch.lic', 'TouchView') }
+
+    def webui_lich(version: '2.54.0', presentation: true)
+      api = Module.new { def self.webui_contract_version; end }
+      allow(api).to receive(:webui_contract_version).and_return(version)
+      webui = Module.new { def self.presentation_enabled?; end }
+      allow(webui).to receive(:presentation_enabled?).and_return(presentation)
+      stub_const('Harness::Lich::API', api)
+      stub_const('Harness::Lich::WebUI', webui)
+    end
+
+    before { hide_const('Gtk') }
+
+    it 'picks the WebUI window on a Lich with WebUI, even where Gtk is defined (there, a layer over WebUI)' do
+      webui_lich
+      stub_const('Gtk', Module.new)
+
+      expect(TouchView.kind).to eq(:webui)
+    end
+
+    it 'picks GTK on 5.26.0, whose Lich::API has no webui_contract_version' do
+      stub_const('Harness::Lich::API', Module.new)
+      stub_const('Gtk', Module.new)
+
+      expect(TouchView.kind).to eq(:gtk)
+    end
+
+    it 'picks GTK when the WebUI contract is a major version this script was not written for' do
+      webui_lich(version: '3.0.0')
+      stub_const('Gtk', Module.new)
+
+      expect(TouchView.kind).to eq(:gtk)
+    end
+
+    it 'has no window when WebUI presentation is off and there is no Gtk (--no-gui)' do
+      webui_lich(presentation: false)
+
+      expect(TouchView.kind).to be_nil
+    end
+
+    it 'has no window on an older Lich started with --no-gui' do
+      expect(TouchView.kind).to be_nil
+    end
+  end
+
+  describe 'Touch with no window to show' do
+    before(:all) do
+      load_lic_module('touch.lic', 'TouchView')
+      load_lic_class('touch.lic', 'Touch')
+    end
+
+    it 'says why and stops before touching the game' do
+      allow(TouchView).to receive(:kind).and_return(nil)
+      allow(Lich::Messaging).to receive(:msg)
+
+      expect { Touch.new(nil) }.to raise_error(SystemExit)
+      expect(Lich::Messaging).to have_received(:msg)
+        .with('bold', 'touch: this Lich can show no windows (no WebUI or GTK, as when started with --no-gui), so the window cannot open.')
+    end
+  end
+
+  describe 'TouchGtkView' do
+    before(:all) { load_lic_class('touch.lic', 'TouchGtkView') }
+
+    it 'hands every call to the GTK thread, as the script always did' do
+      gtk = Module.new { def self.queue; end }
+      queued = []
+      allow(gtk).to receive(:queue) { |&block| queued << block }
+      stub_const('Gtk', gtk)
+      window = double('TouchWindow', show_patient: nil, show_activity: nil, destroy: nil)
+      view = TouchGtkView.new(window)
+
+      view.show_patient('Navesi', { vitality: 90 })
+      view.show_activity('Ready', nil, :done)
+      view.close
+
+      expect(window).not_to have_received(:show_patient)
+      queued.each(&:call)
+      expect(window).to have_received(:show_patient).with('Navesi', { vitality: 90 })
+      expect(window).to have_received(:show_activity).with('Ready', nil, :done)
+      expect(window).to have_received(:destroy)
+    end
+  end
+
+  # The WebUI window against stand-ins for Lich's WebUI: the page it registers,
+  # the tree its render block builds, and what its callbacks queue.
+  describe 'TouchWebWindow' do
+    before(:all) do
+      load_lic_class('touch.lic', 'TouchWebWindow')
+      load_lic_class('touch.lic', 'Touch')
+    end
+
+    # Records a render the way Lich's TreeBuilder runs one: each component's
+    # block runs with the builder as self, so the render must not call its
+    # own methods unqualified inside a block.
+    let(:builder_class) do
+      Class.new do
+        attr_reader :root, :facilities
+
+        def initialize
+          @root = { type: :page, children: [] }
+          @stack = [@root]
+          @facilities = {}
+        end
+
+        def presentation(value)
+          @facilities[:presentation] = value
+        end
+
+        def method_missing(type, key: nil, slot: nil, on: {}, **props, &block)
+          node = { type: type, key: key, slot: slot, props: props, on: on, children: [] }
+          @stack.last[:children] << node
+          if block
+            @stack << node
+            instance_exec(node, &block)
+            @stack.pop
+          end
+          node
+        end
+
+        def respond_to_missing?(*)
+          true
+        end
+      end
+    end
+
+    let(:event_class) { Struct.new(:payload) }
+    let(:intents) { Thread::Queue.new }
+    let(:page) { double('page', refresh_definition: nil) }
+    let(:scheduler) { double('scheduler', schedule: nil) }
+    let(:owner) { Object.new }
+    let(:api) do
+      Module.new do
+        def self.webui_page(**); end
+        def self.webui_refresh(_page); end
+        def self.webui_start; end
+        def self.webui_open(page:); end
+      end
+    end
+    let(:webui) do
+      Module.new do
+        def self.close(_page); end
+        def self.callback_scheduler(owner:); end
+      end
+    end
+    let(:state) { { 'options' => Touch::DEFAULT_OPTIONS.dup, 'width' => 260, 'height' => 440, 'x' => 10, 'y' => 20 } }
+    let(:window) { TouchWebWindow.new(owner, intents, state) }
+
+    before do
+      stub_const('Harness::Lich::API', api)
+      stub_const('Harness::Lich::WebUI', webui)
+      stub_const('Harness::Lich::WebUI::Error', Class.new(StandardError))
+      allow(api).to receive(:webui_page) do |**args, &render|
+        @page_args = args
+        @render_block = render
+        page
+      end
+      allow(api).to receive(:webui_refresh)
+      allow(api).to receive(:webui_start)
+      allow(api).to receive(:webui_open).and_return(true)
+      allow(webui).to receive(:close)
+      allow(webui).to receive(:callback_scheduler).and_return(scheduler)
+    end
+
+    def render
+      builder = builder_class.new
+      @render_block.call(builder)
+      builder
+    end
+
+    def find(node, key)
+      return node if node[:key] == key
+
+      node[:children].each do |child|
+        found = find(child, key)
+        return found if found
+      end
+      nil
+    end
+
+    def find_type(node, type)
+      return node if node[:type] == type
+
+      node[:children].each do |child|
+        found = find_type(child, type)
+        return found if found
+      end
+      nil
+    end
+
+    def fire(node, event, payload = {})
+      node[:on].fetch(event).call(event_class.new(payload))
+    end
+
+    def drain
+      items = []
+      items << intents.pop until intents.empty?
+      items
+    end
+
+    def patient(name, *wounds)
+      record = TouchPatient.new(name)
+      wounds.each { |type, part, level| record.apply([:wound, name, type, part, level]) }
+      record.snapshot
+    end
+
+    it 'registers its page for the script, at the saved spot, raised to the size its toolbar needs' do
+      window
+
+      expect(@page_args).to include(owner: owner, id: 'touch', title: 'Touch')
+      expect(@page_args[:props]).to include(bare: true, size: [400, 440], position: [10, 20], min_width: 400)
+      expect(@page_args[:on].keys).to contain_exactly(:close, :configure)
+    end
+
+    it 'renders, starts the WebUI host and opens the window, in that order' do
+      window.open
+
+      expect(api).to have_received(:webui_refresh).with(page).ordered
+      expect(api).to have_received(:webui_start).ordered
+      expect(api).to have_received(:webui_open).with(page: page).ordered
+    end
+
+    it 'says how to add a patient while there are no tabs' do
+      window
+      tree = render.root
+
+      expect(find(tree, 'hint-title')[:props][:content]).to eq('No patients yet')
+      expect(find_type(tree, :tabs)).to be_nil
+      expect(find(tree, 'activity')[:props][:content]).to eq('Ready')
+    end
+
+    it "draws the shown patient's figures, with a region per target carrying its tooltip" do
+      window.show_patient('Navesi', patient('Navesi', [:fresh_external, :chest, 9]))
+      tree = render.root
+      figure = find(tree, 'figure-Navesi')
+      regions = figure[:props][:layers].select { |layer| layer[:kind] == 'region' }
+
+      expect(find_type(tree, :tabs)[:props][:names]).to eq(['Navesi'])
+      expect(figure[:props]).to include(context_menu: 'wound-menu', surface_events: true)
+      expect(regions.size).to eq(60) # 14 parts (no tail) on each of four figures, plus four boxes
+      expect(regions.find { |region| region[:key] == 'w.fresh_external.chest' }[:label]).to start_with('Fresh External chest: severe (9/13)')
+      expect(page).to have_received(:refresh_definition).with(hash_including(title: 'Touch - Navesi'))
+    end
+
+    it 'gives the Self tab no right-click menu, and draws only the shown tab' do
+      window.show_patient('Navesi', patient('Navesi'))
+      window.show_patient('Self', patient('Self'))
+      tree = render.root
+
+      expect(find_type(tree, :tabs)[:props]).to include(names: %w[Navesi Self], selected: 1)
+      expect(find(tree, 'figure-Self')[:props]).not_to have_key(:context_menu)
+      expect(find(tree, 'idle-Navesi')[:props][:content]).to eq('')
+    end
+
+    it 'queues a left-click on a wound for the script, with the Take options' do
+      window.show_patient('Navesi', patient('Navesi', [:fresh_external, :chest, 9]))
+      fire(find(render.root, 'figure-Navesi'), :region_activate, region: 'w.fresh_external.chest')
+
+      expect(drain).to eq([[:take_wound, 'Navesi', :fresh_external, :chest, 'auto', Touch::DEFAULT_OPTIONS.transform_keys(&:to_sym)]])
+    end
+
+    it 'treats a left-click with a modifier held as a plain left-click, as GTK did' do
+      window.show_patient('Navesi', patient('Navesi'))
+      fire(find(render.root, 'figure-Navesi'), :surface_activate,
+           x: 1, y: 1, button: 'primary', modifiers: ['meta'], region: 'b.vitality')
+
+      expect(drain.map { |intent| intent.first(3) }).to eq([[:take_condition, 'Navesi', 'vitality']])
+    end
+
+    it 'remembers the right-clicked wound, and its menu takes part of that wound' do
+      window.show_patient('Navesi', patient('Navesi', [:scar_internal, :neck, 4]))
+      fire(find(render.root, 'figure-Navesi'), :surface_activate,
+           x: 1, y: 1, button: 'secondary', modifiers: [], region: 'w.scar_internal.neck')
+      tree = render.root
+
+      expect(find(tree, 'wound-heading')[:props][:label]).to eq('Scar Internal neck')
+      expect(find(tree, 'wound-most')[:props][:disabled]).to be false
+      fire(find(tree, 'wound-most'), :activate)
+      expect(drain.map { |intent| intent.first(5) }).to eq([[:take_wound, 'Navesi', :scar_internal, :neck, 'most']])
+    end
+
+    it 'disables the wound menu after a right-click off a wound' do
+      window.show_patient('Navesi', patient('Navesi'))
+      fire(find(render.root, 'figure-Navesi'), :surface_activate, x: 1, y: 1, button: 'secondary', modifiers: [])
+
+      expect(find(render.root, 'wound-part')[:props][:disabled]).to be true
+      expect(drain).to be_empty
+    end
+
+    it 'sends Break on a click and LINK ALL CANCEL on a right-click' do
+      window.show_patient('Navesi', patient('Navesi'))
+      breaker = find(render.root, 'break')
+
+      fire(breaker, :activate)
+      fire(breaker, :pointer_press, button: 3)
+      fire(breaker, :pointer_press, button: 1)
+
+      expect(drain).to eq([[:break, 'Navesi'], [:break_all]])
+    end
+
+    it 'keeps the Take options and the left-click amount, and closes the dropdown after each' do
+      window.show_patient('Navesi', patient('Navesi'))
+      tree = render.root
+      take = tree[:children].first[:children].first[:children].find { |node| node[:props][:label] == 'Take' }
+
+      fire(find(tree, 'opt-half_on_major'), :change, value: true)
+      fire(find(render.root, 'amount-most'), :change, value: true)
+      fire(find(render.root, 'take-minor'), :activate)
+
+      expect(window.state['options']).to include('half_on_major' => true, 'click_amount' => 'most')
+      expect(drain).to eq([[:take_minor, 'Navesi', Touch::DEFAULT_OPTIONS.transform_keys(&:to_sym).merge(half_on_major: true, click_amount: 'most')]])
+      expect(find(render.root, take[:key])).to be_nil
+    end
+
+    it 'opens the link menu where a patient tab was right-clicked, but not on Self' do
+      window.show_patient('Self', patient('Self'))
+      window.show_patient('Navesi', patient('Navesi'))
+      tabs = find_type(render.root, :tabs)
+
+      fire(tabs, :tab_pointer, tab: 'Self', x: 5, y: 6, button: 3, click_count: 1)
+      expect(render.root[:children].map { |node| node[:key] }).not_to include(a_string_starting_with('tab-menu-'))
+
+      fire(tabs, :tab_pointer, tab: 'Navesi', x: 5, y: 6, button: 3, click_count: 1)
+      menu = render.root[:children].find { |node| node[:key].to_s.start_with?('tab-menu-') }
+      expect(menu[:props]).to include(menu: :context, open: true, popup_position: [5, 6])
+      fire(menu[:children].find { |node| node[:props][:label] == 'Link Unity' }, :activate)
+      expect(drain).to eq([[:link, 'Navesi', 'unity']])
+    end
+
+    it 'closes a tab from its close box and tells the script' do
+      window.show_patient('Navesi', patient('Navesi'))
+      fire(find(render.root, 'figure-Navesi'), :region_activate, region: 'b.close')
+
+      expect(drain).to eq([[:closed, 'Navesi']])
+      expect(find_type(render.root, :tabs)).to be_nil
+    end
+
+    it 'shows a busy bar and Stop while a step runs, and Stop queues a stop' do
+      window.show_activity('Navesi: Take all 2/9', 'take Navesi chest', :running)
+      tree = render.root
+
+      expect(find(tree, 'busy')[:props][:hidden]).to be false
+      expect(find(tree, 'activity')[:props][:tooltip]).to eq("Navesi: Take all 2/9\nNow: take Navesi chest")
+      fire(find(tree, 'stop'), :activate)
+      expect(drain).to eq([[:stop]])
+    end
+
+    it 'keeps a key the contract accepts for a name with an apostrophe' do
+      expect(TouchWebWindow.key_for("O'Brien")).to eq('O_27Brien')
+    end
+
+    it 'quits the script when the window is closed, and the script then stops reading it' do
+      window
+      @page_args[:on][:close].call(event_class.new({ reason: 'user' }))
+
+      expect(drain).to eq([[:quit]])
+      window.refresh
+      expect(api).not_to have_received(:webui_refresh)
+    end
+
+    it 'saves the size and an on-screen position from the host' do
+      window
+      @page_args[:on][:configure].call(event_class.new({ width: 640, height: 700, position: [-32_000, -32_000] }))
+
+      expect(window.state).to include('width' => 640, 'height' => 700, 'x' => 10, 'y' => 20)
+    end
+
+    it 'closes its own page, leaving the shared WebUI host running' do
+      window.close
+
+      expect(webui).to have_received(:close).with(page)
+    end
+
+    it 'reports a failed update in the game window once, and goes on' do
+      allow(api).to receive(:webui_refresh).and_raise(Lich::WebUI::Error, 'too big')
+      allow(Lich::Messaging).to receive(:msg)
+
+      2.times { window.show_activity('x', nil, :done) }
+
+      expect(Lich::Messaging).to have_received(:msg).with('bold', 'touch: the window could not update (Error: too big)').once
+    end
+
+    # The script thread, as Touch runs it: what the window queued becomes game
+    # actions there, and closing the window ends the loop and closes the page.
+    describe 'driven by Touch' do
+      let(:touch) do
+        instance = Touch.allocate
+        instance.instance_variable_set(:@intents, intents)
+        instance.instance_variable_set(:@pending, [])
+        instance.instance_variable_set(:@immediate, [])
+        instance.instance_variable_set(:@patients, {})
+        instance.instance_variable_set(:@window, window)
+        instance
+      end
+
+      it 'turns a wound-menu choice into a TAKE on the script thread' do
+        window.show_patient('Navesi', patient('Navesi', [:fresh_external, :chest, 9]))
+        fire(find(render.root, 'figure-Navesi'), :surface_activate,
+             x: 1, y: 1, button: 'secondary', modifiers: [], region: 'w.fresh_external.chest')
+        fire(find(render.root, 'wound-half'), :activate)
+
+        expect(touch.send(:drain_intents)).to be true
+        expect(touch.instance_variable_get(:@pending).map { |step| step[:action] }).to eq([[:command, 'take Navesi chest half']])
+      end
+
+      it 'stops the loop on close, then saves the window state and closes the page' do
+        stub_const('Vars', {})
+        allow(DownstreamHook).to receive(:remove)
+        allow(UpstreamHook).to receive(:remove)
+        @page_args || window
+        @page_args[:on][:close].call(event_class.new({ reason: 'user' }))
+
+        expect(touch.send(:drain_intents)).to be false
+        touch.send(:shutdown)
+        expect(Vars['touch_window']).to include('options' => Touch::DEFAULT_OPTIONS)
+        expect(webui).to have_received(:close).with(page)
+      end
+
+      it 'opens the window as the script, and says so and stops when Lich cannot open it' do
+        allow(api).to receive(:webui_open).and_return(false)
+        allow(Lich::Messaging).to receive(:msg)
+        touch.instance_variable_set(:@window, nil)
+        touch.instance_variable_set(:@view_kind, :webui)
+        allow(touch).to receive(:load_state).and_return(state)
+
+        expect { touch.send(:open_window) }.to raise_error(SystemExit)
+        expect(@page_args[:owner]).to have_attributes(name: 'test-script')
+        expect(Lich::Messaging).to have_received(:msg).with('bold', 'touch: could not open the window: Lich could not open a WebUI window')
+      end
     end
   end
 end
