@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.15'.freeze
+  VERSION = '1.11.16'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -45,6 +45,14 @@ class Trade
   # How long track_caravan waits for the caravan to turn up in your room
   # before it stops the script.
   CARAVAN_FIND_WAIT = 120
+  # How long to wait for a lead to arrive or fail before giving up on it:
+  # LEAD_WAIT_FACTOR times its estimated length (caravan_trip_seconds), and
+  # never less than LEAD_MIN_WAIT. A lead the map can't estimate gets
+  # LEAD_UNKNOWN_WAIT. The longest outpost-to-outpost leads within a province
+  # are about 100 rooms, under 8 minutes at CARAVAN_SECONDS_PER_ROOM.
+  LEAD_WAIT_FACTOR = 3
+  LEAD_MIN_WAIT = 600
+  LEAD_UNKNOWN_WAIT = 1800
 
   # A contract reads "to be delivered within <span>.", where the span is one
   # or two "(about|a bit over) <n> <unit>" parts joined by "and", for example
@@ -449,11 +457,14 @@ class Trade
   end
 
   # Estimated length of a lead from here to +room_id+, or 0 when the caravan
-  # has no way there.
+  # has no way there. Inside take_caravan_to (a lead from run_iceroad) the
+  # caravan's edges are already forbidden; they stay that way, or the rest of
+  # that walk could be planned over them.
   def caravan_trip_seconds(room_id)
+    already_forbidden = Trade.transport_forbidden?
     forbid_certain_transport
     path = compute_path(room_id)
-    Trade.restore_certain_transport
+    Trade.restore_certain_transport unless already_forbidden
     return 0 unless path.first == current_room_id
 
     (path.length - 1) * CARAVAN_SECONDS_PER_ROOM
@@ -732,6 +743,11 @@ class Trade
 
       saved[[from, to]] = room.timeto.key?(to.to_s) ? room.timeto[to.to_s] : :absent
     end
+  end
+
+  # True between forbid_certain_transport and restore_certain_transport.
+  def self.transport_forbidden?
+    !@saved_transport.nil?
   end
 
   def self.restore_certain_transport
@@ -1033,38 +1049,89 @@ class Trade
       return false if town_name == 'LethFerry'
       take_caravan_to(outpost_from_name(town_name))
     end
-    return true if Room.current.id == lead_stop(town_name)
+    stop = lead_stop(town_name)
+    return true if Room.current.id == stop
 
     @caravan_being_led = true
     # Read before the order: the caravan's first move, which pulls you along,
     # often comes with the order's reply.
     origin = current_room_id
+    wait_seconds = lead_wait_seconds(caravan_trip_seconds(stop))
+    # A flag left set since the last lead (another trader's caravan arriving
+    # at the outpost matches lead-arrived too) would end this wait at once.
+    reset_lead_flags
     return false unless command_caravan?("lead to #{town_lead_name(town_name)}")
 
-    save_caravan_position(lead_stop(town_name))
+    save_caravan_position(stop)
     leave_caravan_on_lead(town_name, origin)
     be_inside_caravan
     pause 2
-    until Flags['lead-arrived'] || Flags['lead-failed'] # main wait loop while training happens
-      lead_training
-      pause 1.5
-    end
-
+    outcome = wait_for_lead(wait_seconds)
     training_cleanup
+    reset_lead_flags
 
-    if Flags['lead-failed']
-      Flags.reset('lead-failed')
-      Flags.reset('lead-arrived')
+    case outcome
+    when :arrived
+      finish_arrived_lead(town_name)
+    when :failed
       # Every caller goes on to another lead or walks the caravan, and both
       # need you beside it, not in its interior. A failed lead has stopped,
       # so stepping out is safe.
       be_outside_caravan
       false
     else
-      perform_outside_move(@outside_exits[town_name]) if @outside_exits[town_name]
-      Flags.reset('lead-arrived')
-      true
+      lead_timed_out?(town_name, stop, wait_seconds)
     end
+  end
+
+  # How long to wait for a lead estimated at +trip_seconds+ (0 when the map
+  # can't estimate it) before giving up on it.
+  def lead_wait_seconds(trip_seconds)
+    return LEAD_UNKNOWN_WAIT unless trip_seconds.positive?
+
+    [LEAD_MIN_WAIT, LEAD_WAIT_FACTOR * trip_seconds].max
+  end
+
+  def reset_lead_flags
+    Flags.reset('lead-arrived')
+    Flags.reset('lead-failed')
+  end
+
+  # Trains while the caravan leads you. Returns :arrived or :failed once the
+  # lead ends, or :timed_out if +seconds+ pass first. A guide giving up wins
+  # over an arrival seen at the same time.
+  def wait_for_lead(seconds)
+    give_up_at = monotonic_now + seconds
+    until Flags['lead-arrived'] || Flags['lead-failed']
+      return :timed_out if monotonic_now >= give_up_at
+
+      lead_training
+      pause 1.5
+    end
+    Flags['lead-failed'] ? :failed : :arrived
+  end
+
+  def finish_arrived_lead(town_name)
+    perform_outside_move(@outside_exits[town_name]) if @outside_exits[town_name]
+    true
+  end
+
+  # A lead to +town_name+ that neither arrived nor failed within +seconds+.
+  # Steps out of the interior first. If the caravan is at +stop+ after all
+  # (the arrival message was missed), carries on as if it had arrived.
+  # Otherwise tells the caravan to wait where it is and returns false, so the
+  # caller carries on as for a failed lead (most walk the caravan instead).
+  def lead_timed_out?(town_name, stop, seconds)
+    be_outside_caravan
+    return finish_arrived_lead(town_name) if current_room_id == stop
+
+    DRC.message("Your caravan's lead to #{town_name} hasn't arrived after #{(seconds / 60.0).ceil} minutes, so trade has stopped waiting for it and will carry on from here.")
+    command_caravan?('wait')
+    false
+  end
+
+  def monotonic_now
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)
   end
 
   # a rare lich crash occurs when leaving a moving caravan and trying to get the room_id. Leaving the room manually prevents it
