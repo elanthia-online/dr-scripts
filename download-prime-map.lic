@@ -63,195 +63,191 @@ connect = proc {
 }
 
 download_mapdb = proc {
-  unless defined?(Map.save_json)
-    echo 'error: Your version of Lich is too old to download the map database.'
-  else
-    failed = true
-    downloaded = false
-    if XMLData.game =~ /^GS/i
-      if XMLData.game =~ /^GSF$|^GSPlat$/i
-        game = XMLData.game.downcase
-      else
-        game = 'gsiv'
-      end
-    elsif XMLData.game =~ /^DR/i
-      # if XMLData.game =~ /^DRF$|^DRX$/i
-      #   game = XMLData.game.downcase
-      # else
-      game = 'dr'
-      # end
-    else
+  failed = true
+  downloaded = false
+  if XMLData.game =~ /^GS/i
+    if XMLData.game =~ /^GSF$|^GSPlat$/i
       game = XMLData.game.downcase
+    else
+      game = 'gsiv'
     end
-    request = { 'action' => 'download-mapdb', 'game' => game, 'supported compressions' => 'gzip', 'client' => client_version }
-    if (current_map = Dir.entries("#{$data_dir}#{XMLData.game}").find_all { |fn| fn =~ /^map\-[0-9]+\.(?:dat|xml|json)$/i }.sort[-1])
-      request['current-md5sum'] = Digest::MD5.file("#{$data_dir}#{XMLData.game}/#{current_map}").to_s
+  elsif XMLData.game =~ /^DR/i
+    # if XMLData.game =~ /^DRF$|^DRX$/i
+    #   game = XMLData.game.downcase
+    # else
+    game = 'dr'
+    # end
+  else
+    game = XMLData.game.downcase
+  end
+  request = { 'action' => 'download-mapdb', 'game' => game, 'supported compressions' => 'gzip', 'client' => client_version }
+  if (current_map = Dir.entries("#{$data_dir}#{XMLData.game}").find_all { |fn| fn =~ /^map\-[0-9]+\.(?:dat|xml|json)$/i }.sort[-1])
+    request['current-md5sum'] = Digest::MD5.file("#{$data_dir}#{XMLData.game}/#{current_map}").to_s
+  end
+  begin
+    ssl_socket, socket = connect.call
+    ssl_socket.puth(request)
+    response = ssl_socket.geth
+    if response['warning']
+      echo "warning: server says: #{response['warning']}"
     end
-    begin
-      ssl_socket, socket = connect.call
-      ssl_socket.puth(request)
-      response = ssl_socket.geth
-      if response['warning']
-        echo "warning: server says: #{response['warning']}"
-      end
-      if response['error']
-        if response['error'] == 'already up-to-date'
-          if response['timestamp'] and response['uploaded by']
-            echo "map database is up-to-date; last updated by #{response['uploaded by']} at #{Time.at(response['timestamp'].to_i)}"
-          else
-            echo 'map database is up-to-date'
-          end
-          failed = false
-        else
-          echo "error: server says: #{response['error']}"
-        end
-      elsif response['compression'] and response['compression'] != 'gzip'
-        echo "error: unsupported compression method: #{response['compression']}"
-      else
-        response['size'] = response['size'].to_i
-        newfilename = "#{$data_dir}#{XMLData.game}/map-#{response['timestamp']}.json"
-        tempfilename = "#{$temp_dir}#{rand(100000000)}.repo"
+    if response['error']
+      if response['error'] == 'already up-to-date'
         if response['timestamp'] and response['uploaded by']
-          echo "downloading map database... (uploaded by #{response['uploaded by']} at #{Time.at(response['timestamp'].to_i)})"
+          echo "map database is up-to-date; last updated by #{response['uploaded by']} at #{Time.at(response['timestamp'].to_i)}"
         else
-          echo 'downloading map database...'
+          echo 'map database is up-to-date'
         end
-        File.open(tempfilename, 'wb') { |f|
-          (response['size'] / 1_000_000).times { f.write(ssl_socket.read(1_000_000)) }
-          f.write(ssl_socket.read(response['size'] % 1_000_000)) unless (response['size'] % 1_000_000) == 0
-        }
-        if response['compression'] == 'gzip'
-          ungzipname = "#{$temp_dir}#{rand(100000000)}"
-          File.open(ungzipname, 'wb') { |f|
-            Zlib::GzipReader.open(tempfilename) { |f_gz|
-              while (data = f_gz.read(1_000_000))
-                f.write(data)
-              end
-            }
+        failed = false
+      else
+        echo "error: server says: #{response['error']}"
+      end
+    elsif response['compression'] and response['compression'] != 'gzip'
+      echo "error: unsupported compression method: #{response['compression']}"
+    else
+      response['size'] = response['size'].to_i
+      newfilename = "#{$data_dir}#{XMLData.game}/map-#{response['timestamp']}.json"
+      tempfilename = "#{$temp_dir}#{rand(100000000)}.repo"
+      if response['timestamp'] and response['uploaded by']
+        echo "downloading map database... (uploaded by #{response['uploaded by']} at #{Time.at(response['timestamp'].to_i)})"
+      else
+        echo 'downloading map database...'
+      end
+      File.open(tempfilename, 'wb') { |f|
+        (response['size'] / 1_000_000).times { f.write(ssl_socket.read(1_000_000)) }
+        f.write(ssl_socket.read(response['size'] % 1_000_000)) unless (response['size'] % 1_000_000) == 0
+      }
+      if response['compression'] == 'gzip'
+        ungzipname = "#{$temp_dir}#{rand(100000000)}"
+        File.open(ungzipname, 'wb') { |f|
+          Zlib::GzipReader.open(tempfilename) { |f_gz|
+            while (data = f_gz.read(1_000_000))
+              f.write(data)
+            end
           }
-          begin
-            File.rename(ungzipname, tempfilename)
-          rescue
-            if $!.to_s =~ /Invalid cross-device link/
-              File.open(ungzipname, 'rb') { |r| File.open(tempfilename, 'wb') { |w| w.write(r.read) } }
-              File.delete(ungzipname)
-            else
-              raise $!
-            end
+        }
+        begin
+          File.rename(ungzipname, tempfilename)
+        rescue
+          if $!.to_s =~ /Invalid cross-device link/
+            File.open(ungzipname, 'rb') { |r| File.open(tempfilename, 'wb') { |w| w.write(r.read) } }
+            File.delete(ungzipname)
+          else
+            raise $!
           end
-        end
-        md5sum_mismatch = (Digest::MD5.file(tempfilename).to_s != response['md5sum'])
-        if md5sum_mismatch and not cmd_force
-          echo "error: md5sum mismatch: file likely corrupted in transit"
-          File.delete(tempfilename)
-        else
-          if md5sum_mismatch
-            echo "warning: md5sum mismatch: file likely corrupted in transit"
-          end
-          begin
-            File.rename(tempfilename, newfilename)
-          rescue
-            if $!.to_s =~ /Invalid cross-device link/
-              File.open(tempfilename, 'rb') { |r| File.open(newfilename, 'wb') { |w| w.write(r.read) } }
-              File.delete(tempfilename)
-            else
-              raise $!
-            end
-          end
-          failed = false
-          downloaded = true
         end
       end
-    ensure
-      ssl_socket.close rescue nil
-      socket.close rescue nil
-    end
-    unless failed
-      if downloaded
-        old_maps = Dir.entries("#{$data_dir}#{XMLData.game}").find_all { |fn| (fn =~ /^map\-([0-9]+)\.(?:dat|xml|json)$/i) and ($1 != response['timestamp']) }[0...-3]
-        unless old_maps.empty?
-          echo "deleting old map databases..."
-          begin
-            old_maps.each { |fn| File.delete("#{$data_dir}#{XMLData.game}/#{fn}") }
-          rescue
-            echo "error: #{$!}"
+      md5sum_mismatch = (Digest::MD5.file(tempfilename).to_s != response['md5sum'])
+      if md5sum_mismatch and not cmd_force
+        echo "error: md5sum mismatch: file likely corrupted in transit"
+        File.delete(tempfilename)
+      else
+        if md5sum_mismatch
+          echo "warning: md5sum mismatch: file likely corrupted in transit"
+        end
+        begin
+          File.rename(tempfilename, newfilename)
+        rescue
+          if $!.to_s =~ /Invalid cross-device link/
+            File.open(tempfilename, 'rb') { |r| File.open(newfilename, 'wb') { |w| w.write(r.read) } }
+            File.delete(tempfilename)
+          else
+            raise $!
           end
         end
-        # rename map files with a higher timestamp than the just downloaded map, because the user probably wants to use the map they just downloaded
-        Dir.entries("#{$data_dir}#{XMLData.game}").each { |fn|
-          if (fn =~ /^map\-([0-9]+)\.(?:dat|xml|json)$/i) and ($1.to_i > response['timestamp'].to_i)
+        failed = false
+        downloaded = true
+      end
+    end
+  ensure
+    ssl_socket.close rescue nil
+    socket.close rescue nil
+  end
+  unless failed
+    if downloaded
+      old_maps = Dir.entries("#{$data_dir}#{XMLData.game}").find_all { |fn| (fn =~ /^map\-([0-9]+)\.(?:dat|xml|json)$/i) and ($1 != response['timestamp']) }[0...-3]
+      unless old_maps.empty?
+        echo "deleting old map databases..."
+        begin
+          old_maps.each { |fn| File.delete("#{$data_dir}#{XMLData.game}/#{fn}") }
+        rescue
+          echo "error: #{$!}"
+        end
+      end
+      # rename map files with a higher timestamp than the just downloaded map, because the user probably wants to use the map they just downloaded
+      Dir.entries("#{$data_dir}#{XMLData.game}").each { |fn|
+        if (fn =~ /^map\-([0-9]+)\.(?:dat|xml|json)$/i) and ($1.to_i > response['timestamp'].to_i)
+          begin
+            File.rename("#{$data_dir}#{XMLData.game}/#{fn}", "#{$data_dir}#{XMLData.game}/#{fn}.bak")
+          rescue
+            if $!.to_s =~ /Invalid cross-device link/
+              File.open("#{$data_dir}#{XMLData.game}/#{fn}", 'rb') { |r| File.open("#{$data_dir}#{XMLData.game}/#{fn}.bak", 'wb') { |w| w.write(r.read) } }
+              File.delete("#{$data_dir}#{XMLData.game}/#{fn}")
+            else
+              raise $!
+            end
+          end
+        end
+      }
+      echo 'loading map database...'
+      Map.reload
+    end
+    image_filenames = Array.new
+    Map.list.each { |room| image_filenames.push(room.image) if room.image and not image_filenames.include?(room.image) }
+    Dir.mkdir("#{$lich_dir}maps") unless File.exist?("#{$lich_dir}maps")
+    image_filenames.delete_if { |fn| File.exist?("#{$lich_dir}maps/#{fn}") }
+    unless image_filenames.empty?
+      echo 'downloading missing map images...'
+      begin
+        ssl_socket, socket = connect.call
+        ssl_socket.puth('action' => 'download-mapdb-images', 'files' => image_filenames.join('/'), 'client' => client_version)
+        loop {
+          response = ssl_socket.geth
+          if response['warning']
+            echo "warning: server says: #{response['warning']}"
+          end
+          if response['error']
+            echo "error: server says: #{response['error']}"
+            break
+          elsif response['success']
+            break
+          elsif not response['file'] or not response['size'] or not response['md5sum']
+            echo "error: unrecognized response from server: #{response.inspect}"
+            break
+          end
+          response['size'] = response['size'].to_i
+          tempfilename = "#{$temp_dir}#{rand(100000000)}.repo"
+          echo "downloading #{response['file']}..."
+          File.open(tempfilename, 'wb') { |f|
+            (response['size'] / 1_000_000).times { f.write(ssl_socket.read(1_000_000)) }
+            f.write(ssl_socket.read(response['size'] % 1_000_000)) unless (response['size'] % 1_000_000) == 0
+          }
+          md5sum_mismatch = (Digest::MD5.file(tempfilename).to_s != response['md5sum'])
+          if md5sum_mismatch and not cmd_force
+            echo "error: md5sum mismatch: file likely corrupted in transit"
+            File.delete(tempfilename)
+          else
+            if md5sum_mismatch
+              echo "warning: md5sum mismatch: file likely corrupted in transit"
+            end
             begin
-              File.rename("#{$data_dir}#{XMLData.game}/#{fn}", "#{$data_dir}#{XMLData.game}/#{fn}.bak")
+              File.rename(tempfilename, "#{$lich_dir}maps/#{response['file']}")
             rescue
               if $!.to_s =~ /Invalid cross-device link/
-                File.open("#{$data_dir}#{XMLData.game}/#{fn}", 'rb') { |r| File.open("#{$data_dir}#{XMLData.game}/#{fn}.bak", 'wb') { |w| w.write(r.read) } }
-                File.delete("#{$data_dir}#{XMLData.game}/#{fn}")
+                File.open(tempfilename, 'rb') { |r| File.open("#{$lich_dir}maps/#{response['file']}", 'wb') { |w| w.write(r.read) } }
+                File.delete(tempfilename)
               else
                 raise $!
               end
             end
           end
         }
-        echo 'loading map database...'
-        Map.reload
+      ensure
+        ssl_socket.close rescue nil
+        socket.close rescue nil
       end
-      image_filenames = Array.new
-      Map.list.each { |room| image_filenames.push(room.image) if room.image and not image_filenames.include?(room.image) }
-      Dir.mkdir("#{$lich_dir}maps") unless File.exist?("#{$lich_dir}maps")
-      image_filenames.delete_if { |fn| File.exist?("#{$lich_dir}maps/#{fn}") }
-      unless image_filenames.empty?
-        echo 'downloading missing map images...'
-        begin
-          ssl_socket, socket = connect.call
-          ssl_socket.puth('action' => 'download-mapdb-images', 'files' => image_filenames.join('/'), 'client' => client_version)
-          loop {
-            response = ssl_socket.geth
-            if response['warning']
-              echo "warning: server says: #{response['warning']}"
-            end
-            if response['error']
-              echo "error: server says: #{response['error']}"
-              break
-            elsif response['success']
-              break
-            elsif not response['file'] or not response['size'] or not response['md5sum']
-              echo "error: unrecognized response from server: #{response.inspect}"
-              break
-            end
-            response['size'] = response['size'].to_i
-            tempfilename = "#{$temp_dir}#{rand(100000000)}.repo"
-            echo "downloading #{response['file']}..."
-            File.open(tempfilename, 'wb') { |f|
-              (response['size'] / 1_000_000).times { f.write(ssl_socket.read(1_000_000)) }
-              f.write(ssl_socket.read(response['size'] % 1_000_000)) unless (response['size'] % 1_000_000) == 0
-            }
-            md5sum_mismatch = (Digest::MD5.file(tempfilename).to_s != response['md5sum'])
-            if md5sum_mismatch and not cmd_force
-              echo "error: md5sum mismatch: file likely corrupted in transit"
-              File.delete(tempfilename)
-            else
-              if md5sum_mismatch
-                echo "warning: md5sum mismatch: file likely corrupted in transit"
-              end
-              begin
-                File.rename(tempfilename, "#{$lich_dir}maps/#{response['file']}")
-              rescue
-                if $!.to_s =~ /Invalid cross-device link/
-                  File.open(tempfilename, 'rb') { |r| File.open("#{$lich_dir}maps/#{response['file']}", 'wb') { |w| w.write(r.read) } }
-                  File.delete(tempfilename)
-                else
-                  raise $!
-                end
-              end
-            end
-          }
-        ensure
-          ssl_socket.close rescue nil
-          socket.close rescue nil
-        end
-      end
-      echo 'done'
     end
+    echo 'done'
   end
 }
 

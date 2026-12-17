@@ -40,7 +40,7 @@
 
 class TaskMaster
   # Printed (bold) each time taskmaster starts, so a log shows which copy ran.
-  VERSION = '2026.12.17.1'
+  VERSION = '2026.12.17.2'
 
   # Stock base => [stock name, room to order it in]. restock tops up cloth,
   # leather, yarn and thread for marathon runs; thread is the cotton spool
@@ -6248,27 +6248,21 @@ class TaskMaster
   end
 
   # Flushes the worn trash can after bin_task_stock put +refs+ in it, and
-  # records the pieces as thrown away (DRCI.note_thrown_away, when DRCI has
-  # it), so nothing fetches them again by id. With a lich-5 whose DRCI
-  # confirms the flush (DRCI.flush_worn_trashcan), a trash can that doesn't
-  # flush is not left holding them: a worn bucket would throw every piece
+  # records the pieces as thrown away (DRCI.note_thrown_away), so nothing
+  # fetches them again by id. DRCI.flush_worn_trashcan confirms the flush,
+  # so a trash can that doesn't flush is not left holding them: a worn bucket would throw every piece
   # out onto the floor about five minutes later, wherever the character is
   # by then (Hollow Eve, 2026-11-10, when TAP did nothing for 90 minutes and
   # sew took a binned scrap of yarn back by its id). Each piece is taken
   # back out by its id and given to DRCI.dispose_trash, which tries the
   # trash can once more and then the room's trash or the floor, saying what
-  # it does. An older DRCI only gets the verb twice, as before.
+  # it does.
   #
   # @param refs [Array<String>] "#id" of each piece put in the trash can
   # @return [Boolean] false when the trash can did not flush
   def flush_binned_stock(refs)
-    refs.each { |ref| DRCI.note_thrown_away(ref) } if DRCI.respond_to?(:note_thrown_away)
+    refs.each { |ref| DRCI.note_thrown_away(ref) }
     return true unless @worn_trashcan_verb
-
-    unless DRCI.respond_to?(:flush_worn_trashcan)
-      2.times { DRC.bput("#{@worn_trashcan_verb} my #{@worn_trashcan}", /You drum/, /THUD/, /What were you/, /^You /) }
-      return true
-    end
 
     flush = DRCI.flush_worn_trashcan(@worn_trashcan, @worn_trashcan_verb)
     return true if %i[flushed unconfirmed].include?(flush)

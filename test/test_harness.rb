@@ -1633,6 +1633,16 @@ module Harness
       def fill_gem_pouch_with_container(*_args); end
       def open_container?(*_args); true; end
       def dispose_trash(*_args); end
+      def note_thrown_away(*_args); end
+
+      # lich-5's flush_worn_trashcan for a trash can that never confirms the
+      # flush: the verb twice, then :unconfirmed (v5.26.0 common-items.rb
+      # flush_worn_trashcan). A spec that needs another outcome stubs it.
+      def flush_worn_trashcan(worn_trashcan, verb)
+        2.times { DRC.bput("#{verb} my #{worn_trashcan}", /You drum/, /THUD/, /What were you/, /^You /) }
+        :unconfirmed
+      end
+
       def get_item_list(*_args); []; end
       def get_box_list_in_container(*_args); []; end
       def count_items_in_container(*_args); 0; end
@@ -1996,6 +2006,12 @@ module Harness
   end
 
   module Lich
+    # lich-5's SQLite helper (lib/common/sqlite_connection.rb); a plain
+    # connection here. A spec that needs Lich's busy handler stubs it.
+    def self.open_sqlite_db(path)
+      SQLite3::Database.new(path)
+    end
+
     module Messaging
       def self.msg(*_args); end
       def self.monsterbold(text); text; end

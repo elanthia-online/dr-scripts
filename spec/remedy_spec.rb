@@ -6250,12 +6250,6 @@ RSpec.describe 'Remedy order, tools and inventory' do
         expect(memo).to have_received(:forget).with('57039207').ordered
       end
 
-      it 'does nothing, and does not raise, on a lich-5 without the memo' do
-        hide_const('Harness::DRCC::CRAFTING_ITEM_IDS')
-        expect(defined?(Harness::DRCC::CRAFTING_ITEM_IDS)).to be_nil
-        expect(inventory.forget_id('57039206')).to be(false)
-      end
-
       # With no id remembered, DRCC's next get may send its own Inventory
       # refresh and wait up to 2 s (lich-5 common-crafting.rb:1046-1047):
       # longer than the refused `get #<id>` the forget saves.
@@ -7860,15 +7854,6 @@ RSpec.describe 'Remedy craft loop, liquids, herbs and finishing' do
           expect { gatherer.gather('nemoih', 'large mortar') }.not_to raise_error
           expect(game.sent).to eq(['count my nemoih', id_put, 'tilt my large mortar', 'tilt my large mortar', id_put])
           expect(memo).to have_received(:forget).once.with('57039206')
-        end
-
-        it 'gathers and puts the stack in as before on a lich-5 without the memo' do
-          hide_const('Harness::DRCC::CRAFTING_ITEM_IDS')
-          game.script('count my nemoih', log('25:33679'))
-          game.script(id_put, log('26:10749'), after: ->(_game) { commons.release('nemoih') })
-          expect { gatherer.gather('nemoih', 'large mortar') }.not_to raise_error
-          expect(game.sent).to eq(['count my nemoih', id_put])
-          expect(commons.location_of('large mortar')).to eq('right').or eq('left')
         end
       end
     end

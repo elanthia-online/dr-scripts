@@ -1304,8 +1304,8 @@ class Remedy
     #
     # Nothing is forgotten while a hand still shows the id (a put that took
     # part of the stack, or a hand tag not yet updated: the get by id then
-    # finds it, or misses and goes by name as before), on a lich-5 without
-    # the memo, or while the Inventory feed answers but holds no snapshot:
+    # finds it, or misses and goes by name as before), or while the
+    # Inventory feed answers but holds no snapshot:
     # with no id remembered, DRCC's next get may send its own feed refresh
     # and wait up to 2 s for it (crafting_feed_ids, :1039-1047), longer
     # than the refused get it would save. A forgotten id is also counted
@@ -1315,7 +1315,6 @@ class Remedy
     # @return [Boolean] whether the id was forgotten
     def forget_id(id)
       return false if hand_ids.include?(id.to_s)
-      return false unless defined?(DRCC::CRAFTING_ITEM_IDS)
       return false if feed_refresh_possible?
 
       DRCC::CRAFTING_ITEM_IDS.forget(id.to_s)
@@ -1598,16 +1597,11 @@ class Remedy
     # Whether DRCC's next get of an item it has no id for may send its own
     # Inventory refresh ({#forget_id}): the feed has answered
     # (Lich::Common::Inventory.feed_available?) but no snapshot is held
-    # (.current is nil), lich-5 common-crafting.rb:1046-1047. On a Lich
-    # whose Inventory has neither method there is no such refresh.
+    # (.current is nil), lich-5 common-crafting.rb:1046-1047.
     #
     # @return [Boolean]
     def feed_refresh_possible?
-      return false unless defined?(Lich::Common::Inventory)
-
       feed = Lich::Common::Inventory
-      return false unless feed.respond_to?(:feed_available?) && feed.respond_to?(:current)
-
       feed.feed_available? && feed.current.nil?
     end
 
