@@ -12171,6 +12171,736 @@ RSpec.describe SpellProcess do
 end
 
 # ===========================================================================
+# SpellProcess running the cast pipeline
+#
+# A spell passes through several ticks of SpellProcess#execute: one prepares
+# it (check_offensive, check_training or a buff check calls prepare_spell),
+# the ones after wait in check_current for the cambrinth to be charged and the
+# pattern to be ready (ready_to_cast?), and the last one casts it
+# (cast_spell). The tick that prepares it ends in check_current too, so it
+# already charges the first cambrinth charge, and with prep_time 0 it casts.
+# These examples drive a real SpellProcess, built by its own initialize,
+# through those ticks against a real GameState, and pin what goes to the game
+# on each one.
+# ===========================================================================
+RSpec.describe SpellProcess, 'running the cast pipeline' do
+  include GameLineFeed
+
+  # Game commands in the order they are sent: DRC.bput and fput commands, and
+  # the cast DRCA.cast? sends ('cast' when the spell has no cast command of
+  # its own, as lich-5 sends it). Cambrinth handling is logged by what it does.
+  let(:sent) { [] }
+
+  before(:each) do
+    ct_setup
+    DRStats.mana = 100
+    allow(DRC).to receive(:message)
+    allow(DRC).to receive(:bput) { |command, *_| sent << command and 'You let your concentration lapse' }
+    allow(DRCA).to receive(:prepare?).and_return('You feel fully prepared to cast your spell.')
+    allow(DRCA).to receive(:cast?) { |command, *_| sent << (command || 'cast') and true }
+    allow(DRCA).to receive(:find_cambrinth) { sent << 'find cambrinth' }
+    allow(DRCA).to receive(:charge?) { |_cambrinth, mana| sent << "charge #{mana}" and true }
+    allow(DRCA).to receive(:invoke) { |_cambrinth, _use, amount| sent << (amount ? "invoke #{amount}" : 'invoke') }
+    allow(DRCA).to receive(:stow_cambrinth) { sent << 'stow cambrinth' }
+    allow(DRCA).to receive(:harness_mana) { |mana| sent << "harness #{mana.join(' ')}" }
+    allow(DRCA).to receive(:check_to_harness).and_return(false)
+  end
+
+  # A SpellProcess built by its own initialize from these settings. Mana
+  # thresholds are 0 and the no-gain check is off unless an example sets them.
+  def spell_process(**settings)
+    defaults = { buff_spells: {}, offensive_spells: [], offensive_spell_cycle: [], waggle_sets: { 'regalia' => {} },
+                 gear_sets: { 'standard' => [] }, avtalia_array: [], offensive_spell_mana_threshold: 0,
+                 training_spell_mana_threshold: 0, buff_spell_mana_threshold: 0, combat_trainer_magic_gain_check: 0 }
+    process = SpellProcess.new(OpenStruct.new(defaults.merge(settings)), double('EquipmentManager'))
+    allow(process).to receive(:fput) { |command| sent << command }
+    allow(process).to receive(:pause)
+    process
+  end
+
+  # A GameState in the middle of a hunt: a moth in the room, offense allowed,
+  # no clean-up under way, nothing being cast, training Small Edged.
+  def hunting_game_state(npcs: ['moth'])
+    game_state = GameState.allocate
+    game_state.instance_variable_set(:@clean_up_step, nil)
+    game_state.instance_variable_set(:@action_count, 0)
+    game_state.instance_variable_set(:@current_weapon_skill, 'Small Edged')
+    game_state.casting = false
+    allow(game_state).to receive(:npcs).and_return(npcs)
+    allow(game_state).to receive(:is_offense_allowed?).and_return(true)
+    allow(game_state).to receive(:sort_by_rate_then_rank) { |skills| skills }
+    game_state
+  end
+
+  # Siphon Vitality as data/base-spells.yaml has it, prepared at 66 mana.
+  def siphon_vitality(**extra)
+    { 'name' => 'Siphon Vitality', 'abbrev' => 'SV', 'skill' => 'Targeted Magic', 'mana' => 66, 'prep' => 'target' }
+      .merge(extra.transform_keys(&:to_s))
+  end
+
+  # Lethargy, a Debilitation spell.
+  def lethargy(**extra)
+    { 'name' => 'Lethargy', 'abbrev' => 'LETH', 'skill' => 'Debilitation', 'mana' => 10 }.merge(extra.transform_keys(&:to_s))
+  end
+
+  # Fire Shards, a Warrior Mage target spell, set up for Elemental Barrage.
+  def fire_shards(**extra)
+    { 'name' => 'Fire Shards', 'abbrev' => 'FS', 'skill' => 'Targeted Magic', 'mana' => 5, 'prep' => 'target', 'barrage' => true }
+      .merge(extra.transform_keys(&:to_s))
+  end
+
+  # The tick that prepares, then the pattern forms, then the tick that casts.
+  def prepare_then_cast(process, game_state)
+    process.execute(game_state)
+    Flags['ct-spellcast'] = true
+    process.execute(game_state)
+  end
+
+  describe '#execute during the clean-up and the osrel mana wait' do
+    it 'returns true without casting the prepared spell while the clean-up is stowing' do
+      process = spell_process
+      game_state = hunting_game_state
+      process.send(:prepare_spell, siphon_vitality, game_state)
+      Flags['ct-spellcast'] = true
+      game_state.instance_variable_set(:@clean_up_step, 'stow')
+
+      result = process.execute(game_state)
+
+      expect(result).to be(true)
+      expect(sent).to eq([])
+      expect(game_state.casting).to be(true)
+    end
+
+    it 'returns false without casting the prepared spell while the clean-up dismisses the pet' do
+      process = spell_process
+      game_state = hunting_game_state
+      process.send(:prepare_spell, siphon_vitality, game_state)
+      Flags['ct-spellcast'] = true
+      game_state.instance_variable_set(:@clean_up_step, 'dismiss_pet')
+
+      result = process.execute(game_state)
+
+      expect(result).to be(false)
+      expect(sent).to eq([])
+      expect(game_state.casting).to be(true)
+    end
+
+    it 'prepares nothing while Osrel Meraud waits for mana, and says so' do
+      DRStats.mana = 30
+      DRSpells._set_active_spells({ 'Osrel Meraud' => 80 })
+      process = spell_process(offensive_spells: [siphon_vitality], osrel_amount: 10, osrel_mana_threshold: 50)
+      game_state = hunting_game_state
+
+      result = process.execute(game_state)
+
+      expect(result).to be(false)
+      expect(DRCA).not_to have_received(:prepare?)
+      expect(DRC).to have_received(:message).with('Setting @osrel_need_mana to true until mana over 50. Current mana: 30')
+      expect(DRC).to have_received(:message).with('Skipping other spell processes until @osrel_need_mana is false')
+    end
+
+    it 'runs no buff check while a spell is prepared, so a held Ignite is released only after the cast' do
+      DRSpells._set_active_spells({ 'Ignite' => 10 })
+      process = spell_process(buff_spells: { 'Ignite' => { 'abbrev' => 'ignite', 'recast' => 2 } })
+      game_state = hunting_game_state
+      allow(game_state).to receive(:weapon_name).and_return('scimitar')
+      process.send(:prepare_spell, lethargy, game_state)
+
+      process.execute(game_state)
+      expect(sent).to eq([])
+
+      Flags['ct-spellcast'] = true
+      process.execute(game_state)
+      process.execute(game_state)
+      expect(sent).to eq(['cast', 'release ignite'])
+    end
+
+    it 'prepares and casts a spell with prep_time 0 in the same tick' do
+      process = spell_process(offensive_spells: [siphon_vitality(prep_time: 0)])
+      game_state = hunting_game_state
+
+      process.execute(game_state)
+
+      expect(DRCA).to have_received(:prepare?).with('SV', 66, nil, 'target', nil, nil, nil, nil)
+      expect(sent).to eq(['cast'])
+      expect(game_state.casting).to be(false)
+    end
+  end
+
+  describe '#execute after a creature died' do
+    it 're-arms the expire flag of offensive spells that are neither cyclic nor heavy' do
+      plain = lethargy(abbrev: 'LETH', expire: 'You feel lethargic')
+      cyclic = lethargy(abbrev: 'CYC', expire: 'The cyclic pattern fades', cyclic: true)
+      heavy = lethargy(abbrev: 'BTN', expire: 'The naga fades', heavy: true)
+      process = spell_process(offensive_spells: [plain, cyclic, heavy])
+      game_state = hunting_game_state
+      %w[ct-LETH ct-CYC ct-BTN].each { |flag| Flags.reset(flag) }
+      game_state.casting = true
+      game_state.cast_timer = Time.now
+      game_state.mob_died = true
+
+      process.execute(game_state)
+
+      expect(Flags['ct-LETH']).to be(true)
+      expect(Flags['ct-CYC']).to be(false)
+      expect(Flags['ct-BTN']).to be(false)
+    end
+  end
+
+  describe '#execute waiting for the pattern (ready_to_cast?)' do
+    it 'casts once prep_time seconds have passed since the prep, and not a second sooner' do
+      clock = Time.at(1_800_000_000)
+      allow(Time).to receive(:now) { clock }
+      process = spell_process(offensive_spells: [siphon_vitality(prep_time: 5)])
+      game_state = hunting_game_state
+      process.execute(game_state)
+      expect(sent).to eq([])
+
+      clock += 4
+      process.execute(game_state)
+      expect(sent).to eq([])
+
+      clock += 1
+      process.execute(game_state)
+      expect(sent).to eq(['cast'])
+    end
+
+    it 'waits for the pattern even when the previous spell left the pattern-formed flag set' do
+      process = spell_process(offensive_spells: [siphon_vitality])
+      game_state = hunting_game_state
+      Flags['ct-spellcast'] = true
+
+      process.execute(game_state)
+      process.execute(game_state)
+
+      expect(sent).to eq([])
+      expect(game_state.casting).to be(true)
+    end
+  end
+
+  describe '#execute charging, invoking and harnessing cambrinth' do
+    it 'charges one cambrinth charge per tick from the prep on, then invokes and casts on the tick after the last one' do
+      process = spell_process(offensive_spells: [siphon_vitality(cambrinth: [10, 5])])
+      game_state = hunting_game_state
+
+      process.execute(game_state)
+      expect(sent).to eq(['find cambrinth', 'charge 5', 'stow cambrinth'])
+
+      Flags['ct-spellcast'] = true
+      sent.clear
+      process.execute(game_state)
+      expect(sent).to eq(['find cambrinth', 'charge 10', 'stow cambrinth'])
+
+      sent.clear
+      process.execute(game_state)
+      expect(sent).to eq(['find cambrinth', 'invoke', 'stow cambrinth', 'cast'])
+    end
+
+    it 'invokes nothing for the next spell when that one uses no cambrinth' do
+      process = spell_process
+      game_state = hunting_game_state
+      process.send(:prepare_spell, siphon_vitality(cambrinth: [10]), game_state)
+      Flags['ct-spellcast'] = true
+      3.times { process.execute(game_state) }
+      sent.clear
+
+      process.send(:prepare_spell, lethargy, game_state)
+      Flags['ct-spellcast'] = true
+      process.execute(game_state)
+
+      expect(sent).to eq(['cast'])
+    end
+
+    it 'invokes the exact mana charged when cambrinth_invoke_exact_amount is set, and forgets the total' do
+      process = spell_process(offensive_spells: [siphon_vitality(cambrinth: [10, 5])], cambrinth_invoke_exact_amount: true)
+      game_state = hunting_game_state
+      process.execute(game_state)
+      Flags['ct-spellcast'] = true
+      process.execute(game_state)
+      sent.clear
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['find cambrinth', 'invoke 15', 'stow cambrinth', 'cast'])
+      expect(game_state.charges_total).to be_nil
+    end
+
+    it 'skips the exact invoke when nothing is left to invoke, and still casts' do
+      process = spell_process(offensive_spells: [siphon_vitality(cambrinth: [10])], cambrinth_invoke_exact_amount: true)
+      game_state = hunting_game_state
+      process.execute(game_state)
+      Flags['ct-spellcast'] = true
+      # The mana charged came from elsewhere: GameState#avtalia_charge takes
+      # what an Avtalia cambrinth supplies off the total.
+      game_state.charges_total = 0
+      sent.clear
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['cast'])
+    end
+
+    it 'harnesses the cambrinth mana instead of charging it when check_to_harness says so' do
+      allow(DRCA).to receive(:check_to_harness).and_return(true)
+      process = spell_process(offensive_spells: [siphon_vitality(cambrinth: [10, 5])])
+      game_state = hunting_game_state
+      process.execute(game_state)
+      Flags['ct-spellcast'] = true
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['harness 10 5', 'cast'])
+    end
+
+    it 'charges and invokes the cambrinth for a prep that forces cambrinth, even when check_to_harness says harness' do
+      allow(DRCA).to receive(:check_to_harness).and_return(true)
+      process = spell_process
+      game_state = hunting_game_state
+      process.send(:prepare_spell, lethargy(cambrinth: [10]), game_state, true)
+      Flags['ct-spellcast'] = true
+
+      2.times { process.execute(game_state) }
+
+      expect(sent).to eq(['find cambrinth', 'charge 10', 'stow cambrinth', 'find cambrinth', 'invoke', 'stow cambrinth', 'cast'])
+    end
+
+    it 'feeds a cyclic spell from an Avtalia cambrinth on every tick it waits, with the mana it was prepared at' do
+      process = spell_process(offensive_spells: [lethargy(cyclic: true, mana: 15)])
+      game_state = hunting_game_state
+      allow(DRCA).to receive(:release_cyclics)
+      allow(game_state).to receive(:avtalia_cyclic)
+
+      2.times { process.execute(game_state) }
+
+      expect(game_state).to have_received(:avtalia_cyclic).with(15).twice
+    end
+  end
+
+  describe '#execute casting (cast_spell)' do
+    it 'casts a harmless spell while offensive magic is not allowed' do
+      process = spell_process(offensive_spells: [lethargy(harmless: true)])
+      game_state = hunting_game_state
+      allow(game_state).to receive(:is_offense_allowed?).and_return(false)
+
+      prepare_then_cast(process, game_state)
+
+      expect(sent).to eq(['cast'])
+    end
+
+    it 'drops a prepared spell that is not harmless once offensive magic is no longer allowed' do
+      process = spell_process(offensive_spells: [lethargy])
+      game_state = hunting_game_state
+      process.execute(game_state)
+      allow(game_state).to receive(:is_offense_allowed?).and_return(false)
+      Flags['ct-spellcast'] = true
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['release spell', 'release mana'])
+      expect(DRC).to have_received(:message).with('Dropping spell: Offensive magic is not allowed right now...')
+      expect(game_state.casting).to be(false)
+    end
+
+    context 'with a Warrior Mage barrage spell' do
+      it 'casts it as a barrage with the melee attack verb when the pattern is a target pattern' do
+        process = spell_process(offensive_spells: [fire_shards])
+        game_state = hunting_game_state
+        allow(game_state).to receive(:can_use_barrage_attack?).and_return(true)
+        allow(game_state).to receive(:melee_attack_verb).and_return('attack')
+
+        prepare_then_cast(process, game_state)
+
+        expect(sent).to eq(['barrage attack'])
+      end
+
+      it 'casts it normally when it was not prepared as a target pattern' do
+        process = spell_process(offensive_spells: [fire_shards(prep: 'prepare')])
+        game_state = hunting_game_state
+        allow(game_state).to receive(:can_use_barrage_attack?).and_return(true)
+        allow(game_state).to receive(:melee_attack_verb).and_return('attack')
+
+        prepare_then_cast(process, game_state)
+
+        expect(sent).to eq(['cast'])
+      end
+
+      it 'casts it normally when a barrage cannot be used now' do
+        process = spell_process(offensive_spells: [fire_shards])
+        game_state = hunting_game_state
+        allow(game_state).to receive(:can_use_barrage_attack?).and_return(false)
+
+        prepare_then_cast(process, game_state)
+
+        expect(sent).to eq(['cast'])
+      end
+    end
+
+    it "passes the spell's symbiosis, before and after steps on to the cast" do
+      before_steps = [{ 'message' => 'tap my orb', 'matches' => ['You tap'] }]
+      after_steps = [{ 'message' => 'rub my orb', 'matches' => ['You rub'] }]
+      process = spell_process(offensive_spells: [lethargy(symbiosis: true, before: before_steps, after: after_steps)])
+      game_state = hunting_game_state
+
+      prepare_then_cast(process, game_state)
+
+      expect(DRCA).to have_received(:cast?).with(nil, true, before_steps, after_steps)
+    end
+
+    context "with a spell that has a 'command' for the guardian warrior it summons" do
+      it 'sends the command at once when a warrior is already in the room' do
+        DRRoom.npcs = ['warrior']
+        process = spell_process(offensive_spells: [lethargy(command: 'guard me')])
+        game_state = hunting_game_state
+
+        prepare_then_cast(process, game_state)
+
+        expect(sent).to eq(['cast', 'command guard me'])
+        expect(process).not_to have_received(:pause)
+      end
+
+      it 'waits up to 21 half-second pauses for the warrior, then sends the command anyway' do
+        DRRoom.npcs = []
+        process = spell_process(offensive_spells: [lethargy(command: 'guard me')])
+        game_state = hunting_game_state
+        pauses = 0
+        allow(process).to receive(:pause) do
+          pauses += 1
+          raise 'the wait never ends' if pauses > 100
+        end
+
+        prepare_then_cast(process, game_state)
+
+        expect(process).to have_received(:pause).with(0.5).exactly(21).times
+        expect(sent).to eq(['cast', 'command guard me'])
+      end
+    end
+
+    it "consumes the spell's expire flag once it is cast" do
+      process = spell_process(offensive_spells: [lethargy(expire: 'You feel lethargic')])
+      game_state = hunting_game_state
+      expect(Flags['ct-LETH']).to be(true)
+
+      prepare_then_cast(process, game_state)
+
+      expect(sent).to eq(['cast'])
+      expect(Flags['ct-LETH']).to be(false)
+    end
+
+    it 'leaves the expire flag of a buff with the same abbrev alone when the spell cast has no expire' do
+      manifest_force = { 'name' => 'Manifest Force', 'abbrev' => 'MAF', 'skill' => 'Warding', 'mana' => 5 }
+      process = spell_process(buff_spells: { 'Manifest Force' => manifest_force.merge('expire' => 'Your manifest force fades') })
+      game_state = hunting_game_state
+      process.send(:prepare_spell, manifest_force, game_state)
+      Flags['ct-spellcast'] = true
+      Flags['ct-MAF'] = true
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['cast'])
+      expect(Flags['ct-MAF']).to be(true)
+    end
+
+    it 'lowers the auto-mana discern of a symbiosis spell whose cast failed, and says why' do
+      allow(DRCA).to receive(:check_discern) { |data, *_| data.merge('mana' => 20) }
+      allow(DRCA).to receive(:cast?).and_return(false)
+      UserVars.discerns = { 'LETH' => { 'more' => 3 } }
+      process = spell_process(offensive_spells: [lethargy(symbiosis: true, use_auto_mana: true)])
+      game_state = hunting_game_state
+
+      prepare_then_cast(process, game_state)
+
+      expect(DRCA).to have_received(:prepare?).with('LETH', 20, true, 'prep', nil, nil, nil, nil)
+      expect(UserVars.discerns['LETH']['more']).to eq(2)
+      expect(DRC).to have_received(:message).with('Casting spell LETH failed - will no longer automatically increase')
+    end
+  end
+
+  describe '#execute suppressing a skill whose cast_only_to_train spells gain nothing (blacklist_spells)' do
+    before(:each) { DRSkill._set_xp('Targeted Magic', 10) }
+
+    def no_gain_status
+      '***STATUS*** Suppressing Targeted Magic due to cast_only_to_train spells within that skill not gaining mindstates.'
+    end
+
+    it 'keeps the skill through magic_gain_check casts without a gain, suppresses it on the next, and moves to another skill' do
+      process = spell_process(offensive_spells: [siphon_vitality(cast_only_to_train: true), lethargy],
+                              combat_trainer_magic_gain_check: 1)
+      game_state = hunting_game_state
+
+      prepare_then_cast(process, game_state)
+      expect(DRC).not_to have_received(:message).with(no_gain_status)
+
+      prepare_then_cast(process, game_state)
+      expect(DRC).to have_received(:message).with(no_gain_status).once
+
+      process.execute(game_state)
+      expect(DRCA).to have_received(:prepare?).with('SV', any_args).twice
+      expect(DRCA).to have_received(:prepare?).with('LETH', any_args).once
+    end
+
+    it 'starts the count again after a cast that gains' do
+      process = spell_process(offensive_spells: [siphon_vitality(cast_only_to_train: true)], combat_trainer_magic_gain_check: 1)
+      game_state = hunting_game_state
+
+      prepare_then_cast(process, game_state)
+      allow(DRCA).to receive(:cast?) { DRSkill._set_xp('Targeted Magic', 11) and true }
+      prepare_then_cast(process, game_state)
+      allow(DRCA).to receive(:cast?).and_return(true)
+      prepare_then_cast(process, game_state)
+
+      expect(DRC).not_to have_received(:message).with(no_gain_status)
+    end
+
+    it 'never counts a skill that is already at 34' do
+      DRSkill._set_xp('Targeted Magic', 34)
+      process = spell_process(offensive_spells: [siphon_vitality(cast_only_to_train: true)], combat_trainer_magic_gain_check: 1,
+                              magic_exp_training_max_threshold: 34)
+      game_state = hunting_game_state
+
+      3.times { prepare_then_cast(process, game_state) }
+
+      expect(DRC).not_to have_received(:message).with(no_gain_status)
+      expect(DRCA).to have_received(:prepare?).with('SV', any_args).exactly(3).times
+    end
+
+    it 'counts every offensive spell when the cast_only_to_train setting is on, flagged or not' do
+      process = spell_process(offensive_spells: [siphon_vitality], combat_trainer_magic_gain_check: 1, cast_only_to_train: true)
+      game_state = hunting_game_state
+
+      2.times { prepare_then_cast(process, game_state) }
+
+      expect(DRC).to have_received(:message).with(no_gain_status)
+    end
+
+    it 'forgets the offensive spell once it is cast, so a later cast is not counted against it' do
+      process = spell_process(offensive_spells: [siphon_vitality(cast_only_to_train: true)], combat_trainer_magic_gain_check: 1)
+      game_state = hunting_game_state
+
+      prepare_then_cast(process, game_state)
+
+      expect(process.instance_variable_get(:@magic_last_spell)).to be_nil
+      expect(process.instance_variable_get(:@magic_last_exp)).to eq(-1)
+    end
+  end
+
+  describe '#prepare_spell' do
+    {
+      'the plain prep command'                      => [{}, 'prep'],
+      "the spell's prep command"                    => [{ 'prep' => 'target' }, 'target'],
+      "the spell's prep_type over its prep command" => [{ 'prep' => 'target', 'prep_type' => 'invoke' }, 'invoke']
+    }.each do |name, (keys, command)|
+      it "prepares with #{name}" do
+        process = spell_process
+        game_state = hunting_game_state
+
+        process.send(:prepare_spell, lethargy.merge(keys), game_state)
+
+        expect(DRCA).to have_received(:prepare?).with('LETH', 10, nil, command, nil, nil, nil, nil)
+      end
+    end
+
+    context "with prep_type 'segue'" do
+      it 'segues instead of preparing, and waits on no spell, when the segue works' do
+        allow(DRCA).to receive(:segue?).and_return(true)
+        process = spell_process
+        game_state = hunting_game_state
+
+        process.send(:prepare_spell, lethargy(prep_type: 'segue'), game_state)
+
+        expect(DRCA).to have_received(:segue?).with('LETH', 10)
+        expect(DRCA).not_to have_received(:prepare?)
+        expect(game_state.casting).to be(false)
+      end
+
+      it 'prepares with the plain prep command when the segue does not work' do
+        allow(DRCA).to receive(:segue?).and_return(false)
+        process = spell_process
+        game_state = hunting_game_state
+
+        process.send(:prepare_spell, lethargy(prep_type: 'segue'), game_state)
+
+        expect(DRCA).to have_received(:prepare?).with('LETH', 10, nil, 'prep', nil, nil, nil, nil)
+        expect(game_state.casting).to be(true)
+      end
+    end
+
+    context 'with recast_every' do
+      it "starts the recast timer of every spell for the same pet_type, not just this one's" do
+        process = spell_process
+        zombie_spell = lethargy(abbrev: 'ZOMB', recast_every: 600, pet_type: 'zombie')
+        other_zombie_spell = lethargy(abbrev: 'OTHER', recast_every: 600, pet_type: 'zombie')
+
+        process.send(:prepare_spell, zombie_spell, hunting_game_state)
+
+        expect(process.send(:check_spell_timer?, other_zombie_spell)).to be(false)
+      end
+
+      it "starts the spell's own recast timer when it has no pet_type" do
+        process = spell_process
+        spell = lethargy(recast_every: 600)
+
+        process.send(:prepare_spell, spell, hunting_game_state)
+
+        expect(process.send(:check_spell_timer?, spell)).to be(false)
+      end
+    end
+
+    context 'with Moonblade while a moon weapon from Katamba is held' do
+      before(:each) do
+        allow(DRCMM).to receive(:hold_moon_weapon?).and_return(true)
+        allow(DRCMM).to receive(:moon_used_to_summon_weapon).and_return('katamba')
+        allow(DRCMM).to receive(:drop_moon_weapon?).and_return(true)
+      end
+
+      def moonblade = { 'name' => 'Moonblade', 'abbrev' => 'MOONBLADE', 'skill' => 'Utility', 'mana' => 5, 'moon' => true }
+
+      it "refreshes the held weapon while Katamba's moon timer still reads 4" do
+        UserVars.moons = { 'katamba' => { 'timer' => 4 }, 'visible' => ['katamba'] }
+        process = spell_process
+        game_state = hunting_game_state
+        process.send(:prepare_spell, moonblade, game_state)
+        Flags['ct-spellcast'] = true
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['cast katamba refresh'])
+        expect(DRCMM).not_to have_received(:drop_moon_weapon?)
+      end
+
+      it "drops the held weapon and summons a new one once Katamba's moon timer reads 3" do
+        UserVars.moons = { 'katamba' => { 'timer' => 3 }, 'visible' => ['katamba'] }
+        process = spell_process
+        game_state = hunting_game_state
+        process.send(:prepare_spell, moonblade, game_state)
+        Flags['ct-spellcast'] = true
+
+        process.execute(game_state)
+
+        expect(DRCMM).to have_received(:drop_moon_weapon?)
+        expect(sent).to eq(['cast katamba'])
+      end
+    end
+
+    it 'marks a Regalia prep as casting regalia, and the next prep of another spell as not' do
+      process = spell_process
+      game_state = hunting_game_state
+
+      process.send(:prepare_spell, lethargy(abbrev: 'REGAL', name: 'Regalia'), game_state)
+      expect(game_state.casting_regalia).to be(true)
+
+      process.send(:prepare_spell, lethargy, game_state)
+      expect(game_state.casting_regalia).to be(false)
+    end
+
+    {
+      'a Targeted Magic spell'                => [{ 'prep' => 'prepare' }, 1],
+      'a target-pattern spell of other magic' => [{ 'skill' => 'Debilitation' }, 1],
+      'a spell of other magic'                => [{ 'skill' => 'Debilitation', 'prep' => 'prepare' }, 0]
+    }.each do |name, (keys, actions)|
+      it "counts #{actions} attack action(s) for preparing #{name} while training Targeted Magic" do
+        process = spell_process
+        game_state = hunting_game_state
+        game_state.instance_variable_set(:@current_weapon_skill, 'Targeted Magic')
+
+        process.send(:prepare_spell, siphon_vitality.merge(keys), game_state)
+
+        expect(game_state.action_count).to eq(actions)
+      end
+    end
+
+    it 'counts no attack action for a Targeted Magic spell while training a weapon' do
+      process = spell_process
+      game_state = hunting_game_state
+
+      process.send(:prepare_spell, siphon_vitality, game_state)
+
+      expect(game_state.action_count).to eq(0)
+    end
+  end
+
+  # reset_casting_state is how every abandoned spell is forgotten: a failed or
+  # skipped prep, the spell-loss lines, the 70 s check_timer recovery.
+  describe '#execute abandoning a spell on the loss line' do
+    it 'clears every piece of casting state the abandoned spell left' do
+      process = spell_process
+      game_state = hunting_game_state
+      game_state.cast_timer = Time.now
+      %i[casting hide_on_cast casting_weapon_buff casting_consume casting_nr casting_cfb casting_cfw
+         casting_cyclic casting_sorcery casting_moonblade casting_regalia].each { |flag| game_state.send(:"#{flag}=", true) }
+      { custom_cast: 'cast my sword', symbiosis: true, barrage: true, before: [{}], after: [{}], skill: 'Targeted Magic',
+        abbrev: 'SV', use_auto_mana: true, prepared_spell: siphon_vitality, should_invoke: [10], should_harness: true }
+        .each { |name, value| process.instance_variable_set(:"@#{name}", value) }
+      deliver('<spell>None</spell>Your pattern dissipates with the loss of your target.')
+
+      process.execute(game_state)
+
+      game_state_flags = %i[casting cast_timer hide_on_cast casting_weapon_buff casting_consume casting_nr casting_cfb
+                            casting_cfw casting_cyclic casting_sorcery casting_moonblade casting_regalia]
+                         .to_h { |flag| [flag, game_state.send(flag)] }
+      expect(game_state_flags).to eq(
+        casting: false, cast_timer: nil, hide_on_cast: false, casting_weapon_buff: false, casting_consume: false,
+        casting_nr: false, casting_cfb: false, casting_cfw: false, casting_cyclic: false, casting_sorcery: false,
+        casting_moonblade: false, casting_regalia: false
+      )
+      spell_state = %i[custom_cast symbiosis barrage before after skill abbrev use_auto_mana prepared_spell should_invoke should_harness]
+                    .to_h { |name| [name, process.instance_variable_get(:"@#{name}")] }
+      expect(spell_state).to eq(
+        custom_cast: nil, symbiosis: nil, barrage: nil, before: nil, after: nil, skill: nil, abbrev: nil,
+        use_auto_mana: nil, prepared_spell: nil, should_invoke: nil, should_harness: false
+      )
+    end
+  end
+
+  # check_offensive and check_training clear both spell-loss flags after they
+  # prepare a spell, so a loss line that arrives while the new spell is being
+  # prepared does not make the next tick abandon it. The lines are the ones
+  # the spell-pattern-gone examples further down use, the target-dead line as
+  # Saelia's log has it (2026-12-10).
+  describe '#execute when a spell-loss line arrives during the prep' do
+    loss_lines = {
+      'the loss line'        => '<spell>None</spell>Your pattern dissipates with the loss of your target.',
+      'the target-dead line' => 'Your target pattern dissipates because <pushBold/>the void-black moth<popBold/> is dead, ' \
+                                'but the main spell remains intact.'
+    }
+
+    def prepare_while_game_sends(line)
+      allow(DRCA).to receive(:prepare?) do
+        deliver(line)
+        'You feel fully prepared to cast your spell.'
+      end
+    end
+
+    loss_lines.each do |name, line|
+      it "keeps an offensive spell prepared on the tick after #{name} came during its prep" do
+        process = spell_process(offensive_spells: [siphon_vitality])
+        game_state = hunting_game_state
+        prepare_while_game_sends(line)
+
+        process.execute(game_state)
+        process.execute(game_state)
+
+        expect(game_state.casting).to be(true)
+        expect(DRCA).to have_received(:prepare?).once
+      end
+
+      it "keeps a training spell prepared on the tick after #{name} came during its prep" do
+        ward = { 'name' => 'Manifest Force', 'abbrev' => 'MAF', 'skill' => 'Warding', 'mana' => 5, 'harmless' => true }
+        process = spell_process(combat_spell_training: { 'Warding' => ward }, combat_spell_timer: 45)
+        process.instance_variable_set(:@training_cast_timer, Time.now - 1) # the first training cast waits 45 s after start
+        game_state = hunting_game_state(npcs: [])
+        prepare_while_game_sends(line)
+
+        process.execute(game_state)
+        process.execute(game_state)
+
+        expect(game_state.casting).to be(true)
+        expect(DRCA).to have_received(:prepare?).once
+      end
+    end
+  end
+end
+
+# ===========================================================================
 # Spell and ability Flags -- only the game's own line sets them
 #
 # Lich tests every Flags matcher against every server line, including other
