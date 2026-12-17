@@ -587,6 +587,82 @@ module Harness
     end
   end
 
+  # Game lines for specs, delivered the way lich-5 hands them on, and DRC.bput
+  # answered the way lich-5 picks its reply. Include it in a describe block:
+  #
+  #   describe 'the loot process' do
+  #     include GameLineFeed
+  #
+  #     it 'sees the corpse line' do
+  #       deliver('<pushBold/><a exist="1" noun="moradu">moradu</a><popBold/> falls dead.')
+  #     end
+  #   end
+  #
+  # The line models live in ReplayGame (test/replay_game.rb), which cites the
+  # lich-5 code each one follows; this module only applies them.
+  module GameLineFeed
+    # One server line arrives. Flags see it first, with object links removed
+    # and doubled bold collapsed (ReplayGame.match_line, as DRParser.parse
+    # does before any hook runs); then the DownstreamHooks get it as sent,
+    # links and all. A hook that drops the line does not hide it from Flags.
+    #
+    # @param line [String] the line as the game sends it, XML included
+    # @return [void]
+    # @example
+    #   Flags.add('put', /^You put your brush in/)
+    #   deliver('You put your <a exist="1" noun="brush">brush</a> in your bag.')
+    #   Flags['put'][0] # => "You put your brush in"
+    def deliver(line)
+      ReplayGame.check_events(ReplayGame.match_line(line))
+      DownstreamHook.run(line)
+      nil
+    end
+
+    # What DRC.bput returns when the game sends +lines+ after the command: the
+    # first line, in arrival order, that any pattern matches gives that
+    # pattern's matched text, even when a pattern listed earlier matches a
+    # later line. String patterns match case-insensitively, as lich-5 makes
+    # them /pattern/i; an options Hash among the patterns is ignored.
+    #
+    # @note Lines are matched as given: bput's XML stripping is not modelled,
+    #   so pass the text a script reads.
+    # @param lines [Array<String>] the lines the game sends, in order
+    # @param patterns [Array<String, Regexp, Hash, Array>] bput's patterns
+    # @return [String] the matched text, or '' when nothing matches
+    # @example
+    #   game_reply(['You are still stunned.', 'Roundtime: 2 sec.'], ['Roundtime', /stunned/])
+    #   # => "stunned"
+    def game_reply(lines, patterns)
+      regexes = patterns.flatten.reject { |p| p.is_a?(Hash) }.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
+      lines.each do |line|
+        regexes.each do |regex|
+          match = line.match(regex)
+          return match[0] if match
+        end
+      end
+      ''
+    end
+
+    # Stubs DRC.bput so every command gets the same +lines+ back, picked as
+    # {#game_reply} picks them. The lines are not delivered to Flags.
+    #
+    # @param lines [Array<String>] the lines the game sends after each command
+    # @return [Array<String>] the commands sent, in order; filled as the
+    #   example runs
+    # @example
+    #   sent = bput_replying('You rub the orb.')
+    #   # ... run the code ...
+    #   expect(sent).to eq(['rub my orb'])
+    def bput_replying(*lines)
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        game_reply(lines, patterns)
+      end
+      sent
+    end
+  end
+
   class Script
     def gets?
       get?

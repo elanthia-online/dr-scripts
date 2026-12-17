@@ -1378,14 +1378,14 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
     after(:each) { $server_buffer = [] }
 
-    # DRC.bput the way lich-5 runs it: the first reply line matching any pattern returns
-    # the matched text; '' when none matches (a timeout, after 15 seconds in the game).
-    # Each answer is kept in +answers+.
+    include GameLineFeed
+
+    # DRC.bput the way lich-5 runs it (game_reply): '' when the line matches no
+    # pattern (a timeout, after 15 seconds in the game). Each answer is kept in
+    # +answers+.
     def game_replies(line, answers = [])
       allow(DRC).to receive(:bput) do |_command, *matches|
-        regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-        hit = regexes.lazy.map { |re| line.match(re) }.find(&:itself)
-        (answers << (hit ? hit.to_a.first : '')).last
+        (answers << game_reply([line], matches)).last
       end
       answers
     end
@@ -3203,16 +3203,7 @@ RSpec.describe GameState do
   end
 
   describe '#use_charged_maneuver engaged reply' do
-    # DRC.bput the way lich-5 runs it: Strings become /x/i, the reply lines are read in
-    # order, and the first line matching any pattern returns the matched text.
-    def bput_replying(*lines)
-      allow(DRC).to receive(:bput) do |_command, *matches|
-        regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-        hit = nil
-        lines.each { |line| break if regexes.any? { |re| (hit = line.match(re)) } }
-        hit ? hit.to_a.first : ''
-      end
-    end
+    include GameLineFeed
 
     def rush_state
       gs = GameState.allocate
@@ -3275,17 +3266,7 @@ RSpec.describe GameState do
       gs
     end
 
-    # Runs every game line through the Flags matchers, as the game stream does.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        regexes.each do |regex|
-          if (match = line.match(regex))
-            Flags[key] = match
-            break
-          end
-        end
-      end
-    end
+    include GameLineFeed
 
     # DRC.bput the way lich-5 runs it: the reply line for each command (a String, or a
     # list taken one per send) passes the Flags matchers, and bput returns the first
@@ -3302,9 +3283,7 @@ RSpec.describe GameState do
         raise "no reply left for send #{sent.size} (#{command})" unless line
 
         deliver(line)
-        regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-        hit = regexes.lazy.map { |re| line.match(re) }.find(&:itself)
-        hit ? hit[0] : ''
+        game_reply([line], matches)
       end
       sent
     end
@@ -3471,16 +3450,8 @@ RSpec.describe GameState do
   end
 
   describe '#use_charged_maneuver failure replies' do
-    # DRC.bput the way lich-5 runs it: the first reply line matching any pattern returns
-    # the matched text; '' when none matches (a timeout, after 15 seconds in the game).
-    def bput_replying(*lines)
-      allow(DRC).to receive(:bput) do |_command, *matches|
-        regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-        hit = nil
-        lines.each { |line| break if regexes.any? { |re| (hit = line.match(re)) } }
-        hit ? hit.to_a.first : ''
-      end
-    end
+    # bput_replying answers '' when no line matches: a timeout, after 15 seconds in the game.
+    include GameLineFeed
 
     # A Large Blunt trainer with cleave and doublestrike set up; the cooldown timers are
     # the start time, as #initialize sets them, so both are ready.
@@ -4286,18 +4257,7 @@ RSpec.describe AttackProcess do
   end
 
   describe 'flags and replies only from the game' do
-    # Feed a server line through the registered Flags matchers, the way
-    # Lich's DRParser.check_events does for every downstream line.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        regexes.each do |regex|
-          if (match = line.match(regex))
-            Flags[key] = match
-            break
-          end
-        end
-      end
-    end
+    include GameLineFeed
 
     # The same text as other players' ESP, speech and whispers, plain and as raw XML.
     def player_shapes(text)
@@ -4959,32 +4919,7 @@ RSpec.describe AbilityProcess do
   end
 
   describe 'battle cry and pilgrim badge replies only from the game' do
-    # Feed a server line through the registered Flags matchers, the way
-    # Lich's DRParser.check_events does for every downstream line.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        regexes.each do |regex|
-          if (match = line.match(regex))
-            Flags[key] = match
-            break
-          end
-        end
-      end
-    end
-
-    # DRC.bput the way lich-5 runs it: Strings become /x/i, the reply lines are read in
-    # order, and the first line matching any pattern returns the matched text.
-    def bput_replying(*lines)
-      sent = []
-      allow(DRC).to receive(:bput) do |command, *matches|
-        sent << command
-        regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-        hit = nil
-        lines.each { |line| break if regexes.any? { |re| (hit = line.match(re)) } }
-        hit ? hit.to_a.first : ''
-      end
-      sent
-    end
+    include GameLineFeed
 
     def player_shapes(text)
       {
@@ -7159,18 +7094,7 @@ RSpec.describe SafetyProcess do
   describe 'active mitigation' do
     let(:sentence) { 'You believe you could duck out of the way of the leucro, if you act quickly enough.' }
 
-    # Feed a server line through the registered Flags matchers, the way
-    # Lich's DRParser.check_events does for every downstream line.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        regexes.each do |regex|
-          if (match = line.match(regex))
-            Flags[key] = match
-            break
-          end
-        end
-      end
-    end
+    include GameLineFeed
 
     # A real SafetyProcess, so the matchers under test are the ones initialize registers.
     def registered_safety_process
@@ -7263,18 +7187,7 @@ RSpec.describe SafetyProcess do
   end
 
   describe 'safety flags only hear the game' do
-    # Feed a server line through the registered Flags matchers, the way
-    # Lich's DRParser.check_events does for every downstream line.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        regexes.each do |regex|
-          if (match = line.match(regex))
-            Flags[key] = match
-            break
-          end
-        end
-      end
-    end
+    include GameLineFeed
 
     # A real SafetyProcess, so the matchers under test are the ones initialize registers.
     def registered_safety_process
@@ -9282,17 +9195,7 @@ RSpec.describe SpellProcess do
     # as casting would make the next ticks charge cambrinth for, wait on, or cast
     # a spell that is no longer prepared.
     context 'when the game warns that completing the spell may bring shock' do
-      # Runs a game line through the Flags matchers, as the game stream does.
-      def deliver(line)
-        Flags.matchers.each do |key, regexes|
-          regexes.each do |regex|
-            if (match = line.match(regex))
-              Flags[key] = match
-              break
-            end
-          end
-        end
-      end
+      include GameLineFeed
 
       def empath_state(permashocked:, **attrs)
         gs = build_prep_state(**attrs)
@@ -9612,16 +9515,7 @@ RSpec.describe SpellProcess do
       end
 
       describe 'the weather reply' do
-        # DRC.bput the way lich-5 runs it: Strings become /x/i, the reply lines are read
-        # in order, and the first line matching any pattern returns the matched text.
-        def bput_replying(*lines)
-          allow(DRC).to receive(:bput) do |_command, *matches|
-            regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-            hit = nil
-            lines.each { |line| break if regexes.any? { |re| (hit = line.match(re)) } }
-            hit ? hit.to_a.first : ''
-          end
-        end
+        include GameLineFeed
 
         def prepare_without_a_moon
           UserVars.moons = published_moons([])
@@ -9676,18 +9570,7 @@ RSpec.describe SpellProcess do
   end
 
   describe 'need-tkt-ammo flag' do
-    # Feed a server line through the registered Flags matchers, the way
-    # Lich's DRParser.check_events does for every downstream line.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        regexes.each do |regex|
-          if (match = line.match(regex))
-            Flags[key] = match
-            break
-          end
-        end
-      end
-    end
+    include GameLineFeed
 
     # A real SpellProcess, so the matcher under test is the one initialize registers.
     before(:each) do
@@ -11048,18 +10931,7 @@ end
 RSpec.describe 'Spell and ability flags match only the game line' do
   before(:each) { ct_setup }
 
-  # Feed a server line through the registered Flags matchers, the way
-  # Lich's DRParser.check_events does for every downstream line.
-  def deliver(line)
-    Flags.matchers.each do |key, regexes|
-      regexes.each do |regex|
-        if (match = line.match(regex))
-          Flags[key] = match
-          break
-        end
-      end
-    end
-  end
+  include GameLineFeed
 
   # The same text as another player's ESP, speech or whisper, plain and as raw XML.
   def player_shapes(text)
@@ -11248,11 +11120,13 @@ RSpec.describe 'Spell and ability flags match only the game line' do
       { 'name' => 'Siphon Vitality', 'abbrev' => 'SV', 'skill' => 'Targeted Magic', 'mana' => 66, 'prep' => 'target', 'cambrinth' => [] }
     end
 
+    include GameLineFeed
+
     # Prepares the spell through prepare_spell; the game's lines during the prep
-    # pass through the DownstreamHooks as raw XML, the way lich-5 hands them on.
+    # arrive as raw XML, the way lich-5 hands them on (deliver).
     def prepare_while_game_sends(process, game_state, spell, *raw_lines)
       allow(DRCA).to receive(:prepare?) do
-        raw_lines.each { |raw| DownstreamHook.run(raw) }
+        raw_lines.each { |raw| deliver(raw) }
         'You begin to weave mana lines into a target pattern around'
       end
       process.send(:prepare_spell, spell, game_state)
@@ -11632,14 +11506,7 @@ RSpec.describe GameState do
     let(:window_opens) { 'Your inner fire roils with a rising desire to unleash a whirlwind attack!' }
     let(:window_passes) { 'The whirlwind moment passes.' }
 
-    # Feed a server line through the registered Flags matchers, the way
-    # lich-5's DRParser.check_events does for every downstream line.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        match = regexes.lazy.map { |regex| line.match(regex) }.find(&:itself)
-        Flags[key] = match if match
-      end
-    end
+    include GameLineFeed
 
     # A whirlwinding barbarian's real GameState, so the matchers are the ones
     # initialize registers. One creature in the room, so the plain (room-wide)
@@ -11967,27 +11834,7 @@ RSpec.describe LootProcess do
       LootProcess.class_eval(find.call(Prism.parse(source).value).slice)
     end
 
-    # Feed a raw server line through the registered Flags matchers, the way
-    # lich-5's DRParser.check_events does.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        match = regexes.lazy.map { |regex| line.match(regex) }.find(&:itself)
-        Flags[key] = match if match
-      end
-    end
-
-    # lich-5 DRC.bput: Strings become /x/i; the first line (in arrival order)
-    # that any pattern matches returns that pattern's matched text.
-    def game_reply(lines, patterns)
-      regexes = patterns.flatten.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
-      lines.each do |line|
-        regexes.each do |regex|
-          match = line.match(regex)
-          return match.to_a.first if match
-        end
-      end
-      ''
-    end
+    include GameLineFeed
 
     def esp_xml(text) = %(<pushStream id="thoughts"/>[General][Mallory] "#{text}"<popStream/>)
     def say_xml(text) = %(<preset id='speech'>Mallory says</preset>, "#{text}")
@@ -12139,14 +11986,7 @@ RSpec.describe LootProcess do
       flag_adds.call(initialize).each { |call| LootProcess.class_eval(call.slice) }
     end
 
-    # Feed a raw server line through the registered Flags matchers, the way
-    # lich-5's DRParser.check_events does.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        match = regexes.lazy.map { |regex| line.match(regex) }.find(&:itself)
-        Flags[key] = match if match
-      end
-    end
+    include GameLineFeed
 
     # What lich-5 DRCI.fill_gem_pouch_with_container does to the Flags around
     # its fill command (lib/dragonrealms/commons/common-items.rb, lich-5
@@ -13131,19 +12971,7 @@ RSpec.describe 'TrainerProcess#execute Favor Orb' do
     double('GameState', danger: false, casting: false, cooldown_timers: {}, retreating?: false)
   end
 
-  # Answers each bput with the first line that matches one of its patterns, as
-  # DRC.bput returns the matched text ('' on a timeout).
-  def bput_replying(*lines)
-    sent = []
-    allow(DRC).to receive(:bput) do |command, *matches|
-      sent << command
-      regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-      hit = nil
-      lines.each { |line| break if regexes.any? { |re| (hit = line.match(re)) } }
-      hit ? hit.to_a.first : ''
-    end
-    sent
-  end
+  include GameLineFeed
 
   it 'rubs the orb with bput and waits for one of the three rub replies' do
     trainer = build_trainer({ 'Favor Orb' => 0 })
@@ -13625,16 +13453,7 @@ RSpec.describe 'TrainerProcess#check_heavens' do
   end
 
   describe '#determine_time' do
-    # DRC.bput the way lich-5 runs it: Strings become /x/i, the reply lines are read in
-    # order, and the first line matching any pattern returns the matched text.
-    def bput_replying(*lines)
-      allow(DRC).to receive(:bput) do |_command, *matches|
-        regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-        hit = nil
-        lines.each { |line| break if regexes.any? { |re| (hit = line.match(re)) } }
-        hit ? hit.to_a.first : ''
-      end
-    end
+    include GameLineFeed
 
     def centers_after(*lines)
       tp = build_heavens_trainer
@@ -16632,27 +16451,7 @@ RSpec.describe LootProcess do
       LootProcess.class_eval(find.call(Prism.parse(source).value).slice)
     end
 
-    # Feed a raw server line through the registered Flags matchers, the way
-    # lich-5's DRParser.check_events does.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        match = regexes.lazy.map { |regex| line.match(regex) }.find(&:itself)
-        Flags[key] = match if match
-      end
-    end
-
-    # lich-5 DRC.bput: Strings become /x/i; the first line (in arrival order)
-    # that any pattern matches returns that pattern's matched text.
-    def game_reply(lines, patterns)
-      regexes = patterns.flatten.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
-      lines.each do |line|
-        regexes.each do |regex|
-          match = line.match(regex)
-          return match.to_a.first if match
-        end
-      end
-      ''
-    end
+    include GameLineFeed
 
     # Answer each command with the lines listed for it (by prefix); anything
     # else gets a plain roundtime.
@@ -16850,6 +16649,8 @@ RSpec.describe LootProcess do
   # Only a reply about the character, not the creature, turns the activity off
   # for the rest of the run.
   describe 'skinning and dissection are turned off per creature, not per run' do
+    include GameLineFeed
+
     let(:sent) { [] }
     let(:moradu) { OpenStruct.new(id: 111, noun: 'moradu', name: 'a moradu') }
     let(:gargoyle) { OpenStruct.new(id: 112, noun: 'gargoyle', name: 'a marble gargoyle') }
@@ -16882,8 +16683,7 @@ RSpec.describe LootProcess do
       allow(DRC).to receive(:bput) do |command, *patterns|
         sent << command
         line = map.find { |prefix, _| command.start_with?(prefix) }&.last || 'Roundtime: 1 sec.'
-        regex = patterns.flatten.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }.find { |r| line.match?(r) }
-        regex ? line.match(regex).to_a.first : ''
+        game_reply([line], patterns)
       end
     end
 
@@ -17351,17 +17151,9 @@ RSpec.describe LootProcess do
       lp
     end
 
-    # One raw server line, the way lich-5 hands it on: DownstreamHooks get it
-    # as sent, links and all; Flags get it with the links removed
-    # (DRParser.match_line).
-    def game_sends(raw)
-      DownstreamHook.run(raw)
-      stripped = raw.gsub(%r{</?a\b[^>]*>}, '')
-      Flags.matchers.each do |key, regexes|
-        match = regexes.lazy.map { |regex| stripped.match(regex) }.find(&:itself)
-        Flags[key] = match if match
-      end
-    end
+    # deliver: one raw server line, the way lich-5 hands it on. Flags see it
+    # with the links removed; the DownstreamHooks get it as sent, links and all.
+    include GameLineFeed
 
     def moradu(id) = OpenStruct.new(id: id, noun: 'moradu', name: 'jeol moradu')
 
@@ -17388,7 +17180,7 @@ RSpec.describe LootProcess do
       lp = started_loot_process
       Lich::DragonRealms::Creature._set_room([moradu(44308409), moradu(44308433)])
 
-      game_sends(qizhan_knife_line)
+      deliver(qizhan_knife_line)
       lp.dispose_body(loot_game_state)
 
       expect(sent).to eq(['loot #44308433'])
@@ -17399,7 +17191,7 @@ RSpec.describe LootProcess do
       Lich::DragonRealms::Creature._set_room([moradu(44308409)])
       skinned_at = Time.now
       allow(Time).to receive(:now).and_return(skinned_at)
-      game_sends(qizhan_knife_line)
+      deliver(qizhan_knife_line)
 
       allow(Time).to receive(:now).and_return(skinned_at + 14)
       lp.dispose_body(loot_game_state)
@@ -17415,9 +17207,9 @@ RSpec.describe LootProcess do
       Lich::DragonRealms::Creature._set_room([moradu(44308409)])
       first_line_at = Time.now
       allow(Time).to receive(:now).and_return(first_line_at)
-      game_sends(qizhan_knife_line)
+      deliver(qizhan_knife_line)
       allow(Time).to receive(:now).and_return(first_line_at + 4)
-      game_sends('<a exist="-10609750" noun="Qizhan">Qizhan</a> bends over the <pushBold/><a exist="44308409" noun="moradu">moradu</a>' \
+      deliver('<a exist="-10609750" noun="Qizhan">Qizhan</a> bends over the <pushBold/><a exist="44308409" noun="moradu">moradu</a>' \
                  '<popBold/>\'s corpse briefly, before plunging <a exist="-10609750" noun="Qizhan">her</a> knife cruelly into the ' \
                  'body and carving out a chunk of its flesh and blood!')
 
@@ -17451,7 +17243,7 @@ RSpec.describe LootProcess do
         lp = started_loot_process
         Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: corpse_id, noun: 'corpse'), moradu(44308433)])
 
-        game_sends(raw)
+        deliver(raw)
         lp.dispose_body(loot_game_state)
 
         expect(sent).to eq(['loot #44308433'])
@@ -17466,7 +17258,7 @@ RSpec.describe LootProcess do
       [%(<pushStream id="thoughts"/>[General][Mallory] "#{quoted}"<popStream/>),
        %(<preset id='speech'>Mallory says</preset>, "#{quoted}"),
        %(<pushStream id="whispers"/><preset id="whisper">Mallory whispers,</preset> "#{quoted}"<popStream/>)]
-        .each { |line| game_sends(line) }
+        .each { |line| deliver(line) }
       lp.dispose_body(loot_game_state)
 
       expect(sent).to eq(['loot #44308409'])
@@ -17484,7 +17276,7 @@ RSpec.describe LootProcess do
         lp = started_loot_process
         Lich::DragonRealms::Creature._set_room([moradu(44308409), moradu(44308433)])
 
-        game_sends(legacy_knife_line)
+        deliver(legacy_knife_line)
         lp.dispose_body(loot_game_state)
 
         expect(sent).to be_empty
@@ -17495,7 +17287,7 @@ RSpec.describe LootProcess do
         Lich::DragonRealms::Creature._set_room([moradu(44308409), moradu(44308433)])
         skinned_at = Time.now
         allow(Time).to receive(:now).and_return(skinned_at)
-        game_sends(legacy_knife_line)
+        deliver(legacy_knife_line)
 
         allow(Time).to receive(:now).and_return(skinned_at + 14)
         lp.dispose_body(loot_game_state)
@@ -17511,7 +17303,7 @@ RSpec.describe LootProcess do
         Lich::DragonRealms::Creature._set_room([moradu(44308409)])
         skinned_at = Time.now
         allow(Time).to receive(:now).and_return(skinned_at)
-        game_sends(legacy_knife_line)
+        deliver(legacy_knife_line)
         gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
                                  finish_spell_casting?: false, stowing?: false)
         allow(gs).to receive(:mob_died=)
@@ -17534,7 +17326,7 @@ RSpec.describe LootProcess do
         [%(<pushStream id="thoughts"/>[General][Mallory] "#{quoted}"<popStream/>),
          %(<preset id='speech'>Mallory says</preset>, "#{quoted}"),
          %(<pushStream id="whispers"/><preset id="whisper">Mallory whispers,</preset> "#{quoted}"<popStream/>)]
-          .each { |line| game_sends(line) }
+          .each { |line| deliver(line) }
         lp.dispose_body(loot_game_state)
 
         expect(sent).to eq(['loot #44308409'])
@@ -17545,7 +17337,7 @@ RSpec.describe LootProcess do
       lp = started_loot_process
       Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 10609750, noun: 'Qizhan'), moradu(44308409)])
 
-      game_sends(qizhan_knife_line)
+      deliver(qizhan_knife_line)
       lp.dispose_body(loot_game_state)
 
       expect(sent).to eq(['loot #10609750'])
@@ -17558,7 +17350,7 @@ RSpec.describe LootProcess do
       lp = started_loot_process
       Lich::DragonRealms::Creature._set_room([moradu(44308409), moradu(44308433)])
 
-      game_sends('<a exist="-10609868" noun="Jazriel">Jazriel</a> bends over the <pushBold/><a exist="44308433" noun="moradu">' \
+      deliver('<a exist="-10609868" noun="Jazriel">Jazriel</a> bends over the <pushBold/><a exist="44308433" noun="moradu">' \
                  "moradu</a><popBold/>'s corpse briefly.\n#{qizhan_knife_line}")
       lp.dispose_body(loot_game_state)
 
@@ -17570,7 +17362,7 @@ RSpec.describe LootProcess do
       lp = started_loot_process
       Lich::DragonRealms::Creature._set_room([moradu(44308409)])
 
-      game_sends(qizhan_knife_line)
+      deliver(qizhan_knife_line)
       lp.dispose_body(loot_game_state)
 
       expect(displayed_messages).to include('corpse-track: skip #44308409 (another player is working on it)')
@@ -17584,7 +17376,7 @@ RSpec.describe LootProcess do
       Lich::DragonRealms::Creature._set_room([moradu(44308409)])
       skinned_at = Time.now
       allow(Time).to receive(:now).and_return(skinned_at)
-      game_sends(qizhan_knife_line)
+      deliver(qizhan_knife_line)
       lp.instance_variable_set(:@loot_timer, skinned_at - 100)
 
       allow(Time).to receive(:now).and_return(skinned_at + 1)
@@ -17600,7 +17392,7 @@ RSpec.describe LootProcess do
       Lich::DragonRealms::Creature._set_room([])
       skinned_at = Time.now
       allow(Time).to receive(:now).and_return(skinned_at)
-      game_sends(qizhan_knife_line)
+      deliver(qizhan_knife_line)
 
       allow(Time).to receive(:now).and_return(skinned_at + 15)
       lp.dispose_body(loot_game_state)
@@ -17617,10 +17409,10 @@ RSpec.describe LootProcess do
       Lich::DragonRealms::Creature._set_room([])
       first_line_at = Time.now
       allow(Time).to receive(:now).and_return(first_line_at)
-      (1..500).each { |n| game_sends(qizhan_knife_line.sub('44308409', (44_300_000 + n).to_s)) }
+      (1..500).each { |n| deliver(qizhan_knife_line.sub('44308409', (44_300_000 + n).to_s)) }
 
       allow(Time).to receive(:now).and_return(first_line_at + 3600)
-      game_sends(qizhan_knife_line)
+      deliver(qizhan_knife_line)
 
       expect(lp.instance_variable_get(:@corpses_in_use)).to eq(44308409 => first_line_at + 3600)
     end
@@ -17639,7 +17431,7 @@ RSpec.describe LootProcess do
 
     it "does not hold up clean-up for Qizhan's corpse once it has left the room" do
       lp = started_loot_process
-      game_sends(qizhan_knife_line)
+      deliver(qizhan_knife_line)
       Lich::DragonRealms::Creature._set_room([moradu(44308433)])
       gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
                                finish_spell_casting?: false, stowing?: false)
@@ -17660,7 +17452,7 @@ RSpec.describe LootProcess do
       Lich::DragonRealms::Creature._set_room([moradu(44308409)])
       skinned_at = Time.now
       allow(Time).to receive(:now).and_return(skinned_at)
-      game_sends(qizhan_knife_line)
+      deliver(qizhan_knife_line)
       allow(Time).to receive(:now).and_return(skinned_at + 15)
       gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
                                finish_spell_casting?: false, stowing?: false)
@@ -17680,7 +17472,7 @@ RSpec.describe LootProcess do
       Lich::DragonRealms::Creature._set_room([moradu(44308409)])
       skinned_at = Time.now
       allow(Time).to receive(:now).and_return(skinned_at)
-      game_sends(qizhan_knife_line)
+      deliver(qizhan_knife_line)
       gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
                                finish_spell_casting?: false, stowing?: false)
       allow(gs).to receive(:mob_died=)
@@ -17716,7 +17508,7 @@ RSpec.describe LootProcess do
         lp = started_loot_process
         Lich::DragonRealms::Creature._set_room([moth(37699919)])
 
-        game_sends(fidon_search_line)
+        deliver(fidon_search_line)
         lp.dispose_body(loot_game_state)
 
         expect(sent).to be_empty
@@ -17726,7 +17518,7 @@ RSpec.describe LootProcess do
         lp = started_loot_process
         Lich::DragonRealms::Creature._set_room([moradu(37697432), moradu(37697440)])
 
-        game_sends(kythkani_search_line)
+        deliver(kythkani_search_line)
         lp.dispose_body(loot_game_state)
         lp.dispose_body(loot_game_state)
 
@@ -17741,7 +17533,7 @@ RSpec.describe LootProcess do
         allow(gs).to receive(:skinnable?).and_return(true)
         allow(gs).to receive(:need_bundle).and_return(false)
 
-        game_sends(fidon_search_line)
+        deliver(fidon_search_line)
         lp.dispose_body(gs)
 
         expect(sent).to eq(['skin #37699919'])
@@ -17756,7 +17548,7 @@ RSpec.describe LootProcess do
         allow(gs).to receive(:need_bundle).and_return(false)
         allow(DRC).to receive(:bput) do |command, *_|
           sent << command
-          game_sends(fidon_search_line) if command == 'skin #37699919'
+          deliver(fidon_search_line) if command == 'skin #37699919'
           'Roundtime'
         end
 
@@ -17768,7 +17560,7 @@ RSpec.describe LootProcess do
       it 'counts a search seen before the corpse shows in the dead roster' do
         lp = started_loot_process
         Lich::DragonRealms::Creature._set_room([])
-        game_sends(fidon_search_line)
+        deliver(fidon_search_line)
         lp.dispose_body(loot_game_state)
 
         Lich::DragonRealms::Creature._set_room([moth(37699919)])
@@ -17782,7 +17574,7 @@ RSpec.describe LootProcess do
         lp.instance_variable_set(:@custom_loot_type, 'treasure')
         Lich::DragonRealms::Creature._set_room([moth(37699919)])
 
-        game_sends(fidon_search_line)
+        deliver(fidon_search_line)
         lp.dispose_body(loot_game_state)
 
         expect(sent).to eq(['loot #37699919 treasure'])
@@ -17793,7 +17585,7 @@ RSpec.describe LootProcess do
         Lich::DragonRealms::Creature._set_room([moradu(44308409)])
         carved_at = Time.now
         allow(Time).to receive(:now).and_return(carved_at)
-        game_sends('<a exist="-10609750" noun="Qizhan">Qizhan</a> bends over the <pushBold/><a exist="44308409" noun="moradu">moradu</a>' \
+        deliver('<a exist="-10609750" noun="Qizhan">Qizhan</a> bends over the <pushBold/><a exist="44308409" noun="moradu">moradu</a>' \
                    '<popBold/>\'s corpse briefly, before plunging <a exist="-10609750" noun="Qizhan">her</a> knife cruelly into the ' \
                    'body and carving out a chunk of its flesh and blood!')
 
@@ -17810,7 +17602,7 @@ RSpec.describe LootProcess do
         lp = started_loot_process
         Lich::DragonRealms::Creature._set_room([moth(37699919)])
 
-        game_sends('<a exist="-10208088" noun="Fidon">Fidon</a> glances at the <pushBold/>' \
+        deliver('<a exist="-10208088" noun="Fidon">Fidon</a> glances at the <pushBold/>' \
                    '<a exist="37699919" noun="moth">moth</a><popBold/>\'s corpse briefly.')
         lp.dispose_body(loot_game_state)
 
@@ -17824,7 +17616,7 @@ RSpec.describe LootProcess do
         [%(<pushStream id="thoughts"/>[General][Mallory] "#{fidon_search_line}"<popStream/>),
          %(<preset id='speech'>Mallory says</preset>, "#{fidon_search_line}"),
          %(<pushStream id="whispers"/><preset id="whisper">Mallory whispers,</preset> "#{fidon_search_line}"<popStream/>)]
-          .each { |line| game_sends(line) }
+          .each { |line| deliver(line) }
         lp.dispose_body(loot_game_state)
 
         expect(sent).to eq(['loot #37699919'])
@@ -17839,7 +17631,7 @@ RSpec.describe LootProcess do
         lp = started_loot_process
         Lich::DragonRealms::Creature._set_room([moradu(44308409)])
 
-        game_sends("Corwin bends over the moradu's corpse briefly.")
+        deliver("Corwin bends over the moradu's corpse briefly.")
         lp.dispose_body(loot_game_state)
 
         expect(lp.instance_variable_get(:@corpses_searched_by_others)).to eq({})
@@ -17850,7 +17642,7 @@ RSpec.describe LootProcess do
         lp = started_loot_process
         Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 10208088, noun: 'Fidon')])
 
-        game_sends(fidon_search_line)
+        deliver(fidon_search_line)
         lp.dispose_body(loot_game_state)
 
         expect(sent).to eq(['loot #10208088'])
@@ -17861,7 +17653,7 @@ RSpec.describe LootProcess do
         lp = started_loot_process
         Lich::DragonRealms::Creature._set_room([moth(37699919)])
 
-        game_sends(fidon_search_line)
+        deliver(fidon_search_line)
         lp.dispose_body(loot_game_state)
 
         expect(displayed_messages).to include('corpse-track: skip loot #37699919 (another player already searched it)')
@@ -17874,7 +17666,7 @@ RSpec.describe LootProcess do
         Lich::DragonRealms::Creature._set_room([])
         searched_at = Time.now
         allow(Time).to receive(:now).and_return(searched_at)
-        game_sends(fidon_search_line)
+        deliver(fidon_search_line)
 
         allow(Time).to receive(:now).and_return(searched_at + 119)
         lp.dispose_body(loot_game_state)
@@ -17894,10 +17686,10 @@ RSpec.describe LootProcess do
         Lich::DragonRealms::Creature._set_room([])
         first_search_at = Time.now
         allow(Time).to receive(:now).and_return(first_search_at)
-        (1..500).each { |n| game_sends(fidon_search_line.sub('37699919', (37_600_000 + n).to_s)) }
+        (1..500).each { |n| deliver(fidon_search_line.sub('37699919', (37_600_000 + n).to_s)) }
 
         allow(Time).to receive(:now).and_return(first_search_at + 3600)
-        game_sends(fidon_search_line)
+        deliver(fidon_search_line)
 
         expect(lp.instance_variable_get(:@corpses_searched_by_others)).to eq(37699919 => first_search_at + 3600)
       end
@@ -17928,8 +17720,8 @@ RSpec.describe LootProcess do
           sent << command
           @roundtime_over = false
           lines = replies.shift || []
-          lines.each { |line| game_sends(line) }
-          lines.lazy.filter_map { |line| patterns.lazy.filter_map { |pattern| line[/#{pattern}/i] }.first }.first || ''
+          lines.each { |line| deliver(line) }
+          game_reply(lines, patterns)
         end
       end
 
@@ -17944,9 +17736,9 @@ RSpec.describe LootProcess do
         allow(lp).to receive(:pause) do |seconds = 1|
           if @roundtime_over
             paused_after_roundtime << seconds
-            (after_roundtime.shift || []).each { |line| game_sends(line) }
+            (after_roundtime.shift || []).each { |line| deliver(line) }
           else
-            during_roundtime.each { |line| game_sends(line) }
+            during_roundtime.each { |line| deliver(line) }
             during_roundtime = []
           end
         end
