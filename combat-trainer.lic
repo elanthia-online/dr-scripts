@@ -4405,6 +4405,25 @@ class ManipulateProcess
     @targets.length >= @threshold && Time.now - @last_manip > 120
   end
 
+  # Releases every creature, then manipulates live targets one id at a time
+  # until @threshold of them have been taken.
+  #
+  # Only a manipulate attempt counts toward the threshold: 'You attempt to
+  # empathically manipulate', and, as before, 'You're already manipulating'
+  # and 'You strain'. 'beyond your ken' (the creature has just died) and
+  # 'Manipulate what?' (it is no longer there) are not counted, so the next
+  # live id is tried in its place. A manipulate that gets no matching reply
+  # (DRC.bput returns '' after its timeout) is not counted either, and ends
+  # the pass: each further timeout would block the main loop for the whole
+  # bput timeout again. The target list is read once, before the first
+  # command; a creature flagged dead since then is skipped without sending
+  # anything. Nothing is remembered between calls.
+  #
+  # @param game_state [GameState] read for constructs, and told about a new one
+  #   when the game says the creature has no life essence
+  # @return [Time] the time the pass ended, now stored in @last_manip
+  # @note Sends game commands. A 'deep sense of loss' reply (shock) sets
+  #   @threshold to nil, which turns manipulation off for the rest of the hunt.
   def manipulate(game_state)
     DRC.bput('manipulate stop all', /^You relax your will/, /^But you aren't manipulating anything/)
 
@@ -4412,20 +4431,23 @@ class ManipulateProcess
 
     @targets.each do |creature|
       next if creature.noun && game_state.construct?(creature.noun)
+      next if creature.crtr_flag?(:dead)
       break if manipulate_count >= @threshold
 
       # Target the specific creature by its stable <crtrStatus> id, so duplicate
       # same-noun mobs no longer need ordinal disambiguation (a construct check
       # by noun still applies; the noun may be nil during the name-less window).
       case DRC.bput("manipulate friendship ##{creature.id}", 'You\'re already manipulating', 'beyond your ken', 'You attempt to empathically manipulate', 'You strain', 'does not seem to have a life essence', 'Manipulate what', 'deep sense of loss')
+      when 'You attempt to empathically manipulate', 'You\'re already manipulating', 'You strain'
+        manipulate_count += 1
       when 'does not seem to have a life essence' then
         game_state.construct(creature.noun) if creature.noun
       when 'deep sense of loss'
         DRC.message("***WARNING*** Too shocked to manipulate -- disabling manipulation for this hunt")
         @threshold = nil
         break
-      else
-        manipulate_count += 1
+      when ''
+        break
       end
     end
 

@@ -1329,6 +1329,139 @@ RSpec.describe ManipulateProcess do
       expect(mp.instance_variable_get(:@last_manip)).to be_within(2).of(Time.now)
     end
   end
+
+  describe '#execute counting only real manipulate attempts' do
+    # Real replies, from Nelis's hunts of jeol moradu (2026-12-09 to 12-11 UTC).
+    # The first came at 01:04:17 on 12-11 to 'manipulate friendship #42400123',
+    # a creature that had just died; CT went on to the next id.
+    let(:beyond_ken) do
+      "The thoughts of a jeol moradu seem to be beyond your ken.  Perhaps, if you too were dead, you might have more luck... perhaps not.  Doesn't seem to be an issue right now, does it?"
+    end
+    let(:gone) { 'Manipulate what?' }
+    let(:took_hold) { "You attempt to empathically manipulate a jeol moradu's feelings towards you to be those of a friend." }
+    let(:sent) { [] }
+
+    before do
+      allow(DRSkill).to receive(:getxp).and_return(10)
+    end
+
+    # Plays the game: each 'manipulate friendship #id' gets the line in
+    # replies[id] (nil = no reply came), answered the way DRC.bput answers:
+    # the part of the line the first matching pattern matched, '' when
+    # nothing matched. The block, if given, runs after each send, as the game
+    # moves on between commands.
+    def play_manipulate(replies)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        line = command == 'manipulate stop all' ? "But you aren't manipulating anything!" : replies[command[/#(\d+)\z/, 1]]
+        sent << command
+        yield command if block_given?
+        hit = line && patterns.lazy.map { |pattern| line.match(pattern.is_a?(Regexp) ? pattern : /#{pattern}/i) }.find(&:itself)
+        hit ? hit[0] : ''
+      end
+    end
+
+    def live_gs
+      gs = gs_double
+      allow(gs).to receive(:construct?).and_return(false)
+      gs
+    end
+
+    it "does not count 'beyond your ken' (the creature has just died) and manipulates the next id instead" do
+      seed_targets(creature(id: '42400123', noun: 'moradu', name: 'a jeol moradu'),
+                   creature(id: '42403836', noun: 'moradu', name: 'a jeol moradu'))
+      play_manipulate('42400123' => beyond_ken, '42403836' => took_hold)
+
+      build_manipulate(threshold: 1).execute(live_gs)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #42400123', 'manipulate friendship #42403836'])
+    end
+
+    it "does not count 'Manipulate what?' (the creature is gone) and manipulates the next id instead" do
+      seed_targets(creature(id: '1'), creature(id: '2'))
+      play_manipulate('1' => gone, '2' => took_hold)
+
+      build_manipulate(threshold: 1).execute(live_gs)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1', 'manipulate friendship #2'])
+    end
+
+    it 'ends the pass without counting it when a manipulate gets no reply (bput timed out)' do
+      seed_targets(creature(id: '1'), creature(id: '2'))
+      play_manipulate('1' => nil, '2' => took_hold)
+
+      build_manipulate(threshold: 1).execute(live_gs)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1'])
+    end
+
+    it 'sends one manipulate, not one per target, when five targets would all time out' do
+      # Each timeout blocks the main loop for bput's 15 seconds; going on to
+      # the next id would cost 5 x 15 seconds for a pass that took nobody.
+      seed_targets(creature(id: '1'), creature(id: '2'), creature(id: '3'), creature(id: '4'), creature(id: '5'))
+      play_manipulate({})
+
+      build_manipulate(threshold: 2).execute(live_gs)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1'])
+    end
+
+    it 'still starts the 120 second cooldown when a pass ends on a timeout' do
+      seed_targets(creature(id: '1'), creature(id: '2'))
+      play_manipulate({})
+      mp = build_manipulate(threshold: 1)
+
+      mp.execute(live_gs)
+      mp.execute(live_gs)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1'])
+    end
+
+    it 'stops once the threshold of real attempts has landed, however many dead or gone ids came first' do
+      seed_targets(creature(id: '1'), creature(id: '2'), creature(id: '3'), creature(id: '4'), creature(id: '5'))
+      play_manipulate('1' => beyond_ken, '2' => took_hold, '3' => gone, '4' => took_hold, '5' => took_hold)
+
+      build_manipulate(threshold: 2).execute(live_gs)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1', 'manipulate friendship #2',
+                          'manipulate friendship #3', 'manipulate friendship #4'])
+    end
+
+    it 'skips a creature flagged dead after the target list was read, without sending to it' do
+      dying = creature(id: '2')
+      seed_targets(creature(id: '1'), dying, creature(id: '3'))
+      # The kill lands (a <crtrStatus> dead flag) while #1 is being manipulated.
+      play_manipulate('1' => took_hold, '2' => took_hold, '3' => took_hold) do |command|
+        dying.instance_variable_set(:@dead, true) if command == 'manipulate friendship #1'
+      end
+
+      build_manipulate(threshold: 2).execute(live_gs)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1', 'manipulate friendship #3'])
+    end
+
+    it "still counts 'You strain' and 'You're already manipulating' toward the threshold" do
+      # Code-derived replies: neither has been seen in a log, so their meaning
+      # is unconfirmed and they keep counting as before.
+      seed_targets(creature(id: '1'), creature(id: '2'), creature(id: '3'))
+      play_manipulate('1' => 'You strain', '2' => "You're already manipulating", '3' => took_hold)
+
+      build_manipulate(threshold: 2).execute(live_gs)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #1', 'manipulate friendship #2'])
+    end
+
+    it "tries a creature that answered 'beyond your ken' again on the next pass (nothing is remembered)" do
+      seed_targets(creature(id: '1'), creature(id: '2'))
+      play_manipulate('1' => beyond_ken, '2' => took_hold)
+      mp = build_manipulate(threshold: 1)
+
+      mp.execute(live_gs)
+      mp.instance_variable_set(:@last_manip, Time.now - 200)
+      mp.execute(live_gs)
+
+      expect(sent.count('manipulate friendship #1')).to eq(2)
+    end
+  end
 end
 
 # ===================================================================
@@ -2535,7 +2668,7 @@ RSpec.describe 'Multi-tick simulation' do
     mp.instance_variable_set(:@manip_to_train, false)
     mp.instance_variable_set(:@last_manip, Time.now - 200)
     mp.instance_variable_set(:@ignored_npcs, [])
-    Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 1, noun: 'rat', name: 'a giant rat')])
+    Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(1, 'rat', 'a giant rat')])
 
     gs = double('GameState', danger: false, construct_mode?: false)
     allow(gs).to receive(:construct?).and_return(false)
@@ -2663,8 +2796,8 @@ RSpec.describe 'Nil and type-confused settings' do
     mp.instance_variable_set(:@last_manip, Time.now - 200)
     mp.instance_variable_set(:@ignored_npcs, [])
     Lich::DragonRealms::Creature._set_room([
-                                             OpenStruct.new(id: 1, noun: 'rat', name: 'a giant rat'),
-                                             OpenStruct.new(id: 2, noun: 'kobold', name: 'a kobold')
+                                             Lich::DragonRealms::CreatureInstance.new(1, 'rat', 'a giant rat'),
+                                             Lich::DragonRealms::CreatureInstance.new(2, 'kobold', 'a kobold')
                                            ])
 
     gs = double('GameState', danger: false, construct_mode?: false)
@@ -2904,7 +3037,7 @@ RSpec.describe ManipulateProcess do
   end
 
   def creature(id:, noun: 'rat', name: 'a giant rat')
-    OpenStruct.new(id: id, noun: noun, name: name)
+    Lich::DragonRealms::CreatureInstance.new(id, noun, name)
   end
 
   describe '#manipulate' do
