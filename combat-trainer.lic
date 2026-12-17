@@ -1212,8 +1212,7 @@ class LootProcess
         # (another player picked it up first), there is nothing left to stow:
         # under Lich nil.split is [], which would send a bare "stow " that
         # stows whatever is in hand.
-        item_reg = item.split.join('.*')
-        on_ground = DRRoom.room_objs.grep(/\b#{item_reg}$/)
+        on_ground = DRRoom.room_objs.grep(loot_name_pattern(item))
         if on_ground.empty?
           echo("stow_loot: no #{item} left on the ground to stow, skipping it") if $debug_mode_ct
           return
@@ -1367,15 +1366,18 @@ class LootProcess
   # words in order, any text between them, from a word start to the end of
   # the name, so "ivory tooth" finds "yellowed ivory wolf tooth" and "box"
   # does not find "iron strongbox". Each word is escaped, so it matches as
-  # written. Built once per lootable and kept, as stow_lootables runs on
+  # plain text: a profile entry written as a regular expression
+  # ("(?:senci|tyrium) \w+") finds no item rather than the items it once
+  # matched. Built once per lootable and kept, as stow_lootables runs on
   # every loop tick.
   #
-  # @param item [String] a lootable from the lists, not blank
+  # @param item [String] a lootable from the lists, not blank, or the
+  #   "<adjective> <noun>" a box is re-stowed by
   # @return [Regexp] the same Regexp object on every call for that lootable
-  # @api private
   def loot_name_pattern(item)
     (@loot_name_patterns ||= {})[item] ||= /\b#{item.split.map { |word| Regexp.escape(word) }.join('.*')}$/
   end
+  private :loot_name_pattern
 
   def at_box_limit?
     return false unless @box_loot_limit

@@ -18212,6 +18212,17 @@ RSpec.describe LootProcess do
         expect(box_count(instance)).to eq(0)
       end
 
+      it 'does not raise on a box noun with an unclosed parenthesis and re-stows it by the longer name' do
+        DRRoom.room_objs = ['ironwood crate(']
+        instance = build_loot_process(box_nouns: ['crate('], box_loot_limit: 30, current_box_count: 0)
+
+        stow_with_replies(instance, 'crate(',
+                          'stow crate('          => 'But that is already in your inventory.',
+                          'stow ironwood crate(' => "You put your crate in your traveler's pack.")
+
+        expect(sent).to eq(['stow crate(', 'stow ironwood crate('])
+      end
+
       it 'says, in debug mode, that the crate has no other name to stow it by' do
         DRRoom.room_objs = ['crate']
         instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
@@ -18721,6 +18732,7 @@ RSpec.describe LootProcess do
 
       loot_with_replies(instance, build_game_state)
 
+      expect(sent).to eq(['stow #38900536'])
       expect(instance).to have_received(:pause).with(1).once
     end
 
@@ -18737,7 +18749,9 @@ RSpec.describe LootProcess do
         expect(sent).to eq(['stow #38900536', 'stow sapphire'])
       end
 
-      it 'stows by name every copy when GameObj.loot links none of them' do
+      # Unchanged behaviour: with nothing linked, every copy is stowed by name,
+      # as before ids were used.
+      it 'stows by name every copy when GameObj.loot links none of them (unchanged)' do
         $room_loot = []
         DRRoom.room_objs = ['tiny pink sapphire', 'pale seahorse sapphire']
         instance = build_loot_process(lootables: ['sapphire'])
@@ -18747,7 +18761,7 @@ RSpec.describe LootProcess do
         expect(sent).to eq(['stow sapphire', 'stow sapphire'])
       end
 
-      it 'stows by name when GameObj.loot is nil, before any room object list arrived' do
+      it 'stows by name when GameObj.loot is nil, before any room object list arrived (unchanged)' do
         $room_loot = nil
         DRRoom.room_objs = ['tiny pink sapphire']
         instance = build_loot_process(lootables: ['sapphire'])
@@ -18809,13 +18823,30 @@ RSpec.describe LootProcess do
     # A lootable comes from the profile's loot lists, and a player may write
     # any text there. The pattern takes each word as written.
     context 'with a lootable that holds regular-expression characters' do
-      it 'matches the text as written and does not raise on a parenthesis' do
+      it 'takes parentheses as written: "sapphire (cut)" finds "pink sapphire (cut)", not "pink sapphire cut"' do
         room_holds(ground_item('38900536', 'pink sapphire (cut)'), ground_item('38901225', 'pink sapphire cut'))
         instance = build_loot_process(lootables: ['sapphire (cut)'])
 
         loot_with_replies(instance, build_game_state)
 
         expect(sent).to eq(['stow #38900536'])
+      end
+
+      it 'does not raise on an unclosed parenthesis and stows the item named that way' do
+        room_holds(ground_item('38900536', 'pink sapphire (cut'))
+        instance = build_loot_process(lootables: ['sapphire (cut'])
+
+        expect { loot_with_replies(instance, build_game_state) }.not_to raise_error
+        expect(sent).to eq(['stow #38900536'])
+      end
+
+      it 'finds nothing for an entry written as a regular expression: "(?:senci|tyrium) \\w+"' do
+        room_holds(ground_item('38900536', 'senci stone'), ground_item('38901225', 'tyrium nugget'))
+        instance = build_loot_process(lootables: ['(?:senci|tyrium) \\w+'])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq([])
       end
 
       it 'takes a dot as a dot: "st.ne" does not find a stone' do
@@ -18939,9 +18970,9 @@ RSpec.describe LootProcess do
     it 'builds the pattern for a lootable once and hands back the same one on every later tick' do
       instance = build_loot_process
 
-      first = instance.loot_name_pattern('ivory tooth')
+      first = instance.send(:loot_name_pattern, 'ivory tooth')
 
-      expect(instance.loot_name_pattern('ivory tooth')).to equal(first)
+      expect(instance.send(:loot_name_pattern, 'ivory tooth')).to equal(first)
       expect(first).to match('yellowed ivory wolf tooth')
     end
   end
