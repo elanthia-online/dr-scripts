@@ -5921,7 +5921,10 @@ RSpec.describe HuntingBuddy do
   # started any other way (DRC.wait_for_script_to_complete starts it with
   # start_script and hands the handle back only after it ended) survives the
   # kill: a bescort or restock could walk into the hunting zone with no
-  # combat-trainer.
+  # combat-trainer. From Lich 5.26.0 Script#pause also pauses the children a
+  # script started with Script.start_child, and #unpause restores them, so a
+  # blocking script is paused while hunting-buddy is (covered by lich-5's
+  # specs); a script started any other way runs on.
   describe 'blocking scripts' do
     let(:buddy) { HuntingBuddy.allocate }
     let(:started) { [] }
@@ -5950,6 +5953,20 @@ RSpec.describe HuntingBuddy do
 
         expect(started).to eq([['buff', 'prehunt "two words"']])
         expect(DRC).not_to have_received(:wait_for_script_to_complete)
+      end
+
+      it 'starts the script with Script.start_child alone, the start Lich pauses along with hunting-buddy' do
+        allow(Script).to receive(:start)
+        allow(Script).to receive(:run)
+        started_before = $started_scripts.dup
+
+        buddy.run_blocking_script('bescort', %w[ship_area exit])
+
+        expect(started).to eq([['bescort', 'ship_area exit']])
+        expect(Script).not_to have_received(:start)
+        expect(Script).not_to have_received(:run)
+        expect(DRC).not_to have_received(:wait_for_script_to_complete)
+        expect($started_scripts).to eq(started_before)
       end
 
       it 'starts a script with no arguments with an empty argument string' do
