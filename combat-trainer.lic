@@ -1157,8 +1157,9 @@ class LootProcess
   # Stows one item from the ground, then handles what the stow set off: a full
   # container (drop it, mark it unlootable), a gem pouch that needs tying (tie
   # it, stow again) or a full gem pouch (drop the gem, swap the pouch, pick the
-  # gem up again). A box the game puts away counts toward box_loot_limit, which
-  # {#at_box_limit?} reports to hunting-buddy.
+  # gem up again). A box the game puts away, or a loot_specials entry puts in
+  # its bag, counts once toward box_loot_limit, which {#at_box_limit?} reports
+  # to hunting-buddy.
   #
   # @param item [String] the item as the stow command names it: a box, gem or
   #   loot noun from the lists, or "<adjective> <noun>" when it re-stows a box
@@ -1167,16 +1168,23 @@ class LootProcess
   # @param box [Boolean] whether a stow of this item counts toward
   #   box_loot_limit. Defaults to item being one of the box nouns. The re-stow
   #   after "already in your inventory" names the box by its last two words
-  #   ("ironwood crate"), which is not a box noun, so it passes true.
+  #   ("ironwood crate"), which is not a box noun, so it passes true. When
+  #   those words are the item again (the room lists the box by its noun
+  #   alone), there is no other name to try and the box is left on the ground.
   # @return [void]
   def stow_loot(item, game_state, box: @box_nouns.include?(item))
     Flags.reset('ct-pouch-full')
     Flags.reset('pouch-needs-tie')
     Flags.reset('container-full')
 
+    # A loot_specials entry picks the item up and puts it in its own bag. A box
+    # put away that way counts like a stowed one. When the pick-up or the put
+    # fails, the ordinary stow below handles the item and its reply is the one
+    # that counts, so the box is counted once either way.
     special = @loot_specials.find { |x| x['name'] == item }
-    if special && DRCI.get_item_unsafe(item)
-      return if DRCI.put_away_item?(item, special['bag'])
+    if special && DRCI.get_item_unsafe(item) && DRCI.put_away_item?(item, special['bag'])
+      @current_box_count += 1 if @box_loot_limit && box
+      return
     end
 
     reply = DRC.bput("stow #{item}", *STOW_LOOT_REPLIES)
@@ -1195,7 +1203,15 @@ class LootProcess
           echo("stow_loot: no #{item} left on the ground to stow, skipping it") if $debug_mode_ct
           return
         end
-        return stow_loot(on_ground.split.last(2).join(' '), game_state, box: true)
+        # A box the room lists by its noun alone ("crate") gives the same name
+        # back, and the game would answer the same way for as long as the
+        # script kept asking.
+        retry_name = on_ground.split.last(2).join(' ')
+        if retry_name == item
+          echo("stow_loot: #{item} on the ground has no other name to stow it by, skipping it") if $debug_mode_ct
+          return
+        end
+        return stow_loot(retry_name, game_state, box: true)
       else
         reply = DRC.bput("stow other #{item}", *STOW_LOOT_REPLIES)
       end
@@ -1260,7 +1276,16 @@ class LootProcess
       end
     if items_to_loot.any?
       game_state.sheath_whirlwind_offhand
-      items_to_loot.each { |item| stow_loot(item, game_state) }
+      items_to_loot.each do |item|
+        # Each box stowed moves the count, so the limit is checked again before
+        # every box: two boxes on the ground with one slot left stow only one.
+        if at_box_limit? && @box_nouns.include?(item)
+          echo("stow_lootables: box_loot_limit reached, leaving #{item} on the ground") if $debug_mode_ct
+          next
+        end
+
+        stow_loot(item, game_state)
+      end
       game_state.wield_whirlwind_offhand
     end
     return unless tried_loot
