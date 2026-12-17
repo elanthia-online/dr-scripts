@@ -939,19 +939,20 @@ class InventoryManager
     item
   end
 
-  # The GUI is strictly opt-in via ;inventory-manager gui. HAVE_GTK is only
-  # touched here so the text commands keep working on installs without the
-  # ruby-gtk bindings.
+  # The GUI is strictly opt-in via ;inventory-manager gui. The window toolkit
+  # is only looked at here, so the text commands keep working on installs that
+  # can draw no window at all.
   def launch_gui
-    unless defined?(HAVE_GTK) && HAVE_GTK
-      DRC.message('The GUI needs the ruby-gtk bindings, which are not available in this Lich install.')
+    view = InventoryManagerGui.view_class
+    unless view
+      DRC.message('The GUI needs a Lich session that can open windows (Lich WebUI, or the ruby-gtk bindings on older Lich), and this one cannot.')
       DRC.message('The text commands still work: ;inventory-manager list <name>, ;inventory-manager search <item>')
       return
     end
 
     # Passing self lets the Scan button reuse the same save methods the text
     # commands call, rather than duplicating any of that logic.
-    InventoryManagerGui.new(@item_db_path, @version_string, self).run
+    view.new(@item_db_path, @version_string, self).run
   end
 
   def remove_character_data(name_to_remove)
@@ -971,23 +972,20 @@ class InventoryManager
   end
 end
 
-# Graphical browser for the saved inventory database.
+# Graphical browser for the saved inventory database: what both windows share.
 #
-# A read-only view: scanning stays with the text commands, and this window shows
-# what they have already saved. Reads the same data/inventory.yaml, so it needs
-# no game interaction and is safe to leave open. Built against the GTK3 bindings
-# Lich ships: every widget call must happen inside Gtk.queue because Lich owns
-# the GTK main loop on its own thread.
+# Reads the same data/inventory.yaml the text commands write, so browsing,
+# filtering and exporting need no game interaction and are safe to leave open.
+# Scan is the one part that drives the game, and its save methods only ever run
+# on the script thread: the window queues them, process_jobs runs them.
+#
+# The window itself is a subclass, picked by view_class: InventoryManagerWebGui
+# on a Lich with the native WebUI, InventoryManagerGtkGui on a Lich that still
+# loads GTK. This class holds everything that does not depend on which one:
+# parsing rows, filtering and grouping them into the tree, the scan queue and
+# CSV export. A subclass supplies the window and the status-line hooks
+# (show_status, show_status_link, set_status, scans_queued, scan_finished).
 class InventoryManagerGui
-  COL_LABEL  = 0
-  COL_TERM   = 1
-  COL_DETAIL = 2
-  COL_KIND   = 3
-  COL_WEIGHT = 4
-
-  WEIGHT_NORMAL = 400
-  WEIGHT_BOLD   = 700
-
   # Guards against a container cycle in hand-edited data.
   MAX_NESTING = 8
 
@@ -1065,6 +1063,9 @@ class InventoryManagerGui
 
   SCAN_GROUPS = ['Character', 'Vaults', 'Storage', 'Property and Other'].freeze
 
+  # Shown above the scan choices in either window.
+  SCAN_INTRO = "These send commands to the game. Make sure your character is idle and in\nposition for any scan that needs it. Selected scans run one at a time, with a\nshort pause between each, and one that fails is reported and skipped."
+
   # Columns offered by Export to CSV, in file order. All are on by default: the
   # common case is wanting the lot for a character. "Stored row" is the verbatim
   # database entry, so an export is never lossy even with columns turned off.
@@ -1082,10 +1083,30 @@ class InventoryManagerGui
 
   Row = Struct.new(:character, :source, :name, :container, :nested, :worn, :note, :raw, :location)
 
+  # One line of the tree a window shows: a key unique within one build, the key
+  # of the line it sits under (nil at the top), what it shows, its kind
+  # (character, source, container or item) and the name a wiki lookup or a copy
+  # acts on (empty for the character and source headings). Parents always come
+  # before their children.
+  TreeRow = Struct.new(:key, :parent, :label, :detail, :kind, :term)
+
+  # The tree for one set of filters and the status line that describes it.
+  TreeView = Struct.new(:rows, :status)
+
   # A vault row's spot, the last tag before its inventory type: "(in vault)",
   # "(on a large shelf)", "(in a top drawer)". Never "(in container - ...)",
   # which is how a row saved before spots existed ends.
   LOCATION_TAG = /\s\((#{Regexp.escape(InventoryManager::VAULT_FLOOR)}|(?:on|in) (?!container - )[^()]+)\)\z/
+
+  # The window this Lich can draw, or nil when it can draw none. WebUI is asked
+  # first: on a WebUI build, Gtk and HAVE_GTK can be a compatibility shim over
+  # WebUI itself, and the native page is the better window there.
+  def self.view_class
+    return InventoryManagerWebGui if InventoryManagerWebGui.available?
+    return InventoryManagerGtkGui if InventoryManagerGtkGui.available?
+
+    nil
+  end
 
   # Splits a stored row back into its parts. The inventory_type is always the
   # final parenthetical and never contains nested parens; container annotations
@@ -1171,22 +1192,16 @@ class InventoryManagerGui
     @db_path = db_path
     @version_key = version_key.to_s
     @manager = manager
-    # Scan requests cross threads: queued by GTK signal handlers, drained here by
-    # the script thread.
+    # Scan requests cross threads: queued by the window's handlers, drained by
+    # process_jobs on the script thread.
     @jobs = Queue.new
     @rows = []
-    @window = nil
     @done = false
   end
 
-  def run
-    load_rows
-    DRC.message('No saved inventory yet -- use Scan, or the ;inventory-manager save commands.') if @rows.empty?
-
-    build_window
-
-    # Scans must execute on this thread. They issue game commands and block
-    # waiting on game output, which would deadlock the GTK main loop.
+  # Scans must execute on the script thread. They issue game commands and block
+  # waiting on game output, which neither window's handler thread may do.
+  def process_jobs
     until @done
       job = next_job
       job ? perform_scan(job) : pause(0.2)
@@ -1228,6 +1243,359 @@ class InventoryManagerGui
 
   def characters
     @characters ||= @rows.map(&:character).uniq.sort
+  end
+
+  def all_characters?(scope)
+    scope.nil? || scope.to_s.empty? || scope == ALL_CHARACTERS
+  end
+
+  def rows_for_export(scope)
+    rows = all_characters?(scope) ? @rows : @rows.select { |row| row.character == scope }
+    rows.sort_by { |row| [row.character.to_s, source_label(row.source).to_s, row.name.to_s.downcase] }
+  end
+
+  def export_rows(scope, rows, columns)
+    if columns.empty?
+      show_status('Nothing exported: no columns selected.')
+      return
+    end
+
+    if rows.empty?
+      show_status('Nothing to export for that scope.')
+      return
+    end
+
+    path = export_path(scope)
+    begin
+      write_csv(path, rows, columns)
+    rescue StandardError => e
+      DRC.message("inventory-manager: export failed -- #{e.message}")
+      show_status('Export failed -- see the game window')
+      return
+    end
+
+    DRC.message("inventory-manager: exported #{rows.length} rows to #{path}")
+    show_status_link("Exported #{rows.length} rows to", file_uri(path), path)
+  end
+
+  # Lich sets DATA_DIR absolutely, honouring a --data= override, so exports land
+  # wherever this install actually keeps its data rather than a guessed path.
+  # @db_path is relative, so expanding it is the fallback.
+  def export_directory
+    return DATA_DIR if defined?(DATA_DIR) && DATA_DIR
+
+    File.dirname(File.expand_path(@db_path))
+  end
+
+  # Timestamped so a second export never silently overwrites the first.
+  def export_path(scope)
+    slug = all_characters?(scope) ? 'all' : scope.to_s.downcase.gsub(/[^a-z0-9]+/, '-')
+    File.join(export_directory, "inventory-#{slug}-#{Time.now.strftime('%Y%m%d-%H%M%S')}.csv")
+  end
+
+  def file_uri(path)
+    escaped = path.to_s.tr('\\', '/').gsub(/[ #?%]/) { |char| format('%%%02X', char.ord) }
+    "file:///#{escaped.sub(%r{\A/+}, '')}"
+  end
+
+  def write_csv(path, rows, columns)
+    File.open(path, 'w') do |file|
+      file.puts(columns.map { |column| csv_field(column[:label]) }.join(','))
+      rows.each do |row|
+        file.puts(columns.map { |column| csv_field(export_value(row, column[:key])) }.join(','))
+      end
+    end
+  end
+
+  def export_value(row, key)
+    case key
+    when :source then source_label(row.source)
+    when :nested then row.nested ? 'yes' : 'no'
+    when :worn   then row.worn ? 'yes' : 'no'
+    else row.public_send(key)
+    end
+  end
+
+  # Item names routinely contain commas, and notes contain quotes, so fields are
+  # escaped per RFC 4180 rather than just joined.
+  def csv_field(value)
+    text = value.to_s
+    return text unless text.match?(/[",\r\n]/)
+
+    %("#{text.gsub('"', '""')}")
+  end
+
+  # Runs on the window's handler thread. Nothing here touches the game -- picks
+  # are pushed onto @jobs and executed by the script thread.
+  def queue_scans(selected)
+    if selected.empty?
+      show_status('No scans selected.')
+      return
+    end
+
+    # Before the push: the WebUI window calls this from a host thread, and a
+    # scan the script thread finishes at once must not find Scan still enabled
+    # and then have it disabled for good. Undone by scan_finished once the
+    # queue drains.
+    scans_queued
+    selected.each { |scan| @jobs << scan }
+    show_status("Queued #{selected.length} scan#{selected.length == 1 ? '' : 's'}...")
+    DRC.message("inventory-manager: queued #{selected.map { |scan| scan[:label] }.join(', ')}")
+  end
+
+  # Script thread only -- see process_jobs. Every failure mode is contained
+  # here so one bad scan cannot take down the window or the rest of the queue.
+  def perform_scan(scan)
+    return if @done
+
+    DRC.message("*WARNING: #{scan[:warning]}") if scan[:warning]
+    DRC.message("inventory-manager: scanning #{scan[:label]}...")
+    set_status("Scanning #{scan[:label]}...")
+
+    outcome = run_scan_method(scan)
+    report_outcome(scan, outcome)
+
+    load_rows
+    remaining = @jobs.size
+
+    scan_finished(scan, outcome, remaining)
+
+    # Let the game settle before driving it again. The outcome stays in the
+    # message so the result of the scan just finished is not lost behind it.
+    return if remaining.zero? || @done
+
+    set_status("#{outcome_text(scan, outcome)} -- pausing, #{remaining} left...")
+    pause SCAN_PAUSE
+  end
+
+  def run_scan_method(scan)
+    if defined?(Timeout)
+      Timeout.timeout(SCAN_TIMEOUT) { @manager.send(scan[:method]) }
+    else
+      @manager.send(scan[:method])
+    end
+    :done
+  rescue SystemExit
+    # Several save methods call exit when a precondition fails: wrong guild, book
+    # not found, no stacker configured. From the command line that just ends the
+    # script, but here it would take the whole window down with it.
+    :skipped
+  rescue StandardError => e
+    # Timeout::Error is a StandardError, so a scan stuck retrying lands here too.
+    DRC.message("inventory-manager: #{scan[:label]} error -- #{e.class}: #{e.message}")
+    :failed
+  end
+
+  def outcome_text(scan, outcome)
+    case outcome
+    when :done    then "Finished: #{scan[:label]}"
+    when :skipped then "Skipped: #{scan[:label]} -- requirements not met"
+    else               "Failed: #{scan[:label]} -- see the game window"
+    end
+  end
+
+  def report_outcome(scan, outcome)
+    DRC.message("inventory-manager: #{outcome_text(scan, outcome)}")
+  end
+
+  # Builds the tree for one set of filters: character, then source, then (when
+  # nesting) the containers recorded in the database, then items.
+  def build_tree(query:, character:, nest:)
+    tree = []
+    needle = query.to_s.strip.downcase
+    # Live search sees every keystroke, so a half-typed /pattern( just falls
+    # back to substring matching until it compiles. Only a runaway pattern is
+    # worth telling the user about.
+    timed_out = false
+    matcher = InventoryManager.search_matcher(query) { |error| timed_out = true if error.is_a?(Regexp::TimeoutError) }
+    shown = 0
+    shown_characters = 0
+
+    grouped = @rows.group_by(&:character)
+    grouped.keys.sort.each do |char_name|
+      next if character && character != ALL_CHARACTERS && character != char_name
+
+      char_node = nil
+      char_total = 0
+      by_source = grouped[char_name].group_by { |row| row.source.to_s }
+
+      by_source.keys.sort_by { |source| [SOURCE_ORDER.index(source) || SOURCE_ORDER.length, source] }.each do |source|
+        source_rows = by_source[source]
+        visible = if needle.empty?
+                    source_rows
+                  else
+                    source_rows.select { |row| matcher.call(row.name) || matcher.call(row.container) }
+                  end
+        next if visible.empty?
+
+        char_node ||= add_tree_row(tree, nil, label: char_name, kind: 'character')
+        source_node = add_tree_row(tree, char_node, label: source_label(source), detail: count_label(visible.length), kind: 'source')
+
+        # An item that holds other items becomes a container node instead of a
+        # duplicate leaf, so each item appears exactly once.
+        holders = {}
+        index = {}
+        source_rows.each do |row|
+          holders[row.container] = true if row.container
+          index[row.name] ||= row
+        end
+        nodes = {}
+
+        visible.sort_by { |row| row.name.to_s.downcase }.each do |row|
+          if nest && holders.key?(row.name)
+            ensure_container_node(tree, source_node, index, nodes, row.name)
+          else
+            parent = nest ? ensure_container_node(tree, source_node, index, nodes, row.container) : source_node
+            add_tree_row(tree, parent, label: row.name, detail: detail_for(row, nest), kind: 'item', term: row.name)
+          end
+          shown += 1
+          char_total += 1
+        end
+      end
+
+      next unless char_node
+
+      char_node.detail = count_label(char_total)
+      shown_characters += 1
+    end
+
+    # Counts describe what is actually on screen, so they stay in step with the
+    # character filter and the search box.
+    status = if needle.empty?
+               "#{shown} items across #{shown_characters} character#{'s' unless shown_characters == 1}"
+             else
+               "#{shown} match#{shown == 1 ? '' : 'es'} for \"#{query.to_s.strip}\"" \
+                 "#{' (pattern took too long, results incomplete)' if timed_out}"
+             end
+    TreeView.new(tree, status)
+  end
+
+  # Containers become their own nodes, re-parented under whatever holds them so
+  # the nesting recorded in the database shows up as real hierarchy.
+  def ensure_container_node(tree, source_node, index, nodes, name, depth = 0)
+    return source_node if name.nil? || name.to_s.empty?
+    return nodes[name] if nodes.key?(name)
+    return source_node if depth > MAX_NESTING
+
+    record = index[name]
+    parent = if record && record.container && record.container != name
+               ensure_container_node(tree, source_node, index, nodes, record.container, depth + 1)
+             else
+               source_node
+             end
+
+    nodes[name] = add_tree_row(tree, parent, label: name, detail: container_detail(record), kind: 'container', term: name)
+  end
+
+  # A container node still needs to say whether it is worn, since promoting it
+  # out of the item list drops the detail it would have carried as a leaf.
+  def container_detail(record)
+    record && record.worn ? 'container, worn' : 'container'
+  end
+
+  # Keys only need to be unique within one build: a window shows one build at a
+  # time, and a short key keeps the WebUI payload small.
+  def add_tree_row(tree, parent, label:, kind:, detail: '', term: '')
+    row = TreeRow.new("r#{tree.length + 1}", parent&.key, label.to_s, detail.to_s, kind.to_s, term.to_s)
+    tree << row
+    row
+  end
+
+  def detail_for(row, nest)
+    parts = []
+    parts << 'worn' if row.worn
+    parts << row.note if row.note
+    # The location already names the shelf an item sits straight on.
+    if row.container && !nest && row.container != self.class.furniture_in(row.location)
+      parts << "#{row.nested ? 'nested in' : 'in'} #{row.container}"
+    end
+    parts << row.location if row.location
+    parts.join(', ')
+  end
+
+  def count_label(count)
+    "#{count} item#{count == 1 ? '' : 's'}"
+  end
+
+  def source_label(source)
+    return SOURCE_LABELS[source] if SOURCE_LABELS.key?(source)
+
+    source.to_s.empty? ? 'Unsorted' : source.to_s.tr('_', ' ').capitalize
+  end
+
+  def open_wiki(name)
+    term = self.class.wiki_term(name)
+    if term.empty?
+      DRC.message('Select an item first.')
+      return
+    end
+
+    DRC.message("Elanthipedia lookup: #{term}")
+    open_uri("#{WIKI_SEARCH}#{self.class.url_escape(term)}")
+  end
+
+  # Shared by the wiki lookup and the exported-file link.
+  def open_uri(uri)
+    return if open_in_view(uri)
+    return if open_via_os(uri)
+
+    DRC.message("Could not open #{uri}")
+  end
+
+  # A window toolkit that can open a link itself does so here; the WebUI page
+  # cannot, so the system opener is used.
+  def open_in_view(_uri)
+    false
+  end
+
+  def open_via_os(url)
+    case RbConfig::CONFIG['host_os']
+    when /mswin|mingw|cygwin/
+      # rundll32 takes the URL as one argument, so the & in the query string is
+      # never handed to a shell for interpretation.
+      system('rundll32', 'url.dll,FileProtocolHandler', url)
+    when /darwin/
+      system('open', url)
+    else
+      system('xdg-open', url)
+    end
+  rescue StandardError
+    false
+  end
+end
+
+# The GTK window, for a Lich that still loads GTK (5.26.0 and earlier).
+#
+# Built against the GTK3 bindings Lich ships: every widget call must happen
+# inside Gtk.queue because Lich owns the GTK main loop on its own thread. Lich
+# retires GTK in favour of its native WebUI, so once the supported Lich floor
+# has the WebUI this class, its view_class branch and its specs go.
+class InventoryManagerGtkGui < InventoryManagerGui
+  COL_LABEL  = 0
+  COL_TERM   = 1
+  COL_DETAIL = 2
+  COL_KIND   = 3
+  COL_WEIGHT = 4
+
+  WEIGHT_NORMAL = 400
+  WEIGHT_BOLD   = 700
+
+  def self.available?
+    defined?(HAVE_GTK) && HAVE_GTK ? true : false
+  end
+
+  def initialize(db_path, version_key, manager = nil)
+    super
+    @window = nil
+  end
+
+  def run
+    load_rows
+    DRC.message('No saved inventory yet -- use Scan, or the ;inventory-manager save commands.') if @rows.empty?
+
+    build_window
+
+    process_jobs
   end
 
   def build_window
@@ -1448,39 +1816,6 @@ class InventoryManagerGui
     dialog.show_all
   end
 
-  def all_characters?(scope)
-    scope.nil? || scope.to_s.empty? || scope == ALL_CHARACTERS
-  end
-
-  def rows_for_export(scope)
-    rows = all_characters?(scope) ? @rows : @rows.select { |row| row.character == scope }
-    rows.sort_by { |row| [row.character.to_s, source_label(row.source).to_s, row.name.to_s.downcase] }
-  end
-
-  def export_rows(scope, rows, columns)
-    if columns.empty?
-      show_status('Nothing exported: no columns selected.')
-      return
-    end
-
-    if rows.empty?
-      show_status('Nothing to export for that scope.')
-      return
-    end
-
-    path = export_path(scope)
-    begin
-      write_csv(path, rows, columns)
-    rescue StandardError => e
-      DRC.message("inventory-manager: export failed -- #{e.message}")
-      show_status('Export failed -- see the game window')
-      return
-    end
-
-    DRC.message("inventory-manager: exported #{rows.length} rows to #{path}")
-    show_status_link("Exported #{rows.length} rows to", file_uri(path), path)
-  end
-
   # The full path, as a link that opens the file. Written as markup, so plain
   # status updates have to turn markup back off again -- see show_status.
   def show_status_link(text, uri, label)
@@ -1499,55 +1834,8 @@ class InventoryManagerGui
     @status.text = text
   end
 
-  # Lich sets DATA_DIR absolutely, honouring a --data= override, so exports land
-  # wherever this install actually keeps its data rather than a guessed path.
-  # @db_path is relative, so expanding it is the fallback.
-  def export_directory
-    return DATA_DIR if defined?(DATA_DIR) && DATA_DIR
-
-    File.dirname(File.expand_path(@db_path))
-  end
-
-  # Timestamped so a second export never silently overwrites the first.
-  def export_path(scope)
-    slug = all_characters?(scope) ? 'all' : scope.to_s.downcase.gsub(/[^a-z0-9]+/, '-')
-    File.join(export_directory, "inventory-#{slug}-#{Time.now.strftime('%Y%m%d-%H%M%S')}.csv")
-  end
-
-  def file_uri(path)
-    escaped = path.to_s.tr('\\', '/').gsub(/[ #?%]/) { |char| format('%%%02X', char.ord) }
-    "file:///#{escaped.sub(%r{\A/+}, '')}"
-  end
-
   def escape_markup(text)
     text.to_s.gsub('&', '&amp;').gsub('<', '&lt;').gsub('>', '&gt;').gsub('"', '&quot;')
-  end
-
-  def write_csv(path, rows, columns)
-    File.open(path, 'w') do |file|
-      file.puts(columns.map { |column| csv_field(column[:label]) }.join(','))
-      rows.each do |row|
-        file.puts(columns.map { |column| csv_field(export_value(row, column[:key])) }.join(','))
-      end
-    end
-  end
-
-  def export_value(row, key)
-    case key
-    when :source then source_label(row.source)
-    when :nested then row.nested ? 'yes' : 'no'
-    when :worn   then row.worn ? 'yes' : 'no'
-    else row.public_send(key)
-    end
-  end
-
-  # Item names routinely contain commas, and notes contain quotes, so fields are
-  # escaped per RFC 4180 rather than just joined.
-  def csv_field(value)
-    text = value.to_s
-    return text unless text.match?(/[",\r\n]/)
-
-    %("#{text.gsub('"', '""')}")
   end
 
   # Runs on the GTK thread from the Scan button. Nothing here touches the game --
@@ -1559,7 +1847,7 @@ class InventoryManagerGui
     dialog.add_button('Cancel', Gtk::ResponseType::CANCEL)
     dialog.add_button('Run selected', Gtk::ResponseType::ACCEPT)
 
-    intro = Gtk::Label.new("These send commands to the game. Make sure your character is idle and in\nposition for any scan that needs it. Selected scans run one at a time, with a\nshort pause between each, and one that fails is reported and skipped.")
+    intro = Gtk::Label.new(SCAN_INTRO)
     intro.xalign = 0
     dialog.content_area.pack_start(intro, expand: false, fill: false, padding: 6)
 
@@ -1604,77 +1892,20 @@ class InventoryManagerGui
     dialog.show_all
   end
 
-  def queue_scans(selected)
-    if selected.empty?
-      show_status('No scans selected.')
-      return
-    end
-
-    selected.each { |scan| @jobs << scan }
-    # Re-enabled by perform_scan once the queue drains.
+  # Runs on the GTK thread, from queue_scans. Re-enabled by scan_finished once
+  # the queue drains.
+  def scans_queued
     @scan_button.sensitive = false if @scan_button
-    show_status("Queued #{selected.length} scan#{selected.length == 1 ? '' : 's'}...")
-    DRC.message("inventory-manager: queued #{selected.map { |scan| scan[:label] }.join(', ')}")
   end
 
-  # Script thread only -- see the comment in run. Every failure mode is contained
-  # here so one bad scan cannot take down the window or the rest of the queue.
-  def perform_scan(scan)
-    return if @done
-
-    DRC.message("*WARNING: #{scan[:warning]}") if scan[:warning]
-    DRC.message("inventory-manager: scanning #{scan[:label]}...")
-    set_status("Scanning #{scan[:label]}...")
-
-    outcome = run_scan_method(scan)
-    report_outcome(scan, outcome)
-
-    load_rows
-    remaining = @jobs.size
-
+  # Script thread, from perform_scan.
+  def scan_finished(scan, outcome, remaining)
     Gtk.queue do
       @redraw&.call
       # refill rewrites the status line, so the result goes on after it.
       show_status(outcome_text(scan, outcome))
       @scan_button.sensitive = true if @scan_button && remaining.zero?
     end
-
-    # Let the game settle before driving it again. The outcome stays in the
-    # message so the result of the scan just finished is not lost behind it.
-    return if remaining.zero? || @done
-
-    set_status("#{outcome_text(scan, outcome)} -- pausing, #{remaining} left...")
-    pause SCAN_PAUSE
-  end
-
-  def run_scan_method(scan)
-    if defined?(Timeout)
-      Timeout.timeout(SCAN_TIMEOUT) { @manager.send(scan[:method]) }
-    else
-      @manager.send(scan[:method])
-    end
-    :done
-  rescue SystemExit
-    # Several save methods call exit when a precondition fails: wrong guild, book
-    # not found, no stacker configured. From the command line that just ends the
-    # script, but here it would take the whole window down with it.
-    :skipped
-  rescue StandardError => e
-    # Timeout::Error is a StandardError, so a scan stuck retrying lands here too.
-    DRC.message("inventory-manager: #{scan[:label]} error -- #{e.class}: #{e.message}")
-    :failed
-  end
-
-  def outcome_text(scan, outcome)
-    case outcome
-    when :done    then "Finished: #{scan[:label]}"
-    when :skipped then "Skipped: #{scan[:label]} -- requirements not met"
-    else               "Failed: #{scan[:label]} -- see the game window"
-    end
-  end
-
-  def report_outcome(scan, outcome)
-    DRC.message("inventory-manager: #{outcome_text(scan, outcome)}")
   end
 
   def set_status(text)
@@ -1683,96 +1914,16 @@ class InventoryManagerGui
 
   def refill(store, status, query:, character:, nest:)
     store.clear
-    needle = query.to_s.strip.downcase
-    # Live search sees every keystroke, so a half-typed /pattern( just falls
-    # back to substring matching until it compiles. Only a runaway pattern is
-    # worth telling the user about.
-    timed_out = false
-    matcher = InventoryManager.search_matcher(query) { |error| timed_out = true if error.is_a?(Regexp::TimeoutError) }
-    shown = 0
-    shown_characters = 0
-
-    grouped = @rows.group_by(&:character)
-    grouped.keys.sort.each do |char_name|
-      next if character && character != ALL_CHARACTERS && character != char_name
-
-      char_iter = nil
-      char_total = 0
-      by_source = grouped[char_name].group_by { |row| row.source.to_s }
-
-      by_source.keys.sort_by { |source| [SOURCE_ORDER.index(source) || SOURCE_ORDER.length, source] }.each do |source|
-        source_rows = by_source[source]
-        visible = if needle.empty?
-                    source_rows
-                  else
-                    source_rows.select { |row| matcher.call(row.name) || matcher.call(row.container) }
-                  end
-        next if visible.empty?
-
-        char_iter ||= append_row(store, nil, label: char_name, kind: 'character', weight: WEIGHT_BOLD)
-        source_iter = append_row(store, char_iter, label: source_label(source), detail: count_label(visible.length), kind: 'source', weight: WEIGHT_BOLD)
-
-        # An item that holds other items becomes a container node instead of a
-        # duplicate leaf, so each item appears exactly once.
-        holders = {}
-        index = {}
-        source_rows.each do |row|
-          holders[row.container] = true if row.container
-          index[row.name] ||= row
-        end
-        nodes = {}
-
-        visible.sort_by { |row| row.name.to_s.downcase }.each do |row|
-          if nest && holders.key?(row.name)
-            ensure_container_node(store, source_iter, index, nodes, row.name)
-          else
-            parent = nest ? ensure_container_node(store, source_iter, index, nodes, row.container) : source_iter
-            append_row(store, parent, label: row.name, detail: detail_for(row, nest), kind: 'item', term: row.name)
-          end
-          shown += 1
-          char_total += 1
-        end
-      end
-
-      next unless char_iter
-
-      char_iter[COL_DETAIL] = count_label(char_total)
-      shown_characters += 1
+    tree = build_tree(query: query, character: character, nest: nest)
+    iters = {}
+    tree.rows.each do |row|
+      weight = row.kind == 'item' ? WEIGHT_NORMAL : WEIGHT_BOLD
+      iters[row.key] = append_row(store, iters[row.parent], label: row.label, detail: row.detail, kind: row.kind, weight: weight, term: row.term)
     end
 
-    # Counts describe what is actually on screen, so they stay in step with the
-    # character filter and the search box.
     # Same markup reset as show_status: a search for "&" must not break the label.
     status.use_markup = false if status.respond_to?(:use_markup=)
-    status.text = if needle.empty?
-                    "#{shown} items across #{shown_characters} character#{'s' unless shown_characters == 1}"
-                  else
-                    "#{shown} match#{shown == 1 ? '' : 'es'} for \"#{query.to_s.strip}\"" \
-                      "#{' (pattern took too long, results incomplete)' if timed_out}"
-                  end
-  end
-
-  # Containers become their own nodes, re-parented under whatever holds them so
-  # the nesting recorded in the database shows up as real hierarchy.
-  def ensure_container_node(store, source_iter, index, nodes, name, depth = 0)
-    return source_iter if name.nil? || name.to_s.empty?
-    return nodes[name] if nodes.key?(name)
-    return source_iter if depth > MAX_NESTING
-
-    record = index[name]
-    parent = if record && record.container && record.container != name
-               ensure_container_node(store, source_iter, index, nodes, record.container, depth + 1)
-             else
-               source_iter
-             end
-
-    nodes[name] = append_row(store, parent, label: name, detail: container_detail(record), kind: 'container', weight: WEIGHT_BOLD, term: name)
-  end
-
-  # A container node still needs to say whether it is worn, since promoting it
-  # out of the item list drops the detail it would have carried as a leaf.
-  def container_detail(record)
-    record && record.worn ? 'container, worn' : 'container'
+    status.text = tree.status
   end
 
   def append_row(store, parent, label:, kind:, detail: '', weight: WEIGHT_NORMAL, term: '')
@@ -1783,28 +1934,6 @@ class InventoryManagerGui
     iter[COL_KIND]   = kind.to_s
     iter[COL_WEIGHT] = weight
     iter
-  end
-
-  def detail_for(row, nest)
-    parts = []
-    parts << 'worn' if row.worn
-    parts << row.note if row.note
-    # The location already names the shelf an item sits straight on.
-    if row.container && !nest && row.container != self.class.furniture_in(row.location)
-      parts << "#{row.nested ? 'nested in' : 'in'} #{row.container}"
-    end
-    parts << row.location if row.location
-    parts.join(', ')
-  end
-
-  def count_label(count)
-    "#{count} item#{count == 1 ? '' : 's'}"
-  end
-
-  def source_label(source)
-    return SOURCE_LABELS[source] if SOURCE_LABELS.key?(source)
-
-    source.to_s.empty? ? 'Unsorted' : source.to_s.tr('_', ' ').capitalize
   end
 
   def expand_top_level(view, store)
@@ -1849,43 +1978,9 @@ class InventoryManagerGui
     end
   end
 
-  def open_wiki(name)
-    term = self.class.wiki_term(name)
-    if term.empty?
-      DRC.message('Select an item first.')
-      return
-    end
-
-    DRC.message("Elanthipedia lookup: #{term}")
-    open_uri("#{WIKI_SEARCH}#{self.class.url_escape(term)}")
-  end
-
-  # Shared by the wiki lookup and the exported-file link.
-  def open_uri(uri)
-    return if open_via_gtk(uri)
-    return if open_via_os(uri)
-
-    DRC.message("Could not open #{uri}")
-  end
-
-  def open_via_gtk(url)
+  def open_in_view(url)
     Gtk.show_uri_on_window(@window, url, 0)
     true
-  rescue StandardError
-    false
-  end
-
-  def open_via_os(url)
-    case RbConfig::CONFIG['host_os']
-    when /mswin|mingw|cygwin/
-      # rundll32 takes the URL as one argument, so the & in the query string is
-      # never handed to a shell for interpretation.
-      system('rundll32', 'url.dll,FileProtocolHandler', url)
-    when /darwin/
-      system('open', url)
-    else
-      system('xdg-open', url)
-    end
   rescue StandardError
     false
   end
@@ -1905,6 +2000,621 @@ class InventoryManagerGui
     CharSettings['gui_height']   = @window.allocation.height
   rescue StandardError
     nil
+  end
+end
+
+# The native Lich WebUI window, for a Lich that ships the WebUI (contract 2.x).
+#
+# The page is rendered from the state below rather than holding it in widgets.
+# Its callbacks and background renders run on Lich's host threads, where
+# Script.current is nil and game commands, pause and CharSettings are not
+# available. So a handler only changes that state, under @lock, and re-renders;
+# scans go onto @jobs for process_jobs, and CharSettings is read and written in
+# run, on the script thread. Nothing re-renders while holding @lock, because a
+# background render takes the page's render lock and then @lock.
+class InventoryManagerWebGui < InventoryManagerGui
+  WEBUI_CONTRACT_MAJOR = '2'
+
+  PAGE_ID          = 'inventory-manager'
+  EXPORT_DIALOG_ID = 'inventory-manager-export'
+  SCAN_DIALOG_ID   = 'inventory-manager-scans'
+
+  # Window size, in pixels, until the first close remembers one.
+  DEFAULT_SIZE = [760, 560].freeze
+
+  # The page is one message, so the whole table goes to the window on every
+  # render. The contract caps a table at 10,000 rows (Contract::BOUNDS) and a
+  # message at 2 MiB (Contract::WIRE_LIMITS). The table stops at whichever of
+  # these it reaches first; the byte budget leaves the rest of the page room
+  # under 2 MiB. A row costs its own text plus TABLE_ROW_OVERHEAD bytes of JSON,
+  # rounded up from a measured render. The search box and the character filter
+  # still reach every row.
+  MAX_TABLE_ROWS     = 10_000
+  TABLE_BYTE_BUDGET  = 1_536 * 1024
+  TABLE_ROW_OVERHEAD = 80
+
+  TABLE_COLUMNS = [
+    { key: 'item', label: 'Item', expand: true, resizable: true },
+    { key: 'details', label: 'Details', resizable: true }
+  ].freeze
+
+  SEARCH_PLACEHOLDER = 'Search items and containers (/regex/ works too)'
+
+  # Whether this Lich can draw the page: the WebUI author API is loaded, speaks
+  # the contract this page was written against, and windows are not turned off
+  # (--no-gui). Lich 5.26.0 ships the WebUI code without loading it, so there
+  # webui_contract_version is undefined and the GTK window is used instead.
+  def self.available?
+    return false unless defined?(Lich::API) && Lich::API.respond_to?(:webui_contract_version)
+    return false unless Lich::API.webui_contract_version.to_s.split('.').first == WEBUI_CONTRACT_MAJOR
+    return false unless defined?(Lich::WebUI) && Lich::WebUI.respond_to?(:presentation_enabled?)
+
+    Lich::WebUI.presentation_enabled? == true
+  rescue StandardError
+    false
+  end
+
+  # Which rows start expanded: everything while searching, otherwise just the
+  # characters, unless Expand all or Collapse all said otherwise since.
+  def self.expand_row?(row, expansion, query)
+    case expansion
+    when :all  then true
+    when :none then false
+    else query.to_s.strip.empty? ? row.kind == 'character' : true
+    end
+  end
+
+  # What one tree row costs in the rendered page, in bytes.
+  def self.row_bytes(row)
+    row.key.bytesize + row.parent.to_s.bytesize + row.label.bytesize + row.detail.bytesize + TABLE_ROW_OVERHEAD
+  end
+
+  # The table rows for a tree. Only a row with something under it can expand.
+  # Parents come before their children, so cutting the tail never leaves a row
+  # pointing at a parent that was cut.
+  def self.table_rows(tree_rows, expansion, query)
+    parents = tree_rows.each_with_object({}) { |row, found| found[row.parent] = true if row.parent }
+    budget = TABLE_BYTE_BUDGET
+    tree_rows.each_with_object([]) do |row, rows|
+      budget -= row_bytes(row)
+      break rows if rows.length >= MAX_TABLE_ROWS || budget.negative?
+
+      entry = { key: row.key, cells: { 'item' => row.label, 'details' => row.detail } }
+      entry[:parent] = row.parent if row.parent
+      entry[:expanded] = true if parents.key?(row.key) && expand_row?(row, expansion, query)
+      rows << entry
+    end
+  end
+
+  # The WebUI contract has no clipboard, so Copy name hands the name to the
+  # system's own clipboard tool, the way links go to the system's opener.
+  def self.clipboard_commands
+    case RbConfig::CONFIG['host_os']
+    when /mswin|mingw|cygwin/ then [['clip']]
+    when /darwin/ then [['pbcopy']]
+    else [['wl-copy'], ['xclip', '-selection', 'clipboard'], ['xsel', '--clipboard', '--input']]
+    end
+  end
+
+  def initialize(db_path, version_key, manager = nil)
+    super
+    @lock = Monitor.new
+    @owner = nil
+    @page = nil
+    @query = ''
+    @character = ALL_CHARACTERS
+    @nest = true
+    @expansion = :default
+    # Part of the table's key. A new key is a new table, which takes the
+    # expansion this script declares instead of what the viewer last clicked,
+    # as a GTK redraw does.
+    @tree_revision = 0
+    @tree_rows = []
+    @table_rows = []
+    @terms = {}
+    @character_options = [ALL_CHARACTERS]
+    @selected_key = nil
+    @status = ''
+    # Set while the table is cut short. Kept apart from @status so every later
+    # status message (a scan outcome, an export, a copy) still carries it.
+    @truncation = nil
+    @export_uri = nil
+    @copied = nil
+    @copy_revision = 0
+    @scanning = false
+    @dialogs = {}
+  end
+
+  def run
+    # The owner must be captured here, on the script thread.
+    @owner = Script.current
+    load_rows
+    DRC.message('No saved inventory yet -- use Scan, or the ;inventory-manager save commands.') if @rows.empty?
+    synchronize { redraw_view }
+    return unless open_window
+
+    process_jobs
+    remember_geometry
+  ensure
+    close_window
+  end
+
+  def synchronize(&block)
+    @lock.synchronize(&block)
+  end
+
+  # A scan reloads on the script thread while a render may be reading.
+  def load_rows
+    synchronize { super }
+  end
+
+  # Window -------------------------------------------------------------------
+
+  def open_window
+    gui = self
+    # The configure handler makes the page own its geometry, so it opens where
+    # CharSettings says, as the GTK window does; the page records each measure.
+    @page = Lich::API.webui_page(owner: @owner, id: PAGE_ID, title: 'Inventory Manager', props: page_props,
+                                 on: { close: proc { gui.window_closed }, configure: proc {} }) do |ui|
+      gui.render(ui)
+    end
+    Lich::API.webui_refresh(@page)
+    Lich::API.webui_start
+    return true if Lich::API.webui_open(page: @page)
+
+    DRC.message('inventory-manager: could not open the GUI window.')
+    false
+  rescue StandardError => e
+    DRC.message("inventory-manager: could not open the GUI window -- #{e.class}: #{e.message}")
+    false
+  end
+
+  # Script thread: CharSettings belongs to the running script.
+  def page_props
+    width    = CharSettings['gui_width'].to_i
+    height   = CharSettings['gui_height'].to_i
+    position = CharSettings['gui_position']
+    props = { size: [width.positive? ? width.clamp(1, 65_536) : DEFAULT_SIZE[0],
+                     height.positive? ? height.clamp(1, 65_536) : DEFAULT_SIZE[1]],
+              density: :compact, viewport: true, bare: true }
+    props[:position] = position.map { |value| value.to_i.clamp(-65_536, 65_536) } if position.is_a?(Array) && position.length == 2
+    props
+  end
+
+  # The window's own close button, on a host thread. The script thread notices
+  # @done, saves the geometry and closes the page.
+  def window_closed
+    @done = true
+    drain_jobs
+  end
+
+  # Script thread. The page keeps its last measure after it closes.
+  def remember_geometry
+    geometry = @page&.window_geometry
+    return unless geometry && geometry[:width].to_i.positive? && geometry[:height].to_i.positive?
+
+    position = Array(geometry[:position])
+    CharSettings['gui_position'] = position.map(&:to_i) if position.length == 2
+    CharSettings['gui_width']    = geometry[:width].to_i
+    CharSettings['gui_height']   = geometry[:height].to_i
+  rescue StandardError
+    nil
+  end
+
+  # Unregisters the page. Any dialog still open goes when the script ends,
+  # which retires everything this script owns.
+  def close_window
+    @done = true
+    Lich::WebUI.close(@page) if @page
+  rescue StandardError
+    nil
+  end
+
+  # Wraps a WebUI callback. A failure is reported rather than left to the host
+  # dispatcher, and the page re-renders afterwards unless refresh is false.
+  def callback(refresh: true, &block)
+    gui = self
+    proc do |event|
+      block.call(event)
+    rescue StandardError => e
+      DRC.message("inventory-manager: GUI error -- #{e.class}: #{e.message}")
+    ensure
+      gui.refresh if refresh
+    end
+  end
+
+  def refresh
+    page = @page
+    return if page.nil? || @done
+
+    Lich::API.webui_refresh(page)
+  rescue StandardError => e
+    DRC.message("inventory-manager: GUI refresh failed -- #{e.class}: #{e.message}") unless @done
+  end
+
+  # Rebuilds the tree for the current filters, as a GTK redraw does: a new
+  # table, nothing selected, the default expansion. Callers hold the lock.
+  def redraw_view
+    @character = ALL_CHARACTERS unless all_characters?(@character) || characters.include?(@character)
+    tree = build_tree(query: @query, character: @character, nest: @nest)
+    @tree_rows = tree.rows
+    @terms = tree.rows.to_h { |row| [row.key, row.term] }
+    @selected_key = nil
+    @expansion = :default
+    @table_rows = self.class.table_rows(@tree_rows, @expansion, @query)
+    @status = tree.status
+    @truncation = if @table_rows.length < @tree_rows.length
+                    "showing the first #{@table_rows.length} of #{@tree_rows.length} lines, search or pick a character to narrow it"
+                  end
+    @export_uri = nil
+    @character_options = [ALL_CHARACTERS, *characters]
+    @tree_revision += 1
+  end
+
+  def snapshot
+    synchronize do
+      { query: @query, character: @character, nest: @nest, options: @character_options, rows: @table_rows,
+        revision: @tree_revision, status: [@status, @truncation].compact.join(' -- '), export_uri: @export_uri, copied: @copied,
+        copy_revision: @copy_revision, scanning: @scanning }
+    end
+  end
+
+  # Runs on whichever thread renders. The builder evaluates each nested block
+  # with itself as self, so those blocks reach this object only through gui
+  # and read state only from the snapshot.
+  def render(ui)
+    gui = self
+    state = snapshot
+    revision = state[:revision]
+    can_scan = !@manager.nil?
+    options = state[:options].map { |name| { value: name, label: name } }
+
+    ui.stack(key: 'inventory', gap: 4, margin: 4, fill: true) do
+      ui.columns(key: 'controls', count: 6, weights: [6, 2, 2, 2, 1, 1], compact: true, row_align: :end, gap: 4) do
+        ui.text_input(slot: '0', key: 'search', search: true, value: state[:query], change_mode: :input,
+                      placeholder: SEARCH_PLACEHOLDER,
+                      on: { change: gui.callback { |event| gui.search_changed(event.payload[:value]) } })
+        ui.select(slot: '1', key: 'character', options: options, value: state[:character],
+                  on: { change: gui.callback { |event| gui.character_changed(event.payload[:value]) } })
+        # Sits against the dropdown so it reads as "export what this is showing".
+        ui.button(slot: '2', key: 'export', label: 'Export to CSV',
+                  tooltip: 'Export everything for whichever character the dropdown is showing',
+                  on: { activate: gui.callback(refresh: false) { gui.show_export_dialog } })
+        ui.checkbox(slot: '3', key: 'nest', label: 'Nest containers', checked: state[:nest],
+                    on: { change: gui.callback { |event| gui.nest_changed(event.payload[:value]) } })
+        ui.button(slot: '4', key: 'scan', label: 'Scan', disabled: !can_scan || state[:scanning],
+                  tooltip: can_scan ? 'Choose which saves to run in the game' : 'Scanning is unavailable',
+                  on: { activate: gui.callback(refresh: false) { gui.show_scan_dialog } })
+        ui.button(slot: '5', key: 'reload', label: 'Reload', tooltip: 'Re-read the database from disk',
+                  on: { activate: gui.callback { gui.reload } })
+      end
+      # Right-clicking the tree opens item-menu. The table does not select the
+      # row under a right-click, so the menu acts on the selected row.
+      ui.group(key: 'tree-box', context_menu: 'item-menu', fill: true, border_width: 0) do
+        ui.table(key: "tree-#{revision}", headers: true, selection: :single, fill: true, search_column: 'item',
+                 columns: TABLE_COLUMNS, rows: state[:rows],
+                 on: { selection_change: gui.callback(refresh: false) { |event| gui.row_selected(Array(event.payload[:rows]).first, revision) },
+                       row_activate: gui.callback(refresh: false) { |event| gui.row_activated(event, revision) },
+                       # Bound so the host records what the viewer opened and
+                       # keeps it open across renders; nothing else to do.
+                       row_toggle: proc {} })
+      end
+      ui.columns(key: 'actions', count: 5, weights: [8, 1, 1, 1, 1], compact: true, row_align: :center, gap: 4) do
+        ui.text(slot: '0', key: 'status', content: state[:status].to_s, wrap: true)
+        ui.button(slot: '1', key: 'open-export', label: 'Open file', hidden: state[:export_uri].nil?,
+                  tooltip: 'Open the exported file', on: { activate: gui.callback(refresh: false) { gui.open_export } })
+        ui.button(slot: '2', key: 'expand-all', label: 'Expand all', on: { activate: gui.callback { gui.expand_all(true) } })
+        ui.button(slot: '3', key: 'collapse-all', label: 'Collapse all', on: { activate: gui.callback { gui.expand_all(false) } })
+        ui.button(slot: '4', key: 'wiki', label: 'Elanthipedia',
+                  on: { activate: gui.callback(refresh: false) { gui.open_wiki(gui.selected_term) } })
+      end
+      if state[:copied]
+        ui.text_input(key: "copied-#{state[:copy_revision]}", label: 'Name to copy', value: state[:copied], read_only: true)
+      end
+      ui.group(key: 'item-menu', menu: :context) do
+        ui.button(key: 'menu-wiki', label: 'Look up selected item on Elanthipedia',
+                  on: { activate: gui.callback(refresh: false) { gui.open_wiki(gui.selected_term) } })
+        ui.button(key: 'menu-copy', label: 'Copy selected item name',
+                  on: { activate: gui.callback { gui.copy_to_clipboard(gui.selected_term) } })
+      end
+    end
+  end
+
+  # Filters ------------------------------------------------------------------
+
+  def search_changed(text)
+    synchronize do
+      @query = text.to_s
+      redraw_view
+    end
+  end
+
+  def character_changed(name)
+    synchronize do
+      @character = name.to_s.empty? ? ALL_CHARACTERS : name.to_s
+      redraw_view
+    end
+  end
+
+  def nest_changed(value)
+    synchronize do
+      @nest = value ? true : false
+      redraw_view
+    end
+  end
+
+  def reload
+    synchronize do
+      load_rows
+      redraw_view
+    end
+  end
+
+  # A new table key starts the page with nothing selected, so the selection is
+  # dropped here too, as redraw_view does.
+  def expand_all(expanded)
+    synchronize do
+      @expansion = expanded ? :all : :none
+      @table_rows = self.class.table_rows(@tree_rows, @expansion, @query)
+      @selected_key = nil
+      @tree_revision += 1
+    end
+  end
+
+  # A selection on a table the page has since replaced names a row of an older
+  # tree, so it is ignored.
+  def row_selected(key, revision)
+    synchronize { @selected_key = key if revision == @tree_revision }
+  end
+
+  def selected_term
+    synchronize { @terms[@selected_key].to_s }
+  end
+
+  # Double-clicking an item or container looks it up; double-clicking a
+  # heading opens or closes it, for the viewer that clicked.
+  def row_activated(event, revision)
+    key = event.payload[:row]
+    term = synchronize { revision == @tree_revision ? @terms[key] : nil }
+    return if term.nil?
+    return open_wiki(term) unless term.empty?
+
+    table = event.component.cid
+    expanded = Array(event.page.get(table, :expanded, viewer: event.viewer_id))
+    expanded = expanded.include?(key) ? expanded - [key] : expanded + [key]
+    event.page.set(table, :expanded, expanded, viewer: event.viewer_id)
+  end
+
+  # Status line --------------------------------------------------------------
+
+  def show_status(text)
+    synchronize do
+      @status = text
+      @export_uri = nil
+    end
+  end
+
+  # The page cannot link to a file (Markdown links are http and https only), so
+  # the status line names the file and Open file beside it opens it.
+  def show_status_link(text, uri, label)
+    synchronize do
+      @status = "#{text} #{label}"
+      @export_uri = uri
+    end
+  end
+
+  # From the script thread, during a scan.
+  def set_status(text)
+    show_status(text)
+    refresh
+  end
+
+  def open_export
+    uri = synchronize { @export_uri }
+    open_uri(uri) if uri
+  end
+
+  # Dialogs ------------------------------------------------------------------
+
+  # One of each at a time: a modal ID is unique per script.
+  def claim_dialog(id)
+    synchronize do
+      next false if @dialogs[id]
+
+      @dialogs[id] = true
+    end
+  end
+
+  def release_dialog(id)
+    synchronize { @dialogs.delete(id) }
+  end
+
+  # Scope deliberately follows the character dropdown and nothing else. Someone
+  # exporting a character wants everything on that character, not whatever the
+  # search box happens to be narrowing the tree to, so the dialog says as much.
+  # A callback must not wait on the modal, so the answer arrives through then.
+  def show_export_dialog
+    return unless claim_dialog(EXPORT_DIALOG_ID)
+
+    gui = self
+    scope = synchronize { @character }
+    rows = rows_for_export(scope)
+    named_scope = all_characters?(scope) ? 'all characters' : scope.to_s
+    form = { cids: {} }
+
+    future = Lich::API.webui_modal(
+      owner: @owner, id: EXPORT_DIALOG_ID, title: 'Export to CSV',
+      body: "Exporting #{rows.length} item#{rows.length == 1 ? '' : 's'} for #{named_scope}.\n" \
+            'Scope follows the character dropdown. The search box does not limit the export.',
+      buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'export', label: 'Export', variant: :primary }],
+      no_viewer: :abort, default_button: 'cancel', props: { cancel_button: 'cancel' },
+      on_response: proc { |event, done| done.resolve(button: gui.chosen_columns(event, form)) }
+    ) do |ui, dialog|
+      gui.render_export_choices(ui, dialog, form)
+    end
+    future.then { |result| gui.export_answered(scope, rows, result) }
+  rescue StandardError => e
+    release_dialog(EXPORT_DIALOG_ID)
+    DRC.message("inventory-manager: could not open the export dialog -- #{e.class}: #{e.message}")
+  end
+
+  def render_export_choices(ui, dialog, form)
+    cids = {}
+    ui.text(key: 'columns-heading', content: 'Columns', emphasis: :strong)
+    checks = EXPORT_COLUMNS.map do |column|
+      ui.checkbox(key: "column-#{column[:key]}", label: column[:label], checked: true).tap { |check| cids[column[:key]] = check.cid }
+    end
+    ui.submit(dialog, checks)
+    form[:cids] = cids
+  end
+
+  # The columns ticked when Export was pressed, or nil for any other answer.
+  def chosen_columns(event, form)
+    return nil unless event.payload[:button] == 'export'
+
+    cids = form[:cids]
+    EXPORT_COLUMNS.select { |column| cids.key?(column[:key]) && event.submission.fetch(cids[column[:key]]) { false } }
+  end
+
+  # Cancel, Escape, closing the window and a missing viewer all export nothing.
+  def export_answered(scope, rows, result)
+    release_dialog(EXPORT_DIALOG_ID)
+    return if result.button.nil?
+
+    export_rows(scope, rows, result.button)
+    refresh
+  rescue StandardError => e
+    DRC.message("inventory-manager: GUI error -- #{e.class}: #{e.message}")
+  end
+
+  # A host thread from the Scan button. Nothing here touches the game -- picks
+  # are pushed onto @jobs and executed by the script thread.
+  def show_scan_dialog
+    return if @manager.nil?
+    return unless claim_dialog(SCAN_DIALOG_ID)
+
+    gui = self
+    form = { picks: SCANS.to_h { |scan| [scan[:method], false] }, revision: 0, cids: {} }
+
+    future = Lich::API.webui_modal(
+      owner: @owner, id: SCAN_DIALOG_ID, title: 'Run inventory scans', body: SCAN_INTRO.tr("\n", ' '),
+      buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'run', label: 'Run selected', variant: :primary }],
+      no_viewer: :abort, default_button: 'cancel', props: { cancel_button: 'cancel' },
+      on_response: proc { |event, done| done.resolve(button: gui.chosen_scans(event, form)) }
+    ) do |ui, dialog|
+      gui.render_scan_choices(ui, dialog, form)
+    end
+    future.then { |result| gui.scans_answered(result) }
+  rescue StandardError => e
+    release_dialog(SCAN_DIALOG_ID)
+    DRC.message("inventory-manager: could not open the scan dialog -- #{e.class}: #{e.message}")
+  end
+
+  def render_scan_choices(ui, dialog, form)
+    gui = self
+    picks = form[:picks]
+    revision = form[:revision]
+    groups = SCAN_GROUPS.map { |group| [group, SCANS.select { |scan| scan[:group] == group }] }.reject { |_group, entries| entries.empty? }
+    cids = {}
+    checks = []
+    ui.scroll(key: 'scan-list', max_height: 360) do
+      ui.stack(key: 'scan-groups', gap: 2) do
+        groups.each do |group, entries|
+          ui.text(key: "group-#{group.downcase.gsub(/[^a-z0-9]+/, '-')}", content: group, emphasis: :strong)
+          entries.each do |scan|
+            extra = scan[:warning] ? { tooltip: scan[:warning] } : {}
+            check = ui.checkbox(key: "scan-#{scan[:method]}-#{revision}", label: "#{scan[:label]} -- #{scan[:note]}",
+                                checked: picks[scan[:method]] ? true : false, **extra)
+            cids[scan[:method]] = check.cid
+            checks << check
+          end
+        end
+      end
+    end
+    ui.columns(key: 'scan-toggles', count: 2, compact: true, gap: 4) do
+      ui.button(slot: '0', key: 'select-all', label: 'Select all',
+                on: { activate: gui.callback(refresh: false) { |event| gui.pick_all_scans(form, true, event.page) } })
+      ui.button(slot: '1', key: 'clear-all', label: 'Clear',
+                on: { activate: gui.callback(refresh: false) { |event| gui.pick_all_scans(form, false, event.page) } })
+    end
+    ui.submit(dialog, checks)
+    form[:cids] = cids
+  end
+
+  # Select all and Clear set every box. A checkbox keeps what its viewer last
+  # clicked across renders, so new keys make the dialog show the new state.
+  def pick_all_scans(form, picked, page)
+    form[:picks].each_key { |method| form[:picks][method] = picked }
+    form[:revision] += 1
+    Lich::API.webui_refresh(page)
+  end
+
+  # The scans ticked when Run selected was pressed, or nil for any other answer.
+  def chosen_scans(event, form)
+    return nil unless event.payload[:button] == 'run'
+
+    cids = form[:cids]
+    SCANS.select { |scan| cids.key?(scan[:method]) && event.submission.fetch(cids[scan[:method]]) { false } }
+  end
+
+  # Cancel, Escape, closing the window and a missing viewer all queue nothing.
+  def scans_answered(result)
+    release_dialog(SCAN_DIALOG_ID)
+    return if result.button.nil?
+
+    queue_scans(result.button)
+    refresh
+  rescue StandardError => e
+    DRC.message("inventory-manager: GUI error -- #{e.class}: #{e.message}")
+  end
+
+  # From queue_scans. Undone by scan_finished once the queue drains.
+  def scans_queued
+    synchronize { @scanning = true }
+  end
+
+  # Script thread, from perform_scan.
+  def scan_finished(scan, outcome, remaining)
+    synchronize do
+      redraw_view
+      # redraw_view rewrites the status line, so the result goes on after it.
+      @status = outcome_text(scan, outcome)
+      @scanning = false if remaining.zero?
+    end
+    refresh
+  end
+
+  # Copy ---------------------------------------------------------------------
+
+  # Without a clipboard tool the name goes into a read-only box under the tree
+  # to copy from, and into the game window.
+  def copy_to_clipboard(text)
+    if text.to_s.empty?
+      DRC.message('Select an item first.')
+      return
+    end
+
+    if copy_via_os(text.to_s)
+      DRC.message("Copied: #{text}")
+      return
+    end
+
+    synchronize do
+      @copied = text.to_s
+      @copy_revision += 1
+    end
+    DRC.message("Item name: #{text}")
+    show_status('Copy the name from the box below the list.')
+  end
+
+  # Argument lists, so the name never reaches a shell.
+  def copy_via_os(text)
+    self.class.clipboard_commands.any? do |command|
+      IO.popen(command, 'w', err: File::NULL) { |io| io.write(text) }
+      Process.last_status&.success?
+    rescue SystemCallError, IOError
+      false
+    end
   end
 end
 
