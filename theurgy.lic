@@ -322,8 +322,15 @@ class TheurgyActions
        buy_oil_hib]
   end
 
+  # Each purchase below pays as it is sent, so it goes out once (bput's
+  # no_resend): a "...wait", type-ahead or stun line read in its place
+  # never makes bput send it again and buy a second one. A purchase the
+  # game refuses that way times out instead, and theurgy carries on as it
+  # does after any failed buy.
+  #
+  # @return [void]
   def buy_taffelberries
-    DRC.bput('order 14',
+    DRC.bput('order 14', { 'no_resend' => true },
              'puts some sugar-dipped taffelberries on the bar',
              'You don\'t have enough money to afford that')
     fput 'get taffelberries'
@@ -332,20 +339,20 @@ class TheurgyActions
   def buy_parchment
     DRC.bput('read placard', 'The placard reads')
     pause 1
-    DRC.bput('order 4 from monk', 'You decide to purchase the parchment',
+    DRC.bput('order 4 from monk', { 'no_resend' => true }, 'You decide to purchase the parchment',
              'You realize you don\'t have enough')
     DRC.bput('unroll my parchment', 'You reverently unroll',
              'I could not find', 'What were you referring to')
   end
 
   def buy_wine_shard
-    DRC.bput('order 10', 'The publican places a flute',
+    DRC.bput('order 10', { 'no_resend' => true }, 'The publican places a flute',
              'You don\'t have enough money to afford that')
     DRC.bput('get wine on bar', 'You get a flute', 'What were you referring')
   end
 
   def buy_oil_hib
-    DRC.bput('buy oil in chest', 'You decide to purchase', 'You realize you don\'t have enough')
+    DRC.bput('buy oil in chest', { 'no_resend' => true }, 'You decide to purchase', 'You realize you don\'t have enough')
   end
 
   def perform_next_action
