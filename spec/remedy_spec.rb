@@ -970,7 +970,7 @@ RSpec.describe Remedy do
             game.script('put #201 in my large mortar', log('26:10749'), after: ->(_game) { commons.release('#201') })
             run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
             expect(game.sent.first(2)).to eq(['count #201', 'put #201 in my large mortar'])
-            expect(commons.calls).to include(['DRCI.get_item?', '#201', toolbag])
+            expect(commons.calls).to include(['DRCI.get_item?', '#201', "##{bag_id}"])
             expect(commons.moves.grep(/\Ablue flowers:/)).to be_empty
           end
         end
@@ -1037,7 +1037,7 @@ RSpec.describe Remedy do
             game.script('count #301', log('25:33679'))
             run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
             expect(game.sent.first(2)).to eq(['count #201', 'count #301'])
-            expect(commons.calls).to include(['DRCI.get_item?', '#201', toolbag])
+            expect(commons.calls).to include(['DRCI.get_item?', '#201', "##{bag_id}"])
             expect(commons.calls).not_to include(['DRCI.get_item?', '#301', '#901'])
           end
         end
@@ -1092,6 +1092,56 @@ RSpec.describe Remedy do
             run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
             expect(remedy_messages.join("\n")).to include('carrying blue flowers crushed flowers, which matches neither blue flowers nor crushed blue flowers')
             expect(game.sent.first).to eq('count #201')
+          end
+        end
+
+        # 2026-12-17 player logs (remedies2.txt, a bowl; remedies3.txt, a
+        # mortar, whose wording this uses): workorders combined two
+        # stacks of 25 into one of 50, the bowl took 25 ("The bowl can only
+        # hold 25 pieces of material.  So you count off and place only that
+        # many inside."), and the 25 left in hand were never put back: remedy
+        # looked for the stack's old id in hand, but the rest sits there
+        # under another id, so the stirrer found no free hand ("You need a
+        # free hand to pick that up."). The new id is made up (code-derived).
+        context 'with a stack of 50, more than the vessel takes' do
+          let(:stacks) { [%w[201 crushed\ blue\ flowers]] }
+          let(:can_only_hold) { code('The mortar can only hold 25 pieces of material.  So you count off and place only that many inside.', from: 'remedies3.txt (2026-12-17), the reply to put #74870789 in my mortar') }
+
+          it 'puts back the rest left in hand by its new id, and crafts' do
+            game.script('count #201', merged_count(50))
+            game.script('put #201 in my large mortar', can_only_hold, after: lambda { |_game|
+              commons.release('#201')
+              commons.hold('crushed blue flowers', id: '203')
+            })
+            run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
+            expect(commons.calls).to include(['DRCI.put_away_item?', '#203', "##{bag_id}"])
+            expect(game.sent[2]).to eq('crush my crushed flower with my rounded pestle')
+          end
+
+          # Review of #8422 (open question): DRCI.lower_item?'s answer is
+          # not read. lich-5's match takes the first word and the last
+          # (/\blarge.*\bmortar/), not the last word the get went by, so it
+          # can miss and send nothing. The vessel then stays in hand, and the
+          # put by name into it still works. The vessel's id is made up
+          # (code-derived).
+          context 'when the vessel is not lowered' do
+            let(:vessel_id) { '950' }
+            let(:item_ids) { { toolbag => bag_id, apron => apron_id, 'diamondique large mortar' => vessel_id } }
+
+            it 'puts back only the herb, not the vessel in hand' do
+              game.script('count #201', merged_count(50))
+              game.script('put #201 in my large mortar', can_only_hold, after: lambda { |_game|
+                commons.release('#201')
+                commons.hold('crushed blue flowers', id: '203')
+              })
+              run_remedy(blister_cream('blue flower')) do
+                feed_lists_stacks
+                allow(DRCI).to receive(:lower_item?).and_return(false)
+              end
+              expect(commons.calls).to include(['DRCI.put_away_item?', '#203', "##{bag_id}"])
+              expect(commons.calls.select { |name, item, _bag| name == 'DRCI.put_away_item?' && item == "##{vessel_id}" }).to be_empty
+              expect(game.sent[2]).to eq('crush my crushed flower with my rounded pestle')
+            end
           end
         end
 
