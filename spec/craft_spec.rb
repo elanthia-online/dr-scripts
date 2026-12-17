@@ -38,6 +38,56 @@ RSpec.describe Craft do
     end
   end
 
+  # 2026-12-17 player report: refreshment elixir, two dozen stacks of fresh
+  # blue flowers in the pack, and craft foraging on every run. The check got
+  # "blue flower" first, which by name reaches only the fresh flowers, and
+  # counted that one small stack as the herb on hand. A fresh flower can't
+  # go in a remedy, so only the prepared name is checked.
+  describe '#check_alchemy_herbs' do
+    let(:sent) { [] }
+
+    # @param replies [Hash{String => String}] command => reply; any other
+    #   get finds nothing
+    def game_replies(replies)
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        replies.fetch(command) { command.start_with?('get ') ? 'What were you referring to?' : '' }
+      end
+    end
+
+    before { allow(craft).to receive(:check_alchemy_herbs).and_call_original }
+
+    it 'counts the crushed blue flowers, never asking for the fresh ones' do
+      game_replies('get my blue flower' => 'You get', 'get my crushed flower' => 'You get',
+                   'count my crushed flower' => 'You count out 30 pieces of material there.')
+
+      expect(craft.check_alchemy_herbs('blue flower' => 25)).to eq({})
+      expect(sent).to eq(['get my crushed flower', 'count my crushed flower'])
+      expect(DRCC).to have_received(:stow_crafting_item).with('crushed flower', 'backpack', nil)
+    end
+
+    it 'is short of blue flowers with only fresh ones on hand' do
+      game_replies('get my blue flower' => 'You get', 'count my blue flower' => 'You count out 30 pieces of material there.')
+
+      expect(craft.check_alchemy_herbs('blue flower' => 25)).to eq('blue flower' => 25)
+      expect(sent).to eq(['get my crushed flower'])
+    end
+
+    it 'checks red flowers by their dried name' do
+      game_replies('get my dried flower' => 'You get', 'count my dried flower' => 'You count out 10 pieces of material there.')
+
+      expect(craft.check_alchemy_herbs('red flower' => 25)).to eq('red flower' => 25)
+      expect(sent).to eq(['get my dried flower', 'count my dried flower'])
+    end
+
+    it 'checks any other herb by its own name' do
+      game_replies('get my belradi' => 'You get', 'count my belradi' => 'You count out 5 pieces of material there.')
+
+      expect(craft.check_alchemy_herbs('belradi' => 5)).to eq({})
+      expect(sent).to eq(['get my belradi', 'count my belradi'])
+    end
+  end
+
   # remedy.lic gives no exit status; the product it leaves in hand is its
   # success signal.
   describe '#brew after remedy' do
