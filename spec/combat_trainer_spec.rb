@@ -417,6 +417,256 @@ RSpec.describe GameState, 'stances setting' do
 end
 
 # ===================================================================
+# GameState -- offhand weapon pickers
+# The aiming, doublestrike and whirlwind pickers choose an offhand skill
+# from their own *_trainables lists. They used to pick skills this hunt does
+# not train (not in weapon_training, or suppressed by gain_check), whose
+# weapon name is nil; wielding nil wields nothing and EquipmentManager's
+# stow_weapon(nil) stows BOTH hands, main weapon included. gain_check also
+# deleted the suppressed skill from the settings' own weapon_training hash.
+# All three now share one candidate list: skills with a weapon in
+# weapon_training (Tactics needs none), minus the offhand suppressions.
+# ===================================================================
+RSpec.describe GameState, 'offhand weapon pickers' do
+  before(:each) do
+    ct_setup
+    Harness::DRSkill._reset
+    allow(DRC).to receive(:message)
+  end
+
+  # Every weapon in these hunts is a plain, non-swappable gear item.
+  let(:equipment_manager) do
+    double('EquipmentManager', item_by_desc: OpenStruct.new(swappable: false), stow_weapon: true, wield_weapon_offhand?: true)
+  end
+
+  # The settings Lich hands combat-trainer: profiles/base.yaml with the unset
+  # keys filled from base-empty.yaml's empty_values, then the overrides.
+  # damaris_weapon_sets is unset (nil) in game, where Lich's NilClass patch
+  # lets initialize skip it; this suite runs without that patch, so it gets
+  # the empty hash that means the same.
+  def hunt_settings(**overrides)
+    profiles = File.join(__dir__, '..', 'profiles')
+    settings = YAML.unsafe_load_file(File.join(profiles, 'base.yaml'))
+    YAML.unsafe_load_file(File.join(profiles, 'base-empty.yaml'))['empty_values'].each do |key, value|
+      settings[key] = value if settings[key].nil?
+    end
+    settings['damaris_weapon_sets'] ||= {}
+    OpenStruct.new(settings.merge(overrides.transform_keys(&:to_s)))
+  end
+
+  # A real GameState built by its own initialize from +settings+.
+  def offhand_game_state(settings)
+    game_state = GameState.allocate
+    # initialize reads @aiming_trainables before it assigns it.
+    game_state.instance_variable_set(:@aiming_trainables, [])
+    game_state.send(:initialize, settings, equipment_manager)
+    # None of these weapons is a Damaris weapon. In game Lich's NilClass patch
+    # turns the failed Damaris group lookup into nil; this suite runs without
+    # that patch, so answer what the game sees.
+    allow(game_state).to receive(:get_damaris_weapon_options).and_return([])
+    allow(game_state).to receive(:is_damaris_weapon?).and_return(false)
+    game_state
+  end
+
+  # Trains +skill+ in the main hand with no mindstate gain until gain_check: 1
+  # suppresses it ("***STATUS*** Suppressing <skill> due to skill not training").
+  def suppress_in_main_hand(game_state, skill)
+    game_state.update_weapon_info(skill)
+    Harness::DRSkill._set_xp(skill, 5)
+    3.times do
+      game_state.action_taken
+      game_state.skill_done?
+    end
+  end
+
+  context 'with a whirlwind_trainables skill missing from weapon_training' do
+    it 'never picks it for the whirlwind offhand' do
+      settings = hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' },
+                               whirlwind_trainables: ['Small Edged', 'Small Blunt', 'Large Blunt'])
+      game_state = offhand_game_state(settings)
+      game_state.update_weapon_info('Small Edged')
+      Harness::DRSkill._set_xp('Large Blunt', 0)
+      Harness::DRSkill._set_xp('Small Blunt', 10)
+
+      pick = game_state.determine_whirlwind_weapon_skill
+
+      expect(pick).to eq('Small Blunt')
+    end
+
+    it 'picks nothing when it is the only other whirlwind skill' do
+      settings = hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Light Thrown' => 'dart' },
+                               whirlwind_trainables: ['Small Edged', 'Large Blunt'])
+      game_state = offhand_game_state(settings)
+      game_state.update_weapon_info('Small Edged')
+
+      expect(game_state.determine_whirlwind_weapon_skill).to be_nil
+    end
+  end
+
+  context 'when gain_check has suppressed a skill in the main hand' do
+    let(:weapons) { { 'Crossbow' => 'latchbow', 'Small Edged' => 'sword', 'Light Thrown' => 'dart', 'Small Blunt' => 'mace' } }
+
+    it 'says so and drops it from this hunt but leaves the settings hash alone' do
+      settings = hunt_settings(weapon_training: weapons, combat_trainer_gain_check: 1)
+      game_state = offhand_game_state(settings)
+
+      suppress_in_main_hand(game_state, 'Light Thrown')
+
+      expect(DRC).to have_received(:message).with('***STATUS*** Suppressing Light Thrown due to skill not training')
+      expect(game_state.weapon_training.keys).to eq(['Crossbow', 'Small Edged', 'Small Blunt'])
+      expect(settings.weapon_training.keys).to eq(['Crossbow', 'Small Edged', 'Light Thrown', 'Small Blunt'])
+    end
+
+    it 'does not aim with it in the offhand when offhand gain check is off' do
+      settings = hunt_settings(weapon_training: weapons, combat_trainer_gain_check: 1, combat_trainer_offhand_gain_check: 0,
+                               aiming_trainables: ['Small Edged', 'Light Thrown'], using_light_crossbow: true)
+      game_state = offhand_game_state(settings)
+      suppress_in_main_hand(game_state, 'Light Thrown')
+      game_state.update_weapon_info('Crossbow')
+      Harness::DRSkill._set_xp('Light Thrown', 0)
+      Harness::DRSkill._set_xp('Small Edged', 30)
+
+      pick = game_state.determine_aiming_skill
+
+      expect(pick).to eq('Small Edged')
+    end
+
+    it 'does not pick it for a doublestrike' do
+      settings = hunt_settings(weapon_training: weapons.merge('Large Edged' => 'broadsword'), combat_trainer_gain_check: 1,
+                               doublestrike_trainables: ['Small Edged', 'Small Blunt', 'Large Edged'])
+      game_state = offhand_game_state(settings)
+      suppress_in_main_hand(game_state, 'Small Blunt')
+      game_state.update_weapon_info('Small Edged')
+      Harness::DRSkill._set_xp('Small Blunt', 0)
+      Harness::DRSkill._set_xp('Large Edged', 20)
+
+      pick = game_state.determine_doublestrike_skill
+
+      expect(pick).to eq('Large Edged')
+    end
+
+    it 'does not pick it for the whirlwind offhand' do
+      settings = hunt_settings(weapon_training: weapons.merge('Large Edged' => 'broadsword'), combat_trainer_gain_check: 1,
+                               whirlwind_trainables: ['Small Edged', 'Small Blunt', 'Large Edged'])
+      game_state = offhand_game_state(settings)
+      suppress_in_main_hand(game_state, 'Small Blunt')
+      game_state.update_weapon_info('Small Edged')
+      Harness::DRSkill._set_xp('Small Blunt', 0)
+      Harness::DRSkill._set_xp('Large Edged', 20)
+
+      pick = game_state.determine_whirlwind_weapon_skill
+
+      expect(pick).to eq('Large Edged')
+    end
+
+    it 'does not stow both hands when told to sheath it from the offhand' do
+      settings = hunt_settings(weapon_training: weapons, combat_trainer_gain_check: 1)
+      game_state = offhand_game_state(settings)
+      suppress_in_main_hand(game_state, 'Light Thrown')
+
+      game_state.sheath_offhand_weapon('Light Thrown')
+
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+    end
+  end
+
+  context 'when the offhand gain check has suppressed a skill in the offhand' do
+    it 'does not pick it for a doublestrike either' do
+      weapons = { 'Crossbow' => 'latchbow', 'Small Edged' => 'sword', 'Small Blunt' => 'mace', 'Large Edged' => 'broadsword' }
+      settings = hunt_settings(weapon_training: weapons, aiming_trainables: ['Small Blunt'], using_light_crossbow: true,
+                               doublestrike_trainables: ['Small Edged', 'Small Blunt', 'Large Edged'],
+                               combat_trainer_offhand_gain_check: 1)
+      game_state = offhand_game_state(settings)
+      game_state.update_weapon_info('Crossbow')
+      Harness::DRSkill._set_xp('Small Blunt', 5)
+      game_state.offhand_last_exp = 5
+      game_state.last_offhand_skill = 'Small Blunt'
+      2.times { game_state.determine_aiming_skill }
+      game_state.update_weapon_info('Small Edged')
+      Harness::DRSkill._set_xp('Large Edged', 20)
+
+      pick = game_state.determine_doublestrike_skill
+
+      expect(DRC).to have_received(:message).with('***STATUS*** Suppressing Small Blunt in offhand due to skill not training')
+      expect(pick).to eq('Large Edged')
+    end
+  end
+
+  context 'with Tactics in aiming_trainables' do
+    it 'still picks Tactics, which needs no weapon in weapon_training' do
+      settings = hunt_settings(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'sword' },
+                               aiming_trainables: ['Small Edged', 'Tactics'], using_light_crossbow: true)
+      game_state = offhand_game_state(settings)
+      game_state.update_weapon_info('Crossbow')
+      Harness::DRSkill._set_xp('Tactics', 0)
+      Harness::DRSkill._set_xp('Small Edged', 20)
+
+      expect(game_state.determine_aiming_skill).to eq('Tactics')
+    end
+
+    it 'stops picking Tactics once offhand gain check suppresses it' do
+      settings = hunt_settings(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'sword' },
+                               aiming_trainables: ['Small Edged', 'Tactics'], using_light_crossbow: true,
+                               combat_trainer_offhand_gain_check: 1)
+      game_state = offhand_game_state(settings)
+      game_state.update_weapon_info('Crossbow')
+      Harness::DRSkill._set_xp('Tactics', 0)
+      Harness::DRSkill._set_xp('Small Edged', 20)
+      game_state.offhand_last_exp = 0
+      game_state.last_offhand_skill = 'Tactics'
+      game_state.determine_aiming_skill
+
+      pick = game_state.determine_aiming_skill
+
+      expect(DRC).to have_received(:message).with('***STATUS*** Suppressing Tactics in offhand due to skill not training')
+      expect(pick).to eq('Small Edged')
+    end
+  end
+
+  describe '#sheath_offhand_weapon' do
+    it 'stows the weapon weapon_training names for the skill' do
+      game_state = offhand_game_state(hunt_settings(weapon_training: { 'Bow' => 'longbow', 'Small Edged' => 'sword' }))
+
+      game_state.sheath_offhand_weapon('Small Edged')
+
+      expect(equipment_manager).to have_received(:stow_weapon).with('sword')
+    end
+
+    it 'stows nothing for a skill with no weapon in weapon_training' do
+      game_state = offhand_game_state(hunt_settings(weapon_training: { 'Bow' => 'longbow', 'Small Edged' => 'sword' }))
+
+      game_state.sheath_offhand_weapon('Large Blunt')
+
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+    end
+  end
+
+  describe '#sheath_whirlwind_offhand' do
+    it 'stows the whirlwind offhand weapon from the left hand' do
+      game_state = offhand_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' }))
+      game_state.currently_whirlwinding = true
+      game_state.update_whirlwind_weapon_info('Small Blunt')
+      $left_hand = 'mace'
+
+      game_state.sheath_whirlwind_offhand
+
+      expect(equipment_manager).to have_received(:stow_weapon).with('mace')
+    end
+
+    it 'stows nothing when the whirlwind offhand skill has no weapon in weapon_training' do
+      game_state = offhand_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' }))
+      game_state.currently_whirlwinding = true
+      game_state.update_whirlwind_weapon_info('Large Blunt')
+      $left_hand = 'mace'
+
+      game_state.sheath_whirlwind_offhand
+
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+    end
+  end
+end
+
+# ===================================================================
 # GameState -- offense/defense gates
 # These methods control whether an empath can attack. Getting them
 # wrong causes empathic shock (permanent character penalty).
