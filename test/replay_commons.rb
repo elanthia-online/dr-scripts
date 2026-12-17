@@ -835,8 +835,21 @@ class ReplayCommons
   # @return [Item, nil]
   def find_item(name, container = nil)
     @inventory.find do |item|
-      named?(item.name, name, item.id) && (container.nil? || self.class.matches?(item.location, container))
+      named?(item.name, name, item.id) && (container.nil? || in_container?(item.location, container))
     end
+  end
+
+  # Whether an item's location is the container a helper named: by name as
+  # {.matches?} finds it, or by a "#<id>" reference to the container's id
+  # in the `ids:` table ({#named?}).
+  #
+  # @param location [String] where the item is
+  # @param container [String] the container a helper was given
+  # @return [Boolean]
+  def in_container?(location, container)
+    return named?(location, container) if container.to_s.match?(ID_REF)
+
+    self.class.matches?(location, container)
   end
 
   # Whether a requested name finds an item: a "#<id>" reference ({ID_REF})
