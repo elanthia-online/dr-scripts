@@ -385,4 +385,45 @@ RSpec.describe Alchemy do
       expect(sent).to eq(['put #51 in mining pack', 'put #52 in mining pack'])
     end
   end
+
+  # Review of #8423 (item 1): alchemy's prepared tally decides whether to
+  # prepare more, so it must count the stacks remedy can then gather. The
+  # two reachable? copies are kept in step here: if either changes, this
+  # fails until the other matches.
+  describe '#reachable?' do
+    before { load_lic_class('remedy.lic', 'Remedy') }
+
+    # A feed item in a container, as Snapshot#all lists it.
+    #
+    # @param id [String]
+    # @param relation [String] where the item sits on its parent
+    # @param bag [Hash, nil] the parent's attributes, or nil for no parent
+    # @return [RSpec::Mocks::Double]
+    def placed_item(id, relation: 'in', bag: {})
+      parent = bag && double("container #{id}", { noun: 'pack', container?: true, closed?: false, in_selector: nil }.merge(bag))
+      double("feed item #{id}", id: id, relation: relation, parent_item: parent)
+    end
+
+    it 'answers as Remedy::HerbStacks.reachable? does for every kind of placement' do
+      allow(DRCI).to receive(:thrown_away?) { |id| id == 'thrown' }
+      items = {
+        'open container'                   => placed_item('1'),
+        'closed container'                 => placed_item('2', bag: { closed?: true }),
+        'trash can'                        => placed_item('3', bag: { noun: 'bucket' }),
+        'trash can, capitalised noun'      => placed_item('4', bag: { noun: 'Bucket' }),
+        'container reached by in_selector' => placed_item('5', bag: { in_selector: 'eddy' }),
+        'thrown away'                      => placed_item('thrown'),
+        'on, not in'                       => placed_item('6', relation: 'on'),
+        'no parent'                        => placed_item('7', bag: nil),
+        'parent not a container'           => placed_item('8', bag: { container?: false })
+      }
+      instance = Alchemy.allocate
+
+      alchemy_says = items.transform_values { |item| instance.send(:reachable?, item) }
+      remedy_says = items.transform_values { |item| Remedy::HerbStacks.reachable?(item) }
+
+      expect(alchemy_says).to eq(remedy_says)
+      expect(alchemy_says).to eq(items.keys.to_h { |name| [name, name == 'open container'] })
+    end
+  end
 end

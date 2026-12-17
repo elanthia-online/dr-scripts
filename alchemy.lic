@@ -267,7 +267,8 @@ class Alchemy
   # reaches: not in a closed one, nor in one reached another way (an eddy's
   # in_selector), nor in a trash can (a worn bucket lists what was dropped
   # in until it is flushed), nor recorded as thrown away. The rule
-  # remedy's HerbStacks.reachable? uses.
+  # remedy's HerbStacks.reachable? uses; spec/alchemy_spec.rb ("#reachable?")
+  # fails if the two copies differ.
   #
   # @param item [Lich::Common::Inventory::Item]
   # @return [Boolean]
