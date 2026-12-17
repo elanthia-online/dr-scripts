@@ -429,7 +429,8 @@ class HuntingBuddy
   # boxes hunt you have enough boxes for (no scripts run); run the before
   # scripts; skip the hunt for moons, encumbrance or skills (running the
   # after scripts); cast prehunt buffs; find a room (always for the first
-  # hunt, later only when you aren't already in one of the hunt's zones);
+  # hunt, later only when you aren't already in one of the hunt's zones),
+  # skipping the hunt (running the after scripts) when none is found;
   # then run the during scripts around the hunt and the after scripts.
   # Checks the bundling rope and restocks first, unless stop_hunting was
   # called while #initialize ran (the first hunt then stops all hunting at
@@ -472,8 +473,14 @@ class HuntingBuddy
   # A hunt whose room search gives up (or whose find_room plugin finds no
   # room, even for a hunt with no :zone: list), or that has no :zone: to
   # search and no plugin took it, is skipped with a message saying which
-  # (NO_HUNTING_ROOM_SKIP_MESSAGE, NO_HUNTING_ZONE_SKIP_MESSAGE); its
-  # after scripts do not run, and the next hunt is set up as usual.
+  # (NO_HUNTING_ROOM_SKIP_MESSAGE, NO_HUNTING_ZONE_SKIP_MESSAGE); like a
+  # hunt skipped for moons, encumbrance or skills, its during scripts are
+  # stopped and its after scripts run (#skip_hunt), wherever the search left
+  # you, and the next hunt is set up as usual. A hunt whose :zone: list
+  # names no zone with rooms and no escort zone (a yaml mistake) still ends
+  # the script, as before, but only after its during scripts are stopped
+  # and its after scripts have run; a stop or next_hunt pending then does
+  # not change that.
   #
   # A hunt's after scripts run in the hunting room, except after a safety
   # Vanish that left you unseen: then hunting-buddy walks to the safe room
@@ -566,14 +573,24 @@ class HuntingBuddy
       end
 
       unless room_found
+        # A :zone: list naming no zone with rooms (a yaml mistake, which
+        # find_hunting_room? has already reported) exits the script, once
+        # the during scripts are stopped and the after scripts have run.
         # A search called off by a stop ends all hunting; one called off by
-        # a next_hunt skips this hunt (its after scripts run); one that gave
-        # up, or a hunt with no :zone: to search, says so and moves on to
-        # the next hunt.
+        # a next_hunt skips this hunt; one that gave up, or a hunt with no
+        # :zone: to search, says which and skips this hunt. Every skip stops
+        # the during scripts and runs the after scripts, as the before
+        # scripts have run.
+        if @no_known_zone
+          stop_actions(plan.during_actions)
+          execute_actions(plan.after_actions)
+          exit
+        end
         break if end_all_hunting_if_stopped(plan)
         next if skip_hunt_if_next_hunt(plan)
 
-        DRC.message(@no_zone_to_search ? NO_HUNTING_ZONE_SKIP_MESSAGE : NO_HUNTING_ROOM_SKIP_MESSAGE)
+        skip_hunt(@no_zone_to_search ? NO_HUNTING_ZONE_SKIP_MESSAGE : NO_HUNTING_ROOM_SKIP_MESSAGE,
+                  plan.during_actions, plan.after_actions)
         next
       end
 
@@ -692,7 +709,12 @@ class HuntingBuddy
   # run beside it. If it outlives its kill, it ends every remaining hunt
   # (stop_hunting, cause :combat_trainer_stuck), as a hunt's start does.
   # A stop_hunting, or a hunt skipped for any other reason, does not stop
-  # one (see #hunt).
+  # one (see #hunt), even though those skips run the after scripts beside
+  # it too: a next_hunt asks to end the hunt under way, combat-trainer
+  # included, while the other skips (moons, encumbrance, skills, no room
+  # found) are hunting-buddy's own checks, and they leave alone a
+  # combat-trainer this run did not start. Stopping it for those skips as
+  # well would be a separate change.
   #
   # @return [Boolean] true once no combat-trainer is running, false when
   #   the running copy outlived its kill
@@ -1010,9 +1032,10 @@ class HuntingBuddy
   # Finds a room to hunt in and moves you there. A find_room plugin can take
   # this over. Otherwise a leading escort zone is entered; else the rooms of
   # every ordinary zone are searched together, in list order, with the first
-  # escort zone as the fallback. Exits the script if no ordinary zone has any
-  # rooms and there is no escort zone to fall back on; an empty list skips
-  # the hunt. Sets @no_zone_to_search to whether it gave up only because the
+  # escort zone as the fallback. If no ordinary zone has any rooms and there
+  # is no escort zone to fall back on, it says so and sets @no_known_zone, so
+  # main winds the hunt down and exits the script; an empty list skips the
+  # hunt. Sets @no_zone_to_search to whether it gave up only because the
   # list was empty (no plugin took the hunt), so main can say why it skipped.
   #
   # @param zones_to_search [Array<String>] the hunt's :zone: list
@@ -1034,6 +1057,7 @@ class HuntingBuddy
     # Forget the previous hunt's escort zone, whoever finds this hunt's room.
     @exit = nil
     @no_zone_to_search = false
+    @no_known_zone = false
 
     # Let plugins handle room finding first; the hook can walk (#walking).
     plugin_result = walking { fire_hook(:find_room, self, zones_to_search, waiting_room) }
@@ -1055,11 +1079,13 @@ class HuntingBuddy
     rooms_to_search = zones_to_search.reject { |zone| escort_zone_info(zone) }.flat_map { |zone| hunting_zone_rooms(zone) }
     fallback_escort = zones_to_search.lazy.filter_map { |zone| escort_zone_info(zone) }.first
 
-    # Make sure our aggregated room list isn't empty. If it is, warn and don't go hunting.
+    # Make sure our aggregated room list isn't empty. If it is, warn and
+    # don't go hunting: main winds the hunt down and exits the script.
     if rooms_to_search.empty? && !fallback_escort
       DRC.message("Unable to look up any hunting rooms for your yaml-specified hunting :zone: list.")
       DRC.message("Check your yaml syntax and ensure your :zone:'s name matches base-hunting.yaml or your custom zone name.")
-      exit
+      @no_known_zone = true
+      return false
     end
 
     return true if !rooms_to_search.empty? && search_rooms_for_hunting?(rooms_to_search, waiting_room, prefer_buddies, avoid_buddies)
