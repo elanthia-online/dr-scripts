@@ -241,23 +241,30 @@ module CTTargets
     creature.flag_active?('hidden')
   end
 
-  # The creature {.at_live} would send to next: the first in {.unignored}
-  # that is not hidden and whose id is not in +skip_ids+. Reads the roster
-  # only; sends nothing.
+  # The creature {.at_live} would send to next: the creature with id
+  # +prefer+ when it can be picked, else the first in {.unignored} that is
+  # not hidden and whose id is not in +skip_ids+. Reads the roster only;
+  # sends nothing.
   #
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
   # @param skip_ids [Array<Integer>] ids not to pick
+  # @param prefer [Integer, nil] the id to pick first, e.g. the creature an
+  #   aim named, as long as it is live, not ignored, not hidden and not in
+  #   +skip_ids+; nil picks the first creature
   # @return [Lich::DragonRealms::CreatureInstance, nil] nil when no creature
   #   can be picked
   # @example
   #   CTTargets.pickable(@ignored_npcs, [46502818]) # => the first creature other than #46502818
-  def self.pickable(ignored_npcs, skip_ids = [])
-    unignored(ignored_npcs).find { |creature| !skip_ids.include?(creature.id) && !hidden?(creature) }
+  #   CTTargets.pickable(@ignored_npcs, prefer: 46502830) # => that creature while it can be picked
+  def self.pickable(ignored_npcs, skip_ids = [], prefer: nil)
+    candidates = unignored(ignored_npcs).select { |creature| !skip_ids.include?(creature.id) && !hidden?(creature) }
+    candidates.find { |creature| creature.id == prefer } || candidates.first
   end
 
   # Sends a command at a live creature by id, picking the creature right
-  # before each send with {.pickable}: the first in {.unignored} that is not
-  # hidden and not in +skip_ids+. When {.target_reply} says the creature is gone or dead,
+  # before each send with {.pickable}: the creature with id +prefer+ when it
+  # can be picked, else the first in {.unignored} that is not hidden and not
+  # in +skip_ids+. When {.target_reply} says the creature is gone or dead,
   # drops its id and sends to the next one, up to {RETARGET_LIMIT} sends.
   #
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
@@ -265,6 +272,8 @@ module CTTargets
   #   {TARGET_REPLIES}
   # @param skip_ids [Array<Integer>] ids the caller already dealt with; not
   #   changed
+  # @param prefer [Integer, nil] the id to send to first while it can be
+  #   picked (see {.pickable}); a dropped id is not preferred again
   # @yieldparam creature [Lich::DragonRealms::CreatureInstance] the creature
   #   to send to
   # @yieldreturn [String] the reply (what DRC.bput matched)
@@ -278,10 +287,10 @@ module CTTargets
   #   target, reply = CTTargets.at_live(@ignored_npcs, 'face') do |creature|
   #     DRC.bput(CTTargets.command_at('face', creature.id), CTTargets::FACE_TURNED_REPLY)
   #   end
-  def self.at_live(ignored_npcs, verb, skip_ids = [])
+  def self.at_live(ignored_npcs, verb, skip_ids = [], prefer: nil)
     tried = Array(skip_ids).dup
     RETARGET_LIMIT.times do |send_number|
-      target = pickable(ignored_npcs, tried)
+      target = pickable(ignored_npcs, tried, prefer: prefer)
       return nil unless target
 
       reply = yield(target)
@@ -6483,11 +6492,21 @@ class AttackProcess
   # line is quoted for it).
   MELEE_FLYING_TOO_HIGH = 'flying too high for you to attack'
 
+  # The game's line that the aimed shot went off: '< You fire a blunt stone ... at a jeol
+  # moradu.', or 'You were aiming at a different target, but you fire anyway.' ahead of it
+  # when the shot went to another creature than the aim. The snipe and poach lines are
+  # taken to read the same with their verb. Other game text may come first on the line,
+  # but no quote, so another player's speech or ESP quoting the line does not count as a
+  # shot.
+  FIRE_REPLY = /^[^"]*?\byou (fire|poach|snipe)\b/i.freeze
+
   def initialize(settings)
     echo('New AttackProcess') if $debug_mode_ct
 
     @aimed_give_up_warned = false
     @stow_blades_given_up = false
+    # The id of the creature the last aim the game took named (see #aim); nil before one.
+    @aim_target_id = nil
 
     @fatigue_regen_action = settings.fatigue_regen_action
     echo("  @fatigue_regen_action: #{@fatigue_regen_action}") if $debug_mode_ct
@@ -6849,7 +6868,12 @@ class AttackProcess
                 "and skipping 'stow blade' for the rest of this run (restart combat-trainer to try again).")
   end
 
-  # Fires the aimed ranged weapon with +command+ and stows the ammo that was shot.
+  # Fires the aimed ranged weapon with +command+ at a live creature by id, `<command>
+  # #<id>`, and stows the ammo that was shot. The creature is the one the last aim named
+  # (see #aim) while it can be picked, else the first live creature
+  # (CTTargets.pickable), picked right before each send: when the aimed creature died or
+  # left, the shot goes to the next one as a snap shot. With no creature to pick nothing is
+  # sent and nothing is counted.
   #
   # A refused snipe or poach falls back to a plain shoot; a weapon in the wrong hand is
   # swapped right and fired again; "you don't feel like fighting" waits a second and fires
@@ -6859,7 +6883,8 @@ class AttackProcess
   # while SafetyProcess and a stop request wait.
   #
   # @param command [String] the fire verb: 'shoot', or the stealth aimed action (snipe/poach)
-  # @param game_state [GameState] the shared combat state (action_taken, dual_load?)
+  # @param game_state [GameState] the shared combat state (action_taken, dual_load?,
+  #   ignored_npcs)
   # @param retries_left [Integer] retries still allowed in this call; callers leave the default
   # @return [void]
   # @note Sends game commands, waits for roundtime and pauses 1 s per wait-and-retry.
@@ -6874,7 +6899,13 @@ class AttackProcess
     # rather than relying on the first message returned from bput.
     Flags.reset('ct-ranged-ammo')
 
-    result = DRC.bput(command, /you (fire|poach|snipe)/i, /isn't loaded/i, /There is nothing/i, /But your/i, /I could not find/i, /with no effect and falls (to the ground|to your feet)/i, /Face what/i, /How can you (poach|snipe)/i, /you don't feel like fighting right now/i, /That weapon must be in your right hand to fire/i, /But you don't have a ranged weapon in your hand to fire with/i)
+    target, result = CTTargets.at_live(game_state.ignored_npcs, command, prefer: @aim_target_id) do |creature|
+      DRC.bput(CTTargets.command_at(command, creature.id), FIRE_REPLY, /isn't loaded/i, /There is nothing/i, /But your/i, /I could not find/i, /with no effect and falls (to the ground|to your feet)/i, /Face what/i, /How can you (poach|snipe)/i, /you don't feel like fighting right now/i, /That weapon must be in your right hand to fire/i, /But you don't have a ranged weapon in your hand to fire with/i)
+    end
+    unless target
+      echo("shoot_aimed: no creature to #{command} by id") if $debug_mode_ct
+      return
+    end
     waitrt?
 
     case result
@@ -7021,7 +7052,15 @@ class AttackProcess
         matches = ['You get', 'You draw out', 'You draw your', 'You pick up', "You're already holding that", 'You are already holding that'] if @get_actions.include?(first_word)
         matches = ['Roundtime', "You aren't close enough to attack", 'What are you', 'There is nothing'] if @rt_actions.include?(first_word)
         matches = ['You put', 'You sheathe', 'Sheathing a', 'Sheathing some'] if @stow_actions.include?(first_word)
-        DRC.bput(action.strip, matches)
+        if @rt_actions.include?(first_word)
+          # An attack filler goes to the aimed creature (or the next live one) by id, last.
+          target, = CTTargets.at_live(game_state.ignored_npcs, first_word, prefer: @aim_target_id) do |creature|
+            DRC.bput(CTTargets.command_at(action, creature.id), matches)
+          end
+          echo("attack_aimed: no creature for the aim filler '#{action.strip}'") if target.nil? && $debug_mode_ct
+        else
+          DRC.bput(action.strip, matches)
+        end
         waitrt?
       end
     else
@@ -7136,18 +7175,26 @@ class AttackProcess
     game_state.action_taken(99)
   end
 
-  # Sends one aiming-time action (an aiming trainable's attack, or a filler) and reads its
-  # reply. Out of reach, it engages when it may and goes on. When there is nothing to attack,
-  # a whip turns to a live creature by id (CTTargets.face_live) for the next action; either
-  # way the actions stop for this aim.
+  # Sends one aiming trainable's action (its attack, or a Tactics bob, weave or circle) at a
+  # live creature by id, `<action> #<id>`, and reads its reply. The creature is the one the
+  # last aim named while it can be picked, else the first live creature
+  # (CTTargets.pickable), picked right before the send. With no creature to pick nothing is
+  # sent and the actions stop for this aim. Out of reach, it engages when it may and goes
+  # on. When there is nothing to attack, a whip turns to a live creature by id
+  # (CTTargets.face_live) for the next action; either way the actions stop for this aim.
   #
-  # @param action [String] the command to send, e.g. 'jab left' or 'whip left'
+  # @param action [String] the action to send, without the id, e.g. 'jab left' or 'whip left'
   # @param game_state [GameState] the shared combat state (can_engage?, engage, ignored_npcs)
-  # @return [Boolean] false when the actions should stop (nothing to attack, or out of reach
-  #   with engaging not allowed); true otherwise
+  # @return [Boolean] false when the actions should stop (no creature to send to, nothing to
+  #   attack, or out of reach with engaging not allowed); true otherwise
   # @note Sends game commands (the action, and engage or face #<id>).
   def execute_aiming_action?(action, game_state)
-    case DRC.bput(action, 'Roundtime', 'close enough', 'What are you', 'There is nothing', 'must be closer', 'Bumbling, you slip')
+    target, reply = CTTargets.at_live(game_state.ignored_npcs, action.split.first, prefer: @aim_target_id) do |creature|
+      DRC.bput(CTTargets.command_at(action, creature.id), 'Roundtime', 'close enough', 'What are you', 'There is nothing', 'must be closer', 'Bumbling, you slip')
+    end
+    return false unless target
+
+    case reply
     when 'close enough', 'must be closer'
       return false unless game_state.can_engage?
 
@@ -7190,8 +7237,12 @@ class AttackProcess
     false
   end
 
-  # Aims the loaded ranged weapon (AIM) and records the outcome on +game_state+ and the
-  # firing timer.
+  # Aims the loaded ranged weapon at a live creature by id (AIM #<id>) and records the
+  # outcome on +game_state+ and the firing timer. The creature is the one the last aim
+  # named while it can be picked, else the first live creature (CTTargets.pickable), picked
+  # right before each send. An aim the game takes keeps that creature's id, so the aiming
+  # actions, the aim fillers and the shot go to it too. With no creature to pick nothing is
+  # sent and the aim queue is cleared, as when the game finds nothing to aim at.
   #
   # A wait-and-retry reply ("you don't feel like fighting", "don't seem to be able to
   # move") waits a second and aims again, at most +retries_left+ more times. Once they are
@@ -7199,10 +7250,11 @@ class AttackProcess
   # unrecognised reply does, so the next tick reloads ("already loaded" counts as loaded)
   # and aims again after SafetyProcess and a stop request have had their turn.
   #
-  # @param game_state [GameState] the shared combat state (loaded=, clear_aim_queue)
+  # @param game_state [GameState] the shared combat state (loaded=, clear_aim_queue,
+  #   ignored_npcs)
   # @param retries_left [Integer] retries still allowed in this call; callers leave the default
   # @return [void]
-  # @note Sends AIM and pauses 1 s per retry.
+  # @note Sends AIM #<id> and pauses 1 s per retry.
   def aim(game_state, retries_left = AIMED_RETRY_LIMIT)
     aim_success_messages = [
       /You are already/,
@@ -7227,9 +7279,18 @@ class AttackProcess
       /You don't seem to be able to move to do that/
     ]
 
-    result = DRC.bput("aim", *aim_success_messages, *unloaded_messages, *no_enemy_messages, *wait_and_retry_messages)
+    target, result = CTTargets.at_live(game_state.ignored_npcs, 'aim', prefer: @aim_target_id) do |creature|
+      DRC.bput(CTTargets.command_at('aim', creature.id), *aim_success_messages, *unloaded_messages, *no_enemy_messages, *wait_and_retry_messages)
+    end
+    unless target
+      echo('aim: no creature to aim at by id') if $debug_mode_ct
+      game_state.clear_aim_queue
+      return
+    end
+
     case result
     when *aim_success_messages
+      @aim_target_id = target.id
       game_state.loaded = true
       @aimed_give_up_warned = false
       check_firing_time
