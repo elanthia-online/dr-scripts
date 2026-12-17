@@ -476,13 +476,21 @@ class SetupProcess
   # empty hands every 'whirlwind' draws "With your fist?  That might hurt."
   # (#8344).
   #
+  # With the same weapon skill it does nothing, unless an attack has drawn that
+  # reply since (GameState#weapon_out_of_hand?): then it gets the weapon out
+  # again, once, and decides whirlwind mode again, without putting anything
+  # away or changing the skill.
+  #
   # @param game_state [GameState] the hunt's state; its weapon skill is the one
   #   to train next
   # @return [void]
   # @note Sends game commands (stow, wield, aim stop, invoke) through
   #   EquipmentManager and DRC.
   def check_weapon(game_state)
-    return if @last_seen_weapon_skill == game_state.weapon_skill
+    if @last_seen_weapon_skill == game_state.weapon_skill
+      prepare_weapon(game_state, false) if game_state.weapon_out_of_hand?
+      return
+    end
 
     @last_seen_weapon_skill = game_state.weapon_skill
 
@@ -508,20 +516,7 @@ class SetupProcess
     game_state.loaded = false
     @firing_check = 0
 
-    # Prepare the next weapon
-    if next_summoned
-      game_state.prepare_summoned_weapon(last_summoned)
-    else
-      DRC.bput('aim stop', "But you're not aiming", 'You stop concentrating', 'You are already') if game_state.aimed_skill?
-      wielded = game_state.wield_weapon
-      if wielded && game_state.whirlwind_trainable?
-        game_state.currently_whirlwinding = true
-        determine_whirlwind_weapon(game_state)
-        echo("Combat-Trainer:: Whirlwinding with -=== MAIN: #{game_state.weapon_skill}  OFF: #{game_state.whirlwind_offhand_skill} ===-") if $debug_mode_ct
-      else
-        game_state.currently_whirlwinding = false
-      end
-    end
+    prepare_weapon(game_state, last_summoned)
 
     # Invoke Focus
     return unless game_state.weapon_skill == 'Targeted Magic' && game_state.weapon_name
@@ -529,6 +524,40 @@ class SetupProcess
 
     DRC.bput("invoke #{game_state.weapon_name}", 'You')
     waitrt?
+  end
+
+  # Gets the weapon for the weapon skill being trained into hand: summons or
+  # shapes a summoned weapon, otherwise wields the weapon_training weapon (after
+  # 'aim stop' for an aimed skill) and turns whirlwind mode on only when that
+  # wield worked and the skill is in whirlwind_trainables. Clears
+  # GameState#weapon_out_of_hand? first, so a weapon that cannot be got is
+  # tried once per "With your fist?" reply, not on every pass.
+  #
+  # @param game_state [GameState] the hunt's state; its weapon skill is the one
+  #   whose weapon to get out
+  # @param weapon_already_summoned [Object, nil] truthy when a summoned weapon
+  #   is already out and only needs shaping (the last skill's summoned_info on a
+  #   switch between summoned skills); false or nil to summon it first. Ignored
+  #   for a weapon that is not summoned.
+  # @return [void]
+  # @note Sends game commands (summon, shape, aim stop, wield) through DRCS,
+  #   EquipmentManager and DRC.
+  def prepare_weapon(game_state, weapon_already_summoned)
+    game_state.clear_weapon_out_of_hand
+    if game_state.summoned_info(game_state.weapon_skill)
+      game_state.prepare_summoned_weapon(weapon_already_summoned)
+      return
+    end
+
+    DRC.bput('aim stop', "But you're not aiming", 'You stop concentrating', 'You are already') if game_state.aimed_skill?
+    wielded = game_state.wield_weapon
+    if wielded && game_state.whirlwind_trainable?
+      game_state.currently_whirlwinding = true
+      determine_whirlwind_weapon(game_state)
+      echo("Combat-Trainer:: Whirlwinding with -=== MAIN: #{game_state.weapon_skill}  OFF: #{game_state.whirlwind_offhand_skill} ===-") if $debug_mode_ct
+    else
+      game_state.currently_whirlwinding = false
+    end
   end
 
   def determine_whirlwind_weapon(game_state)
@@ -5747,7 +5776,9 @@ class AttackProcess
         end
       end
 
-      DRC.bput(command, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', 'flying too high for you to attack', 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', 'You can\'t backstab that', 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/)
+      reply = DRC.bput(command, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', 'flying too high for you to attack', 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', 'You can\'t backstab that', 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY)
+      # Nothing in hand: the next weapon check gets the weapon out again.
+      game_state.weapon_out_of_hand! if GameState::EMPTY_HANDED_REPLY.match?(reply)
     end
 
     waitrt?
@@ -6915,6 +6946,11 @@ class GameState
   # Seconds added to a maneuver's ready time when the game says "You must rest a bit
   # longer": the optimistic 45 second reduced cooldown was not enough.
   CHARGED_MANEUVER_REST_LONGER = 15
+  # The game's answer to a weapon attack or maneuver ('whirlwind', 'cleave', ...) sent
+  # with nothing in hand. It carries no Roundtime. The game puts two spaces after the
+  # question mark: "With your fist?  That might hurt." Anchored, so another player
+  # saying it does not match. AttackProcess's melee attack matches it too.
+  EMPTY_HANDED_REPLY = /^With your fist\?\s+That might hurt/
   # The game line that opens an improved-whirlwind window.
   WHIRLWIND_OPENS = '^Your inner fire roils with a rising desire to unleash a whirlwind attack!'
   # The game line that closes an improved-whirlwind window nobody used.
@@ -6960,6 +6996,7 @@ class GameState
     @casting_moonblade = false
     @casting_sorcery = false
     @casting_cyclic = false
+    @weapon_out_of_hand = false
     @hide_on_cast = false
     @casting_regalia = false
     @regalia_cancel = false
@@ -7390,6 +7427,32 @@ class GameState
 
   def done_cleaning_up?
     @clean_up_step == 'done'
+  end
+
+  # Notes that the game answered an attack or maneuver with "With your fist?  That
+  # might hurt." (EMPTY_HANDED_REPLY): the training weapon is not in hand, so the next
+  # SetupProcess#check_weapon gets it out again even though the weapon skill has not
+  # changed.
+  #
+  # @return [true]
+  def weapon_out_of_hand!
+    @weapon_out_of_hand = true
+  end
+
+  # Whether an attack or maneuver has drawn "With your fist?  That might hurt." since
+  # the weapon was last got out (see #weapon_out_of_hand!).
+  #
+  # @return [Boolean] true until #clear_weapon_out_of_hand; false on a new GameState
+  def weapon_out_of_hand?
+    @weapon_out_of_hand == true
+  end
+
+  # Forgets #weapon_out_of_hand!. SetupProcess calls it each time it gets the
+  # weapon out, whether or not that works, so the re-wield is tried once per reply.
+  #
+  # @return [false]
+  def clear_weapon_out_of_hand
+    @weapon_out_of_hand = false
   end
 
   def update_weapon_info(weapon_skill)
@@ -8113,9 +8176,8 @@ class GameState
       # Trying to doublestrike without wielding two, one-handed melee weapons
       /^This works best when you use a suitable weapon/,
       /^This works best when you are dual wielding suitable weapons/,
-      # Maneuver requires a weapon but you're not wielding any. The game puts two spaces
-      # after the question mark: "With your fist?  That might hurt."
-      /^With your fist\?\s+That might hurt/,
+      # Maneuver requires a weapon but you're not wielding any.
+      EMPTY_HANDED_REPLY,
       # Trying to rush without holding a shield
       /^You must be holding a shield in your left hand to accomplish this maneuver/
     ]
@@ -8160,6 +8222,7 @@ class GameState
       return false
     when *maneuver_backoff_messages
       @cooldown_timers[maneuver.downcase] = Time.now + CHARGED_MANEUVER_FAILURE_BACKOFF
+      weapon_out_of_hand! if EMPTY_HANDED_REPLY.match?(attempt)
       report_charged_maneuver_failure(maneuver, attempt)
       return false
     when *maneuver_failure_messages

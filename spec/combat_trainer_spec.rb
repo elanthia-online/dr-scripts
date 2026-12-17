@@ -1135,6 +1135,230 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       expect(sent).to eq(['throw left', 'throw left', 'throw left'])
     end
   end
+
+  # dr-scripts #8344: with nothing in hand, 'whirlwind' (and a weapon maneuver) draws
+  # "With your fist?  That might hurt." and no Roundtime. The melee attack's match list
+  # lacked it, so each one waited out the 15 second bput timeout.
+  describe 'when an attack draws "With your fist?  That might hurt."' do
+    # Logged on a Barbarian whose Large Blunt weapon could not be wielded:
+    #   02:55:47  [combat-trainer]>whirlwind
+    #   02:55:48  With your fist?  That might hurt.
+    #   02:56:02  DRC: No match was found after 15 seconds for command 'whirlwind'
+    # The game puts two spaces after the question mark.
+    let(:fist) { 'With your fist?  That might hurt.' }
+
+    let(:barbarian_settings) do
+      hunt_settings(weapon_training: { 'Large Blunt' => 'morning star', 'Small Blunt' => 'mace' },
+                    whirlwind_trainables: ['Large Blunt', 'Small Blunt'])
+    end
+
+    before(:each) do
+      $server_buffer = []
+      Harness::DRSkill._set_xp('Small Blunt', 0)
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(true)
+    end
+
+    after(:each) { $server_buffer = [] }
+
+    # DRC.bput the way lich-5 runs it: the first reply line matching any pattern returns
+    # the matched text; '' when none matches (a timeout, after 15 seconds in the game).
+    # Each answer is kept in +answers+.
+    def game_replies(line, answers = [])
+      allow(DRC).to receive(:bput) do |_command, *matches|
+        regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
+        hit = regexes.lazy.map { |re| line.match(re) }.find(&:itself)
+        (answers << (hit ? hit.to_a.first : '')).last
+      end
+      answers
+    end
+
+    def setup_process
+      setup = SetupProcess.allocate
+      setup.instance_variable_set(:@equipment_manager, equipment_manager)
+      setup.instance_variable_set(:@firing_check, 0)
+      setup
+    end
+
+    def attack_process
+      ap = AttackProcess.allocate
+      ap.instance_variable_set(:@hide_type, 'hide')
+      allow(ap).to receive(:waitrt?)
+      ap
+    end
+
+    # A Barbarian on Large Blunt whose morning star the weapon check wielded, so it is
+    # whirlwinding, and whose next attack is a whirlwind.
+    def whirlwinding_barbarian(setup)
+      game_state = real_game_state(barbarian_settings)
+      game_state.update_weapon_info('Large Blunt')
+      setup.send(:check_weapon, game_state)
+      allow(game_state).to receive(:melee_attack_verb).and_return('whirlwind')
+      game_state
+    end
+
+    {
+      'two spaces, as the game sends it' => 'With your fist?  That might hurt.',
+      'one space'                        => 'With your fist? That might hurt.'
+    }.each do |spacing, reply|
+      it "takes the reply as the attack's answer instead of timing out (#{spacing})" do
+        allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+        game_state = whirlwinding_barbarian(setup_process)
+        answers = game_replies(reply)
+
+        attack_process.send(:attack_melee, nil, game_state)
+
+        expect(answers).to eq([reply.chomp('.')])
+        expect(game_state.weapon_out_of_hand?).to be true
+      end
+    end
+
+    it 'wields the morning star again on the next weapon check and keeps whirlwinding' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+      setup = setup_process
+      game_state = whirlwinding_barbarian(setup)
+      game_replies(fist)
+      attack_process.send(:attack_melee, nil, game_state)
+
+      setup.send(:check_weapon, game_state)
+
+      expect(equipment_manager).to have_received(:wield_weapon?).with('morning star', 'Large Blunt').twice
+      expect(game_state.currently_whirlwinding).to be true
+      expect(game_state.weapon_out_of_hand?).to be false
+    end
+
+    it 'turns whirlwind off on the next weapon check when the morning star cannot be wielded again' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true, false)
+      setup = setup_process
+      game_state = whirlwinding_barbarian(setup)
+      game_replies(fist)
+      attack_process.send(:attack_melee, nil, game_state)
+
+      setup.send(:check_weapon, game_state)
+
+      expect(game_state.currently_whirlwinding).to be false
+    end
+
+    it 'puts nothing away and keeps the skill on the re-wield' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+      setup = setup_process
+      game_state = whirlwinding_barbarian(setup)
+      game_replies(fist)
+      attack_process.send(:attack_melee, nil, game_state)
+
+      setup.send(:check_weapon, game_state)
+
+      expect(equipment_manager).to have_received(:stow_weapon).once # the first check's, before the morning star
+      expect(game_state.weapon_skill).to eq('Large Blunt')
+    end
+
+    it 'tries the re-wield once, not on every later weapon check' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true, false)
+      setup = setup_process
+      game_state = whirlwinding_barbarian(setup)
+      game_replies(fist)
+      attack_process.send(:attack_melee, nil, game_state)
+
+      3.times { setup.send(:check_weapon, game_state) }
+
+      expect(equipment_manager).to have_received(:wield_weapon?).twice
+    end
+
+    it 'does not wield again after an ordinary Roundtime' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+      setup = setup_process
+      game_state = whirlwinding_barbarian(setup)
+      game_replies('Roundtime: 5 sec.')
+      attack_process.send(:attack_melee, nil, game_state)
+
+      setup.send(:check_weapon, game_state)
+
+      expect(equipment_manager).to have_received(:wield_weapon?).once
+      expect(game_state.weapon_out_of_hand?).to be false
+    end
+
+    it 'does not take another player saying it for the reply' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+      game_state = whirlwinding_barbarian(setup_process)
+      answers = game_replies('Kalros says, "With your fist?  That might hurt."')
+
+      attack_process.send(:attack_melee, nil, game_state)
+
+      expect(answers).to eq([''])
+      expect(game_state.weapon_out_of_hand?).to be false
+    end
+
+    context 'with summoned weapons' do
+      # A Warrior Mage training Large Blunt and Small Blunt with summoned weapons. What
+      # GameState#prepare_summoned_weapon is asked for is kept in +summons+: false means
+      # summon it first, the summoned_weapons entry means it is already out.
+      def summoner(summons)
+        allow(DRStats).to receive(:moon_mage?).and_return(false)
+        allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+        game_state = real_game_state(hunt_settings(weapon_training: { 'Large Blunt' => 'hammer', 'Small Blunt' => 'mace' },
+                                                   summoned_weapons: [{ 'name' => 'Large Blunt' }, { 'name' => 'Small Blunt' }]))
+        allow(game_state).to receive(:prepare_summoned_weapon) { |already_out| summons << already_out }
+        allow(game_state).to receive(:melee_attack_verb).and_return('attack')
+        game_state
+      end
+
+      it 'summons the weapon again on the next weapon check, and wields nothing' do
+        summons = []
+        game_state = summoner(summons)
+        game_state.update_weapon_info('Large Blunt')
+        setup = setup_process
+        setup.send(:check_weapon, game_state)
+        game_replies(fist)
+        attack_process.send(:attack_melee, nil, game_state)
+
+        setup.send(:check_weapon, game_state)
+
+        expect(summons).to eq([nil, false])
+        expect(equipment_manager).not_to have_received(:wield_weapon?)
+      end
+
+      it 'only shapes the weapon already out on a switch between two summoned skills' do
+        summons = []
+        game_state = summoner(summons)
+        game_state.update_weapon_info('Large Blunt')
+        setup = setup_process
+        setup.send(:check_weapon, game_state)
+        game_state.update_weapon_info('Small Blunt')
+
+        setup.send(:check_weapon, game_state)
+
+        expect(summons).to eq([nil, { 'name' => 'Large Blunt' }])
+      end
+    end
+
+    context 'with a weapon maneuver (GameState#use_charged_maneuver)' do
+      def cleaving_barbarian
+        allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+        game_state = whirlwinding_barbarian(setup_process)
+        game_state.instance_variable_set(:@charged_maneuvers, { 'Large Blunt' => 'cleave' })
+        game_state.instance_variable_set(:@cooldown_timers, { 'cleave' => Time.now - 120 })
+        allow(game_state).to receive(:waitrt?)
+        game_state
+      end
+
+      it 'notes the weapon is out of hand, so the next weapon check wields it again' do
+        game_state = cleaving_barbarian
+        game_replies(fist)
+
+        game_state.use_charged_maneuver('cleave')
+
+        expect(game_state.weapon_out_of_hand?).to be true
+      end
+
+      it 'does not note it for a weapon that is in hand but unsuitable' do
+        game_state = cleaving_barbarian
+        game_replies('This works best when you use a suitable weapon.')
+
+        game_state.use_charged_maneuver('cleave')
+
+        expect(game_state.weapon_out_of_hand?).to be false
+      end
+    end
+  end
 end
 
 # ===================================================================
