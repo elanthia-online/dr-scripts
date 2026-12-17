@@ -184,18 +184,6 @@ module CTTargets
     creature ? creature.crtr_flag?(:dead) : false
   end
 
-  # The FACE command for a creature chosen by noun: FACE #id for the first
-  # selectable creature with that noun, else FACE <noun>, which the game
-  # resolves on its own.
-  #
-  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
-  # @param noun [String] the creature noun to face
-  # @return [String] the command, e.g. "face #111" or "face kobold"
-  def self.face_command(ignored_npcs, noun)
-    target = with_noun(ignored_npcs, noun)
-    target ? "face ##{target.id}" : "face #{noun}"
-  end
-
   # Sends FACE NEXT and waits for one of +replies+.
   #
   # @param replies [Array<String, Regexp>] the reply patterns the caller acts on
@@ -3317,6 +3305,25 @@ class SpellProcess
   # The DownstreamHook that reads the target pattern's creature.
   PATTERN_TARGET_HOOK = 'combat-trainer-pattern-target'
 
+  # The replies TARGET #<id> waits for when it moves a prepared target spell's
+  # pattern off a dead creature: the lines that start or complete a pattern
+  # around a creature (PATTERN_TARGET_LINK reads the new creature's id from
+  # them), and the line the game sends when there is nothing to target.
+  # These are the replies to TARGET at spell preparation; what the game
+  # answers to TARGET #<id> with a spell already prepared has not been seen.
+  # No quote may come before the message, so speech or ESP quoting it does
+  # not end the wait.
+  RETARGET_REPLIES = [
+    /^[^"]*?You begin to weave mana lines into a target pattern around/,
+    /^[^"]*?Your formation of a targeting pattern around/,
+    /^[^"]*?There is nothing else to face/
+  ].freeze
+
+  # Seconds TARGET #<id> waits for one of RETARGET_REPLIES. The game answers
+  # a TARGET at once (the pattern line comes in the same second), so a reply
+  # it does not list is not worth DRC.bput's default 15 seconds.
+  RETARGET_REPLY_TIMEOUT = 3
+
   # Seconds an offensive spell that drew the shock warning is kept from being
   # chosen again. The warning depends on the creature the pattern lands on, so
   # the spell is held back for a while, not for the whole hunt; combat-trainer
@@ -3843,11 +3850,19 @@ class SpellProcess
     Flags['ct-spellcast'] || (@prep_time && Time.now - game_state.cast_timer >= @prep_time)
   end
 
+  # Looks after the prepared spell on each tick: moves a target pattern off a
+  # dead creature (#retarget_pattern), or drops the spell when it cannot;
+  # feeds a cyclic spell, waits for cambrinth charging, and casts once the
+  # spell is ready.
+  #
+  # @param game_state [GameState] the shared combat state
+  # @return [void]
+  # @note Sends game commands (TARGET #<id>, release, the cast).
   def check_current(game_state)
     return unless game_state.casting
 
     if pattern_target_dead?
-      drop_spell_at_dead_target(game_state)
+      drop_spell_at_dead_target(game_state) unless retarget_pattern(game_state)
       return
     end
 
@@ -3917,10 +3932,77 @@ class SpellProcess
     CTTargets.dead?(@pattern_target_id)
   end
 
-  # Drops a prepared spell whose target pattern sits on a dead creature,
-  # instead of casting it: releases the spell, the harnessed mana and any
-  # symbiosis, as lich-5's cast? does after the target-dead reply, says why,
-  # and abandons the spell so the next one can be prepared.
+  # The id of the creature the prepared spell's target pattern sits on, while
+  # it is a live creature in the room that combat-trainer may act on
+  # (CTTargets.unignored). Read right before the cast, so a creature that died
+  # or left since the pattern formed is not named.
+  #
+  # @return [Integer, nil] nil when no creature was read for the spell (not a
+  #   target spell, or an area pattern), or it is dead, gone or ignored
+  def pattern_target_live_id
+    return nil unless @pattern_target_id
+
+    CTTargets.unignored(@ignored_npcs).find { |creature| creature.id == @pattern_target_id }&.id
+  end
+
+  # The command that casts the prepared spell. A plain CAST, or a Warrior
+  # Mage's BARRAGE <verb>, names the creature the target pattern sits on by
+  # id, last ('cast #<id>', 'barrage jab #<id>'), while that creature is live
+  # (#pattern_target_live_id). A cast the spell already aims (a moon,
+  # 'cast my <weapon>', a body part to consume, or a cast set in the spell's
+  # settings) is left as it is, and so is any cast when no live creature was
+  # read for the pattern: the game then casts at the pattern as before.
+  #
+  # @param barrage [Boolean] whether @custom_cast is the BARRAGE command
+  # @return [String, nil] the command for DRCA.cast?; nil for a plain CAST
+  #   with no creature id
+  # @example
+  #   cast_command(false) # => "cast #45813252" for a plain cast at a live moth
+  def cast_command(barrage)
+    return @custom_cast unless @custom_cast.nil? || barrage
+
+    target_id = pattern_target_live_id
+    return @custom_cast unless target_id
+
+    CTTargets.command_at(@custom_cast || 'cast', target_id)
+  end
+
+  # Moves the prepared spell's target pattern off its dead creature onto a
+  # live one with TARGET #<id>, so the spell is not dropped while there is
+  # another creature to cast it at. The creature is picked with
+  # CTTargets.at_live, so it is live (never the dead pattern creature), not
+  # ignored and not hidden. The pattern creature is read again from the
+  # game's own pattern line (see PATTERN_TARGET_LINK); while the line names
+  # none, the pattern still reads dead on the next tick, which tries again.
+  # At most CTTargets::RETARGET_LIMIT moves per prepared spell, and none when
+  # the cast would not go ahead (offensive magic not allowed and the spell
+  # not harmless); the caller drops the spell then.
+  #
+  # @param game_state [GameState] the shared combat state (is_offense_allowed?)
+  # @return [Boolean] true when TARGET #<id> was sent and the spell stays
+  #   prepared; false when no creature can be picked or no move is left
+  # @note Sends a game command (TARGET #<id>) and waits up to
+  #   RETARGET_REPLY_TIMEOUT seconds for its reply.
+  def retarget_pattern(game_state)
+    return false if @pattern_retargets.to_i >= CTTargets::RETARGET_LIMIT
+    return false unless game_state.is_offense_allowed? || @prepared_spell&.[]('harmless')
+
+    target, reply = CTTargets.at_live(@ignored_npcs, 'target') do |creature|
+      DRC.bput(CTTargets.command_at('target', creature.id), { 'timeout' => RETARGET_REPLY_TIMEOUT }, *RETARGET_REPLIES)
+    end
+    return false unless target
+
+    @pattern_retargets = @pattern_retargets.to_i + 1
+    DRC.message("Re-targeting spell #{@abbrev}: the creature its target pattern was on is dead.")
+    echo("retarget_pattern: target ##{target.id} replied #{reply.inspect}") if $debug_mode_ct
+    true
+  end
+
+  # Drops a prepared spell whose target pattern sits on a dead creature and
+  # cannot be moved to another (#retarget_pattern), instead of casting it:
+  # releases the spell, the harnessed mana and any symbiosis, as lich-5's
+  # cast? does after the target-dead reply, says why, and abandons the spell
+  # so the next one can be prepared.
   #
   # @param game_state [GameState] the shared combat state; casting is cleared
   # @return [void]
@@ -3976,13 +4058,12 @@ class SpellProcess
     end
 
     # Warrior Mage's "elemental barrage" attack
-    if @prep == 'target' && @barrage && game_state.can_use_barrage_attack?
-      @custom_cast = "barrage #{game_state.melee_attack_verb}"
-    end
+    barrage = @prep == 'target' && @barrage && game_state.can_use_barrage_attack?
+    @custom_cast = "barrage #{game_state.melee_attack_verb}" if barrage
 
     if game_state.is_offense_allowed? || @prepared_spell['harmless']
       snapshot = DRSkill.getxp(@skill)
-      success = DRCA.cast?(@custom_cast, @symbiosis, @before, @after)
+      success = DRCA.cast?(cast_command(barrage), @symbiosis, @before, @after)
       if (@symbiosis || spell_is_sorcery?(@prepared_spell)) && @use_auto_mana
         if !success
           adjust_discern_more(@abbrev, -1)
@@ -4515,7 +4596,7 @@ class SpellProcess
     return unless @necromancer_healing
     return if game_state.casting
 
-    if DRStats.health <= @siphon_vit_threshold.to_i && @necromancer_healing['Siphon Vitality'] && !game_state.npcs.empty?
+    if DRStats.health <= @siphon_vit_threshold.to_i && @necromancer_healing['Siphon Vitality'] && CTTargets.pickable(@ignored_npcs)
       @necromancer_healing['Siphon Vitality']['prep'] = 'target'
       prepare_spell(@necromancer_healing['Siphon Vitality'], game_state, true)
       return
@@ -4691,8 +4772,17 @@ class SpellProcess
     @prep_time = data['prep_time']
     echo("prepare spell: #{data}") if $debug_mode_ct
     if data['target_enemy']
-      echo("  Target found: #{data['target_enemy']}") if $debug_mode_ct
-      fput(CTTargets.face_command(@ignored_npcs, data['target_enemy']))
+      # The spell is for this kind of creature only: face one by id, picked
+      # right before the FACE, and prepare nothing when none is left (it can
+      # die between choosing the spell and preparing it).
+      face_target = CTTargets.with_noun(@ignored_npcs, data['target_enemy'])
+      unless face_target
+        echo("No #{data['target_enemy']} left to face for #{data['abbrev']}, not preparing it") if $debug_mode_ct
+        reset_casting_state(game_state)
+        return
+      end
+      echo("  Target found: #{data['target_enemy']} ##{face_target.id}") if $debug_mode_ct
+      fput(CTTargets.command_at('face', face_target.id))
     end
 
     command = 'prep'
@@ -4754,8 +4844,10 @@ class SpellProcess
     Flags.reset('ct-spell-unknown')
     custom_prep = data['custom_prep'] || @settings['custom_spell_prep']
     # The prep reply names the creature a new target pattern sits on; a
-    # creature from an earlier spell must not carry over to this one.
+    # creature from an earlier spell, or its count of pattern moves, must not
+    # carry over to this one.
     @pattern_target_id = nil
+    @pattern_retargets = 0
     prepared = DRCA.prepare?(data['abbrev'], data['mana'], data['symbiosis'], command, data['tattoo_tm'], data['runestone_name'], data['runestone_tm'], custom_prep)
 
     # The character does not know this spell (e.g. a scroll-memorized spell lost on
