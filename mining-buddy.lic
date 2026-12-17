@@ -77,44 +77,56 @@ class MiningBuddy
       return
     end
     # Store repair begins here
-    DRCC.get_crafting_item(@mining_implement, @bag, @bag_items, @forging_belt) unless DRCI.in_hands?(@mining_implement)
+    shop_repair if implement_condition == :worn
+  end
+
+  # Gets the implement (unless in hand), ANALYZEs it and puts it back.
+  #
+  # @param skip_exit [Boolean] return :missing when it can't be got, instead
+  #   of lich-5's get stopping the script
+  # @return [Symbol] :worn (ANALYZE takes roundtime: it needs repair), :fine,
+  #   or :missing (only with skip_exit)
+  def implement_condition(skip_exit = false)
+    return :missing unless DRCI.in_hands?(@mining_implement) || DRCC.get_crafting_item(@mining_implement, @bag, @bag_items, @forging_belt, skip_exit)
+
     result = DRC.bput("analyze my #{@mining_implement}", 'practically in mint', 'pristine condition', 'in good condition', 'crafting tool and it is rather scuffed up', 'Roundtime')
     waitrt?
 
     DRCC.stow_crafting_item(@mining_implement, @bag, @forging_belt)
-    return unless /roundtime/i =~ result
-
-    repair = town_repairer
-    unless repair
-      DRC.message("No repairer for #{@hometown} in base-town.yaml; not repairing your #{@mining_implement}.")
-      return
-    end
-
-    DRCT.walk_to(repair['id'])
-    DRCC.get_crafting_item(@mining_implement, @bag, @bag_items, @forging_belt)
-    DRC.bput("give #{repair['name']}", 'Just give it to me again', "If you agree, give it to me again", "You don't need to specify the object", "Please don't lose this ticket!", "You hand.*")
-    DRC.bput("give #{repair['name']}", 'Just give it to me again', "If you agree, give it to me again", "You don't need to specify the object", "Please don't lose this ticket!", "You hand.*")
-    pause 10 until DRC.bput('look at my ticket', 'should be ready by now', 'Looking at the') == 'should be ready by now'
-    DRC.bput("give #{repair['name']}", 'You hand', 'takes your ticket')
-    DRCC.stow_crafting_item(@mining_implement, @bag, @forging_belt)
+    /roundtime/i =~ result ? :worn : :fine
   end
 
-  # The hometown's repairer in base-town.yaml: the first of its `repairers`
-  # list, else its metal_repair, else its leather_repair (the older keys, in
-  # a data/custom/base-town.yaml copied before the list); nil when the town
-  # has none or is not listed. A `repairers` written as one entry (not a
-  # list) counts as that entry, and an entry with no id or no name is passed
-  # over, as repair.lic and lich-5's DRCT.town_repairers read the list.
+  # Has ;repair repair the implement at the repair town's repairer (the
+  # hometown's, unless force_repair_town says otherwise). ;repair banks, walks
+  # there, hands it in, collects the ticket and puts the implement back on
+  # forging_belt or in crafting_container; a walk that fails, a hand-in that
+  # gives no ticket, or a ticket still not ready after 20 minutes stops it,
+  # naming any ticket still carried and what to run (issue #8308: the hand-in
+  # here used to wait for a ticket forever). The implement is then ANALYZEd
+  # again: one not back, or still worn (;repair stopped before handing it in,
+  # or did not run), stops mining-buddy with a message, rather than mining on
+  # and starting ;repair again at every room.
   #
-  # @return [Hash, nil] {'id' => room, 'name' => repairer}
-  def town_repairer
-    data = get_data('town')[@hometown]
-    return nil unless data.is_a?(Hash)
+  # @return [void]
+  # @raise [SystemExit] when the implement is not back, or still worn
+  def shop_repair
+    DRC.wait_for_script_to_complete('repair', [@mining_implement])
+    case implement_condition(true)
+    when :missing
+      stop_buddy("Your #{@mining_implement} is not back from ;repair: its messages above say what is left to do.")
+    when :worn
+      stop_buddy("Your #{@mining_implement} still needs repair after ;repair: its messages above say why.")
+    end
+  end
 
-    list = data['repairers']
-    list = [list] if list.is_a?(Hash)
-    list = [data['metal_repair'], data['leather_repair']] unless list.is_a?(Array) && !list.empty?
-    list.find { |entry| entry.is_a?(Hash) && entry['id'] && entry['name'].is_a?(String) }
+  # Says why mining-buddy stops, and exits.
+  #
+  # @param problem [String] ending with a full stop
+  # @return [void] never returns
+  # @raise [SystemExit] always
+  def stop_buddy(problem)
+    DRC.message("*** #{problem} Stopping mining-buddy. ***")
+    exit
   end
 
   def mine_rooms(rooms)

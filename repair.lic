@@ -43,7 +43,8 @@
   ago the last repair was, or that repair_timer is not set, and to run with force_repair.
 
   Any other word is, in this order: a settings file (<Character>-<word>.yaml), a discipline, or an
-  item your gear or tool settings name (gear, *_tools, *_belt). A word that is none of these stops
+  item your gear or tool settings name (gear, *_tools, *_belt, mining_implement, lumber_implement:
+  mining-buddy and forestry-buddy run ;repair "<implement>"). A word that is none of these stops
   the run before anything is sent to the game. Every item named is looked for (inventory, then
   TAP) before the run banks or walks, and one not found is skipped. An item got where TAP may not
   see it (a belt tool, gear with tie_to or transforms_to, anything in an eddy portal) is checked
@@ -124,6 +125,11 @@
                                     self_repair keeps its wire brush and oil in crafting_container
                                     and buys more at the town's finisher (blacksmithing in
                                     base-crafting.yaml; a town without one can't self_repair).
+  mining_implement                  repaired when named: got from and put back on forging_belt
+                                    or in crafting_container, as mining-buddy keeps it
+  lumber_implement                  repaired when named: got with a plain GET and STOWed, as
+                                    forestry-buddy keeps it. Either one that is gear goes by the
+                                    gear settings instead.
 
   Gear :container: a crafting tool kept in gear (so the whole-gear run repairs it) must have
   :container: naming the bag the crafting scripts use for it (your crafting_container). The run
@@ -223,15 +229,15 @@ class Repair
                 FULL_TOWN_NAME_HINT)
     end
 
-    # Whether a word names an item the settings know: gear, or a belt or
-    # toolset entry (either way round, as smart_get_gear matches them). Only
-    # such items can be named on the command line; nothing is asked of the
-    # game here.
+    # Whether a word names an item the settings know: gear, a belt or toolset
+    # entry, or a gathering implement (either way round, as smart_get_gear
+    # matches them). Only such items can be named on the command line; nothing
+    # is asked of the game here.
     #
     # @param word [String]
     # @return [Boolean]
     def known_item?(word)
-      !gear_named(word).nil? || belt_names?(word) || toolset_names?(word)
+      !gear_named(word).nil? || belt_names?(word) || toolset_names?(word) || implement?(word)
     end
 
     # Whether lich-5's DRCI.exists? finds the item: in the inventory, else with
@@ -373,6 +379,8 @@ class Repair
         DRCC.get_crafting_item(gear_item, @bag, @bag_items, toolbelt, true)
       elsif toolset_entry(gear_item, inside_name: true)
         DRCI.get_item?(gear_item, @bag)
+      elsif implement_kind(gear_item) == :mining
+        DRCC.get_crafting_item(gear_item, @bag, @bag_items, discipline_setting('forging', 'belt'), true)
       else
         DRCI.get_item?(gear_item)
       end
@@ -398,8 +406,64 @@ class Repair
         DRCC.stow_crafting_item(entry, @bag, toolbelt)
       elsif (tool_name = toolset_entry(gear_item, inside_name: true))
         DRCI.put_away_item?(tool_name, @bag)
+      elsif (kind, implement = implement_entry(gear_item))
+        stow_implement(kind, implement)
       else
         @equipment_manager.return_held_gear
+      end
+    end
+
+    # The gathering implements, kept where the scripts that use them keep
+    # them: mining_implement on forging_belt or in crafting_container
+    # (mining-buddy, mine), lumber_implement got with a plain GET and STOWed
+    # (forestry-buddy). An implement that is gear (chop-wood wields
+    # lumber_implement from gear) is gear first: smart_get_gear and
+    # smart_stow_gear look at the gear before these.
+    #
+    # @param settings [OpenStruct]
+    # @return [Hash{Symbol => String}] :mining and :lumber, each only when set
+    def gathering_implements(settings)
+      { mining: settings.mining_implement, lumber: settings.lumber_implement }
+        .reject { |_kind, name| name.to_s.strip.empty? }
+    end
+
+    # The gathering implement a name refers to, either way round and read as
+    # the game reads a name (#names_tool?): mining_implement first.
+    #
+    # @param gear_item [String] the item's name
+    # @return [Array(Symbol, String), nil] :mining or :lumber, and the
+    #   implement as its setting names it
+    def implement_entry(gear_item)
+      Array(@implements).find do |_kind, name|
+        names_tool?(name, gear_item, false) || names_tool?(name, gear_item, true)
+      end
+    end
+
+    # @param gear_item [String] the item's name
+    # @return [Symbol, nil] :mining or :lumber (#implement_entry)
+    def implement_kind(gear_item)
+      implement_entry(gear_item)&.first
+    end
+
+    # Whether the name refers to a gathering implement (#implement_entry).
+    #
+    # @param item [String]
+    # @return [Boolean]
+    def implement?(item)
+      !implement_entry(item).nil?
+    end
+
+    # Puts a gathering implement in hand back where its script keeps it
+    # (#gathering_implements), by the name its setting gives it.
+    #
+    # @param kind [Symbol] :mining or :lumber
+    # @param implement [String] the implement as its setting names it
+    # @return [Boolean, nil] whether it was put away
+    def stow_implement(kind, implement)
+      if kind == :mining
+        DRCC.stow_crafting_item(implement, @bag, discipline_setting('forging', 'belt'))
+      else
+        DRCI.stow_item?(implement)
       end
     end
 
@@ -1555,15 +1619,16 @@ class Repair
       new_items(held_before).empty?
     end
 
-    # Whether an item back from a ticket is a crafting tool: a belt or toolset
-    # entry names it (either way round) and no gear item does. The tool
-    # settings are read first, so an item they don't name is not looked for
-    # in the gear.
+    # Whether an item back from a ticket is a crafting tool or a gathering
+    # implement: a belt or toolset entry, or mining_implement or
+    # lumber_implement, names it (either way round) and no gear item does.
+    # The tool settings are read first, so an item they don't name is not
+    # looked for in the gear.
     #
     # @param name [String] the item's name in hand
     # @return [Boolean]
     def returned_tool?(name)
-      (belt_names?(name) || toolset_names?(name)) && !gear_named(name)
+      (belt_names?(name) || toolset_names?(name) || implement?(name)) && !gear_named(name)
     end
 
     # Items in hand now that were not in hand before (by name, one for one).
@@ -1891,6 +1956,7 @@ class Repair
     @bag_items = settings.crafting_items_in_container
     @disciplines = DISCIPLINES
     @toolbelts_list, @toolset_list = build_tool_lists
+    @implements = gathering_implements(settings)
     @equipment_manager = EquipmentManager.new unless words.empty?
     stop_on_unknown_words(words)
 

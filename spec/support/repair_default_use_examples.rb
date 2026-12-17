@@ -661,8 +661,8 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
         $right_hand = nil
         true
       end
-      allow(DRCC).to receive(:stow_crafting_item) do |item, _bag, belt|
-        step("tie #{item} to #{belt['name']}")
+      allow(DRCC).to receive(:stow_crafting_item) do |item, bag, belt|
+        step(belt ? "tie #{item} to #{belt['name']}" : "crafting-stow #{item} in #{bag}")
         $right_hand = nil
         true
       end
@@ -699,6 +699,20 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
           'get my Catrox ticket', 'sort auto head'
         ]
       )
+    end
+
+    # A ticket a stopped ;repair "<mining_implement>" left (mining-buddy):
+    # the implement goes where mining-buddy keeps it, as lich-5's crafting
+    # stow puts it (forging_belt, else the crafting container).
+    it 'puts mining_implement back as mining-buddy keeps it' do
+      setup[:mining_implement] = 'pickaxe'
+      returned_items.replace(['steel pickaxe'])
+      game['give my ticket to Catrox'] = ['takes your ticket']
+      game['get my Catrox ticket'] = ['You get a Catrox ticket from inside your pack.', no_ticket]
+
+      expect { run_script('force') }.not_to raise_error
+
+      expect(after_first_ticket).to eq(['get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'crafting-stow pickaxe in duffel bag', 'get my Catrox ticket', 'sort auto head'])
     end
 
     # The stone mortar is gear, and alchemy_tools names a mortar too: gear wins.
