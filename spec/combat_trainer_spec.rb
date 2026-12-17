@@ -18574,6 +18574,378 @@ RSpec.describe LootProcess do
     end
   end
 
+  # Picking up ground loot by its GameObj id. GameObj.loot holds the linked
+  # objects of the room's object list, each with its id, noun and name (the
+  # link text). stow_lootables finds each lootable among those names, as it
+  # does among DRRoom.room_objs, and names the object by id ("stow #<id>"), so
+  # the game takes that object and not another with the same noun. The ids
+  # and names below are fixtures in the shape lich-5 gives them.
+  describe '#stow_lootables picking items up by GameObj.loot id' do
+    include GameLineFeed
+
+    let(:sent) { [] }
+
+    # One object on the ground, as GameObj.loot lists it.
+    def ground_item(id, name)
+      OpenStruct.new(id: id, noun: name.split.last, name: name)
+    end
+
+    # A room whose object list is not cut short: GameObj.loot links every
+    # object and DRRoom.room_objs names the same ones.
+    def room_holds(*items)
+      $room_loot = items
+      DRRoom.room_objs = items.map(&:name)
+    end
+
+    # DRC.bput answers each command from replies (an Array gives one line per
+    # send, in order), or puts the item away when the command is not listed.
+    # The block, when given, runs on each command before its reply.
+    def loot_with_replies(instance, game_state, replies = {}, &on_send)
+      allow(instance).to receive(:pause)
+      allow(game_state).to receive(:sheath_whirlwind_offhand)
+      allow(game_state).to receive(:wield_whirlwind_offhand)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        on_send&.call(command)
+        reply = replies[command]
+        line = reply.is_a?(Array) ? reply.shift : reply
+        game_reply([line || "You put your #{command.delete_prefix('stow ')} in your traveler's pack."], patterns)
+      end
+      instance.send(:stow_lootables, game_state)
+    end
+
+    before(:each) do
+      %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      allow(DRCI).to receive(:get_item_unsafe).and_return(false)
+      $left_hand = nil
+      $right_hand = nil
+    end
+
+    after(:each) do
+      DRRoom.room_objs = []
+      $room_loot = []
+      %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+    end
+
+    it 'stows each lootable item by its id, in the order of the lootables list' do
+      room_holds(ground_item('38900810', 'tiny mint green bloodstone'), ground_item('38900536', 'tiny pink sapphire'))
+      instance = build_loot_process(lootables: %w[sapphire bloodstone])
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(sent).to eq(['stow #38900536', 'stow #38900810'])
+    end
+
+    it 'stows two sapphires by their two ids' do
+      room_holds(ground_item('38900536', 'tiny pink sapphire'), ground_item('38901225', 'pale seahorse sapphire'))
+      instance = build_loot_process(lootables: ['sapphire'])
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(sent).to eq(['stow #38900536', 'stow #38901225'])
+    end
+
+    it 'stows an object two lootables both name only once: "sapphire" and "pink sapphire" on one tiny pink sapphire' do
+      room_holds(ground_item('38900536', 'tiny pink sapphire'))
+      instance = build_loot_process(lootables: ['sapphire', 'pink sapphire'])
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(sent).to eq(['stow #38900536'])
+    end
+
+    it 'finds the item by its whole name, words between: "ivory tooth" stows the yellowed ivory wolf tooth by id' do
+      room_holds(ground_item('38900536', 'yellowed ivory wolf tooth'))
+      instance = build_loot_process(lootables: ['ivory tooth'])
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(sent).to eq(['stow #38900536'])
+    end
+
+    it 'leaves an item by id that GameState marked unlootable, and still stows the rest' do
+      room_holds(ground_item('38900536', 'tiny pink sapphire'), ground_item('38900810', 'tiny mint green bloodstone'))
+      instance = build_loot_process(lootables: %w[sapphire bloodstone])
+      game_state = build_game_state
+      allow(game_state).to receive(:lootable?) { |item| item != 'sapphire' }
+
+      loot_with_replies(instance, game_state)
+
+      expect(sent).to eq(['stow #38900810'])
+    end
+
+    # Another player picks the second sapphire up while the first is stowed:
+    # the game sends the room's object list again without it.
+    it 'skips an id that is no longer in GameObj.loot when its turn comes, and stows the rest' do
+      first = ground_item('38900536', 'tiny pink sapphire')
+      second = ground_item('38901225', 'pale seahorse sapphire')
+      bloodstone = ground_item('38900810', 'tiny mint green bloodstone')
+      room_holds(first, second, bloodstone)
+      instance = build_loot_process(lootables: %w[sapphire bloodstone])
+
+      loot_with_replies(instance, build_game_state) do |command|
+        $room_loot = [bloodstone] if command == 'stow #38900536'
+      end
+
+      expect(sent).to eq(['stow #38900536', 'stow #38900810'])
+    end
+
+    it 'says, in debug mode, which id it skips because it left the ground' do
+      room_holds(ground_item('38900536', 'tiny pink sapphire'), ground_item('38901225', 'pale seahorse sapphire'))
+      instance = build_loot_process(lootables: ['sapphire'])
+      allow(instance).to receive(:echo)
+      $debug_mode_ct = true
+
+      loot_with_replies(instance, build_game_state) { |_command| $room_loot = [] }
+
+      expect(instance).to have_received(:echo).with('stow_lootables: sapphire #38901225 is no longer on the ground, skipping it').once
+    ensure
+      $debug_mode_ct = false
+    end
+
+    it 'says nothing about an id it skips outside debug mode' do
+      room_holds(ground_item('38900536', 'tiny pink sapphire'), ground_item('38901225', 'pale seahorse sapphire'))
+      instance = build_loot_process(lootables: ['sapphire'])
+      allow(instance).to receive(:echo)
+      $debug_mode_ct = false
+
+      loot_with_replies(instance, build_game_state) { |_command| $room_loot = [] }
+
+      expect(sent).to eq(['stow #38900536'])
+      expect(instance).not_to have_received(:echo)
+    end
+
+    it 'pauses a second after stows by id before it checks the hands' do
+      room_holds(ground_item('38900536', 'tiny pink sapphire'))
+      instance = build_loot_process(lootables: ['sapphire'])
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(instance).to have_received(:pause).with(1).once
+    end
+
+    context 'with a room object list cut short ("and some other stuff")' do
+      # GameObj.loot links only the objects before the cut; DRRoom.room_objs
+      # names the rest too.
+      it 'stows the sapphire GameObj.loot links by id and the one only DRRoom.room_objs names by name' do
+        $room_loot = [ground_item('38900536', 'tiny pink sapphire')]
+        DRRoom.room_objs = ['tiny pink sapphire', 'pale seahorse sapphire']
+        instance = build_loot_process(lootables: ['sapphire'])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900536', 'stow sapphire'])
+      end
+
+      it 'stows by name every copy when GameObj.loot links none of them' do
+        $room_loot = []
+        DRRoom.room_objs = ['tiny pink sapphire', 'pale seahorse sapphire']
+        instance = build_loot_process(lootables: ['sapphire'])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow sapphire', 'stow sapphire'])
+      end
+
+      it 'stows by name when GameObj.loot is nil, before any room object list arrived' do
+        $room_loot = nil
+        DRRoom.room_objs = ['tiny pink sapphire']
+        instance = build_loot_process(lootables: ['sapphire'])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow sapphire'])
+      end
+
+      it 'stows nothing by name when DRRoom.room_objs names fewer copies than GameObj.loot links' do
+        $room_loot = [ground_item('38900536', 'tiny pink sapphire'), ground_item('38901225', 'pale seahorse sapphire')]
+        DRRoom.room_objs = ['tiny pink sapphire']
+        instance = build_loot_process(lootables: ['sapphire'])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900536', 'stow #38901225'])
+      end
+    end
+
+    context 'when the room has no objects at all' do
+      it 'sends nothing and does not look at the hands' do
+        $room_loot = []
+        DRRoom.room_objs = []
+        instance = build_loot_process(lootables: ['sapphire'])
+        allow(DRC).to receive(:left_hand)
+        allow(DRC).to receive(:right_hand)
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq([])
+        expect(DRC).not_to have_received(:left_hand)
+        expect(DRC).not_to have_received(:right_hand)
+      end
+    end
+
+    context 'with a box_loot_limit of 30 and one slot left' do
+      it 'stows one crate by id, leaves the other on the ground, and stops at 30 of 30' do
+        room_holds(ground_item('38900536', 'ironwood crate'), ground_item('38901225', 'worm-eaten deobar crate'))
+        instance = build_loot_process(lootables: ['crate'], box_nouns: ['crate'], box_loot_limit: 30, current_box_count: 29)
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900536'])
+        expect(box_count(instance)).to eq(30)
+      end
+
+      it 'stows the second crate when the first is gone before its stow ("Stow what?"), so the slot is still free' do
+        room_holds(ground_item('38900536', 'ironwood crate'), ground_item('38901225', 'worm-eaten deobar crate'))
+        instance = build_loot_process(lootables: ['crate'], box_nouns: ['crate'], box_loot_limit: 30, current_box_count: 29)
+
+        loot_with_replies(instance, build_game_state, 'stow #38900536' => "Stow what?  Type 'STOW HELP' for details.")
+
+        expect(sent).to eq(['stow #38900536', 'stow #38901225'])
+        expect(box_count(instance)).to eq(30)
+      end
+    end
+
+    # A lootable comes from the profile's loot lists, and a player may write
+    # any text there. The pattern takes each word as written.
+    context 'with a lootable that holds regular-expression characters' do
+      it 'matches the text as written and does not raise on a parenthesis' do
+        room_holds(ground_item('38900536', 'pink sapphire (cut)'), ground_item('38901225', 'pink sapphire cut'))
+        instance = build_loot_process(lootables: ['sapphire (cut)'])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900536'])
+      end
+
+      it 'takes a dot as a dot: "st.ne" does not find a stone' do
+        room_holds(ground_item('38900536', 'smooth stone'))
+        instance = build_loot_process(lootables: ['st.ne'])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq([])
+      end
+    end
+  end
+
+  # What stow_loot sends for an item it is given by id: every command names
+  # the object by "#<id>", and the item's name still picks the loot_specials
+  # entry and is what GameState is told cannot be looted.
+  describe '#stow_loot with a GameObj id' do
+    include GameLineFeed
+
+    let(:game_state) { build_game_state }
+    let(:sent) { [] }
+
+    # DRC.bput answers the stow with stow_line, setting flag first when given;
+    # any other command gets a plain success line.
+    def stow_by_id(instance, item, id, stow_line:, flag: nil)
+      allow(instance).to receive(:pause)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        if command == "stow ##{id}" && sent.count(command) == 1
+          Flags[flag] = true if flag
+          next game_reply([stow_line], patterns)
+        end
+        game_reply(['You drop', 'You put your sapphire in your black pouch.'], patterns)
+      end
+      instance.stow_loot(item, game_state, id: id)
+    end
+
+    before(:each) do
+      %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      allow(DRCI).to receive(:tie_gem_pouch?).and_return(true)
+      $left_hand = nil
+      $right_hand = nil
+    end
+
+    after(:each) { %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil } }
+
+    it 'drops the item by id on a full container and marks its name unlootable' do
+      stow_by_id(build_loot_process, 'sapphire', '38900536',
+                 stow_line: "There isn't any more room in the backpack for that.", flag: 'container-full')
+
+      expect(sent).to eq(['stow #38900536', 'drop #38900536'])
+      expect(game_state).to have_received(:unlootable).with('sapphire')
+    end
+
+    it 'ties the gem pouch and stows the gem again by id' do
+      $right_hand = 'tiny pink sapphire'
+      stow_by_id(build_loot_process, 'sapphire', '38900536',
+                 stow_line: "You've already got a wealth of gems in there!  You'd better tie it up before putting more gems inside.",
+                 flag: 'pouch-needs-tie')
+
+      expect(DRCI).to have_received(:tie_gem_pouch?).with('black', 'pouch')
+      expect(sent).to eq(['stow #38900536', 'stow #38900536'])
+    end
+
+    it 'gets and bags a loot_specials item by id' do
+      instance = build_loot_process(loot_specials: [{ 'name' => 'sapphire', 'bag' => 'rucksack' }])
+      allow(DRCI).to receive(:get_item_unsafe).with('#38900536').and_return(true)
+      allow(DRCI).to receive(:put_away_item?).with('#38900536', 'rucksack').and_return(true)
+
+      stow_by_id(instance, 'sapphire', '38900536', stow_line: 'You put your sapphire in your black pouch.')
+
+      expect(DRCI).to have_received(:put_away_item?).with('#38900536', 'rucksack')
+      expect(sent).to eq([])
+    end
+
+    it 'falls back to stow by id when the loot_specials pick-up fails' do
+      instance = build_loot_process(loot_specials: [{ 'name' => 'sapphire', 'bag' => 'rucksack' }])
+      allow(DRCI).to receive(:get_item_unsafe).with('#38900536').and_return(false)
+
+      stow_by_id(instance, 'sapphire', '38900536', stow_line: 'You put your sapphire in your black pouch.')
+
+      expect(sent).to eq(['stow #38900536'])
+    end
+
+    context 'when the stow by id is answered "already in your inventory"' do
+      after(:each) { DRRoom.room_objs = [] }
+
+      it 'does not re-stow the box by the name the room lists, and counts no box' do
+        DRRoom.room_objs = ['ironwood crate']
+        instance = build_loot_process(box_nouns: ['crate'], box_loot_limit: 30, current_box_count: 29)
+
+        stow_by_id(instance, 'crate', '38900536', stow_line: 'But that is already in your inventory.')
+
+        expect(sent).to eq(['stow #38900536'])
+        expect(box_count(instance)).to eq(29)
+      end
+
+      it 'does not send "stow gem" for a gem' do
+        stow_by_id(build_loot_process, 'diamond', '38900536', stow_line: 'But that is already in your inventory.')
+
+        expect(sent).to eq(['stow #38900536'])
+      end
+
+      it 'does not send "stow other" for other loot' do
+        stow_by_id(build_loot_process, 'ivory tooth', '38900536', stow_line: 'But that is already in your inventory.')
+
+        expect(sent).to eq(['stow #38900536'])
+      end
+    end
+
+    it 'counts a crate the game puts away by id toward box_loot_limit' do
+      instance = build_loot_process(box_nouns: ['crate'], box_loot_limit: 30, current_box_count: 29)
+
+      stow_by_id(instance, 'crate', '38900536', stow_line: "You put your crate in your traveler's pack.")
+
+      expect(box_count(instance)).to eq(30)
+    end
+  end
+
+  describe '#loot_name_pattern' do
+    it 'builds the pattern for a lootable once and hands back the same one on every later tick' do
+      instance = build_loot_process
+
+      first = instance.loot_name_pattern('ivory tooth')
+
+      expect(instance.loot_name_pattern('ivory tooth')).to equal(first)
+      expect(first).to match('yellowed ivory wolf tooth')
+    end
+  end
+
   describe '#stow_loot with a loot_specials entry' do
     include GameLineFeed
 
