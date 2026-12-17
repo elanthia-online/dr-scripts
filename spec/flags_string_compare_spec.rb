@@ -10,13 +10,23 @@ require 'tempfile'
 #
 # is false on every line the game sends, and the branch it guards never runs.
 # The specs never caught it because they set flags to plain Strings. astrology
-# shipped this until #7791. Read the matched text with Flags[key][0] (or a
-# capture group, Flags[key][1]) and compare that.
+# shipped this until #7791. Read the matched text with
+# Flags[key] && Flags[key][0] (or a capture group, Flags[key] && Flags[key][1])
+# and compare that. The guard matters: Flags.add and Flags.reset set the value
+# to false, and false[0] (or false&.[](0)) raises NoMethodError until the flag
+# fires.
 #
 # This spec scans every script for the comparison forms that are always false on
-# a fired flag: == / != / === / eql? / equal? against a string literal (either
-# side), and a bare `case Flags[key]` (String#=== and Regexp#=== both return
-# false for a MatchData, so no `when` branch can match).
+# a fired flag: == / != / === against a string literal on either side, eql? /
+# equal? called on the flag with a string literal, and a bare `case Flags[key]`
+# (String#=== and Regexp#=== both return false for a MatchData, so no String or
+# Regexp `when` branch can match).
+#
+# It is a line lint aimed at that shape, not a complete check. It misses
+# comparisons against a String constant or variable, `.include?(Flags[key])`,
+# `case(Flags[key])`, %q() literals, keys nested two brackets deep, and
+# comparisons split across lines; it would flag the pattern inside a trailing
+# comment or a string.
 module FlagsStringCompareScan
   FLAG = /\bFlags\[(?:[^\[\]]|\[[^\[\]]*\])+\]/
   STRING_LITERAL = /['"]/
@@ -66,6 +76,8 @@ RSpec.describe 'Flags compared to a String' do
       "Flags['x'].equal? 'done'"
     ]
 
+    # Lines the matcher must not flag. Not all are safe to copy: the unguarded
+    # Flags['x'][0] and Flags['x']&.[](0) forms raise while the flag is false.
     works = [
       "case Flags['resource-level'][0]",
       "bad_search = Flags['bad-search'] && Flags['bad-search'][0]",
@@ -112,7 +124,8 @@ RSpec.describe 'Flags compared to a String' do
 
     offenses = FlagsStringCompareScan.offenses(files)
     message = 'A fired Flags[key] is a MatchData, so these comparisons are always false. ' \
-              "Compare Flags[key][0] (the matched text) instead:\n#{offenses.join("\n")}"
+              'Compare Flags[key] && Flags[key][0] (the matched text, false until the flag fires) ' \
+              "instead:\n#{offenses.join("\n")}"
     expect(offenses).to eq([]), message
   end
 end
