@@ -10712,15 +10712,65 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
       expect(cries_sent).to eq(['roar a at #46513978', 'roar b at #46513978', 'roar a at #46513978'])
     end
 
-    # Today's behaviour: profiles/base-empty.yaml makes an unset
-    # battle_cry_cycle an empty list, not nil, so the fallback to the
-    # battle_cries order never runs and no named cry is ever picked.
-    it 'uses no named cry with the empty battle_cry_cycle an unset profile gets' do
-      ability = ability_from(battle_cries: roars, battle_cry_cycle: [])
+    # profiles/base-empty.yaml makes an unset battle_cry_cycle an empty
+    # list, not nil. Empty means the battle_cries order, the same as nil.
+    context 'with the empty battle_cry_cycle an unset profile gets' do
+      it 'cycles through battle_cries in their own order' do
+        ability = ability_from(battle_cries: roars, battle_cry_cycle: [])
 
-      ability.send(:check_battle_cries, game_state)
+        3.times { ability.send(:check_battle_cries, game_state) }
 
-      expect(cries_sent).to be_empty
+        expect(cries_sent).to eq(['roar a at #46513978', 'roar b at #46513978', 'roar a at #46513978'])
+      end
+
+      it 'takes a named cry and a nameless one in turn' do
+        ability = ability_from(battle_cries: [{ 'name' => 'Roar A', 'command' => 'roar a' }, { 'command' => 'roar' }],
+                               battle_cry_cycle: [])
+
+        3.times { ability.send(:check_battle_cries, game_state) }
+
+        expect(cries_sent).to eq(['roar a at #46513978', 'roar at #46513978', 'roar a at #46513978'])
+      end
+
+      it 'still uses a lone nameless cry every time' do
+        ability = ability_from(battle_cries: [{ 'command' => 'roar' }], battle_cry_cycle: [])
+
+        2.times { ability.send(:check_battle_cries, game_state) }
+
+        expect(cries_sent).to eq(['roar at #46513978'] * 2)
+      end
+
+      it 'passes over a cry that is not ready and uses the next in the battle_cries order' do
+        ability = ability_from(battle_cries: [{ 'name' => 'Roar A', 'command' => 'roar a', 'target_enemy' => 'orc' }] + roars.drop(1),
+                               battle_cry_cycle: [])
+
+        2.times { ability.send(:check_battle_cries, game_state) }
+
+        expect(cries_sent).to eq(['roar b at #46513978'] * 2)
+      end
+
+      it 'sends nothing and does not raise when battle_cries is empty too' do
+        ability = ability_from(battle_cries: [], battle_cry_cycle: [])
+
+        expect { ability.send(:check_battle_cries, game_state) }.not_to raise_error
+        expect(fput_sent).to be_empty
+      end
+    end
+
+    it 'keeps to a battle_cry_cycle the profile sets, over the battle_cries order' do
+      ability = ability_from(battle_cries: roars, battle_cry_cycle: ['Roar B', 'Roar A'])
+
+      3.times { ability.send(:check_battle_cries, game_state) }
+
+      expect(cries_sent).to eq(['roar b at #46513978', 'roar a at #46513978', 'roar b at #46513978'])
+    end
+
+    it 'takes a battle_cry_cycle written as one name as that one cry' do
+      ability = ability_from(battle_cries: roars, battle_cry_cycle: 'Roar B')
+
+      2.times { ability.send(:check_battle_cries, game_state) }
+
+      expect(cries_sent).to eq(['roar b at #46513978'] * 2)
     end
 
     it 'cries again only once more than battle_cry_cooldown seconds have passed' do
