@@ -937,20 +937,42 @@ RSpec.describe GameState, 'with list settings left unset' do
   end
 end
 
-# Seeds the room's creatures the way a live room reads: one living, named
-# creature per noun in the Creature roster, which GameState#npcs counts
-# (through CTTargets.unignored), and the same nouns in DRRoom.npcs, the room's
-# noun list, so the two agree.
+# Seeds the room's creatures the way a live room reads: living, named
+# creatures in the Creature roster, which GameState#npcs counts (through
+# CTTargets.unignored), and their nouns in DRRoom.npcs, the room's noun list,
+# so the two agree.
 module RoomCreatures
   # @param nouns [Array<String>] one creature per noun, duplicates repeated
   # @param hostile [Boolean] whether <crtrStatus> reports them hostile
   # @return [Array<Lich::DragonRealms::CreatureInstance>] the seeded roster
   def seed_room_creatures(*nouns, hostile: true)
     creatures = nouns.each_with_index.map do |noun, index|
-      Lich::DragonRealms::CreatureInstance.new(70_001 + index, noun, "a #{noun}", hostile: hostile)
+      room_creature(70_001 + index, noun, hostile: hostile)
     end
     DRRoom.npcs = nouns.sort
     Lich::DragonRealms::Creature._set_room(creatures)
+  end
+
+  # One roster entry, seeded nowhere yet.
+  #
+  # @param id [Integer] the <crtrStatus> id
+  # @param noun [String, nil] the server's link noun
+  # @param name [String, nil] the display name; nil for one not named yet
+  # @param flags [Hash] CreatureInstance keywords (dead:, hostile:, statuses:)
+  # @return [Lich::DragonRealms::CreatureInstance]
+  def room_creature(id, noun, name = "a #{noun}", **flags)
+    Lich::DragonRealms::CreatureInstance.new(id, noun, name, **flags)
+  end
+
+  # A goblin to fight and a pet, in the roster and in DRRoom.npcs.
+  #
+  # @param noun [String] the pet's noun, e.g. 'zombie'
+  # @param name [String] the pet's display name
+  # @param flags [Hash] CreatureInstance keywords for the pet (dead:, hostile:)
+  # @return [Array<Lich::DragonRealms::CreatureInstance>] the seeded roster
+  def seed_goblin_and_pet(noun, name = "a #{noun}", **flags)
+    DRRoom.npcs = ['goblin', noun].sort
+    Lich::DragonRealms::Creature._set_room([room_creature(1, 'goblin', 'a goblin'), room_creature(2, noun, name, **flags)])
   end
 end
 
@@ -3900,12 +3922,8 @@ RSpec.describe GameState do
     # CreatureInstance#matches? (lich-5) owns that rule; these check the
     # script hands it the ignore list and counts what it leaves.
     context 'with a full-name ignore entry' do
-      def leopard(id, name, **flags)
-        Lich::DragonRealms::CreatureInstance.new(id, 'leopard', name, **flags)
-      end
-
       it 'counts only what the entry leaves of duplicate same-noun creatures' do
-        Lich::DragonRealms::Creature._set_room([leopard(1, 'a spectral white leopard'), leopard(2, 'a wild leopard'),
+        Lich::DragonRealms::Creature._set_room([room_creature(1, 'leopard', 'a spectral white leopard'), room_creature(2, 'leopard', 'a wild leopard'),
                                                 Lich::DragonRealms::CreatureInstance.new(3, 'rat', 'a giant rat')])
         gs = build_npc_state(ignored: ['spectral white leopard'], dance_threshold: 1, retreat_threshold: 2)
         gs.update_room_npcs
@@ -3915,7 +3933,7 @@ RSpec.describe GameState do
       end
 
       it 'still drops every same-noun creature for a plain noun entry' do
-        Lich::DragonRealms::Creature._set_room([leopard(1, 'a spectral white leopard'), leopard(2, 'a wild leopard'),
+        Lich::DragonRealms::Creature._set_room([room_creature(1, 'leopard', 'a spectral white leopard'), room_creature(2, 'leopard', 'a wild leopard'),
                                                 Lich::DragonRealms::CreatureInstance.new(3, 'rat', 'a giant rat')])
         gs = build_npc_state(ignored: ['leopard'], dance_threshold: 1)
         gs.update_room_npcs
@@ -3924,7 +3942,7 @@ RSpec.describe GameState do
       end
 
       it 'keeps a live same-noun creature and does not count a dead one' do
-        Lich::DragonRealms::Creature._set_room([leopard(1, 'a wild leopard'), leopard(2, 'a sleek leopard', dead: true)])
+        Lich::DragonRealms::Creature._set_room([room_creature(1, 'leopard', 'a wild leopard'), room_creature(2, 'leopard', 'a sleek leopard', dead: true)])
         gs = build_npc_state(ignored: ['spectral white leopard'], dance_threshold: 0)
         gs.update_room_npcs
         expect(gs.npcs).to eq(['leopard'])
@@ -3932,7 +3950,7 @@ RSpec.describe GameState do
       end
 
       it 'counts every creature when the ignore list is unset' do
-        Lich::DragonRealms::Creature._set_room([leopard(1, 'a spectral white leopard'), leopard(2, 'a wild leopard')])
+        Lich::DragonRealms::Creature._set_room([room_creature(1, 'leopard', 'a spectral white leopard'), room_creature(2, 'leopard', 'a wild leopard')])
         gs = build_npc_state(ignored: nil)
         gs.update_room_npcs
         expect(gs.npcs).to eq(%w[leopard leopard])
@@ -3978,14 +3996,10 @@ RSpec.describe GameState do
       gs
     end
 
-    def roster_creature(id, noun, name, **flags)
-      Lich::DragonRealms::CreatureInstance.new(id, noun, name, **flags)
-    end
-
     it 'leaves out a creature the game does not report hostile, so it neither counts nor starts a retreat' do
       DRRoom.npcs = %w[rat shadowling]
-      Lich::DragonRealms::Creature._set_room([roster_creature(1, 'rat', 'a giant rat'),
-                                              roster_creature(2, 'shadowling', 'a shadowling', hostile: false)])
+      Lich::DragonRealms::Creature._set_room([room_creature(1, 'rat', 'a giant rat'),
+                                              room_creature(2, 'shadowling', 'a shadowling', hostile: false)])
       gs = npc_state
 
       gs.update_room_npcs
@@ -3996,34 +4010,67 @@ RSpec.describe GameState do
 
     it 'does not count a creature the roster reports dead while the noun list still lists it' do
       DRRoom.npcs = ['rat']
-      Lich::DragonRealms::Creature._set_room([roster_creature(1, 'rat', 'a giant rat', dead: true)])
+      Lich::DragonRealms::Creature._set_room([room_creature(1, 'rat', 'a giant rat', dead: true)])
 
       expect(npc_state.npcs).to eq([])
     end
 
     it "counts a creature in the roster before the room's noun list lists it" do
       DRRoom.npcs = []
-      Lich::DragonRealms::Creature._set_room([roster_creature(1, 'rat', 'a giant rat')])
+      Lich::DragonRealms::Creature._set_room([room_creature(1, 'rat', 'a giant rat')])
 
       expect(npc_state.npcs).to eq(['rat'])
     end
 
     it 'does not count a creature whose name has not arrived yet' do
       DRRoom.npcs = %w[rat rat]
-      Lich::DragonRealms::Creature._set_room([roster_creature(1, 'rat', 'a giant rat'), roster_creature(2, 'rat', nil)])
+      Lich::DragonRealms::Creature._set_room([room_creature(1, 'rat', 'a giant rat'), room_creature(2, 'rat', nil)])
 
       expect(npc_state.npcs).to eq(['rat'])
     end
 
     it 'leaves out a named creature with no noun' do
-      Lich::DragonRealms::Creature._set_room([roster_creature(1, 'rat', 'a giant rat'), roster_creature(2, nil, 'a shimmering thing')])
+      Lich::DragonRealms::Creature._set_room([room_creature(1, 'rat', 'a giant rat'), room_creature(2, nil, 'a shimmering thing')])
 
       expect(npc_state.npcs).to eq(['rat'])
     end
 
+    # No command can be aimed at a hidden creature (CTTargets.pickable skips
+    # it), so it is not counted either: a room holding only hidden creatures
+    # dances rather than waiting on an attack that cannot go out.
+    it 'does not count a creature <crtrStatus> reports hidden' do
+      Lich::DragonRealms::Creature._set_room([room_creature(1, 'rat', 'a giant rat'),
+                                              room_creature(2, 'kobold', 'a kobold', statuses: ['hidden'])])
+
+      expect(npc_state.npcs).to eq(['rat'])
+    end
+
+    it 'reads a room holding only hidden creatures as empty, so it dances and does not retreat' do
+      DRRoom.npcs = []
+      Lich::DragonRealms::Creature._set_room([room_creature(1, 'rat', 'a giant rat', statuses: ['hidden']),
+                                              room_creature(2, 'rat', 'a giant rat', statuses: ['hidden']),
+                                              room_creature(3, 'rat', 'a giant rat', statuses: ['hidden'])])
+      gs = npc_state
+
+      gs.update_room_npcs
+
+      expect(gs.npcs).to eq([])
+      expect(gs.dancing?).to be true
+      expect(gs.retreating?).to be false
+    end
+
+    # DRRoom.npcs takes the last word of the description; the roster keeps
+    # the server's link noun, which is what conditions on npcs now see.
+    it "lists the server's noun, not the last word of a long description" do
+      DRRoom.npcs = ['eyes']
+      Lich::DragonRealms::Creature._set_room([room_creature(1, 'panther', 'a sleek golden panther with enigmatic violet eyes')])
+
+      expect(npc_state.npcs).to eq(['panther'])
+    end
+
     it 'lists the nouns sorted, duplicates repeated, whatever the roster order' do
-      Lich::DragonRealms::Creature._set_room([roster_creature(1, 'rat', 'a giant rat'), roster_creature(2, 'goblin', 'a goblin'),
-                                              roster_creature(3, 'rat', 'a giant rat')])
+      Lich::DragonRealms::Creature._set_room([room_creature(1, 'rat', 'a giant rat'), room_creature(2, 'goblin', 'a goblin'),
+                                              room_creature(3, 'rat', 'a giant rat')])
 
       expect(npc_state.npcs).to eq(%w[goblin rat rat])
     end
@@ -5106,19 +5153,16 @@ RSpec.describe GameState do
     end
 
     it('blocks non-barbarians') do
-      DRRoom.npcs = ['rat']
       Flags['war-stomp-ready'] = true
       expect(build_stomp_state(guild: 'Empath').stomp).to be false
     end
 
     it('blocks barbarians below circle 100') do
-      DRRoom.npcs = ['rat']
       Flags['war-stomp-ready'] = true
       expect(build_stomp_state(circle: 50).stomp).to be false
     end
 
     it('blocks with no creature to stomp') do
-      DRRoom.npcs = []
       Flags['war-stomp-ready'] = true
       gs = build_stomp_state
       Lich::DragonRealms::Creature._set_room([])
@@ -5126,19 +5170,16 @@ RSpec.describe GameState do
     end
 
     it('stomps when every gate is open') do
-      DRRoom.npcs = ['moradu']
       Flags['war-stomp-ready'] = true
       expect(build_stomp_state.stomp).to be true
     end
 
     it('blocks when stomp_to_engage false and stomp_on_cooldown false') do
-      DRRoom.npcs = ['rat']
       Flags['war-stomp-ready'] = true
       expect(build_stomp_state(stomp_to_engage: false).stomp).to be false
     end
 
     it('blocks when flag not ready') do
-      DRRoom.npcs = ['rat']
       Flags['war-stomp-ready'] = false
       expect(build_stomp_state.stomp).to be false
     end
@@ -5149,7 +5190,6 @@ RSpec.describe GameState do
 
     it('blocks non-rangers') do
       DRStats.guild = 'Barbarian'
-      DRRoom.npcs = ['rat']
       Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46509316, 'moradu', 'jeol moradu')])
       sent = bput_replying('You angle yourself to knock the jeol moradu to the ground.')
       gs = GameState.allocate
@@ -15806,6 +15846,8 @@ end
 # SpellProcess#check_slivers -- sliver detection and creation for Moon Mages
 # ===========================================================================
 RSpec.describe SpellProcess do
+  include RoomCreatures
+
   # Build a SpellProcess without calling initialize
   def build_spell_process(**overrides)
     instance = SpellProcess.allocate
@@ -18616,8 +18658,9 @@ RSpec.describe SpellProcess do
 
       # An Empath's Vigor on the guardian warrior (pet_type: warrior,
       # recast_every in profiles/Samples/archived/Empath/Ssarek-setup.yaml).
-      # The pet is looked for in the room's noun list (DRRoom.unignored_npcs),
-      # not in game_state.npcs, which counts only creatures to fight.
+      # The pet is looked for in the Creature roster, or in the room's noun
+      # list (DRRoom.npcs) while the roster has not named it, not in
+      # game_state.npcs, which counts only creatures to fight.
       context 'with a pet_type buff' do
         def vigor
           { 'name' => 'Vigor', 'abbrev' => 'VIGOR', 'mana' => 20, 'pet_type' => 'warrior', 'recast_every' => 2100 }
@@ -18642,6 +18685,51 @@ RSpec.describe SpellProcess do
 
           expect(prepared).to eq([])
         end
+
+        # profiles/base.yaml lists the Guardian Spirit by the phrase 'alfar
+        # warrior' so that it is not fought. lich-5's DRRoom.unignored_npcs
+        # drops a creature an entry names by phrase (CreatureInstance#matches?),
+        # which the harness's noun-only stand-in does not, so it is modelled
+        # here: read through it, the shipped list hid the pet and the buff
+        # never recast.
+        it 'recasts it on the Guardian Spirit though the shipped ignored_npcs names it' do
+          shipped = YAML.unsafe_load_file(File.join(__dir__, '..', 'profiles', 'base.yaml'))['ignored_npcs']
+          expect(shipped).to include('alfar warrior')
+          allow(DRRoom).to receive(:unignored_npcs) do |ignored|
+            Lich::DragonRealms::Creature.in_room(:not_dead)
+                                        .reject { |creature| Array(ignored).any? { |entry| creature.noun == entry || creature.matches?(entry) } }
+                                        .map(&:noun).sort
+          end
+          caster = buff_caster({ 'Vigor' => vigor }, spell_timers: { 'warrior' => Time.now - 2101 }, ignored_npcs: shipped)
+          prepared = record_preparations(caster)
+          seed_goblin_and_pet('warrior', 'a lean alfar warrior')
+
+          caster.send(:check_buffs, selection_state)
+
+          expect(prepared).to eq(['Vigor'])
+        end
+
+        it "recasts it when the roster lists the pet before the room's noun list does" do
+          caster = buff_caster({ 'Vigor' => vigor }, spell_timers: { 'warrior' => Time.now - 2101 })
+          prepared = record_preparations(caster)
+          Lich::DragonRealms::Creature._set_room([room_creature(2, 'warrior', 'a lean alfar warrior')])
+          DRRoom.npcs = []
+
+          caster.send(:check_buffs, selection_state)
+
+          expect(prepared).to eq(['Vigor'])
+        end
+
+        it 'does not recast it on a pet the roster reports dead' do
+          caster = buff_caster({ 'Vigor' => vigor }, spell_timers: { 'warrior' => Time.now - 2101 })
+          prepared = record_preparations(caster)
+          Lich::DragonRealms::Creature._set_room([room_creature(2, 'warrior', 'a lean alfar warrior', dead: true)])
+          DRRoom.npcs = []
+
+          caster.send(:check_buffs, selection_state)
+
+          expect(prepared).to eq([])
+        end
       end
 
       context 'with a pet_type buff and a pet the game does not report hostile' do
@@ -18649,16 +18737,10 @@ RSpec.describe SpellProcess do
           { 'name' => 'Reverse Putrefaction', 'abbrev' => 'RP', 'mana' => 20, 'pet_type' => 'zombie', 'recast_every' => 2100 }
         end
 
-        def pet_in_room(noun)
-          DRRoom.npcs = ['goblin', noun].sort
-          Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(1, 'goblin', 'a goblin'),
-                                                  Lich::DragonRealms::CreatureInstance.new(2, noun, "a #{noun}", hostile: false)])
-        end
-
         it 'recasts it, though game_state.npcs leaves the pet out' do
           caster = buff_caster({ 'Reverse Putrefaction' => zombie_buff }, spell_timers: { 'zombie' => Time.now - 2101 })
           prepared = record_preparations(caster)
-          pet_in_room('zombie')
+          seed_goblin_and_pet('zombie', hostile: false)
           game_state = GameState.allocate
           game_state.instance_variable_set(:@ignored_npcs, [])
           allow(game_state).to receive_messages(casting: false, aimed_skill?: false, brawling?: false)
@@ -18670,17 +18752,17 @@ RSpec.describe SpellProcess do
           expect(prepared).to eq(['Reverse Putrefaction'])
         end
 
-        # ignored_npcs filters the noun list as it always has, so a pet
-        # whose noun the list names is not seen.
-        it 'does not recast it when ignored_npcs names the pet' do
+        # A pet is put in ignored_npcs so that it is not fought; its buff
+        # still recasts.
+        it 'recasts it when ignored_npcs names the pet' do
           caster = buff_caster({ 'Reverse Putrefaction' => zombie_buff }, spell_timers: { 'zombie' => Time.now - 2101 },
                                                                           ignored_npcs: ['zombie'])
           prepared = record_preparations(caster)
-          pet_in_room('zombie')
+          seed_goblin_and_pet('zombie', hostile: false)
 
           caster.send(:check_buffs, selection_state)
 
-          expect(prepared).to eq([])
+          expect(prepared).to eq(['Reverse Putrefaction'])
         end
       end
 
