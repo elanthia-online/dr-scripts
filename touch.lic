@@ -1,7 +1,11 @@
 =begin
   Documentation: https://elanthipedia.play.net/Lich_script_repository#touch
 
-  Empath healing window -- a GTK take on the Genie "Crutch" plugin.
+  Empath healing window -- a take on the Genie "Crutch" plugin.
+
+  The window is Lich's own WebUI window where Lich has one (5.27.0 and
+  later), and the GTK window on earlier Lich. A Lich started with --no-gui
+  shows no windows, and touch says so and stops.
 
     ;touch            open the window
     ;touch <player>   open the window and TOUCH <player>
@@ -23,6 +27,8 @@
     Right-click a tab       link and take-all options
     Double-click a tab      close it, or every other tab
     Break (right-click)     LINK ALL CANCEL
+
+  On macOS, Ctrl+click is a right-click in the WebUI window.
 
   Optional settings, for fine-tuning only (the script has its own defaults):
     touch_link_patterns   extra link messages that open a tab, using {name}
@@ -483,10 +489,10 @@ class TouchCommands
   end
 end
 
-# The GTK window. Every method here runs on the GTK thread (via Gtk.queue);
-# requests go back to the script as intents on the queue passed in, and the
-# script answers with show_patient / update_patient.
-class TouchWindow
+# Where everything sits on a patient's tab and what hovering over it says:
+# plain data and arithmetic, with no window code, shared by the WebUI window
+# and the GTK one.
+module TouchFigure
   # Tabs and figures are drawn on Genie Crutch's own grids and scaled to fit:
   # a tab is at least 165x322, a body figure 63x134.
   TAB_WIDTH = 165.0
@@ -521,25 +527,123 @@ class TouchWindow
     scar_internal: [:right, 175, 'Scar Internal']
   }.freeze
 
-  # Wound level 0 (none) through 11+, green to red.
-  LEVEL_COLORS = [
+  # Wound level 0 (none) through 11+, green to red, as 0-255 RGB.
+  LEVEL_RGB = [
     [0, 0, 0], [0, 94, 32], [46, 121, 26], [98, 151, 20], [152, 182, 13], [206, 213, 6],
     [255, 242, 0], [255, 204, 0], [255, 153, 0], [255, 102, 0], [255, 51, 0], [255, 0, 0]
-  ].map { |rgb| rgb.map { |channel| channel / 255.0 } }.freeze
-  HOVER_COLOR = [127 / 255.0, 1.0, 212 / 255.0].freeze
+  ].freeze
+  HOVER_RGB = [127, 255, 212].freeze
   # A darker shade of the hover color, shown for a moment on click.
-  PRESSED_COLOR = [32 / 255.0, 178 / 255.0, 150 / 255.0].freeze
+  PRESSED_RGB = [32, 178, 150].freeze
+  ALERT_RGB = [255, 0, 0].freeze
   # Wound level => severity name, for tooltips (1 is plain "insignificant").
   SEVERITY_NAMES = TouchParser::SEVERITIES.each_with_object({}) { |(severity, level), names| names[level] ||= severity }.freeze
-  ALERT_COLOR = [1.0, 0.0, 0.0].freeze
 
   # More > Cast On Self, in menu order.
   SPELLS = %w[heal regen refresh bs foc vh fp cd].map { |abbrev| [TouchCommands::SPELL_NAMES[abbrev], abbrev] }.freeze
 
-  DEFAULT_WIDTH = 260
-  DEFAULT_HEIGHT = 440
   # The status strip when nothing is queued or being cast.
   READY = 'Ready'.freeze
+
+  # Where everything sits on a tab that is +width+ grid units wide. Any width
+  # beyond the 165-unit grid widens the vitality bar and spreads the two
+  # figure columns out; at exactly 165 this is Genie Crutch's own layout.
+  #
+  # @param width [Numeric] the tab's width in grid units
+  # @return [Hash] the :vitality, :close, :poison and :disease boxes
+  #   ([x, y, width, height]) and :figures (type => [x, y, caption])
+  def self.layout(width)
+    columns = { left: width / 4.0 - FIGURE_WIDTH / 2.0, right: width * 3 / 4.0 - FIGURE_WIDTH / 2.0 }
+    {
+      vitality: [5, 5, width - 30, 17],
+      close: [width - 21, 5, 17, 17],
+      poison: [width / 2.0 - 8, 27, 16, 17],
+      disease: [width / 2.0 - 8, 50, 16, 17],
+      figures: FIGURES.transform_values { |column, y, caption| [columns[column], y, caption] }
+    }
+  end
+
+  # Hover text: what the target is and what a click does. The click lines are
+  # built from the very actions a click queues, so they always match what is
+  # sent.
+  #
+  # @param target [Array] [:close], [:vitality], [:poison], [:disease] or [:part, type, part]
+  # @param snapshot [Hash] the patient's TouchPatient#snapshot ({} before the first)
+  # @return [String, nil]
+  def self.tooltip(name, target, snapshot, options)
+    case target.first
+    when :close then 'Close this tab'
+    when :vitality then click_hint(TouchCommands.take_condition(name, 'vitality', options))
+    when :poison
+      state = snapshot[:poison].to_i.positive? ? "Poisoned (#{snapshot[:poison]})" : 'No poison perceived'
+      "#{state}\n#{click_hint(TouchCommands.take_condition(name, 'poison', options))}"
+    when :disease
+      state = snapshot[:disease] ? 'Diseased' : 'No disease perceived'
+      "#{state}\n#{click_hint(TouchCommands.take_condition(name, 'disease', options))}"
+    when :part then wound_tooltip(name, snapshot, target[1], target[2], options)
+    end
+  end
+
+  # "Fresh External left arm": a wound type and body part, as tooltips name them.
+  def self.wound_heading(type, part)
+    "#{type.to_s.split('_').map(&:capitalize).join(' ')} #{TouchCommands.part_name(part)}"
+  end
+
+  def self.wound_tooltip(name, snapshot, type, part, options)
+    level = snapshot.dig(:wounds, type, part)
+    heading = wound_heading(type, part)
+    return "#{heading}: no wound" unless level
+
+    hint = click_hint(TouchCommands.click_wound(name, type, part, level, options))
+    hint += "\nRight-click: take part, half or most" unless name == TouchParser::SELF
+    "#{heading}: #{SEVERITY_NAMES[level]} (#{level}/13)\n#{hint}"
+  end
+
+  def self.click_hint(actions)
+    "Click: #{actions.map { |action| TouchCommands.describe(action) }.join(', then ')}"
+  end
+
+  # @return [Integer] the LEVEL_RGB index the vitality bar is drawn in
+  def self.vitality_level(percent)
+    return 1 if percent >= 100
+
+    (11 - (percent - 1).div(10)).clamp(2, 11)
+  end
+
+  # The level a part is drawn at: its own wound, or for an unhurt eye the
+  # head's, or 0.
+  def self.part_level(levels, part)
+    levels[part] || (%i[left_eye right_eye].include?(part) ? levels[:head] : nil) || 0
+  end
+
+  # Whether a hover or pressed target lights this part. An unhurt eye is drawn
+  # in the head's color, so it lights with the head too.
+  def self.targets_part?(target, levels, type, part)
+    return false unless target&.first == :part && target[1] == type
+    return true if target[2] == part
+
+    %i[left_eye right_eye].include?(part) && target[2] == :head && !levels[part]
+  end
+end
+
+# The GTK window. Every method here runs on the GTK thread (via Gtk.queue);
+# requests go back to the script as intents on the queue passed in, and the
+# script answers with show_patient / update_patient.
+class TouchWindow
+  # The grids, parts and names are TouchFigure's, which the WebUI window
+  # shares; the colors are the same ones as Cairo's 0.0-1.0 channels.
+  TAB_WIDTH = TouchFigure::TAB_WIDTH
+  TAB_HEIGHT = TouchFigure::TAB_HEIGHT
+  FIGURE_PARTS = TouchFigure::FIGURE_PARTS
+  LEVEL_COLORS = TouchFigure::LEVEL_RGB.map { |rgb| rgb.map { |channel| channel / 255.0 } }.freeze
+  HOVER_COLOR = TouchFigure::HOVER_RGB.map { |channel| channel / 255.0 }.freeze
+  PRESSED_COLOR = TouchFigure::PRESSED_RGB.map { |channel| channel / 255.0 }.freeze
+  ALERT_COLOR = TouchFigure::ALERT_RGB.map { |channel| channel / 255.0 }.freeze
+  SPELLS = TouchFigure::SPELLS
+
+  DEFAULT_WIDTH = 260
+  DEFAULT_HEIGHT = 440
+  READY = TouchFigure::READY
 
   # Window position, size, pin and the Take menu toggles, for the script to
   # save on exit. Replaced (never mutated) so another thread can read it.
@@ -973,54 +1077,18 @@ class TouchWindow
   def tooltip_for(name, target)
     return nil unless target
 
-    snapshot = @views.dig(name, :snapshot) || {}
-    case target.first
-    when :close then 'Close this tab'
-    when :vitality then click_hint(TouchCommands.take_condition(name, 'vitality', @options))
-    when :poison
-      state = snapshot[:poison].to_i.positive? ? "Poisoned (#{snapshot[:poison]})" : 'No poison perceived'
-      "#{state}\n#{click_hint(TouchCommands.take_condition(name, 'poison', @options))}"
-    when :disease
-      state = snapshot[:disease] ? 'Diseased' : 'No disease perceived'
-      "#{state}\n#{click_hint(TouchCommands.take_condition(name, 'disease', @options))}"
-    when :part then wound_tooltip(name, snapshot, target[1], target[2])
-    end
-  end
-
-  def wound_tooltip(name, snapshot, type, part)
-    level = snapshot.dig(:wounds, type, part)
-    heading = "#{type.to_s.split('_').map(&:capitalize).join(' ')} #{TouchCommands.part_name(part)}"
-    return "#{heading}: no wound" unless level
-
-    hint = click_hint(TouchCommands.click_wound(name, type, part, level, @options))
-    hint += "\nRight-click: take part, half or most" unless name == TouchParser::SELF
-    "#{heading}: #{SEVERITY_NAMES[level]} (#{level}/13)\n#{hint}"
-  end
-
-  def click_hint(actions)
-    "Click: #{actions.map { |action| TouchCommands.describe(action) }.join(', then ')}"
+    TouchFigure.tooltip(name, target, @views.dig(name, :snapshot) || {}, @options)
   end
 
   # Where everything sits on the tab grid at the widget's current size. One
   # scale for both axes keeps the figures in proportion; any width beyond the
-  # 165-unit grid widens the vitality bar and spreads the two figure columns
-  # out, so it is used rather than left as empty margins. At exactly 165 wide
-  # this is Genie Crutch's own layout.
+  # 165-unit grid is used rather than left as empty margins (TouchFigure.layout).
   #
   # @return [Hash] :scale (pixels per grid unit), the :vitality, :close,
   #   :poison and :disease boxes, and :figures (type => [x, y, caption])
   def tab_layout(widget)
     scale = [widget.allocated_width / TAB_WIDTH, widget.allocated_height / TAB_HEIGHT].min
-    width = widget.allocated_width / scale
-    columns = { left: width / 4.0 - FIGURE_WIDTH / 2.0, right: width * 3 / 4.0 - FIGURE_WIDTH / 2.0 }
-    {
-      scale: scale,
-      vitality: [5, 5, width - 30, 17],
-      close: [width - 21, 5, 17, 17],
-      poison: [width / 2.0 - 8, 27, 16, 17],
-      disease: [width / 2.0 - 8, 50, 16, 17],
-      figures: FIGURES.transform_values { |column, y, caption| [columns[column], y, caption] }
-    }
+    TouchFigure.layout(widget.allocated_width / scale).merge(scale: scale)
   end
 
   def to_tab_grid(layout, event)
@@ -1209,9 +1277,7 @@ class TouchWindow
   end
 
   def vitality_color(percent)
-    return LEVEL_COLORS[1] if percent >= 100
-
-    LEVEL_COLORS[(11 - (percent - 1).div(10)).clamp(2, 11)]
+    LEVEL_COLORS[TouchFigure.vitality_level(percent)]
   end
 
   def draw_close(cr, box, text_color, state)
@@ -1263,20 +1329,10 @@ class TouchWindow
   end
 
   def part_color(levels, view, type, part)
-    return PRESSED_COLOR if targets_part?(view[:pressed], levels, type, part)
-    return HOVER_COLOR if targets_part?(view[:hover], levels, type, part)
+    return PRESSED_COLOR if TouchFigure.targets_part?(view[:pressed], levels, type, part)
+    return HOVER_COLOR if TouchFigure.targets_part?(view[:hover], levels, type, part)
 
-    level = levels[part] || (%i[left_eye right_eye].include?(part) ? levels[:head] : nil) || 0
-    LEVEL_COLORS[level.clamp(0, 11)]
-  end
-
-  # Whether a hover or pressed target lights this part. An unhurt eye is drawn
-  # in the head's color, so it lights with the head too.
-  def targets_part?(target, levels, type, part)
-    return false unless target&.first == :part && target[1] == type
-    return true if target[2] == part
-
-    %i[left_eye right_eye].include?(part) && target[2] == :head && !levels[part]
+    LEVEL_COLORS[TouchFigure.part_level(levels, part).clamp(0, 11)]
   end
 
   def shape_path(cr, shape, x, y, width, height)
@@ -1325,6 +1381,925 @@ class TouchWindow
   def text_color_on(rgb)
     red, green, blue = rgb
     (0.299 * red) + (0.587 * green) + (0.114 * blue) > 0.55 ? [0, 0, 0] : [1, 1, 1]
+  end
+end
+
+# Drives a TouchWindow from the script thread: every call is handed to the GTK
+# thread with Gtk.queue, as the script always did. Same calls as TouchWebWindow.
+class TouchGtkView
+  # Builds the window on the GTK thread and waits up to 15 seconds for it.
+  #
+  # @return [TouchGtkView, String] the view, or why the window did not open
+  def self.open(intents, state)
+    ready = Thread::Queue.new
+    # Handing the window over and giving up each happen under this lock, so a
+    # window finished just as the wait times out is used rather than leaked.
+    handover = Mutex.new
+    gave_up = false
+    Gtk.queue do
+      window = TouchWindow.new(intents, state)
+      # Too late: the script has already quit, so nothing would drive it.
+      handover.synchronize { gave_up ? window.destroy : ready << window }
+    rescue StandardError => e
+      ready << e
+    end
+    window = ready.pop(timeout: 15)
+    window ||= handover.synchronize do
+      gave_up = true
+      ready.empty? ? nil : ready.pop
+    end
+    window.is_a?(TouchWindow) ? new(window) : (window || 'GTK did not answer').to_s
+  end
+
+  def initialize(window)
+    @window = window
+  end
+
+  # Window position, size, pin and Take options, for the script to save.
+  def state
+    @window.state
+  end
+
+  def show_patient(name, snapshot)
+    window = @window
+    Gtk.queue { window.show_patient(name, snapshot) }
+  end
+
+  def update_patient(name, snapshot)
+    window = @window
+    Gtk.queue { window.update_patient(name, snapshot) }
+  end
+
+  def show_activity(text, detail, state)
+    window = @window
+    Gtk.queue { window.show_activity(text, detail, state) }
+  end
+
+  def present
+    window = @window
+    Gtk.queue { window.present }
+  end
+
+  def close
+    window = @window
+    Gtk.queue { window.destroy }
+  end
+end
+
+# The window on Lich's native WebUI (Lich 5.27.0 and later), with the same
+# calls as TouchGtkView. The script thread calls show_patient, update_patient,
+# show_activity, present and close, and those render the page on the script
+# thread. The window's callbacks run on a WebUI host thread, where
+# Script.current is nil and fput, put and echo can't be used: they only change
+# what the window shows and push intents onto the script's queue, and the
+# script thread does all the game I/O.
+class TouchWebWindow
+  PAGE_ID = 'touch'.freeze
+  DEFAULT_WIDTH = 420
+  DEFAULT_HEIGHT = 640
+  # The toolbar needs this much width; a smaller saved size (such as one the
+  # GTK window left behind) is raised to it.
+  MIN_WIDTH = 400
+  MIN_HEIGHT = 420
+  # A saved size past this is ignored (the contract allows up to 65,536).
+  MAX_SIZE = 10_000
+  # Window space the toolbar, tab headers and status strip take from the figures.
+  CHROME_WIDTH = 20
+  CHROME_HEIGHT = 112
+  PANEL_PADDING = 16
+  # Composite pixels per grid unit, so half units stay exact; the composite's
+  # own scale does the zooming.
+  UNIT = 2
+  # The thickest ring the composite draws (a marker's line_width is at most
+  # 16); a larger round part is filled with rings inside one another.
+  MAX_RING = 16
+  # How long a clicked target is drawn pressed, in milliseconds.
+  FLASH_MS = 150
+  # The contract allows at most 512 tab names; past that the oldest tab closes.
+  MAX_TABS = 512
+  WHITE = [255, 255, 255].freeze
+  EDGE_COLOR = [128, 128, 128].freeze
+
+  # Take menu check items, in order; nil is a separator.
+  TAKE_OPTIONS = [
+    ['Including Internal', :include_internal], ['Including Scars', :include_scars], nil,
+    ['Quick', :quick], ['Half On Major', :half_on_major], ['Leave Bleeders', :leave_bleeders]
+  ].freeze
+  # Take > Left-Click Takes.
+  CLICK_AMOUNTS = [%w[Part part], %w[Half half], %w[Most most], %w[All all]].freeze
+  # The right-click menu on a wound.
+  WOUND_METHODS = [['Take Part', 'part'], ['Take Half', 'half'], ['Take Most', 'most'], ['Take All', 'all']].freeze
+  # The right-click menu on a patient's tab: link kinds, then TAKE EVERYTHING amounts.
+  LINK_KINDS = [['Link Persistent', 'persistent'], ['Link Hodierna', 'hodierna'], ['Link Unity', 'unity']].freeze
+  LINK_TAKES = [['Take All', nil], ['Take Part', 'part'], ['Take Half', 'half'], ['Take Most', 'most']].freeze
+  HINT = "TOUCH someone, or ;touch <name>.\nPERCEIVE HEALTH SELF opens your own tab.".freeze
+
+  # A component key for a patient: keys allow only [A-Za-z0-9_.:-], and a
+  # name may hold an apostrophe.
+  def self.key_for(name)
+    name.to_s.gsub(/[^A-Za-z0-9_.:-]/) { |char| format('_%02x', char.ord) }
+  end
+
+  # Where everything sits on a tab for a drawing area of the given size in
+  # pixels: TouchFigure's layout at the scale that fits.
+  #
+  # @return [Hash] TouchFigure.layout plus :scale (pixels per grid unit) and
+  #   :width (grid units)
+  def self.layout(width_px, height_px)
+    scale = [width_px / TouchFigure::TAB_WIDTH, height_px / TouchFigure::TAB_HEIGHT].min.clamp(0.5, 6.0)
+    width = [width_px / scale, TouchFigure::TAB_WIDTH].max
+    TouchFigure.layout(width).merge(scale: scale, width: width)
+  end
+
+  # @return [Array, nil] [:close], [:vitality], [:poison], [:disease] or
+  #   [:part, type, part] for a region key
+  def self.target_for(region)
+    kind, first, second = region.to_s.split('.')
+    if kind == 'b' && %w[close vitality poison disease].include?(first)
+      [first.to_sym]
+    elsif kind == 'w' && TouchParser::WOUND_TYPES.include?(first&.to_sym) && TouchFigure::FIGURE_PARTS.key?(second&.to_sym)
+      [:part, first.to_sym, second.to_sym]
+    end
+  end
+
+  def self.region_key(target)
+    target.first == :part ? "w.#{target[1]}.#{target[2]}" : "b.#{target.first}"
+  end
+
+  # Whether a reported window position is worth saving: a minimized window
+  # reports a position far off-screen (about -32000 on Windows), which would
+  # reopen it where it cannot be seen. When the host names its screens, the
+  # title bar must be on one of them.
+  def self.on_screen?(x, y, monitors = nil)
+    return false unless x.is_a?(Integer) && y.is_a?(Integer)
+    return false unless x.between?(-10_000, 65_536) && y.between?(-10_000, 65_536)
+
+    screens = monitors.is_a?(Hash) ? Array(monitors[:screens]) : []
+    return true if screens.empty?
+
+    screens.any? do |screen|
+      (x + 40).between?(screen[:x], screen[:x] + screen[:width]) && (y + 10).between?(screen[:y], screen[:y] + screen[:height])
+    end
+  end
+
+  # Black or white, whichever reads better on the fill color.
+  def self.text_color_on(rgb)
+    red, green, blue = rgb.map { |channel| channel / 255.0 }
+    (0.299 * red) + (0.587 * green) + (0.114 * blue) > 0.55 ? [0, 0, 0] : WHITE
+  end
+
+  def self.rgba(rgb, alpha = 1.0)
+    { r: rgb[0], g: rgb[1], b: rgb[2], a: alpha }
+  end
+
+  # Grid units to composite pixels, which the contract wants as integers.
+  def self.px(value)
+    (value * UNIT).round
+  end
+
+  # Every layer of one patient's tab: the vitality bar, close box, P and D
+  # markers, the four body figures, then one clickable region per target,
+  # which carries the target's tooltip.
+  #
+  # @param pressed [Array, nil] the target drawn pressed, if any
+  # @return [Array<Hash>] composite layers, in grid units times UNIT
+  def self.tab_layers(name, snapshot, layout, options, pressed = nil)
+    pressed_kind = pressed&.first
+    layers = vitality_layers(layout[:vitality], snapshot, pressed_kind == :vitality)
+    layers.concat(close_layers(layout[:close], pressed_kind == :close))
+    layers.concat(marker_layers(layout[:poison], 'P', snapshot[:poison].positive?, pressed_kind == :poison))
+    layers.concat(marker_layers(layout[:disease], 'D', snapshot[:disease], pressed_kind == :disease))
+    if snapshot[:poison] > 1
+      poison_x, poison_y, poison_width, = layout[:poison]
+      layers << label(poison_x + poison_width + 1, poison_y + 2, 10, 13, snapshot[:poison].to_s, 10)
+    end
+    layout[:figures].each do |type, (figure_x, figure_y, caption)|
+      layers.concat(figure_layers(snapshot[:wounds][type], type, figure_x, figure_y, pressed))
+      layers << label(figure_x - 9, figure_y + 135, 82, 12, caption, 10.5)
+    end
+    layers.concat(region_layers(name, snapshot, layout, options))
+  end
+
+  def self.vitality_layers(box, snapshot, pressed)
+    x, y, width, height = box
+    percent = snapshot[:vitality]
+    color = TouchFigure::LEVEL_RGB[TouchFigure.vitality_level(percent)]
+    text = snapshot[:dead] ? "DEAD #{percent}%" : "Vitality #{percent}%"
+    # The label spans the colored and the black part of the bar; with no
+    # outlined text here, it takes the color that reads on what is under its
+    # middle.
+    under = percent >= 50 ? color : TouchFigure::LEVEL_RGB[0]
+    [
+      rect(x, y, width, height, TouchFigure::LEVEL_RGB[0]),
+      rect(x, y, width * percent / 100.0, height, color),
+      rect(x, y, width, height, pressed ? TouchFigure::PRESSED_RGB : EDGE_COLOR, mode: 'stroke', line: pressed ? 3 : 1.5),
+      label(x, y, width, height, text, 11, color: text_color_on(under))
+    ]
+  end
+
+  def self.close_layers(box, pressed)
+    x, y, width, height = box
+    layers = []
+    layers << rect(x, y, width, height, TouchFigure::PRESSED_RGB) if pressed
+    layers << rect(x, y, width, height, EDGE_COLOR, mode: 'stroke', line: 1.5)
+    layers << { kind: 'marker', shape: 'cross', x: px(x + 4), y: px(y + 4), w: px(width - 8), h: px(height - 8),
+                color: rgba(EDGE_COLOR), line_width: 2 }
+  end
+
+  def self.marker_layers(box, letter, active, pressed)
+    x, y, width, height = box
+    fill = active ? TouchFigure::ALERT_RGB : TouchFigure::LEVEL_RGB[0]
+    disc(x, y, width, height, fill) +
+      [ring(x, y, width, height, pressed ? TouchFigure::PRESSED_RGB : WHITE, pressed ? 3 : 1.5),
+       label(x, y, width, height, letter, 10, color: text_color_on(fill))]
+  end
+
+  def self.figure_layers(levels, type, figure_x, figure_y, pressed)
+    layers = []
+    TouchFigure::FIGURE_PARTS.each do |part, (x, y, width, height, shape, caption)|
+      next if part == :tail && !levels[:tail]
+
+      fill = part_color(levels, type, part, pressed)
+      left = figure_x + x
+      top = figure_y + y
+      if shape == :square
+        layers << rect(left, top, width, height, fill)
+        layers << rect(left, top, width, height, WHITE, mode: 'stroke', line: 1.5)
+      else
+        layers.concat(disc(left, top, width, height, fill))
+        layers << ring(left, top, width, height, WHITE, 1.5)
+      end
+      layers << label(left, top, width, height, caption, height * 0.6, color: text_color_on(fill)) if caption
+    end
+    layers << label(figure_x, figure_y + 26, 8, 12, 'R', 9.5)
+    layers << label(figure_x + 55, figure_y + 26, 8, 12, 'L', 9.5)
+  end
+
+  def self.part_color(levels, type, part, pressed)
+    return TouchFigure::PRESSED_RGB if TouchFigure.targets_part?(pressed, levels, type, part)
+
+    TouchFigure::LEVEL_RGB[TouchFigure.part_level(levels, part).clamp(0, 11)]
+  end
+
+  # One region per part (in drawing order, so an eye sits over the head),
+  # then the boxes. Every part has one, hurt or not, as the GTK window's hit
+  # test did: a click on an unhurt part says there is nothing to take.
+  def self.region_layers(name, snapshot, layout, options)
+    regions = []
+    layout[:figures].each do |type, (figure_x, figure_y, _caption)|
+      levels = snapshot[:wounds][type]
+      TouchFigure::FIGURE_PARTS.each do |part, (x, y, width, height, _shape, _caption)|
+        next if part == :tail && !levels[:tail]
+
+        regions << region([:part, type, part], figure_x + x, figure_y + y, width, height, name, snapshot, options)
+      end
+    end
+    %i[vitality poison disease close].each do |box|
+      regions << region([box], *layout[box], name, snapshot, options)
+    end
+    regions
+  end
+
+  def self.region(target, x, y, width, height, name, snapshot, options)
+    { kind: 'region', key: region_key(target), x1: px(x), y1: px(y), x2: px(x + width), y2: px(y + height),
+      label: TouchFigure.tooltip(name, target, snapshot, options), activates: true }
+  end
+
+  def self.rect(x, y, width, height, color, mode: 'fill', line: nil)
+    layer = { kind: 'rectangle', mode: mode, x: x * UNIT, y: y * UNIT, w: [width * UNIT, 0].max, h: [height * UNIT, 0].max, color: rgba(color) }
+    layer[:line_width] = line if line
+    layer
+  end
+
+  def self.ring(x, y, width, height, color, line)
+    { kind: 'marker', shape: 'ring', x: px(x), y: px(y), w: px(width), h: px(height), color: rgba(color), line_width: line }
+  end
+
+  # A filled circle or ellipse: rings no thicker than MAX_RING, each inside
+  # the last, until nothing is left in the middle.
+  def self.disc(x, y, width, height, color)
+    left = px(x)
+    top = px(y)
+    width = px(width)
+    height = px(height)
+    layers = []
+    while width.positive? && height.positive?
+      half = [width, height].min / 2.0
+      line = [half, MAX_RING].min
+      layers << { kind: 'marker', shape: 'ring', x: left, y: top, w: width, h: height, color: rgba(color), line_width: [line, 1].max }
+      break if half <= MAX_RING
+
+      left += MAX_RING
+      top += MAX_RING
+      width -= 2 * MAX_RING
+      height -= 2 * MAX_RING
+    end
+    layers
+  end
+
+  def self.label(x, y, width, height, text, size, color: nil)
+    layer = { kind: 'label', x: px(x), y: px(y), w: px(width), h: px(height), text: text, align: 'center',
+              emphasis: 'strong', font_size: (size * UNIT).round(1), font_unit: 'px' }
+    color ? layer.merge(foreground: rgba(color)) : layer
+  end
+
+  # Window position, size, pin and the Take menu toggles, for the script to
+  # save on exit. Replaced (never mutated) so another thread can read it.
+  attr_reader :state
+
+  # Registers the page (it is not shown until #open).
+  #
+  # @param owner [Object] Script.current, taken on the script thread
+  # @param intents [Thread::Queue] where requests go for the script thread
+  # @param state [Hash] the saved window state (see #state)
+  def initialize(owner, intents, state)
+    @owner = owner
+    @intents = intents
+    @state = state
+    @options = state['options'].transform_keys(&:to_sym)
+    @lock = Monitor.new
+    @views = {}
+    @selected = nil
+    @tabs_revision = 0
+    @menu_revision = 0
+    @tab_menu = nil
+    @right_target = nil
+    @activity = { text: TouchFigure::READY, detail: nil, state: :done }
+    @size = [saved_size(state['width'], DEFAULT_WIDTH, MIN_WIDTH), saved_size(state['height'], DEFAULT_HEIGHT, MIN_HEIGHT)]
+    @resize_id = 0
+    @present_revision = nil
+    @closed = false
+    @reported = {}
+    window = self
+    @page_events = { close: proc { window.on_close }, configure: proc { |event| window.on_configure(event.payload) } }
+    @page = Lich::API.webui_page(owner: owner, id: PAGE_ID, title: 'Touch', props: page_props, on: @page_events) do |ui|
+      window.render(ui)
+    end
+  end
+
+  # Renders the page, starts Lich's WebUI host and opens the window, in that
+  # order, as Lich requires. Script thread.
+  #
+  # @return [Boolean] whether the window opened
+  def open
+    Lich::API.webui_refresh(@page)
+    Lich::API.webui_start
+    Lich::API.webui_open(page: @page) ? true : false
+  end
+
+  # ---- script thread ---------------------------------------------------------
+
+  def show_patient(name, snapshot)
+    evicted = nil
+    @lock.synchronize do
+      unless @views.key?(name)
+        evicted = @views.keys.first if @views.size >= MAX_TABS
+        @views.delete(evicted) if evicted
+        @right_target = nil if evicted && @right_target&.first == evicted
+        @views[name] = { snapshot: nil, pressed: nil }
+      end
+      @views[name][:snapshot] = snapshot
+      select_tab(name)
+    end
+    @intents << [:closed, evicted] if evicted
+    redefine
+    refresh
+  end
+
+  def update_patient(name, snapshot)
+    @lock.synchronize do
+      return unless @views[name]
+
+      @views[name][:snapshot] = snapshot
+    end
+    refresh
+  end
+
+  # Updates the status strip: a busy bar and a Stop button while running; the
+  # text dimmed once done or stopped, where it stays as the last thing Touch
+  # did.
+  #
+  # @param detail [String] the exact command or cast, for the tooltip
+  # @param state [Symbol] :running, :done or :stopped
+  def show_activity(text, detail, state)
+    @lock.synchronize { @activity = { text: text, detail: detail, state: state } }
+    refresh
+  end
+
+  # ;touch with no name while the window is open. Opening an open page only
+  # reuses its window, so it also asks the host to un-minimize it, which
+  # Lich's macOS window host does (browser windows have no such request).
+  def present
+    return if @closed
+
+    @lock.synchronize { @present_revision = @present_revision.to_i + 1 }
+    refresh
+    Lich::API.webui_open(page: @page)
+  rescue Lich::WebUI::Error => e
+    report(e)
+  end
+
+  # Closes this script's page. The WebUI host is shared with other scripts and
+  # keeps running.
+  def close
+    @closed = true
+    Lich::WebUI.close(@page)
+  rescue Lich::WebUI::Error
+    nil
+  end
+
+  # Renders the page on the script thread. A failed render is reported in the
+  # game window once per kind of failure, and the script goes on healing.
+  def refresh
+    return if @closed
+
+    Lich::API.webui_refresh(@page)
+  rescue Lich::WebUI::Error => e
+    report(e)
+  end
+
+  # ---- render (on whichever thread refreshes) --------------------------------
+
+  # Everything the page shows, read under the lock in one go so a render
+  # never sees half an update. Only the tab being shown gets its figures: the
+  # others would only add to every update, which has a size limit.
+  def model
+    @lock.synchronize do
+      area = [@size[0] - CHROME_WIDTH, @size[1] - CHROME_HEIGHT]
+      # Less the tab page's own padding, so the figures need no scrollbar.
+      layout = self.class.layout(area[0] - PANEL_PADDING, area[1] - PANEL_PADDING)
+      shown = @views.key?(@selected) ? @selected : @views.keys.first
+      tabs = @views.map do |name, view|
+        layers = (self.class.tab_layers(name, view[:snapshot], layout, @options, view[:pressed]) if name == shown && view[:snapshot])
+        { name: name, key: self.class.key_for(name), layers: layers }
+      end
+      presentation = { always_on_top: @state['pinned'] ? true : false }
+      presentation = presentation.merge(minimized: false, minimized_revision: @present_revision) if @present_revision
+      {
+        layout: layout, area: area, tabs: tabs, selected: tabs.index { |tab| tab[:name] == shown } || 0,
+        tabs_revision: @tabs_revision, menu_revision: @menu_revision, tab_menu: @tab_menu, right_target: @right_target,
+        activity: @activity, options: @options.dup, pinned: @state['pinned'] ? true : false, presentation: presentation
+      }
+    end
+  end
+
+  # Builds the page. Component blocks run with the builder as self, so
+  # everything inside them goes through the locals ui, window and data.
+  def render(ui)
+    window = self
+    data = model
+    ui.presentation(data[:presentation])
+    ui.stack(key: 'body', gap: 2, fill: true) do
+      window.render_toolbar(ui, data)
+      data[:tabs].empty? ? window.render_hint(ui) : window.render_tabs(ui, data)
+      window.render_status(ui, data[:activity])
+    end
+    render_wound_menu(ui, data)
+    render_tab_menu(ui, data)
+  end
+
+  # The toolbar. The Take and More dropdowns get a new key after each choice,
+  # so the dropdown closes as a GTK menu does.
+  def render_toolbar(ui, data)
+    window = self
+    menu = data[:menu_revision]
+    touch = callback { window.on_touch }
+    breaker = callback(redraw: false) { window.push([:break, window.selected_patient]) }
+    break_press = callback(redraw: false) { |event| window.push([:break_all]) if event.payload[:button] == 3 }
+    take_all = callback { window.menu_action { window.send_for_selected(:take_all) } }
+    pin = callback { |event| window.set_pinned(event.payload[:value]) }
+    ui.stack(key: 'toolbar', orientation: 'horizontal', gap: 2) do
+      ui.button(key: 'touch', label: 'Touch', on: { activate: touch },
+                tooltip: 'Touch the patient on this tab again. To add a patient: TOUCH <name> or ;touch <name>.')
+      ui.button(key: 'break', label: 'Break', pointer_events: true, on: { activate: breaker, pointer_press: break_press },
+                tooltip: "Stop: cancel what is queued or being cast, and break the link to this patient.\nRight-click: stop and LINK ALL CANCEL")
+      ui.group(key: "take-#{menu}", label: 'Take', menu: :popover, tooltip: 'Take Minor / Take All, and what they include') do
+        window.render_take_menu(ui, data)
+      end
+      ui.button(key: 'all', label: 'All', tooltip: 'Take everything the Take menu options allow', on: { activate: take_all })
+      ui.group(key: "more-#{menu}", label: 'More', menu: :popover, tooltip: 'Perceive yourself, cast on yourself, reset the size') do
+        window.render_more_menu(ui)
+      end
+      ui.toggle(key: 'pin', label: 'Pin', appearance: :button, checked: data[:pinned],
+                tooltip: 'Keep this window in front of every other window', on: { change: pin })
+    end
+  end
+
+  # Take Minor / Take All, the options they follow, and Left-Click Takes as a
+  # section rather than a submenu.
+  def render_take_menu(ui, data)
+    window = self
+    minor = callback { window.menu_action { window.send_for_selected(:take_minor) } }
+    all = callback { window.menu_action { window.send_for_selected(:take_all) } }
+    ui.button(key: 'take-minor', label: 'Take Minor', on: { activate: minor })
+    ui.button(key: 'take-all', label: 'Take All', on: { activate: all })
+    ui.divider(key: 'take-sep-0')
+    TAKE_OPTIONS.each_with_index do |(label, option), index|
+      next ui.divider(key: "take-sep-#{index + 1}") unless label
+
+      change = callback { |event| window.menu_action { window.set_option(option, event.payload[:value]) } }
+      ui.toggle(key: "opt-#{option}", label: label, appearance: :menu, checked: data[:options][option] ? true : false,
+                on: { change: change })
+    end
+    ui.divider(key: 'take-sep-amounts', label: 'Left-Click Takes')
+    CLICK_AMOUNTS.each do |label, amount|
+      change = callback { |event| window.menu_action { window.set_option(:click_amount, amount) } if event.payload[:value] }
+      ui.radio_option(key: "amount-#{amount}", label: label, appearance: :menu, group: 'click-amount',
+                      checked: data[:options][:click_amount] == amount, on: { change: change })
+    end
+  end
+
+  # Perceive Health Self, Cast On Self as a section, Reset Size.
+  def render_more_menu(ui)
+    window = self
+    perceive = callback { window.menu_action { window.push([:touch, TouchParser::SELF]) } }
+    reset = callback { window.menu_action { window.reset_size } }
+    ui.button(key: 'perceive-self', label: 'Perceive Health Self', on: { activate: perceive })
+    ui.divider(key: 'more-sep-0', label: 'Cast On Self')
+    TouchFigure::SPELLS.each do |label, abbrev|
+      cast = callback { window.menu_action { window.push([:cast, nil, abbrev]) } }
+      ui.button(key: "cast-#{abbrev}", label: label, on: { activate: cast })
+    end
+    ui.divider(key: 'more-sep-1')
+    ui.button(key: 'reset-size', label: 'Reset Size', on: { activate: reset })
+  end
+
+  # Shown while there are no tabs.
+  def render_hint(ui)
+    ui.stack(key: 'hint', gap: 6, margin: 12) do
+      ui.text(key: 'hint-title', content: 'No patients yet', emphasis: :strong, font_size: 13, line_justify: :center)
+      ui.text(key: 'hint-body', content: HINT, emphasis: :subtle, line_justify: :center)
+    end
+  end
+
+  def render_tabs(ui, data)
+    window = self
+    layout = data[:layout]
+    tabs = data[:tabs]
+    select = callback { |event| window.on_select(event.payload) }
+    pointer = callback(redraw: false) { |event| window.on_tab_pointer(event.payload) }
+    ui.tabs(key: "patients-#{data[:tabs_revision]}", names: tabs.map { |tab| tab[:name] }, selected: data[:selected],
+            headers: tabs.map { |tab| { key: tab[:key], pointer_events: true } },
+            on: { select: select, tab_pointer: pointer }) do
+      tabs.each do |tab|
+        next ui.text(slot: tab[:name], key: "idle-#{tab[:key]}", content: '') unless tab[:layers]
+
+        window.render_figures(ui, tab, layout, data[:area][1])
+      end
+    end
+  end
+
+  # One patient's figures. A wound's right-click menu is the composite's
+  # context menu; the Self tab has none, as in the GTK window.
+  def render_figures(ui, tab, layout, height)
+    window = self
+    name = tab[:name]
+    menu = name == TouchParser::SELF ? {} : { context_menu: 'wound-menu' }
+    region = callback(redraw: false) { |event| window.on_region(name, event.payload[:region]) }
+    surface = callback(redraw: false) { |event| window.on_surface(name, event.payload) }
+    # A scroller around the figures: a tab page itself would squeeze them.
+    ui.scroll(slot: name, key: "view-#{tab[:key]}", height: height) do
+      ui.composite(key: "figure-#{tab[:key]}", width: TouchWebWindow.px(layout[:width]), height: TouchWebWindow.px(TouchFigure::TAB_HEIGHT),
+                   scale: (layout[:scale] / UNIT).clamp(0.1, 8.0), surface_events: true, layers: tab[:layers], **menu,
+                   on: { region_activate: region, surface_activate: surface })
+    end
+  end
+
+  def render_status(ui, activity)
+    running = activity[:state] == :running
+    tooltip = running ? "#{activity[:text]}\nNow: #{activity[:detail]}" : activity[:text]
+    stop = callback(redraw: false) { push([:stop]) }
+    ui.stack(key: 'status', orientation: 'horizontal', gap: 6, margin: { left: 6, right: 4 }) do
+      ui.progress(key: 'busy', indeterminate: true, hidden: !running, width: 24)
+      ui.text(key: 'activity', content: activity[:text], wrap: false, ellipsize: :end, tooltip: tooltip,
+              emphasis: running ? :normal : :subtle)
+      ui.button(key: 'stop', label: 'Stop', hidden: !running, tooltip: 'Stop what is queued or being cast (keeps the link)',
+                on: { activate: stop })
+    end
+  end
+
+  # The right-click menu on a patient's figures. The browser opens it at once
+  # and reports the right-click (which wound was under the pointer) just
+  # before; it is redrawn naming that wound, and its items take that wound.
+  # A right-click off a wound opens it too, with the items disabled.
+  def render_wound_menu(ui, data)
+    window = self
+    target = data[:right_target]
+    heading = target ? TouchFigure.wound_heading(target[1], target[2]) : 'Right-click a wound'
+    takes = WOUND_METHODS.map { |label, method| [label, method, callback(redraw: false) { window.on_wound_menu(method) }] }
+    ui.group(key: 'wound-menu', menu: :context) do
+      ui.divider(key: 'wound-heading', label: heading)
+      takes.each do |label, method, take|
+        ui.button(key: "wound-#{method}", label: label, disabled: target.nil?, on: { activate: take })
+      end
+    end
+  end
+
+  # The tab header menus: right-click for link and take-all options,
+  # double-click to close tabs. Each opens where the pointer was, under a new
+  # key so it opens anew every time.
+  def render_tab_menu(ui, data)
+    menu = data[:tab_menu]
+    return unless menu
+
+    window = self
+    name = menu[:name]
+    items = if menu[:kind] == :link
+              LINK_KINDS.map { |label, kind| [label, [:link, name, kind]] } + [nil] +
+                LINK_TAKES.map { |label, method| [label, [:link_take, name, method]] }
+            else
+              [['Close Tab', [:close_tab, name]], ['Close Other Tabs', [:close_others, name]]]
+            end
+    dismiss = callback { window.dismiss_tab_menu }
+    ui.group(key: "tab-menu-#{data[:menu_revision]}", menu: :context, open: true, popup_position: menu[:at],
+             on: { dismiss: dismiss }) do
+      items.each_with_index do |(label, intent), index|
+        next ui.divider(key: "tab-sep-#{index}") unless label
+
+        ui.button(key: "tab-item-#{index}", label: label, on: { activate: window.callback { window.on_tab_menu(intent) } })
+      end
+    end
+  end
+
+  # ---- callbacks (WebUI host thread) -----------------------------------------
+
+  # Wraps a callback: the page is redrawn after it unless redraw is false. An
+  # error is left to Lich, which logs it; nothing here may print to the game.
+  def callback(redraw: true, &block)
+    window = self
+    proc do |event|
+      block.call(event)
+      window.redraw if redraw
+    end
+  end
+
+  # Renders the page from a callback. A refresh after the window has gone is
+  # skipped.
+  def redraw
+    Lich::API.webui_refresh(@page) unless @closed
+  end
+
+  def push(intent)
+    @intents << intent
+  end
+
+  # A choice from the Take or More dropdown, which then closes.
+  def menu_action
+    yield
+    @lock.synchronize { @menu_revision += 1 }
+  end
+
+  def selected_patient
+    @lock.synchronize { @selected if @views.key?(@selected) }
+  end
+
+  # Retouches the patient on the open tab. With no tab open it says how to add
+  # one, on the status strip, rather than asking who. While a step is running
+  # the strip is left alone, so its busy bar and Stop stay.
+  def on_touch
+    patient = selected_patient
+    return push([:touch, patient]) if patient
+
+    @lock.synchronize do
+      @activity = { text: 'TOUCH <name> or ;touch <name> adds a tab', detail: nil, state: :done } unless @activity[:state] == :running
+    end
+  end
+
+  def send_for_selected(kind)
+    patient = selected_patient
+    push([kind, patient, options]) if patient
+  end
+
+  def options
+    @lock.synchronize { @options.dup }
+  end
+
+  def set_option(option, value)
+    value = value ? true : false unless option == :click_amount
+    @lock.synchronize do
+      @options[option] = value
+      @state = @state.merge('options' => @options.transform_keys(&:to_s))
+    end
+  end
+
+  def set_pinned(value)
+    @lock.synchronize { @state = @state.merge('pinned' => value ? true : false) }
+  end
+
+  def reset_size
+    @lock.synchronize do
+      @resize_id += 1
+      @size = [DEFAULT_WIDTH, DEFAULT_HEIGHT]
+    end
+    redefine
+  end
+
+  def on_select(payload)
+    @lock.synchronize do
+      name = @views.keys.find { |patient| self.class.key_for(patient) == payload[:tab] } || @views.keys[payload[:index].to_i]
+      @selected = name if name
+    end
+    redefine
+  end
+
+  # A press on a tab header: right-click opens the link menu (not on Self),
+  # double-click the close menu.
+  def on_tab_pointer(payload)
+    name = @lock.synchronize { @views.keys.find { |patient| self.class.key_for(patient) == payload[:tab] } }
+    return unless name
+
+    kind = if payload[:button] == 3 && name != TouchParser::SELF
+             :link
+           elsif payload[:button] == 1 && payload[:click_count] == 2
+             :close
+           end
+    return unless kind
+
+    @lock.synchronize do
+      @menu_revision += 1
+      @tab_menu = { kind: kind, name: name, at: [payload[:x].to_i, payload[:y].to_i] }
+    end
+    redraw
+  end
+
+  def dismiss_tab_menu
+    @lock.synchronize { @tab_menu = nil }
+  end
+
+  def on_tab_menu(intent)
+    dismiss_tab_menu
+    case intent.first
+    when :close_tab then close_view(intent[1])
+    when :close_others then (@lock.synchronize { @views.keys } - [intent[1]]).each { |other| close_view(other) }
+    when :link_take then push(intent + [options])
+    else push(intent)
+    end
+  end
+
+  # A left-click on a target, as the GTK window's left button.
+  def on_region(name, region)
+    target = self.class.target_for(region)
+    return unless target && @lock.synchronize { @views.key?(name) }
+
+    if target.first == :close
+      close_view(name)
+      return redraw
+    end
+    flash(name, target)
+    case target.first
+    when :part then push([:take_wound, name, target[1], target[2], 'auto', options])
+    else push([:take_condition, name, target.first.to_s, options])
+    end
+  end
+
+  # Any other click on the figures. A left-click with Ctrl, Shift, Alt or Cmd
+  # held reaches here rather than as a region click; the GTK window ignored
+  # modifiers, so it is a left-click all the same. A right-click (on macOS,
+  # also Ctrl+click) remembers which wound the menu it opened is for.
+  def on_surface(name, payload)
+    if payload[:button] == 'secondary'
+      target = self.class.target_for(payload[:region])
+      wound = target&.first == :part && name != TouchParser::SELF
+      @lock.synchronize { @right_target = wound ? [name, target[1], target[2]] : nil }
+      wound ? flash(name, target) : redraw
+    elsif payload[:region]
+      on_region(name, payload[:region])
+    end
+  end
+
+  def on_wound_menu(method)
+    name, type, part = @lock.synchronize { @right_target }
+    push([:take_wound, name, type, part, method, options]) if name
+  end
+
+  # The window's size and position, as the host measures them.
+  def on_configure(payload)
+    width = payload[:width].to_i
+    height = payload[:height].to_i
+    x, y = payload[:position]
+    resized = false
+    @lock.synchronize do
+      if width >= MIN_WIDTH / 2 && height >= MIN_HEIGHT / 2
+        resized = (width - @size[0]).abs > 4 || (height - @size[1]).abs > 4
+        @size = [width.clamp(1, MAX_SIZE), height.clamp(1, MAX_SIZE)]
+        @state = @state.merge('width' => @size[0], 'height' => @size[1])
+      end
+      @state = @state.merge('x' => x, 'y' => y) if self.class.on_screen?(x, y, payload[:monitors])
+    end
+    redraw if resized
+  end
+
+  # The window was closed: the script stops, as when the GTK window closes.
+  def on_close
+    @closed = true
+    push([:quit])
+  end
+
+  private
+
+  def saved_size(value, default, minimum)
+    value = default unless value.is_a?(Numeric) && value.positive? && value <= MAX_SIZE
+    [value.to_i, minimum].max
+  end
+
+  # Page properties: chrome-less, sized to the window, opening where it was.
+  def page_props
+    @lock.synchronize do
+      props = { bare: true, viewport: true, min_width: MIN_WIDTH, min_height: MIN_HEIGHT, size: @size.dup }
+      props[:position] = [@state['x'], @state['y']] if self.class.on_screen?(@state['x'], @state['y'])
+      props[:resize_request] = { id: "reset-#{@resize_id}", size: [DEFAULT_WIDTH, DEFAULT_HEIGHT] } if @resize_id.positive?
+      props
+    end
+  end
+
+  # Brings a tab forward. The tabs get a new key so every viewer shows the
+  # chosen tab rather than keeping its own pick. Called under the lock.
+  def select_tab(name)
+    @selected = name
+    @tabs_revision += 1
+  end
+
+  def close_view(name)
+    @lock.synchronize do
+      names = @views.keys
+      index = names.index(name)
+      return unless index
+
+      @views.delete(name)
+      if @selected == name || !@views.key?(@selected)
+        remaining = @views.keys
+        @selected = remaining[index] || remaining.last
+      end
+      @tabs_revision += 1
+      @right_target = nil if @right_target&.first == name
+    end
+    push([:closed, name])
+    redefine
+  end
+
+  # Briefly draws the clicked target pressed, so a click visibly registers.
+  def flash(name, target)
+    @lock.synchronize do
+      view = @views[name]
+      return unless view
+
+      view[:pressed] = target
+    end
+    redraw
+    @scheduler ||= Lich::WebUI.callback_scheduler(owner: @owner)
+    @scheduler.schedule(FLASH_MS) do
+      @lock.synchronize { @views[name][:pressed] = nil if @views[name] }
+      redraw
+      false
+    end
+  end
+
+  # The title names the patient on the tab being shown, and Reset Size asks
+  # for the default size. Both are page properties, which Page#refresh_definition
+  # replaces (Lich's GTK compatibility layer sets a window's title the same
+  # way); the next render sends them. It is not in the WebUI author guide, so
+  # a Lich without it keeps the fixed title and the window still works.
+  def redefine
+    return unless @page.respond_to?(:refresh_definition)
+
+    title = @lock.synchronize { @views.key?(@selected) ? "Touch - #{@selected}" : 'Touch' }
+    @page.refresh_definition(title: title, props: page_props, on: @page_events)
+  end
+
+  # Script thread only: says once per kind of failure why the window did not
+  # update, for the first few kinds.
+  def report(error)
+    text = "#{error.class.name.to_s.split('::').last}: #{error.message}"[0, 300]
+    return if @reported[text] || @reported.size >= 5
+
+    @reported[text] = true
+    Lich::Messaging.msg('bold', "touch: the window could not update (#{text})")
+  end
+end
+
+# Picks the window this Lich can show. Lich's native WebUI comes first: on a
+# Lich that has it, Gtk is only a compatibility layer over the same WebUI.
+module TouchView
+  # The WebUI contract major version this script is written against.
+  WEBUI_MAJOR = 2
+
+  # @return [Symbol, nil] :webui, :gtk, or nil when this Lich can show no
+  #   window (started with --no-gui, or GTK missing)
+  def self.kind
+    return :webui if webui?
+    return :gtk if defined?(Gtk)
+
+    nil
+  end
+
+  # Lich 5.27.0 and later. 5.26.0 ships the WebUI code without loading it, so
+  # its Lich::API has no webui_contract_version; --no-gui turns presentation
+  # off.
+  def self.webui?
+    return false unless defined?(Lich::API) && Lich::API.respond_to?(:webui_contract_version)
+    return false unless Lich::API.webui_contract_version.to_s.split('.').first.to_i == WEBUI_MAJOR
+
+    defined?(Lich::WebUI) && Lich::WebUI.respond_to?(:presentation_enabled?) && Lich::WebUI.presentation_enabled? ? true : false
   end
 end
 
@@ -1378,8 +2353,9 @@ class Touch
       Lich::Messaging.msg('bold', "touch: only empaths can TOUCH to perceive wounds (Lich has you as #{DRStats.guild}).")
       exit
     end
-    unless defined?(Gtk)
-      Lich::Messaging.msg('bold', 'touch: this Lich has no GTK, so the window cannot open.')
+    @view_kind = TouchView.kind
+    unless @view_kind
+      Lich::Messaging.msg('bold', 'touch: this Lich can show no windows (no WebUI or GTK, as when started with --no-gui), so the window cannot open.')
       exit
     end
 
@@ -1395,10 +2371,16 @@ class Touch
     @debug = false
 
     before_dying { shutdown }
-    install_hooks
-    open_window
-    @intents << [:touch, normalize(target)] if target
-    run
+    begin
+      install_hooks
+      open_window
+      @intents << [:touch, normalize(target)] if target
+      run
+    ensure
+      # Also when the window was closed or the script ends any other way:
+      # saves the window state and closes the window.
+      shutdown
+    end
   end
 
   private
@@ -1419,29 +2401,33 @@ class Touch
     })
   end
 
+  # Opens the WebUI window, or on a Lich without one (5.26.0 and earlier) the
+  # GTK window. Either way @window takes the same calls.
   def open_window
-    ready = Thread::Queue.new
-    state = load_state
-    # Handing the window over and giving up each happen under this lock, so a
-    # window finished just as the wait times out is used rather than leaked.
-    handover = Mutex.new
-    gave_up = false
-    Gtk.queue do
-      window = TouchWindow.new(@intents, state)
-      # Too late: the script has already quit, so nothing would drive it.
-      handover.synchronize { gave_up ? window.destroy : ready << window }
-    rescue StandardError => e
-      ready << e
-    end
-    window = ready.pop(timeout: 15)
-    window ||= handover.synchronize do
-      gave_up = true
-      ready.empty? ? nil : ready.pop
-    end
-    return @window = window if window.is_a?(TouchWindow)
+    problem = @view_kind == :webui ? open_web_window : open_gtk_window
+    return unless problem
 
-    Lich::Messaging.msg('bold', "touch: could not open the window: #{window || 'GTK did not answer'}")
+    Lich::Messaging.msg('bold', "touch: could not open the window: #{problem}")
     exit
+  end
+
+  # @return [String, nil] why the window did not open
+  def open_gtk_window
+    view = TouchGtkView.open(@intents, load_state)
+    return view if view.is_a?(String)
+
+    @window = view
+    nil
+  end
+
+  # The page's owner is this script, taken here on the script's own thread.
+  #
+  # @return [String, nil] why the window did not open
+  def open_web_window
+    @window = TouchWebWindow.new(Script.current, @intents, load_state)
+    @window.open ? nil : 'Lich could not open a WebUI window'
+  rescue StandardError => e
+    "#{e.class.name}: #{e.message}"
   end
 
   def normalize(name)
@@ -1481,8 +2467,7 @@ class Touch
   def show_status(step, state)
     text = TouchCommands.status_text(step, state)
     detail = TouchCommands.describe(step[:action])
-    window = @window
-    Gtk.queue { window.show_activity(text, detail, state) }
+    @window.show_activity(text, detail, state)
   end
 
   # Waits up to +seconds+, or until the block returns true, while still
@@ -1565,12 +2550,9 @@ class Touch
 
   # @param changed [Hash{String => Boolean}] patient name => whether to bring its tab forward
   def publish(changed)
-    window = @window
     changed.each do |name, bring_forward|
       snapshot = @patients[name].snapshot
-      Gtk.queue do
-        bring_forward ? window.show_patient(name, snapshot) : window.update_patient(name, snapshot)
-      end
+      bring_forward ? @window.show_patient(name, snapshot) : @window.update_patient(name, snapshot)
     end
   end
 
@@ -1609,9 +2591,7 @@ class Touch
     when :link then queue(TouchCommands.link(patient, details.first), label)
     when :link_take then queue(TouchCommands.link_take(patient, *details), label)
     when :cast then queue([[:spell, details.first, nil]], label)
-    when :present
-      window = @window
-      Gtk.queue { window.present }
+    when :present then @window.present
     when :closed then @patients.delete(patient)
     end
   end
@@ -1727,7 +2707,7 @@ class Touch
     return unless window
 
     Vars[STATE_KEY] = window.state
-    Gtk.queue { window.destroy }
+    window.close
   end
 end
 
