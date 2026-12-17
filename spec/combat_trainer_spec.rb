@@ -17424,6 +17424,9 @@ RSpec.describe LootProcess do
     instance
   end
 
+  # The box count behind at_box_limit?.
+  def box_count(instance) = instance.instance_variable_get(:@current_box_count)
+
   def build_game_state(**attrs)
     defaults = {
       need_bundle: false,
@@ -17886,18 +17889,22 @@ RSpec.describe LootProcess do
 
     let(:game_state) { build_game_state }
     let(:sent) { [] }
+    # A context that could loop sets this, so the example fails once more
+    # commands than that are sent.
+    let(:max_sends) { nil }
 
     # DRC.bput answers each command from the game's line for it, picked as
-    # GameLineFeed#game_reply picks it. replies maps each command to that line.
+    # GameLineFeed#game_reply picks it. replies maps each command to that line,
+    # given again for every send of it, as the game would.
     def stow_with_replies(instance, item, replies)
       allow(DRC).to receive(:bput) do |command, *patterns|
         sent << command
+        raise "stow loop: #{sent.inspect}" if max_sends && sent.size > max_sends
+
         game_reply([replies.fetch(command)], patterns)
       end
       instance.send(:stow_loot, item, game_state)
     end
-
-    def box_count(instance) = instance.instance_variable_get(:@current_box_count)
 
     # data/base-items.yaml's box_nouns, the list initialize reads.
     def base_items_box_nouns
@@ -18117,13 +18124,13 @@ RSpec.describe LootProcess do
         expect(box_count(instance)).to eq(0)
       end
 
-      it 'counts no crate when the pack will not take it and the ordinary stow is refused too' do
+      it 'counts no chest when the pack will not take it and the ordinary stow is refused too' do
         instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0,
-                                      loot_specials: crate_to_pack)
-        allow(DRCI).to receive(:get_item_unsafe).with('crate').and_return(true)
-        allow(DRCI).to receive(:put_away_item?).with('crate', 'pack').and_return(false)
+                                      loot_specials: [{ 'name' => 'chest', 'bag' => 'pack' }])
+        allow(DRCI).to receive(:get_item_unsafe).with('chest').and_return(true)
+        allow(DRCI).to receive(:put_away_item?).with('chest', 'pack').and_return(false)
 
-        stow_with_replies(instance, 'crate', 'stow crate' => 'You stop as you realize the ironwood crate is not yours.')
+        stow_with_replies(instance, 'chest', 'stow chest' => 'You stop as you realize the steel chest is not yours.')
 
         expect(box_count(instance)).to eq(0)
       end
@@ -18157,23 +18164,13 @@ RSpec.describe LootProcess do
     # object, so a box the room lists as "a crate" is the entry "crate": the
     # same name as the first stow, which the game answers the same way again.
     context 'when the room lists the box by its noun alone' do
-      # Answers every send of a command with the same line, as the game would,
-      # and stops the example after a few sends so a loop fails fast.
-      def stow_answering_the_same(instance, item, replies)
-        allow(DRC).to receive(:bput) do |command, *patterns|
-          sent << command
-          raise "stow loop: #{sent.inspect}" if sent.size > 5
-
-          game_reply([replies.fetch(command)], patterns)
-        end
-        instance.send(:stow_loot, item, game_state)
-      end
+      let(:max_sends) { 5 }
 
       it 'sends "stow crate" once and counts no box when the retry name would be "crate" again' do
         DRRoom.room_objs = ['crate', 'tiny mint green bloodstone']
         instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
 
-        stow_answering_the_same(instance, 'crate', 'stow crate' => 'But that is already in your inventory.')
+        stow_with_replies(instance, 'crate', 'stow crate' => 'But that is already in your inventory.')
 
         expect(sent).to eq(['stow crate'])
         expect(box_count(instance)).to eq(0)
@@ -18183,12 +18180,36 @@ RSpec.describe LootProcess do
         DRRoom.room_objs = ['deobar crate']
         instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
 
-        stow_answering_the_same(instance, 'crate',
-                                'stow crate'        => 'But that is already in your inventory.',
-                                'stow deobar crate' => "You put your crate in your traveler's pack.")
+        stow_with_replies(instance, 'crate',
+                          'stow crate'        => 'But that is already in your inventory.',
+                          'stow deobar crate' => "You put your crate in your traveler's pack.")
 
         expect(sent).to eq(['stow crate', 'stow deobar crate'])
         expect(box_count(instance)).to eq(1)
+      end
+
+      it 're-stows by the longer name when the room holds a bare "crate" before an "ironwood crate"' do
+        DRRoom.room_objs = ['crate', 'ironwood crate']
+        instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+
+        stow_with_replies(instance, 'crate',
+                          'stow crate'          => 'But that is already in your inventory.',
+                          'stow ironwood crate' => "You put your crate in your traveler's pack.")
+
+        expect(sent).to eq(['stow crate', 'stow ironwood crate'])
+        expect(box_count(instance)).to eq(1)
+      end
+
+      # The bare crate stays on the ground, so each loot pass asks for it once
+      # more and gets the same answer: one stow per pass, never a loop.
+      it 'sends one "stow crate" per call while the bare crate lies there' do
+        DRRoom.room_objs = ['crate']
+        instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+
+        2.times { stow_with_replies(instance, 'crate', 'stow crate' => 'But that is already in your inventory.') }
+
+        expect(sent).to eq(['stow crate', 'stow crate'])
+        expect(box_count(instance)).to eq(0)
       end
 
       it 'says, in debug mode, that the crate has no other name to stow it by' do
@@ -18197,7 +18218,7 @@ RSpec.describe LootProcess do
         allow(instance).to receive(:echo)
         $debug_mode_ct = true
 
-        stow_answering_the_same(instance, 'crate', 'stow crate' => 'But that is already in your inventory.')
+        stow_with_replies(instance, 'crate', 'stow crate' => 'But that is already in your inventory.')
 
         expect(instance).to have_received(:echo).with('stow_loot: crate on the ground has no other name to stow it by, skipping it')
       ensure
@@ -18210,7 +18231,7 @@ RSpec.describe LootProcess do
         allow(instance).to receive(:echo)
         $debug_mode_ct = false
 
-        stow_answering_the_same(instance, 'crate', 'stow crate' => 'But that is already in your inventory.')
+        stow_with_replies(instance, 'crate', 'stow crate' => 'But that is already in your inventory.')
 
         expect(instance).not_to have_received(:echo)
       end
@@ -18423,7 +18444,7 @@ RSpec.describe LootProcess do
                           'stow crate' => ["You put your crate in your traveler's pack."] * 2)
 
         expect(sent).to eq(['stow crate'])
-        expect(instance.instance_variable_get(:@current_box_count)).to eq(30)
+        expect(box_count(instance)).to eq(30)
       end
 
       it 'stows the second crate when the first is gone before its stow ("Stow what?"), so the slot is still free' do
@@ -18436,7 +18457,7 @@ RSpec.describe LootProcess do
                                            "You put your crate in your traveler's pack."])
 
         expect(sent).to eq(['stow crate', 'stow crate'])
-        expect(instance.instance_variable_get(:@current_box_count)).to eq(30)
+        expect(box_count(instance)).to eq(30)
       end
 
       it 'still stows the sapphire that comes after the last crate it may take' do
@@ -18476,6 +18497,19 @@ RSpec.describe LootProcess do
         expect(instance).to have_received(:echo).with('stow_lootables: box_loot_limit reached, leaving crate on the ground').once
       ensure
         $debug_mode_ct = false
+      end
+
+      it 'says nothing about the crate it leaves outside debug mode' do
+        DRRoom.room_objs = two_crates_and_a_sapphire.first(2)
+        instance = build_loot_process(lootables: ['crate'], box_nouns: ['crate'], box_loot_limit: 30, current_box_count: 29)
+        allow(instance).to receive(:pause)
+        allow(instance).to receive(:echo)
+        $debug_mode_ct = false
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow crate'])
+        expect(instance).not_to have_received(:echo)
       end
     end
   end

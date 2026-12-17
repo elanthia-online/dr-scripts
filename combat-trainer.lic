@@ -1198,16 +1198,18 @@ class LootProcess
         # under Lich nil.split is [], which would send a bare "stow " that
         # stows whatever is in hand.
         item_reg = item.split.join('.*')
-        on_ground = DRRoom.room_objs.grep(/\b#{item_reg}$/).first
-        unless on_ground
+        on_ground = DRRoom.room_objs.grep(/\b#{item_reg}$/)
+        if on_ground.empty?
           echo("stow_loot: no #{item} left on the ground to stow, skipping it") if $debug_mode_ct
           return
         end
         # A box the room lists by its noun alone ("crate") gives the same name
         # back, and the game would answer the same way for as long as the
-        # script kept asking.
-        retry_name = on_ground.split.last(2).join(' ')
-        if retry_name == item
+        # script kept asking, so the retry takes the first box on the ground
+        # with another name. With none, the box stays on the ground, and each
+        # later loot pass asks for it once more.
+        retry_name = on_ground.map { |obj| obj.split.last(2).join(' ') }.find { |name| name != item }
+        unless retry_name
           echo("stow_loot: #{item} on the ground has no other name to stow it by, skipping it") if $debug_mode_ct
           return
         end
