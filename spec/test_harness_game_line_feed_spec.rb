@@ -16,10 +16,6 @@ RSpec.describe GameLineFeed do
                       '<a exist="-10609750" noun="Qizhan">She</a> proceeds to make a long, thin cut across the ' \
                       '<pushBold/><a exist="44308409" noun="moradu">moradu</a><popBold/>\'s corpse.'
 
-  before(:each) { @hooks_before = DownstreamHook.list }
-
-  after(:each) { (DownstreamHook.list - @hooks_before).each { |name| DownstreamHook.remove(name) } }
-
   describe '#deliver' do
     it 'matches a Flag against the line with its object links removed and their text kept' do
       Flags.add('corpse-cut', %r{cut across the <pushBold/>moradu<popBold/>'s corpse})
@@ -37,22 +33,25 @@ RSpec.describe GameLineFeed do
       expect(Flags['raw-link']).to be(false)
     end
 
-    # The doubled bold the Saga-identity stream sends around a linked creature,
-    # as lich-5's drparser.rb describes it (a leopard).
+    # The doubled bold the Saga-identity stream sends around a linked person
+    # (Seamstress Zasele in a room's "You also see", log 6300:24).
     it 'collapses doubled bold to one before a Flag sees the line' do
-      Flags.add('leopard', %r{\A<pushBold/>a leopard<popBold/> growls\.\z})
+      Flags.add('zasele', %r{, <pushBold/>Seamstress Zasele<popBold/>, a sturdy shack})
 
-      deliver('<pushBold/><pushBold/>a <a exist="1" noun="leopard">leopard</a><popBold/><popBold/> growls.')
+      deliver(ReplayGame.log('6300:24').text)
 
-      expect(Flags['leopard'][0]).to eq('<pushBold/>a leopard<popBold/> growls.')
+      expect(Flags['zasele'][0]).to eq(', <pushBold/>Seamstress Zasele<popBold/>, a sturdy shack')
     end
 
+    # Cithrin's target pattern on a moth, log 2026-12-11 17:10:42: the
+    # creature is a link inside single bold.
     it 'keeps every tag other than links, so a Flag can still anchor on single bold' do
-      Flags.add('bold-start', %r{\A<pushBold/>a})
+      Flags.add('pattern-start', %r{around <pushBold/>a void-black umbral moth<popBold/>\.\z})
 
-      deliver('<pushBold/>a goblin<popBold/> lunges at you.')
+      deliver('You begin to weave mana lines into a target pattern around ' \
+              '<pushBold/>a <a exist="45813252" noun="moth">void-black umbral moth</a><popBold/>.')
 
-      expect(Flags['bold-start'][0]).to eq('<pushBold/>a')
+      expect(Flags['pattern-start'][0]).to eq('around <pushBold/>a void-black umbral moth<popBold/>.')
     end
 
     it 'hands the DownstreamHooks the line as sent, links and all' do
@@ -132,7 +131,8 @@ RSpec.describe GameLineFeed do
 
   describe '#game_reply' do
     it 'answers with the first line any pattern matches, even over a pattern listed earlier' do
-      expect(game_reply(['You are still stunned.', 'Roundtime: 2 sec.'], ['Roundtime', /stunned/])).to eq('stunned')
+      expect(game_reply(["You put your coffer in your traveler's pack.", 'Roundtime: 2 sec.'], ['Roundtime', /coffer/]))
+        .to eq('coffer')
     end
 
     it 'tries the patterns in their listed order within one line' do
@@ -151,16 +151,24 @@ RSpec.describe GameLineFeed do
       expect(game_reply(['Roundtime: 2 sec.'], [['nothing here'], ['Roundtime']])).to eq('Roundtime')
     end
 
-    # The line is the options Hash's own text, so only a Hash wrongly taken as
-    # a pattern could match it.
-    it 'ignores an options Hash among the patterns' do
+    # The line is the options Hash's own text, so only a Hash taken as a
+    # pattern could match it.
+    it 'drops a leading options Hash, as bput shifts it off before the patterns' do
       options = { 'timeout' => 15 }
 
       expect(game_reply([options.to_s], [options])).to eq('')
     end
 
+    # bput shifts only its first argument when it is a Hash; a later one is
+    # flattened in with the patterns and made /#{hash}/i like a String.
+    it 'makes a Hash that is not first a pattern, as bput does' do
+      options = { 'timeout' => 15 }
+
+      expect(game_reply([options.to_s], ['Roundtime', options])).to eq(options.to_s)
+    end
+
     it "answers '' when no line matches, as bput does on a timeout" do
-      expect(game_reply(['You are still stunned.'], ['Roundtime'])).to eq('')
+      expect(game_reply(["You put your coffer in your traveler's pack."], ['Roundtime'])).to eq('')
     end
 
     it "answers '' when the game sends nothing" do
@@ -170,19 +178,19 @@ RSpec.describe GameLineFeed do
 
   describe '#bput_replying' do
     it 'records each command and answers it from the same lines' do
-      sent = bput_replying('You rub the orb.', 'Roundtime: 1 sec.')
+      sent = bput_replying('...the orb is not yet fully prepared.', 'Roundtime: 1 sec.')
 
-      replies = [DRC.bput('rub my orb', 'Roundtime', 'You rub'), DRC.bput('look', 'nothing')]
+      replies = [DRC.bput('rub my Kuniyo orb', 'Roundtime', 'not yet fully prepared'), DRC.bput('look', 'nothing')]
 
-      expect(replies).to eq(['You rub', ''])
-      expect(sent).to eq(['rub my orb', 'look'])
+      expect(replies).to eq(['not yet fully prepared', ''])
+      expect(sent).to eq(['rub my Kuniyo orb', 'look'])
     end
 
     it 'does not deliver the reply lines to the Flags' do
-      Flags.add('orb-rubbed', /You rub/)
-      bput_replying('You rub the orb.')
+      Flags.add('orb-rubbed', /not yet fully prepared/)
+      bput_replying('...the orb is not yet fully prepared.')
 
-      DRC.bput('rub my orb', 'You rub')
+      DRC.bput('rub my Kuniyo orb', 'not yet fully prepared')
 
       expect(Flags['orb-rubbed']).to be(false)
     end

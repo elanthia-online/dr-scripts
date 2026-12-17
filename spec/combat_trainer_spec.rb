@@ -4550,10 +4550,9 @@ RSpec.describe AttackProcess do
             deliver(line) if line
             next '' if line.nil? || entry.is_a?(Hash)
 
-            regexes = matches.reject { |m| m.is_a?(Hash) }.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-            hit = regexes.lazy.map { |re| line.match(re) }.find(&:itself)
-            @unmatched_replies << line unless hit
-            hit ? hit[0] : ''
+            reply = game_reply([line], matches)
+            @unmatched_replies << line if reply.empty?
+            reply
           end
           sent
         end
@@ -12129,18 +12128,17 @@ RSpec.describe LootProcess do
   # the logs of three hunters since November), so a box stowed that way has to
   # count, the re-stow after "already in your inventory" included.
   describe '#stow_loot box count' do
+    include GameLineFeed
+
     let(:game_state) { build_game_state }
     let(:sent) { [] }
 
-    # lich-5 DRC.bput: Strings become /x/i, and the first pattern that matches
-    # the game's line returns its matched text. replies maps each command to
-    # the game's line for it.
+    # DRC.bput answers each command from the game's line for it, picked as
+    # GameLineFeed#game_reply picks it. replies maps each command to that line.
     def stow_with_replies(instance, item, replies)
       allow(DRC).to receive(:bput) do |command, *patterns|
         sent << command
-        line = replies.fetch(command)
-        match = patterns.flatten.lazy.map { |p| line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself)
-        match ? match.to_a.first : ''
+        game_reply([replies.fetch(command)], patterns)
       end
       instance.send(:stow_loot, item, game_state)
     end
@@ -16787,6 +16785,8 @@ RSpec.describe LootProcess do
   # between the kill and the dissect. Either way the corpse is recorded as done,
   # so it is neither dissected again nor arranged and skinned.
   describe 'dissect replies that say the corpse is finished with' do
+    include GameLineFeed
+
     let(:sent) { [] }
     let(:blademaster) { OpenStruct.new(id: 37_080_371, noun: 'blademaster', name: "elder Adan'f blademaster") }
     let(:moth) { OpenStruct.new(id: 37_586_953, noun: 'moth', name: 'void-black umbral moth') }
@@ -16814,14 +16814,12 @@ RSpec.describe LootProcess do
       lp
     end
 
-    # lich-5 DRC.bput: Strings become /x/i; the first line (in arrival order)
-    # that any pattern matches returns that pattern's matched text.
+    # DRC.bput answers each command from the lines listed for the first
+    # prefix it starts with, picked as GameLineFeed#game_reply picks them.
     def answer(map)
       allow(DRC).to receive(:bput) do |command, *patterns|
         sent << command
-        lines = map.find { |prefix, _| command.start_with?(prefix) }&.last || ['Roundtime: 1 sec.']
-        regexes = patterns.flatten.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
-        lines.lazy.map { |line| regexes.lazy.map { |r| line.match(r) }.find(&:itself) }.find(&:itself).to_a.first || ''
+        game_reply(map.find { |prefix, _| command.start_with?(prefix) }&.last || ['Roundtime: 1 sec.'], patterns)
       end
     end
 
@@ -18078,6 +18076,8 @@ RSpec.describe LootProcess do
   # command on the refused one first. Real lines: Mahe's log 2026-12-10
   # 00:29:37 NZDT (void-black umbral moth 33946259).
   describe 'creature that cannot produce the arrange type' do
+    include GameLineFeed
+
     moth_refusal = 'That creature cannot produce skins.'
     moth_arranged = "You begin to arrange the moth's corpse in a manner that, while making the process of " \
                     'obtaining a part more difficult, guarantees a greater reward.'
@@ -18099,17 +18099,14 @@ RSpec.describe LootProcess do
       double('GameState', skinnable?: true, necro_casting?: false)
     end
 
-    # Answer each command with the lines listed for its exact text, the way
-    # lich-5 DRC.bput does (the first line any pattern matches returns that
-    # pattern's matched text). Stops a runaway loop instead of hanging.
+    # Answer each command with the line listed for its exact text, picked as
+    # GameLineFeed#game_reply picks it. Stops a runaway loop instead of hanging.
     def game_answers(map)
       allow(DRC).to receive(:bput) do |command, *patterns|
         sent << command
         raise "arrange loop did not stop: #{sent.first(4).inspect}..." if sent.size > 8
 
-        regexes = patterns.flatten.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
-        line = map.fetch(command, '')
-        regexes.lazy.map { |regex| line.match(regex) }.find(&:itself).to_a.first || ''
+        game_reply([map.fetch(command, '')], patterns)
       end
     end
 
@@ -18190,6 +18187,8 @@ RSpec.describe LootProcess do
   # dropped it with the skin inside, and every later skin followed it with
   # no message.
   describe 'bundle that cannot be worn' do
+    include GameLineFeed
+
     let(:events) { [] }
 
     def bundle_game_state
@@ -18224,9 +18223,9 @@ RSpec.describe LootProcess do
       allow(DRC).to receive(:bput) do |command, *patterns|
         case command
         when 'tap my bundle'
-          match = patterns.flatten.lazy.map { |p| tap_line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself)
-          events << :tap_timeout unless match
-          match ? match[0] : ''
+          reply = game_reply([tap_line], patterns)
+          events << :tap_timeout if reply.empty?
+          reply
         when /\Askin #/
           $left_hand = 'marble hide'
           'Roundtime'

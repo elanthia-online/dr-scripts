@@ -590,11 +590,12 @@ module Harness
   # Game lines for specs, delivered the way lich-5 hands them on, and DRC.bput
   # answered the way lich-5 picks its reply. Include it in a describe block:
   #
-  #   describe 'the loot process' do
+  #   describe 'the target pattern' do
   #     include GameLineFeed
   #
-  #     it 'sees the corpse line' do
-  #       deliver('<pushBold/><a exist="1" noun="moradu">moradu</a><popBold/> falls dead.')
+  #     it 'sees the pattern form' do
+  #       deliver('Your formation of a targeting pattern around <pushBold/>a ' \
+  #               '<a exist="35473865" noun="moradu">jeol moradu</a><popBold/> has completed.')
   #     end
   #   end
   #
@@ -609,9 +610,10 @@ module Harness
     # @param line [String] the line as the game sends it, XML included
     # @return [void]
     # @example
-    #   Flags.add('put', /^You put your brush in/)
-    #   deliver('You put your <a exist="1" noun="brush">brush</a> in your bag.')
-    #   Flags['put'][0] # => "You put your brush in"
+    #   Flags.add('pattern-formed', /pattern around <pushBold\/>a jeol moradu/)
+    #   deliver('Your formation of a targeting pattern around <pushBold/>a ' \
+    #           '<a exist="35473865" noun="moradu">jeol moradu</a><popBold/> has completed.')
+    #   Flags['pattern-formed'][0] # => "pattern around <pushBold/>a jeol moradu"
     def deliver(line)
       ReplayGame.check_events(ReplayGame.match_line(line))
       DownstreamHook.run(line)
@@ -622,18 +624,24 @@ module Harness
     # first line, in arrival order, that any pattern matches gives that
     # pattern's matched text, even when a pattern listed earlier matches a
     # later line. String patterns match case-insensitively, as lich-5 makes
-    # them /pattern/i; an options Hash among the patterns is ignored.
+    # them /pattern/i. A leading options Hash is dropped, as bput drops it;
+    # a Hash anywhere else is made a pattern, as bput makes it one.
     #
     # @note Lines are matched as given: bput's XML stripping is not modelled,
     #   so pass the text a script reads.
+    # @note bput's resend lines are not modelled: a line bput waits out and
+    #   answers by sending the command again ("You are still stunned", a
+    #   "...wait 3 seconds." line, "Sorry, you may only type ahead" and the
+    #   rest of its resend cases) is matched here like any other line.
     # @param lines [Array<String>] the lines the game sends, in order
     # @param patterns [Array<String, Regexp, Hash, Array>] bput's patterns
     # @return [String] the matched text, or '' when nothing matches
     # @example
-    #   game_reply(['You are still stunned.', 'Roundtime: 2 sec.'], ['Roundtime', /stunned/])
-    #   # => "stunned"
+    #   game_reply(["You put your coffer in your traveler's pack.", 'Roundtime: 2 sec.'], ['Roundtime', /coffer/])
+    #   # => "coffer"
     def game_reply(lines, patterns)
-      regexes = patterns.flatten.reject { |p| p.is_a?(Hash) }.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
+      patterns = patterns.drop(1) if patterns.first.is_a?(Hash)
+      regexes = patterns.flatten.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
       lines.each do |line|
         regexes.each do |regex|
           match = line.match(regex)
@@ -650,9 +658,9 @@ module Harness
     # @return [Array<String>] the commands sent, in order; filled as the
     #   example runs
     # @example
-    #   sent = bput_replying('You rub the orb.')
+    #   sent = bput_replying('...the orb is not yet fully prepared.')
     #   # ... run the code ...
-    #   expect(sent).to eq(['rub my orb'])
+    #   expect(sent).to eq(['rub my Kuniyo orb'])
     def bput_replying(*lines)
       sent = []
       allow(DRC).to receive(:bput) do |command, *patterns|
@@ -830,6 +838,18 @@ module Harness
     # @return [Hash{String => Numeric}] the live name -> priority map
     def DownstreamHook._hook_priorities
       @@downstream_hook_priorities
+    end
+
+    # Removes every hook. reset_data calls it before each example, so a hook
+    # an earlier example registered and never removed does not run on a later
+    # example's lines (GameLineFeed#deliver passes every line through run).
+    #
+    # @return [void]
+    def DownstreamHook._reset
+      @@downstream_hooks.clear
+      @@downstream_hook_persist.clear
+      @@downstream_hook_priorities.clear
+      nil
     end
   end
 
@@ -1211,6 +1231,7 @@ module Harness
     $room_desc = []
 
     Flags._reset
+    DownstreamHook._reset
     DRSpells._reset
     DRStats._reset
     DRInfomon._reset
