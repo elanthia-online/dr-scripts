@@ -40,43 +40,35 @@ hunting_info:
 gear:
 - :adjective: chain
   :name: shirt
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: chain
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: chain
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: chain
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: target
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 #WEAPONS
 - :adjective: cavalry
   :name: sabre
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective: light
   :name: crossbow
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 

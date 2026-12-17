@@ -165,6 +165,7 @@ prep_messages:
 cast_messages:
 - Converging in midair, angular ripples assemble a slender hexagonal rod whorled with faintly shifting fractals
 - You draw upon the essence of the natural cycle, embedding a sliver of its power into your frail body
+- ^You let out a yearning howl, and for a moment, it seems that countless distant voices answer your call
 - You clench your fists
 - ^Your spell .*backfires
 - You strain, but are too mentally fatigued
@@ -1787,6 +1788,15 @@ spell_data:
     recast: 1
     mana_type: lunar
     prep: prepare
+    guild: Moon Mage
+  Aureate Anamnesis:
+    skill: Utility
+    abbrev: AUA
+    mana: 150
+    ritual: true
+    mana_type: lunar
+    prep: prepare
+    recast: 2
     guild: Moon Mage
   Braun's Conjecture:
     skill: Utility

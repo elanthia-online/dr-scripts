@@ -1,19 +1,95 @@
 require_relative 'spec_helper'
 require 'tmpdir'
 require 'fileutils'
+require_relative 'support/hunt_loop_harness'
 
 # HuntingBuddy's initialize depends on the full Lich runtime (parse_args,
 # get_settings, get_data, etc.), so we extract the class via load_lic_class
 # and test methods on bare-allocated instances with injected state.
 #
-# Top-level code (before_dying, the plugin load call, HuntingBuddy.new.main)
-# is not loaded by these specs; keep it to calls into methods tested here.
+# Top-level code (the handle reset, before_dying, HuntingBuddy.new.main)
+# runs only in the "script's entry" examples (run_lic_entry); keep it to
+# calls into methods tested here.
 # Every test is self-contained and reads top-to-bottom without chasing
 # helpers (DAMP principle).
 
 load_lic_class('hunting-buddy.lic', 'HuntingBuddy')
+# The real loot process, for over_box_limit?'s box count. LootProcess's class
+# body reads CTGameLine::LINE_START, so CTGameLine loads first, as in the script.
+load_lic_module('combat-trainer.lic', 'CTGameLine')
+load_lic_class('combat-trainer.lic', 'LootProcess')
 
 RSpec.describe HuntingBuddy do
+  # ===========================================================================
+  # Hunt-loop harness: a fake clock and a pause that gives up
+  # ===========================================================================
+  #
+  # bound_hunt_loop, lich_pause_seconds and stub_lich_nil live in
+  # spec/support/hunt_loop_harness.rb, shared with the hunting-buddy <->
+  # CombatTrainer contract spec; the examples below test them.
+  include HuntLoopHarness
+
+  describe 'the hunt-loop harness (bound_hunt_loop)' do
+    let(:buddy) { HuntingBuddy.allocate }
+
+    it 'moves the fake clock by the seconds paused, 1 for a bare pause' do
+      clock = bound_hunt_loop(buddy)
+
+      buddy.pause
+      buddy.pause(2.5)
+
+      expect(clock.pauses).to eq(2)
+      expect(clock.elapsed).to eq(3.5)
+      expect(Time.now - clock.start).to eq(3.5)
+    end
+
+    it "reads Lich's m, h and d pause suffixes as minutes, hours and days" do
+      clock = bound_hunt_loop(buddy)
+
+      buddy.pause('2m')
+      buddy.pause('1h')
+      buddy.pause('1d')
+
+      expect(clock.elapsed).to eq(120 + 3600 + 86_400)
+    end
+
+    it 'calls on_pause with the clock after each pause has moved it' do
+      seen = []
+      bound_hunt_loop(buddy, on_pause: ->(clock) { seen << clock.elapsed })
+
+      buddy.pause
+      buddy.pause(2)
+
+      expect(seen).to eq([1, 3])
+    end
+
+    it 'fails the example on the pause after max_pauses' do
+      bound_hunt_loop(buddy, max_pauses: 3)
+      3.times { buddy.pause }
+
+      expect { buddy.pause }
+        .to raise_error(RSpec::Expectations::ExpectationNotMetError, /pause was called more than 3 times \(fake clock at \+3s\)/)
+    end
+
+    it 'fails the example on the tick after max_ticks, even when nothing pauses' do
+      clock = bound_hunt_loop(buddy, max_ticks: 3)
+      3.times { buddy.clear }
+
+      expect { buddy.clear }
+        .to raise_error(RSpec::Expectations::ExpectationNotMetError, /ran more than 3 ticks \(0 pauses/)
+      expect(clock.ticks).to eq(4)
+    end
+
+    it "answers nil.running with nil, as Lich's NilClass patch does, only after stub_lich_nil(:running)" do
+      expect { nil.running }.to raise_error(NoMethodError)
+
+      stub_lich_nil(:running)
+
+      expect(nil.running).to be_nil
+      expect(RSpec::Mocks.configuration.allow_message_expectations_on_nil).to be_nil
+    end
+  end
+
   # ===========================================================================
   # Plugin Registry (class-level)
   # ===========================================================================
@@ -503,6 +579,11 @@ RSpec.describe HuntingBuddy do
       expect(buddy.public_methods).not_to include(:fire_hook)
       expect(buddy.public_methods).not_to include(:notify_hook)
     end
+
+    it 'keeps break_requested? and invoke_every_plugin private' do
+      expect(buddy.private_methods).to include(:break_requested?, :invoke_every_plugin)
+      expect(buddy.public_methods).not_to include(:break_requested?, :invoke_every_plugin)
+    end
   end
 
   # ===========================================================================
@@ -665,6 +746,29 @@ RSpec.describe HuntingBuddy do
       end
     end
 
+    context 'when a plugin recurses without end (SystemStackError)' do
+      it 'isolates it in a decision hook and asks the next plugin' do
+        runaway = Class.new { def find_room(*) = raise(SystemStackError, 'stack level too deep') }.new
+        answer = Class.new { def find_room(*) = :mine }.new
+        HuntingBuddy.register_plugin(runaway)
+        HuntingBuddy.register_plugin(answer)
+
+        expect(buddy.send(:fire_hook, :find_room, buddy, [], 1)).to eq(:mine)
+      end
+
+      it 'isolates it in a notification hook and still calls the rest' do
+        seen = []
+        runaway = Class.new { def cleanup(*) = raise(SystemStackError, 'stack level too deep') }.new
+        listener = Object.new
+        listener.define_singleton_method(:cleanup) { |*| seen << :cleanup }
+        HuntingBuddy.register_plugin(runaway)
+        HuntingBuddy.register_plugin(listener)
+
+        expect { buddy.send(:notify_hook, :cleanup, buddy) }.not_to raise_error
+        expect(seen).to eq([:cleanup])
+      end
+    end
+
     context 'when a plugin raises a ScriptError' do
       it 'isolates a NotImplementedError in a decision hook and asks the next plugin' do
         abstract = Class.new { def find_room(*) = raise(NotImplementedError, 'todo') }.new
@@ -736,6 +840,121 @@ RSpec.describe HuntingBuddy do
       it 'method_missing raises NoMethodError as normal' do
         expect { buddy.unknown_plugin_method }.to raise_error(NoMethodError)
       end
+    end
+  end
+
+  # ===========================================================================
+  # break_requested? (break dispatch, hunt_tick)
+  # ===========================================================================
+
+  describe '#break_requested? (break dispatch)' do
+    let(:buddy) { HuntingBuddy.allocate }
+
+    after(:each) do
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      $debug_mode_hunting = false
+    end
+
+    def plugin_returning(value)
+      plugin = Object.new
+      plugin.define_singleton_method(:hunt_tick) { |*, **| value }
+      HuntingBuddy.register_plugin(plugin)
+    end
+
+    it 'is false when no plugin is registered' do
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(false)
+    end
+
+    it 'is false when no plugin returns the symbol :break' do
+      [false, true, :continue, 'break', 0].each { |value| plugin_returning(value) }
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(false)
+    end
+
+    it 'is true when a later plugin returns :break after earlier ones return false and :continue' do
+      plugin_returning(false)
+      plugin_returning(:continue)
+      plugin_returning(:break)
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(true)
+    end
+
+    it 'counts a plugin that raises as not asking to stop, and still asks the rest' do
+      raiser = Object.new
+      raiser.define_singleton_method(:hunt_tick) { |*, **| raise NotImplementedError, 'not yet' }
+      HuntingBuddy.register_plugin(raiser)
+      plugin_returning(:break)
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(true)
+    end
+
+    it 'is false when the only plugin raises' do
+      raiser = Object.new
+      raiser.define_singleton_method(:hunt_tick) { |*, **| raise NotImplementedError, 'not yet' }
+      HuntingBuddy.register_plugin(raiser)
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(false)
+    end
+
+    it 'forwards positional and keyword arguments to each plugin' do
+      seen = []
+      2.times do
+        plugin = Object.new
+        plugin.define_singleton_method(:hunt_tick) { |who, counter:| seen << [who, counter] && nil }
+        HuntingBuddy.register_plugin(plugin)
+      end
+
+      buddy.send(:break_requested?, :hunt_tick, buddy, counter: 7)
+
+      expect(seen).to eq([[buddy, 7], [buddy, 7]])
+    end
+
+    it 'echoes the plugin class, hook and message for a raising plugin under $debug_mode_hunting' do
+      $debug_mode_hunting = true
+      raiser_class = Class.new { def hunt_tick(*, **) = raise(ArgumentError, 'bad tick') }
+      stub_const('RaisingTickPlugin', raiser_class)
+      HuntingBuddy.register_plugin(RaisingTickPlugin.new)
+      allow(buddy).to receive(:echo)
+
+      buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)
+
+      expect(buddy).to have_received(:echo).with('Plugin RaisingTickPlugin error in hunt_tick: bad tick').once
+    end
+
+    it 'echoes nothing for a raising plugin without $debug_mode_hunting' do
+      raiser = Object.new
+      raiser.define_singleton_method(:hunt_tick) { |*, **| raise ArgumentError, 'bad tick' }
+      HuntingBuddy.register_plugin(raiser)
+      allow(buddy).to receive(:echo)
+
+      buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)
+
+      expect(buddy).not_to have_received(:echo)
+    end
+
+    it 'counts a plugin that recurses without end (SystemStackError) as not asking to stop, and still asks the rest' do
+      runaway = Object.new
+      runaway.define_singleton_method(:hunt_tick) { |*, **| raise SystemStackError, 'stack level too deep' }
+      HuntingBuddy.register_plugin(runaway)
+      plugin_returning(:break)
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(true)
+    end
+
+    it 'has notify_hook return nil, not the plugin results' do
+      plugin_returning(:break)
+
+      expect(buddy.send(:notify_hook, :hunt_tick, buddy, counter: 0)).to be_nil
+    end
+
+    it 'skips plugins that do not implement the hook, logging nothing even with $debug_mode_hunting' do
+      $debug_mode_hunting = true
+      HuntingBuddy.register_plugin(Object.new)
+      allow(buddy).to receive(:echo)
+
+      expect(buddy.send(:break_requested?, :hunt_tick, buddy, counter: 0)).to be(false)
+      buddy.send(:notify_hook, :before_hunt, buddy, hunting_room: 1)
+      expect(buddy).not_to have_received(:echo)
     end
   end
 
@@ -1080,6 +1299,85 @@ RSpec.describe HuntingBuddy do
       end
     end
 
+    # "You hear ..." lines that say nothing about anyone being here. Each was
+    # seen in a hunting room; the sanowret one (a crystal exhaling on its own)
+    # is the one logs show turning down empty rooms. The sanowret line is in the
+    # shape lich-5 hands to Flags: the crystal's object link removed.
+    {
+      'a sanowret crystal exhaling' =>
+        'You hear in your mind a quiet recollection of wisdom.  Though you think that you could get more knowledge ' \
+        'if you were to GAZE into the crystal, you come away from the experience with a further understanding of ' \
+        'Arcana as the scintillating lights fade again.',
+      'a creature padding in'       => 'You hear a low growl as a grizzled red leucro pads heavily into the area.',
+      'a ringing in the ears'       => 'You hear a brief ringing in your ears.'
+    }.each do |source, line|
+      it "takes an empty room on the game line from #{source}: #{line[0, 60]}" do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be true
+      end
+    end
+
+    # The sanowret line as the game sends it, crystal link included. lich-5
+    # strips object links before Flags see a line (DRParser.match_line, #1702);
+    # older lich-5 hands Flags the link. Both shapes must take the room.
+    raw_sanowret = 'You hear in your mind a quiet recollection of wisdom.  Though you think that you could get more ' \
+                   'knowledge if you were to GAZE into the <a exist="39237803" noun="crystal">crystal</a>, you come ' \
+                   'away from the experience with a further understanding of Arcana as the scintillating lights fade again.'
+    {
+      'with its link stripped as lich-5 does' => raw_sanowret.gsub(%r{</?a\b[^>]*>}, ''),
+      'with its link left in'                 => raw_sanowret
+    }.each do |shape, line|
+      it "takes an empty room on the raw sanowret line #{shape}" do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be true
+      end
+    end
+
+    # Every other "You hear ..." line may be the only sign of someone hidden,
+    # so it still turns the room down. The last three were seen in hunting
+    # rooms; the first is a control.
+    [
+      'You hear footsteps nearby.',
+      'You hear someone chanting.',
+      'You hear the rustling of leaves nearby.',
+      'You hear the wind rustling the leaves, or was that something else?'
+    ].each do |line|
+      it "still leaves the room on the uncatalogued line: #{line}" do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be false
+      end
+    end
+
+    # Composed near misses: each shares an opening with a skipped line but ends
+    # differently, so the skip list can't widen to the opening alone without a
+    # red spec.
+    [
+      'You hear a low growl nearby.',
+      'You hear a low growl as something pads softly past you.',
+      'You hear a brief rustle of cloth nearby.',
+      'You hear in your mind a faint whisper.'
+    ].each do |line|
+      it "still leaves the room on a near miss of a skipped line: #{line}" do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be false
+      end
+    end
+
+    it 'still leaves the room when a hidden-presence sentence shares the line with a creature padding in' do
+      heard = 'You hear footsteps nearby.  A grizzled red leucro pads heavily into the area.'
+
+      expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: heard)).to be false
+    end
+
+    # Composed line: someone heard but unseen, whose words only describe a creature padding in.
+    it 'still leaves the room when the creature padding in is inside quoted words after "You hear"' do
+      heard = 'You hear Brachius whisper, "A grizzled red leucro pads heavily into the area."'
+
+      expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: heard)).to be false
+    end
+
+    it 'still leaves the room when someone speaks a line it would ignore' do
+      heard = 'Bob says, "You hear a brief ringing in your ears."'
+
+      expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: heard)).to be false
+    end
+
     it 'does not take a SEARCH result quoted in an ESP thought as someone hiding' do
       reget = ['You search around for a moment.', '[General][Mallory] "You notice Byd, who is quite obviously attempting to remain hidden."']
       expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', reget_lines: reget)).to be true
@@ -1088,6 +1386,96 @@ RSpec.describe HuntingBuddy do
     it 'still finds someone hiding when a later ESP thought mentions searching around' do
       reget = ['You search around for a moment.', 'You notice the vague silhouette of Mallory.', '[General][Bob] "You search around for ages."']
       expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', reget_lines: reget)).to be false
+    end
+  end
+
+  # ===========================================================================
+  # Room check: its Flags matchers live only as long as the room search
+  # ===========================================================================
+  #
+  # Lich matches every registered Flags matcher against every game line. The
+  # room check's matchers (one per buddy plus the six "someone is here"
+  # patterns) are only read while the search runs, so they must be gone once
+  # it ends, however it ends.
+
+  describe '#search_rooms_for_hunting? room-check flags' do
+    let(:buddy) { HuntingBuddy.allocate }
+
+    # Runs the room search for buddy Bob in an empty room. find_empty_room
+    # is the given block, called with the room predicate; the say for the
+    # listen runs `on_say`.
+    def search_for_room(on_say: nil, &find_empty_room)
+      buddy.instance_variable_set(:@settings, OpenStruct.new(empty_hunting_room_messages: ['Is anyone hunting here?'],
+                                                             hunting_room_min_mana: 0, hunting_room_strict_mana: false,
+                                                             hunting_room_max_searches: 30))
+      buddy.instance_variable_set(:@hunting_buddies_max, 2)
+      UserVars.friends = ['Bob']
+      UserVars.hunting_nemesis = []
+      DRRoom.pcs = []
+      DRRoom.group_members = []
+      allow(DRC).to receive(:bput).with('search', any_args).and_return('Roundtime: 3 sec.')
+      allow(buddy).to receive(:reget).and_return([])
+      allow(buddy).to receive(:waitrt?)
+      allow(buddy).to receive(:pause)
+      allow(buddy).to receive(:fput) { |command| on_say&.call if command.start_with?('say ') }
+      allow(DRCT).to receive(:find_empty_room) { |_rooms, _idle, predicate, *_rest| find_empty_room.call(predicate) }
+
+      buddy.search_rooms_for_hunting?([1], 851, false, false)
+    end
+
+    # Every room-check flag still known to Flags, by value or by matcher.
+    def room_check_flags
+      (Flags.flags.keys + Flags.matchers.keys).uniq.select { |key| key.start_with?('hunting-buddy-room-check') }
+    end
+
+    it 'registers the room-check matchers while it judges a room and deletes them once it takes it' do
+      registered = nil
+
+      found = search_for_room(on_say: -> { registered = Flags.matchers.keys.sort }) { |predicate| predicate.call(1) }
+
+      expect(registered).to eq(%w[hunting-buddy-room-check hunting-buddy-room-check-Bob])
+      expect(found).to be true
+      expect(room_check_flags).to eq([])
+    end
+
+    it 'deletes the room-check flags once it leaves a room someone speaks up in' do
+      found = search_for_room(on_say: -> { Flags['hunting-buddy-room-check'] = true }) { |predicate| predicate.call(1) }
+
+      expect(found).to be false
+      expect(room_check_flags).to eq([])
+    end
+
+    it 'deletes the room-check flags when a stop ends the search mid-listen' do
+      found = search_for_room(on_say: -> { buddy.stop_hunting }) { |predicate| predicate.call(1) }
+
+      expect(found).to be false
+      expect(room_check_flags).to eq([])
+    end
+
+    it 'deletes the room-check flags when the search raises (hunting-buddy killed mid-search)' do
+      expect do
+        search_for_room do |predicate|
+          predicate.call(1)
+          raise(Interrupt, 'killed searching')
+        end
+      end.to raise_error(Interrupt)
+
+      expect(room_check_flags).to eq([])
+    end
+
+    it 'deletes the flag of a buddy dropped from the friends list during the search' do
+      search_for_room(on_say: -> { UserVars.friends = [] }) { |predicate| predicate.call(1) }
+
+      expect(room_check_flags).to eq([])
+    end
+
+    it "keeps hunting-buddy's other flags, which the hunt still reads" do
+      Flags.add('hunting-buddy-familiar-drag', /^Your .+ grabs ahold of you/)
+      Flags.add('hunting-buddy-stop-to-burgle', /^A tingling on the back of your neck/)
+
+      search_for_room { |predicate| predicate.call(1) }
+
+      expect(Flags.matchers.keys).to contain_exactly('hunting-buddy-familiar-drag', 'hunting-buddy-stop-to-burgle')
     end
   end
 
@@ -1112,6 +1500,29 @@ RSpec.describe HuntingBuddy do
       allow(Script).to receive(:running?).and_return(true)
     end
 
+    after { HuntingBuddy.instance_variable_set(:@registered_plugins, []) }
+
+    # A DRCT walk (walk_to by default) that is killed: it runs on_death the way
+    # Lich does after a kill mid-walk (hunting-buddy's thread is gone, the walk
+    # never returned) and raises.
+    def killed_mid_walk(method = :walk_to)
+      allow(DRCT).to receive(method) do
+        HuntingBuddy.on_death(buddy)
+        raise(Interrupt, 'killed walking')
+      end
+    end
+
+    # A plugin whose hook walks with DRCT.walk_to, as a room-selecting plugin's
+    # find_room, before_hunt and hunt_tick can.
+    def walking_plugin(hook)
+      plugin = Object.new
+      plugin.define_singleton_method(hook) do |*, **|
+        DRCT.walk_to(200)
+        nil
+      end
+      HuntingBuddy.register_plugin(plugin)
+    end
+
     it 'stops the during scripts of a hunt that is still running' do
       buddy.execute_nonblocking_actions(['tendme', 'performance fast'])
 
@@ -1127,7 +1538,7 @@ RSpec.describe HuntingBuddy do
 
       HuntingBuddy.on_death(buddy)
 
-      expect(stopped).to eq(['combat-trainer'])
+      expect(stopped).to eq([])
     end
 
     it 'stops a during script that hunting-buddy was killed while starting' do
@@ -1141,13 +1552,351 @@ RSpec.describe HuntingBuddy do
       expect(stopped).to include('tendme')
     end
 
-    it 'stops combat-trainer and cleans up when hunting-buddy died while starting up' do
+    # on_death stops only a combat-trainer that
+    # a hunt of this run started. It used to stop any combat-trainer that was
+    # running, including one started by hand before hunting-buddy, or while
+    # it walked between hunts.
+    it 'leaves a running combat-trainer alone and cleans up when hunting-buddy died while starting up' do
       Flags.add('hunting-buddy-room-check', /x/)
 
       expect { HuntingBuddy.on_death(nil) }.not_to raise_error
 
-      expect(stopped).to eq(['combat-trainer'])
+      expect(stopped).to eq([])
       expect(Flags.flags.keys).not_to include('hunting-buddy-room-check')
+    end
+
+    it 'leaves a running combat-trainer alone when no hunt of this run started one' do
+      HuntingBuddy.on_death(buddy)
+
+      expect(stopped).not_to include('combat-trainer')
+    end
+
+    it "does not stop combat-trainer when this run's copy has already exited" do
+      buddy.instance_variable_set(:@combat_trainer_started, true)
+      allow(Script).to receive(:running?).with('combat-trainer').and_return(false)
+
+      HuntingBuddy.on_death(buddy)
+
+      expect(stopped).not_to include('combat-trainer')
+    end
+
+    # The script clears $HUNTING_BUDDY when it ends and before the next run
+    # starts, so on_death no longer sees an earlier run's instance;
+    # if the same instance reaches it again anyway, its mark must not stop a
+    # combat-trainer started since (by hand, here).
+    it "stops this run's combat-trainer once, not again when the same instance reaches on_death later" do
+      buddy.instance_variable_set(:@combat_trainer_started, true)
+      HuntingBuddy.on_death(buddy) # this run's own death
+      expect(stopped).to eq(['combat-trainer'])
+      stopped.clear
+
+      HuntingBuddy.on_death(buddy) # the same instance, again
+
+      expect(stopped).not_to include('combat-trainer')
+    end
+
+    context 'with a hunt of this run' do
+      let(:combat_trainer) do
+        Class.new do
+          attr_reader :stopped
+
+          def running = !@stopped
+          def stop = (@stopped = true)
+        end.new
+      end
+
+      before do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: false))
+        buddy.instance_variable_set(:@stop_on_familiar_drag, false)
+        allow(Room).to receive(:current).and_return(OpenStruct.new(id: 100))
+        allow(DRC).to receive(:verify_script).and_return(true)
+        allow(DRC).to receive(:retreat)
+        allow(DRStats).to receive(:health).and_return(100)
+        allow(buddy).to receive_messages(fput: nil, encumbered?: false, clear: nil, pause: nil)
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = combat_trainer }
+      end
+
+      after { $COMBAT_TRAINER = nil }
+
+      it 'stops the combat-trainer the hunt started when hunting-buddy is killed partway through the hunt' do
+        allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+        killed_mid_hunt = Object.new
+        killed_mid_hunt.define_singleton_method(:hunt_tick) { |_buddy, counter:| raise(Interrupt, 'killed') if counter == 3 }
+        HuntingBuddy.register_plugin(killed_mid_hunt)
+        expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }.to raise_error(Interrupt)
+
+        HuntingBuddy.on_death(buddy)
+
+        # The kill landed inside a hunt_tick hook, which can walk (#walking),
+        # so a running go2 is stopped too.
+        expect(stopped).to eq(%w[combat-trainer go2])
+      ensure
+        HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      end
+
+      it 'stops the combat-trainer and go2 when hunting-buddy is killed while a hunt_tick plugin walks to another hunting room' do
+        allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+        walking_plugin(:hunt_tick)
+        killed_mid_walk
+
+        expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(%w[combat-trainer go2])
+      end
+
+      it 'stops go2 when hunting-buddy is killed while a before_hunt plugin walks to another hunting room' do
+        walking_plugin(:before_hunt)
+        killed_mid_walk
+
+        expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops the combat-trainer and go2 when hunting-buddy is killed walking back to the hunting room after a familiar drag' do
+        allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+        allow(buddy).to receive_messages(pause_script: nil, unpause_script: nil)
+        drags = Object.new
+        drags.define_singleton_method(:hunt_tick) do |_buddy, counter:|
+          Flags['hunting-buddy-familiar-drag'] = true if counter == 1
+          nil
+        end
+        HuntingBuddy.register_plugin(drags)
+        killed_mid_walk
+
+        expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }.to raise_error(Interrupt)
+
+        expect(DRCT).to have_received(:walk_to).with(100)
+        expect(stopped).to eq(%w[combat-trainer go2])
+      end
+
+      it 'stops the combat-trainer when hunting-buddy is killed inside start_script, once the script exists' do
+        allow(Script).to receive(:running?).with('combat-trainer').and_return(false)
+        allow(buddy).to receive(:start_script) do
+          allow(Script).to receive(:running?).with('combat-trainer').and_return(true)
+          raise(Interrupt, 'killed starting combat-trainer')
+        end
+        expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }.to raise_error(Interrupt)
+
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq(['combat-trainer'])
+      end
+
+      it "stops the hunt's combat-trainer that was still running 10 s after the end-of-hunt kill" do
+        allow(combat_trainer).to receive(:running).and_return(true) # ignores stop
+        allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+        allow(buddy).to receive(:stop_script) # and Lich's kill does not end it
+        ends_on_first_tick = Object.new
+        ends_on_first_tick.define_singleton_method(:hunt_tick) { |*, **| :break }
+        HuntingBuddy.register_plugin(ends_on_first_tick)
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq(['combat-trainer'])
+      ensure
+        HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      end
+
+      it "leaves alone a combat-trainer started by hand after the hunt's own had exited" do
+        started_by_hand = false
+        allow(Script).to receive(:running?).with('combat-trainer') { started_by_hand || $COMBAT_TRAINER&.running || false }
+        ends_on_first_tick = Object.new
+        ends_on_first_tick.define_singleton_method(:hunt_tick) { |*, **| :break }
+        HuntingBuddy.register_plugin(ends_on_first_tick)
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+        started_by_hand = true
+
+        HuntingBuddy.on_death(buddy)
+
+        expect(combat_trainer.stopped).to be(true)
+        expect(stopped).not_to include('combat-trainer')
+      ensure
+        HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      end
+    end
+
+    # DRCT.walk_to starts go2 with start_script, unparented, so Lich
+    # leaves it running when hunting-buddy dies; a go2 still walking could
+    # take the character into the hunting zone with no combat-trainer.
+    # hunting-buddy marks its own walks (#walking) and on_death stops go2
+    # while one is marked. The walk stub below runs on_death the way Lich
+    # does after a kill mid-walk: hunting-buddy's thread is gone, the walk
+    # never returned.
+    describe 'a walk hunting-buddy was making' do
+      it 'stops go2 when hunting-buddy is killed inside #walking' do
+        killed_mid_walk
+
+        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      # Lich kills the thread without joining it, so its ensure blocks may run
+      # before on_death; a mark cleared in an ensure would be gone by then.
+      it 'stops go2 when the killed walk has unwound before on_death runs' do
+        allow(DRCT).to receive(:walk_to).and_raise(Interrupt, 'killed walking')
+
+        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'does not stop go2 when none is running, and clears the mark' do
+        allow(Script).to receive(:running?).with('go2').and_return(false)
+        killed_mid_walk
+
+        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
+
+        expect(stopped).to eq([])
+        expect(buddy.instance_variable_get(:@walking)).to be(false)
+      end
+
+      it 'stops go2 once, not again when the same instance reaches on_death later' do
+        killed_mid_walk
+        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
+        expect(stopped).to eq(['go2'])
+        stopped.clear
+
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq([])
+      end
+
+      it 'keeps the mark of an outer walk when a walk inside it returns' do
+        killed_mid_walk
+
+        expect { buddy.walking { buddy.walking { :inner }; DRCT.walk_to(1234) } }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops go2 when hunting-buddy is killed walking back to the safe room at the end of main' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [],
+                                                               skinning: { 'skin' => false }))
+        buddy.instance_variable_set(:@hunting_info, [])
+        killed_mid_walk
+
+        expect { buddy.main }.to raise_error(Interrupt)
+
+        expect(DRCT).to have_received(:walk_to).with(851)
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops go2 when hunting-buddy is killed walking to the prehunt buffing room' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(waggle_sets: { 'prehunt_buffs' => {} }))
+        buddy.instance_variable_set(:@prehunt_buff_waggle, 'prehunt_buffs')
+        buddy.instance_variable_set(:@prehunt_buffing_room, 1234)
+        killed_mid_walk
+
+        expect { buddy.check_prehunt_buffs }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops go2 when hunting-buddy is killed walking to the tannery for a bundling rope' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(skinning: { 'skin' => true }))
+        buddy.instance_variable_set(:@town_data, { 'tannery' => { 'id' => 77, 'name' => 'tanner' } })
+        allow(DRCI).to receive_messages(wearing?: false, exists?: false)
+        killed_mid_walk(:ask_for_item?)
+
+        expect { buddy.check_bundling_rope }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops go2 when hunting-buddy is killed while a find_room plugin walks into the hunting zone' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_buddies: [], hunting_nemesis: []))
+        walking_plugin(:find_room)
+        killed_mid_walk
+
+        expect { buddy.find_hunting_room?(['moradu_best'], 851) }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'leaves go2 alone once a plugin hook that walked has returned' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_buddies: [], hunting_nemesis: []))
+        plugin = Object.new
+        plugin.define_singleton_method(:find_room) { |*| DRCT.walk_to(200) && true }
+        HuntingBuddy.register_plugin(plugin)
+        allow(DRCT).to receive(:walk_to).and_return(true)
+
+        expect(buddy.find_hunting_room?(['moradu_best'], 851)).to be(true)
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq([])
+      end
+
+      it 'stops go2 when hunting-buddy is killed walking to the escort base' do
+        killed_mid_walk
+
+        expect { buddy.enter_escort_zone({ 'base' => 9, 'area' => 'ship_area', 'enter' => 'board' }) }
+          .to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'stops go2 when hunting-buddy is killed searching the hunting zone for a room' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_room_min_mana: 0, hunting_room_strict_mana: false,
+                                                               hunting_room_max_searches: 3))
+        allow(DRCT).to receive(:find_empty_room) do
+          HuntingBuddy.on_death(buddy)
+          raise(Interrupt, 'killed searching')
+        end
+
+        expect { buddy.search_rooms_for_hunting?([1, 2], 3, false, false) }.to raise_error(Interrupt)
+
+        expect(stopped).to eq(['go2'])
+      end
+
+      it 'leaves go2 alone once the walk has returned (a go2 started by hand or by another script)' do
+        allow(DRCT).to receive(:walk_to).and_return(true)
+        buddy.walking { DRCT.walk_to(1234) }
+
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq([])
+      end
+
+      it 'leaves go2 alone after the room search has returned' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_room_min_mana: 0, hunting_room_strict_mana: false,
+                                                               hunting_room_max_searches: 3))
+        allow(DRCT).to receive(:find_empty_room).and_return(true)
+
+        expect(buddy.search_rooms_for_hunting?([1, 2], 3, false, false)).to be(true)
+        HuntingBuddy.on_death(buddy)
+
+        expect(stopped).to eq([])
+      end
+
+      it 'returns what the walk returns' do
+        expect(buddy.walking { :arrived }).to eq(:arrived)
+      end
+    end
+
+    # killed during a blocking script.
+    # The blocking script is hunting-buddy's child (Script.start_child), and
+    # Lich stops a dying script's children itself before before_dying runs
+    # (lich-5 v5.25.1 script.rb __stop_children, covered by lich-5's
+    # script_lifecycle_spec), so on_death has nothing more to stop for it:
+    # it stops neither the blocking script by name nor a go2.
+    it 'is killed during a blocking script it started as its child, and stops nothing else for it' do
+      child = double('Script')
+      allow(buddy).to receive(:pause)
+      allow(DRC).to receive(:verify_script).and_return(true)
+      allow(Script).to receive(:start_child).with('bescort', 'ship_area exit').and_return(child)
+      allow(child).to receive(:running?) do
+        HuntingBuddy.on_death(buddy) # Lich has stopped the child; before_dying runs
+        raise(Interrupt, 'killed waiting on bescort')
+      end
+
+      expect { buddy.run_blocking_script('bescort', %w[ship_area exit]) }.to raise_error(Interrupt)
+
+      expect(Script).to have_received(:start_child).with('bescort', 'ship_area exit')
+      expect(stopped).to eq([])
     end
 
     it 'gives plugins their cleanup hook' do
@@ -1161,6 +1910,282 @@ RSpec.describe HuntingBuddy do
       expect(seen).to eq([buddy])
     ensure
       HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+  end
+
+  # ===========================================================================
+  # The script's entry: $HUNTING_BUDDY
+  # ===========================================================================
+  #
+  # a fleet manager, a messaging bus and
+  # coordinator stop a hunt with $HUNTING_BUDDY.stop_hunting while
+  # hunting-buddy is running. The script used to set $HUNTING_BUDDY only once
+  # HuntingBuddy.new had returned and never cleared it, so a stop sent while
+  # a run was starting up (its plugins loading, its settings read) landed on
+  # the previous run's instance and was lost, and a run that died starting up
+  # handed that old instance to on_death. #initialize now publishes itself
+  # first and then loads the plugins, so from then on a stop reaches this run.
+  # These examples run the real entry code and the real #initialize; the
+  # plugin glob is stubbed, and #main too except in the one example that runs
+  # it after a stop.
+  describe "the script's entry: $HUNTING_BUDDY" do
+    let(:previous_run) { HuntingBuddy.allocate }
+    let(:dying_blocks) { [] }
+    let(:built) { [] }
+    let(:on_death_got) { [] }
+
+    # A stop as a fleet manager sends one:
+    # only while hunting-buddy is running and the handle is set.
+    def manager_stop
+      $HUNTING_BUDDY.stop_hunting if Script.running?('hunting-buddy') && $HUNTING_BUDDY
+    end
+
+    # Calls the block each time #initialize reads settings (twice here: the
+    # character's, then the setup file's hunting_info), as a stop arriving
+    # while it reads them would.
+    def on_each_settings_read(&block)
+      allow_any_instance_of(HuntingBuddy).to receive(:get_settings).and_wrap_original do |original, *args|
+        block.call
+        original.call(*args)
+      end
+    end
+
+    # Runs the before_dying blocks the entry registered, as Lich does when the
+    # script ends.
+    def run_before_dying
+      dying_blocks.each(&:call)
+    end
+
+    before do
+      # Stubbed on main (where run_lic_entry evaluates the entry), not on
+      # Script.at_exit: another spec replaces the top-level before_dying.
+      allow(TOPLEVEL_BINDING.receiver).to(receive(:before_dying)) { |&block| dying_blocks << block }
+      allow(Script).to receive(:running?) { |name| name == 'hunting-buddy' }
+      allow(HuntingBuddy).to receive(:load_plugins)
+      allow(HuntingBuddy).to receive(:on_death).and_wrap_original do |original, buddy|
+        on_death_got << buddy
+        original.call(buddy)
+      end
+      allow(HuntingBuddy).to receive(:fput)
+      allow(DRCA).to receive(:release_cyclics)
+      allow(HuntingBuddy).to receive(:new).and_wrap_original do |original|
+        original.call.tap do |buddy|
+          built << buddy
+          allow(buddy).to receive(:main)
+        end
+      end
+      $parse_args_model = true
+      $script_vars = ['']
+      $test_settings = OpenStruct.new(hometown: 'Crossing', hunting_info: [], cyclic_no_release: [])
+      $test_data = { town: { 'Crossing' => {} }, hunting: OpenStruct.new(escort_zones: {}, hunting_zones: {}) }
+      $HUNTING_BUDDY = previous_run # left set by the run before
+    end
+
+    after do
+      $HUNTING_BUDDY = nil
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    it 'leaves this run in $HUNTING_BUDDY while it hunts and clears it when the script ends' do
+      seen_by_main = nil
+      allow(HuntingBuddy).to receive(:new).and_wrap_original do |original|
+        original.call.tap do |buddy|
+          built << buddy
+          allow(buddy).to receive(:main) { seen_by_main = $HUNTING_BUDDY }
+        end
+      end
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(built.size).to eq(1)
+      expect(seen_by_main).to equal(built.first)
+      run_before_dying
+      expect(on_death_got).to eq([built.first])
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'gives a stop sent while the plugins load to this run, not the previous run' do
+      handles = []
+      allow(HuntingBuddy).to receive(:load_plugins) do
+        handles << $HUNTING_BUDDY
+        manager_stop
+      end
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(handles.size).to eq(1)
+      expect(handles.first).to equal(built.first)
+      expect(previous_run.instance_variable_get(:@stop_hunting)).to be_nil
+      expect(built.first.instance_variable_get(:@stop_hunting)).to be(true)
+    end
+
+    it 'gives a stop sent while #initialize reads settings to this run, not to the previous run' do
+      handles = []
+      sent = false
+      on_each_settings_read do
+        handles << $HUNTING_BUDDY
+        next if sent
+
+        sent = true
+        manager_stop
+      end
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(handles.size).to eq(2)
+      expect(handles).to all(equal(built.first))
+      expect(previous_run.instance_variable_get(:@stop_hunting)).to be_nil
+      expect(built.first.instance_variable_get(:@stop_hunting)).to be(true)
+    end
+
+    it 'runs the real #main after a stop sent while #initialize reads settings: no rope check or restock, the stop line, the first hunt\'s after scripts, then the safe room' do
+      events = []
+      $test_settings = OpenStruct.new(hometown: 'Crossing', cyclic_no_release: [], sell_loot_skip_bank: false, safe_room: 851,
+                                      hunting_info: [{ :zone => 'rats', 'during' => ['tendme'], 'after' => ['wrapup x'] }])
+      allow(HuntingBuddy).to receive(:new).and_wrap_original do |original|
+        original.call.tap do |buddy|
+          built << buddy
+          allow(buddy).to receive(:check_bundling_rope) { events << [:bundling_rope] }
+          allow(buddy).to receive(:find_hunting_room?) { events << [:find_room] && true }
+          allow(buddy).to receive(:hunt) { events << [:hunt] }
+          allow(buddy).to receive(:run_blocking_script) { |name, args = []| events << [:run, name, args] }
+        end
+      end
+      allow(DRC).to receive(:message) { |message| events << [:message, message] }
+      allow(DRCT).to receive(:walk_to) { |room| events << [:walk_to, room] }
+      allow(EquipmentManager).to receive(:new).and_return(double(wear_equipment_set?: true))
+      sent = false
+      on_each_settings_read do
+        next if sent
+
+        sent = true
+        manager_stop
+      end
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(events).to eq([
+                             [:message, '***STATUS*** Stopping all hunting because manual intervention'],
+                             [:message, '***STATUS*** STOP tendme'],
+                             [:message, '***STATUS*** EXECUTE wrapup x'],
+                             [:run, 'wrapup', ['x']],
+                             [:message, '***STATUS*** Returning to safe room: 851'],
+                             [:walk_to, 851]
+                           ])
+    end
+
+    # The plugins load inside #initialize now, so only the line order there
+    # keeps them ahead of the settings reads and of after_initialize: a plugin
+    # loaded after the hook would miss it for the whole run (a relocating plugin
+    # sets its bus up there). The real load_plugins reads a plugin file from a
+    # tmpdir, as it would from scripts/custom.
+    it 'loads the plugins before it reads settings, so a plugin file gets after_initialize with this run' do
+      dir = Dir.mktmpdir('hunting-buddy-plugins')
+      File.write(File.join(dir, 'hunting-buddy-plugin-x.rb'), <<~PLUGIN)
+        plugin = Object.new
+        plugin.define_singleton_method(:after_initialize) { |buddy| $hb_entry_events << [:after_initialize, buddy] }
+        HuntingBuddy.register_plugin(plugin)
+        $hb_entry_events << [:plugin_loaded]
+      PLUGIN
+      $hb_entry_events = []
+      allow(HuntingBuddy).to(receive(:load_plugins).and_wrap_original { |original, *| original.call(dir) })
+      on_each_settings_read { $hb_entry_events << [:settings_read] }
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(built.size).to eq(1)
+      expect($hb_entry_events).to eq([[:plugin_loaded], [:settings_read], [:settings_read], [:after_initialize, built.first]])
+    ensure
+      FileUtils.remove_entry(dir) if dir
+      $hb_entry_events = nil
+    end
+
+    it "gives a stop sent from a plugin's after_initialize hook to this run" do
+      plugin = Object.new
+      plugin.define_singleton_method(:after_initialize) { |_buddy| $HUNTING_BUDDY.stop_hunting }
+      HuntingBuddy.register_plugin(plugin)
+
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+
+      expect(previous_run.instance_variable_get(:@stop_hunting)).to be_nil
+      expect(built.first.instance_variable_get(:@stop_hunting)).to be(true)
+    end
+
+    it 'hands on_death nil, not the previous run, when the script dies before #initialize starts' do
+      previous_run.instance_variable_set(:@combat_trainer_started, true) # a mark the old run left
+      allow(HuntingBuddy).to receive(:new).and_raise(Interrupt, 'killed before #initialize')
+
+      expect { run_lic_entry('hunting-buddy.lic', 'HuntingBuddy') }.to raise_error(Interrupt)
+      run_before_dying
+
+      expect(on_death_got).to eq([nil])
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'hands on_death this run, not the previous run, when the script dies while its plugins load' do
+      previous_run.instance_variable_set(:@combat_trainer_started, true) # a mark the old run left
+      allow(HuntingBuddy).to receive(:load_plugins).and_raise(Interrupt, 'killed while loading plugins')
+
+      expect { run_lic_entry('hunting-buddy.lic', 'HuntingBuddy') }.to raise_error(Interrupt)
+      run_before_dying
+
+      expect(on_death_got.size).to eq(1)
+      expect(on_death_got.first).to be_a(HuntingBuddy)
+      expect(on_death_got.first).not_to equal(previous_run)
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'keeps this run in $HUNTING_BUDDY while on_death runs, so a stop sent during the cleanup still finds it' do
+      handle_during_on_death = []
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+      allow(HuntingBuddy).to receive(:on_death) { handle_during_on_death << $HUNTING_BUDDY }
+
+      run_before_dying
+
+      expect(handle_during_on_death.size).to eq(1)
+      expect(handle_during_on_death.first).to equal(built.first)
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'leaves the handle alone when another run (started with ;force) published itself while this one was dying' do
+      other_run = HuntingBuddy.allocate
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+      allow(HuntingBuddy).to receive(:on_death) { $HUNTING_BUDDY = other_run }
+
+      run_before_dying
+
+      expect($HUNTING_BUDDY).to equal(other_run)
+    end
+
+    it 'hands on_death this run, partly built, when the script dies inside #initialize, and clears the handle' do
+      on_each_settings_read { raise Interrupt, 'killed while reading settings' }
+
+      expect { run_lic_entry('hunting-buddy.lic', 'HuntingBuddy') }.to raise_error(Interrupt)
+      run_before_dying
+
+      expect(on_death_got.size).to eq(1)
+      expect(on_death_got.first).to be_a(HuntingBuddy)
+      expect(on_death_got.first).not_to equal(previous_run)
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'clears the handle even when on_death raises' do
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+      allow(HuntingBuddy).to receive(:on_death).and_raise(RuntimeError, 'cleanup failed')
+
+      expect { run_before_dying }.to raise_error(RuntimeError, 'cleanup failed')
+      expect($HUNTING_BUDDY).to be_nil
+    end
+
+    it 'leaves a stop sent after the script has ended with no instance to land on' do
+      run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+      run_before_dying
+      allow(Script).to receive(:running?).and_return(false)
+
+      manager_stop
+
+      expect($HUNTING_BUDDY).to be_nil
+      expect(built.first.instance_variable_get(:@stop_hunting)).to be_nil
     end
   end
 
@@ -1188,10 +2213,12 @@ RSpec.describe HuntingBuddy do
       allow(DRC).to receive(:verify_script).and_return(true)
       allow(DRC).to receive(:retreat)
       allow(DRStats).to receive(:health).and_return(100)
+      # A live combat-trainer: its script runs exactly while the handle reports
+      # running, as at the normal end of start_combat.
       allow(Script).to receive(:running?).and_return(false)
+      allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
       allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = combat_trainer }
-      allow(buddy).to receive(:pause)
-      allow(buddy).to receive(:clear)
+      bound_hunt_loop(buddy)
       allow(buddy).to receive(:fput)
       allow(buddy).to receive(:encumbered?).and_return(false)
     end
@@ -1203,6 +2230,60 @@ RSpec.describe HuntingBuddy do
 
     def register(plugin_class)
       HuntingBuddy.register_plugin(plugin_class.new(calls))
+    end
+
+    # hunt_tick is a break hook (the same rule as combat-trainer's combat_tick): every plugin
+    # sees every tick and any :break ends the hunt. Under first-non-nil
+    # dispatch an earlier plugin returning false hid the later one entirely:
+    # it never ran, so a relocating plugin neither relocated on a next_hunt
+    # nor ended the hunt.
+    it "still runs a later hunt_tick plugin every tick, and ends the hunt on its :break, when an earlier one returns false" do
+      bound_hunt_loop(buddy, on_pause: ->(clock) { buddy.next_hunt if clock.ticks == 1 })
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(_buddy, counter:)
+          @calls << [:first, counter]
+          false
+        end
+      end)
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(buddy, counter:)
+          @calls << [:second, counter]
+          if buddy.instance_variable_get(:@next_hunt)
+            buddy.instance_variable_set(:@next_hunt, false)
+            @calls << [:relocate, counter]
+          end
+          :break if counter == 2
+        end
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(calls).to eq([[:first, 0], [:second, 0], [:first, 1], [:second, 1], [:relocate, 1], [:first, 2], [:second, 2]])
+      expect(buddy.hunt_stop_reason).to be_nil
+    end
+
+    it 'runs every hunt_tick plugin on the tick an earlier one returns :break' do
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+        def hunt_tick(_buddy, counter:) = (@calls << [:first, counter]) && :break
+      end)
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(_buddy, counter:)
+          @calls << [:second, counter]
+          :continue
+        end
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(calls).to eq([[:first, 0], [:second, 0]])
+      expect(buddy.hunt_stop_reason).to be_nil
     end
 
     it 'turns room descriptions off for the hunt and back on after, from the plan' do
@@ -1230,6 +2311,134 @@ RSpec.describe HuntingBuddy do
 
       expect(calls).to eq([[:before_hunt, 100], [:after_hunt, 100, 0]])
       expect(buddy).not_to have_received(:start_script)
+    end
+
+    # A next_hunt called while the hunt was being set up used to
+    # be left for the first hunt_tick, so combat-trainer was started only to
+    # be stopped on tick 0 as manual intervention. It now calls the hunt off
+    # before combat-trainer starts, as stop_hunting does, keeping
+    # before_hunt/after_hunt paired (a find_room plugin's room claim is
+    # released in after_hunt), and is used up.
+    it 'skips the hunt without starting combat-trainer when next_hunt was called during its setup' do
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+        def before_hunt(_buddy, hunting_room:) = @calls << [:before_hunt, hunting_room]
+        def hunt_tick(_buddy, counter:) = (@calls << [:hunt_tick, counter]) && :break
+        def after_hunt(buddy, hunting_room:, counter:) = @calls << [:after_hunt, hunting_room, counter, buddy.hunt_stop_reason]
+      end)
+      buddy.next_hunt
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy).not_to have_received(:start_script)
+      expect(calls).to eq([[:before_hunt, 100], [:after_hunt, 100, 0, :next_hunt]])
+      expect(messages).to eq(['***STATUS*** Skipping hunt because next_hunt was called'])
+      expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+      expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
+    end
+
+    it 'skips the hunt without starting combat-trainer when a before_hunt plugin calls next_hunt' do
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+        def before_hunt(buddy, hunting_room:) = (@calls << [:before_hunt, hunting_room]) && buddy.next_hunt
+        def hunt_tick(_buddy, counter:) = (@calls << [:hunt_tick, counter]) && :break
+        def after_hunt(_buddy, hunting_room:, counter:) = @calls << [:after_hunt, hunting_room, counter]
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(calls).to eq([[:before_hunt, 100], [:after_hunt, 100, 0]])
+      expect(buddy).not_to have_received(:start_script)
+      expect(buddy.hunt_stop_reason).to eq(:next_hunt)
+    end
+
+    it 'gives a pending stop_hunting precedence over a pending next_hunt, keeping its cause' do
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      buddy.next_hunt
+      buddy.stop_hunting
+      buddy.instance_variable_set(:@stop_hunting_cause, :too_injured)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy).not_to have_received(:start_script)
+      expect(buddy.hunt_stop_reason).to eq(:too_injured)
+      expect(messages).to be_empty
+      expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+    end
+
+    # A relocating plugin's hunt_tick
+    # reads @next_hunt on every tick, clears it and relocates
+    # instead of ending the hunt. A next_hunt called during the hunt must
+    # still reach it unchanged.
+    it "hands a next_hunt called during the hunt to the plugins' hunt_tick, where a relocating plugin takes it and hunts on" do
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      # `;e $HUNTING_BUDDY.next_hunt` typed during the hunt, in the 1 s pause after tick 0.
+      bound_hunt_loop(buddy, on_pause: ->(clock) { buddy.next_hunt if clock.ticks == 1 })
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(buddy, counter:)
+          if buddy.instance_variable_get(:@next_hunt)
+            buddy.instance_variable_set(:@next_hunt, false)
+            @calls << [:relocate, counter]
+          end
+          :break if counter == 3
+        end
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy).to have_received(:start_script).once
+      expect(calls).to eq([[:relocate, 1]])
+      expect(buddy.hunt_stop_reason).to be_nil
+      expect(messages.grep(/manual intervention|Skipping hunt/)).to be_empty
+    end
+
+    it 'stops the hunt as :next_hunt, saying next_hunt was called, on a next_hunt called during it that no plugin takes' do
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(buddy, counter:)
+          @calls << [:hunt_tick, counter]
+          buddy.next_hunt if counter == 1
+          nil
+        end
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(calls).to eq([[:hunt_tick, 0], [:hunt_tick, 1]])
+      expect(buddy.hunt_stop_reason).to eq(:next_hunt)
+      expect(messages).to include('***STATUS*** Stopping because next_hunt was called')
+      expect(messages.grep(/manual intervention/)).to be_empty
+      expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+    end
+
+    # The moons check comes before the manual-stop check in the loop: a
+    # next_hunt that lands on the tick it ends the hunt asked for exactly
+    # that, so it is used up there, not left for the next hunt to report as
+    # "called between hunts".
+    it 'uses up a next_hunt that came in on the tick another check ended the hunt' do
+      allow(DRCMM).to receive(:moons_visible?) { buddy.instance_variable_get(:@next_hunt) ? false : true }
+      register(Class.new do
+        def initialize(calls) = (@calls = calls)
+
+        def hunt_tick(buddy, counter:)
+          buddy.next_hunt if counter == 1
+          nil
+        end
+      end)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_no_moons: true))
+
+      expect(buddy.hunt_stop_reason).to eq(:no_moons)
+      expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
     end
 
     it 'reports :manual_stop, not the previous hunt\'s reason, when the hunt is called off early' do
@@ -1276,6 +2485,1484 @@ RSpec.describe HuntingBuddy do
 
       expect(buddy.hunt_stop_reason).to be_nil
     end
+
+    context 'with a stop cause' do
+      let(:messages) { [] }
+
+      before { allow(DRC).to receive(:message) { |message| messages << message } }
+
+      def stop_on_tick(counter_to_stop, &stop)
+        HuntingBuddy.register_plugin(Class.new do
+          define_method(:hunt_tick) { |buddy, counter:| stop.call(buddy) if counter == counter_to_stop }
+        end.new)
+      end
+
+      it 'ends the hunt with the cause stop_hunting was called with, and says that cause' do
+        stop_on_tick(1) { |b| b.stop_hunting(:too_injured) }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:too_injured)
+        expect(messages).to include('***STATUS*** Stopping because you are too injured to hunt')
+        expect(messages.grep(/manual intervention/)).to be_empty
+      end
+
+      it 'names a cause it has no text for in the status line rather than calling it manual intervention' do
+        stop_on_tick(1) { |b| b.stop_hunting(:task_done) }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:task_done)
+        expect(messages).to include('***STATUS*** Stopping because stop_hunting was called with :task_done')
+      end
+
+      # coordinator calls it with no argument (combat-trainer's SafetyProcess
+      # now passes a cause).
+      {
+        'no argument'             => [[], :manual_stop],
+        'nil'                     => [[nil], :manual_stop],
+        'a String naming a cause' => [['too_injured'], :too_injured],
+        'a padded String'         => [[' too_injured '], :too_injured],
+        'a padded Symbol'         => [[:' too_injured '], :too_injured]
+      }.each do |what, (args, reason)|
+        it "reports #{reason.inspect} when stop_hunting is called with #{what}, saying nothing about the cause" do
+          stop_on_tick(1) { |b| b.stop_hunting(*args) }
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(buddy.hunt_stop_reason).to eq(reason)
+          expect(messages.grep(/stop_hunting was called with/)).to be_empty
+        end
+      end
+
+      # A cause it cannot use still stops (no raise on the caller's thread)
+      # but is not lost silently.
+      {
+        'an empty String'  => [[''], 'String ""'],
+        'a blank String'   => [['  '], 'String "  "'],
+        'an empty Symbol'  => [[:''], 'Symbol :""'],
+        'an Integer'       => [[42], 'Integer 42'],
+        'a keyword cause:' => [[{ cause: :ct_vanish }], 'Hash {cause: :ct_vanish}']
+      }.each do |what, (args, shown)|
+        it "reports :manual_stop when stop_hunting is called with #{what}, saying what it was passed" do
+          stop_on_tick(1) { |b| b.stop_hunting(*args) }
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+          expect(messages).to include("***STATUS*** stop_hunting was called with #{shown}, " \
+                                      'not a Symbol or a non-blank String; reporting it as manual intervention')
+          expect(messages).to include('***STATUS*** Stopping because manual intervention')
+        end
+      end
+
+      it 'takes stop_hunting(cause: ...) as a cause it cannot use: Ruby passes the keyword as a Hash' do
+        stop_on_tick(1) { |b| b.stop_hunting(cause: :ct_vanish) }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+        expect(messages.grep(/stop_hunting was called with Hash \{cause: :ct_vanish\}/).size).to eq(1)
+      end
+
+      # Safe from another script's thread means it never raises, whatever
+      # the cause does: the flag is still set and the slip still reported.
+      {
+        'a BasicObject'                   => [-> { BasicObject.new }, /stop_hunting was called with BasicObject /],
+        'an object whose #inspect raises' => [
+          -> { Class.new { def inspect = raise('no inspect') }.new },
+          /stop_hunting was called with #<Class:0x\h+> \(#inspect raised RuntimeError\)/
+        ],
+        'a String whose #to_s raises'     => [
+          -> { Class.new(String) { def to_s = raise('no to_s') }.new('too_injured') },
+          /stop_hunting was called with #<Class:0x\h+> "too_injured"/
+        ]
+      }.each do |what, (make, shown)|
+        it "still stops, as :manual_stop, without raising, when stop_hunting is called with #{what}" do
+          expect(buddy.stop_hunting(make.call)).to be(true)
+
+          expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+          expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:manual_stop)
+          expect(messages.grep(shown).size).to eq(1)
+        end
+      end
+
+      it 'still stops, as :manual_stop, without raising, when saying what it was passed fails' do
+        allow(DRC).to receive(:message).and_raise(IOError, 'closed stream')
+
+        expect(buddy.stop_hunting(42)).to be(true)
+
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+        expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:manual_stop)
+      end
+
+      it 'says what it was passed for a cause it cannot use even after a first stop_hunting set one' do
+        stop_on_tick(1) do |b|
+          b.stop_hunting(:too_injured)
+          b.stop_hunting(42)
+        end
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:too_injured)
+        expect(messages.grep(/stop_hunting was called with Integer 42/).size).to eq(1)
+      end
+
+      # The hunt loop runs on hunting-buddy's thread and reads @stop_hunting;
+      # a caller on another thread must never leave the flag set with no
+      # cause yet. Every line and the return of stop_hunting are observed.
+      it 'writes the cause before the flag, so the flag is never seen set without a cause' do
+        seen = []
+        trace = TracePoint.new(:line, :return) do
+          seen << [buddy.instance_variable_get(:@stop_hunting), buddy.instance_variable_get(:@stop_hunting_cause)]
+        end
+        trace.enable(target: buddy.method(:stop_hunting)) { buddy.stop_hunting(:too_injured) }
+
+        expect(seen).not_to be_empty
+        expect(seen.last).to eq([true, :too_injured])
+        expect(seen.select { |flag, cause| flag && cause.nil? }).to be_empty
+      end
+
+      it 'says manual intervention, as before, for a stop_hunting with no cause' do
+        stop_on_tick(1, &:stop_hunting)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(messages).to include('***STATUS*** Stopping because manual intervention')
+      end
+
+      it 'keeps the first cause when stop_hunting is called again with another' do
+        stop_on_tick(1) do |b|
+          b.stop_hunting(:too_injured)
+          b.stop_hunting # e.g. combat-trainer's safety stop right after
+        end
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:too_injured)
+        expect(messages).to include('***STATUS*** Stopping because you are too injured to hunt')
+      end
+
+      it 'keeps :manual_stop when a stop with no cause came first' do
+        stop_on_tick(1) do |b|
+          b.stop_hunting
+          b.stop_hunting(:too_injured)
+        end
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+      end
+
+      it 'returns true with or without a cause' do
+        expect(buddy.stop_hunting(:too_injured)).to be(true)
+        expect(buddy.stop_hunting).to be(true)
+      end
+
+      it "ends the hunt with the stop's cause when a next_hunt comes in on the same tick, and uses the next_hunt up" do
+        stop_on_tick(1) do |b|
+          b.next_hunt
+          b.stop_hunting(:too_injured)
+        end
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:too_injured)
+        expect(messages).to include('***STATUS*** Stopping because you are too injured to hunt')
+        expect(messages).not_to include('***STATUS*** Stopping because next_hunt was called')
+        expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+      end
+
+      it 'reports the cause to after_hunt when the stop called the hunt off before combat-trainer started' do
+        after_hunt = []
+        plugin = Object.new
+        plugin.define_singleton_method(:after_hunt) { |b, counter:, **| after_hunt << [counter, b.hunt_stop_reason] }
+        HuntingBuddy.register_plugin(plugin)
+        buddy.stop_hunting(:ct_stunned)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy).not_to have_received(:start_script)
+        expect(after_hunt).to eq([[0, :ct_stunned]])
+      end
+    end
+  end
+
+  # ===========================================================================
+  # hunt: the plan's duration is minutes on the clock, not loop ticks
+  # ===========================================================================
+
+  describe '#hunt duration' do
+    let(:buddy) { HuntingBuddy.allocate }
+
+    # Stand-in for combat-trainer's $COMBAT_TRAINER: running until stopped.
+    let(:combat_trainer) do
+      Class.new do
+        def running = !@stopped
+        def stop = (@stopped = true)
+      end.new
+    end
+
+    # Every DRC.message, with the fake-clock second it was said at.
+    let(:said) { [] }
+
+    before do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: false))
+      buddy.instance_variable_set(:@stop_on_familiar_drag, false)
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 100))
+      allow(DRC).to receive(:verify_script).and_return(true)
+      allow(DRC).to receive(:retreat)
+      allow(DRStats).to receive(:health).and_return(100)
+      allow(Script).to receive(:running?).and_return(false)
+      allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+      allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = combat_trainer }
+      allow(buddy).to receive_messages(fput: nil, encumbered?: false)
+    end
+
+    after do
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      $COMBAT_TRAINER = nil
+    end
+
+    # Records every DRC.message with the fake-clock second it was said at.
+    def record_messages(clock)
+      allow(DRC).to receive(:message) { |message| said << [clock.elapsed, message] }
+    end
+
+    # A plugin whose hunt_tick takes `seconds` of the clock (as a real one
+    # does when it walks, waits on a reply or checks the room) and records
+    # the counter it is given; it returns :break on the tick given as
+    # break_on_tick. Returns the counters seen.
+    def slow_hunt_tick(clock, seconds:, break_on_tick: nil)
+      seen = []
+      plugin = Object.new
+      plugin.define_singleton_method(:hunt_tick) do |_buddy, counter:|
+        seen << counter
+        clock.now += seconds
+        :break if counter == break_on_tick
+      end
+      HuntingBuddy.register_plugin(plugin)
+      seen
+    end
+
+    # Each tick pauses one second, but the work in a tick takes time too.
+    # Counting ticks as seconds ran 60-minute hunts up to 73.5 minutes; with
+    # 10-second ticks a 1-minute hunt ran 10 minutes.
+    it 'stops a 1-minute hunt on the first tick a minute has gone by on the clock, when each tick takes 10 seconds' do
+      clock = bound_hunt_loop(buddy)
+      record_messages(clock)
+      slow_hunt_tick(clock, seconds: 9)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(said).to include([69, '***STATUS*** Stopping because time']) # tick 6: 6 x 10 s + the plugin's 9 s
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+    end
+
+    it 'still gives hunt_tick and after_hunt the count of loop ticks, not seconds or minutes, when each tick takes 10 seconds' do
+      clock = bound_hunt_loop(buddy)
+      record_messages(clock)
+      hunt_tick_counters = slow_hunt_tick(clock, seconds: 9)
+      after_hunt_counters = []
+      plugin = Object.new
+      plugin.define_singleton_method(:after_hunt) { |_buddy, counter:, **| after_hunt_counters << counter }
+      HuntingBuddy.register_plugin(plugin)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(hunt_tick_counters).to eq([0, 1, 2, 3, 4, 5, 6])
+      expect(after_hunt_counters).to eq([6])
+    end
+
+    it 'counts the minutes left in the status line on the clock, every 60th tick, when each tick takes 10 seconds' do
+      clock = bound_hunt_loop(buddy)
+      record_messages(clock)
+      slow_hunt_tick(clock, seconds: 9, break_on_tick: 61)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      status_lines = said.map(&:last).grep(/minutes of hunting/)
+      expect(status_lines).to eq(['***STATUS*** 30 minutes of hunting remaining',
+                                  '***STATUS*** 20 minutes of hunting remaining']) # tick 60: 609 s in
+    end
+
+    it 'counts the minutes hunted in the status line on the clock for a hunt with no duration, when each tick takes 10 seconds' do
+      clock = bound_hunt_loop(buddy)
+      record_messages(clock)
+      slow_hunt_tick(clock, seconds: 9, break_on_tick: 61)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: nil))
+
+      status_lines = said.map(&:last).grep(/minutes of hunting/)
+      expect(status_lines).to eq(['***STATUS*** 0 minutes of hunting',
+                                  '***STATUS*** 10 minutes of hunting']) # tick 60: 609 s in
+    end
+
+    context 'with a stop_on skill still short of the threshold' do
+      before do
+        buddy.instance_variable_set(:@stop_on_high_threshold, 32)
+        allow(DRSkill).to receive(:getskillset).and_return('Weapon')
+        allow(DRSkill).to receive(:getxp).with('Parry Ability').and_return(10)
+      end
+
+      it 'counts the minutes left in the "waiting on" status line on the clock, when each tick takes 10 seconds' do
+        clock = bound_hunt_loop(buddy)
+        record_messages(clock)
+        slow_hunt_tick(clock, seconds: 9, break_on_tick: 61)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_high_skills: ['Parry Ability']))
+
+        status_lines = said.map(&:last).grep(/minutes of hunting/)
+        expect(status_lines).to eq(['***STATUS*** 30 minutes of hunting remaining or waiting on Parry Ability',
+                                    '***STATUS*** 20 minutes of hunting remaining or waiting on Parry Ability']) # tick 60: 609 s in
+      end
+
+      it 'counts the minutes hunted in the "still waiting" status line on the clock for a hunt with no duration, when each tick takes 10 seconds' do
+        clock = bound_hunt_loop(buddy)
+        record_messages(clock)
+        slow_hunt_tick(clock, seconds: 9, break_on_tick: 61)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: nil, stop_on_high_skills: ['Parry Ability']))
+
+        status_lines = said.map(&:last).grep(/minutes of hunting/)
+        expect(status_lines).to eq(['***STATUS*** 0 minutes of hunting, still waiting on Parry Ability',
+                                    '***STATUS*** 10 minutes of hunting, still waiting on Parry Ability']) # tick 60: 609 s in
+      end
+    end
+
+    it 'does not stop a 1-minute hunt at 59 seconds, and stops it at 60, with one-second ticks' do
+      clock = bound_hunt_loop(buddy)
+      record_messages(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      stops = said.select { |_at, message| message == '***STATUS*** Stopping because time' }
+      expect(stops).to eq([[60, '***STATUS*** Stopping because time']])
+    end
+
+    it 'times the hunt from its first loop tick, not counting the wait for combat-trainer to get ready' do
+      started = false
+      allow(buddy).to receive(:start_script) { started = true }
+      # The script is up at once; CombatTrainer is ready 20 s later.
+      allow(Script).to receive(:running?).with('combat-trainer') { started && !combat_trainer.instance_variable_get(:@stopped) }
+      clock = bound_hunt_loop(buddy, on_pause: ->(c) { $COMBAT_TRAINER = combat_trainer if c.elapsed >= 20 })
+      record_messages(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(said).to include([80, '***STATUS*** Stopping because time'])
+    end
+
+    # The hunt's clock must not follow the computer's clock: setting it (by
+    # hand or by a time sync) would end a hunt early or keep it going.
+    it 'times the hunt on a clock that moves on while Time.now stands still' do
+      allow(Time).to receive(:now).and_return(Time.at(1_765_000_000))
+
+      before_wait = buddy.send(:monotonic_seconds)
+      sleep 0.002
+      after_wait = buddy.send(:monotonic_seconds)
+
+      expect(after_wait).to be > before_wait
+    end
+
+    # CLOCK_REALTIME also moves while Time.now is stubbed, but it is the
+    # computer's clock and jumps when that is set, so pin the clock id.
+    it 'reads the hunt clock from CLOCK_MONOTONIC, not the settable CLOCK_REALTIME' do
+      allow(Process).to receive(:clock_gettime).and_call_original
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC).and_return(5.0)
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_REALTIME).and_return(99.0)
+
+      expect(buddy.send(:monotonic_seconds)).to eq(5.0)
+    end
+  end
+
+  # ===========================================================================
+  # hunt: the start and stop waits, timed on the fake clock
+  # ===========================================================================
+
+  describe '#hunt waits for combat-trainer' do
+    let(:buddy) { HuntingBuddy.allocate }
+
+    before do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: false))
+      buddy.instance_variable_set(:@stop_on_familiar_drag, false)
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 100))
+      allow(DRC).to receive(:message)
+      allow(DRC).to receive(:verify_script).and_return(true)
+      allow(DRC).to receive(:retreat)
+      allow(DRStats).to receive(:health).and_return(100)
+      # A live combat-trainer: its script runs exactly while the handle reports
+      # running, as at the normal end of start_combat.
+      allow(Script).to receive(:running?).and_return(false)
+      allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+      allow(buddy).to receive_messages(fput: nil, encumbered?: false)
+    end
+
+    after do
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      $COMBAT_TRAINER = nil
+    end
+
+    # Ends the hunt on its first tick and returns a hash that records the
+    # fake-clock time of that tick under :first_tick_at.
+    def break_on_first_tick(clock)
+      seen = {}
+      plugin = Object.new
+      plugin.define_singleton_method(:hunt_tick) do |_buddy, counter:|
+        seen[:first_tick_at] = clock.elapsed if counter.zero?
+        :break
+      end
+      HuntingBuddy.register_plugin(plugin)
+      seen
+    end
+
+    # the final wait used to have no bound, so a combat-trainer that
+    # ignored stop held the hunt forever. It now tells combat-trainer to stop
+    # once a second and, 180 s after the first stop (above combat-trainer's
+    # own 120 s cap on its last kill, plus its cleanup), stops the script
+    # itself and retreats.
+    it 'tells a combat-trainer that ignores stop to stop once a second, then stops its script and retreats 180 s later' do
+      deaf_combat_trainer = Class.new do
+        attr_reader :stops
+
+        def running = true
+        def stop = (@stops = (@stops || 0) + 1)
+      end.new
+      started = false # Lich lists the script as running from start_script on
+      allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = deaf_combat_trainer }
+      clock = bound_hunt_loop(buddy)
+      script_alive = true
+      allow(Script).to receive(:running?).with('combat-trainer') { started && script_alive }
+      killed_at = nil
+      allow(buddy).to receive(:stop_script).with('combat-trainer') do
+        killed_at = clock.elapsed
+        script_alive = false
+      end
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(deaf_combat_trainer.stops).to eq(181) # at +0 and once a second up to +180
+      expect(killed_at).to eq(180)
+      expect(retreated_at).to eq(180)
+      expect(messages).to include('***STATUS*** combat-trainer did not exit within 180 seconds of being told to stop; stopping it')
+    end
+
+    # Lich runs the stopped script's before_dying on another thread and lists
+    # the script as running until it ends; the retreat waits for that, so
+    # the two scripts do not send game commands at the same time.
+    it 'retreats only once the stopped combat-trainer script has exited, 4 s into its before_dying' do
+      deaf_combat_trainer = Class.new do
+        def running = true
+        def stop = nil
+      end.new
+      started = false # Lich lists the script as running from start_script on
+      allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = deaf_combat_trainer }
+      clock = bound_hunt_loop(buddy)
+      killed_at = nil
+      allow(Script).to receive(:running?).with('combat-trainer') { started && (killed_at.nil? || clock.elapsed < killed_at + 4) }
+      allow(buddy).to receive(:stop_script).with('combat-trainer') { killed_at = clock.elapsed }
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+      break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(killed_at).to eq(180)
+      expect(retreated_at).to eq(184)
+    end
+
+    it 'retreats 10 s after stopping a combat-trainer script that still has not exited' do
+      deaf_combat_trainer = Class.new do
+        def running = true
+        def stop = nil
+      end.new
+      started = false # Lich lists the script as running from start_script on
+      allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = deaf_combat_trainer }
+      clock = bound_hunt_loop(buddy)
+      allow(Script).to receive(:running?).with('combat-trainer') { started }
+      allow(buddy).to receive(:stop_script).with('combat-trainer').once
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(retreated_at).to eq(190)
+      expect(buddy).to have_received(:stop_script).once
+      expect(messages.last).to eq('***STATUS*** combat-trainer still running 10 seconds after being stopped; retreating anyway')
+    end
+
+    # Script.running? blocks while hunting-buddy is paused (lich-5 v5.25.1
+    # wait_while_paused!), so wall-clock time can jump inside one check. The
+    # 180 s bound counts hunting-buddy's own pauses, so a long pause of every
+    # script does not get a combat-trainer that is finishing its cleanup
+    # stopped.
+    it 'does not stop combat-trainer when hunting-buddy sat paused for 200 s inside the final wait' do
+      deaf_combat_trainer = Class.new do
+        def running = true
+        def stop = nil
+      end.new
+      started = false # Lich lists the script as running from start_script on
+      allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = deaf_combat_trainer }
+      clock = bound_hunt_loop(buddy)
+      checks = 0
+      allow(Script).to receive(:running?).with('combat-trainer') do
+        next false unless started
+        checks += 1
+        clock.now += 200 if checks == 1 # paused (operator or another script) during the first final-wait check
+        checks <= 10 # combat-trainer's cleanup ends 9 s of hunting-buddy pauses later
+      end
+      allow(buddy).to receive(:stop_script)
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(buddy).not_to have_received(:stop_script)
+      expect(messages.grep(/did not exit|still running/)).to be_empty
+      expect(clock.pauses).to eq(10)
+    end
+
+    it 'waits out a combat-trainer that exits 179 s after the stop, one second inside the bound, without stopping its script' do
+      clock = bound_hunt_loop(buddy)
+      slow_to_exit = Class.new do
+        def initialize(clock) = (@clock = clock)
+        def running = @stopped_at.nil? || @clock.elapsed < @stopped_at + 179
+        def stop = (@stopped_at ||= @clock.elapsed)
+      end.new(clock)
+      allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = slow_to_exit }
+      allow(buddy).to receive(:stop_script)
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+      break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(retreated_at).to eq(179)
+      expect(buddy).not_to have_received(:stop_script)
+    end
+
+    # a stop sent while combat-trainer is still building (its handle
+    # still nil) used to be lost, and the final wait never ended once the
+    # late combat-trainer came up and hunted on. The stop sent each second of
+    # the final wait reaches it.
+    it 'stops a combat-trainer whose handle appears only after the hunt has ended, and retreats' do
+      late_combat_trainer = Class.new do
+        def running = !@stopped
+        def stop = (@stopped = true)
+        def stopped? = @stopped || false
+      end.new
+      stub_lich_nil(:running, :stop) # Lich's nil answers for the handle while it is nil
+      started = false # Lich lists the script as running from start_script on
+      allow(buddy).to receive(:start_script) { started = true } # the script runs; CombatTrainer.new has not returned yet
+      allow(Script).to receive(:running?).with('combat-trainer') { started && !late_combat_trainer.stopped? }
+      clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        $COMBAT_TRAINER = late_combat_trainer if clock.elapsed == 35
+      })
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+      seen = break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(seen[:first_tick_at]).to eq(31) # the start wait gave up at 30 s
+      expect(late_combat_trainer.stopped?).to be(true)
+      expect(retreated_at).to eq(35)
+    end
+
+    it 'starts the hunt loop without pausing when combat-trainer is running as soon as start_script returns' do
+      ready_combat_trainer = Class.new do
+        def running = !@stopped
+        def stop = (@stopped = true)
+      end.new
+      allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = ready_combat_trainer }
+      clock = bound_hunt_loop(buddy)
+      seen = break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(seen[:first_tick_at]).to eq(0)
+      expect(clock.pauses).to eq(0)
+    end
+
+    # combat-trainer takes 4-12 s to come up (median 5.3 s), so the start wait
+    # usually ends partway through: it polls once a second and starts the
+    # hunt loop on the first second the handle reports running.
+    it 'starts the hunt loop on the second combat-trainer reports running, polling once a second' do
+      clock = bound_hunt_loop(buddy)
+      running_from_five_seconds = Class.new do
+        def initialize(clock) = (@clock = clock)
+        def running = !@stopped && @clock.elapsed >= 5
+        def stop = (@stopped = true)
+        def stopped? = @stopped || false
+      end.new(clock)
+      started = false
+      allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = running_from_five_seconds }
+      # The script runs from start_script on, while CombatTrainer is still building.
+      allow(Script).to receive(:running?).with('combat-trainer') { started && !running_from_five_seconds.stopped? }
+      seen = break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(seen[:first_tick_at]).to eq(5)
+      expect(clock.pauses).to eq(5)
+      expect(DRC).not_to have_received(:message).with(/not ready/)
+    end
+
+    # The real startup path: hunt sets $COMBAT_TRAINER to nil, and the handle
+    # stays nil until the new combat-trainer publishes it. Until then the
+    # start wait reads a nil handle's running as nil (with &.; Lich's NilClass
+    # patch answers the same), so it keeps waiting while the script runs.
+    it 'keeps waiting while the combat-trainer handle is still nil and starts once it appears' do
+      ready_combat_trainer = Class.new do
+        def running = !@stopped
+        def stop = (@stopped = true)
+        def stopped? = @stopped || false
+      end.new
+      stub_lich_nil(:running)
+      started = false
+      allow(buddy).to receive(:start_script) { started = true }
+      # The script runs from start_script on, while CombatTrainer is still building.
+      allow(Script).to receive(:running?).with('combat-trainer') { started && !ready_combat_trainer.stopped? }
+      publish_at_five = lambda do |clock|
+        $COMBAT_TRAINER = ready_combat_trainer if clock.elapsed >= 5 && $COMBAT_TRAINER.nil?
+      end
+      clock = bound_hunt_loop(buddy, on_pause: publish_at_five)
+      seen = break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(seen[:first_tick_at]).to eq(5)
+      expect(clock.pauses).to eq(5)
+      expect(DRC).to have_received(:retreat)
+    end
+
+    # One tick is one second of pause, which is what makes plan.duration
+    # minutes (counter / 60): ticks 0..59 each pause 1 s, tick 60 stops.
+    it 'ends a 1-minute hunt for :duration after 60 one-second ticks on the fake clock' do
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      clock = bound_hunt_loop(buddy)
+      stopped_at = nil
+      combat_trainer = Class.new do
+        def initialize(on_stop) = (@on_stop = on_stop)
+        def running = !@stopped
+        def stop = (@stopped = true) && @on_stop.call
+      end.new(-> { stopped_at = clock.elapsed })
+      allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = combat_trainer }
+      allow(buddy).to receive(:yiamura_all_done?).and_return(true)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+      expect(buddy.hunt_stop_reason).to eq(:duration)
+      expect(messages).to include('***STATUS*** Stopping because time')
+      expect(stopped_at).to eq(60)
+      expect(clock.ticks).to eq(61)
+      expect(clock.pauses).to eq(60)
+    end
+
+    # The script is alive but CombatTrainer never reports running (still
+    # building after 30 s): the wait gives up at 30 seconds,
+    # says so, and the hunt goes on, since the combat-trainer script is still
+    # running.
+    it 'gives up waiting for combat-trainer to report running after 30 seconds while its script is alive, and says so' do
+      never_ready_combat_trainer = Class.new do
+        def running = false
+        def stop = (@stopped = true)
+        def stopped? = @stopped || false
+      end.new
+      started = false # Lich lists the script as running from start_script on
+      allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = never_ready_combat_trainer }
+      allow(Script).to receive(:running?).with('combat-trainer') { started && !never_ready_combat_trainer.stopped? }
+      messages = []
+      allow(DRC).to receive(:message) { |message| messages << message }
+      clock = bound_hunt_loop(buddy)
+      seen = break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(seen[:first_tick_at]).to eq(31)
+      expect(messages).to include('***STATUS*** combat-trainer not ready after 30 seconds; hunting on')
+    end
+
+    it 'stops combat-trainer and retreats only once it reports it is no longer running' do
+      clock = bound_hunt_loop(buddy)
+      three_seconds_to_exit = Class.new do
+        def initialize(clock) = (@clock = clock)
+        def running = @stopped_at.nil? || @clock.elapsed < @stopped_at + 3
+        def stop = (@stopped_at ||= @clock.elapsed) # a repeated stop changes nothing, as CombatTrainer#stop
+      end.new(clock)
+      allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = three_seconds_to_exit }
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+      break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(retreated_at).to eq(3)
+    end
+
+    it 'keeps waiting to retreat while the combat-trainer script is still alive after running goes false' do
+      clock = bound_hunt_loop(buddy)
+      stops_at_once = Class.new do
+        def running = !@stopped
+        def stop = (@stopped = true)
+      end.new
+      started = false # Lich lists the script as running from start_script on
+      allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = stops_at_once }
+      allow(Script).to receive(:running?).with('combat-trainer') { started && clock.elapsed < 2 }
+      retreated_at = nil
+      allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+      break_on_first_tick(clock)
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+      expect(retreated_at).to eq(2)
+    end
+
+    # CombatTrainer#hidden_after_vanish? says a safety Vanish left the
+    # character unseen; the hunt then ends without hunting-buddy's retreat.
+    describe 'the after-hunt retreat after a safety Vanish' do
+      # A combat-trainer that stops at once and answers hidden_after_vanish?
+      # with `unseen`.
+      def combat_trainer_answering_hidden_after_vanish(unseen)
+        Class.new do
+          define_method(:hidden_after_vanish?) { unseen }
+          def running = !@stopped
+          def stop = (@stopped = true)
+        end.new
+      end
+
+      before do
+        allow(DRC).to receive(:retreat)
+        allow(DRC).to receive(:message)
+        break_on_first_tick(bound_hunt_loop(buddy))
+      end
+
+      it 'does not retreat, and says why, while combat-trainer reports the character unseen after a Vanish' do
+        trainer = combat_trainer_answering_hidden_after_vanish(true)
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = trainer }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(DRC).not_to have_received(:retreat)
+        expect(DRC).to have_received(:message).with('Not retreating: still unseen after a Vanish.')
+      end
+
+      [false, nil].each do |answer|
+        it "retreats once when combat-trainer answers hidden_after_vanish? with #{answer.inspect}" do
+          trainer = combat_trainer_answering_hidden_after_vanish(answer)
+          allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = trainer }
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(DRC).to have_received(:retreat).once
+          expect(DRC).not_to have_received(:message).with('Not retreating: still unseen after a Vanish.')
+        end
+      end
+
+      it 'retreats once when an older combat-trainer has no hidden_after_vanish? (a partial update or a custom/ copy)' do
+        older_trainer = Class.new do
+          def running = !@stopped
+          def stop = (@stopped = true)
+        end.new
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = older_trainer }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(DRC).to have_received(:retreat).once
+      end
+
+      it 'does not expose the check on $HUNTING_BUDDY: it is private' do
+        expect(buddy.respond_to?(:hidden_after_vanish?)).to be(false)
+      end
+    end
+
+    # hunting-buddy checks every tick that the
+    # combat-trainer script is still running. When it is not, the hunt ends
+    # with :combat_trainer_stopped, saying whether combat-trainer died
+    # mid-hunt or never started, and every remaining hunt ends too
+    # (stop_hunting with that cause). Before, the hunt ran out its whole
+    # duration with nothing fighting and was reported as :duration.
+    context 'when the combat-trainer script is not running' do
+      let(:messages) { [] }
+
+      before do
+        allow(DRC).to receive(:message) { |message| messages << message }
+      end
+
+      it 'ends the hunt with :combat_trainer_stopped on the second tick after the script dies mid-hunt, though its handle still says running' do
+        # A ;kill or crash before running was cleared on every exit left #running true on a dead script.
+        stale_handle = Class.new do
+          def running = true
+          def stop = nil
+        end.new
+        started = false # Lich lists the script as running from start_script on
+        allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = stale_handle }
+        allow(buddy).to receive(:stop_script)
+        clock = bound_hunt_loop(buddy)
+        allow(Script).to receive(:running?).with('combat-trainer') { started && clock.elapsed < 10 }
+        retreated_at = nil
+        allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer is no longer running')
+        expect(clock.ticks).to eq(12) # ticks at +0..+11: the script died before the +10 tick, gone at +10 and +11
+        # The final wait goes by the script alone: the stale running=true handle
+        # neither holds the retreat nor gets a dead script stopped.
+        expect(retreated_at).to eq(11)
+        expect(DRC).to have_received(:retreat).once
+        expect(buddy).not_to have_received(:stop_script)
+      end
+
+      it 'ends the hunt on the second tick with :combat_trainer_stopped when the script exits before CombatTrainer is built, without the 30 s wait' do
+        stub_lich_nil(:running, :stop) # Lich's nil answers for the handle, never set
+        allow(buddy).to receive(:start_script).and_return(true) # Lich starts the script (a Script), which then exits inside CombatTrainer.new
+        allow(Script).to receive(:running?).with('combat-trainer').and_return(false)
+        clock = bound_hunt_loop(buddy)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer never started')
+        expect(messages.grep(/Stopping because time/)).to be_empty
+        expect(clock.ticks).to eq(2) # gone on two ticks in a row (COMBAT_TRAINER_MISSING_TICKS)
+        expect(clock.pauses).to eq(1)
+        expect(DRC).to have_received(:retreat).once
+      end
+
+      it 'leaves the start wait the second the script exits, 5 s into building CombatTrainer, and says it never started' do
+        stub_lich_nil(:running, :stop)
+        started = false # Lich lists the script as running from start_script on
+        allow(buddy).to receive(:start_script) { started = true }
+        clock = bound_hunt_loop(buddy)
+        allow(Script).to receive(:running?).with('combat-trainer') { started && clock.elapsed < 5 } # e.g. the invalid-stance exit
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer never started')
+        expect(messages.grep(/not ready/)).to be_empty
+        expect(clock.pauses).to eq(6) # 5 in the start wait, then one between the two ticks the script is gone
+        expect(clock.ticks).to eq(2)
+      end
+
+      it 'says died, not never started, when combat-trainer reported running and its script ended later with running false' do
+        finished = Class.new do
+          def initialize(clock) = (@clock = clock)
+          def running = @clock.elapsed < 7 # #running false once start_combat returned
+          def stop = nil
+        end
+        clock = bound_hunt_loop(buddy)
+        started = false # Lich lists the script as running from start_script on
+        allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = finished.new(clock) }
+        allow(Script).to receive(:running?).with('combat-trainer') { started && clock.elapsed < 8 }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer is no longer running')
+        expect(messages.grep(/never started/)).to be_empty
+      end
+
+      # combat-trainer reported running in the start wait, then its script
+      # ended before the first liveness check, here while a tick-0 hunt_tick
+      # plugin was busy (as a plugin's relocation can be).
+      it 'says died, not never started, when the script ends during the first tick after combat-trainer reported running' do
+        handle = Class.new do
+          attr_writer :alive
+
+          def running = @alive
+          def stop = nil
+        end.new
+        handle.alive = true
+        started = false # Lich lists the script as running from start_script on
+        allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = handle }
+        allow(Script).to receive(:running?).with('combat-trainer') { started && handle.running }
+        plugin = Object.new
+        plugin.define_singleton_method(:hunt_tick) { |_buddy, counter:| handle.alive = false if counter.zero? }
+        HuntingBuddy.register_plugin(plugin)
+        clock = bound_hunt_loop(buddy)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer is no longer running')
+        expect(messages.grep(/never started|not ready/)).to be_empty
+        expect(clock.ticks).to eq(2)
+        expect(clock.pauses).to eq(1)
+      end
+
+      # a fleet manager's restart kills combat-trainer, waits for it to leave
+      # Lich's list, then starts it again at once with the old copy's args
+      # (a fleet manager's restart). A tick that
+      # lands in that gap sees the script gone; the next sees the new copy.
+      it 'hunts on with the new copy when a restart leaves the script missing on one tick only' do
+        handle_class = Class.new do
+          def running = true
+          def stop = nil
+        end
+        clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          $COMBAT_TRAINER = handle_class.new if clock.elapsed == 11 # the restarted copy publishes its handle
+        })
+        started = false # Lich lists the script as running from start_script on
+        allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = handle_class.new }
+        allow(buddy).to receive(:yiamura_all_done?).and_return(true)
+        script_running = ->(elapsed) { elapsed < 10 || elapsed >= 11 } # gone on the +10 tick only
+        stop_after = 15 # end the hunt, then let the final wait see the script exit
+        allow(Script).to receive(:running?).with('combat-trainer') do
+          next false unless started
+          clock.elapsed < stop_after && script_running.call(clock.elapsed)
+        end
+        plugin = Object.new
+        plugin.define_singleton_method(:hunt_tick) { |_buddy, counter:| :break if counter == stop_after }
+        HuntingBuddy.register_plugin(plugin)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to be_nil # the plugin's :break, not :combat_trainer_stopped
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
+        expect(messages.grep(/combat-trainer/)).to be_empty
+        expect(clock.ticks).to eq(16)
+      end
+
+      it 'says died when combat-trainer came up only after the 30 s start wait gave up, then its script ended' do
+        late = Class.new do
+          def running = true
+          def stop = nil
+        end.new
+        stub_lich_nil(:running)
+        started = false # Lich lists the script as running from start_script on
+        allow(buddy).to receive(:start_script) { started = true } # CombatTrainer.new still running when the start wait gives up
+        clock = bound_hunt_loop(buddy, on_pause: ->(clock) { $COMBAT_TRAINER = late if clock.elapsed == 35 })
+        allow(Script).to receive(:running?).with('combat-trainer') { started && clock.elapsed < 40 }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(messages).to include('***STATUS*** Stopping because combat-trainer is no longer running')
+        expect(messages.grep(/never started/)).to be_empty
+      end
+
+      it 'ends every hunt after it: the next hunt reports :combat_trainer_stopped and starts no combat-trainer' do
+        clock = bound_hunt_loop(buddy)
+        started = false # Lich lists the script as running from start_script on
+        allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = Class.new { def running = true; def stop = nil }.new }
+        allow(Script).to receive(:running?).with('combat-trainer') { started && clock.elapsed < 3 }
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+        expect(buddy).to have_received(:start_script).once
+      end
+
+      it 'reports :manual_stop when stop_hunting came in before the script ended (as SafetyProcess does), not :combat_trainer_stopped' do
+        stops_at_once = Class.new do
+          def running = !@stopped
+          def stop = (@stopped = true)
+        end.new
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = stops_at_once }
+        clock = bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          if clock.elapsed == 5
+            buddy.stop_hunting
+            stops_at_once.stop # its cleanup was done before hunting-buddy's next tick
+          end
+        })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:manual_stop)
+        expect(messages).to include('***STATUS*** Stopping because manual intervention')
+        expect(messages.grep(/combat-trainer/)).to be_empty
+        expect(clock.ticks).to eq(6)
+      end
+
+      it 'reports :bleeding when you are bleeding on the tick the script is found gone' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: true))
+        clock = bound_hunt_loop(buddy)
+        started = false # Lich lists the script as running from start_script on
+        allow(buddy).to receive(:start_script) { started = true; $COMBAT_TRAINER = Class.new { def running = !@stopped; def stop = (@stopped = true) }.new }
+        allow(buddy).to receive(:bleeding?) { clock.elapsed >= 4 }
+        allow(Script).to receive(:running?).with('combat-trainer') { started && clock.elapsed < 4 }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:bleeding)
+        expect(buddy.stopped_for_bleeding).to be(true)
+      end
+
+      # Control. Script.running? is also true for a paused script (lich-5
+      # v5.25.1 Script.running? looks only at the running list), so a pause by
+      # empathylink or the familiar-drag walk does not end the hunt.
+      it 'hunts the whole duration while the combat-trainer script keeps running' do
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = Class.new { def running = !@stopped; def stop = (@stopped = true) }.new }
+        allow(buddy).to receive(:yiamura_all_done?).and_return(true)
+        clock = bound_hunt_loop(buddy)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+        expect(buddy.hunt_stop_reason).to eq(:duration)
+        expect(clock.ticks).to eq(61)
+      end
+    end
+
+    # when combat-trainer was already running as
+    # a hunt started (started by hand or by another script, or the previous
+    # hunt's copy that outlived its kill), Lich refused hunting-buddy's start
+    # ("combat-trainer is already running"), hunt cleared the handle, hunted
+    # on with the old copy's args and never reached it with a stop, and the
+    # final wait lasted until something else ended it. hunt now stops it
+    # through the bounded final-wait helper and starts a fresh one.
+    context 'when combat-trainer is already running at hunt start' do
+      let(:messages) { [] }
+      # A combat-trainer that exits 3 s after its first stop, as
+      # CombatTrainer finishes its cleanup steps.
+      let(:three_seconds_to_exit) do
+        Class.new do
+          attr_reader :stopped_at
+
+          def initialize(clock) = (@clock = clock)
+          def running = @stopped_at.nil? || @clock.elapsed < @stopped_at + 3
+          def stop = (@stopped_at ||= @clock.elapsed)
+        end
+      end
+      let(:fresh_combat_trainer) do
+        Class.new do
+          def running = !@stopped
+          def stop = (@stopped = true)
+        end.new
+      end
+
+      before do
+        allow(DRC).to receive(:message) { |message| messages << message }
+      end
+
+      it "stops it, waits for it to exit, then starts a fresh one with this hunt's args" do
+        clock = bound_hunt_loop(buddy)
+        old_copy = three_seconds_to_exit.new(clock)
+        running_copy = old_copy # `;combat-trainer d0` typed before hunting-buddy
+        $COMBAT_TRAINER = old_copy
+        allow(Script).to receive(:running?).with('combat-trainer') { running_copy&.running || false }
+        starts = []
+        allow(buddy).to receive(:start_script) do |name, args|
+          next nil if running_copy&.running # Lich: "combat-trainer is already running"
+
+          starts << [name, args, clock.elapsed]
+          running_copy = $COMBAT_TRAINER = fresh_combat_trainer
+        end
+        allow(buddy).to receive(:stop_script) { running_copy = nil }
+        seen = break_on_first_tick(clock)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: %w[d2 construct], duration: 30))
+
+        expect(messages.first(2)).to eq(["***STATUS*** Beginning hunt '[\"d2\", \"construct\"]' for '30' minutes",
+                                         "***STATUS*** combat-trainer is already running; stopping it to start this hunt's own"])
+        expect(old_copy.stopped_at).to eq(0)
+        expect(starts).to eq([['combat-trainer', %w[d2 construct], 3]])
+        expect(seen[:first_tick_at]).to eq(3)
+        expect(buddy).not_to have_received(:stop_script)
+        expect(DRC).to have_received(:retreat).once
+      end
+
+      it 'stops its script 180 s on when it ignores stop, then starts a fresh one' do
+        clock = bound_hunt_loop(buddy)
+        ignores_stop = Class.new do
+          attr_reader :stops
+
+          def running = true
+          def stop = (@stops = (@stops || 0) + 1)
+        end.new
+        running_copy = ignores_stop
+        $COMBAT_TRAINER = ignores_stop
+        allow(Script).to receive(:running?).with('combat-trainer') { running_copy&.running || false }
+        started_at = nil
+        allow(buddy).to receive(:start_script) do
+          next nil if running_copy&.running # Lich: "combat-trainer is already running"
+
+          started_at = clock.elapsed
+          running_copy = $COMBAT_TRAINER = fresh_combat_trainer
+        end
+        killed_at = nil
+        allow(buddy).to receive(:stop_script).with('combat-trainer') do
+          killed_at = clock.elapsed
+          running_copy = nil
+        end
+        seen = break_on_first_tick(clock)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(ignores_stop.stops).to eq(181) # at +0 and once a second up to +180
+        expect(killed_at).to eq(180)
+        expect(started_at).to eq(180)
+        expect(seen[:first_tick_at]).to eq(180)
+        expect(messages).to include('***STATUS*** combat-trainer did not exit within 180 seconds of being told to stop; stopping it')
+      end
+
+      # Lich's kill normally ends a script at once; this one is still listed
+      # 10 s after it (its before_dying stuck). Lich would refuse the new
+      # start, and the hunt used to go on anyway with no combat-trainer of
+      # its own, for the whole plan, repeating the 190 s stop at every hunt.
+      # It now starts nothing and ends every hunt, as for a combat-trainer
+      # that never starts.
+      it 'starts nothing and ends every hunt when the old copy outlives its kill' do
+        clock = bound_hunt_loop(buddy)
+        stuck = Class.new do
+          def running = true
+          def stop = nil
+        end.new
+        $COMBAT_TRAINER = stuck
+        allow(Script).to receive(:running?).with('combat-trainer').and_return(true)
+        allow(buddy).to receive(:start_script).and_return(nil) # Lich: "combat-trainer is already running"
+        allow(buddy).to receive(:stop_script)
+        retreated_at = nil
+        allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+        hooks = []
+        plugin = Object.new
+        plugin.define_singleton_method(:before_hunt) { |_buddy, hunting_room:| hooks << [:before_hunt, hunting_room] }
+        plugin.define_singleton_method(:hunt_tick) { |_buddy, counter:| hooks << [:hunt_tick, counter] }
+        plugin.define_singleton_method(:after_hunt) { |_buddy, hunting_room:, counter:| hooks << [:after_hunt, hunting_room, counter] }
+        HuntingBuddy.register_plugin(plugin)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(messages.last(2)).to eq(
+          ['***STATUS*** combat-trainer still running 10 seconds after being stopped; not starting this hunt',
+           '***STATUS*** Stopping because combat-trainer could not be stopped']
+        )
+        expect(buddy).not_to have_received(:start_script)
+        expect(hooks).to eq([[:before_hunt, 100], [:after_hunt, 100, 0]])
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+        expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:combat_trainer_stuck)
+        expect(retreated_at).to eq(190)
+      end
+
+      # A stop_hunting that arrives while hunt waits for the old copy to exit
+      # used to be seen only on the first tick, after a fresh combat-trainer
+      # had been started (and was then stopped again at once).
+      it 'starts nothing when stop_hunting comes in while it waits for the old copy to exit' do
+        clock = bound_hunt_loop(buddy, on_pause: ->(c) { buddy.stop_hunting if c.elapsed == 1 })
+        old_copy = three_seconds_to_exit.new(clock)
+        running_copy = old_copy
+        $COMBAT_TRAINER = old_copy
+        allow(Script).to receive(:running?).with('combat-trainer') { running_copy&.running || false }
+        allow(buddy).to receive(:start_script) { running_copy = $COMBAT_TRAINER = fresh_combat_trainer }
+        after_hunt = []
+        plugin = Object.new
+        plugin.define_singleton_method(:after_hunt) { |b, counter:, **| after_hunt << [counter, b.hunt_stop_reason] }
+        HuntingBuddy.register_plugin(plugin)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy).not_to have_received(:start_script)
+        expect(after_hunt).to eq([[0, :manual_stop]])
+        expect(messages.last).to eq('***STATUS*** Stopping because manual intervention')
+      end
+
+      it "names stop_hunting's cause when one comes in while it waits for the old copy to exit" do
+        clock = bound_hunt_loop(buddy, on_pause: ->(c) { buddy.stop_hunting(:too_injured) if c.elapsed == 1 })
+        old_copy = three_seconds_to_exit.new(clock)
+        running_copy = old_copy
+        $COMBAT_TRAINER = old_copy
+        allow(Script).to receive(:running?).with('combat-trainer') { running_copy&.running || false }
+        allow(buddy).to receive(:start_script) { running_copy = $COMBAT_TRAINER = fresh_combat_trainer }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy).not_to have_received(:start_script)
+        expect(buddy.hunt_stop_reason).to eq(:too_injured)
+        expect(messages.last).to eq('***STATUS*** Stopping because you are too injured to hunt')
+      end
+
+      it 'starts nothing and moves on when next_hunt comes in while it waits for the old copy to exit' do
+        clock = bound_hunt_loop(buddy, on_pause: ->(c) { buddy.next_hunt if c.elapsed == 1 })
+        old_copy = three_seconds_to_exit.new(clock)
+        running_copy = old_copy
+        $COMBAT_TRAINER = old_copy
+        allow(Script).to receive(:running?).with('combat-trainer') { running_copy&.running || false }
+        allow(buddy).to receive(:start_script) { running_copy = $COMBAT_TRAINER = fresh_combat_trainer }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy).not_to have_received(:start_script)
+        expect(buddy.hunt_stop_reason).to eq(:next_hunt)
+        expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
+        # Skipped, not stopped: main goes on to the next hunt.
+        expect(messages.last).to eq('***STATUS*** Skipping hunt because next_hunt was called')
+        expect(messages).not_to include('***STATUS*** Stopping because manual intervention')
+      end
+
+      it 'says nothing about it and starts at once when combat-trainer is not running at hunt start' do
+        clock = bound_hunt_loop(buddy)
+        previous = three_seconds_to_exit.new(clock) # the previous run's handle, still saying running; its script long gone
+        $COMBAT_TRAINER = previous
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = fresh_combat_trainer }
+        allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER.equal?(fresh_combat_trainer) && fresh_combat_trainer.running }
+        seen = break_on_first_tick(clock)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(messages.grep(/already running/)).to be_empty
+        expect(previous.stopped_at).to be_nil
+        expect(seen[:first_tick_at]).to eq(0)
+        expect(buddy).to have_received(:start_script).once
+      end
+
+      # a next_hunt already set as the hunt starts can only have come
+      # in while the hunt was being set up (main clears one left over from
+      # between hunts at the top of each hunt; see '#main with next_hunt
+      # outside the hunt loop'). It used to be left for the first
+      # hunt_tick, so combat-trainer was started (and a running copy
+      # stopped) only to be stopped on tick 0. It now calls the hunt off
+      # right after before_hunt, as a stop_hunting does: nothing is started
+      # and no hunt_tick sees it. A combat-trainer already running is still
+      # stopped, as the start used to stop it: no hunt of this run would stop
+      # it otherwise. A next_hunt that comes in during the hunt still reaches
+      # the plugins' hunt_tick (see '#hunt lifecycle').
+      context 'with a next_hunt called while the hunt was being set up' do
+        let(:consumed) { [] }
+
+        before do
+          moradu_like = Object.new
+          seen = consumed
+          moradu_like.define_singleton_method(:hunt_tick) do |b, counter:|
+            if b.instance_variable_get(:@next_hunt)
+              b.instance_variable_set(:@next_hunt, false)
+              seen << counter
+            end
+            :break if counter == 2
+          end
+          HuntingBuddy.register_plugin(moradu_like)
+          buddy.next_hunt
+        end
+
+        it 'starts no combat-trainer and skips the hunt when none was running' do
+          bound_hunt_loop(buddy)
+          allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = fresh_combat_trainer }
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(buddy).not_to have_received(:start_script)
+          expect(consumed).to be_empty
+          expect(buddy.hunt_stop_reason).to eq(:next_hunt)
+          expect(messages).to eq(['***STATUS*** Skipping hunt because next_hunt was called'])
+        end
+
+        it 'stops a combat-trainer that was running, waits for it to exit and starts none' do
+          clock = bound_hunt_loop(buddy)
+          old_copy = three_seconds_to_exit.new(clock)
+          running_copy = old_copy
+          $COMBAT_TRAINER = old_copy
+          allow(Script).to receive(:running?).with('combat-trainer') { running_copy&.running || false }
+          allow(buddy).to receive(:start_script) { running_copy = $COMBAT_TRAINER = fresh_combat_trainer }
+          hooks = []
+          plugin = Object.new
+          plugin.define_singleton_method(:after_hunt) { |_buddy, counter:, **| hooks << [:after_hunt, clock.elapsed, counter] }
+          HuntingBuddy.register_plugin(plugin)
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(old_copy.stopped_at).to eq(0)
+          expect(old_copy.running).to be(false)
+          # after_hunt fires once the old copy is gone.
+          expect(hooks).to eq([[:after_hunt, 3, 0]])
+          expect(buddy).not_to have_received(:start_script)
+          expect(consumed).to be_empty
+          expect(buddy.hunt_stop_reason).to eq(:next_hunt)
+          expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+          expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
+          expect(messages).to eq(['***STATUS*** Skipping hunt because next_hunt was called',
+                                  '***STATUS*** combat-trainer is already running; stopping it as this hunt is skipped'])
+        end
+
+        it 'ends every hunt when the running combat-trainer outlives its kill' do
+          bound_hunt_loop(buddy)
+          stuck = Class.new do
+            def running = true
+            def stop = nil
+          end.new
+          $COMBAT_TRAINER = stuck
+          allow(Script).to receive(:running?).with('combat-trainer').and_return(true)
+          allow(buddy).to receive(:start_script)
+          allow(buddy).to receive(:stop_script)
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(buddy).not_to have_received(:start_script)
+          expect(buddy).to have_received(:stop_script).with('combat-trainer')
+          expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+          expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+          expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:combat_trainer_stuck)
+          expect(messages.last).to eq('***STATUS*** combat-trainer still running 10 seconds after being stopped; ending all hunting')
+        end
+
+        # A stop leaves a running combat-trainer alone here, as before
+        # (it never reached the start).
+        it 'leaves a combat-trainer that was running alone when a stop came in with the next_hunt' do
+          buddy.stop_hunting
+          clock = bound_hunt_loop(buddy)
+          old_copy = three_seconds_to_exit.new(clock)
+          $COMBAT_TRAINER = old_copy
+          allow(Script).to receive(:running?).with('combat-trainer') { old_copy.running }
+          allow(buddy).to receive(:start_script)
+
+          buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+          expect(old_copy.stopped_at).to be_nil
+          expect(buddy).not_to have_received(:start_script)
+          expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+          expect(messages).to be_empty
+        end
+      end
+
+      it "reports the cause of a stop_hunting that came in during the wait as the hunt's stop reason" do
+        clock = bound_hunt_loop(buddy, on_pause: lambda { |c|
+          next unless c.elapsed == 1
+
+          buddy.instance_variable_set(:@stop_hunting_cause, :combat_trainer_stopped) # as #hunt's missing-script check leaves it
+          buddy.stop_hunting
+        })
+        old_copy = three_seconds_to_exit.new(clock)
+        running_copy = old_copy
+        $COMBAT_TRAINER = old_copy
+        allow(Script).to receive(:running?).with('combat-trainer') { running_copy&.running || false }
+        allow(buddy).to receive(:start_script)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy).not_to have_received(:start_script)
+        expect(buddy.hunt_stop_reason).to eq(:combat_trainer_stopped)
+      end
+
+      it 'turns room descriptions back on before the retreat when it calls the hunt off' do
+        clock = bound_hunt_loop(buddy, on_pause: ->(c) { buddy.stop_hunting if c.elapsed == 1 })
+        old_copy = three_seconds_to_exit.new(clock)
+        running_copy = old_copy
+        $COMBAT_TRAINER = old_copy
+        allow(Script).to receive(:running?).with('combat-trainer') { running_copy&.running || false }
+        allow(buddy).to receive(:start_script)
+        events = []
+        allow(buddy).to receive(:fput) { |command| events << [:fput, command] }
+        allow(DRC).to receive(:retreat) { events << [:retreat] }
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, disable_room_descriptions: true))
+
+        expect(buddy).not_to have_received(:start_script)
+        expect(events).to eq([[:fput, 'flag description off'], [:fput, 'flag description on'], [:retreat]])
+      end
+    end
+
+    # Lich's Script.running? reads only the running list, but Script.start
+    # also refuses ("is already running") while a stopped copy is still on
+    # the stopping list with its cleanup unfinished (lich-5 lib/common/
+    # script.rb Script.__active_named_script). A start in that window used
+    # to be lost silently: no combat-trainer, and the hunt ended as "never
+    # started".
+    context "when Lich refuses this hunt's start (a stopped copy's cleanup still finishing)" do
+      let(:messages) { [] }
+      let(:fresh_combat_trainer) do
+        Class.new do
+          def running = !@stopped
+          def stop = (@stopped = true)
+        end.new
+      end
+
+      before do
+        allow(DRC).to receive(:message) { |message| messages << message }
+      end
+
+      it 'tries again a second later and hunts with the copy it starts' do
+        clock = bound_hunt_loop(buddy)
+        attempts = []
+        allow(buddy).to receive(:start_script) do |name, args|
+          attempts << [name, args, clock.elapsed]
+          next nil if attempts.size == 1 # Lich: "combat-trainer is already running"
+
+          $COMBAT_TRAINER = fresh_combat_trainer
+        end
+        seen = break_on_first_tick(clock)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: %w[d2], duration: 30))
+
+        expect(attempts).to eq([['combat-trainer', %w[d2], 0], ['combat-trainer', %w[d2], 1]])
+        expect(seen[:first_tick_at]).to eq(1)
+        expect(buddy.hunt_stop_reason).to be_nil
+        expect(fresh_combat_trainer.running).to be(false) # stopped at the end of the hunt
+      end
+
+      it 'gives up after five refusals, says so and ends every hunt' do
+        clock = bound_hunt_loop(buddy)
+        attempts = []
+        allow(buddy).to receive(:start_script) { attempts << clock.elapsed and nil }
+        after_hunt = []
+        plugin = Object.new
+        plugin.define_singleton_method(:hunt_tick) { |*, **| raise 'the hunt loop must not run' }
+        plugin.define_singleton_method(:after_hunt) { |b, counter:, **| after_hunt << [counter, b.hunt_stop_reason] }
+        HuntingBuddy.register_plugin(plugin)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(attempts).to eq([0, 1, 2, 3, 4])
+        expect(messages.last).to eq('***STATUS*** Stopping because Lich refused to start combat-trainer 5 times')
+        expect(messages.grep(/never started/)).to be_empty
+        expect(after_hunt).to eq([[0, :combat_trainer_stopped]])
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+        expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:combat_trainer_refused)
+        expect(buddy.instance_variable_get(:@combat_trainer_started)).to be(false)
+        expect(DRC).to have_received(:retreat).once
+      end
+    end
+
+    # The end-of-hunt kill leaving the hunt's own combat-trainer running used
+    # to end nothing: main ran the after scripts, the next hunt's before
+    # scripts, buffs and room search, and only the next hunt's start found
+    # the stuck copy, after another 190 s wait.
+    context "when the hunt's own combat-trainer is still running after the end-of-hunt kill" do
+      it 'ends every remaining hunt at once, as combat-trainer could not be stopped' do
+        clock = bound_hunt_loop(buddy)
+        stuck = Class.new do
+          def running = true
+          def stop = nil
+        end.new
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = stuck }
+        allow(buddy).to receive(:stop_script) # Lich's kill does not end it
+        retreated_at = nil
+        allow(DRC).to receive(:retreat) { retreated_at = clock.elapsed }
+        break_on_first_tick(clock)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(retreated_at).to eq(190)
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be(true)
+        expect(buddy.instance_variable_get(:@stop_hunting_cause)).to eq(:combat_trainer_stuck)
+        expect(buddy.instance_variable_get(:@combat_trainer_started)).to be(true) # on_death still stops it
+        expect(buddy.hunt_stop_reason).to be_nil # the plugin's :break; the stop reason is the hunt's own
+      end
+
+      it 'leaves stop_hunting alone when combat-trainer exits after the stop' do
+        clock = bound_hunt_loop(buddy)
+        allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = Class.new { def running = !@stopped; def stop = (@stopped = true) }.new }
+        break_on_first_tick(clock)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.instance_variable_get(:@stop_hunting)).to be_falsey
+        expect(buddy.instance_variable_get(:@combat_trainer_started)).to be(false)
+      end
+    end
   end
 
   # ===========================================================================
@@ -1306,7 +3993,7 @@ RSpec.describe HuntingBuddy do
       allow(buddy).to receive(:echo) { |message| echoes << message }
       allow(DRC).to receive(:message)
       allow(DRCT).to receive(:walk_to)
-      allow(DRC).to receive(:wait_for_script_to_complete) { |name, args| escorted << [name, args] }
+      allow(buddy).to receive(:run_blocking_script) { |name, args| escorted << [name, args] }
     end
 
     it 'pools the ordinary zones into one search, in list order' do
@@ -1386,11 +4073,20 @@ RSpec.describe HuntingBuddy do
       expect(escorted).to eq([['bescort', %w[ship_area board]]])
     end
 
-    it 'exits when no zone in the list has any rooms' do
+    it 'gives up, flagging the list for main to exit on, when no zone in the list has any rooms' do
       search_result(true)
 
-      expect { buddy.find_hunting_room?(%w[nowhere], 851) }.to raise_error(SystemExit)
+      expect(buddy.find_hunting_room?(%w[nowhere], 851)).to be false
+      expect(buddy.instance_variable_get(:@no_known_zone)).to be true
       expect(searched).to be_empty
+    end
+
+    it 'clears the unknown-zone flag on the next search' do
+      search_result(true)
+      buddy.find_hunting_room?(%w[nowhere], 851)
+
+      expect(buddy.find_hunting_room?(%w[rats], 851)).to be true
+      expect(buddy.instance_variable_get(:@no_known_zone)).to be false
     end
 
     it 'skips the hunt, without exiting, when the :zone: list is empty' do
@@ -1467,6 +4163,252 @@ RSpec.describe HuntingBuddy do
   end
 
   # ===========================================================================
+  # main: a hunt dropped because no room was found says why
+  # ===========================================================================
+  #
+  # The real #find_hunting_room? runs; only lich-5's DRCT.find_empty_room is
+  # stubbed, returning false as it does once hunting_room_max_searches rounds
+  # found no room. A hunt skipped this way is wound down like every other
+  # skipped hunt: its before scripts ran, so its during scripts are stopped
+  # and its after scripts run.
+
+  describe '#main when the room search finds no room' do
+    let(:buddy) { HuntingBuddy.allocate }
+    let(:events) { [] }
+
+    before do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(
+                                                sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [],
+                                                custom_hunting_zones: {}, hunting_buddies: [], hunting_nemesis: [],
+                                                hunting_room_min_mana: 0, hunting_room_strict_mana: false, hunting_room_max_searches: 30
+                                              ))
+      buddy.instance_variable_set(:@hunting_zones, { 'rats' => [1, 2], 'goblins' => [3, 4] })
+      buddy.instance_variable_set(:@escort_zones, {})
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 851))
+      allow(buddy).to receive(:check_bundling_rope)
+      allow(buddy).to receive(:check_prehunt_buffs)
+      allow(buddy).to receive_messages(need_boxes?: true, encumbered?: false)
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] }
+      allow(buddy).to receive(:run_blocking_script) { |name, args = []| events << [:run, name, args] }
+      allow(buddy).to receive(:start_script) { |name, _args| events << [:start, name] }
+      allow(buddy).to receive(:stop_script) { |name| events << [:stop, name] }
+      allow(Script).to receive(:running?).and_return(false)
+      allow(DRC).to receive(:message) { |message| events << [:message, message] }
+      allow(DRC).to receive(:bput).with('stow feet', any_args).and_return('Stow what?')
+      allow(DRC).to receive_messages(right_hand: nil, left_hand: nil)
+      allow(DRCA).to receive(:release_cyclics)
+      allow(DRCT).to receive(:walk_to)
+      allow(DRCT).to receive(:find_empty_room) do |rooms, *_rest|
+        events << [:search, rooms]
+        rooms != [1, 2] # every rats room is taken; the goblins have one free
+      end
+      allow(EquipmentManager).to receive(:new).and_return(double(wear_equipment_set?: true))
+    end
+
+    def run_main(*infos)
+      buddy.instance_variable_set(:@hunting_info, infos)
+      buddy.main
+    end
+
+    def messages = events.select { |event| event.first == :message }.map(&:last)
+
+    it 'says the hunt was skipped because no hunting room was found, runs its after scripts, then sets up the next hunt' do
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => ['prep'], 'after' => ['wrapup'] },
+               { :zone => 'goblins', 'args' => ['b'], 'before' => [], 'after' => [] })
+
+      expect(events).to eq([
+                             [:message, '***STATUS*** EXECUTE prep'],
+                             [:run, 'prep', []],
+                             [:search, [1, 2]],
+                             [:message, '***STATUS*** Skipping hunt because no hunting room was found'],
+                             [:message, '***STATUS*** EXECUTE wrapup'],
+                             [:run, 'wrapup', []],
+                             [:search, [3, 4]],
+                             [:hunt, ['b']],
+                             [:message, '***STATUS*** Returning to safe room: 851']
+                           ])
+    end
+
+    it 'says the hunt was skipped because it has no :zone: list when the hunt names no zone, and runs its after scripts' do
+      run_main({ 'args' => ['a'], 'before' => ['prep'], 'after' => ['wrapup'] })
+
+      expect(events).to eq([
+                             [:message, '***STATUS*** EXECUTE prep'],
+                             [:run, 'prep', []],
+                             [:message, '***STATUS*** Skipping hunt because it has no :zone: list'],
+                             [:message, '***STATUS*** EXECUTE wrapup'],
+                             [:run, 'wrapup', []],
+                             [:message, '***STATUS*** Returning to safe room: 851']
+                           ])
+    end
+
+    it 'runs the before and after scripts, and no hunt, for a hunt whose :zone: list is empty' do
+      run_main({ :zone => [], 'args' => ['a'], 'before' => ['prep'], 'after' => ['wrapup'], :duration => 30 })
+
+      expect(events.reject { |event| event.first == :message }).to eq([[:run, 'prep', []], [:run, 'wrapup', []]])
+      expect(buddy).not_to have_received(:hunt)
+    end
+
+    it 'stops the during scripts before the after scripts when the search finds no room' do
+      allow(Script).to receive(:running?) { |name| name == 'tendme' }
+
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'during' => ['tendme'], 'after' => ['wrapup'] })
+
+      expect(events).to eq([
+                             [:search, [1, 2]],
+                             [:message, '***STATUS*** Skipping hunt because no hunting room was found'],
+                             [:message, '***STATUS*** STOP tendme'],
+                             [:stop, 'tendme'],
+                             [:message, '***STATUS*** EXECUTE wrapup'],
+                             [:run, 'wrapup', []],
+                             [:message, '***STATUS*** Returning to safe room: 851']
+                           ])
+      expect(buddy).not_to have_received(:start_script)
+    end
+
+    # Only a next_hunt skip stops a combat-trainer someone else started; a
+    # hunt skipped for any other reason leaves it running, as a moons or
+    # encumbrance skip does.
+    it 'leaves a combat-trainer already running alone when the search finds no room' do
+      allow(Script).to receive(:running?) { |name| name == 'combat-trainer' }
+      allow(buddy).to receive(:stop_combat_trainer).and_return(true)
+
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'after' => ['wrapup'] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because no hunting room was found',
+                              '***STATUS*** EXECUTE wrapup',
+                              '***STATUS*** Returning to safe room: 851'])
+      expect(buddy).not_to have_received(:stop_combat_trainer)
+    end
+
+    it 'says the hunt was skipped because it has no :zone: list when the list is empty' do
+      run_main({ :zone => [], 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because it has no :zone: list',
+                              '***STATUS*** Returning to safe room: 851'])
+      expect(buddy).not_to have_received(:hunt)
+    end
+
+    it 'says no hunting room was found, and runs the after scripts, when a find_room plugin finds none' do
+      plugin = Object.new
+      plugin.define_singleton_method(:find_room) { |*_args| false }
+      HuntingBuddy.register_plugin(plugin)
+
+      run_main({ :zone => 'goblins', 'args' => ['a'], 'before' => [], 'after' => ['wrapup'] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because no hunting room was found',
+                              '***STATUS*** EXECUTE wrapup',
+                              '***STATUS*** Returning to safe room: 851'])
+      expect(events).to include([:run, 'wrapup', []])
+      expect(events).not_to include([:search, [3, 4]])
+    ensure
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    it 'says no hunting room was found when a find_room plugin takes a hunt with no :zone: list and finds none' do
+      plugin = Object.new
+      plugin.define_singleton_method(:find_room) { |*_args| false }
+      HuntingBuddy.register_plugin(plugin)
+
+      run_main({ 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because no hunting room was found',
+                              '***STATUS*** Returning to safe room: 851'])
+    ensure
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    it 'says the hunt has no :zone: list when a find_room plugin passes on a hunt with no zone' do
+      plugin = Object.new
+      plugin.define_singleton_method(:find_room) { |*_args| nil }
+      HuntingBuddy.register_plugin(plugin)
+
+      run_main({ 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because it has no :zone: list',
+                              '***STATUS*** Returning to safe room: 851'])
+    ensure
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    # A :zone: list that names no zone hunting-buddy knows is a yaml mistake:
+    # the script still exits, but only once the hunt's before scripts have
+    # been undone by its after scripts (its during scripts stopped first).
+    it 'stops the during scripts and runs the after scripts before exiting when no zone in the :zone: list is known' do
+      allow(Script).to receive(:running?) { |name| name == 'tendme' }
+
+      expect do
+        run_main({ :zone => 'nosuch', 'args' => ['a'], 'before' => ['prep'], 'during' => ['tendme'], 'after' => ['wrapup'] },
+                 { :zone => 'goblins', 'args' => ['b'], 'before' => [], 'after' => [] })
+      end.to raise_error(SystemExit)
+
+      expect(events).to eq([
+                             [:message, '***STATUS*** EXECUTE prep'],
+                             [:run, 'prep', []],
+                             [:message, 'Unable to look up any hunting rooms for your yaml-specified hunting :zone: list.'],
+                             [:message, "Check your yaml syntax and ensure your :zone:'s name matches base-hunting.yaml or your custom zone name."],
+                             [:message, '***STATUS*** STOP tendme'],
+                             [:stop, 'tendme'],
+                             [:message, '***STATUS*** EXECUTE wrapup'],
+                             [:run, 'wrapup', []]
+                           ])
+    end
+
+    it 'exits on an unknown :zone: list even when a next_hunt comes in during the search, running the after scripts once' do
+      plugin = Object.new
+      plugin.define_singleton_method(:find_room) do |hunting_buddy, *_args|
+        hunting_buddy.next_hunt
+        nil
+      end
+      HuntingBuddy.register_plugin(plugin)
+
+      expect do
+        run_main({ :zone => 'nosuch', 'args' => ['a'], 'before' => [], 'after' => ['wrapup'] },
+                 { :zone => 'goblins', 'args' => ['b'], 'before' => [], 'after' => [] })
+      end.to raise_error(SystemExit)
+
+      expect(events.count([:run, 'wrapup', []])).to eq(1)
+      expect(events).not_to include([:search, [3, 4]])
+    ensure
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    it 'does not carry a no-zone skip over to the next hunt whose search finds no room' do
+      run_main({ 'args' => ['a'], 'before' => [], 'after' => [] },
+               { :zone => 'rats', 'args' => ['b'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because it has no :zone: list',
+                              '***STATUS*** Skipping hunt because no hunting room was found',
+                              '***STATUS*** Returning to safe room: 851'])
+    end
+
+    it 'gives only the next_hunt reason when a next_hunt called the search off' do
+      allow(DRCT).to receive(:find_empty_room) do |rooms, *_rest|
+        buddy.next_hunt
+        events << [:search, rooms]
+        false
+      end
+
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq([HuntingBuddy::NEXT_HUNT_SKIP_MESSAGE, '***STATUS*** Returning to safe room: 851'])
+    end
+
+    it 'gives only the stop reason when a stop_hunting called the search off' do
+      allow(DRCT).to receive(:find_empty_room) do |rooms, *_rest|
+        buddy.stop_hunting
+        events << [:search, rooms]
+        false
+      end
+
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Stopping all hunting because manual intervention',
+                              '***STATUS*** Returning to safe room: 851'])
+    end
+  end
+
+  # ===========================================================================
   # main: staying in the room between hunts in the same zone
   # ===========================================================================
 
@@ -1537,7 +4479,7 @@ RSpec.describe HuntingBuddy do
 
     it 'does not take the escort out again when the next hunt stays put after an escort hunt' do
       exits = []
-      allow(DRC).to receive(:wait_for_script_to_complete) { |name, args = []| exits << args if name == 'bescort' }
+      allow(buddy).to receive(:run_blocking_script) { |name, args = []| exits << args if name == 'bescort' }
       enter_escort = -> { buddy.instance_variable_set(:@exit, %w[manor exit]) }
 
       expect(searches_for(['my_spot'], 500, { 'my_spot' => [500] }, on_search: enter_escort)).to eq(1)
@@ -1581,8 +4523,10 @@ RSpec.describe HuntingBuddy do
       allow(DRC).to receive(:retreat)
       allow(DRStats).to receive(:health).and_return(100)
       allow(Script).to receive(:running?).and_return(false)
+      allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
       allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = Class.new { def running = !@stopped; def stop = (@stopped = true) }.new }
-      allow(buddy).to receive_messages(pause: nil, clear: nil, fput: nil, yiamura_all_done?: true)
+      allow(buddy).to receive_messages(fput: nil, yiamura_all_done?: true)
+      bound_hunt_loop(buddy)
 
       buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], stop_on_low_skills: [skills]))
 
@@ -1600,8 +4544,10 @@ RSpec.describe HuntingBuddy do
       allow(DRC).to receive(:retreat)
       allow(DRStats).to receive(:health).and_return(100)
       allow(Script).to receive(:running?).and_return(false)
+      allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
       allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = Class.new { def running = !@stopped; def stop = (@stopped = true) }.new }
-      allow(buddy).to receive_messages(pause: nil, clear: nil, fput: nil, yiamura_all_done?: true)
+      allow(buddy).to receive_messages(fput: nil, yiamura_all_done?: true)
+      bound_hunt_loop(buddy)
 
       allow(buddy).to receive(:should_stop_for_high_skills?).and_return(true)
       buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], stop_on_high_skills: [%w[Evasion Tactics]]))
@@ -1695,9 +4641,11 @@ RSpec.describe HuntingBuddy do
       allow(DRC).to receive(:retreat)
       allow(DRStats).to receive(:health).and_return(100)
       allow(Script).to receive(:running?).and_return(false)
+      allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
       allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = Class.new { def running = !@stopped; def stop = (@stopped = true) }.new }
       # Skills are done but a raised yiamura keeps the hunt going.
-      allow(buddy).to receive_messages(pause: nil, clear: nil, fput: nil, encumbered?: false, yiamura_all_done?: false)
+      allow(buddy).to receive_messages(fput: nil, encumbered?: false, yiamura_all_done?: false)
+      bound_hunt_loop(buddy)
       stopper = Object.new
       stopper.define_singleton_method(:hunt_tick) { |_buddy, counter:| :break if counter.positive? }
       HuntingBuddy.register_plugin(stopper)
@@ -1747,7 +4695,7 @@ RSpec.describe HuntingBuddy do
       allow(buddy).to receive(:start_script) { |name, _args| events << [:start, name] && running << name }
       allow(buddy).to receive(:stop_script) { |name| events << [:stop, name] && running.delete(name) }
       allow(Script).to receive(:running?) { |name| running.include?(name) }
-      allow(DRC).to receive(:wait_for_script_to_complete) { |name, args = []| events << [:run, name, args] }
+      allow(buddy).to receive(:run_blocking_script) { |name, args = []| events << [:run, name, args] }
       allow(DRC).to receive(:message) { |message| events << [:message, message] }
       allow(DRC).to receive(:retreat) { events << [:retreat] }
       allow(DRC).to receive(:bput).with('stow feet', any_args).and_return('Stow what?')
@@ -1801,12 +4749,12 @@ RSpec.describe HuntingBuddy do
       expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
     end
 
-    it 'runs before but not after when no hunting room is found' do
+    it 'runs before and after, but not the hunt, when no hunting room is found' do
       allow(buddy).to receive(:find_hunting_room?).and_return(false)
 
       run_main(hunt_info)
 
-      expect(without_messages).to eq([[:run, 'prep', []]])
+      expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
     end
 
     it 'stops all hunting, running after, when stop_hunting was called during an earlier hunt' do
@@ -1829,6 +4777,282 @@ RSpec.describe HuntingBuddy do
       expect(after_first.reject { |e| e.first == :message }).to eq([[:retreat], [:stop, 'tendme'], [:run, 'second-after', []]])
       expect(events).not_to include([:hunt, ['b']])
       expect(events.count([:run, 'prep', []])).to eq(1)
+    end
+
+    # After a safety Vanish the after scripts run only once the character has
+    # left: a 'khri stop' in them ended the Vanish in the hunting room, 1.6 s
+    # before the walk out (in-game canary, Barrask 2026-12-13 20:17:02).
+    describe 'after scripts following a safety Vanish' do
+      before { allow(DRCT).to receive(:walk_to) { |room| events << [:walk, room] } }
+
+      after { $COMBAT_TRAINER = nil }
+
+      def unseen_after_vanish(unseen)
+        Class.new { define_method(:hidden_after_vanish?) { unseen } }.new
+      end
+
+      it 'walks to the safe room first, then runs the after scripts, while still unseen' do
+        allow(buddy).to receive(:hunt) do |plan|
+          events << [:hunt, plan.args]
+          $COMBAT_TRAINER = unseen_after_vanish(true)
+          buddy.stop_hunting(:ct_vanish)
+        end
+
+        run_main(hunt_info('after' => ['khri-stop']))
+
+        order = without_messages.select { |event| [:walk, :run].include?(event.first) }
+        expect(order.index([:walk, 851])).to be < order.index([:run, 'khri-stop', []])
+        expect(events).to include([:message, '***STATUS*** Leaving for the safe room before the after scripts: still unseen after a Vanish'])
+      end
+
+      it 'runs the after scripts in the hunting room, then walks, when no Vanish left the character unseen' do
+        allow(buddy).to receive(:hunt) do |plan|
+          events << [:hunt, plan.args]
+          $COMBAT_TRAINER = unseen_after_vanish(false)
+        end
+
+        run_main(hunt_info('after' => ['khri-stop']))
+
+        order = without_messages.select { |event| [:walk, :run].include?(event.first) }
+        expect(order.index([:run, 'khri-stop', []])).to be < order.index([:walk, 851])
+        expect(events.map(&:last)).not_to include(a_string_matching(/Leaving for the safe room/))
+      end
+
+      it 'walks to the safe room before the after scripts of a bleed stop while still unseen' do
+        allow(buddy).to receive(:hunt) do |plan|
+          events << [:hunt, plan.args]
+          $COMBAT_TRAINER = unseen_after_vanish(true)
+          buddy.stopped_for_bleeding = true
+        end
+
+        run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+        order = without_messages.select { |event| [:walk, :run].include?(event.first) }
+        expect(order.index([:walk, 851])).to be < order.index([:run, 'second-after', []])
+      end
+    end
+
+    # a bleed stop after a safety Vanish keeps the thief hidden, like the
+    # after-hunt retreat does.
+    it 'skips the bleed retreat, and says why, while combat-trainer reports the character unseen after a Vanish' do
+      $COMBAT_TRAINER = Class.new { def hidden_after_vanish? = true }.new
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] && buddy.stopped_for_bleeding = true }
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).not_to include([:retreat])
+      expect(events).to include([:message, 'Not retreating: still unseen after a Vanish.'])
+      expect(events).not_to include([:hunt, ['b']])
+      expect(without_messages.last).to eq([:run, 'second-after', []])
+    ensure
+      $COMBAT_TRAINER = nil
+    end
+
+    it 'still retreats on a bleed stop when combat-trainer reports the character seen' do
+      $COMBAT_TRAINER = Class.new { def hidden_after_vanish? = false }.new
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] && buddy.stopped_for_bleeding = true }
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events.count([:retreat])).to eq(1)
+      expect(events).not_to include([:message, 'Not retreating: still unseen after a Vanish.'])
+    ensure
+      $COMBAT_TRAINER = nil
+    end
+
+    # combat-trainer's :bleeding stop comes in through stop_hunting;
+    # with hunting-buddy's own bleed check on (the same
+    # stop_hunting_if_bleeding key) stopped_for_bleeding is set too. The
+    # stop path is checked first, so it must wind down as a bleed stop:
+    # retreat, stop tendme, then the next hunt's after scripts.
+    it 'ends all hunting as a bleed stop (retreat, tendme stop) after a :bleeding stop_hunting that also left stopped_for_bleeding' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting(:bleeding)
+        buddy.stopped_for_bleeding = true
+      end
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']), hunt_info('args' => ['b'], 'during' => ['second-during'], 'after' => ['second-after']))
+
+      after_first = events.drop_while { |event| event != [:message, '***STATUS*** Stopping all hunting because bleeding'] }
+      expect(after_first.reject { |e| e.first == :message }).to eq([[:retreat], [:stop, 'tendme'], [:run, 'second-after', []]])
+      expect(events).not_to include([:hunt, ['b']])
+      expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because you are bleeding'])
+      expect(events.count([:retreat])).to eq(1)
+    end
+
+    # a :bleeding stop_hunting alone (combat-trainer's bleed stop with
+    # hunting-buddy's own check off, as the deprecated safety_exit_on_bleeding
+    # alone leaves it) winds down as a bleed stop too.
+    it 'ends all hunting as a bleed stop (retreat, tendme stop) after a :bleeding stop_hunting with stopped_for_bleeding unset' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting(:bleeding)
+      end
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']), hunt_info('args' => ['b'], 'during' => ['second-during'], 'after' => ['second-after']))
+
+      after_first = events.drop_while { |event| event != [:message, '***STATUS*** Stopping all hunting because bleeding'] }
+      expect(after_first.reject { |e| e.first == :message }).to eq([[:retreat], [:stop, 'tendme'], [:run, 'second-after', []]])
+      expect(events).not_to include([:hunt, ['b']])
+    end
+
+    # a stop with any other cause keeps the plain stop path, with no
+    # retreat, even when you happen to be bleeding by then.
+    it 'keeps the plain stop path, without a retreat, for a stop_hunting with another cause' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting(:ct_vanish)
+      end
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because combat-trainer stopped to escape with Khri Vanish'])
+      expect(events).not_to include([:retreat])
+      expect(without_messages.last).to eq([:run, 'second-after', []])
+    end
+
+    # #main checks for a bleed stop only at the top of the next hunt.
+    # When the bleed ended the last (or only) hunt, its loop just ends, so
+    # tendme must still be stopped (and the bleed line said) before the walk
+    # to the safe room. The hunt itself has already retreated and run its
+    # after scripts, so neither is repeated.
+    it 'stops tendme and says so before the safe-room walk when a combat-trainer :bleeding stop ends the only hunt' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting(:bleeding)
+        buddy.stopped_for_bleeding = true
+      end
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']))
+
+      expect(events.reject { |event| event.first == :message && event.last.match?(/EXECUTE|STOP /) }).to eq([
+                                                                                                              [:run, 'prep', []], [:find_room, ['rats']], [:start, 'perf'], [:hunt, ['a']],
+                                                                                                              [:stop, 'perf'], [:run, 'wrapup', ['x']],
+                                                                                                              [:message, '***STATUS*** Stopping all hunting because bleeding'], [:stop, 'tendme'],
+                                                                                                              [:message, '***STATUS*** Returning to safe room: 851']
+                                                                                                            ])
+    end
+
+    it 'stops tendme before the safe-room walk when a :bleeding stop_hunting alone ends the last of two hunts' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting(:bleeding) if plan.args == ['b']
+      end
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']), hunt_info('args' => ['b'], 'during' => ['second-during'], 'after' => ['second-after']))
+
+      tail = events.drop_while { |event| event != [:hunt, ['b']] }
+                   .reject { |event| event.first == :message && event.last.match?(/EXECUTE|STOP /) }
+      expect(tail).to eq([
+                           [:hunt, ['b']], [:stop, 'second-during'], [:run, 'second-after', []],
+                           [:message, '***STATUS*** Stopping all hunting because bleeding'], [:stop, 'tendme'],
+                           [:message, '***STATUS*** Returning to safe room: 851']
+                         ])
+    end
+
+    it "stops tendme before the safe-room walk when hunting-buddy's own bleed check ends the only hunt" do
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] && buddy.stopped_for_bleeding = true }
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']))
+
+      expect(events.last(3)).to eq([
+                                     [:message, '***STATUS*** Stopping all hunting because bleeding'], [:stop, 'tendme'],
+                                     [:message, '***STATUS*** Returning to safe room: 851']
+                                   ])
+      expect(events).not_to include([:retreat])
+    end
+
+    it 'winds a bleed stop down once when the next hunt already wound it down at its top' do
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] && buddy.stop_hunting(:bleeding) }
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']), hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events.count([:message, '***STATUS*** Stopping all hunting because bleeding'])).to eq(1)
+      expect(events.count([:stop, 'tendme'])).to eq(1)
+    end
+
+    it 'leaves tendme running when a stop with another cause ends the only hunt' do
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] && buddy.stop_hunting(:ct_vanish) }
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']))
+
+      expect(events).not_to include([:stop, 'tendme'])
+      expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because bleeding'])
+    end
+
+    # #hunt ends all hunting with stop_hunting's flag and the
+    # :combat_trainer_stopped cause when the combat-trainer script is gone
+    # (see '#hunt waits for combat-trainer'); main then ends every remaining
+    # hunt the way it does for a manual stop, saying why.
+    it 'ends every remaining hunt after combat-trainer stopped: this hunt\'s after, then the next hunt\'s after, and no later hunt' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting
+        buddy.instance_variable_set(:@stop_hunting_cause, :combat_trainer_stopped) # as #hunt leaves it
+      end
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']), hunt_info('args' => ['c'], 'after' => ['third-after']))
+
+      expect(events).not_to include([:hunt, ['b']])
+      expect(without_messages.drop_while { |event| event != [:hunt, ['a']] })
+        .to eq([[:hunt, ['a']], [:stop, 'tendme'], [:run, 'wrapup', ['x']], [:run, 'second-after', []]])
+      stop_all = events.index([:message, '***STATUS*** Stopping all hunting because combat-trainer is not running'])
+      expect(stop_all).to be > events.index([:run, 'wrapup', ['x']])
+      expect(stop_all).to be < events.index([:run, 'second-after', []])
+      expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    # A stop for being too injured to search (the room search sets that
+    # cause) says so, not manual intervention or combat-trainer.
+    it 'says you are too injured when all hunting stopped because the room search found you too injured' do
+      allow(buddy).to receive(:find_hunting_room?) do |zones, *_|
+        events << [:find_room, zones]
+        buddy.stop_hunting
+        buddy.instance_variable_set(:@stop_hunting_cause, :too_injured) # as the room search leaves it
+        true
+      end
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because you are too injured to hunt'])
+      expect(events.flatten.grep(/combat-trainer is not running|manual intervention/)).to be_empty
+    end
+
+    # #hunt leaves :combat_trainer_stuck when a combat-trainer already
+    # running at hunt start outlived its kill; the rest of the hunts end
+    # saying that, not that combat-trainer is not running.
+    it 'says combat-trainer could not be stopped when an earlier copy outlived its kill' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting
+        buddy.instance_variable_set(:@stop_hunting_cause, :combat_trainer_stuck) # as #hunt leaves it
+      end
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).not_to include([:hunt, ['b']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because combat-trainer could not be stopped'])
+    end
+
+    it 'says Lich refused to start combat-trainer when #hunt gave up on its start' do
+      allow(buddy).to receive(:hunt) do |plan|
+        events << [:hunt, plan.args]
+        buddy.stop_hunting
+        buddy.instance_variable_set(:@stop_hunting_cause, :combat_trainer_refused) # as #hunt leaves it
+      end
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).not_to include([:hunt, ['b']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because Lich refused to start combat-trainer'])
     end
 
     it 'runs before and after, but not the hunt, when the stop_on skills are already done' do
@@ -1971,6 +5195,757 @@ RSpec.describe HuntingBuddy do
   end
 
   # ===========================================================================
+  # A stop during a hunt's setup
+  # ===========================================================================
+  #
+  # $HUNTING_BUDDY.stop_hunting (a fleet manager's stop, the
+  # coordinator, combat-trainer's SafetyProcess) can land while main is still
+  # setting a hunt up: in a before script, the prehunt buffs or the room
+  # search. main ends all hunting at the next step, rather than finishing
+  # the setup (the room search can run 30 rounds, each with a 20-40 s wait)
+  # and starting the during scripts for a hunt that returns at once.
+  describe '#main with a stop during hunt setup' do
+    let(:buddy) { HuntingBuddy.allocate }
+    let(:events) { [] }
+    let(:running) { [] }
+    let(:settings) do
+      OpenStruct.new(sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [], custom_hunting_zones: {},
+                     hunting_buddies: [], hunting_nemesis: [], empty_hunting_room_messages: ['Is anyone hunting here?'],
+                     hunting_room_min_mana: 0, hunting_room_strict_mana: false, hunting_room_max_searches: 30)
+    end
+
+    def hunt_info(overrides = {})
+      { :zone => 'rats', :duration => 30, 'args' => ['a'], 'before' => ['prep'], 'after' => ['wrapup x'], 'during' => ['tendme'] }.merge(overrides)
+    end
+
+    def run_main(*infos)
+      buddy.instance_variable_set(:@hunting_info, infos)
+      buddy.main
+    end
+
+    def without_messages = events.reject { |event| event.first == :message }
+
+    def count_of(kind) = events.count { |event| event.first == kind }
+
+    # Stand-in for lich-5 DRCT.find_empty_room (common-travel.rb,
+    # find_empty_room_search): with prefer_buddies a buddy pass walks every
+    # room once and asks the predicate only in a reached room holding a
+    # friend (and no nemesis); then each attempt walks to every room and asks
+    # the predicate in each room it reached (@unreachable rooms are skipped);
+    # a room it accepts is then checked for mana when min_mana is set (with
+    # strict_mana a room short of mana never counts); after a pass with no
+    # room it walks to the idle room and waits 20-40 s, up to max attempts.
+    # Copied from lich-5 upstream/main 722399f (common-travel.rb lines
+    # 579-705, last changed in 818ec9a); left out: the non-strict mana relax
+    # pass, MAX_UNREACHABLE_SEARCHES and the buddy pass's rejected-room skip.
+    # Re-check it against lich-5 when find_empty_room changes there.
+    def lich_find_empty_room(rooms, idle_room, predicate, min_mana, _strict_mana, max_attempts, prefer_buddies)
+      unreachable = @unreachable || []
+      if prefer_buddies
+        events << [:buddy_pass]
+        rooms.each do |room|
+          events << [:walk, room]
+          DRCT.walk_to(room)
+          next if unreachable.include?(room)
+          next unless (DRRoom.pcs & UserVars.friends).any? && (DRRoom.pcs & UserVars.hunting_nemesis).none?
+
+          suitable = predicate.call(1)
+          suitable &&= DRCA.perc_mana >= min_mana if min_mana.positive?
+          return true if suitable
+        end
+      end
+      (1..max_attempts).each do |attempt|
+        events << [:attempt, attempt]
+        rooms.each do |room|
+          events << [:walk, room]
+          DRCT.walk_to(room)
+          next if unreachable.include?(room)
+
+          suitable = predicate.call(attempt)
+          suitable &&= DRCA.perc_mana >= min_mana if min_mana.positive?
+          return true if suitable
+        end
+        events << [:walk, idle_room] << [:idle_pause]
+        @on_idle_pause&.call
+      end
+      false
+    end
+
+    before do
+      buddy.instance_variable_set(:@settings, settings)
+      buddy.instance_variable_set(:@hunting_zones, { 'rats' => [1, 2] })
+      buddy.instance_variable_set(:@escort_zones, { 'ship' => { 'base' => 10, 'area' => 'ship_area', 'enter' => 'board' } })
+      buddy.instance_variable_set(:@hunting_buddies_max, 2)
+      allow(buddy).to receive(:check_bundling_rope)
+      allow(buddy).to receive(:check_prehunt_buffs) { events << [:buffs] }
+      allow(buddy).to receive_messages(need_boxes?: true, encumbered?: false)
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] }
+      allow(buddy).to receive(:start_script) { |name, _args| events << [:start, name] && running << name }
+      allow(buddy).to receive(:stop_script) { |name| events << [:stop, name] && running.delete(name) }
+      allow(buddy).to receive(:run_blocking_script) { |name, args = []| events << [:run, name, args] }
+      allow(buddy).to receive(:pause)
+      allow(buddy).to receive(:waitrt?)
+      allow(buddy).to receive(:fput) { |command| events << [:fput, command] }
+      allow(Script).to receive(:running?) { |name| running.include?(name) }
+      allow(DRC).to receive(:message) { |message| events << [:message, message] }
+      allow(DRC).to receive(:retreat) { events << [:retreat] }
+      allow(DRC).to receive(:bput).with('stow feet', any_args).and_return('Stow what?')
+      # Every room has someone hiding in it, so the search never takes one.
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && 'Roundtime: 3 sec.' }
+      allow(buddy).to receive(:reget).and_return(['You search around for a moment.', 'You notice the vague silhouette of Mallory.'])
+      allow(DRC).to receive_messages(right_hand: nil, left_hand: nil)
+      allow(DRCA).to receive(:release_cyclics)
+      allow(DRCA).to receive(:perc_mana) { events << [:perc_mana] && 5 }
+      allow(DRCMM).to receive(:moons_visible?).and_return(true)
+      allow(DRCT).to receive(:walk_to)
+      allow(DRCT).to receive(:find_empty_room) { |*args| lich_find_empty_room(*args) }
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 999))
+      allow(EquipmentManager).to receive(:new).and_return(double(wear_equipment_set?: true))
+      DRRoom.pcs = []
+      DRRoom.group_members = []
+    end
+
+    it 'runs no more before scripts, buffs, search, during scripts or hunt after a stop in a before script, and runs its after scripts' do
+      allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+        events << [:run, name, args]
+        buddy.stop_hunting if name == 'prep'
+      end
+
+      run_main(hunt_info('before' => ['prep', 'second-prep']), hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(DRCT).to have_received(:walk_to).with(851)
+    end
+
+    # the cause a stop_hunting caller passes reaches main's status line.
+    it "says the stop's cause when it ends all hunting after a stop with a cause in a before script" do
+      allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+        events << [:run, name, args]
+        buddy.stop_hunting(:too_injured) if name == 'prep'
+      end
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because you are too injured to hunt'])
+      expect(events.flatten.grep(/manual intervention/)).to be_empty
+    end
+
+    it "says the stop's cause as it enters a hunt a stop with a cause called off during the escort" do
+      allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+        events << [:run, name, args]
+        buddy.stop_hunting(:ct_stunned) if args == %w[ship_area board]
+      end
+
+      run_main(hunt_info(zone: ['ship']))
+
+      expect(events).to include([:message, '***STATUS*** Stopping because combat-trainer stopped for a stun at low health'])
+      expect(events.flatten.grep(/manual intervention/)).to be_empty
+    end
+
+    it 'does not search for a room or start the hunt after a stop during the prehunt buffs, and runs its after scripts' do
+      allow(buddy).to receive(:check_prehunt_buffs) { events << [:buffs] && buddy.stop_hunting }
+
+      run_main(hunt_info)
+
+      expect(without_messages).to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    it 'ends the room search at the next room after a stop during a SEARCH of an occupied room: no more rounds, no during scripts, no hunt' do
+      allow(DRC).to receive(:bput).with('search', any_args) do
+        events << [:search]
+        buddy.stop_hunting # lands while the first room is being searched
+        'Roundtime: 3 sec.'
+      end
+
+      run_main(hunt_info)
+
+      expect([count_of(:attempt), count_of(:search), count_of(:idle_pause)]).to eq([1, 1, 0])
+      expect(events.select { |event| event.first == :fput }).to be_empty
+      expect(without_messages.reject { |event| %i[attempt walk search].include?(event.first) })
+        .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(buddy.instance_variable_get(:@walking)).to be false
+    end
+
+    # An empty room: without the checks after the SEARCH and in the listen
+    # loop the room check would say the empty-room line, listen 10 s, take
+    # the room and enter the hunt only to stop it.
+    it 'calls off the room check of an empty room after a stop during its SEARCH: no say, no listen, no hunt' do
+      allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.stop_hunting && 'Roundtime: 3 sec.' }
+
+      run_main(hunt_info)
+
+      expect([count_of(:attempt), count_of(:search), count_of(:fput)]).to eq([1, 1, 0])
+      expect(buddy).not_to have_received(:pause)
+      expect(without_messages.reject { |event| %i[attempt walk search].include?(event.first) })
+        .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    it 'calls off the room check of an empty room after a stop while it listens: no more listening, no hunt' do
+      allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+      pauses = 0
+      allow(buddy).to receive(:pause) { buddy.stop_hunting if (pauses += 1) == 3 }
+
+      run_main(hunt_info)
+
+      expect([count_of(:attempt), count_of(:search), count_of(:fput), pauses]).to eq([1, 1, 1, 3])
+      expect(events).not_to include([:hunt, ['a']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'], [:run, 'wrapup', ['x']])
+    end
+
+    # The loop-top check: a stop already pending when a hunt comes up ends
+    # all hunting there, before the enough-boxes skip (which runs no scripts).
+    it 'stops all hunting, running the after scripts, when a stop is pending at a boxes hunt you have enough boxes for' do
+      allow(buddy).to receive(:need_boxes?).and_return(false)
+      buddy.stop_hunting
+
+      run_main(hunt_info('boxes' => true))
+
+      expect(without_messages).to eq([[:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(events).not_to include([:message, '***STATUS*** Skipping hunt because have enough boxes'])
+    end
+
+    # a stop pending with a bleed stop winds down as the bleed stop
+    # (retreat, then tendme stop), whatever the stop's cause: you are
+    # bleeding either way.
+    it 'winds a stop pending with a bleeding stop at the top of a hunt down as the bleed stop: retreat, tendme stop, after scripts' do
+      buddy.stop_hunting
+      buddy.stopped_for_bleeding = true
+      running << 'tendme'
+
+      run_main(hunt_info)
+
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because bleeding'])
+      expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(without_messages).to eq([[:retreat], [:stop, 'tendme'], [:run, 'wrapup', ['x']]])
+    end
+
+    it 'ends the room search at the first room of the next round after a stop during the wait between rounds' do
+      @on_idle_pause = -> { buddy.stop_hunting }
+
+      run_main(hunt_info)
+
+      expect([count_of(:attempt), count_of(:search)]).to eq([2, 2])
+      expect(events).not_to include([:hunt, ['a']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    # Answering "this room will do" would not end lich-5's search: it still
+    # percs the room's mana, and with hunting_room_strict_mana a room short of
+    # mana keeps the search going.
+    it 'ends the room search without checking mana, with hunting_room_strict_mana and a mana minimum' do
+      settings.hunting_room_min_mana = 30
+      settings.hunting_room_strict_mana = true
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.stop_hunting && 'Roundtime: 3 sec.' }
+
+      run_main(hunt_info)
+
+      expect([count_of(:attempt), count_of(:search), count_of(:perc_mana)]).to eq([1, 1, 0])
+      expect(events).not_to include([:hunt, ['a']])
+    end
+
+    # With prefer_buddies, lich-5's buddy pass asks the room check only in a
+    # room holding a friend, so a stop during it takes effect at the first
+    # room of the empty-room pass that follows (the buddy pass is not cut
+    # short without a lich-5 change).
+    it 'with prefer_buddies, ends the room search at the first room of the empty-room pass, before any SEARCH' do
+      allow(DRCT).to receive(:walk_to) { |room| buddy.stop_hunting if room == 1 }
+
+      run_main(hunt_info('prefer_buddies' => true))
+
+      expect(events.select { |event| %i[buddy_pass attempt walk].include?(event.first) })
+        .to eq([[:buddy_pass], [:walk, 1], [:walk, 2], [:attempt, 1], [:walk, 1]])
+      expect([count_of(:search), count_of(:idle_pause)]).to eq([0, 0])
+      expect(events).not_to include([:hunt, ['a']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'], [:run, 'wrapup', ['x']])
+    end
+
+    it 'skips a room the walk could not reach and ends the room search at the next room it reached' do
+      @unreachable = [1]
+      allow(DRCT).to receive(:walk_to) { |room| buddy.stop_hunting if room == 1 }
+
+      run_main(hunt_info)
+
+      expect(events.select { |event| event.first == :walk }).to eq([[:walk, 1], [:walk, 2]])
+      expect(count_of(:search)).to eq(0)
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    it 'does not take the fallback escort zone after a stop during the search, and runs the after scripts' do
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.stop_hunting && 'Roundtime: 3 sec.' }
+
+      run_main(hunt_info(zone: %w[rats ship]))
+
+      expect(events.select { |event| event[0..1] == [:run, 'bescort'] }).to be_empty
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'], [:run, 'wrapup', ['x']])
+    end
+
+    # Once a room is found (here: an escort zone entered) the hunt still runs
+    # its plugins' before_hunt/after_hunt (a find_room plugin's room claim is
+    # released in after_hunt) and the escort out, as for a stop during the
+    # hunt; only the during scripts are no longer started just to be stopped.
+    it 'starts no during scripts but still enters and leaves the hunt after a stop while taking the escort in' do
+      allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+        events << [:run, name, args]
+        buddy.stop_hunting if args == %w[ship_area board]
+      end
+
+      run_main(hunt_info(zone: ['ship']))
+
+      expect(without_messages).to eq([
+                                       [:run, 'prep', []], [:buffs], [:run, 'bescort', %w[ship_area board]],
+                                       [:hunt, ['a']], [:run, 'bescort', %w[ship_area exit]], [:run, 'wrapup', ['x']]
+                                     ])
+      expect(events).to include([:message, '***STATUS*** Stopping because manual intervention'])
+      expect(events).not_to include([:message, '***STATUS*** STOP tendme'])
+    end
+
+    it 'does not take a leading escort zone after a stop during the walk to its base, and runs the after scripts' do
+      allow(DRCT).to receive(:walk_to) { |room| buddy.stop_hunting if room == 10 }
+
+      run_main(hunt_info(zone: ['ship']))
+
+      expect(without_messages).to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+      expect(buddy.instance_variable_get(:@exit)).to be_nil
+    end
+
+    it 'does not take the fallback escort zone after a stop during the walk to its base, and runs the after scripts' do
+      settings.hunting_room_max_searches = 1
+      allow(DRCT).to receive(:walk_to) { |room| buddy.stop_hunting if room == 10 }
+
+      run_main(hunt_info(zone: %w[rats ship]))
+
+      expect(events.select { |event| event[0..1] == [:run, 'bescort'] }).to be_empty
+      expect(events).not_to include([:hunt, ['a']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'], [:run, 'wrapup', ['x']])
+      expect(buddy.instance_variable_get(:@exit)).to be_nil
+    end
+
+    it 'does not run the prehunt buff after a stop during the walk to the buffing room' do
+      settings.waggle_sets = { 'prehunt' => { 'Bless' => {} } }
+      buddy.instance_variable_set(:@prehunt_buff_waggle, 'prehunt')
+      buddy.instance_variable_set(:@prehunt_buffing_room, 77)
+      allow(buddy).to receive(:check_prehunt_buffs).and_call_original
+      allow(DRCT).to receive(:walk_to) { |room| buddy.stop_hunting if room == 77 }
+
+      run_main(hunt_info)
+
+      expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    it 'does not restock after a stop during the bundling rope trip' do
+      settings.sell_loot_skip_bank = false
+      allow(buddy).to receive(:check_bundling_rope) { buddy.stop_hunting }
+
+      run_main(hunt_info)
+
+      expect(without_messages).to eq([[:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+    end
+
+    # Not bleeding: the too-injured stop takes the room the search was in
+    # (lich-5 returns it as found), so the hunt is entered and left as for a
+    # stop after a room is found, saying why.
+    it 'enters and leaves the hunt without its during scripts when the search found you too injured, not bleeding' do
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && "You're not in any condition to be searching around." }
+      allow(buddy).to receive(:bleeding?).and_return(false)
+
+      run_main(hunt_info)
+
+      expect(without_messages.reject { |event| %i[attempt walk search].include?(event.first) })
+        .to eq([[:run, 'prep', []], [:buffs], [:hunt, ['a']], [:run, 'wrapup', ['x']]])
+      expect(count_of(:search)).to eq(1)
+      expect(events).to include([:message, '***STATUS*** Stopping because you are too injured to hunt'])
+      expect(events).not_to include([:message, '***STATUS*** STOP tendme'])
+    end
+
+    # With a mana minimum (not a Moon Mage or Trader) lich-5 PERCs the
+    # too-injured room, finds it short and moves on; the room check then ends
+    # the search at the next room, so all hunting stops.
+    it 'stops all hunting when the too-injured room is short of mana, without searching another room' do
+      settings.hunting_room_min_mana = 30
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && "You're not in any condition to be searching around." }
+      allow(buddy).to receive(:bleeding?).and_return(false)
+
+      run_main(hunt_info)
+
+      expect([count_of(:search), count_of(:perc_mana), count_of(:attempt)]).to eq([1, 1, 1])
+      expect(events).not_to include([:hunt, ['a']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because you are too injured to hunt'], [:run, 'wrapup', ['x']])
+    end
+
+    it 'still retreats and stops tendme, not the during scripts, when the search found you too injured and bleeding' do
+      allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && "You're not in any condition to be searching around." }
+      allow(buddy).to receive(:bleeding?).and_return(true)
+      running << 'tendme'
+
+      run_main(hunt_info('during' => ['perf']))
+
+      expect(without_messages.reject { |event| %i[attempt walk search].include?(event.first) })
+        .to eq([[:run, 'prep', []], [:buffs], [:retreat], [:stop, 'tendme'], [:run, 'wrapup', ['x']]])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because bleeding'])
+    end
+
+    it 'searches and hunts as before when no stop comes' do
+      allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+
+      run_main(hunt_info)
+
+      expect(without_messages.reject { |event| %i[attempt walk search fput].include?(event.first) })
+        .to eq([[:run, 'prep', []], [:buffs], [:start, 'tendme'], [:hunt, ['a']], [:stop, 'tendme'], [:run, 'wrapup', ['x']]])
+    end
+
+    # $HUNTING_BUDDY.next_hunt ("end the current hunt and move on to
+    # the next") called while main sets a hunt up used to be ignored until
+    # the hunt loop: the before scripts, buffs, room search and the
+    # combat-trainer start all ran, then the hunt stopped on tick 0. Setup
+    # now honours it at the same steps as a stop, but skips only this hunt:
+    # its after scripts run, then the next hunt is set up as usual. One left
+    # over from outside a hunt (between hunts, or while the run was being
+    # built) is cleared at the top of each hunt.
+    context 'when next_hunt is called instead of stop_hunting' do
+      before do
+        # Later hunts start in the zone you are in: no second room search.
+        allow(buddy).to receive(:in_hunting_zone?).and_return(true)
+        # The next_hunt still pending as #hunt is called (nil before any was).
+        allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args, buddy.instance_variable_get(:@next_hunt) || false] }
+      end
+
+      def search_noise = %i[attempt walk search fput]
+
+      it 'skips only this hunt after a next_hunt in a before script: no more of its before scripts, buffs, search, during scripts or hunt' do
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          buddy.next_hunt if name == 'prep'
+        end
+
+        run_main(hunt_info('before' => %w[prep second-prep]), hunt_info('args' => ['b'], 'before' => ['prep-b'], 'after' => ['second-after']))
+
+        expect(without_messages).to eq([
+                                         [:run, 'prep', []], [:run, 'wrapup', ['x']],
+                                         [:run, 'prep-b', []], [:buffs], [:start, 'tendme'], [:hunt, ['b'], false], [:stop, 'tendme'],
+                                         [:run, 'second-after', []]
+                                       ])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+        expect(events.grep(->(event) { event.last.to_s.include?('Stopping all hunting') })).to be_empty
+        # Used up by the skip: hunt 2 has no leftover to drop.
+        expect(events).not_to include([:message, '***STATUS*** Ignoring next_hunt called between hunts'])
+      end
+
+      # As the hunt's start would have: no hunt of this run stops it
+      # otherwise, and the after scripts and the walk to the safe room would
+      # run beside it.
+      it 'stops a combat-trainer already running before the after scripts of a hunt a next_hunt skipped' do
+        $COMBAT_TRAINER = nil
+        running << 'combat-trainer'
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          buddy.next_hunt if name == 'prep'
+        end
+
+        run_main(hunt_info)
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:stop, 'combat-trainer'], [:run, 'wrapup', ['x']]])
+        expect(events.filter_map { |kind, text| text if kind == :message && text.match?(/Skipping hunt|already running/) })
+          .to eq(['***STATUS*** Skipping hunt because next_hunt was called',
+                  '***STATUS*** combat-trainer is already running; stopping it as this hunt is skipped'])
+      end
+
+      # main clears the leftover before it says so: one that comes in while
+      # the line prints was called during this hunt's setup and skips it.
+      it 'keeps a next_hunt that comes in while it reports dropping a leftover one, and skips the hunt for it' do
+        buddy.next_hunt
+        allow(DRC).to receive(:message) do |message|
+          events << [:message, message]
+          buddy.next_hunt if message == '***STATUS*** Ignoring next_hunt called between hunts'
+        end
+
+        run_main(hunt_info)
+
+        expect(without_messages).to eq([[:run, 'wrapup', ['x']]])
+        expect(events.filter_map { |kind, text| text if kind == :message && text.match?(/next_hunt/) })
+          .to eq(['***STATUS*** Ignoring next_hunt called between hunts',
+                  '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+
+      it 'does not search for a room or start the hunt after a next_hunt during the prehunt buffs, and runs its after scripts' do
+        allow(buddy).to receive(:check_prehunt_buffs) { events << [:buffs] && buddy.next_hunt }
+
+        run_main(hunt_info)
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+        expect(buddy.instance_variable_get(:@next_hunt)).to be(false)
+      end
+
+      it 'does not run the prehunt buff after a next_hunt during the walk to the buffing room' do
+        settings.waggle_sets = { 'prehunt' => { 'Bless' => {} } }
+        buddy.instance_variable_set(:@prehunt_buff_waggle, 'prehunt')
+        buddy.instance_variable_set(:@prehunt_buffing_room, 77)
+        allow(buddy).to receive(:check_prehunt_buffs).and_call_original
+        allow(DRCT).to receive(:walk_to) { |room| buddy.next_hunt if room == 77 }
+
+        run_main(hunt_info)
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+
+      it 'ends the room search at the next room after a next_hunt during a SEARCH: no more rounds, no during scripts, no hunt' do
+        allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.next_hunt && 'Roundtime: 3 sec.' }
+
+        run_main(hunt_info)
+
+        expect([count_of(:attempt), count_of(:search), count_of(:idle_pause), count_of(:fput)]).to eq([1, 1, 0, 0])
+        expect(without_messages.reject { |event| search_noise.include?(event.first) })
+          .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+        expect(buddy.instance_variable_get(:@walking)).to be false
+      end
+
+      # An empty room: without the check after the SEARCH the room check
+      # would say the empty-room line, listen 10 s and take the room.
+      it 'calls off the room check of an empty room after a next_hunt during its SEARCH: no say, no listen, no hunt' do
+        allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+        allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.next_hunt && 'Roundtime: 3 sec.' }
+
+        run_main(hunt_info)
+
+        expect([count_of(:attempt), count_of(:search), count_of(:fput)]).to eq([1, 1, 0])
+        expect(buddy).not_to have_received(:pause)
+        expect(without_messages.reject { |event| search_noise.include?(event.first) })
+          .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+
+      it 'ends the room search at the first room of the next round after a next_hunt during the wait between rounds' do
+        @on_idle_pause = -> { buddy.next_hunt }
+
+        run_main(hunt_info)
+
+        expect([count_of(:attempt), count_of(:search)]).to eq([2, 2])
+        expect(events.any? { |event| event.first == :hunt }).to be false
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'], [:run, 'wrapup', ['x']])
+      end
+
+      it 'calls off the room check of an empty room after a next_hunt while it listens: no more listening, no hunt' do
+        allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+        pauses = 0
+        allow(buddy).to receive(:pause) { buddy.next_hunt if (pauses += 1) == 3 }
+
+        run_main(hunt_info)
+
+        expect([count_of(:search), pauses]).to eq([1, 3])
+        expect(events.any? { |event| event.first == :hunt }).to be false
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'], [:run, 'wrapup', ['x']])
+      end
+
+      it 'does not walk to or take the fallback escort zone after a next_hunt during the search' do
+        allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.next_hunt && 'Roundtime: 3 sec.' }
+
+        run_main(hunt_info(zone: %w[rats ship]))
+
+        expect(DRCT).not_to have_received(:walk_to).with(10)
+        expect(events.select { |event| event[0..1] == [:run, 'bescort'] }).to be_empty
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'], [:run, 'wrapup', ['x']])
+      end
+
+      it 'does not take a leading escort zone after a next_hunt during the walk to its base' do
+        allow(DRCT).to receive(:walk_to) { |room| buddy.next_hunt if room == 10 }
+
+        run_main(hunt_info(zone: ['ship']))
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+        expect(buddy.instance_variable_get(:@exit)).to be_nil
+      end
+
+      # Once a room is found the call-off is #hunt's (it keeps the plugins'
+      # before_hunt/after_hunt paired and says why); main only leaves the
+      # during scripts unstarted and still takes the escort out.
+      it 'starts no during scripts but hands the hunt its pending next_hunt after one while taking the escort in' do
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          buddy.next_hunt if args == %w[ship_area board]
+        end
+
+        run_main(hunt_info(zone: ['ship']))
+
+        expect(without_messages).to eq([
+                                         [:run, 'prep', []], [:buffs], [:run, 'bescort', %w[ship_area board]],
+                                         [:hunt, ['a'], true], [:run, 'bescort', %w[ship_area exit]], [:run, 'wrapup', ['x']]
+                                       ])
+        expect(events.grep(->(event) { event.last.to_s.start_with?('***STATUS*** Stopping') })).to be_empty
+      end
+
+      it 'clears a next_hunt called during the previous hunt\'s after scripts: the next hunt is set up and hunted in full' do
+        allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          buddy.next_hunt if name == 'wrapup'
+        end
+
+        run_main(hunt_info, hunt_info('args' => ['b'], 'before' => ['prep-b'], 'after' => ['second-after']))
+
+        steps = without_messages.reject { |event| search_noise.include?(event.first) }
+        expect(steps).to eq([
+                              [:run, 'prep', []], [:buffs], [:start, 'tendme'], [:hunt, ['a'], false],
+                              [:stop, 'tendme'], [:run, 'wrapup', ['x']],
+                              [:run, 'prep-b', []], [:buffs], [:start, 'tendme'], [:hunt, ['b'], false],
+                              [:stop, 'tendme'], [:run, 'second-after', []]
+                            ])
+        expect(events).not_to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+        # Dropped, but not silently: said once, between wrapup and hunt 2's before scripts.
+        expect(events.count([:message, '***STATUS*** Ignoring next_hunt called between hunts'])).to eq(1)
+        expect(events.index([:message, '***STATUS*** Ignoring next_hunt called between hunts'])).to be_between(events.index([:run, 'wrapup', ['x']]), events.index([:run, 'prep-b', []]))
+      end
+
+      it 'clears a next_hunt called while the run was being built (here: during the restock): the first hunt goes ahead' do
+        settings.sell_loot_skip_bank = false
+        allow(buddy).to receive(:reget).and_return(['You search around for a moment.'])
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          buddy.next_hunt if name == 'restock'
+        end
+
+        run_main(hunt_info)
+
+        expect(without_messages.reject { |event| search_noise.include?(event.first) })
+          .to eq([[:run, 'restock', []], [:run, 'prep', []], [:buffs], [:start, 'tendme'], [:hunt, ['a'], false], [:stop, 'tendme'], [:run, 'wrapup', ['x']]])
+        expect(events.count([:message, '***STATUS*** Ignoring next_hunt called between hunts'])).to eq(1)
+        expect(events.index([:message, '***STATUS*** Ignoring next_hunt called between hunts'])).to be < events.index([:run, 'prep', []])
+      end
+
+      it 'ends all hunting when a stop and a next_hunt both come in during a before script' do
+        allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+          events << [:run, name, args]
+          (buddy.next_hunt && buddy.stop_hunting) if name == 'prep'
+        end
+
+        run_main(hunt_info, hunt_info('args' => ['b'], 'before' => ['prep-b'], 'after' => ['second-after']))
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+        expect(events).not_to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+
+      # The stop is checked first at every setup step, not only after the
+      # before scripts: skipping first would run this hunt's after scripts,
+      # then end all hunting at the next hunt and run its after scripts too.
+      it 'ends all hunting when a stop and a next_hunt both come in during the prehunt buffs' do
+        allow(buddy).to receive(:check_prehunt_buffs) { events << [:buffs] && buddy.next_hunt && buddy.stop_hunting }
+
+        run_main(hunt_info, hunt_info('args' => ['b'], 'before' => ['prep-b'], 'after' => ['second-after']))
+
+        expect(without_messages).to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+        expect(events).not_to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+
+      it 'ends all hunting when a stop and a next_hunt both come in during the room search' do
+        allow(DRC).to receive(:bput).with('search', any_args) { events << [:search] && buddy.next_hunt && buddy.stop_hunting && 'Roundtime: 3 sec.' }
+
+        run_main(hunt_info, hunt_info('args' => ['b'], 'before' => ['prep-b'], 'after' => ['second-after']))
+
+        expect(without_messages.reject { |event| search_noise.include?(event.first) })
+          .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
+        expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
+        expect(events).not_to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
+      end
+    end
+  end
+
+  # ===========================================================================
+  # next_hunt between hunts, through main and the real #hunt
+  # ===========================================================================
+  #
+  # Ported from the audit's caller-stop proof (example B): a next_hunt called
+  # while hunt 1's after scripts ran (the user, or a plugin, asking to move on
+  # while the hunt winds down) carried into hunt 2: its before scripts, room
+  # search and combat-trainer start-up all ran, then hunt 2 ended on its first
+  # tick as manual intervention. main now clears it at the top of hunt 2.
+  describe '#main with next_hunt outside the hunt loop' do
+    let(:buddy) { HuntingBuddy.allocate }
+    let(:events) { [] }
+    let(:combat_trainer_class) do
+      Class.new do
+        def running = !@stopped
+        def stop = (@stopped = true)
+      end
+    end
+
+    before do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [],
+                                                             health_threshold: 0, stop_hunting_if_bleeding: false))
+      buddy.instance_variable_set(:@stop_on_familiar_drag, false)
+      allow(DRStats).to receive(:health).and_return(100)
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 100))
+      allow(DRC).to receive(:message) { |message| events << [:message, message] }
+      allow(DRC).to receive(:verify_script).and_return(true)
+      allow(DRC).to receive(:retreat)
+      allow(DRC).to receive(:bput).with('stow feet', any_args).and_return('Stow what?')
+      allow(DRC).to receive_messages(right_hand: nil, left_hand: nil)
+      allow(DRCA).to receive(:release_cyclics)
+      allow(DRCT).to receive(:walk_to)
+      allow(EquipmentManager).to receive(:new).and_return(double(wear_equipment_set?: true))
+      allow(Script).to receive(:running?).and_return(false)
+      allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+      allow(buddy).to receive(:start_script) do |name, args|
+        events << [:start, name, args]
+        $COMBAT_TRAINER = combat_trainer_class.new
+      end
+      allow(buddy).to receive(:fput)
+      allow(buddy).to receive_messages(encumbered?: false, need_boxes?: true, in_hunting_zone?: true)
+      allow(buddy).to receive(:check_bundling_rope)
+      allow(buddy).to receive(:check_prehunt_buffs)
+      allow(buddy).to receive(:find_hunting_room?) { events << [:find_room] && true }
+      bound_hunt_loop(buddy)
+      ticks = events
+      plugin = Object.new
+      plugin.define_singleton_method(:hunt_tick) do |_buddy, counter:|
+        ticks << [:tick, counter]
+        :break if counter == 2
+      end
+      HuntingBuddy.register_plugin(plugin)
+    end
+
+    after do
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      $COMBAT_TRAINER = nil
+    end
+
+    it 'hunts the next hunt in full after a next_hunt during the previous hunt\'s after scripts' do
+      allow(buddy).to receive(:run_blocking_script) do |name, _args = []|
+        events << [:run, name]
+        buddy.next_hunt if name == 'wrapup1' # `;e $HUNTING_BUDDY.next_hunt` while hunt 1 winds down
+      end
+      buddy.instance_variable_set(:@hunting_info, [
+                                    { :zone => 'rats', :duration => 30, 'args' => ['one'], 'before' => ['prep1'], 'after' => ['wrapup1'] },
+                                    { :zone => 'rats', :duration => 30, 'args' => ['two'], 'before' => ['prep2'], 'after' => ['wrapup2'] }
+                                  ])
+
+      buddy.main
+
+      hunt_two = events.drop_while { |event| event != [:run, 'wrapup1'] }.drop(1)
+      expect(hunt_two.reject { |event| event.first == :message }).to eq([
+                                                                          [:run, 'prep2'], [:start, 'combat-trainer', ['two']],
+                                                                          [:tick, 0], [:tick, 1], [:tick, 2], [:run, 'wrapup2']
+                                                                        ])
+      expect(hunt_two.map(&:last).grep(/manual intervention|Skipping hunt/)).to be_empty
+      expect(hunt_two.first).to eq([:message, '***STATUS*** Ignoring next_hunt called between hunts'])
+      expect(buddy.hunt_stop_reason).to be_nil
+    end
+  end
+
+  # ===========================================================================
   # Smaller helpers
   # ===========================================================================
 
@@ -2022,6 +5997,57 @@ RSpec.describe HuntingBuddy do
     end
   end
 
+  # combat-trainer publishes $COMBAT_TRAINER as its #initialize starts,
+  # seconds before its processes exist, and the handle is nil before that. A
+  # hunt that goes on without a ready combat-trainer (30 s start wait) asks
+  # over_box_limit? in that window.
+  describe '#over_box_limit?' do
+    let(:buddy) { HuntingBuddy.allocate }
+
+    after(:each) { $COMBAT_TRAINER = nil }
+
+    it 'is falsy, not an error, while $COMBAT_TRAINER is still nil' do
+      $COMBAT_TRAINER = nil
+
+      expect(buddy.over_box_limit?).to be_nil
+    end
+
+    it 'is falsy, not an error, while combat-trainer is being built and has no loot process yet' do
+      $COMBAT_TRAINER = double('CombatTrainer being built')
+      allow($COMBAT_TRAINER).to receive(:get_process).with('loot').and_return(nil)
+
+      expect(buddy.over_box_limit?).to be_nil
+    end
+
+    it "is the loot process's answer once combat-trainer is built: true at box_loot_limit" do
+      $COMBAT_TRAINER = double('CombatTrainer')
+      allow($COMBAT_TRAINER).to receive(:get_process).with('loot').and_return(double('LootProcess', at_box_limit?: true))
+
+      expect(buddy.over_box_limit?).to be(true)
+    end
+
+    # The real LootProcess, so the box count is the one combat-trainer keeps.
+    # The game answers a ground box's "stow <box>" with "You put your <box> in
+    # your <container>.", and that stow has to bring the count to the limit.
+    it "turns true once combat-trainer's loot process puts away the box that makes 30 of 30 (\"You put your coffer in your traveler's pack.\")" do
+      loot = LootProcess.allocate
+      { loot_specials: [], gem_nouns: [], box_nouns: %w[coffer strongbox], box_loot_limit: 30, current_box_count: 29 }
+        .each { |name, value| loot.instance_variable_set(:"@#{name}", value) }
+      %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      allow(loot).to receive(:pause)
+      allow(DRC).to receive(:bput).with('stow coffer', any_args) do |_command, *patterns|
+        line = "You put your coffer in your traveler's pack."
+        patterns.flatten.lazy.map { |p| line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself).to_a.first.to_s
+      end
+      $COMBAT_TRAINER = double('CombatTrainer')
+      allow($COMBAT_TRAINER).to receive(:get_process).with('loot').and_return(loot)
+
+      expect(buddy.over_box_limit?).to be(false)
+      loot.stow_loot('coffer', double('GameState'))
+      expect(buddy.over_box_limit?).to be(true)
+    end
+  end
+
   describe '#yiamura_all_done?' do
     let(:buddy) { HuntingBuddy.allocate }
 
@@ -2052,45 +6078,148 @@ RSpec.describe HuntingBuddy do
     end
   end
 
-  describe '#execute_actions' do
+  # ===========================================================================
+  # Blocking scripts (restock, before/after actions, prehunt buffs, bescort)
+  # are hunting-buddy's children, so Lich stops them when it dies
+  # ===========================================================================
+  #
+  # Lich registers a script started with Script.start_child as the starting
+  # script's child and, when that script dies, stops its children before its
+  # before_dying runs (lich-5 v5.25.1 script.rb Script.start_child,
+  # __stop_children; covered by lich-5's script_lifecycle_spec). A script
+  # started any other way (DRC.wait_for_script_to_complete starts it with
+  # start_script and hands the handle back only after it ended) survives the
+  # kill: a bescort or restock could walk into the hunting zone with no
+  # combat-trainer.
+  describe 'blocking scripts' do
     let(:buddy) { HuntingBuddy.allocate }
+    let(:started) { [] }
+    let(:pauses) { [] }
 
-    it 'runs each action as a script name followed by its arguments' do
-      allow(DRC).to receive(:message)
-      allow(DRC).to receive(:wait_for_script_to_complete)
-
-      buddy.execute_actions(['sell-loot', 'buff prehunt now'])
-
-      expect(DRC).to have_received(:wait_for_script_to_complete).with('sell-loot', []).ordered
-      expect(DRC).to have_received(:wait_for_script_to_complete).with('buff', %w[prehunt now]).ordered
+    # A started script that finishes after `checks` running? checks.
+    def child_script(checks = 0)
+      remaining = checks
+      double('Script', running?: false).tap do |script|
+        allow(script).to receive(:running?) { (remaining -= 1) >= 0 }
+      end
     end
-  end
-
-  describe '#check_prehunt_buffs' do
-    let(:buddy) { HuntingBuddy.allocate }
 
     before do
-      buddy.instance_variable_set(:@prehunt_buff_waggle, 'prehunt_buffs')
-      buddy.instance_variable_set(:@prehunt_buffing_room, 1234)
-      allow(DRCT).to receive(:walk_to)
+      allow(DRC).to receive(:message)
+      allow(DRC).to receive(:verify_script).and_return(true)
       allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(DRCT).to receive(:walk_to)
+      allow(buddy).to receive(:pause) { |seconds = 1| pauses << seconds }
+      allow(Script).to receive(:start_child) { |name, args| started << [name, args] && child_script }
     end
 
-    it 'walks to the buffing room and runs buff with the waggle set when it exists' do
-      buddy.instance_variable_set(:@settings, OpenStruct.new(waggle_sets: { 'prehunt_buffs' => {} }))
+    describe '#run_blocking_script' do
+      it 'starts the script as a child of hunting-buddy, quoting an argument that has a space' do
+        buddy.run_blocking_script('buff', ['prehunt', 'two words'])
 
-      buddy.check_prehunt_buffs
+        expect(started).to eq([['buff', 'prehunt "two words"']])
+        expect(DRC).not_to have_received(:wait_for_script_to_complete)
+      end
 
-      expect(DRCT).to have_received(:walk_to).with(1234)
-      expect(DRC).to have_received(:wait_for_script_to_complete).with('buff', ['prehunt_buffs'])
+      it 'starts a script with no arguments with an empty argument string' do
+        buddy.run_blocking_script('restock')
+
+        expect(started).to eq([['restock', '']])
+      end
+
+      it 'waits two seconds, then half a second at a time until the script has ended, and returns it' do
+        script = child_script(3)
+        allow(Script).to receive(:start_child).and_return(script)
+
+        expect(buddy.run_blocking_script('sell-loot')).to be(script)
+        expect(pauses).to eq([2, 0.5, 0.5, 0.5])
+      end
+
+      it 'waits on that script itself, not on the visible script list (a hidden parent hides its children)' do
+        script = child_script(1)
+        allow(Script).to receive(:start_child).and_return(script)
+        allow(Script).to receive(:running).and_return([])
+
+        buddy.run_blocking_script('sell-loot')
+
+        expect(pauses).to eq([2, 0.5])
+      end
+
+      it 'returns nil without waiting when Lich does not start the script' do
+        allow(Script).to receive(:start_child).and_return(nil)
+
+        expect(buddy.run_blocking_script('no-such-script')).to be_nil
+        expect(pauses).to be_empty
+      end
+
+      it 'still tries to start a script verify_script cannot find, as DRC.wait_for_script_to_complete does' do
+        allow(DRC).to receive(:verify_script).and_return(false)
+
+        buddy.run_blocking_script('custom-thing', ['x'])
+
+        expect(DRC).to have_received(:verify_script).with('custom-thing')
+        expect(started).to eq([%w[custom-thing x]])
+      end
     end
 
-    it 'does nothing when the waggle set is missing' do
-      buddy.instance_variable_set(:@settings, OpenStruct.new(waggle_sets: {}))
+    describe '#execute_actions' do
+      it 'runs each action, in order, as a child script with its arguments' do
+        buddy.execute_actions(['sell-loot', 'buff prehunt now'])
 
-      buddy.check_prehunt_buffs
+        expect(started).to eq([['sell-loot', ''], ['buff', 'prehunt now']])
+      end
 
-      expect(DRCT).not_to have_received(:walk_to)
+      it 'waits for each action to end before starting the next' do
+        allow(Script).to receive(:start_child) { |name, _args| started << [name, pauses.size] && child_script(2) }
+
+        buddy.execute_actions(%w[first second])
+
+        expect(started).to eq([['first', 0], ['second', 3]])
+      end
+    end
+
+    describe '#check_prehunt_buffs' do
+      before do
+        buddy.instance_variable_set(:@prehunt_buff_waggle, 'prehunt_buffs')
+        buddy.instance_variable_set(:@prehunt_buffing_room, 1234)
+      end
+
+      it 'walks to the buffing room and runs buff with the waggle set as a child script when the set exists' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(waggle_sets: { 'prehunt_buffs' => {} }))
+
+        buddy.check_prehunt_buffs
+
+        expect(DRCT).to have_received(:walk_to).with(1234)
+        expect(started).to eq([%w[buff prehunt_buffs]])
+      end
+
+      it 'does nothing when the waggle set is missing' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(waggle_sets: {}))
+
+        buddy.check_prehunt_buffs
+
+        expect(DRCT).not_to have_received(:walk_to)
+        expect(started).to be_empty
+      end
+    end
+
+    describe '#enter_escort_zone' do
+      it 'walks to the escort base and takes bescort in as a child script' do
+        expect(buddy.enter_escort_zone({ 'base' => 9, 'area' => 'ship_area', 'enter' => 'board' })).to be(true)
+
+        expect(DRCT).to have_received(:walk_to).with(9)
+        expect(started).to eq([['bescort', 'ship_area board']])
+        expect(buddy.instance_variable_get(:@exit)).to eq(%w[ship_area exit])
+      end
+
+      it 'takes no escort and leaves @exit unset after a stop during the walk to the base' do
+        allow(DRCT).to receive(:walk_to) { buddy.stop_hunting }
+
+        expect(buddy.enter_escort_zone({ 'base' => 9, 'area' => 'ship_area', 'enter' => 'board' })).to be(false)
+
+        expect(started).to be_empty
+        expect(buddy.instance_variable_get(:@exit)).to be_nil
+      end
     end
   end
 

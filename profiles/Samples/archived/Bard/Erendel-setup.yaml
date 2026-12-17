@@ -357,32 +357,26 @@ gear:
 #Armor
 - :adjective: small
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: shirt
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: mask
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: pants
-  :is_leather: true
   :is_worn: true
 - :adjective: ring
   :name: greaves
@@ -416,13 +410,10 @@ gear:
   :lodges: true
   :swappable: true
 - :name: stonebow
-  :is_leather: true
   :wield: true
 - :name: shortbow
-  :is_leather: true
   :wield: true
 - :name: sling
-  :is_leather: true
   :wield: true
 - :adjective: light
   :name: spear

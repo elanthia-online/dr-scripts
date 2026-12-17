@@ -709,32 +709,26 @@ gear:
 #ARMOR
 - :adjective: small
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: mask
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: assassin
   :name: leathers
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: coarse
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: pants
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
@@ -781,15 +775,12 @@ gear:
 - :name: nightstick
   :wield: true
 - :name: sling
-  :is_leather: true
   :wield: true
 - :adjective: cypress
   :name: bow
-  :is_leather: true
   :wield: true
 - :adjective: maple
   :name: stonebow
-  :is_leather: true
   :wield: true
 
 ##################################################################

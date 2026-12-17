@@ -216,6 +216,43 @@ RSpec.describe Athletics do
     end
   end
 
+  # ;trade runs ';athletics stationary' while a caravan leads you, so
+  # stationary must never pick a routine that walks you somewhere else.
+  describe '#train with stationary' do
+    let(:athletics) do
+      described_class.allocate.tap do |a|
+        a.instance_variable_set(:@settings, OpenStruct.new(climbing_target: 'cliffs'))
+        a.instance_variable_set(:@swimming_target, { 'rooms' => [1, 2] })
+        a.instance_variable_set(:@climbing_target, { 'id' => 3, 'target' => 'wall' })
+      end
+    end
+    let(:args) { OpenStruct.new(stationary: true) }
+
+    before do
+      %i[train_with_rope climb_cliffs climb_wyvern climb_branch climb_xalas swim_loop climb_practice
+         crossing_athletics riverhaven_athletics].each { |routine| allow(athletics).to receive(routine) }
+    end
+
+    it 'climbs the rope in place when you have one, even with a climbing target set' do
+      athletics.train(args, true, 'Crossing')
+      expect(athletics).to have_received(:train_with_rope).with(true)
+      expect(athletics).not_to have_received(:climb_cliffs)
+    end
+
+    it 'trains nothing and says why when you have no rope' do
+      athletics.train(args, false, 'Crossing')
+      expect(DRC).to have_received(:message).with(/needs a climbing rope/)
+      %i[train_with_rope climb_cliffs swim_loop climb_practice crossing_athletics].each do |routine|
+        expect(athletics).not_to have_received(routine)
+      end
+    end
+
+    it 'still follows the climbing target without stationary (unchanged)' do
+      athletics.train(OpenStruct.new, true, 'Crossing')
+      expect(athletics).to have_received(:climb_cliffs)
+    end
+  end
+
   # Uses the real song ladder and rank table so the specs track data changes.
   describe 'climbing rope song' do
     let(:perform_data) { YAML.load_file(File.expand_path('../data/base-perform.yaml', __dir__)) }

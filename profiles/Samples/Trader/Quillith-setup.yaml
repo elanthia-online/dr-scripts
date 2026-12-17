@@ -136,21 +136,18 @@ gear:
 # trader jewelry
 - :adjective: platinum
   :name: ring
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :skip_repair: true
 
 - :adjective: ruby
   :name: necklace
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :skip_repair: true
 
 - :adjective: orichalcum
   :name: ring
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :skip_repair: true
@@ -158,90 +155,76 @@ gear:
 # actual equipment
 - :adjective: insulated
   :name: mask
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 
 - :adjective: insulated
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 
 - :adjective: quilted
   :name: shirt
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 
 - :adjective: plate
   :name: gauntlets
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 
 - :adjective: plate
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 
 - :adjective: skirmisher
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 
 - :adjective: iron
   :name: bracer
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 
 - :adjective: forester's
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 
 - :adjective: walking
   :name: cane
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :wield: true
 
 - :adjective: heavy
   :name: book
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :wield: true
 
 - :adjective: war
   :name: axe
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :wield: true
 
 - :adjective: slender
   :name: rapier
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :wield: true
 
 - :adjective: black
   :name: sling
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :wield: true
 
 - :adjective: raven
   :name: figurine
-  :is_leather: false
   :skip_repair: true
   :hinders_lockpicking: false
   :is_worn: false

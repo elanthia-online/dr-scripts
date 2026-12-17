@@ -13,6 +13,14 @@ no_kill_all
 class Tome
   @@tome = nil
 
+  # TAP replies that mean the tome is not on the character. Any other failed
+  # TAP (immobile, a timeout) is temporary, so the script waits instead.
+  TOME_NOT_FOUND_PATTERNS = [
+    /^What were you referring to/,
+    /^I could not find/,
+    /^I don't know what you are referring to/
+  ].freeze
+
   def self.tome
     @@tome
   end
@@ -138,7 +146,15 @@ class Tome
 
       pause_scripts if @passive
       unless DRCI.get_item?(@@tome)
+        # TAP before unpausing: a resumed script's own "What were you
+        # referring to?" would otherwise look like the tome is gone.
+        tap_reply = DRCI.tap(@@tome).to_s
         DRC.safe_unpause_list @scripts_to_unpause if @passive
+        if TOME_NOT_FOUND_PATTERNS.any? { |pattern| pattern.match?(tap_reply) }
+          DRC.message("Could not find your tome (tome_settings: tome_name: #{@@tome}). Check that you are carrying it and that tome_name matches it. The script will now exit.")
+          exit
+        end
+        pause 10
         next
       end
       result = DRC.bput("study my #{@@tome}",

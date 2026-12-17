@@ -31,112 +31,96 @@ hunting_buddies:
 gear:
 - :adjective: thick
   :name: leathers
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: ring
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: scale
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective:
   :name: sallet
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: ring
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: plate
   :name: gauntlets
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: small
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective:
   :name: bola
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: thrusting
   :name: blade
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: bronze
   :name: club
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: forester's
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: nisha
   :name: shortbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false

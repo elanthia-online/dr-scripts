@@ -79,90 +79,74 @@ hunting_buddies:
 gear:
 - :adjective: quilted
   :name: vambraces
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective:
   :name: tasset
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: ring
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: scale
   :name: vest
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: plate
   :name: gauntlets
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective:
   :name: sallet
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: target
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: light
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: bastard
   :name: sword
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: true
   :tie_to:
 - :adjective:
   :name: spear
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: bar
   :name: mace
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true
 - :adjective: throwing
   :name: spike
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true
 - :adjective:
   :name: nightstick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false

@@ -536,9 +536,23 @@ RSpec.describe SellLoot do
   # #has_bundle_to_sell? and #has_traps_to_sell?
   # =========================================================================
   describe '#has_bundle_to_sell?' do
-    it 'delegates to DRCI.exists?' do
-      allow(DRCI).to receive(:exists?).with('bundle').and_return(true)
+    before { allow(DRCI).to receive(:exists?).with('bundle').and_return(true) }
+
+    it 'is true when the bundle holds skins' do
+      stub_bput_lines('count my bundle' => ['You flip through the lumpy bundle and find 5 skins in it.'])
       expect(build_instance.has_bundle_to_sell?).to be true
+    end
+
+    it 'is false for an empty bundle, like the one a kiosk hands back' do
+      stub_bput_lines('count my bundle' => ['You flip through the lumpy bundle and find 0 skins in it.'])
+      expect(build_instance.has_bundle_to_sell?).to be false
+    end
+
+    it 'counts nothing when there is no bundle' do
+      allow(DRCI).to receive(:exists?).with('bundle').and_return(false)
+      allow(DRC).to receive(:bput)
+      expect(build_instance.has_bundle_to_sell?).to be false
+      expect(DRC).not_to have_received(:bput)
     end
 
     it 'never raises when the check blows up' do
@@ -593,6 +607,14 @@ RSpec.describe SellLoot do
       instance = build_instance(settings: make_settings(sell_loot_pouch: true))
       allow(instance).to receive(:has_gems_to_sell?).and_return(true)
       expect(instance.has_loot_to_sell?).to be true
+    end
+
+    it 'finds no loot when the only bundle is empty' do
+      instance = build_instance(settings: make_settings(sell_loot_bundle: true))
+      allow(DRCI).to receive(:exists?).with('bundle').and_return(true)
+      stub_bput_lines('count my bundle' => ['You flip through the lumpy bundle and find 0 skins in it.'])
+      expect(instance.has_loot_to_sell?).to be false
+      expect(instance.instance_variable_get(:@found_bundle)).to be false
     end
 
     it 'checks every configured metals container, including the autoloot bag' do

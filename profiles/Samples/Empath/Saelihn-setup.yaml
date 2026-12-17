@@ -527,7 +527,7 @@ outfitting_tools:
 
 #every piece of armor, weapon, or tool needs to be declared to be used by various scripts
 #be specific with adjective, name.  
-#Does it hinder lockpicking? is it worn? is it leather? Swappable like a throwing spike or riste?
+#Does it hinder lockpicking? is it worn? Swappable like a throwing spike or riste?
 #Is it tied to something?  Do you need to wield/sheathe to manage large weapons?
 gear:
 - :adjective: ring
@@ -536,22 +536,18 @@ gear:
   :is_worn: true
 - :adjective: crocodile-skin
   :name: buckler
-  :is_leather: true
   :is_worn: true 
   :hinders_lockpicking: true
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :is_worn: true 
   :hinders_lockpicking: true   
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :is_worn: true 
   :hinders_lockpicking: true   
 - :adjective: elbow
   :name: spike
-  :is_leather: false
   :is_worn: true 
   :hinders_lockpicking: true   
 
@@ -559,7 +555,6 @@ gear:
 ##weapons
 - :adjective: ironwood
   :name: nightstick
-  :is_leather: false
   :hinders_lockpicking: false
 
 

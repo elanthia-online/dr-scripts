@@ -34,77 +34,66 @@ hunting_info:
 gear:
 - :adjective: rugged
   :name: leathers
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: rugged
   :name: cowl
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: rugged
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: target
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: triple-weighted
   :name: bola
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: pine-handled
   :name: sledgehammer
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: oak-hafted
   :name: halberd
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: yew
   :name: shortbow
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false

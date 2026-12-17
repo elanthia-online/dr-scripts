@@ -519,7 +519,7 @@ enchanting_tools:
 
 #every piece of armor, weapon, or tool needs to be declared to be used by various scripts
 #be specific with adjective, name.  
-#Does it hinder lockpicking? is it worn? is it leather? Swappable like a throwing spike or riste?
+#Does it hinder lockpicking? is it worn? Swappable like a throwing spike or riste?
 #Is it tied to something?  Do you need to wield/sheathe to manage large weapons?
 gear:
 - :adjective: pot 
@@ -528,22 +528,18 @@ gear:
   :is_worn: true
 - :adjective: titanese
   :name: shirt
-  :is_leather: true
   :is_worn: true 
   :hinders_lockpicking: true 
 - :adjective: demonscale
   :name: gloves
-  :is_leather: true
   :is_worn: true 
   :hinders_lockpicking: true   
 - :adjective: embroidered
   :name: pants
-  :is_leather: true  
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true  
 - :adjective: scale
@@ -578,7 +574,6 @@ gear:
 ##weapons
 - :adjective: leather
   :name: handbook
-  :is_leather: true
   :hinders_lockpicking: false
 - :adjective: kertig 
   :name: maul
@@ -589,7 +584,6 @@ gear:
 - :adjective:  slender
   :name: sledgehammer
   :hinders_lockpicking: false
-  :is_leather: true
 - :adjective: dueling
   :name: iltesh
   :hinders_lockpicking: false
@@ -601,26 +595,21 @@ gear:
   :hinders_lockpicking: false
 - :adjective: nisha
   :name: shortbow
-  :is_leather: true
   :hinders_lockpicking: false
 - :adjective: forester's
   :name: stonebow
-  :is_leather: true
   :hinders_lockpicking: false
 - :adjective: diamondwood
   :name: quarterstaff
   :hinders_lockpicking: false
 - :adjective: firesilk
   :name: sling
-  :is_leather: true
   :hinders_lockpicking: false
 - :adjective: tyrium
   :name: nodachi
-  :is_leather: false
   :hinders_lockpicking: false 
 - :adjective: belaying
   :name: pin
-  :is_leather: true
   :hinders_lockpicking: false
 ##tools
 - :name: rasp
@@ -632,13 +621,10 @@ gear:
 - :name: carving knife
   :tie_to: shaper.toolbelt
 - :name: burin
-  :is_leather: true
 - :name: brazier
 - :name: loop
-  :is_leather: true
 - :name: rod
   :adjective: imbuement
-  :is_leather: true  
   
 
 #anything that is to be worn must be listed below - armor or weapons

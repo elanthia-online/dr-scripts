@@ -407,22 +407,18 @@ gear:
 #--ARMOR
 - :adjective: small
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: silverweave
   :name: cowl
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: leather
   :name: gauntlets
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: black
   :name: leathers
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
@@ -483,7 +479,6 @@ gear:
   :wield: true
 - :adjective:
   :name: bola
-  :is_leather: false
   :hinders_lockpicking: false
   :wield: true
   :lodges: false
@@ -495,25 +490,21 @@ gear:
   :lodges: false
 - :adjective:
   :name: sling
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :wield: true
 - :adjective: forester
   :name: stonebow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :wield: true
 - :adjective: nisha
   :name: shortbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :wield: true
 - :adjective: bar
   :name: mace
-  :is_leather: false
   :hinders_lockpicking: false
   :wield: true
   :lodges: false

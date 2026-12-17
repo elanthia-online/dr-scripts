@@ -3,7 +3,15 @@
 =end
 
 class CrossingTraining
-  attr_reader :running, :idling
+  # Whether crossing-training is up and training: true from #initialize, false from the
+  # moment #main returns, however it returns (a stop, an exception, a ;kill; see
+  # #mark_finished). training-manager.lic and coordinator.lic wait on it after they stop
+  # crossing-training.
+  #
+  # @return [Boolean, nil] nil only on an instance #initialize never ran on.
+  attr_reader :running
+
+  attr_reader :idling
 
   def stop
     echo 'Received stop signal' if UserVars.crossing_trainer_debug
@@ -72,6 +80,18 @@ class CrossingTraining
     @junk_timer = Time.now
   end
 
+  # Walks to the training room and trains until #stop is called and no research project
+  # is under way, then stops any song and returns.
+  #
+  # However main ends (a stop, an exception from the walk, the training loop or the song's
+  # stop, or the script's thread being killed), #running turns false as it returns
+  # (#mark_finished), after the song has stopped on a normal stop. training-manager.lic
+  # and coordinator.lic wait on #running and would otherwise wait forever.
+  #
+  # @return [void]
+  # @raise [StandardError] whatever DRCT.walk_to, the training loop (#event_loop) or
+  #   #stop_play raises: not rescued here (the script ends on it), but #running is
+  #   cleared first.
   def main
     DRCT.walk_to(@training_room)
     loop do
@@ -85,10 +105,11 @@ class CrossingTraining
       end
       next unless @stop && !@researching
 
-      @running = false
       stop_play
       break
     end
+  ensure
+    mark_finished
   end
 
   def empty_trash
@@ -585,10 +606,39 @@ class CrossingTraining
     start = Time.now
     pause 0.5 until snapshot != DRSkill.getxp(skill) || Time.now - start > 10 || !success
     if !success
-      UserVars.discerns[data['abbrev']]['more'] = [UserVars.discerns[data['abbrev']]['more'] - 1, 0].max
+      adjust_discern_more(data['abbrev'], -1)
     elsif DRSkill.getxp(skill) - snapshot < @settings.symbiosis_learning_threshold
-      UserVars.discerns[data['abbrev']]['more'] = UserVars.discerns[data['abbrev']]['more'] + 1
+      adjust_discern_more(data['abbrev'], 1)
     end
+  end
+
+  # Moves a symbiosis spell's stored extra mana ('more' in its
+  # UserVars.discerns entry) by delta after the cast, never below 0.
+  # check_discern wrote the entry at the top of cast_spell, but the cast
+  # resolves only after prepare, cambrinth and cast (and, after a successful
+  # cast only, a poll of up to 10 s for the experience change): in that window
+  # `;discern reset` may have emptied UserVars.discerns on its own thread, or
+  # the entry may have no 'more' (a symbiosis discern that drew no recognised
+  # reply stores none). A missing entry is left missing, so the next
+  # check_discern discerns the spell afresh; a missing or non-numeric 'more'
+  # counts as 0. Before, a failed
+  # cast in either case stopped crossing-training (under Lich's NilClass
+  # patch nil - 1 is nil, and [nil, 0].max then raises). combat-trainer's
+  # SpellProcess#adjust_discern_more is the same guard.
+  #
+  # @param abbrev [String] the spell's abbreviation, its key in UserVars.discerns
+  # @param delta [Integer] -1 after a failed cast, +1 after a cast that learned too little
+  # @return [void]
+  # @note Writes UserVars.discerns, which other scripts (discern.lic) also write.
+  #   The entry is read once, so a reset between the read and the write only
+  #   updates the dropped hash.
+  def adjust_discern_more(abbrev, delta)
+    discerns = UserVars.discerns
+    entry = discerns[abbrev] if discerns.is_a?(Hash)
+    return unless entry.is_a?(Hash)
+
+    more = entry['more'].is_a?(Numeric) ? entry['more'] : 0
+    entry['more'] = [more + delta, 0].max
   end
 
   def train_performance
@@ -879,9 +929,27 @@ class CrossingTraining
     pause 1 until Flags['ct-song']
     true
   end
+
+  private
+
+  # Says crossing-training is no longer running: #running turns false. #main calls it
+  # however it ends, and the before_dying block calls it as well (through send: it is
+  # private so no other script can clear #running while crossing-training still trains),
+  # so a ;kill clears #running before the script ends even if the killed thread has not
+  # run main's ensure yet (lich-5 Script#kill signals the script's threads to die and runs
+  # the before_dying blocks without waiting for them). Safe to call more than once; it
+  # always leaves #running false, never nil.
+  #
+  # @return [false]
+  def mark_finished
+    @running = false
+  end
 end
 
 before_dying do
+  # First, so a failing step below cannot skip it: a ;kill can end the script before
+  # main's ensure has cleared #running, and training-manager and coordinator wait on it.
+  $CROSSING_TRAINER&.send(:mark_finished)
   Flags.delete('ct-song')
   Flags.delete('ct-no-instrument')
   Flags.delete('research-partial')

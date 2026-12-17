@@ -600,12 +600,27 @@ module Harness
       $running_scripts.include?(script_name)
     end
 
+    # Lich's Script.paused?: true for a running script that is paused; nil
+    # when it is not running. Specs list paused scripts in $paused_scripts.
+    def self.paused?(script_name)
+      return nil unless $running_scripts.include?(script_name)
+
+      $paused_scripts.include?(script_name)
+    end
+
     def self.current
       OpenStruct.new(name: 'test-script')
     end
 
     def self.exists?(_name)
       false
+    end
+
+    # Lich's Script.start_child starts a script as the current script's
+    # child and returns it (nil when it does not start). Inert here: nothing
+    # starts; specs that run one stub it.
+    def self.start_child(*_args)
+      nil
     end
 
     def self.at_exit(&_block); end
@@ -801,6 +816,7 @@ module Harness
     @@_room_count = 0
     @@_roundtime_end = 0
     @@_room_description = nil
+    @@_prepared_spell = 'None'
 
     def self._reset
       @@_room_title = nil
@@ -811,6 +827,22 @@ module Harness
       @@_room_count = 0
       @@_roundtime_end = 0
       @@_room_description = nil
+      @@_prepared_spell = 'None'
+    end
+
+    # The spell the game shows as being prepared (lich-5 XMLData.prepared_spell):
+    # the text of the game's <spell> tag, which is 'None' when nothing is
+    # prepared. lich-5 xmlparser.rb starts it at 'None' too, so it is never nil.
+    #
+    # @return [String]
+    def self.prepared_spell
+      @@_prepared_spell
+    end
+
+    # @param val [String] the <spell> tag's text
+    # @return [String]
+    def self.prepared_spell=(val)
+      @@_prepared_spell = val
     end
 
     # The room description text (lich-5 XMLData.room_description). Defaults to nil.
@@ -1063,6 +1095,7 @@ module Harness
     $server_buffer = []
     $displayed_messages = []
     $running_scripts = []
+    $paused_scripts = []
 
     # Captures for the Lich script seams (respond/start_script/stop_script).
     $respond_messages = []
@@ -1144,6 +1177,25 @@ module Harness
     return unless $LICH_DEBUG
 
     block_given? ? yield(*args) : echo(*args)
+  end
+
+  # Lich's global +checkprep+ (lich-5 lib/global_defs.rb, a top-level def, so
+  # a private Object method), same rule: with no argument it answers
+  # XMLData.prepared_spell, which is the String 'None' (truthy) when nothing is
+  # prepared; with a spell name, whether the prepared spell starts with it.
+  #
+  # @param spell [String, nil] a spell name to compare, or nil
+  # @return [String, Integer, nil, false] the prepared spell's text with no
+  #   argument; the match position or nil with a name; false for a non-String
+  private def checkprep(spell = nil)
+    if spell.nil?
+      XMLData.prepared_spell
+    elsif !spell.is_a?(String)
+      echo('Checkprep error, spell # not implemented!  You must use the spell name')
+      false
+    else
+      XMLData.prepared_spell =~ /^#{spell}/i
+    end
   end
 
   def displayed_messages
@@ -1511,11 +1563,29 @@ module Harness
         list.strip.split(%r{(?:,|(?:, |\s)?and\s?)(?:\s?<pushBold/>\s?)?(?=\s\ba\b|\s\ban\b|\s\bsome\b|\s\bthe\b)}i).reject(&:empty?)
       end
 
+      # Mirrors the real DRC.list_to_nouns (lich-5 common.rb): the noun of each
+      # item in a game list sentence, blanks dropped.
+      def list_to_nouns(list)
+        list_to_array(list).map { |long_name| get_noun(long_name) }.compact.reject { |noun| noun == '' }
+      end
+
       def get_gems(*_args); []; end
       def get_town_name(name); name; end
       def text2num(text); text; end
       def message(*_args); end
       def wait_for_script_to_complete(*_args); end
+
+      # Behaves like lich-5 DRC.verify_script (common.rb): true when every
+      # named script exists (Script.exists?), otherwise reports each missing
+      # one through Lich::Messaging.msg('bold', ...), as lich-5 does, and
+      # returns false.
+      def verify_script(script_names)
+        Array(script_names)
+          .reject { |name| Script.exists?(name) }
+          .each { |name| Lich::Messaging.msg('bold', "DRC: Failed to find a script named '#{name}'") }
+          .empty?
+      end
+
       def fix_standing; end
       def play_song?(*_args); true; end
       def stop_playing; end
@@ -1835,6 +1905,24 @@ module Harness
       def stow_cambrinth(*_args); end
       def update_avtalia(*_args); end
 
+      # Same rule as lich-5 DRCA.spell_preparing: the prepared spell's name,
+      # or nil when XMLData.prepared_spell is empty or 'None', so specs drive
+      # it through XMLData.prepared_spell. Keep in sync with lich-5.
+      #
+      # @return [String, nil]
+      def spell_preparing
+        name = XMLData.prepared_spell
+        name = nil if name.empty? || name.eql?('None')
+        name
+      end
+
+      # Same rule as lich-5 DRCA.spell_preparing?. Keep in sync with lich-5.
+      #
+      # @return [Boolean] true while a spell is being prepared
+      def spell_preparing?
+        !spell_preparing.nil?
+      end
+
       # Same rule as lich-5 DRCA.day_night_ok? (#1691), so specs exercise the
       # real skip logic. Keep in sync with lich-5.
       def day_night_ok?(data)
@@ -1919,7 +2007,18 @@ module Harness
     end
 
     module Util
+      # lich-5's Lich::Util::CommandCapture (5.25.1+): the lines of a reply and
+      # whether it arrived whole (:complete) or not (:no_start, :no_end).
+      unless const_defined?(:CommandCapture)
+        CommandCapture = Struct.new(:lines, :status, keyword_init: true) do
+          def complete?
+            status == :complete
+          end
+        end
+      end
+
       def self.issue_command(*_args); []; end
+      def self.capture_command(*_args, **_opts); CommandCapture.new(lines: [], status: :no_start); end
     end
 
     module DragonRealms

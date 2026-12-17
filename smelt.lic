@@ -3,8 +3,35 @@
 =end
 
 class Smelt
+  # Every private forge's room title ends ", A Private Forge]", e.g.
+  # XMLData.room_title "[[Crossing Forging Society, A Private Forge]]". The
+  # title needs no town or settings to tell a private forge from a public one.
+  PRIVATE_FORGE_TITLE = /, A Private Forge\]/
+
+  # READ NOTICE in a rented forge: "[It will expire Thu Dec  3 23:34:47 ET 2026.]"
+  RENTAL_EXPIRE_PATTERN = /^(?:<[^>]+>)*\[It will expire (?<expire_time>[^\]]+)\.\]/
+  RENTAL_NOT_FOUND_PATTERNS = ['I could not find', 'What were you referring to'].freeze
+
+  # The game's bracketed rental warning, e.g. "[You have less than 10 minutes
+  # remaining.  If you wish to renew your rental, simply MARK NOTICE to signal
+  # the sentry.]". Anchored at line start so player speech can't fake it.
+  RENTAL_WARNING_PATTERN = /^(?:<[^>]+>)*\[You have less than \d+ minutes remaining\.\s+If you wish to renew your rental/
+
+  # "[Your private forge rental has been extended until Thu Dec  3 23:34:47 ET 2026.]"
+  RENTAL_RENEW_SUCCESS_PATTERN = /^(?:<[^>]+>)*\[Your [^\]]*rental has been extended until/
+
+  # The sentry turns MARK NOTICE away when the coin isn't on hand: "You reach
+  # to make your mark, signaling your intent to extend your forge rental.  The
+  # sentry blocks your path, shaking her head.  "Costs 25704 Kronars. ..."
+  RENTAL_RENEW_NO_COIN_PATTERN = /^(?:<[^>]+>)*You reach to make your mark, signaling your intent to extend your forge rental\.\s+The sentry blocks your path/
+  RENTAL_RENEW_FAILURE_PATTERNS = [RENTAL_RENEW_NO_COIN_PATTERN, "You don't have enough", 'I could not find', 'What were you referring to'].freeze
+
+  # Renew at the start when the rental has fewer minutes left than this.
+  RENTAL_RENEW_MINUTES = 10
+
   def initialize
     Flags.add('smelt-done', 'At last the metal appears to be thoroughly mixed')
+    Flags.add('smelt-rental-warning', RENTAL_WARNING_PATTERN)
     arg_definitions = [
       [
         { name: 'refine', regex: /refine/i, optional: true }
@@ -23,19 +50,17 @@ class Smelt
       @rod = 'stirring rod'
     end
     DRCI.stow_hands
+    check_rental if private_forge?
     if settings.adjustable_tongs
       adjustable_tongs = DRCC.get_adjust_tongs?('reset shovel', @bag, @bag_items, @belt)
       DRCC.stow_crafting_item('tongs', @bag, @belt) if adjustable_tongs
     end
 
     if args.refine
-      command = "pour my flux in crucible"
-      item = "flux"
+      work(:pour, 'flux', adjustable_tongs)
     else
-      command = "stir crucible with my rod"
-      item = @rod
+      work(:stir, @rod, adjustable_tongs)
     end
-    work(command, item, adjustable_tongs)
     DRCC.stow_crafting_item(@rod, @bag, @belt)
   end
 
@@ -46,35 +71,147 @@ class Smelt
     end
   end
 
-  def work(command, item, adjustable_tongs = false)
+  # Whether the character stands in a private forge ({PRIVATE_FORGE_TITLE}).
+  #
+  # @return [Boolean]
+  def private_forge?
+    PRIVATE_FORGE_TITLE.match?(XMLData.room_title.to_s)
+  end
+
+  # Reads the forge's rental notice and renews the rental when fewer than
+  # {RENTAL_RENEW_MINUTES} minutes are left, so a long smelt does not run
+  # past it. A notice that can't be read or parsed changes nothing; the
+  # game's own warning ({RENTAL_WARNING_PATTERN}) still renews mid-smelt.
+  #
+  # @return [void]
+  def check_rental
+    match = DRC.bput("read #{room_ref('notice')}", RENTAL_EXPIRE_PATTERN, *RENTAL_NOT_FOUND_PATTERNS).match(RENTAL_EXPIRE_PATTERN)
+    return unless match
+
+    minutes = rental_minutes_left(match[:expire_time])
+    renew_rental if minutes && minutes < RENTAL_RENEW_MINUTES
+  end
+
+  # Minutes until the rental expires.
+  #
+  # @param expire_str [String] the notice's time, e.g. "Thu Dec  3 23:34:47 ET 2026";
+  #   the game gives US Eastern time
+  # @param now [Time]
+  # @return [Integer, nil] nil when the time can't be parsed
+  def rental_minutes_left(expire_str, now = Time.now)
+    expire_time = Time.parse(expire_str.sub(' ET ', " #{eastern_utc_offset(now)} "))
+    ((expire_time - now) / 60).floor
+  rescue ArgumentError
+    DRC.message("*** Could not read the private forge rental time: #{expire_str} ***")
+    nil
+  end
+
+  # US Eastern's UTC offset at +now+: EDT (-0400) from the second Sunday of
+  # March 2am to the first Sunday of November 2am, EST (-0500) otherwise.
+  #
+  # @param now [Time]
+  # @return [String] "-0400" or "-0500"
+  def eastern_utc_offset(now = Time.now)
+    now = now.utc
+    march_day = (8..14).find { |d| Time.utc(now.year, 3, d).sunday? }
+    november_day = (1..7).find { |d| Time.utc(now.year, 11, d).sunday? }
+    dst_start = Time.utc(now.year, 3, march_day, 7)
+    dst_end = Time.utc(now.year, 11, november_day, 6)
+    now >= dst_start && now < dst_end ? '-0400' : '-0500'
+  end
+
+  # MARK NOTICE to extend the private forge rental. A refusal (no coin on
+  # hand, no notice) or no reply is reported; the smelt carries on.
+  #
+  # @return [Boolean] true when the game confirmed the extension
+  def renew_rental
+    Flags.reset('smelt-rental-warning')
+    result = DRC.bput("mark #{room_ref('notice')}", RENTAL_RENEW_SUCCESS_PATTERN, *RENTAL_RENEW_FAILURE_PATTERNS)
+    return true if RENTAL_RENEW_SUCCESS_PATTERN.match?(result)
+
+    reason = if RENTAL_RENEW_NO_COIN_PATTERN.match?(result) || result == "You don't have enough"
+               'not enough coin on hand'
+             elsif result.empty?
+               'no reply'
+             else
+               'no notice here'
+             end
+    DRC.message("*** Could not renew the private forge rental (#{reason}). MARK NOTICE by hand before it runs out. ***")
+    false
+  end
+
+  # How a command names the room object with +noun+ (the crucible, the
+  # forge's pile of fuel): "#<id>" when exactly one object the room's links
+  # list (GameObj.loot) has that noun, otherwise the bare noun, so a room
+  # without links or with two crucibles behaves as before. Reads GameObj
+  # only, so it is safe in roundtime.
+  #
+  # @param noun [String]
+  # @return [String] "#<id>" or +noun+
+  def room_ref(noun)
+    matches = (GameObj.loot || []).select { |obj| obj.noun == noun }
+    matches.size == 1 ? "##{matches.first.id}" : noun
+  end
+
+  # How a command names the tool in hand: "#<id>" when +name+ means exactly
+  # one held item (DRCI.held_id), otherwise "my <name>".
+  #
+  # @param name [String] tool name from the settings ("stirring rod", "flux")
+  # @return [String]
+  def held_ref(name)
+    id = DRCI.held_id(name)
+    id ? "##{id}" : "my #{name}"
+  end
+
+  # The command for +action+ with +item+ already in hand. Built after each
+  # swap so the tool's id is the one in hand now.
+  #
+  # @param action [Symbol] :pour, :stir, :turn, :bellows or :fuel
+  # @param item [String] the tool the action uses
+  # @return [String]
+  def command_for(action, item)
+    tool = held_ref(item)
+    case action
+    when :pour then "pour #{tool} in #{room_ref('crucible')}"
+    when :stir then "stir #{room_ref('crucible')} with #{tool}"
+    when :turn then "turn #{room_ref('crucible')} with #{tool}"
+    when :bellows then "push #{tool}"
+    when :fuel then "push #{room_ref('fuel')} with #{tool}"
+    end
+  end
+
+  def work(action, item, adjustable_tongs = false)
     loop do
       swap_tool(item)
-      case DRC.bput(command, 'Pour what', 'You can only mix a crucible', 'clumps of molten metal', 'flickers and is unable to consume', 'needs more fuel', 'needs some more fuel', 'think pushing that would have any effect', 'roundtime')
+      case DRC.bput(command_for(action, item), 'Pour what', 'You can only mix a crucible', 'clumps of molten metal', 'flickers and is unable to consume', 'needs more fuel', 'needs some more fuel', 'think pushing that would have any effect', 'roundtime')
       when 'Pour what'
         DRC.message("Missing Flux")
         break
       when 'You can only mix a crucible'
         break
       when 'clumps of molten metal'
-        command = "turn crucible with my #{@rod}"
+        action = :turn
         item = @rod
       when 'flickers and is unable to consume'
-        command = "push my bellows"
+        action = :bellows
         item = "bellows"
       when 'needs more fuel', 'needs some more fuel'
-        if adjustable_tongs
-          item = "tongs"
-        else
-          item = "shovel"
-        end
-        command = "push fuel with my #{item}"
+        action = :fuel
+        item = adjustable_tongs ? "tongs" : "shovel"
       when 'think pushing that would have any effect'
+        # The tongs (not in shovel form) won't push fuel: try the shovel once.
+        # The shovel getting the same answer would loop here for good.
+        if item == 'shovel'
+          DRC.message('*** The shovel will not push the fuel either. Stopping the smelt; tend the forge by hand. ***')
+          break
+        end
         item = "shovel"
       else
-        command = "stir crucible with my #{@rod}"
+        action = :stir
         item = @rod
       end
       waitrt?
+      renew_rental if Flags['smelt-rental-warning']
       break if Flags['smelt-done']
     end
   end

@@ -38,42 +38,34 @@ weapon_training:
 gear:
 # - :adjective: example
 #   :name: gear
-#   :is_leather: true
 #   :hinders_lockpicking: false
 #   :is_worn: true
 - :adjective: firesilk
   :name: robe
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: chain
   :name: balaclava
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: target
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: steel
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: steel
   :name: rapier
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 gear_sets:

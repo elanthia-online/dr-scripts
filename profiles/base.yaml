@@ -13,6 +13,7 @@ fang_cove_override_town:
 favor_town:
 burgle_town:
 athletics_town:
+trade_town:
 
 # Cap on time crossing-training runs
 training_manager_town_duration:
@@ -273,6 +274,7 @@ dance_actions:
   - weave
 
 # how many times to retry a failed analyze when using Analyze in training_abilities
+# (no holes found, or no target to face; the first FACE NEXT that turns to a new target is free)
 combat_analyze_retry_count: 3
 # Empath setting for using script empathylink script for combat. True means you have Hodierna to use that linking method. False means you use the standard linking method.
 has_hodierna: false
@@ -506,7 +508,7 @@ barb_buffs_inner_fire_threshold: 15
 flame_expertise_training_threshold: 28
 # Minimum inner fire to trigger analyze flame use
 flame_inner_fire_threshold: 10
-# Requires health_threshold (will use below this number) and inner_fire_threshold (will use if ABOVE this number) - Leave empty if unused!
+# Requires health_threshold (will use at or below this number) and inner_fire_threshold (will use at or above this number) - Leave empty if unused!
 barb_famine_healing:
 # This is deprecated, instead switch to use_analyze_combos
 use_barb_combos: false
@@ -643,10 +645,18 @@ hunting_buddies_max: 2
 # A list of nemesis or people you do not want to hunt with.
 hunting_nemesis:
 # Stop the hunt when you start bleeding so you can get healed before you bleed out.
-# A heal-over-time spell (Empath Heal/Regenerate, Necromancer Devour) heals bleeds, so while
-# one of those is active the hunt does NOT stop on the bleed alone -- it only stops once your
-# vitality (health %) has also fallen below safety_escape_health_threshold (default 80). With
-# no heal-over-time active, the hunt stops as soon as you bleed.
+# combat-trainer's own bleed check: a heal-over-time spell (Empath Heal/Regenerate,
+# Necromancer Devour) heals bleeds, so while one of those is active it does NOT stop on the
+# bleed alone -- it only stops once your vitality (health %) has also fallen below
+# safety_escape_health_threshold (default 80). With no heal-over-time active, it stops as
+# soon as you bleed.
+# Under hunting-buddy, the hunt ends on the first bleeding tick even with a heal-over-time
+# active (hunting-buddy checks every second, then ends every remaining hunt). combat-trainer
+# then finishes its current kill, and during that kill (and during the last kill after any
+# other hunt stop) its heal-over-time grace still applies: it breaks off only once vitality
+# falls below safety_escape_health_threshold. With the deprecated safety_exit_on_bleeding
+# alone (this key false), hunting-buddy's check is off and combat-trainer's grace applies
+# for the whole hunt.
 # Set to false to keep hunting through bleeds; they are still tended in stride via ;tendme.
 stop_hunting_if_bleeding: true
 # Stop the hunt when you are stunned and your vitality (health %) is below
@@ -671,8 +681,10 @@ safety_concentration_minimum: 0
 #     on bleed/stun/health at all).
 #   * safety_exit_when_stunned uses it as the "low health" line for the stunned exit
 #     (falls back to 80 when blank).
-#   * With stop_hunting_if_bleeding, it is the vitality floor below which the hunt stops on a
-#     bleed even while a heal-over-time is active (falls back to 80 when blank).
+#   * With stop_hunting_if_bleeding, it is the vitality floor below which combat-trainer
+#     stops on a bleed even while a heal-over-time is active (falls back to 80 when blank).
+#     Under hunting-buddy the hunt itself ends on any bleed; the grace then covers only
+#     combat-trainer's last kill.
 # NOTE: because one value drives all three, raising it (e.g. 90) makes Vanish very eager AND
 # largely cancels the heal-over-time bleed grace (you are usually below it once bleeding).
 safety_escape_health_threshold:
@@ -801,6 +813,19 @@ healing_plant_nouns:
 
 # override the repair location to use instead of hometown
 force_repair_town:
+
+# Used by crossing-repair and repair. Which repairer to hand your gear to, where the repair town has
+# more than one in base-town.yaml (Therenborough and Langenfirth: Dagul and Kamze; Aesry:
+# Shh'yris and Sefu; Fang Cove: Osmandikar and Lakyan). Every repairer repairs every item.
+# A name, or a list of names matched ignoring case: the first that repairs in the repair town
+# is used, else the town's first repairer (Dagul in Therenborough, Kamze in Langenfirth,
+# Shh'yris in Aesry, Osmandikar in Fang Cove). Names of repairers in other towns are passed
+# over, so one list can serve several towns; a name that is no repairer anywhere is reported.
+# town_repairer: Kamze
+# town_repairer:
+#   - Dagul
+#   - Sefu
+town_repairer:
 
 # Set a room for spells training via magic-training script.
 magic_training_room:
@@ -1278,6 +1303,13 @@ workorder_cash_on_hand:
 # Whether to retain unused crafting materials or dispose of them.
 #   Only implemented for remedies
 retain_crafting_materials: false
+# Container to keep remedy work order leftovers in for later orders (optional).
+# When set, the uses left after bundling (a mastercrafted craft's sixth use, a
+# stack the order does not need) go here, combined up to 100 uses a stack;
+# remedy orders bundle from it before crafting; and ;workorders remedies turnin
+# asks only for an order it covers. Give it a container of its own: every stack
+# of an order's remedy in it counts as stock. Empty: leftovers are thrown away.
+workorders_remedy_container:
 # Whether you want to repair your crafting tools after completing workorders or not. For those with tools setup under gear, set to false in your yaml.
 # After leaving the tools (back from the bank first, should it run short of coin; a tool it cannot get is skipped, saying so;
 # each tool goes to your right hand before it is given, as a give hands over the right hand, and one that cannot is put away,
@@ -1322,6 +1354,10 @@ caravan_training_skills:
 caravan_recipes:
 # Do you want to use Trading tasks while delivering contracts?
 trade_tasks: true
+# ;trade check only: scripts to run before it walks back to a caravan it left on a lead, and after it leaves one,
+# for example "- magzon task once". Each entry is a script name and its arguments.
+trade_before_scripts: []
+trade_after_scripts: []
 
 # Lumber settings
 forests_to_chop:
@@ -3111,6 +3147,17 @@ task_bin_leftover_stock: false
 # carried still have too few uses, cancel the task (the items made for it are lost), wait out the
 # 10-minute cooldown and take a new one. False: stop on every run with "Already asked ..." instead.
 task_cancel_when_instructions_short: true
+# Setting for taskmaster - Herb pieces one of Nezhiri's remedy crafts takes with each vessel: 25 (one
+# herb stack, the default), 50 or 75. A craft makes up to 6 doses per 25 pieces, so with mortar: 50 each
+# mortar craft buys two stacks and is planned at 12 doses, and her mortar tasks need about half the
+# crafts. Set it only for a vessel that holds that many pieces: the diamondique large mortar carved with
+# delicate flowers holds 50 ("12 remedies per 50 herb batch"); the usual mortars and bowls take 25. Above
+# 25, carry that herb only as whole 25-piece stacks (taskmaster buys it so): remedy needs one stack of 50
+# or 75, combines stacks in the order they come, and the game combines none past 75, so smaller stacks
+# left from other crafting (46 and 30, say) stop the craft, and the stop says so. Any other value (or a
+# key that is not mortar or bowl) is named and ignored.
+# Example: { mortar: 50 }
+task_remedy_herbs:
 # Setting for taskmaster - A container (your stow container, say "backpack") to sweep once: before the
 # first Poltu or Bradyn metal task of a run, every bronze and steel ingot in it is binned. Forge used to
 # leave the unused part of a split ingot in the stow container, where taskmaster never looked, so a
@@ -3212,8 +3259,10 @@ task_fallback_npc:
 # clerk does not take; a ticket whose item is noted at two clerks is not handed in (it says so), and work
 # that uses that tool stops until you hand it in yourself at the right clerk and run ;taskmaster pickup.
 # With town, crossing-repair (which training-manager runs after hunts) and ;repair hand in every
-# Catrox ticket, taskmaster's included: crossing-repair puts such a tool in your default stow container,
-# not your crafting bag or toolbelt, and taskmaster's next pickup forgets its note (no ticket carried).
+# Catrox ticket, taskmaster's included: crossing-repair, like a plain ;repair, puts such a tool where your
+# gear settings keep it, else in your default stow container, not your crafting bag or toolbelt (;repair
+# pick_up, or a ;repair naming tools or a discipline, puts it on its toolbelt or in your crafting bag when
+# your tool settings name it), and taskmaster's next pickup forgets its note (no ticket carried).
 # Run ;taskmaster pickup before those scripts run, or use rangu or task_type with them.
 task_repair_by: rangu
 # Setting for taskmaster - Seconds between repairs of each tool, by taskmaster: e.g.

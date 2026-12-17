@@ -11,22 +11,31 @@ class TendMe
       ]
     ]
     args = parse_args(arg_definitions)
+    before_dying { put_back_after_kill }
     waitrt? while bind_open_wounds?
     monitor_health(args.train) if args.monitor
   end
 
+  # Pauses the other scripts, frees a hand if both are full, tends every
+  # tendable wound (worst first), then lifts the item and unpauses the scripts.
+  # What it has paused or lowered and not yet put back is kept in
+  # @paused_scripts and @lowered_item, so put_back_after_kill can put it back
+  # when tendme is killed partway through.
+  #
+  # @return [Boolean] true when at least one wound was tended
   def bind_open_wounds?
-    lowered = false
-    lowered_item = nil
     # Pause scripts to prevent interference
-    until (scripts_to_unpause = DRC.safe_pause_list)
+    until (@paused_scripts = DRC.safe_pause_list)
       echo("Cannot pause, trying again in 30 seconds.")
       pause 30
     end
 
     if checkleft && checkright
-      lowered_item = DRC.left_hand
-      lowered = DRCI.lower_item?(lowered_item)
+      # Kept before the LOWER is sent, so a kill while it is on its way still
+      # lifts the item. If it was not lowered, both hands are still full and
+      # the LIFT fails.
+      @lowered_item = DRC.left_hand
+      @lowered_item = nil unless DRCI.lower_item?(@lowered_item)
     end
 
     tended_wounds = false
@@ -41,9 +50,81 @@ class TendMe
       .map { |wound| wound.body_part }
       .uniq
       .each { |body_part| tended_wounds = tend_wound_safely(body_part) || tended_wounds }
-    DRCI.lift?(lowered_item) if lowered
-    DRC.safe_unpause_list(scripts_to_unpause)
+    lift_lowered_item
+    DRC.safe_unpause_list(@paused_scripts)
+    @paused_scripts = nil
     return tended_wounds
+  end
+
+  # Puts back what a kill left: disposes of an item a tend dislodged into the
+  # freed hand (#dispose_dislodged_item), lifts the item bind_open_wounds?
+  # lowered, and unpauses the scripts it paused, when it has not done so itself.
+  # Registered with before_dying. combat-trainer runs tendme as its child, so
+  # a ;kill of combat-trainer stops tendme wherever it is; without this,
+  # hunting-buddy stayed paused for good and the item stayed on the floor.
+  # Lich kills the script's threads (Thread#kill), then runs before_dying on
+  # a cleanup thread (lich-5 script.rb __run_kill_cleanup). The scripts are
+  # unpaused even when the lift raises.
+  #
+  # Not covered: a kill inside DRC.safe_pause_list, after it has paused some
+  # scripts but before it returns the list, leaves those scripts paused, as
+  # @paused_scripts is only set from the return value. The window is a few
+  # respond calls; closing it needs lich-5 to expose what safe_pause_list has
+  # paused so far.
+  #
+  # @return [void]
+  def put_back_after_kill
+    dispose_dislodged_item
+    lift_lowered_item
+  ensure
+    unpause_paused_scripts
+  end
+
+  # Lifts the item bind_open_wounds? lowered, if any. It is forgotten only
+  # after the LIFT, so a kill before then leaves it for put_back_after_kill.
+  #
+  # @return [void]
+  def lift_lowered_item
+    return unless @lowered_item
+
+    DRC.message("tendme: could not pick up your #{@lowered_item}, it is still on the ground.") unless DRCI.lift?(@lowered_item)
+    @lowered_item = nil
+  end
+
+  # Disposes of the item a tend dislodged into the hand, if it is still there,
+  # and forgets it. Run by put_back_after_kill for a kill between the dislodge
+  # and the disposal in tend_wound_safely, so the freed hand is empty
+  # again before the lowered item is lifted. Only an item still in hand is
+  # disposed of: dispose_trash's blind GET could otherwise grab like-named ammo.
+  #
+  # @return [void]
+  def dispose_dislodged_item
+    return unless @dislodged_item
+
+    if DRCI.in_hands?(@dislodged_item)
+      DRCI.dispose_trash(@dislodged_item, get_settings.worn_trashcan, get_settings.worn_trashcan_verb)
+    end
+    @dislodged_item = nil
+  end
+
+  # Unpauses the scripts bind_open_wounds? paused and did not unpause itself,
+  # if any. On a thread that holds $safe_pause_lock this is
+  # DRC.safe_unpause_list, which also releases the lock. A kill runs
+  # before_dying on a cleanup thread that does not hold it (Ruby released it
+  # when the killed thread died), where DRC.safe_unpause_list does nothing,
+  # so each script is unpaused directly, skipping one something else has
+  # unpaused already.
+  #
+  # @return [void]
+  def unpause_paused_scripts
+    return unless @paused_scripts
+
+    if $safe_pause_lock&.owned?
+      DRC.safe_unpause_list(@paused_scripts)
+    else
+      @paused_scripts.each { |script| script.unpause if script.paused? }
+    end
+    @paused_scripts = nil
   end
 
   # Tend a wound, guarding the lodged-item disposal.
@@ -69,7 +150,11 @@ class TendMe
     when *DRCH::TEND_DISLODGE_PATTERNS
       dislodge_match = result.match(/^You \w+ remove (?:a|the|some) (?<item>.+) from/)
       if dislodge_match && DRCI.in_hands?(dislodge_match[:item])
-        DRCI.dispose_trash(dislodge_match[:item], get_settings.worn_trashcan, get_settings.worn_trashcan_verb)
+        # Kept until the disposal is done, so a kill partway through (tendme
+        # runs as combat-trainer's child) leaves it for put_back_after_kill.
+        @dislodged_item = dislodge_match[:item]
+        DRCI.dispose_trash(@dislodged_item, get_settings.worn_trashcan, get_settings.worn_trashcan_verb)
+        @dislodged_item = nil
       end
       tend_wound_safely(body_part, person)
     when *DRCH::TEND_FAILURE_PATTERNS

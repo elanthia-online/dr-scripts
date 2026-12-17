@@ -9490,6 +9490,112 @@ RSpec.describe TaskMaster do
         end
       end
 
+      # task_remedy_herbs: herb pieces one craft takes with each vessel. Unset,
+      # every craft takes one 25-piece stack and is planned at 6 doses, as
+      # before the setting.
+      describe 'task_remedy_herbs' do
+        let(:messages) { [] }
+
+        before { allow(DRC).to receive(:message) { |text| messages << text } }
+
+        # @param herbs [Object] the task_remedy_herbs value
+        # @return [TaskMaster]
+        def herbs_maker(herbs, **ivars)
+          maker(settings: settings.merge(task_remedy_herbs: herbs), **ivars)
+        end
+
+        # @param args [Array<String>]
+        # @return [Remedy::Order]
+        def order_from(args)
+          Remedy::Order.from_args(ArgParserModel.parse(Remedy::ARG_DEFINITIONS, ArgParserModel.caller_vars(args).drop(1)))
+        end
+
+        it 'takes 25 pieces and plans 6 doses a craft for every vessel when unset' do
+          tm = maker
+          expect([tm.remedy_herbs('mortar'), tm.remedy_herbs('bowl'), tm.remedy_herbs(nil)]).to eq([25, 25, 25])
+          expect([tm.remedy_max_yield('gill glop'), tm.remedy_max_yield('deep-sea draught'), tm.remedy_max_yield(nil)]).to eq([6, 6, 6])
+          expect(messages).to be_empty
+        end
+
+        it 'gives the mortar 50 pieces and 12 doses a craft with { mortar: 50 }, and leaves the bowl at 25 and 6' do
+          tm = herbs_maker({ 'mortar' => 50 })
+          expect([tm.remedy_herbs('mortar'), tm.remedy_herbs('Mortar'), tm.remedy_herbs('bowl')]).to eq([50, 50, 25])
+          expect(['gill glop', 'scale moisturizer', 'deep-sea draught', 'landsickness potion'].map { |product| tm.remedy_max_yield(product) }).to eq([12, 12, 6, 6])
+          expect(tm.remedy_max_yield('Gill Glop')).to eq(12)
+          expect(tm.remedy_max_yield(nil)).to eq(6)
+        end
+
+        it "tells remedy to put in the vessel's pieces, which remedy.lic reads as its herb quantity" do
+          tm = herbs_maker({ 'mortar' => 50, 'bowl' => 75 })
+          expect(order_from(tm.remedy_args(glop_recipe)).herb_quantity).to eq(50)
+          expect(order_from(tm.remedy_args(moisturizer_recipe)).herb_quantity).to eq(50)
+          expect(order_from(tm.remedy_args(draught_recipe)).herb_quantity).to eq(75)
+          expect(order_from(maker.remedy_args(glop_recipe)).herb_quantity).to eq(25)
+        end
+
+        it 'plans by the remembered yield up to the 12 a 50-piece craft makes, and extra crafts by this run\'s fewest up to 12' do
+          tm = herbs_maker({ 'mortar' => 50 })
+          plans = [nil, { 'gill glop' => 6 }, { 'gill glop' => 10 }, { 'gill glop' => 12 }, { 'gill glop' => 14 }].map do |stored|
+            UserVars.taskmaster_remedy_yields = stored
+            tm.remedy_planned_yield('gill glop')
+          end
+          expect(plans).to eq([12, 6, 10, 12, 12])
+          # A remembered 12 plans at no more than 6 without the setting.
+          expect(maker.remedy_planned_yield('gill glop')).to eq(6)
+          tm.instance_variable_set(:@remedy_yield, 14)
+          expect(tm.remedy_top_up_crafts(13, 'gill glop')).to eq(2)
+          tm.instance_variable_set(:@remedy_yield, 11)
+          expect(tm.remedy_top_up_crafts(13, 'gill glop')).to eq(2)
+          expect(tm.remedy_top_up_crafts(11, 'gill glop')).to eq(1)
+        end
+
+        it 'buys two herb stacks a craft for a 50-piece mortar, less the full stacks carried, and one for the bowl' do
+          ordered = []
+          buy = lambda do |tm, recipe, crafts|
+            allow(tm).to receive(:brines_to_buy).and_return(0)
+            allow(tm).to receive(:missing_remedy_supplies).and_return([])
+            allow(tm).to receive(:order_remedy_supply) { |_room, number, *| ordered << number }
+            allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+            tm.buy_remedy_supplies(recipe, crafts)
+          end
+
+          # 2 crafts take 100 pieces; 60 carried are two full stacks.
+          buy.call(herbs_maker({ 'mortar' => 50 }, stock_survey: { herb_parts: { 'georin' => 60 } }), glop_recipe, 2)
+          expect(ordered).to eq([7, 7])
+          ordered.clear
+          buy.call(herbs_maker({ 'mortar' => 50 }, stock_survey: { herb_parts: { 'junliar' => 0 } }), draught_recipe, 2)
+          expect(ordered).to eq([9, 9])
+          ordered.clear
+          buy.call(herbs_maker({ 'mortar' => 50 }, stock_survey: { herb_parts: { 'georin' => 125 } }), glop_recipe, 2)
+          expect(ordered).to eq([])
+        end
+
+        it 'reads digits given as a String, drops blank entries, and names each value it ignores once, leaving that vessel at 25' do
+          tm = herbs_maker({ 'mortar' => '50', 'bowl' => nil })
+          expect([tm.remedy_herbs('mortar'), tm.remedy_herbs('bowl')]).to eq([50, 25])
+          expect(messages).to be_empty
+
+          bad = [0, 30, 100, 'fifty', 50.5, -25, '0x32']
+          bad.each do |value|
+            messages.clear
+            tm = herbs_maker({ 'mortar' => value })
+            2.times { expect(tm.remedy_herbs('mortar')).to eq(25) }
+            expect(messages).to eq(["task_remedy_herbs mortar: '#{value}' is not 25, 50 or 75 herb pieces; mortar crafts take 25."])
+          end
+        end
+
+        it 'ignores, by name, a key that is not a vessel and a setting that is not a mapping' do
+          tm = herbs_maker({ 'pot' => 50, 'mortar' => 50 })
+          expect([tm.remedy_herbs('mortar'), tm.remedy_herbs('pot')]).to eq([50, 25])
+          expect(messages).to eq(["task_remedy_herbs pot: not a vessel Nezhiri's remedies use (mortar or bowl); ignoring it."])
+
+          messages.clear
+          tm = herbs_maker(50)
+          expect(tm.remedy_herbs('mortar')).to eq(25)
+          expect(messages).to eq(["task_remedy_herbs should map a vessel to the herb pieces one craft takes ({ mortar: 50 }), not '50'; ignoring it."])
+        end
+      end
+
       # The game, the commons model with shops answered through the game,
       # and Nezhiri in the room.
       def shop_world(inventory, shop: :game)
@@ -10952,6 +11058,47 @@ RSpec.describe TaskMaster do
               expect(DRC).to have_received(:message).with('12 doses of gill glop owed, 0 on hand: 2 crafts to make.')
               expect(bought).to eq([2])
               expect(UserVars.taskmaster_remedy_yields).to eq('gill glop' => 6)
+            end
+
+            # task_remedy_herbs: a mortar that holds 50 pieces (the
+            # diamondique large mortar, "12 remedies per 50 herb batch")
+            # makes 12 a craft, so 15 owed take two crafts, each told to put
+            # 50 pieces in.
+            it 'plans mortar crafts at 12 doses with task_remedy_herbs mortar: 50, and tells remedy to put in 50 pieces' do
+              tm = maker(settings: settings.merge(task_remedy_herbs: { 'mortar' => 50 }), task_product: 'gill glop')
+              game, commons = shop_world(kit)
+              game.script('inventory duffel bag', *bag_listed)
+              bought = bought_crafts(tm)
+              runs = crafts_adding(game, commons, [12, 12])
+              allow(tm).to receive(:repair)
+
+              tm.nezhiri('glop', 15, glop)
+
+              expect(DRC).to have_received(:message).with('15 doses of gill glop owed, 0 on hand: 2 crafts to make.')
+              expect(bought).to eq([2])
+              expect(runs.select { |name, _| name == 'remedy' }.map { |_, args| args[5] }).to eq(%w[50 50])
+              expect(UserVars.taskmaster_remedy_yields).to eq('gill glop' => 12)
+            end
+
+            # The 6 remembered from before the setting plans the first task
+            # at 6 a craft; the crafts stop once the doses are made, and the
+            # 12 they made is remembered for the next.
+            it 'plans the first task after task_remedy_herbs is raised by the yield remembered from before, then remembers 12' do
+              UserVars.taskmaster_remedy_yields = { 'gill glop' => 6 }
+              tm = maker(settings: settings.merge(task_remedy_herbs: { 'mortar' => 50 }), task_product: 'gill glop')
+              game, commons = shop_world(kit)
+              game.script('inventory duffel bag', *bag_listed)
+              bought = bought_crafts(tm)
+              runs = crafts_adding(game, commons, [12, 12])
+              allow(tm).to receive(:repair)
+
+              tm.nezhiri('glop', 15, glop)
+
+              expect(DRC).to have_received(:message).with('15 doses of gill glop owed, 0 on hand: 3 crafts to make (6 doses a craft last time).')
+              expect(bought).to eq([3])
+              expect(remedy_runs(runs)).to eq(2)
+              expect(UserVars.taskmaster_remedy_yields).to eq('gill glop' => 12)
+              expect(tm.remedy_planned_yield('gill glop')).to eq(12)
             end
 
             it 'plans at 6 when nothing usable is remembered: unset, not a Hash, another product, or not a positive whole number' do
@@ -12646,6 +12793,38 @@ RSpec.describe TaskMaster do
                     'if not, empty it or put it away. Then run ;taskmaster nezhiri finish. Stopping, with the mortar left in hand.')
           end
 
+          # task_remedy_herbs mortar: 50 with the red flowers carried as
+          # stacks of 46 and 30 (left from crafting outside tasks): 76 pieces
+          # count as three stacks, so none is bought, and remedy, combining
+          # them in turn, is stopped short at 46 by the game's 75-piece limit
+          # (remedy_spec, "a third stack of 30 is too large"). The stop says
+          # to carry the herb as whole 25-piece stacks.
+          it 'says to carry the herb as whole 25-piece stacks when a 50-piece mortar craft stops with stacks of 46 and 30 carried' do
+            tm = maker(settings: settings.merge(task_remedy_herbs: { 'mortar' => 50 }), task_product: 'scale moisturizer')
+            game, commons = shop_world(kit_ids + [['dried red flowers', 'duffel bag'], ['dried red flowers', 'duffel bag']])
+            runs = remedy_does(commons, 'scale moisturizer', 'mortar', [:stopped])
+            game.script('inventory duffel bag', *bag_listed)
+            supplies_on_hand(game)
+            game.script('count my first red flowers', ReplayGame.code('You count out 46 pieces of material there.', from: '6100:4595, count changed'))
+            game.script('count my second red flowers', ReplayGame.code('You count out 30 pieces of material there.', from: '6100:4595, count changed'))
+            game.script('count my third red flowers', ReplayGame.log('6100:8793'))
+            game.script('look in my mortar', ReplayGame.log('6101:5693'))
+
+            expect { tm.nezhiri('moisturizer', 12, moisturizer) }.to raise_error(SystemExit)
+
+            expect(runs.size).to eq(1)
+            expect(runs.first[5]).to eq('50')
+            expect(game.sent.grep(/\Aorder /)).to be_empty
+            expect(DRC).to have_received(:message).with('12 doses of scale moisturizer owed, 0 on hand: 1 craft to make.')
+            expect(DRC).to have_received(:message)
+              .with('remedy did not leave any scale moisturizer in your hands (craft 1 of 1); its Remedy: line says why. ' \
+                    'If it needed 50 pieces: task_remedy_herbs has mortar crafts take one stack of 50, gathered in the order the stacks come, ' \
+                    'and the game combines none past 75, so carry your red flowers as whole 25-piece stacks (put smaller ones away, or combine them into a stack of 50 or more). ' \
+                    "Your #{mortar} is in your hands, and taskmaster can't carry on what is in it " \
+                    '(the game said "There is nothing in there."). If it holds an unfinished moisturizer, finish it with ;remedy continue na "coal nugget" mortar moisturizer; ' \
+                    'if not, empty it or put it away. Then run ;taskmaster nezhiri finish. Stopping, with the mortar left in hand.')
+          end
+
           it 'takes a finished remedy left in the mortar out as the craft (6101:2017, 2020)' do
             tm = maker(task_product: 'scale moisturizer', remedy_stack: nil, remedy_doses: 0)
             game, commons = shop_world(kit_ids)
@@ -12763,7 +12942,7 @@ RSpec.describe TaskMaster do
     end
 
     # Stand-ins for the repairer's past-repair and no-wear lines (only the
-    # quoted words are known: crossing-repair.lic:218), spoken as NPCs speak.
+    # quoted words are known: crossing-repair's REPAIR_REPLIES), spoken as NPCs speak.
     ['Rangu says, "I can\'t fix those.  They only have so many uses and then you must buy another."', 'Rangu says, "I will not repair something that isn\'t broken."'].each do |reply|
       it "puts the tool away, saying nothing, on #{reply[0, 42]}...\"" do
         drop(reply)
@@ -13006,6 +13185,19 @@ RSpec.describe TaskMaster do
       expect(DRCC).to have_received(:stow_crafting_item).with('mortar', 'duffel bag', 'alchemy belt')
     end
 
+    # Leth Deriel's repairer's quote and refusal for coin (log of
+    # 2026-12-11), her wording read as the other repairers' is: the
+    # refusal is named, not waited out as no answer.
+    it "says so and puts the tool away when Verrys' wording turns the second give down for coin" do
+      verrys_quote = %(The Crafty Lady Verrys looks over the hauberk and says, "I could repair that in about 10 roisaen, ) +
+                     %(and it would cost 243909 Kronars to do so.  If you agree, give it to me again.")
+      drop(verrys_quote, %(Crafty Lady Verrys shakes her head with a sigh.  "Sorry, sir, but you don't have the coin for that."))
+
+      expect(sent).to eq(['give Rangu', 'give Rangu'])
+      expect(DRC).to have_received(:message).with("No repair ticket for the mortar (you don't have the coin for that); putting it away.")
+      expect(DRCC).to have_received(:stow_crafting_item).with('mortar', 'duffel bag', 'alchemy belt')
+    end
+
     it 'takes every reply from the shipped base-crafting.yaml, and says so once, when the data (a stale data/custom copy) has none' do
       ship
       tm = build(repair_replies: nil)
@@ -13207,7 +13399,7 @@ RSpec.describe TaskMaster do
     end
 
     # A town repairer's no-wear reply and wrong-material refusal, as
-    # crossing-repair.lic:218 matches them: each is answered by a data
+    # crossing-repair's REPAIR_REPLIES match them: each is answered by a data
     # pattern (bput hands it back at once, not '' after its 15 s), and the
     # tool is put away with no second give.
     ["Osmandikar says, \"Lucky for you!  That isn't damaged!\"", 'Osmandikar says, "I don\'t work on those here."'].each do |line|
@@ -13495,6 +13687,45 @@ RSpec.describe TaskMaster do
       expect(tm.repairer_for).to eq('id' => 1234, 'name' => 'Tanner')
     end
 
+    it "takes the first of Crossing's repairers list with town" do
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'repairers' => [{ 'id' => 1234, 'name' => 'Tanner' }, { 'id' => 19_093, 'name' => 'Catrox' }] } })
+
+      expect(tm.repairer_for).to eq('id' => 1234, 'name' => 'Tanner')
+    end
+
+    it "prefers the repairers list to the older keys, and the metal repairer to the leather one in an older data/custom copy" do
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'repairers'    => [{ 'id' => 1, 'name' => 'Listed' }],
+                                                                   'metal_repair' => { 'id' => 2, 'name' => 'Metal' } } })
+      expect(tm.repairer_for).to eq('id' => 1, 'name' => 'Listed')
+
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'leather_repair' => { 'id' => 3, 'name' => 'Leather' },
+                                                                   'metal_repair'   => { 'id' => 2, 'name' => 'Metal' } } })
+      expect(tm.repairer_for).to eq('id' => 2, 'name' => 'Metal')
+    end
+
+    # Review of #8296: a data/custom copy may write repairers as one entry;
+    # Hash#first gave ["id", 19093] and entry['id'] raised TypeError.
+    it 'takes a repairers written as one entry, not a list, and passes over an entry with no id or name' do
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'repairers' => { 'id' => 19_093, 'name' => 'Catrox' } } })
+      expect(tm.repairer_for).to eq('id' => 19_093, 'name' => 'Catrox')
+
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'repairers' => [{ 'name' => 'Nobody' }, { 'id' => 2, 'name' => 'Second' }] } })
+      expect(tm.repairer_for).to eq('id' => 2, 'name' => 'Second')
+    end
+
+    it "says so and uses Rangu with town when Crossing's repairers list is empty" do
+      tm = repairer(npc: 'zasele', task_repair_by: 'town')
+      allow(tm).to receive(:get_data).and_return({ 'Crossing' => { 'repairers' => [] } })
+
+      expect(tm.repairer_for).to eq('id' => 19_209, 'name' => 'Rangu')
+      expect(DRC).to have_received(:message).with('No repairer for Crossing in the data (task_repair_by town); using Rangu.')
+    end
+
     it "is the task's discipline repairer from base-crafting.yaml with task_type" do
       expectations = { 'nezhiri' => ['remedies', 8860], 'zasele' => ['tailoring', 16_659], 'poltu' => ['blacksmithing', 8776],
                        'bradyn' => ['shaping', 19_209], 'dorhum' => ['artificing', 19_209] }
@@ -13524,7 +13755,7 @@ RSpec.describe TaskMaster do
 
     it "leaves a tool with Crossing's repairer (town) on a bare prompt with no cost on the line (Fang Cove's wording), and notes it there" do
       tm = repairer(npc: 'zasele', task_repair_by: 'town', task_hometown: 'Fang Cove')
-      catrox = town_data['Crossing']['metal_repair']
+      catrox = town_data['Crossing']['repairers'].first
       sent = []
       replies = ["#{catrox['name']} says, \"If you agree, give it to me again.\"", "You hand #{catrox['name']} 240 Kronars and he gives you back a repair ticket."]
       allow(DRCT).to receive(:walk_to) { |room| sent << [:walk, room] }

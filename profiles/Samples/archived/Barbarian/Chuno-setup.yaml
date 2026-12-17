@@ -448,12 +448,10 @@ gear:
 #ARMOR
 - :adjective: small
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
@@ -479,14 +477,11 @@ gear:
   :wield: true
 - :adjective: yew
   :name: shortbow
-  :is_leather: true
   :wield: true
 - :adjective: forester
   :name: crossbow
-  :is_leather: true
   :wield: true
 - :name: sling
-  :is_leather: true
   :wield: true
 - :name: nightstick
   :wield: true
@@ -505,7 +500,6 @@ gear:
   :lodges: true
 - :adjective: throwing
   :name: axe
-  :is_leather: false
   :wield: true
   :bound: true
 - :adjective: throwing

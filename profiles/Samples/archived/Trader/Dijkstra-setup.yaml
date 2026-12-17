@@ -316,7 +316,6 @@ gear:
   :swappable: true
 - :name: shortbow
   :adjective: Nisha
-  :is_leather: true
   :is_worn: true
   ## Vaulted
   #- :name: crossbow
@@ -327,20 +326,15 @@ gear:
 ### Armor
 - :name: pants
   :adjective: insulated
-  :is_leather: true
   :is_worn: true
 - :name: gloves
   :adjective: quilted
-  :is_leather: true
 - :name: hood
   :adjective: quilted
-  :is_leather: true
 - :name: shirt
   :adjective: quilted
-  :is_leather: true
 - :name: mask
   :adjective: quilted
-  :is_leather: true
 - :name: greaves
   :adjective: scale
 - :name: greaves

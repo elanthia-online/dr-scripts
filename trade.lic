@@ -3,6 +3,67 @@
 =end
 
 class Trade
+  # Semantic version, printed at startup so you can tell which build is
+  # running. Bump it with every change: minor for a feature, patch for a fix.
+  VERSION = '1.11.15'.freeze
+
+  # Skills never trained while the caravan leads you. Forging needs a forge.
+  NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
+
+  # Forage for grass on the road only once the feedbag holds this much or less.
+  FORAGE_GRASS_AT = 30
+  # Check mode seldom walks the road with the caravan, so it tops the feedbag
+  # up to this much at each feeding instead, giving up after this many
+  # forages in a row find nothing.
+  FEEDBAG_TOP_UP = 70
+  FORAGE_MISSES_ALLOWED = 5
+
+  # Leads that stop somewhere other than a town's trade outpost. Leading to
+  # Crossing from Leth Deriel stops at the Leth ferry dock, since a caravan
+  # can't be led across the ferry (do_lead_from walks it over afterwards).
+  LEAD_STOPS = { 'LethFerry' => 1904 }.freeze
+
+  # Check mode estimates a lead's length from the rooms on the way. A caravan
+  # told to go faster takes about this many seconds a room.
+  CARAVAN_SECONDS_PER_ROOM = 4
+  # How long past its estimated arrival to wait for a caravan that isn't at
+  # its stop yet, and the least time to wait for it in any case.
+  CARAVAN_LATE_GRACE = 120
+  CARAVAN_MIN_WAIT = 30
+  # Check mode leaves the caravan only on a lead at least this long, and at
+  # least as long as walking back to where you train and back again.
+  CHECK_MIN_LEAD = 300
+  # How long check mode watches for the caravan guide giving up on a lead
+  # before it leaves the caravan.
+  LEAD_FAIL_WATCH = 5
+  # How long check mode waits for a caravan it is leaving to set off, so it
+  # can step away from it.
+  CARAVAN_DEPART_WAIT = 30
+  # The reply to any order given to a caravan that isn't in your room. Every
+  # order waits for it, so none waits out a full bput timeout instead.
+  WRONG_ROOM_REPLY = /^You have to be in the same room as your .* to command it/
+  # How long track_caravan waits for the caravan to turn up in your room
+  # before it stops the script.
+  CARAVAN_FIND_WAIT = 120
+
+  # A contract reads "to be delivered within <span>.", where the span is one
+  # or two "(about|a bit over) <n> <unit>" parts joined by "and", for example
+  # "1 andu and about 3 anlaen". The deadline is the sum of the parts.
+  # Seconds per unit, from the TIME INFO conversions on Elanthipedia's
+  # Elanthian time page. A unit not listed gives the contract no deadline.
+  CONTRACT_DEADLINE = /^\s*to be delivered within (?<span>.+?)\.?\s*$/i
+  CONTRACT_DEADLINE_PART = /\A(?:about |a bit over )?(?<count>\d+|an?) (?<unit>[a-z]+)\z/i
+  CONTRACT_TIME_UNITS = {
+    'roisan' => 60, 'roisaen' => 60,
+    'hour' => 900, 'hours' => 900,
+    'anlas' => 1800, 'anlaen' => 1800, 'anlasaen' => 1800,
+    'day' => 21_600, 'days' => 21_600,
+    'andu' => 86_400, 'andaen' => 86_400
+  }.freeze
+  # A contract due within this many seconds is delivered first, and check
+  # mode rides along rather than leave the caravan.
+  DEADLINE_EMERGENCY = 3600
+
   def initialize
     arg_definitions = [
       [
@@ -10,6 +71,7 @@ class Trade
       ],
       [
         { name: 'closeup', regex: /closeup/i, optional: false, description: 'Close up by delivering all remaining crates and accepting no new contracts' },
+        { name: 'expire', regex: /^expire$/i, optional: true, description: 'Stable the caravan now instead of delivering the remaining crates, and let their contracts expire. Needs trade_use_stable: true.' },
         { name: 'exit', regex: /exit/i, optional: true, description: 'Exits the game after delivering all crates and returning the caravan' }
       ],
       [
@@ -24,16 +86,31 @@ class Trade
       ],
       [
         { name: 'hunt', regex: /hunt/i, optional: false, description: 'If Trading xp is above half, hunt occasionally using hunting_info: defined in <name>-caravanhunt.yaml' }
+      ],
+      [
+        { name: 'check', regex: /^check$/i, optional: false, description: 'Leave the caravan while it leads itself to its next outpost, so you can train elsewhere (from t2, say). Run it again later: it exits at once until the caravan should have arrived, then walks you to it and carries on.' },
+        { name: 'expire', regex: /^expire$/i, optional: true, description: 'Let contracts expire rather than make an emergency run when one is nearly due.' }
+      ],
+      [
+        { name: 'reset', regex: /^reset$/i, optional: false, description: "Forget where your caravan was left. Use it when the script can't find your caravan after a crash, then walk to the caravan and start trade again." }
       ]
     ]
+
+    args = parse_args(arg_definitions)
+    reset_caravan_state if args.reset
+    @closeup = args.closeup
+    @allow_expire = args.expire
+    @check_mode = args.check
+    # Before the banner: a training loop calls check mode every block, and
+    # while the caravan travels each run is just one line.
+    exit_while_caravan_travels if @check_mode
 
     echo '**********************************************************************'
     echo '**** DETAILS ON SCRIPT USAGE AND CONFIGURATION CAN BE FOUND ON    ****'
     echo '**** https://github.com/elanthia-online/dr-scripts/wiki/Trader-Tutorials ****'
     echo '**********************************************************************'
+    DRC.message("trade version #{VERSION}")
 
-    args = parse_args(arg_definitions)
-    @closeup = args.closeup
     @exit = args.exit
     @hunt = args.hunt
     @caravan = OpenStruct.new
@@ -44,6 +121,7 @@ class Trade
     @recipe_data = get_data('recipes')
     @equipment_manager = EquipmentManager.new
     @settings = get_settings
+    @trade_town = trade_town_from(@settings)
     @worn_trashcan = @settings.worn_trashcan
     @worn_trashcan_verb = @settings.worn_trashcan_verb
     @contract_container = @settings.trade_contract_container
@@ -95,7 +173,7 @@ class Trade
     @all_skills = ['Attunement', 'Warding', 'Augmentation', 'Utility', 'Appraisal', 'Forging',
                    'Perception', 'Locksmithing', 'First Aid', 'Outfitting', 'Engineering', 'Performance', 'Outdoorsmanship', 'Athletics']
     @caravan_training_skills.select! { |skill, _cooldown| @all_skills.include?(skill) }
-    @lead_training_skills = @caravan_training_skills.reject { |skill, _cooldown| %w[Forging Augmentation Utility Warding].include?(skill) }
+    @lead_training_skills = @caravan_training_skills.reject { |skill, _cooldown| NOT_TRAINED_WHILE_LEADING.include?(skill) }
     @walk_training_skills = @caravan_training_skills.select { |skill, _cooldown| %w[Augmentation Utility Warding Attunement Performance Appraisal].include?(skill) }
     @craft_bag = @settings.crafting_container
     @craft_belt = nil
@@ -124,6 +202,9 @@ class Trade
     end
 
     wait_for_known_room
+    # A caravan left on a lead: get to it before anything that depends on
+    # where you stand (the province check, the nearest outpost).
+    go_to_saved_trip if saved_trip && !args.destination && !args.outpost
 
     setup_town_data
     validate_requirements(args)
@@ -157,9 +238,247 @@ class Trade
       do_lead_to
       take_caravan_to(@current_caravan_destination)
       exit
+    elsif saved_trip
+      resume_at_caravan
     else
       start_up
     end
+  end
+
+  # Forgets everything saved between runs about where the caravan is, then
+  # stops, so the next run starts from the caravan you're standing with.
+  def reset_caravan_state
+    UserVars.last_seen_caravan = nil
+    clear_saved_trip
+    DRC.message('Forgot where your caravan was left. Walk to your caravan, then start trade again.')
+    exit
+  end
+
+  # CHECK MODE: the caravan leads itself while you train elsewhere. The lead
+  # you left it on is saved in UserVars.trade_check between runs:
+  #   'room'         the room the lead ends in
+  #   'left_at'      when you left the caravan (epoch seconds)
+  #   'trip_seconds' the estimated length of the lead
+  #   'lost'         set when the caravan wasn't found; later runs stop at once
+  #   'missing'      with 'lost': it wasn't with you, rather than at a lead's end
+
+  # The lead the caravan was left on, or nil if it wasn't left on one.
+  def saved_trip
+    trip = UserVars.trade_check
+    trip.is_a?(Hash) && trip['room'] ? trip : nil
+  end
+
+  def clear_saved_trip
+    UserVars.trade_check = nil
+  end
+
+  # Seconds until the saved lead should have arrived (zero or less once due).
+  def seconds_until_arrival(trip)
+    trip['left_at'].to_i + trip['trip_seconds'].to_i - Time.now.to_i
+  end
+
+  # Check mode exits at once, before any game command, while the caravan is
+  # still on its way, so a training loop can call it every block.
+  def exit_while_caravan_travels
+    trip = saved_trip
+    return unless trip
+
+    exit_if_caravan_lost(trip)
+    remaining = seconds_until_arrival(trip)
+    return unless remaining.positive?
+
+    DRC.message("Your caravan is still on its way to room #{trip['room']}, about #{(remaining / 60.0).ceil} more minutes. Go train!")
+    exit
+  end
+
+  # A caravan that wasn't found where its lead ended stays lost until you find
+  # it and run ;trade reset, so a training loop calling check mode doesn't
+  # search for it again every time.
+  def exit_if_caravan_lost(trip)
+    return unless trip['lost']
+
+    where = trip['missing'] ? "with you (room #{trip['room']})" : "where it was leading itself (room #{trip['room']})"
+    DRC.message("Your caravan was not #{where}. Find it, then run ;trade reset and start trade with the caravan.")
+    exit
+  end
+
+  # Check mode runs again every training block. Marks the caravan lost when
+  # track_caravan gives up on it, so later runs stop at once, as for a lost
+  # lead, rather than each look for it for CARAVAN_FIND_WAIT and stop again.
+  def remember_caravan_missing
+    UserVars.trade_check = { 'room' => current_room_id || 'unknown', 'lost' => true, 'missing' => true }
+  end
+
+  # Gets you to the stop of the lead the caravan was left on: waits until it
+  # should have arrived (in check mode it already has), then walks there.
+  def go_to_saved_trip
+    trip = saved_trip
+    exit_if_caravan_lost(trip)
+    remaining = seconds_until_arrival(trip)
+    if remaining.positive?
+      DRC.message("Waiting about #{(remaining / 60.0).ceil} minutes for your caravan to reach room #{trip['room']}.")
+      pause remaining
+    end
+    run_scripts(@settings.trade_before_scripts) if @check_mode
+    DRCT.walk_to(trip['room'].to_i)
+  end
+
+  # Picks up the caravan at its stop (go_to_saved_trip brought you there),
+  # then hands over to run after the arrival steps run would have done had
+  # you ridden along.
+  def resume_at_caravan
+    trip = saved_trip
+    wait_for_caravan_at_stop(trip)
+    clear_saved_trip
+    track_caravan
+    speed_up_caravan
+    mark_towns
+    dump_expired
+    deliver_contract
+    pay_dues
+    close_out if @closeup && @allow_expire
+  end
+
+  # The caravan's lead time is only an estimate, so allow it to run late. If
+  # it still isn't here, look for it at the other trade outposts. If it isn't
+  # at any of them, the lead is marked lost and the script stops: find the
+  # caravan and use ;trade reset.
+  def wait_for_caravan_at_stop(trip)
+    give_up_at = [Time.now.to_i + CARAVAN_MIN_WAIT, trip['left_at'].to_i + trip['trip_seconds'].to_i + CARAVAN_LATE_GRACE].max
+    until recall_caravan?
+      if Time.now.to_i >= give_up_at
+        return if search_outposts_for_caravan(trip['room'].to_i)
+
+        UserVars.trade_check = trip.merge('lost' => true)
+        exit_if_caravan_lost(UserVars.trade_check)
+      end
+      pause 5
+    end
+  end
+
+  # Visits each trade outpost in the province, nearest first, and stops at
+  # the one where the caravan is waiting. Leads end at outposts, so that is
+  # where a caravan that missed its stop is found. The lead's own stop is
+  # checked again last, for a caravan that was only running late and arrived
+  # while you searched. True when found.
+  def search_outposts_for_caravan(checked_room)
+    DRC.message("Your caravan isn't at room #{checked_room}. Looking for it at the trade outposts.")
+    outposts = @trading_towns.values.map { |data| data['trader_outpost']['id'].to_i } - [checked_room]
+    (DRCT.sort_destinations(outposts) + [checked_room]).any? do |room|
+      DRCT.walk_to(room)
+      recall_caravan?
+    end
+  end
+
+  # Called once a lead to +town_name+ has started. In check mode, when it is
+  # the last lead to this leg's outpost and long enough to be worth leaving
+  # for, saves the lead and exits so you can train elsewhere. +origin+ is the
+  # room the lead started from, where stepping away walks back to.
+  def leave_caravan_on_lead(town_name, origin = current_room_id)
+    return unless @check_mode
+    # Only the lead to this leg's outpost: resuming after a hop part-way
+    # there (a ferry, a detour) would skip the steps that finish the leg.
+    return unless find_town(@current_caravan_destination) == town_name
+    # A nearly due contract is ridden in, so it's delivered on arrival.
+    return if urgent_contract
+
+    stop = lead_stop(town_name)
+    trip_seconds = caravan_trip_seconds(stop)
+    trip_home = trip_home_seconds
+    return unless worth_leaving_for?(trip_seconds, trip_home)
+    # The guide can give up at once; then lead_caravan_to? carries on as it
+    # would without check mode.
+    return if lead_failed_within?(LEAD_FAIL_WATCH)
+
+    UserVars.trade_check = { 'room' => stop, 'left_at' => Time.now.to_i, 'trip_seconds' => trip_seconds }
+    step_away_from_caravan(origin)
+    training_cleanup
+    run_scripts(@settings.trade_after_scripts)
+    DRC.message("Your caravan is leading itself to #{town_name} and should arrive in about #{(trip_seconds / 60.0).ceil} minutes. Run ;trade check again after that.")
+    exit
+  end
+
+  # A caravan pulls along anyone standing in its room ("You follow your
+  # caravan.", once a room) until they walk off. Waits for it to set off,
+  # then walks back to +origin+, where the lead started, so the after-scripts
+  # and your training loop start away from it rather than being dragged to
+  # its stop.
+  def step_away_from_caravan(origin)
+    return unless origin
+
+    give_up_at = Time.now.to_f + CARAVAN_DEPART_WAIT
+    # A room Lich can't place yet counts as still waiting: walking from it
+    # would fail, and you'd follow the caravan with no word why.
+    pause 0.5 while (current_room_id.nil? || (current_room_id == origin && caravan_present?)) && Time.now.to_f < give_up_at
+    here = current_room_id
+    if here.nil? || (here != origin && !DRCT.walk_to(origin))
+      DRC.message("Couldn't walk back from your caravan. Walk away from it, or you'll follow it to its stop.")
+    elsif here == origin && caravan_present?
+      DRC.message("Your caravan hasn't set off yet. Walk away from it, or you'll follow it to its stop.")
+    end
+  end
+
+  # True when a lead of +trip_seconds+ is long enough to leave the caravan
+  # for: at least CHECK_MIN_LEAD, and at least the walk to where you train and
+  # back (+trip_home+ each way). False when either time is unknown.
+  def worth_leaving_for?(trip_seconds, trip_home)
+    return false unless trip_seconds.positive? && trip_home
+
+    trip_seconds >= [CHECK_MIN_LEAD, 2 * trip_home].max
+  end
+
+  # True if the caravan guide gives up on the lead within +seconds+.
+  def lead_failed_within?(seconds)
+    watch_until = Time.now.to_f + seconds
+    until Flags['lead-failed']
+      return false if Time.now.to_f >= watch_until
+
+      pause 0.5
+    end
+    true
+  end
+
+  # Runs each entry ("script arg arg") in turn, waiting for each to finish.
+  # Same shape as burgle's and hunting-buddy's before/after lists.
+  def run_scripts(entries)
+    Array(entries).each do |entry|
+      DRC.message("***STATUS*** EXECUTE #{entry}")
+      script_args = entry.split
+      DRC.wait_for_script_to_complete(script_args.shift, script_args)
+    end
+  end
+
+  # Estimated length of a lead from here to +room_id+, or 0 when the caravan
+  # has no way there.
+  def caravan_trip_seconds(room_id)
+    forbid_certain_transport
+    path = compute_path(room_id)
+    Trade.restore_certain_transport
+    return 0 unless path.first == current_room_id
+
+    (path.length - 1) * CARAVAN_SECONDS_PER_ROOM
+  end
+
+  # Roughly how long it takes you to get back to where you train, measured
+  # to your trade town's bank, or its trade outpost if it has no bank.
+  # Leaving the caravan only pays when its lead takes longer than the walk
+  # there and back (worth_leaving_for?). nil when there's no way to tell.
+  def trip_home_seconds
+    town = @town_data[@trade_town] || {}
+    target = town.dig('deposit', 'id') || town.dig('trader_outpost', 'id')
+    return nil unless target && current_room_id
+
+    time_to_room(current_room_id, target.to_i)
+  end
+
+  # The town you trade from: it must be in the province you trade in, and its
+  # bank and currency pay for the run. fang_cove_override_town stands in only
+  # for a Fang Cove hometown, which has no trade outpost.
+  def trade_town_from(settings)
+    return settings.trade_town if settings.trade_town
+    return settings.fang_cove_override_town if settings.hometown == 'Fang Cove' && settings.fang_cove_override_town
+
+    settings.hometown
   end
 
   def find_town_from_arg(town_arg)
@@ -171,9 +490,16 @@ class Trade
   end
 
   def validate_requirements(args) # warnings and errors for items you may be missing
-    unless @trading_towns.any? { |town, _data| town == @settings.hometown } || XMLData.room_title.include?('Interior')
-      echo 'Make sure you set your hometown to a town in-province!'
+    unless @trading_towns.any? { |town, _data| town == @trade_town } || XMLData.room_title.include?('Interior')
+      echo 'Make sure you set your hometown (or trade_town) to a town in-province!'
       echo 'This will also determine where you check to go hunting!'
+      exit
+    end
+    if @check_mode && !%w[Zoluren Ilithi].include?(@province)
+      DRC.message("Check mode has only been tested in Zoluren and Ilithi. Routes that need you to lead the caravan by hand, as in Therengia, gain little from it.")
+    end
+    if @allow_expire && @closeup && !@use_stable
+      echo 'Closing up with expire stables the caravan, so it needs trade_use_stable: true.'
       exit
     end
     unless DRCI.exists?('feedbag') || args.destination
@@ -195,6 +521,14 @@ class Trade
       wipe_skill('Performance', @walk_training_skills)
       wipe_skill('Performance', @lead_training_skills)
     end
+    if @caravan_training_skills.include?('Athletics') && !@settings.have_climbing_rope
+      # ;athletics stationary climbs a rope in place; without one there is
+      # nothing to train while the caravan leads you. Dropping it from the
+      # base list too keeps restore_bescort_skills from adding it back.
+      echo 'NO CLIMBING ROPE (have_climbing_rope). REMOVING ATHLETICS FROM TRAINING LIST.'
+      wipe_skill('Athletics', @lead_training_skills)
+      wipe_skill('Athletics', @caravan_training_skills)
+    end
     if @caravan_training_skills.include?('First Aid')
       unless DRCI.exists?(@settings.textbook_type) || DRCI.exists?(@settings.compendium_type)
         echo 'NO COMPENDIUM OR TEXTBOOK FOUND.  CHECK YOUR ;FIRST-AID SETTINGS'
@@ -204,7 +538,7 @@ class Trade
   end
 
   def start_up # should parse contracts, check mats, handle expireds, get the caravan to a useful outpost, deliver any contracts, then begin the loop.
-    if DRCM.wealth(@settings.hometown) < @caravan_coins_on_hand
+    if DRCM.wealth(@trade_town) < @caravan_coins_on_hand
       room = Room.current.id
       command_caravan?('wait') if caravan_exists?
       withdraw_coins(@caravan_coins_on_hand)
@@ -215,9 +549,12 @@ class Trade
     end
     track_caravan
     speed_up_caravan
-    if DRCI.exists?('contract')
+    # Closing up with expire: stable the caravan now, crates and all. On a
+    # later run, dump_expired drops each crate once its contract has expired.
+    close_out if @closeup && @allow_expire
+    if holding_contracts?
       mark_towns
-      dump_expired
+      drop_expired_contracts
       check_for_emergency_delivery
       set_next_outpost
     else
@@ -304,7 +641,7 @@ class Trade
     loop do
       DRCT.walk_to(find_closest_id('trader_outpost'))
       if @closeup
-        close_out unless DRCI.exists?('contract')
+        close_out unless holding_contracts?
       else
         magic_cleanup
         town_business
@@ -315,6 +652,7 @@ class Trade
       DRCT.walk_to(find_closest_id('trader_outpost'))
       feed_caravan
       mark_towns
+      drop_expired_contracts
       check_for_emergency_delivery unless @closeup
       set_next_outpost
       echo "Destination town is #{find_town(@current_caravan_destination)}"
@@ -349,60 +687,62 @@ class Trade
     end
   end
 
-  def forbid_certain_transport # No-go areas.  Restored on script-end and when not leading caravans
+  # Map edges a caravan can't take, as [from, to, time while leading]. A nil
+  # time removes the edge; a number replaces its travel time. Applied while
+  # planning and leading, then put back exactly as they were.
+  CARAVAN_TRANSPORT_OVERRIDES = [
     # DESPITE DEDICATED TRAINING, OXEN PERSIST IN FALLING OFF ROPE BRIDGES
-    Room[8637].timeto.delete('8650')
-    Room[8650].timeto.delete('8637')
+    [8637, 8650, nil], [8650, 8637, nil],
     # AIRSHIP EXISTENCE CAUSING PROBLEMS WITH THE TIMETOS
-    Room[989].timeto.delete('247')
-    Room[247].timeto.delete('989')
-    Room[3766].timeto['6872'] = 600.0
-    Room[6872].timeto['6872'] = 600.0
+    # The Hvaral <-> Muspar'i sand barge, both ways.
+    [989, 247, nil], [247, 989, nil], [3766, 6872, 600.0], [6872, 3766, 600.0],
     # Shard ladders
-    Room[2525].timeto.delete('9588')
-    Room[2516].timeto.delete('2950')
+    [2525, 9588, nil], [2516, 2950, nil],
     # Segoltha
-    Room[1891].timeto.delete('1894')
-    Room[15885].timeto.delete('15886')
-    Room[19458].timeto.delete('1894')
-    Room[19074].timeto.delete('19075')
+    [1891, 1894, nil], [15_885, 15_886, nil], [19_458, 1894, nil], [19_074, 19_075, nil],
     # Faldesu
-    Room[1369].timeto.delete('1370')
-    Room[472].timeto.delete('473')
+    [1369, 1370, nil], [472, 473, nil],
     # Ker'Leor fallen tree and trunk: you climb over, the caravan can't follow.
     # They were the only way between Therengia's east and west outposts, so the
     # two halves can't reach each other.
-    Room[3640].timeto.delete('3641')
-    Room[3641].timeto.delete('3640')
-    Room[3647].timeto.delete('3648')
-    Room[3648].timeto.delete('3647')
+    [3640, 3641, nil], [3641, 3640, nil], [3647, 3648, nil], [3648, 3647, nil],
+    # Edges the map opens by skill, which a caravan can't take whatever yours:
+    # the boulder passage between the Leth road and the Crossing (Thieves with
+    # 25+ Athletics), on the way from the Leth ferry dock to the Crossing's
+    # outpost; and the Obsidian Pass branch climb (540+ Athletics).
+    [1907, 9969, nil], [9969, 1907, nil], [19_459, 2245, nil], [2245, 19_459, nil]
+  ].freeze
+
+  def forbid_certain_transport # No-go areas.  Restored on script-end and when not leading caravans
+    Trade.remember_transport
+    CARAVAN_TRANSPORT_OVERRIDES.each do |from, to, time|
+      next unless (room = Room[from])
+
+      time.nil? ? room.timeto.delete(to.to_s) : room.timeto[to.to_s] = time
+    end
+  end
+
+  # Records each overridden edge's travel time as the map has it, once per
+  # forbid/restore cycle, so restore_certain_transport can put back exactly
+  # that: an edge the map lacks stays absent, and a StringProc stays a
+  # StringProc instead of becoming a time every character can use.
+  def self.remember_transport
+    @saved_transport ||= CARAVAN_TRANSPORT_OVERRIDES.each_with_object({}) do |(from, to, _time), saved|
+      next unless (room = Room[from])
+
+      saved[[from, to]] = room.timeto.key?(to.to_s) ? room.timeto[to.to_s] : :absent
+    end
   end
 
   def self.restore_certain_transport
-    # THEREN ROPE BRIDGE
-    Room[8637].timeto['8650'] = 180.0
-    Room[8650].timeto['8637'] = 180.0
-    # AIRSHIP
-    Room[989].timeto['247'] = 600.0
-    Room[247].timeto['989'] = 600.0
-    Room[3766].timeto['6872'] = 799.0
-    Room[6872].timeto['6872'] = 799.0
-    # Shard ladders
-    Room[2525].timeto['9588'] = 0.2
-    Room[2516].timeto['2950'] = 0.2
-    # Segoltha
-    Room[15885].timeto['15886'] = 0.2
-    Room[19458].timeto['1894'] = 0.2
-    Room[19074].timeto['19075'] = 0.2
-    Room[1891].timeto['1894'] = 0.2
-    # Faldesu
-    Room[1369].timeto['1370'] = 0.2
-    Room[472].timeto['473'] = 0.2
-    # Ker'Leor fallen tree and trunk
-    Room[3640].timeto['3641'] = 0.2
-    Room[3641].timeto['3640'] = 0.2
-    Room[3647].timeto['3648'] = 0.2
-    Room[3648].timeto['3647'] = 0.2
+    return unless @saved_transport
+
+    @saved_transport.each do |(from, to), time|
+      next unless (room = Room[from])
+
+      time == :absent ? room.timeto.delete(to.to_s) : room.timeto[to.to_s] = time
+    end
+    @saved_transport = nil
   end
 
   def setup_town_data # builds @trading_towns from town_data
@@ -502,7 +842,11 @@ class Trade
     reachable_towns.select { |name, _info| @inconvenient_towns.include?(name) }
                    .each   { |_name, info| amount += info['contracts_to'] }
 
-    if amount >= @inconvenient_contract_threshold
+    urgent = urgent_contract
+    if urgent && reachable_towns.key?(urgent.destination_town)
+      @emergency_delivery_town = urgent.destination_town
+      echo "A contract to #{@emergency_delivery_town} is nearly due. Emergency delivery."
+    elsif amount >= @inconvenient_contract_threshold
       @emergency_delivery_town = reachable_towns.sort_by { |_name, info| distances[info['trader_outpost']['id'].to_i] }
                                                 .max_by  { |_name, info| info['contracts_to'] }.first
       echo "Emergency delivery needed to #{@emergency_delivery_town}"
@@ -515,6 +859,17 @@ class Trade
       end
     end
     Trade.restore_certain_transport
+  end
+
+  # The held contract due soonest, if it is due within DEADLINE_EMERGENCY and
+  # you haven't chosen to let contracts expire. Only contracts whose crate
+  # is loaded (presented) and whose deadline could be read count.
+  def urgent_contract
+    return nil if @allow_expire
+
+    soonest = @held_contracts.to_a.select { |contract| contract.presented && !contract.expired && contract.deadline }
+                             .min_by(&:deadline)
+    soonest if soonest && soonest.deadline - Time.now <= DEADLINE_EMERGENCY
   end
 
   def closer_to_emergency_town # from the set of all outposts closer than you to the emergency_town, return the one closest to you that you have business in
@@ -674,16 +1029,20 @@ class Trade
     # Edge case where user starts the script with an already-rented caravan within a stable
     # When this happens, we need to walk the caravan to the target outpost,
     # because TELL CARAVAN TO LEAD will keep us in the stable.
-    if ((Room.current&.tags || []) & %w[caravan_stable stable stables]).any?
+    if in_stable?
       return false if town_name == 'LethFerry'
       take_caravan_to(outpost_from_name(town_name))
     end
-    return true if Room.current.id == outpost_from_name(town_name)
+    return true if Room.current.id == lead_stop(town_name)
 
     @caravan_being_led = true
+    # Read before the order: the caravan's first move, which pulls you along,
+    # often comes with the order's reply.
+    origin = current_room_id
     return false unless command_caravan?("lead to #{town_lead_name(town_name)}")
 
-    save_caravan_position(outpost_from_name(town_name))
+    save_caravan_position(lead_stop(town_name))
+    leave_caravan_on_lead(town_name, origin)
     be_inside_caravan
     pause 2
     until Flags['lead-arrived'] || Flags['lead-failed'] # main wait loop while training happens
@@ -696,6 +1055,10 @@ class Trade
     if Flags['lead-failed']
       Flags.reset('lead-failed')
       Flags.reset('lead-arrived')
+      # Every caller goes on to another lead or walks the caravan, and both
+      # need you beside it, not in its interior. A failed lead has stopped,
+      # so stepping out is safe.
+      be_outside_caravan
       false
     else
       perform_outside_move(@outside_exits[town_name]) if @outside_exits[town_name]
@@ -748,8 +1111,19 @@ class Trade
     unless caravan_check?
       pause 2
       find_timer = Time.now
-      echo 'CARAVAN NOT PRESENT IN THE ROOM.  SCRIPT WILL EXIT IN 2 MINUTES UNLESS YOU FIND THE CARAVAN' unless caravan_check?
-      pause 5 until caravan_check? || Time.now - find_timer > 120
+      echo 'CARAVAN NOT PRESENT IN THE ROOM.  SCRIPT WILL EXIT IN 2 MINUTES UNLESS YOU FIND THE CARAVAN' unless (found = caravan_check?)
+      pause 5 until found || (found = caravan_check?) || Time.now - find_timer > CARAVAN_FIND_WAIT
+      unless found
+        # Every order needs the caravan in your room, so carrying on would
+        # only loop on "You have to be in the same room".
+        if @check_mode
+          remember_caravan_missing
+          DRC.message("Your caravan still isn't here, so trade is stopping. Go to it (RECALL CARAVAN says where), run ;trade reset, and start trade again.")
+        else
+          DRC.message("Your caravan still isn't here, so trade is stopping. Go to it (RECALL CARAVAN says where) and start trade again.")
+        end
+        exit
+      end
     end
     Flags.reset('caravan-arrived')
   end
@@ -776,10 +1150,13 @@ class Trade
       @caravan.adjective ||= description.split.first
       @last_seen_caravan = [current_room_id, Time.now]
       true
-    when /You (?:seem to )?recall that your (?<description>.*) (?<name>.*)/
-      /You recall that your (?<description>.*) (?<name>.*)/ =~ response
-      @caravan.noun ||= name
-      @caravan.adjective ||= description.split.first
+    # The caravan is elsewhere: "You recall that your <caravan> should be
+    # located in..." (with its room after it) or "You seem to recall your
+    # <caravan> should be somewhere to the west." The noun is the word before
+    # "should"; a reply without it teaches nothing rather than a wrong noun.
+    when /You (?:seem to )?recall (?:that )?your (?<description>.*) (?<name>\S+) should/
+      @caravan.noun ||= Regexp.last_match[:name]
+      @caravan.adjective ||= Regexp.last_match[:description].split.first
       false
     when /You are far too occupied/
       DRC.retreat
@@ -803,6 +1180,12 @@ class Trade
     @trading_towns[town_name]['trader_outpost']['id'].to_i
   end
 
+  # The room a lead to +town_name+ ends in: the town's trade outpost, or its
+  # entry in LEAD_STOPS for a lead that isn't to a town's outpost.
+  def lead_stop(town_name)
+    LEAD_STOPS.fetch(town_name) { outpost_from_name(town_name) }
+  end
+
   def gather_contracts # reads every contract you have and adds their data to @held_contracts for use elsewhere
     echo 'gathering contracts' if debugging?
     @held_contracts = []
@@ -819,7 +1202,7 @@ class Trade
     contract = OpenStruct.new
     contract.presented = true
     contract.expired = false
-    fput("read my #{ordinal} contract")
+    fput("read my #{ordinal} contract in my #{@contract_container}")
     while (line = get)
       if line =~ destination_re
         contract.destination_town = line.match(destination_re).captures.first
@@ -835,6 +1218,8 @@ class Trade
         contract.origin_clerk = @town_data[contract.origin_town]['shipment_clerk']['id']
         contract.origin_minister = @town_data[contract.origin_town]['trade_minister']['id']
         contract.origin_outpost = @town_data[contract.origin_town]['trader_outpost']['id']
+      elsif (due = line.match(CONTRACT_DEADLINE))
+        contract.deadline = contract_deadline(due[:span])
       elsif line =~ /This contract has yet to be/
         contract.presented = false
       elsif line =~ /The contract is now useless since it has expired\./
@@ -848,8 +1233,31 @@ class Trade
       echo "Contract origin minister room: #{contract.origin_minister}"
       echo "Contract destination town: #{contract.destination_town}"
       echo "Contracted presented to clerk? #{contract.presented}"
+      echo "Contract deadline: #{contract.deadline}"
     end
     contract
+  end
+
+  # When a contract read now is due, from the span after "delivered within":
+  # one or more "<count> <unit>" parts joined by "and" (count may be "a" or
+  # "an"), summed. Nil if any part doesn't parse or has a unit not in
+  # CONTRACT_TIME_UNITS, so a misread never makes a contract look due sooner.
+  def contract_deadline(span)
+    seconds = span.split(/\s+and\s+/i).sum do |part|
+      parsed = part.strip.match(CONTRACT_DEADLINE_PART)
+      per_unit = parsed && CONTRACT_TIME_UNITS[parsed[:unit].downcase]
+      return nil unless per_unit
+
+      (parsed[:count] =~ /\A\d+\z/ ? parsed[:count].to_i : 1) * per_unit
+    end
+    Time.now + seconds
+  end
+
+  # True when your contract container holds at least one contract. Contracts
+  # anywhere else don't count: gather_contracts reads them by their place in
+  # the container.
+  def holding_contracts?
+    find_contracts(@contract_container).any?
   end
 
   # Reads the contract container and returns only actual contracts. Matches on
@@ -872,7 +1280,7 @@ class Trade
   def count_grass # sets @current_grass_count of grass in feedbag
     result = DRC.bput('look in my feedbag', '^That is closed', /^[^"]*?you see .*/i, '^While it\'s closed', '^I could not find', '^There is nothing', '^Maybe if you')
     case result
-    when 'That is closed', 'Maybe if you'
+    when 'That is closed', 'Maybe if you', "While it's closed"
       fput('open my feedbag')
       return count_grass
     when 'I could not find'
@@ -880,12 +1288,13 @@ class Trade
       exit
     end
 
+    # "There is nothing in there." (an empty bag) has no list to read.
     text = result.match(/you see (.*)\.$/).to_a[1]
-    @current_grass_count = DRC.list_to_array(text).select { |item| item.include?('some grass') }.length
+    @current_grass_count = text ? DRC.list_to_array(text).count { |item| item.include?('some grass') } : 0
   end
 
-  def forage_grass # periodically forages for grass if below 70
-    return if @current_grass_count > 70 || @training_token
+  def forage_grass # forages for grass on the road once the feedbag runs low
+    return if @current_grass_count > FORAGE_GRASS_AT || @training_token
     return if @no_forage_rooms.any? { |roomcheck| XMLData.room_title.include?(roomcheck) }
 
     @cooldown_timers['Grass'] ||= Time.now - 10
@@ -1088,7 +1497,16 @@ class Trade
     return unless caravan_check?
 
     @last_seen_caravan = [room, Time.now]
-    UserVars.last_seen_caravan = { 'room' => room, 'last_seen' => Time.now, 'stabled' => Room.current.title.include?(/Stable|Barn/) }
+    UserVars.last_seen_caravan = { 'room' => room, 'last_seen' => Time.now, 'stabled' => in_stable? }
+  end
+
+  # True when the room you're in is a caravan stable. Every caravan stable in
+  # the map is tagged caravan_stable; the plain stable tag is on horse
+  # stables too (the Royal Mews, Hibarnhvidar, Boar Clan, Zaldi Taipa). Room
+  # titles are an Array, so the old title.include?(/Stable|Barn/) never
+  # matched.
+  def in_stable?
+    (Room.current&.tags || []).include?('caravan_stable')
   end
 
   def return_to_caravan
@@ -1263,14 +1681,16 @@ class Trade
     when 'follow'
       follow_messages = [
         'You grab hold of your .* harness and make it follow.',
-        'You pass on the order to follow to your driver, who makes sure your .* does your bidding.'
+        'You pass on the order to follow to your driver, who makes sure your .* does your bidding.',
+        WRONG_ROOM_REPLY
       ]
       DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to follow", follow_messages)
       return true
     when 'wait'
       wait_messages = [
         'You pass on the order to wait to your driver, who makes sure your .* does your bidding',
-        'You grab hold of your .* harness and make it wait.'
+        'You grab hold of your .* harness and make it wait.',
+        WRONG_ROOM_REPLY
       ]
       DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to wait", wait_messages)
       return true
@@ -1280,11 +1700,16 @@ class Trade
       ]
       lead_fail = [
         'but turns back and says',
-        'The driver of the .* looks at you confused and says'
+        'The driver of the .* looks at you confused and says',
+        WRONG_ROOM_REPLY
       ]
       DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to #{command}", lead_success + lead_fail) == 'You pass on the order to lead to your driver' ? true : false
     when 'go faster'
-      pause 0.5 until DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to #{command}", 'speed up the pace,', 'speed up the pace\.') == 'speed up the pace,'
+      # "speed up the pace." is one step faster, "speed up the pace, but ...
+      # as fast as it can go already!" is top speed. Stop on anything but a
+      # step, such as "You have to be in the same room", or a timeout.
+      faster_replies = ['speed up the pace,', 'speed up the pace\.', WRONG_ROOM_REPLY]
+      pause 0.5 while DRC.bput("tell #{@caravan.adjective} #{@caravan.noun} to #{command}", faster_replies) == 'speed up the pace.'
       true
     else
       false
@@ -1351,10 +1776,10 @@ class Trade
     when /The minister reminds you/
       /The minister reminds you that you still owe (?<dues_amt>.*) (?<dues_currency>Kronars|Lirums|Dokoras) in dues to (?:The )?(?<outpost>.*) and asks that you pay the clerk before s?he issues you a new contract\./ =~ response
       echo "Need to pay #{dues_amt} #{dues_currency} to #{outpost}" if debugging?
-      if DRCM.wealth(@settings.hometown) < dues_amt.to_i
+      if DRCM.wealth(@trade_town) < dues_amt.to_i
         # If you've run out of money, it will run to your hometown to get more.  Potential to pull from drinfomon for nearest savings account?
         room = Room.current.id
-        DRCM.ensure_copper_on_hand(@caravan_coins_on_hand + dues_amt.to_i, @settings)
+        DRCM.ensure_copper_on_hand(@caravan_coins_on_hand + dues_amt.to_i, @settings, @trade_town)
         DRCT.walk_to(room)
       end
       pay_dues
@@ -1411,25 +1836,33 @@ class Trade
     recall_caravan?
   end
 
-  def get_caravan_stable
+  # Fetches the caravan from the stable it was last seen in, or else from the
+  # nearest caravan stable. A last-seen room that isn't a caravan stable gets
+  # one retry at the nearest one. A caravan stable gets none: from a room
+  # tagged caravan_stable, walk_to('caravan_stable') stays put, so the retry
+  # would ask the same stable again.
+  def get_caravan_stable(nearest: false)
     DRC.message('Going to find your caravan in the last-seen or nearest stable.')
     # make sure you have the money
-    if UserVars.last_seen_caravan['stabled']
-      DRCT.walk_to(UserVars.last_seen_caravan['room'])
-    else
-      DRCT.walk_to('stable')
-    end
+    last_seen_stable = !nearest && UserVars.last_seen_caravan['stabled']
+    DRCT.walk_to(last_seen_stable ? UserVars.last_seen_caravan['room'] : 'caravan_stable')
     case DRC.bput('RETURN CARAVAN', 'The clerk looks at you funny', 'Please rephrase', 'stable.+ who hurries off to a stall', 'You don\'t have anything', 'Your caravan is not at this')
     when 'Please rephrase', 'The clerk looks at you funny'
       UserVars.last_seen_caravan['stabled'] = false
-      get_caravan_stable
+      return get_caravan_stable(nearest: true) if last_seen_stable && !in_stable?
+
+      could_not_find_stabled_caravan
     when /stable.+ who hurries off to a stall/
-      return
+      nil
     else
-      DRC.beep
-      DRC.message('Could not find your stabled caravan.  Most caravan stables should be tagged so that ;go2 stable will go to the nearest one, but you\'ll have to find it on your own and restart the script.')
-      exit
+      could_not_find_stabled_caravan
     end
+  end
+
+  def could_not_find_stabled_caravan
+    DRC.beep
+    DRC.message('Could not find your stabled caravan.  Caravan stables are tagged caravan_stable, so ;go2 caravan_stable goes to the nearest one, but you\'ll have to find yours on your own and restart the script.')
+    exit
   end
 
   def feed_caravan # feeds your caravan from a feedbag.
@@ -1438,13 +1871,43 @@ class Trade
       'The driver takes the feedbag from you',
       'You offer the .* feedbag to the caravan driver',
       'The .* sniffs disinterestedly at your .* feedbag',
-      'The .* sticks its nose into your feedbag and munches away happily'
+      'The .* sticks its nose into your feedbag and munches away happily',
+      '^The driver takes a look into the feedbag and shakes his head'
     ]
     @equipment_manager.empty_hands
     @worn_feedbag = DRC.bput('remove my feedbag', 'You remove', 'You aren.t wearing that', 'Remove what') == 'You remove' if @worn_feedbag
     DRC.bput('get my feedbag', 'You get') unless @worn_feedbag
-    @current_grass_count -= 1 if ['The driver takes the feedbag from you', 'The .* sticks its nose into your feedbag and munches away happily'].include?(DRC.bput("give #{@caravan.adjective} #{@caravan.noun}", feed_messages))
+    if DRC.bput("give #{@caravan.adjective} #{@caravan.noun}", feed_messages) =~ /takes a look into the feedbag and shakes his head/
+      # The feedbag is empty, so forage_grass refills it on the next stretch
+      # of road.
+      DRC.message('Your feedbag is out of grass, so the caravan was not fed. Foraging for more along the way.')
+    end
     @worn_feedbag ? DRC.bput('wear feedbag', 'You attach') : DRC.bput('stow my feedbag', 'You put')
+    # A feeding eats anywhere from one to five grass, so count the bag
+    # rather than guess. top_up_grass counts it itself.
+    @check_mode ? top_up_grass : count_grass
+  end
+
+  # Forages here until the feedbag holds FEEDBAG_TOP_UP grass. Each run of
+  # check mode is a fresh script, so it counts the bag first.
+  def top_up_grass
+    count_grass
+    unless @no_forage_rooms.any? { |name| XMLData.room_title.include?(name) }
+      misses = 0
+      while @current_grass_count < FEEDBAG_TOP_UP && misses < FORAGE_MISSES_ALLOWED
+        be_outside_caravan
+        if forage?('grass')
+          DRC.bput('put my grass in my feedbag', 'You put', 'What were you')
+          @current_grass_count += 6
+          misses = 0
+        else
+          misses += 1
+        end
+      end
+    end
+    return if @current_grass_count >= 10
+
+    DRC.message("Your feedbag is down to #{@current_grass_count} grass. Refill it before the caravan goes hungry.")
   end
 
   def load_caravan
@@ -1476,8 +1939,17 @@ class Trade
     @caravan.adjective && @caravan.noun
   end
 
-  def dump_expired # checks for expired contracts, and gets rid of them and the matching crate. TODO: recheck contracts before tossing them.  Hasn't broken yet, but...
-    return unless @held_contracts
+  # Drops expired contracts and their crates, then counts the contracts
+  # again, so the next leg is planned without them.
+  def drop_expired_contracts
+    mark_towns if dump_expired
+  end
+
+  # Checks for expired contracts, and gets rid of them and the matching crate.
+  # TODO: recheck contracts before tossing them. Hasn't broken yet, but...
+  # @return [Boolean] true when it dropped any
+  def dump_expired
+    return false unless @held_contracts
 
     @held_contracts.each_with_index do |contract, index|
       next unless contract['expired']
@@ -1486,8 +1958,10 @@ class Trade
       DRC.bput("get my #{$ORDINALS[index]} contract from #{@contract_container}", 'You get')
       DRC.bput('drop my contract', 'You drop')
       gather_contracts
-      return dump_expired
+      dump_expired
+      return true
     end
+    false
   end
 
   def dump_crate(ordinal) # removes a crate
@@ -1525,7 +1999,7 @@ class Trade
   end
 
   def deposit_coins(withdraw_amt)
-    return if DRCM.wealth(@settings.hometown) < withdraw_amt
+    return if DRCM.wealth(@trade_town) < withdraw_amt
 
     near_town = closest_town
 
@@ -1541,7 +2015,7 @@ class Trade
   end
 
   def withdraw_coins(withdraw_amt)
-    return unless DRCM.wealth(@settings.hometown) < withdraw_amt
+    return unless DRCM.wealth(@trade_town) < withdraw_amt
 
     near_town = closest_town
     return unless @bank_towns.include?(near_town)
@@ -1670,6 +2144,7 @@ class Trade
     check_training_token
     forage_grass
     @training_token ||= select_ability(training_skills)
+    magic_routine
     attunement_routine
     locksmithing_routine
     outdoorsmanship_routine
@@ -1908,7 +2383,7 @@ class Trade
     crafting_data = get_data('crafting')
     DRCI.stow_hands
     shift_hometown(town)
-    DRCM.ensure_copper_on_hand(3000, @settings) unless skipcoin
+    DRCM.ensure_copper_on_hand(3000, @settings, @trade_town) unless skipcoin
     DRCT.walk_to(crafting_data['shaping'][town]['stock-room'])
     DRC.bput('get my balsa lumber', 'You get', 'You are already', 'What were you')
     DRCT.order_item(crafting_data['shaping'][town]['stock-room'], 11)
@@ -1930,7 +2405,7 @@ class Trade
     shift_hometown(town)
     crafting_data = get_data('crafting')['tailoring'][town]
     DRCI.stow_hands
-    DRCM.ensure_copper_on_hand(5000, @settings)
+    DRCM.ensure_copper_on_hand(5000, @settings, @trade_town)
 
     should_knit? ? buy_yarn(crafting_data) : buy_cloth(crafting_data)
     clear_hometown
@@ -1978,7 +2453,7 @@ class Trade
   def check_thread(crafting_data)
     return if count_materials('cotton thread') > 20
 
-    DRCM.ensure_copper_on_hand(1000, @settings)
+    DRCM.ensure_copper_on_hand(1000, @settings, @trade_town)
     DRCT.walk_to(crafting_data['stock-room'])
     get_item('cotton thread') if DRCI.exists?('cotton thread')
     DRCT.order_item(crafting_data['stock-room'], 6)
@@ -1992,7 +2467,7 @@ class Trade
   def check_pins(crafting_data)
     return if count_materials('straight pins') > 20 # adjust
 
-    DRCM.ensure_copper_on_hand(1000, @settings)
+    DRCM.ensure_copper_on_hand(1000, @settings, @trade_town)
     DRCT.walk_to(crafting_data['tool-room'])
     get_item('straight pins') if DRCI.exists?('straight pins')
     DRCI.dispose_trash('straight pins', @worn_trashcan, @worn_trashcan_verb)
@@ -2298,6 +2773,9 @@ class Trade
   end
 
   def check_wounds
+    # In check mode your training loop sees to your health.
+    return if @check_mode
+
     room = Room.current.id
     shift_hometown(closest_town)
     DRC.wait_for_script_to_complete('safe-room')
@@ -2310,6 +2788,8 @@ class Trade
     count_materials(@outfitting_material_type) if @caravan_training_skills.include?('Outfitting')
     count_materials('balsa lumber') if @caravan_training_skills.include?('Engineering')
     return if time_to_room(Room.current.id, find_closest_id('trader_outpost')) > 5.0
+    # Check mode keeps each visit short: errands only in your trade town.
+    return if @check_mode && closest_town != @trade_town
 
     save_caravan_position(current_room_id)
     command_caravan?('wait')
@@ -2347,7 +2827,7 @@ class Trade
     return unless @hunt
 
     @cooldown_timers['Hunting'] ||= Time.now - 600
-    return unless closest_town == @settings.hometown # right now it only runs hunt when you reach your hometown
+    return unless closest_town == @trade_town # right now it only runs hunt when you reach your hometown
     return unless DRSkill.getxp('Trading') > 12
     return unless Time.now - @cooldown_timers['Hunting'] >= 1200
 
@@ -2365,7 +2845,7 @@ class Trade
   end
 
   def sell_loot
-    return unless closest_town == @settings.hometown
+    return unless closest_town == @trade_town
 
     DRC.wait_for_script_to_complete('sell-loot')
   end
