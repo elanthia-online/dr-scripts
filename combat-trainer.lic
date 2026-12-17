@@ -4614,6 +4614,13 @@ class ManipulateProcess
 end
 
 class TrainerProcess
+  # The rub reply that means the favor orb is full and more rubs do nothing.
+  FAVOR_ORB_FULL = 'your sacrifice is properly prepared'
+  # Replies to RUB on a favor orb, as checkfavors, coordinator and training-manager match
+  # them. The first two mean the orb still wants sacrifice; the last, FAVOR_ORB_FULL, that
+  # it is full.
+  FAVOR_ORB_RUB_REPLIES = ['not yet fully prepared', 'lacking in the type of sacrifice the orb requires', FAVOR_ORB_FULL].freeze
+
   def initialize(settings, equipment_manager)
     @equipment_manager = equipment_manager
     echo('New TrainerProcess') if $debug_mode_ct
@@ -4848,7 +4855,7 @@ class TrainerProcess
     when /^Ambush Choke$/i
       ambush_choke(game_state)
     when /^Favor Orb$/i
-      fput("rub my #{@favor_god} orb")
+      rub_favor_orb
     when /^Charged Maneuver$/i
       # This tells the attack process to perform a combat maneuver as soon as it can.
       # Depending on cooldowns and which weapon is equipped, it may not be immediate.
@@ -4906,6 +4913,20 @@ class TrainerProcess
   end
 
   private
+
+  # Rubs the favor orb so it soaks up experience. Once the game says the sacrifice is
+  # properly prepared the orb is full and more rubs do nothing, so Favor Orb comes out of
+  # training_abilities for the rest of the run, with one message. Either not-full reply,
+  # or no known reply at all (a bput timeout), leaves it in.
+  #
+  # @return [void]
+  # @note Sends a game command and may delete 'Favor Orb' from @training_abilities.
+  def rub_favor_orb
+    return unless DRC.bput("rub my #{@favor_god} orb", *FAVOR_ORB_RUB_REPLIES) == FAVOR_ORB_FULL
+
+    DRC.message("Your #{@favor_god} orb is full, removing Favor Orb from training_abilities for this run.")
+    @training_abilities.delete('Favor Orb')
+  end
 
   def hide_action(game_state)
     if DRC.hide?(@hide_type) && !@dont_stalk && !game_state.npcs.empty? && @hide_type == 'hide'
