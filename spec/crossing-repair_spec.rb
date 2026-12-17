@@ -171,8 +171,27 @@ RSpec.describe CrossingRepair do
       expect(repair.repair('Verrys', hauberk)).to be true
       expect(DRC).to have_received(:message).with(/Could not repair your ka'hurst.hauberk: Verrys asks 243909 copper and the bank couldn't cover it/)
       expect(equipment_manager).to have_received(:empty_hands)
-      expect(DRCT).not_to have_received(:walk_to)
       expect(DRC).to have_received(:bput).with("give my ka'hurst.hauberk to Verrys", any_args).once
+    end
+
+    # #8306: lich-5's DRCM walks to the teller before it withdraws, so a failed
+    # withdrawal leaves the character at the bank, and the next item went to a
+    # repairer who was not there.
+    it "walks back to the repairer when the bank can't cover it, for the rest of the gear" do
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRCT).to have_received(:walk_to).with(19_073)
+    end
+
+    it "stops when the bank can't cover it and it cannot walk back to the repairer" do
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+      allow(DRCT).to receive(:walk_to).and_return(false)
+
+      expect { repair.repair('Verrys', hauberk) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Could not walk back to Verrys for the rest of your gear. Stopping repair.')
     end
 
     it 'goes to the bank only once: a second refusal puts the item back' do
@@ -206,14 +225,27 @@ RSpec.describe CrossingRepair do
       expect(DRC).to have_received(:message).with(/no bank listed/)
     end
 
-    it 'puts the item back when it cannot walk back to the repairer' do
+    # #8306: returning the put-away's result let the run carry on away from the
+    # shop: the next item was given to no one, and the timer reset.
+    it 'puts the item back and stops when it cannot walk back to the repairer' do
       game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
       allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
       allow(DRCT).to receive(:walk_to).and_return(false)
 
-      expect(repair.repair('Verrys', hauberk)).to be true
-      expect(DRC).to have_received(:message).with(/Could not walk back to Verrys/)
+      expect { repair.repair('Verrys', hauberk) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with("Could not walk back to Verrys to repair your ka'hurst.hauberk. Stopping repair.")
       expect(equipment_manager).to have_received(:empty_hands)
+      expect(DRC).to have_received(:bput).with("give my ka'hurst.hauberk to Verrys", any_args).once
+    end
+
+    it 'names what is still in hand when it cannot walk back and cannot put the item away' do
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+      allow(DRCT).to receive(:walk_to).and_return(false)
+      allow(equipment_manager).to receive(:empty_hands).and_return(false)
+
+      expect { repair.repair('Verrys', hauberk) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with("Could not walk back to Verrys to repair your ka'hurst.hauberk. Could not put away ka'hurst hauberk. Stopping repair.")
     end
 
     # Catrox, Crossing's metal and leather repairer, quotes in the wording most
@@ -909,6 +941,17 @@ RSpec.describe CrossingRepair do
 
       expect { repair.stop_repair('Could not put away grooved pestle.') }.to raise_error(SystemExit)
       expect(DRC).to have_received(:message).with('Once that is sorted out, run ;crossing-repair crossing task force to finish repairing and collect any tickets.')
+    end
+
+    # #8307: Lich passes a quoted "Leth Deriel" as one word; printed bare, it
+    # came back as two, and "deriel" stopped the re-run as no settings file.
+    it 'quotes a town of two words in the re-run command, so it comes back as one word' do
+      repair.instance_variable_set(:@town_arg, 'leth deriel')
+      repair.instance_variable_set(:@settings_files, ['task'])
+
+      expect { repair.stop_repair('Could not put away grooved pestle.') }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Once that is sorted out, run ;crossing-repair "leth deriel" task force to finish repairing and collect any tickets.')
+      expect(ArgParserModel.script_vars('"leth deriel" task force').drop(1)).to eq(['leth deriel', 'task', 'force'])
     end
 
     it 'looks at no tickets before the repairers are known' do

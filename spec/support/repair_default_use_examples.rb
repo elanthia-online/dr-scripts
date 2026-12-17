@@ -445,6 +445,122 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
                           ])
       expect(messages).to eq(['Fetched 243909 copper to repair your mail.hauberk; going back to Catrox.'])
     end
+
+    # #8306: the hauberk is handed in (its ticket is out), the mortar needs more
+    # coin, and the bracer is still to come. The bank trip leaves the character
+    # away from Catrox, so nothing more may be given until the walk back works.
+    context 'with a ticket already out and an item still to hand in' do
+      let(:bracer) { OpenStruct.new(name: 'bracer', short_name: 'iron.bracer', leather: false, skip_repair: false) }
+      let(:gear) { [hauberk, mortar, bracer] }
+      let(:hauberk_ticket) { 'Looking at the Catrox ticket you see it is for a mail hauberk.  You recall that your hauberk should be ready any moment now.' }
+      let(:walks) { [] }
+
+      before do
+        game['give my mail.hauberk to Catrox'] = [catrox_quote]
+        game['give my stone.mortar to Catrox'] = [mortar_quote]
+        game['give my iron.bracer to Catrox'] = ["I will not repair something that isn't broken"]
+        game['give Catrox'] = [catrox_ticket, catrox_no_coin]
+        game['look at my first Catrox ticket'] = [hauberk_ticket]
+        game['look at my second Catrox ticket'] = ['I could not find what you were referring to.']
+      end
+
+      # Walks succeed or fail in turn: the first is to Catrox, the second the walk back.
+      def walks_succeed(*results)
+        allow(DRCT).to receive(:walk_to) do |room|
+          step("walk to #{room}")
+          results.empty? || results.shift
+        end
+      end
+
+      def bank_covers(covered)
+        allow(DRCM).to receive(:ensure_copper_on_hand) do |copper, settings, town = nil|
+          step("withdraw #{copper} copper in #{town || settings.hometown}")
+          copper == 20_000 || covered
+        end
+      end
+
+      it 'stops when the walk back from the bank fails: no further give, no deposit, the ticket named, the timer kept' do
+        walks_succeed(true, false)
+        bank_covers(true)
+
+        expect { run_script }.to raise_error(SystemExit)
+        expect(steps.last(5)).to eq(['withdraw 1250 copper in Crossing', 'walk to 19093', 'empty hands',
+                                     'look at my first Catrox ticket', 'look at my second Catrox ticket'])
+        expect(steps).not_to include('give my iron.bracer to Catrox', 'get my Catrox ticket')
+        expect(steps.count('give my stone.mortar to Catrox')).to eq(1)
+        expect(steps.grep(/\Adeposit/)).to be_empty
+        expect(messages).to eq(['Fetched 1250 copper to repair your stone.mortar; going back to Catrox.',
+                                'Could not walk back to Catrox to repair your stone.mortar. Stopping repair.',
+                                'Still carrying Catrox ticket for mail hauberk.',
+                                "Once that is sorted out, run ;#{script_name} force to finish repairing and collect any tickets."])
+        expect(UserVars.repair_timer_snap).to eq(last_repair)
+      end
+
+      it "walks back to the repairer when the bank can't cover the price, then hands in the rest" do
+        bank_covers(false)
+        game['get my Catrox ticket'] = ['You get a Catrox ticket from inside your pack.', no_ticket]
+        game['give my ticket to Catrox'] = ['takes your ticket']
+
+        expect { run_script }.not_to raise_error
+        expect(steps).to include('withdraw 1250 copper in Crossing')
+        expect(steps.drop_while { |line| line != 'withdraw 1250 copper in Crossing' }.take(5))
+          .to eq(['withdraw 1250 copper in Crossing', 'empty hands', 'walk to 19093', 'get iron.bracer', 'give my iron.bracer to Catrox'])
+        expect(messages).to eq(["*** Could not repair your stone.mortar: Catrox asks 1250 copper and the bank couldn't cover it. Putting it back, unrepaired. ***"])
+        expect(UserVars.repair_timer_snap).to be_within(5).of(Time.now)
+      end
+
+      it "stops when the bank can't cover the price and the walk back fails" do
+        walks_succeed(true, false)
+        bank_covers(false)
+
+        expect { run_script }.to raise_error(SystemExit)
+        expect(steps).not_to include('give my iron.bracer to Catrox', 'get my Catrox ticket')
+        expect(steps.grep(/\Adeposit/)).to be_empty
+        expect(messages).to eq(["*** Could not repair your stone.mortar: Catrox asks 1250 copper and the bank couldn't cover it. Putting it back, unrepaired. ***",
+                                'Could not walk back to Catrox for the rest of your gear. Stopping repair.',
+                                'Still carrying Catrox ticket for mail hauberk.',
+                                "Once that is sorted out, run ;#{script_name} force to finish repairing and collect any tickets."])
+        expect(UserVars.repair_timer_snap).to eq(last_repair)
+      end
+    end
+  end
+
+  # #8307: the command printed when a run stops is typed back in as it stands.
+  # A town of two words must come back as one word, or its second word is
+  # taken for a settings file and the re-run stops before it repairs.
+  describe 'the re-run command, typed back in' do
+    before do
+      allow(DRCT).to receive(:walk_to) do |room|
+        step("walk to #{room}")
+        false
+      end
+    end
+
+    let(:rerun_line) { /\AOnce that is sorted out, run ;#{Regexp.escape(script_name)} (.*) to finish repairing and collect any tickets\.\z/ }
+
+    # The words of the re-run command the run printed.
+    def rerun_words
+      messages.last[rerun_line, 1]
+    end
+
+    {
+      'a town of two words, quoted' => ['"Leth Deriel"', '"leth deriel" force', 'walk to 51797'],
+      'a town of one word'          => ['shard', 'shard force', 'walk to 19270'],
+      'no town'                     => ['', 'force', 'walk to 19093']
+    }.each do |label, (words, printed, walk)|
+      it "keeps #{label} as one word, and the command runs again" do
+        expect { run_script(words) }.to raise_error(SystemExit)
+        typed_back = rerun_words
+        expect(typed_back).to eq(printed)
+
+        messages.clear
+        steps.clear
+        expect { run_script(typed_back) }.to raise_error(SystemExit)
+        expect(messages.grep(/Not a town|Could not identify town/)).to be_empty
+        expect(steps).to include(walk)
+        expect(rerun_words).to eq(printed)
+      end
+    end
   end
 
   describe 'a ticket the repairer says is not ready' do
