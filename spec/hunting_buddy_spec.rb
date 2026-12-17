@@ -1390,6 +1390,96 @@ RSpec.describe HuntingBuddy do
   end
 
   # ===========================================================================
+  # Room check: its Flags matchers live only as long as the room search
+  # ===========================================================================
+  #
+  # Lich matches every registered Flags matcher against every game line. The
+  # room check's matchers (one per buddy plus the six "someone is here"
+  # patterns) are only read while the search runs, so they must be gone once
+  # it ends, however it ends.
+
+  describe '#search_rooms_for_hunting? room-check flags' do
+    let(:buddy) { HuntingBuddy.allocate }
+
+    # Runs the room search for buddy Bob in an empty room. find_empty_room
+    # is the given block, called with the room predicate; the say for the
+    # listen runs `on_say`.
+    def search_for_room(on_say: nil, &find_empty_room)
+      buddy.instance_variable_set(:@settings, OpenStruct.new(empty_hunting_room_messages: ['Is anyone hunting here?'],
+                                                             hunting_room_min_mana: 0, hunting_room_strict_mana: false,
+                                                             hunting_room_max_searches: 30))
+      buddy.instance_variable_set(:@hunting_buddies_max, 2)
+      UserVars.friends = ['Bob']
+      UserVars.hunting_nemesis = []
+      DRRoom.pcs = []
+      DRRoom.group_members = []
+      allow(DRC).to receive(:bput).with('search', any_args).and_return('Roundtime: 3 sec.')
+      allow(buddy).to receive(:reget).and_return([])
+      allow(buddy).to receive(:waitrt?)
+      allow(buddy).to receive(:pause)
+      allow(buddy).to receive(:fput) { |command| on_say&.call if command.start_with?('say ') }
+      allow(DRCT).to receive(:find_empty_room) { |_rooms, _idle, predicate, *_rest| find_empty_room.call(predicate) }
+
+      buddy.search_rooms_for_hunting?([1], 851, false, false)
+    end
+
+    # Every room-check flag still known to Flags, by value or by matcher.
+    def room_check_flags
+      (Flags.flags.keys + Flags.matchers.keys).uniq.select { |key| key.start_with?('hunting-buddy-room-check') }
+    end
+
+    it 'registers the room-check matchers while it judges a room and deletes them once it takes it' do
+      registered = nil
+
+      found = search_for_room(on_say: -> { registered = Flags.matchers.keys.sort }) { |predicate| predicate.call(1) }
+
+      expect(registered).to eq(%w[hunting-buddy-room-check hunting-buddy-room-check-Bob])
+      expect(found).to be true
+      expect(room_check_flags).to eq([])
+    end
+
+    it 'deletes the room-check flags once it leaves a room someone speaks up in' do
+      found = search_for_room(on_say: -> { Flags['hunting-buddy-room-check'] = true }) { |predicate| predicate.call(1) }
+
+      expect(found).to be false
+      expect(room_check_flags).to eq([])
+    end
+
+    it 'deletes the room-check flags when a stop ends the search mid-listen' do
+      found = search_for_room(on_say: -> { buddy.stop_hunting }) { |predicate| predicate.call(1) }
+
+      expect(found).to be false
+      expect(room_check_flags).to eq([])
+    end
+
+    it 'deletes the room-check flags when the search raises (hunting-buddy killed mid-search)' do
+      expect do
+        search_for_room do |predicate|
+          predicate.call(1)
+          raise(Interrupt, 'killed searching')
+        end
+      end.to raise_error(Interrupt)
+
+      expect(room_check_flags).to eq([])
+    end
+
+    it 'deletes the flag of a buddy dropped from the friends list during the search' do
+      search_for_room(on_say: -> { UserVars.friends = [] }) { |predicate| predicate.call(1) }
+
+      expect(room_check_flags).to eq([])
+    end
+
+    it "keeps hunting-buddy's other flags, which the hunt still reads" do
+      Flags.add('hunting-buddy-familiar-drag', /^Your .+ grabs ahold of you/)
+      Flags.add('hunting-buddy-stop-to-burgle', /^A tingling on the back of your neck/)
+
+      search_for_room { |predicate| predicate.call(1) }
+
+      expect(Flags.matchers.keys).to contain_exactly('hunting-buddy-familiar-drag', 'hunting-buddy-stop-to-burgle')
+    end
+  end
+
+  # ===========================================================================
   # 'during' scripts are stopped when hunting-buddy dies mid-hunt
   # ===========================================================================
 
