@@ -1774,7 +1774,28 @@ class LootProcess
     end
   end
 
-  def dissected?(corpse, game_state)
+  # Dissects a corpse for First Aid (and Thanatology when
+  # dissect_for_thanatology is set), addressing it by id, and reads the reply.
+  # A success records the corpse id so it is never dissected twice. A fumble
+  # ("You'll gain no insights from this attempt") does not always ruin the
+  # corpse, so with skinning.dissect_retry_once set the same corpse is tried
+  # once more by id, after roundtime, while it is still lying dead in the room.
+  # A nil corpse falls back to a bare `dissect` on the game's current corpse,
+  # and is never retried.
+  #
+  # @api private
+  # @param corpse [#id, #noun, nil] the dead roster entry to dissect, or nil for
+  #   a bare `dissect`
+  # @param game_state [GameState] read for dissectable nouns; told about
+  #   constructs and nouns that cannot be dissected
+  # @param retry_fumble [Boolean] whether a fumble may still be retried; false
+  #   on the retry itself, so a corpse is tried at most twice
+  # @return [Boolean, nil] true when the corpse was dissected now or earlier;
+  #   false when it was not (skills locked, fumbled, refused, or no reply);
+  #   nil when the noun is not dissectable
+  # @note Sends `dissect` and waits for roundtime before a retry. May turn
+  #   dissection off for the rest of the run (below Circle 10).
+  def dissected?(corpse, game_state, retry_fumble: true)
     mob_noun = corpse&.noun
     return unless game_state.dissectable?(mob_noun)
     # Already dissected this corpse -> it's dissected; don't re-fire dissect at a
@@ -1790,8 +1811,8 @@ class LootProcess
       return false if DRSkill.getxp('First Aid') == 34
     end
 
-    # Address the specific corpse by id; a nil corpse (the retry below) falls back
-    # to a bare `dissect` on the game's current corpse, as before.
+    # Address the specific corpse by id; a nil corpse (the 'would probably object'
+    # retry below) falls back to a bare `dissect` on the game's current corpse.
     dissect_command = corpse ? "dissect ##{corpse.id}" : 'dissect'
     case DRC.bput(dissect_command,
                   /^[^"]*?You'll gain no insights from this attempt/,
@@ -1819,9 +1840,10 @@ class LootProcess
       end
       return true
     when /You'll gain no insights from this attempt/
+      return false unless retry_fumble && @dissect_retry_once && corpse_present?(corpse)
+
       waitrt?
-      fput("dissect")
-      return false
+      return dissected?(corpse, game_state, retry_fumble: false)
     when /This ritual may only be performed on a corpse/, /A failed or completed ritual has rendered/, /You realize after a few seconds/, /prevents a meaningful dissection/
       return false
     when /Rituals do not work upon constructs/

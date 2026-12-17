@@ -13524,6 +13524,99 @@ RSpec.describe LootProcess do
       expect(lp.send(:dissected?, corpse, dissect_game_state)).to be true
       expect(DRC).not_to have_received(:bput).with(/\Adissect/, any_args)
     end
+
+    # A fumble does not always ruin the corpse: a second try on the same body a
+    # few seconds later can still succeed. skinning.dissect_retry_once decides
+    # whether combat-trainer tries once more; when it does, it addresses the
+    # same corpse by id and reads the reply, and only while that corpse is
+    # still lying dead in the room.
+    context 'when the dissect is fumbled ("no insights")' do
+      let(:fumble) { "With all the grace of a crocodile in dancer's shoes, you utterly fumble the attempt.  You'll gain no insights from this attempt." }
+      let(:success) { "You smoothly open the corpse of the giant rat, revealing several interesting anatomical structures and features.  Your understanding of the giant rat's bodily structure is reinforced.  You succeed in dissecting the corpse." }
+      let(:dissects) { [] }
+      let(:fputs) { [] }
+
+      # Answer each dissect with the next reply in order, recording the command
+      # and the reply patterns it was sent with.
+      def answer_dissects(*replies)
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          dissects << [command, patterns]
+          replies.shift
+        end
+      end
+
+      def fumble_loot(**overrides)
+        lp = build_dissect_loot(**overrides)
+        allow(lp).to receive(:waitrt?)
+        allow(lp).to receive(:fput) { |command| fputs << command }
+        lp
+      end
+
+      it 'does not dissect again when dissect_retry_once is off' do
+        Lich::DragonRealms::Creature._set_room([corpse])
+        answer_dissects(fumble, success)
+        lp = fumble_loot(dissect_retry_once: false)
+
+        result = lp.send(:dissected?, corpse, dissect_game_state)
+
+        expect(dissects.map(&:first)).to eq(['dissect #111'])
+        expect(fputs).to be_empty
+        expect(result).to be false
+        expect(lp.instance_variable_get(:@dissected_corpse_ids)).to be_empty
+      end
+
+      it 'tries the same corpse once more by id, reads the reply and records the success when dissect_retry_once is on' do
+        Lich::DragonRealms::Creature._set_room([corpse])
+        answer_dissects(fumble, success)
+        lp = fumble_loot(dissect_retry_once: true)
+
+        result = lp.send(:dissected?, corpse, dissect_game_state)
+
+        expect(dissects.map(&:first)).to eq(['dissect #111', 'dissect #111'])
+        expect(dissects.last.last).to include(/^[^"]*?You succeed in dissecting the corpse/)
+        expect(fputs).to be_empty
+        expect(lp).to have_received(:waitrt?).once
+        expect(result).to be true
+        expect(lp.instance_variable_get(:@dissected_corpse_ids)).to eq([111])
+      end
+
+      it 'tries only once more when the retry is fumbled too' do
+        Lich::DragonRealms::Creature._set_room([corpse])
+        answer_dissects(fumble, fumble, success)
+        lp = fumble_loot(dissect_retry_once: true)
+
+        result = lp.send(:dissected?, corpse, dissect_game_state)
+
+        expect(dissects.map(&:first)).to eq(['dissect #111', 'dissect #111'])
+        expect(fputs).to be_empty
+        expect(result).to be false
+        expect(lp.instance_variable_get(:@dissected_corpse_ids)).to be_empty
+      end
+
+      it 'does not retry once the corpse is no longer lying dead in the room' do
+        Lich::DragonRealms::Creature._set_room([])
+        answer_dissects(fumble, success)
+        lp = fumble_loot(dissect_retry_once: true)
+
+        result = lp.send(:dissected?, corpse, dissect_game_state)
+
+        expect(dissects.map(&:first)).to eq(['dissect #111'])
+        expect(fputs).to be_empty
+        expect(result).to be false
+      end
+
+      it 'does not retry the bare dissect it falls back to without a corpse' do
+        Lich::DragonRealms::Creature._set_room([corpse])
+        answer_dissects(fumble, success)
+        lp = fumble_loot(dissect_retry_once: true)
+
+        result = lp.send(:dissected?, nil, dissect_game_state)
+
+        expect(dissects.map(&:first)).to eq(['dissect'])
+        expect(fputs).to be_empty
+        expect(result).to be false
+      end
+    end
   end
 
   # Corpse handling only acts on the game's own lines. Other players' speech,
