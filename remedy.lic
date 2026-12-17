@@ -1986,6 +1986,102 @@ class Remedy
     end
   end
 
+  # The stacks of herb1's prepared form in herb_container and the crafting
+  # container, found once at the start of a craft in an inventory feed
+  # listing, by their exact full name: "crushed blue flowers", never the
+  # fresh "blue flowers". By name the game can't tell the two apart: "blue
+  # flower" reaches only the fresh flowers and "crushed flower" any crushed
+  # one (2026-12-17 player log: remedy got fresh blue flowers and the game
+  # refused them, "The flowers must first be prepared before it can be
+  # combined with anything else."). {HerbGatherer#gather_stacks} then
+  # counts, gets, combines and puts them by id; every stack it makes passes
+  # through a hand, where its id is read, so one listing is enough.
+  #
+  # @api private
+  class HerbStacks
+    # A leading article on an item's full name.
+    ARTICLE = /\A(?:an?|some|the)\s+/i
+
+    # @return [String] the full name matched, e.g. "crushed blue flowers"
+    attr_reader :name
+
+    # @return [Array<Array(String, String)>] [id, container setting] of each
+    #   stack, herb_container's first
+    attr_reader :ids
+
+    # The stacks of a herb's prepared form, or nil when they can't be listed
+    # by id: base-ingredients.yaml names no single prepared form for the
+    # herb ({.prepared_name}), herb_container or crafting_container names no
+    # single worn container, or the inventory feed doesn't answer. remedy
+    # then gathers by name, as before.
+    #
+    # @param herb [String] herb1, e.g. "blue flower" or "crushed flower"
+    # @param settings [OpenStruct] reads herb_container and crafting_container
+    # @return [HerbStacks, nil]
+    def self.find(herb, settings)
+      full_name = prepared_name(herb)
+      return nil unless full_name
+
+      refs = [settings.herb_container, settings.crafting_container].compact.uniq.map { |bag| [bag, DRCI.worn_ref(bag)] }
+      return nil if refs.empty? || refs.any? { |_bag, ref| !ref.to_s.start_with?('#') }
+
+      snapshot = Lich::Common::Inventory.refresh
+      return nil unless snapshot
+
+      bags = refs.map { |bag, ref| [bag, snapshot[ref.delete_prefix('#')]] }
+      return nil if bags.any? { |_bag, item| item.nil? }
+
+      ids = bags.flat_map do |bag, item|
+        item.contents(:in).select { |stack| full_name(stack) == full_name }.map { |stack| [stack.id, bag] }
+      end
+      new(full_name, ids)
+    end
+
+    # The full name of a herb's prepared form, from base-ingredients.yaml:
+    # the one ingredient the herb names (its name, its output, or the start
+    # of one of their words: "jun" names junliar stem, "blue" blue flower),
+    # by its output_full_name or else its output. workorders.lic names a
+    # recipe herb's prepared form by the same rule (its prepared_herb_name).
+    #
+    # @param herb [String] e.g. "blue flower", "crushed flower", "ojhenik"
+    # @return [String, nil] e.g. "crushed blue flowers"; nil when no single
+    #   ingredient matches
+    def self.prepared_name(herb)
+      word = herb.to_s.strip.downcase
+      ingredients = get_data('ingredients')&.ingredients || []
+      found = ingredients.select { |each| each['name'] == word || each['output'].to_s.strip == word }
+      if found.empty? && !word.include?(' ')
+        found = ingredients.select do |each|
+          "#{each['name']} #{each['output']}".split.any? { |part| part.start_with?(word) }
+        end
+      end
+      return nil unless found.size == 1
+
+      (found.first['output_full_name'] || found.first['output']).to_s.strip.downcase
+    end
+
+    # An inventory feed item's full name, without its article, lowercased.
+    #
+    # @param item [Lich::Common::Inventory::Item]
+    # @return [String]
+    def self.full_name(item)
+      (item.long || item.name).to_s.sub(ARTICLE, '').strip.downcase
+    end
+
+    # @param name [String] the full name matched
+    # @param ids [Array<Array(String, String)>] [id, container setting]
+    def initialize(name, ids)
+      @name = name
+      @ids = ids
+    end
+
+    # @param id [String] a stack's id
+    # @return [String, nil] the container setting the stack was listed in
+    def container_of(id)
+      @ids.assoc(id)&.last
+    end
+  end
+
   # Gathers herb1 into the lowered vessel: gets stacks, combining them only
   # while the counts fall short of the target, puts the stack in, puts away
   # whatever is left and picks the vessel up again. The target is the herb quantity the
@@ -2148,7 +2244,132 @@ class Remedy
       @inventory.pick_up(vessel)
     end
 
+    # Gathers herb1 by id from the stacks listed at the start of the craft
+    # ({HerbStacks}): counts each by id, gets the fewest that reach the
+    # target ({#stacks_to_take}), combines them by id, puts the stack in by
+    # its id and puts what is left back where it came from. Short of a herb
+    # quantity, puts the herb back and stops; with none listed, stops.
+    #
+    # @param herb [String] herb1, for the messages and the put by name a
+    #   refused id falls back to ({#put_herb})
+    # @param stacks [HerbStacks]
+    # @param vessel [String] the alchemy_tools entry
+    # @return [void]
+    # @raise [SystemExit] when the vessel cannot be got or picked up again,
+    #   no listed stack can be got, fewer pieces than the herb quantity are
+    #   gathered, or the herb left after the put cannot be put away
+    def gather_stacks(herb, stacks, vessel)
+      @inventory.fetch!(vessel)
+      @inventory.lower(vessel)
+      held, container, counted = collect_stacks(stacks)
+      unless held
+        @inventory.pick_up(vessel)
+        Remedy.stop("found no #{stacks.name} to get in #{stacks.ids.empty? ? 'herb_container or crafting_container' : 'the stacks listed'}.")
+      end
+      stop_short_stacks(stacks.name, vessel, held, container, counted) if @minimum && !enough?(counted)
+      report_short(stacks.name, counted)
+      reply = put_herb(herb, vessel, Patterns::HERB_PUT_REPLIES, id: held)
+      if reply.match?(/already has something\z/) || reply == 'You realize the'
+        DRC.bput("tilt my #{vessel}", *Patterns::TILT_REPLIES)
+        DRC.bput("tilt my #{vessel}", *Patterns::TILT_AGAIN_REPLIES)
+        put_herb(herb, vessel, Patterns::HERB_PUT_AGAIN_REPLIES, id: held)
+      end
+      put_back_leftover(stacks.name, vessel, held, container)
+      @inventory.pick_up(vessel)
+    end
+
     private
+
+    # Counts the listed stacks by id and gets the ones {#stacks_to_take}
+    # picks, combining each with the stack in hand by id. The merged stack's
+    # id is the one the hand shows afterwards. A combine that doesn't merge
+    # puts the stack just got back and ends the gathering.
+    #
+    # @param stacks [HerbStacks]
+    # @return [Array(String, String, Integer)] the id in hand (nil when no
+    #   stack could be got), the container it came from, and its pieces
+    def collect_stacks(stacks)
+      counts = stacks.ids.to_h { |id, _bag| [id, Remedy.counted("count ##{id}", Patterns::HERB_COUNT_REPLIES).to_i] }
+      held = container = nil
+      counted = 0
+      stacks_to_take(counts).each do |id|
+        bag = stacks.container_of(id)
+        next unless DRCI.get_item?("##{id}", bag)
+
+        if held.nil?
+          held = id
+          container = bag
+          counted = counts[id]
+          next
+        end
+        reply = DRC.bput("combine ##{held} with ##{id}", *Patterns::COMBINE_REPLIES)
+        hands = DRCI.held_ids
+        unless reply.match?(/You combine/) && hands.size == 1
+          DRCI.put_away_item?("##{id}", bag)
+          break
+        end
+        held = hands.first
+        counted += counts[id]
+      end
+      [held, container, counted]
+    end
+
+    # The stacks to get: the smallest one that reaches the target on its
+    # own, else the largest first until their pieces do. Stacks counted 0
+    # (gone since the listing, or no count) are left out.
+    #
+    # @param counts [Hash{String => Integer}] id => pieces
+    # @return [Array<String>] ids, in the order to get them
+    def stacks_to_take(counts)
+      counted = counts.reject { |_id, pieces| pieces.zero? }
+      enough = counted.select { |_id, pieces| pieces >= @target }.min_by { |_id, pieces| pieces }
+      return [enough.first] if enough
+
+      taken = []
+      total = 0
+      counted.sort_by { |_id, pieces| -pieces }.each do |id, pieces|
+        break if total >= @target
+
+        taken << id
+        total += pieces
+      end
+      taken
+    end
+
+    # Stops remedy, short of the herb quantity, before anything is put in
+    # the vessel: puts the stack back by id and picks the vessel up again.
+    #
+    # @param name [String] the herb's full name
+    # @param vessel [String] the alchemy_tools entry, lowered
+    # @param held [String] the stack's id
+    # @param container [String] where it came from
+    # @param counted [Integer] its pieces
+    # @return [void] never returns
+    # @raise [SystemExit] always
+    def stop_short_stacks(name, vessel, held, container, counted)
+      kept = DRCI.put_away_item?("##{held}", container) ? '' : " The #{name} could not be put away and is still in hand."
+      @inventory.pick_up(vessel)
+      Remedy.stop("need #{@minimum} pieces of #{name} (the herb quantity), have #{counted}; nothing was put in the #{vessel}.#{kept}")
+    end
+
+    # Puts back, by id, what is left of the stack after the put: the vessel
+    # took only what it holds. When it can't be put away, crafting would
+    # find no free hand for the stirrer, so remedy picks the vessel up and
+    # stops.
+    #
+    # @param name [String] the herb's full name
+    # @param vessel [String] the alchemy_tools entry, lowered
+    # @param held [String] the stack's id
+    # @param container [String] where it came from
+    # @return [void]
+    # @raise [SystemExit] when the leftover is still in hand
+    def put_back_leftover(name, vessel, held, container)
+      return unless DRCI.held_ids.include?(held)
+      return if DRCI.put_away_item?("##{held}", container)
+
+      @inventory.pick_up(vessel)
+      Remedy.stop("could not put away the #{name} left in hand after the put, and crafting needs that hand.")
+    end
 
     # Gets stacks from herb_container or the crafting container, counting
     # and combining them, until gathering ends (see the class comment). A
@@ -2612,6 +2833,8 @@ class Remedy
     # @param vessel [String] the alchemy_tools entry
     # @param replies [Array<Regexp>] {Patterns::HERB_PUT_REPLIES}, or
     #   {Patterns::HERB_PUT_AGAIN_REPLIES} after a tilt
+    # @param id [String, nil] the stack's id when the caller knows it
+    #   ({#gather_stacks}); else it is read off the hand holding the herb
     # @return [String] the text bput returned for the last put sent
     # @note The id is GameObj's at the moment of the put. A hand tag the
     #   game has not yet sent for the last combine would leave a stale id;
@@ -2627,8 +2850,8 @@ class Remedy
     # ({Inventory#forget_id}, which keeps it while a hand still shows it),
     # so the next craft's get of the herb does not ask for the stack now in
     # the vessel by its id.
-    def put_herb(herb, vessel, replies)
-      id = @inventory.held_id(herb)
+    def put_herb(herb, vessel, replies, id: nil)
+      id ||= @inventory.held_id(herb)
       if id
         reply = DRC.bput("put ##{id} in my #{vessel}", *replies, *Patterns::NOT_FOUND)
         @inventory.forget_id(id) if reply == 'You put'
@@ -3834,7 +4057,13 @@ class Remedy
     DRC.bput("touch my #{@cube}", *Patterns::CUBE_TOUCH_REPLIES) if @cube
 
     substitute_flower
-    HerbGatherer.new(@inventory, minimum: @order.herb_quantity).gather(@order.herb1, @tools.container)
+    gatherer = HerbGatherer.new(@inventory, minimum: @order.herb_quantity)
+    stacks = HerbStacks.find(@order.herb1, @settings)
+    if stacks
+      gatherer.gather_stacks(@order.herb1, stacks, @tools.container)
+    else
+      gatherer.gather(@order.herb1, @tools.container)
+    end
     @inventory.fetch!(@tools.stirrer)
 
     craft(@tools.first_command(@order.herb1), studied: true)

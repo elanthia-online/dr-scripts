@@ -7,6 +7,7 @@ require_relative 'spec_helper'
 
 load_lic_class('remedy.lic', 'Remedy')
 load_lic_class('buff.lic', 'Waggle')
+load_lic_class('workorders.lic', 'WorkOrders')
 
 # remedy.lic, characterised from its entry point against real log lines.
 #
@@ -924,6 +925,96 @@ RSpec.describe Remedy do
           game.script("count my #{used}", log('25:33679'))
           run_remedy(typed(%(remedies 2 "some blister cream" "#{asked}" nemoih "pewter ingot" mortar cream)))
           expect(game.sent.first(3)).to eq(["count my #{used}", herb_put_command(used, 'large mortar')])
+        end
+      end
+
+      # The herb gathered by id from one inventory feed listing, matched by
+      # its exact full name (HerbStacks). 2026-12-17 player log: with fresh
+      # "blue flowers" in the pack remedy got them by name, and the game
+      # refused them ("The flowers must first be prepared before it can be
+      # combined with anything else."). Ids are made up (code-derived).
+      describe 'by id from the inventory feed (HerbStacks)' do
+        let(:bag_id) { '900' }
+        let(:stacks) { [] }
+        let(:inventory) { logged_tools.merge(logged_supplies).to_a + stacks.map { |id, name| [name, toolbag, id] } }
+
+        # The feed lists the toolbag with the stacks, the toolbag is worn,
+        # and base-ingredients.yaml is loaded.
+        def feed_lists_stacks
+          $worn_items = [OpenStruct.new(name: toolbag, noun: 'toolbag', id: bag_id)]
+          $test_data[:ingredients] = OpenStruct.new(ingredients: YAML.unsafe_load_file(File.expand_path('../data/base-ingredients.yaml', __dir__))['ingredients'])
+          items = stacks.map { |id, name| double("feed item #{name}", id: id, long: "some #{name}", name: "some #{name}") }
+          bag = double('feed toolbag')
+          allow(bag).to receive(:contents).with(:in).and_return(items)
+          snapshot = double('feed snapshot')
+          allow(snapshot).to receive(:[]) { |id| id == bag_id ? bag : nil }
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
+        end
+
+        def blister_cream(herb1)
+          typed(%(remedies 2 "some blister cream" "#{herb1}" nemoih "pewter ingot" mortar cream))
+        end
+
+        context 'with fresh blue flowers ahead of the crushed ones' do
+          let(:stacks) { [%w[101 blue\ flowers], %w[201 crushed\ blue\ flowers]] }
+
+          it 'counts, gets and puts in the crushed blue flowers by id, and never touches the fresh ones' do
+            game.script('count #201', log('25:33679'))
+            game.script('put #201 in my large mortar', log('26:10749'), after: ->(_game) { commons.release('#201') })
+            run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
+            expect(game.sent.first(2)).to eq(['count #201', 'put #201 in my large mortar'])
+            expect(commons.calls).to include(['DRCI.get_item?', '#201', toolbag])
+            expect(commons.moves.grep(/\Ablue flowers:/)).to be_empty
+          end
+        end
+
+        context 'with two crushed stacks that only together reach a handful' do
+          let(:stacks) { [%w[201 crushed\ blue\ flowers], %w[202 crushed\ blue\ flowers]] }
+
+          it 'gets the larger stack first, combines the other into it by id and puts the merged stack in' do
+            game.script('count #201', merged_count(10))
+            game.script('count #202', merged_count(20))
+            game.script('combine #202 with #201', log('25:11425'), after: ->(_game) { commons.release('#201') })
+            game.script('put #202 in my large mortar', log('26:10749'), after: ->(_game) { commons.release('#202') })
+            run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
+            expect(game.sent.first(4)).to eq(['count #201', 'count #202', 'combine #202 with #201', 'put #202 in my large mortar'])
+          end
+        end
+
+        context 'with only fresh blue flowers' do
+          let(:stacks) { [%w[101 blue\ flowers], %w[102 blue\ flowers]] }
+
+          it 'stops before anything goes in the mortar, saying no crushed blue flowers were found' do
+            expect(run_remedy(blister_cream('blue flower')) { feed_lists_stacks }).to eq(:exited)
+            expect(remedy_messages.join("\n")).to include('found no crushed blue flowers')
+            expect(game.sent.grep(/\Aput /)).to be_empty
+            expect(commons.moves.grep(/\Ablue flowers:/)).to be_empty
+          end
+        end
+
+        # workorders.lic names a recipe herb's prepared form by the same rule
+        # (its prepared_herb_name), so what it counts is what remedy gathers.
+        it 'names the same prepared herb as workorders for every remedy recipe herb' do
+          $test_data[:ingredients] = OpenStruct.new(ingredients: YAML.unsafe_load_file(File.expand_path('../data/base-ingredients.yaml', __dir__))['ingredients'])
+          recipes = YAML.unsafe_load_file(File.expand_path('../data/base-recipes.yaml', __dir__))['crafting_recipes']
+          herbs = recipes.select { |recipe| recipe['type'] == 'remedies' }.flat_map { |recipe| [recipe['herb1'], recipe['herb2']] }.compact.uniq
+          herbs += ['crushed flower', 'dried flower', 'red', 'blue', 'flower']
+          workorders = WorkOrders.allocate
+          names = herbs.to_h { |herb| [herb, Remedy::HerbStacks.prepared_name(herb)] }
+          expect(names.reject { |herb, _name| ['flower'].include?(herb) }.values).to all(be_a(String))
+          expect(herbs.to_h { |herb| [herb, workorders.send(:prepared_herb_name, herb)] }).to eq(names)
+          expect(names.values_at('blue flower', 'crushed flower', 'blue')).to all(eq('crushed blue flowers'))
+          expect(names['flower']).to be_nil
+        end
+
+        context 'with a crushed stack in the toolbag and no feed' do
+          let(:stacks) { [%w[201 crushed\ flower]] }
+
+          it 'gathers by name, as before' do
+            game.script('count my crushed flower', log('25:33679'))
+            run_remedy(blister_cream('blue flower'))
+            expect(game.sent.first).to eq('count my crushed flower')
+          end
         end
       end
 
