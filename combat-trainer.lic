@@ -44,11 +44,24 @@ end
 # `ignored_npcs` entry names by noun or full name (CreatureInstance#matches?,
 # case-insensitive). Player pets live in that list, so they never become
 # appraisal or manipulation targets.
+#
+# A creature whose name has not arrived yet is left out too. <crtrStatus>
+# registers a creature by id first, with no noun or name, and the name comes
+# later from the room objects or assess. Until then no ignore entry can match
+# it, and pets such as an Empath's Guardian Spirit (an 'alfar warrior') carry
+# the hostile flag like any creature, so an ignored pet would otherwise be
+# picked in that window. It becomes selectable on the first tick after its
+# name lands.
 module CTTargets
+  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting: nouns
+  #   or full names (or a phrase of several words from a name) to leave out.
+  # @return [Array<Lich::DragonRealms::CreatureInstance>] the live, hostile,
+  #   named creatures no entry ignores, in roster order.
   def self.unignored(ignored_npcs)
     ignored = Array(ignored_npcs)
     Lich::DragonRealms::Creature.targets.reject do |creature|
-      (creature.noun && ignored.include?(creature.noun)) ||
+      creature.name.to_s.strip.empty? ||
+        (creature.noun && ignored.include?(creature.noun)) ||
         ignored.any? { |entry| creature.matches?(entry) }
     end
   end
