@@ -532,11 +532,17 @@ class SellLoot
     false
   end
 
+  # A kiosk hands an emptied bundle back to be worn again, so a worn bundle is
+  # often empty, and an empty one isn't worth the trip.
   def has_bundle_to_sell?
-    DRCI.exists?('bundle')
+    DRCI.exists?('bundle') && bundle_skins.positive?
   rescue StandardError => e
     DRC.message("Error checking for bundle: #{e.message}")
     false
+  end
+
+  def bundle_skins
+    DRC.bput('count my bundle', /^You flip through .* bundle and find \d+ skins? in it/, /^I could not find/).scan(/\d+/).first.to_i
   end
 
   def has_traps_to_sell?(container)
@@ -1436,7 +1442,7 @@ class SellLoot
   end
 
   def sell_bundle_to_trader(targets)
-    return false unless DRC.bput('count my bundle', /^You flip through .* bundle and find \d+ skins? in it/, /^I could not find/).scan(/\d+/).first.to_i.positive?
+    return false unless bundle_skins.positive?
 
     before = held_ids
     return false if DRC.bput('remove my bundle', '^You remove', '^You sling', '^Remove what', '^You take') == 'Remove what'
@@ -1461,7 +1467,7 @@ class SellLoot
 
   def sell_bundle
     # Only proceed if the bundle actually holds skins.
-    return unless DRC.bput('count my bundle', /^You flip through .* bundle and find \d+ skins? in it/, /^I could not find/).scan(/\d+/).first.to_i.positive?
+    return unless bundle_skins.positive?
 
     tannery_id = @hometown.dig('tannery', 'id')
     return unless tannery_id

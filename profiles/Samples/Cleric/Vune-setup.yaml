@@ -36,73 +36,60 @@ hunting_info:
 gear:
 # - :adjective: example
 #   :name: gear
-#   :is_leather: true
 #   :hinders_lockpicking: false
 #   :is_worn: true
 - :adjective: rugged
   :name: leather
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: scale
   :name: helm
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: plate
   :name: mask
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective:
   :name: sipar
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: triple-weighted
   :name: bola
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
 - :adjective: basket-hilt
   :name: cutlass
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :wield: true
 - :adjective: forest
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :tie_to: pink backpack
 - :adjective: bastard
   :name: sword
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true
   :wield: true
 - :adjective: bar
   :name: mace
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true
   :wield: true
 - :adjective: knitting
   :name: needles
-  :is_leather: false
   :tie_to: out belt
 gear_sets:
   standard:

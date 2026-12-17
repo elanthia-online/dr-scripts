@@ -274,11 +274,11 @@ module Repo
 
   def self.get_changes
     puts %{
-			latest_commit: #{ENV.fetch("TRAVIS_COMMIT")}
-			 commit_range: #{ENV.fetch("TRAVIS_COMMIT_RANGE")}
+			latest_commit: #{ENV.fetch("COMMIT_SHA")}
+			 commit_range: #{ENV.fetch("COMMIT_RANGE")}
 		}
 
-    %x{git diff --name-status #{ENV.fetch("TRAVIS_COMMIT_RANGE")}}.split("\n").map { |line|
+    %x{git diff --name-status #{ENV.fetch("COMMIT_RANGE")}}.split("\n").map { |line|
       line.split("\t")
     }
   end

@@ -598,36 +598,29 @@ gear:
 #--ARMOR
 - :adjective: insulated
   :name: hauberk
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: rugged
   :name: cowl
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: rugged
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :name: sallet
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: round
   :name: sipar
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
@@ -643,17 +636,14 @@ gear:
   :name: shortbow
   :hinders_lockpicking: false
   :is_worn: true
-  :is_leather: true
 - :adjective: leather
   :name: sling
   :hinders_lockpicking: false
   :is_worn: false
-  :is_leather: true
 - :adjective: carved-stock
   :name: crossbow
   :hinders_lockpicking: false
   :is_worn: false
-  :is_leather: true
   
 gear_sets:
   standard:

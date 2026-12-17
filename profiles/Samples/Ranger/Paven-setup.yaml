@@ -608,23 +608,18 @@ gear:
   :is_worn: true
 - :adjective: silverweave
   :name: cowl
-  :is_leather: true
   :is_worn: true
 - :adjective: black
   :name: leathers
-  :is_leather: true
   :is_worn: true
 - :adjective: embroidered
   :name: gloves
-  :is_leather: true
   :is_worn: true
 - :adjective: scale
   :name: gloves
-  :is_leather: true
   :is_worn: true
 - :adjective: plate
   :name: gauntlet
-  :is_leather: true
   :is_worn: true
 - :adjective: ring
   :name: gloves
@@ -657,19 +652,15 @@ gear:
 - :name: nightstick
   :wield: true
 - :name: sling
-  :is_leather: true
   :wield: true
 - :adjective: reflex
   :name: bow
-  :is_leather: true
   :wield: true
 - :adjective: nisha
   :name: shortbow
-  :is_leather: true
   :wield: true
 - :adjective: forester
   :name: stonebow
-  :is_leather: true
   :wield: true
 #CRAFTING
 # - :adjective: ball-peen
@@ -681,13 +672,11 @@ gear:
 # - :adjective: leather
 #   :name: bellows
 #   :tie_to: forger belt
-#   :is_leather: true
 # - :adjective: glaes
 #   :name: shovel
 #   :tie_to: forger belt
 # - :adjective: stirring
 #   :name: rod
-#   :is_leather: true
 #   :tie_to: forger belt
 - :adjective: carving
   :name: knife

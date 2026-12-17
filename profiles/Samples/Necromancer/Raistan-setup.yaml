@@ -708,23 +708,18 @@ gear:
   :is_worn: true
 - :adjective: quilted
   :name: hood
-  :is_leather: true
   :is_worn: true
 - :adjective: quilted
   :name: mask
-  :is_leather: true
   :is_worn: true
 - :adjective: quilted
   :name: shirt
-  :is_leather: true
   :is_worn: true
 - :adjective: quilted
   :name: gloves
-  :is_leather: true
   :is_worn: true
 - :adjective: quilted
   :name: pants
-  :is_leather: true
   :is_worn: true
 - :adjective: scale
   :name: greaves
@@ -762,15 +757,12 @@ gear:
 - :name: nightstick
   :wield: true
 - :name: sling
-  :is_leather: true
   :wield: true
 - :adjective: bogbirch
   :name: shortbow
-  :is_leather: true
   :wield: true
 - :adjective: smokewood
   :name: pelletbow
-  :is_leather: true
   :wield: true
 
 ##################################################################

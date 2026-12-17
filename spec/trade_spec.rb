@@ -11,6 +11,10 @@ RSpec.describe Trade do
   # so a bare allocated instance keeps the parse/filter logic isolated.
   let(:trade) { Trade.allocate }
 
+  # The edges forbid_certain_transport overrides are remembered on the class
+  # until restore_certain_transport puts them back. Start each example clean.
+  before { Trade.instance_variable_set(:@saved_transport, nil) }
+
   # Game-reply matchers must match only the game's own line, not another
   # player's speech, ESP or whisper carrying the same words. These helpers
   # model lich-5: DRC.bput compiles Strings to /x/i, tries each incoming line
@@ -49,6 +53,120 @@ RSpec.describe Trade do
     [%(<pushStream id="thoughts"/>[General][Mallory] "#{text}"<popStream/>),
      %(<preset id='speech'>Mallory says</preset>, "#{text}"),
      %(Mallory whispers, "#{text}")]
+  end
+
+  describe 'VERSION' do
+    it 'is a frozen semantic version' do
+      expect(Trade::VERSION).to be_frozen
+      expect(Trade::VERSION).to match(/\A\d+\.\d+\.\d+\z/)
+    end
+  end
+
+  # Whether the caravan was left in a stable decides, on the next start, whether
+  # the script fetches it from that stable or rents a new one. The old check
+  # called include? with a Regexp on the room title, which is an Array of
+  # Strings, so it was always false.
+  describe '#save_caravan_position' do
+    before do
+      UserVars.last_seen_caravan = nil
+      allow(trade).to receive(:caravan_check?).and_return(true)
+    end
+
+    after { UserVars.last_seen_caravan = nil }
+
+    def stand_in(tags:, title: ['[Somewhere]'])
+      allow(Room).to receive(:current).and_return(double('room', id: 42, tags: tags, title: title))
+    end
+
+    it 'records the caravan as stabled in a room tagged caravan_stable' do
+      stand_in(tags: %w[caravan_stable], title: ['[Crossing, Caravan Stable]'])
+      trade.save_caravan_position(42)
+      expect(UserVars.last_seen_caravan).to include('room' => 42, 'stabled' => true)
+    end
+
+    it 'does not count a horse stable, tagged only stable' do
+      # Room 7623, the Zoluren Royal Mews, as tagged in the map.
+      stand_in(tags: %w[stable], title: ['[Zoluren Royal Mews, Stables]'])
+      trade.save_caravan_position(42)
+      expect(UserVars.last_seen_caravan['stabled']).to be(false)
+    end
+
+    it 'does not count a room whose title says Barn but is not tagged as a stable' do
+      stand_in(tags: %w[outdoors], title: ['[Farmlands, Old Barn]'])
+      trade.save_caravan_position(42)
+      expect(UserVars.last_seen_caravan['stabled']).to be(false)
+    end
+
+    it 'records not stabled when Lich does not know the room' do
+      allow(Room).to receive(:current).and_return(nil)
+      trade.save_caravan_position(42)
+      expect(UserVars.last_seen_caravan['stabled']).to be(false)
+    end
+
+    it 'records nothing when the caravan is not with you' do
+      stand_in(tags: %w[caravan_stable])
+      allow(trade).to receive(:caravan_check?).and_return(false)
+      trade.save_caravan_position(42)
+      expect(UserVars.last_seen_caravan).to be_nil
+    end
+  end
+
+  describe '#get_caravan_stable' do
+    let(:walks) { [] }
+    let(:messages) { [] }
+    let(:fetched) { 'Haldofurd motions to a stableboy who hurries off to a stall, returning shortly with a cherry-red caravan.' }
+
+    before do
+      UserVars.last_seen_caravan = { 'room' => 7878, 'stabled' => true }
+      allow(DRCT).to receive(:walk_to) { |room| walks << room }
+      # As in a record made before #8274, when horse stables counted: the
+      # last-seen room isn't tagged caravan_stable, so it gets a retry.
+      allow(trade).to receive(:in_stable?).and_return(false)
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(DRC).to receive(:beep)
+    end
+
+    after { UserVars.last_seen_caravan = nil }
+
+    def replies(*lines)
+      allow(DRC).to receive(:bput) { |_command, *patterns| model_bput([lines.shift].compact, patterns) }
+    end
+
+    it 'fetches the caravan from the stable it was last seen in (unchanged)' do
+      replies(fetched)
+      trade.get_caravan_stable
+      expect(walks).to eq([7878])
+    end
+
+    it 'tries the nearest caravan stable, never a horse stable, when the last one does not know you' do
+      replies('Please rephrase that command.', fetched)
+      trade.get_caravan_stable
+      expect(walks).to eq([7878, 'caravan_stable'])
+      expect(UserVars.last_seen_caravan['stabled']).to be(false)
+    end
+
+    it 'stops after the nearest caravan stable does not know you either' do
+      replies('Please rephrase that command.', 'Please rephrase that command.', fetched)
+      expect { trade.get_caravan_stable }.to raise_error(SystemExit)
+      expect(walks).to eq([7878, 'caravan_stable'])
+      expect(messages.last).to include('caravan_stable')
+    end
+
+    it 'asks the nearest caravan stable only once when the caravan was not recorded as stabled' do
+      UserVars.last_seen_caravan = { 'room' => 7878, 'stabled' => false }
+      replies('Please rephrase that command.', fetched)
+      expect { trade.get_caravan_stable }.to raise_error(SystemExit)
+      expect(walks).to eq(['caravan_stable'])
+      expect(DRC).to have_received(:bput).with('RETURN CARAVAN', any_args).once
+    end
+
+    it 'asks a last-seen caravan stable only once, since it is also the nearest one' do
+      allow(trade).to receive(:in_stable?).and_return(true)
+      replies('Please rephrase that command.', fetched)
+      expect { trade.get_caravan_stable }.to raise_error(SystemExit)
+      expect(walks).to eq([7878])
+      expect(DRC).to have_received(:bput).with('RETURN CARAVAN', any_args).once
+    end
   end
 
   # Issue #4201: the container is rummaged and each entry kept only if it is
@@ -120,6 +238,1055 @@ RSpec.describe Trade do
     end
   end
 
+  # LethFerry is a lead, not a town: no data file has an outpost for it. The
+  # old outpost_from_name('LethFerry') was nil under Lich's NilClass patch, so
+  # every lead from Leth toward Crossing saved the caravan in room 0.
+  describe '#lead_caravan_to? for the Leth ferry' do
+    let(:here) { { id: 957 } }
+
+    before do
+      trade.instance_variable_set(:@no_lead_towns, [])
+      trade.instance_variable_set(:@trading_towns, { 'Leth Deriel' => { 'trader_outpost' => { 'id' => '1960' } } })
+      trade.instance_variable_set(:@outside_exits, {})
+      allow(Room).to receive(:current) { double('room', id: here[:id], tags: []) }
+      allow(trade).to receive(:track_caravan)
+      allow(trade).to receive(:command_caravan?).and_return(true)
+      allow(trade).to receive(:save_caravan_position)
+      allow(trade).to receive(:be_inside_caravan)
+      allow(trade).to receive(:pause)
+      allow(trade).to receive(:training_cleanup)
+      allow(trade).to receive(:lead_training)
+      Flags.add('lead-arrived', 'stops and waits')
+      Flags.add('lead-failed', 'caravan guide comes to you')
+      Flags['lead-arrived'] = true
+    end
+
+    after do
+      Flags.delete('lead-arrived')
+      Flags.delete('lead-failed')
+    end
+
+    it 'records the caravan at the Leth ferry dock' do
+      expect(trade.lead_caravan_to?('LethFerry')).to be(true)
+      expect(trade).to have_received(:save_caravan_position).with(1904)
+    end
+
+    it 'does not lead again when you are already at the dock' do
+      here[:id] = 1904
+      expect(trade.lead_caravan_to?('LethFerry')).to be(true)
+      expect(trade).not_to have_received(:command_caravan?)
+    end
+
+    it "still records a town's own outpost for an ordinary lead (unchanged)" do
+      trade.lead_caravan_to?('Leth Deriel')
+      expect(trade).to have_received(:save_caravan_position).with(1960)
+    end
+  end
+
+  describe 'forbidding and restoring caravan transport' do
+    let(:rooms) { Hash.new { |all, id| all[id] = OpenStruct.new(id: id, timeto: {}) } }
+    let(:thief_only) { ";e (DRStats.guild == 'Thief') ? 0.2 : nil" }
+
+    before { allow(Room).to receive(:[]) { |id| rooms[id.to_i] } }
+
+    it 'puts a StringProc travel time back as it was, not as a number' do
+      rooms[2525].timeto['9588'] = thief_only
+      trade.forbid_certain_transport
+      expect(rooms[2525].timeto).not_to have_key('9588')
+      Trade.restore_certain_transport
+      expect(rooms[2525].timeto['9588']).to eq(thief_only)
+    end
+
+    it 'leaves an edge the map lacks absent after restoring' do
+      trade.forbid_certain_transport
+      Trade.restore_certain_transport
+      expect(rooms[8637].timeto).not_to have_key('8650')
+      expect(rooms[6872].timeto).not_to have_key('6872')
+    end
+
+    it 'puts back the original time of an edge it only slowed' do
+      rooms[3766].timeto['6872'] = 799
+      trade.forbid_certain_transport
+      expect(rooms[3766].timeto['6872']).to eq(600.0)
+      Trade.restore_certain_transport
+      expect(rooms[3766].timeto['6872']).to eq(799)
+    end
+
+    it "sets the sand barge's time both ways, not on a Muspar'i self-loop" do
+      rooms[3766].timeto['6872'] = 799
+      rooms[6872].timeto['3766'] = 799
+      trade.forbid_certain_transport
+      expect(rooms[6872].timeto['3766']).to eq(600.0)
+      expect(rooms[6872].timeto).not_to have_key('6872')
+      Trade.restore_certain_transport
+      expect(rooms[6872].timeto['3766']).to eq(799)
+    end
+
+    it 'restores the originals even after forbidding twice' do
+      rooms[472].timeto['473'] = 0.2
+      trade.forbid_certain_transport
+      trade.forbid_certain_transport
+      Trade.restore_certain_transport
+      expect(rooms[472].timeto['473']).to eq(0.2)
+    end
+
+    it "keeps the caravan off skill-gated edges and gives them back their StringProcs" do
+      boulder = ";e (DRStats.guild == 'Thief' &&  DRSkill.getmodrank('Athletics') >= 25) ? 0.2 : nil"
+      branch = ";e unless DRSkill.getmodrank('Athletics') >= 540 then nil else 0.2 end"
+      rooms[1907].timeto['9969'] = boulder
+      rooms[9969].timeto['1907'] = boulder
+      rooms[19_459].timeto['2245'] = branch
+      trade.forbid_certain_transport
+      expect([rooms[1907], rooms[9969], rooms[19_459]].map { |room| room.timeto.size }).to eq([0, 0, 0])
+      Trade.restore_certain_transport
+      expect(rooms[1907].timeto['9969']).to eq(boulder)
+      expect(rooms[9969].timeto['1907']).to eq(boulder)
+      expect(rooms[19_459].timeto['2245']).to eq(branch)
+      expect(rooms[2245].timeto).not_to have_key('19459')
+    end
+
+    it 'changes nothing when restoring without forbidding first' do
+      rooms[472].timeto['473'] = 0.2
+      Trade.restore_certain_transport
+      expect(rooms[8637].timeto).to be_empty
+      expect(rooms[472].timeto['473']).to eq(0.2)
+    end
+  end
+
+  # Expired contracts used to stay in the counts the next leg was planned
+  # from, so the caravan could set off for a dead contract's town and only
+  # drop its crate on arrival.
+  describe '#drop_expired_contracts' do
+    before do
+      trade.instance_variable_set(:@contract_container, 'satchel')
+      allow(trade).to receive(:find_crates)
+      allow(DRC).to receive(:bput)
+      allow(trade).to receive(:mark_towns)
+    end
+
+    it 'drops an expired contract and its crate, then counts the contracts again' do
+      trade.instance_variable_set(:@held_contracts, [OpenStruct.new(expired: false), OpenStruct.new(expired: true, origin_town: 'Dirge')])
+      allow(trade).to receive(:gather_contracts) { trade.instance_variable_set(:@held_contracts, [OpenStruct.new(expired: false)]) }
+      trade.drop_expired_contracts
+      expect(trade).to have_received(:find_crates).with('Dirge')
+      expect(DRC).to have_received(:bput).with('get my second contract from satchel', 'You get')
+      expect(trade).to have_received(:mark_towns)
+    end
+
+    it 'leaves the counts alone when nothing has expired' do
+      trade.instance_variable_set(:@held_contracts, [OpenStruct.new(expired: false)])
+      trade.drop_expired_contracts
+      expect(trade).not_to have_received(:mark_towns)
+      expect(DRC).not_to have_received(:bput)
+    end
+  end
+
+  # The deadline lines below marked "seen in game" are copied from contracts
+  # read in game (our logs, and issue #4180); the units come from
+  # Elanthipedia's Elanthian time page.
+  describe 'contract deadlines' do
+    let(:now) { Time.at(1_000_000) }
+
+    before { allow(Time).to receive(:now) { now } }
+
+    describe '#parse_contract' do
+      before do
+        trade.instance_variable_set(:@contract_container, 'satchel')
+        trade.instance_variable_set(:@town_data, {
+          'Crossing'   => { 'trader_outpost' => { 'id' => 1 }, 'shipment_clerk' => { 'id' => 2 }, 'trade_minister' => { 'id' => 3 } },
+          'Arthe Dale' => { 'trader_outpost' => { 'id' => 4 }, 'shipment_clerk' => { 'id' => 5 }, 'trade_minister' => { 'id' => 6 } }
+        })
+        allow(trade).to receive(:fput)
+      end
+
+      def deadline_from(line)
+        allow(trade).to receive(:get).and_return(
+          ' Trading Contract Issued by:  The Crossing',
+          ' The guild office at Arthe Dale requires delivery of these goods',
+          line,
+          'You estimate these goods are currently worth 900 Kronars on delivery.'
+        )
+        trade.parse_contract('first').deadline
+      end
+
+      {
+        # Seen in game.
+        '  to be delivered within about 4 anlaen.'                  => 4 * 1800,
+        '  to be delivered within a bit over 10 anlaen.'            => 10 * 1800,
+        '  to be delivered within about 2 andaen.'                  => 2 * 86_400,
+        '  to be delivered within about 1 andu.'                    => 86_400,
+        '  to be delivered within 1 andu and 8 anlaen.'             => 86_400 + 8 * 1800,
+        '  to be delivered within 1 andu and about 3 anlaen.'       => 86_400 + 3 * 1800,
+        '  to be delivered within 2 andaen and a bit over 1 anlas.' => 2 * 86_400 + 1800,
+        # Units from the Elanthian time page, not yet seen on a contract.
+        '  to be delivered within about an hour.'                   => 900,
+        '  to be delivered within 1 day.'                           => 21_600,
+        '  to be delivered within about 40 roisaen.'                => 40 * 60,
+        '  to be delivered within about 3 anlasaen.'                => 3 * 1800,
+        '  to be delivered within 2 anlaen and 10 roisaen.'         => 2 * 1800 + 10 * 60
+      }.each do |line, seconds|
+        it "reads #{line.strip.inspect} as due in #{seconds} seconds" do
+          expect(deadline_from(line)).to eq(now + seconds)
+        end
+      end
+
+      it 'gives no deadline for a unit it does not know' do
+        expect(deadline_from('  to be delivered within about 2 fortnights.')).to be_nil
+      end
+
+      it 'gives no deadline when any part of a compound deadline has a unit it does not know' do
+        expect(deadline_from('  to be delivered within 1 andu and about 2 fortnights.')).to be_nil
+      end
+
+      it "ignores another player's speech about a deadline" do
+        expect(deadline_from('Mallory says, "to be delivered within about an hour"')).to be_nil
+      end
+    end
+
+    describe '#urgent_contract' do
+      def held(*contracts)
+        trade.instance_variable_set(:@held_contracts, contracts)
+      end
+
+      def contract(due_in:, presented: true, expired: false, to: 'Dirge')
+        OpenStruct.new(presented: presented, expired: expired, destination_town: to, deadline: due_in && now + due_in)
+      end
+
+      it 'is the contract due soonest when it is due within the hour' do
+        held(contract(due_in: 3000, to: 'Dirge'), contract(due_in: 1200, to: 'Arthe Dale'))
+        expect(trade.urgent_contract.destination_town).to eq('Arthe Dale')
+      end
+
+      it 'is nil when nothing is due within the hour' do
+        held(contract(due_in: 4000))
+        expect(trade.urgent_contract).to be_nil
+      end
+
+      it 'skips contracts not yet loaded, already expired, or with no readable deadline' do
+        held(contract(due_in: 60, presented: false), contract(due_in: 60, expired: true), contract(due_in: nil))
+        expect(trade.urgent_contract).to be_nil
+      end
+
+      it 'is nil when you chose to let contracts expire' do
+        trade.instance_variable_set(:@allow_expire, true)
+        held(contract(due_in: 60))
+        expect(trade.urgent_contract).to be_nil
+      end
+    end
+
+    describe '#check_for_emergency_delivery' do
+      before do
+        trade.instance_variable_set(:@inconvenient_towns, [])
+        trade.instance_variable_set(:@inconvenient_contract_threshold, 4)
+        trade.instance_variable_set(:@trading_towns, {
+          'Dirge'      => { 'trader_outpost' => { 'id' => '7' }, 'contracts_to' => 1, 'contracts_from' => 1, 'contract_threshold' => 2 },
+          'Arthe Dale' => { 'trader_outpost' => { 'id' => '4' }, 'contracts_to' => 0, 'contracts_from' => 0, 'contract_threshold' => 2 }
+        })
+        allow(Room).to receive(:current).and_return(double('room', id: 1))
+        allow(trade).to receive(:forbid_certain_transport)
+        allow(Trade).to receive(:restore_certain_transport)
+        allow(trade).to receive(:echo)
+      end
+
+      it 'heads for the town of a nearly due contract' do
+        allow(Map).to receive(:dijkstra).and_return([{}, { 7 => 50.0, 4 => 10.0 }])
+        trade.instance_variable_set(:@held_contracts, [OpenStruct.new(presented: true, expired: false, destination_town: 'Dirge', deadline: now + 600)])
+        trade.check_for_emergency_delivery
+        expect(trade.instance_variable_get(:@emergency_delivery_town)).to eq('Dirge')
+      end
+
+      it "doesn't chase a nearly due contract the caravan can't reach" do
+        allow(Map).to receive(:dijkstra).and_return([{}, { 4 => 10.0 }])
+        trade.instance_variable_set(:@held_contracts, [OpenStruct.new(presented: true, expired: false, destination_town: 'Dirge', deadline: now + 600)])
+        trade.check_for_emergency_delivery
+        expect(trade.instance_variable_get(:@emergency_delivery_town)).to be_nil
+      end
+    end
+  end
+
+  describe 'starting check mode while the caravan travels' do
+    let(:echoes) { [] }
+    let(:messages) { [] }
+
+    before do
+      UserVars.trade_check = { 'room' => 4, 'left_at' => Time.now.to_i, 'trip_seconds' => 600 }
+      allow_any_instance_of(Trade).to receive(:parse_args).and_return(OpenStruct.new(check: true))
+      allow_any_instance_of(Trade).to receive(:echo) { |_trade, text| echoes << text }
+      allow(DRC).to receive(:message) { |text| messages << text }
+    end
+
+    after { UserVars.trade_check = nil }
+
+    it 'prints only the travel line, not the banner and version' do
+      expect { Trade.new }.to raise_error(SystemExit)
+      expect(echoes).to be_empty
+      expect(messages).to contain_exactly(a_string_matching(/still on its way to room 4/))
+    end
+  end
+
+  describe 'check mode' do
+    let(:messages) { [] }
+    let(:clock) { { now: Time.at(1_000_000) } }
+
+    before do
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(Time).to receive(:now) { clock[:now] }
+      UserVars.trade_check = nil
+    end
+
+    after { UserVars.trade_check = nil }
+
+    def save_trip(room: 2000, left_ago: 60, trip_seconds: 600)
+      UserVars.trade_check = { 'room' => room, 'left_at' => clock[:now].to_i - left_ago, 'trip_seconds' => trip_seconds }
+    end
+
+    describe '#exit_while_caravan_travels' do
+      it 'stops at once, saying how long is left, while the caravan is on its way' do
+        save_trip(left_ago: 60, trip_seconds: 600)
+        expect { trade.exit_while_caravan_travels }.to raise_error(SystemExit)
+        expect(messages).to include(a_string_matching(/room 2000, about 9 more minutes/))
+      end
+
+      it 'carries on once the caravan should have arrived' do
+        save_trip(left_ago: 700, trip_seconds: 600)
+        expect { trade.exit_while_caravan_travels }.not_to raise_error
+      end
+
+      it 'carries on when no lead was saved' do
+        expect { trade.exit_while_caravan_travels }.not_to raise_error
+      end
+
+      it 'stops at once, without searching again, while the caravan is lost' do
+        UserVars.trade_check = { 'room' => 2000, 'left_at' => 0, 'trip_seconds' => 600, 'lost' => true }
+        expect { trade.exit_while_caravan_travels }.to raise_error(SystemExit)
+        expect(messages).to include(a_string_matching(/not where it was leading itself.*;trade reset/))
+      end
+    end
+
+    describe '#go_to_saved_trip' do
+      before do
+        allow(trade).to receive(:pause) { |secs| clock[:now] += secs }
+        allow(DRCT).to receive(:walk_to)
+      end
+
+      it 'walks to the stop of a caravan that should have arrived' do
+        save_trip(left_ago: 700, trip_seconds: 600)
+        trade.go_to_saved_trip
+        expect(trade).not_to have_received(:pause)
+        expect(DRCT).to have_received(:walk_to).with(2000)
+      end
+
+      it 'waits for an early arrival first outside check mode' do
+        save_trip(left_ago: 60, trip_seconds: 600)
+        trade.go_to_saved_trip
+        expect(trade).to have_received(:pause).with(540)
+        expect(DRCT).to have_received(:walk_to).with(2000)
+      end
+
+      it 'runs trade_before_scripts in check mode before walking back' do
+        save_trip(left_ago: 700, trip_seconds: 600)
+        trade.instance_variable_set(:@check_mode, true)
+        trade.instance_variable_set(:@settings, OpenStruct.new(trade_before_scripts: ['gosafe']))
+        order = []
+        allow(DRC).to receive(:wait_for_script_to_complete) { |name, _args| order << name }
+        allow(DRCT).to receive(:walk_to) { |room| order << room }
+        trade.go_to_saved_trip
+        expect(order).to eq(['gosafe', 2000])
+      end
+
+      it 'stops without walking while the caravan is lost' do
+        UserVars.trade_check = { 'room' => 2000, 'left_at' => 0, 'trip_seconds' => 600, 'lost' => true }
+        expect { trade.go_to_saved_trip }.to raise_error(SystemExit)
+        expect(DRCT).not_to have_received(:walk_to)
+      end
+    end
+
+    describe '#leave_caravan_on_lead' do
+      before do
+        trade.instance_variable_set(:@check_mode, true)
+        trade.instance_variable_set(:@closeup, nil)
+        trade.instance_variable_set(:@settings, OpenStruct.new)
+        trade.instance_variable_set(:@current_caravan_destination, 4)
+        trade.instance_variable_set(:@trade_town, 'Crossing')
+        trade.instance_variable_set(:@trading_towns, { 'Arthe Dale' => { 'trader_outpost' => { 'id' => '4' } } })
+        trade.instance_variable_set(:@town_data, {
+          'Crossing'   => { 'trader_outpost' => { 'id' => 1 }, 'shipment_clerk' => { 'id' => 2 }, 'trade_minister' => { 'id' => 3 }, 'deposit' => { 'id' => 9 } },
+          'Arthe Dale' => { 'trader_outpost' => { 'id' => 4 }, 'shipment_clerk' => { 'id' => 5 }, 'trade_minister' => { 'id' => 6 } }
+        })
+        allow(Room).to receive(:current).and_return(double('room', id: 1))
+        allow(trade).to receive(:forbid_certain_transport)
+        allow(Trade).to receive(:restore_certain_transport)
+        allow(trade).to receive(:training_cleanup)
+        allow(trade).to receive(:lead_failed_within?).and_return(false)
+        # The caravan has already moved off without you.
+        allow(trade).to receive(:caravan_present?).and_return(false)
+        # 101 rooms to Arthe Dale's outpost: about 400 seconds of caravan lead.
+        allow(trade).to receive(:compute_path).with(4).and_return([1] + Array.new(99) { |i| 100 + i } + [4])
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(30.0)
+      end
+
+      it "saves the lead and stops when it is the leg's last and worth leaving for" do
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
+        expect(UserVars.trade_check).to eq('room' => 4, 'left_at' => 1_000_000, 'trip_seconds' => 400)
+        expect(messages).to include(a_string_matching(/leading itself to Arthe Dale.*about 7 minutes/))
+      end
+
+      it 'runs trade_after_scripts before it stops' do
+        trade.instance_variable_set(:@settings, OpenStruct.new(trade_after_scripts: ['magzon task once']))
+        expect(DRC).to receive(:wait_for_script_to_complete).with('magzon', %w[task once])
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
+      end
+
+      it 'steps away from the caravan, from where the lead started, before the after-scripts run' do
+        trade.instance_variable_set(:@settings, OpenStruct.new(trade_after_scripts: ['magzon task once']))
+        expect(trade).to receive(:step_away_from_caravan).with(1).ordered
+        expect(DRC).to receive(:wait_for_script_to_complete).with('magzon', %w[task once]).ordered
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
+        expect(UserVars.trade_check).to include('room' => 4)
+      end
+
+      it 'steps back to where the lead started when the order reply already pulled you on' do
+        here = { id: 1 }
+        trade.instance_variable_set(:@no_lead_towns, [])
+        allow(Room).to receive(:current) { double('room', id: here[:id], tags: []) }
+        allow(trade).to receive(:track_caravan)
+        allow(trade).to receive(:save_caravan_position)
+        # "The caravan moves west." and "You follow your caravan." come with the order's reply.
+        allow(trade).to receive(:command_caravan?) do
+          here[:id] = 100
+          true
+        end
+        allow(trade).to receive(:compute_path).with(4).and_return(Array.new(100) { |i| 100 + i } + [4])
+        allow(trade).to receive(:time_to_room).with(100, 9).and_return(30.0)
+        expect(trade).to receive(:step_away_from_caravan).with(1)
+        expect { trade.lead_caravan_to?('Arthe Dale') }.to raise_error(SystemExit)
+      end
+
+      it 'stays by the caravan when it rides along' do
+        allow(trade).to receive(:lead_failed_within?).with(Trade::LEAD_FAIL_WATCH).and_return(true)
+        expect(trade).not_to receive(:step_away_from_caravan)
+        trade.leave_caravan_on_lead('Arthe Dale')
+      end
+
+      it 'rides along outside check mode (unchanged)' do
+        trade.instance_variable_set(:@check_mode, nil)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'rides along while a contract is nearly due' do
+        allow(trade).to receive(:urgent_contract).and_return(OpenStruct.new(destination_town: 'Arthe Dale'))
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'rides along when the guide gives up on the lead at once' do
+        allow(trade).to receive(:lead_failed_within?).with(Trade::LEAD_FAIL_WATCH).and_return(true)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it "measures the way home to the trade town's outpost when it has no bank" do
+        trade.instance_variable_set(:@trade_town, 'Arthe Dale')
+        allow(trade).to receive(:time_to_room).with(1, 4).and_return(30.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
+      end
+
+      it 'rides along on a hop part-way to the outpost' do
+        trade.instance_variable_set(:@current_caravan_destination, 1)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'rides along when the lead is quicker than getting back to train' do
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(500.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'rides along when the lead is quicker than walking to train and back again' do
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(250.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'leaves on a lead exactly as long as the walk there and back' do
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(200.0)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.to raise_error(SystemExit)
+      end
+
+      it 'rides along on a lead shorter than CHECK_MIN_LEAD, however close home is' do
+        # 51 rooms: about 200 seconds of caravan lead.
+        allow(trade).to receive(:compute_path).with(4).and_return([1] + Array.new(49) { |i| 100 + i } + [4])
+        allow(trade).to receive(:time_to_room).with(1, 9).and_return(2.6)
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'rides along when the caravan has no way there' do
+        allow(trade).to receive(:compute_path).with(4).and_return([4])
+        expect { trade.leave_caravan_on_lead('Arthe Dale') }.not_to raise_error
+        expect(UserVars.trade_check).to be_nil
+      end
+    end
+
+    describe '#step_away_from_caravan' do
+      # The caravan sets off from the outpost (room 1) and, while you stand in
+      # its room, pulls you along one room per move.
+      let(:world) { { player: 1, caravan: 1, moves_at: 1_000_004 } }
+
+      before do
+        allow(trade).to receive(:current_room_id) { world[:player] }
+        allow(trade).to receive(:caravan_present?) { world[:caravan] == world[:player] }
+        allow(trade).to receive(:pause) do |secs|
+          clock[:now] += secs
+          next unless world[:moves_at] && clock[:now].to_f >= world[:moves_at]
+
+          world[:player] += 1 if world[:caravan] == world[:player]
+          world[:caravan] += 1
+          world[:moves_at] += 4
+        end
+        allow(DRCT).to receive(:walk_to) { |room| world[:player] = room }
+      end
+
+      it 'walks back to where the lead started once the caravan pulls you along' do
+        expect(DRCT).to receive(:walk_to).with(1)
+        trade.step_away_from_caravan(1)
+        expect(world[:player]).to eq(1)
+        expect(world[:caravan]).not_to eq(1)
+        expect(messages).to be_empty
+      end
+
+      it 'stays put when the caravan leaves without you' do
+        world[:player] = 1
+        world[:caravan] = 2
+        expect(DRCT).not_to receive(:walk_to)
+        trade.step_away_from_caravan(1)
+        expect(messages).to be_empty
+      end
+
+      it 'says so when the caravan has not set off within CARAVAN_DEPART_WAIT' do
+        world[:moves_at] = nil
+        expect(DRCT).not_to receive(:walk_to)
+        trade.step_away_from_caravan(1)
+        expect(clock[:now].to_f).to be >= 1_000_000 + Trade::CARAVAN_DEPART_WAIT
+        expect(messages).to include(a_string_matching(/hasn't set off yet/))
+      end
+
+      it 'waits out a room Lich cannot place after the pull, then walks back' do
+        unplaced = { left: 3 }
+        allow(trade).to receive(:current_room_id) do
+          next world[:player] if world[:player] == 1 || unplaced[:left].zero?
+
+          unplaced[:left] -= 1
+          nil
+        end
+        # As in Lich, a walk from a room it can't place fails (walk_to_unresolved_failure).
+        allow(DRCT).to receive(:walk_to) do |room|
+          next false if unplaced[:left].positive?
+
+          world[:player] = room
+          true
+        end
+        expect(DRCT).to receive(:walk_to).with(1)
+        trade.step_away_from_caravan(1)
+        expect(world[:player]).to eq(1)
+        expect(messages).to be_empty
+      end
+
+      it 'says so when the room stays unplaceable for CARAVAN_DEPART_WAIT' do
+        allow(trade).to receive(:current_room_id) { world[:player] == 1 ? 1 : nil }
+        expect(DRCT).not_to receive(:walk_to)
+        trade.step_away_from_caravan(1)
+        expect(messages).to include(a_string_matching(/Couldn't walk back from your caravan/))
+      end
+
+      it 'says so when the walk back fails' do
+        allow(DRCT).to receive(:walk_to).and_return(false)
+        trade.step_away_from_caravan(1)
+        expect(messages).to include(a_string_matching(/Couldn't walk back from your caravan/))
+      end
+
+      it 'does nothing from an unknown room' do
+        expect(trade).not_to receive(:pause)
+        expect(DRCT).not_to receive(:walk_to)
+        trade.step_away_from_caravan(nil)
+      end
+    end
+
+    describe '#lead_failed_within?' do
+      before do
+        Flags.add('lead-failed', 'caravan guide comes to you')
+        allow(trade).to receive(:pause) { |secs| clock[:now] += secs }
+      end
+
+      after { Flags.delete('lead-failed') }
+
+      it 'is true once the guide gives up within the window' do
+        allow(trade).to receive(:pause) do |secs|
+          clock[:now] += secs
+          Flags['lead-failed'] = true if clock[:now] - Time.at(1_000_000) >= 2
+        end
+        expect(trade.lead_failed_within?(5)).to be(true)
+      end
+
+      it 'is false when the window passes quietly' do
+        expect(trade.lead_failed_within?(5)).to be(false)
+        expect(clock[:now] - Time.at(1_000_000)).to be >= 5
+      end
+    end
+
+    describe '#resume_at_caravan' do
+      let(:steps) { [] }
+
+      before do
+        trade.instance_variable_set(:@trading_towns, {
+          'Crossing'   => { 'trader_outpost' => { 'id' => '2000' } },
+          'Arthe Dale' => { 'trader_outpost' => { 'id' => '4' } },
+          'Dirge'      => { 'trader_outpost' => { 'id' => '7' } }
+        })
+        allow(DRCT).to receive(:sort_destinations) { |rooms| rooms.sort }
+        allow(trade).to receive(:pause) { |secs| clock[:now] += secs }
+        allow(DRCT).to receive(:walk_to) { |room| steps << [:walk_to, room] }
+        %i[track_caravan speed_up_caravan mark_towns dump_expired deliver_contract pay_dues close_out].each do |step|
+          allow(trade).to receive(step) { steps << step }
+        end
+      end
+
+      it 'forgets the lead and finishes the arrival before the loop' do
+        save_trip(left_ago: 700, trip_seconds: 600)
+        allow(trade).to receive(:recall_caravan?).and_return(true)
+        trade.resume_at_caravan
+        expect(steps).to eq(%i[track_caravan speed_up_caravan mark_towns dump_expired deliver_contract pay_dues])
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'waits for a caravan running late' do
+        save_trip(left_ago: 600, trip_seconds: 600)
+        answers = [false, false, true]
+        allow(trade).to receive(:recall_caravan?) { answers.shift }
+        trade.resume_at_caravan
+        expect(steps).to include(:deliver_contract)
+      end
+
+      it 'marks the lead lost and stops when the caravan never shows up' do
+        save_trip(left_ago: 600, trip_seconds: 600)
+        allow(trade).to receive(:recall_caravan?).and_return(false)
+        expect { trade.resume_at_caravan }.to raise_error(SystemExit)
+        expect(messages).to include(a_string_matching(/not where it was leading itself \(room 2000\).*;trade reset/))
+        expect(steps.select { |step| step.is_a?(Array) }.last(3)).to eq([[:walk_to, 4], [:walk_to, 7], [:walk_to, 2000]])
+        expect(UserVars.trade_check).to include('room' => 2000, 'lost' => true)
+        expect(clock[:now].to_i).to be >= 1_000_000 + Trade::CARAVAN_LATE_GRACE
+      end
+
+      it 'checks the stop again after the search, for a caravan that was only running late' do
+        save_trip(left_ago: 600, trip_seconds: 600)
+        allow(trade).to receive(:recall_caravan?) { steps.last == [:walk_to, 2000] && steps.include?([:walk_to, 7]) }
+        trade.resume_at_caravan
+        expect(steps.select { |step| step.is_a?(Array) }.last(3)).to eq([[:walk_to, 4], [:walk_to, 7], [:walk_to, 2000]])
+        expect(steps).to include(:deliver_contract)
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'looks for a caravan that missed its stop at the other outposts, nearest first' do
+        save_trip(left_ago: 600, trip_seconds: 600)
+        allow(trade).to receive(:recall_caravan?) { steps.last == [:walk_to, 7] }
+        trade.resume_at_caravan
+        expect(steps.take(2)).to eq([[:walk_to, 4], [:walk_to, 7]])
+        expect(steps).to include(:deliver_contract)
+        expect(UserVars.trade_check).to be_nil
+      end
+
+      it 'stables at once when closing up with expire' do
+        save_trip(left_ago: 700, trip_seconds: 600)
+        allow(trade).to receive(:recall_caravan?).and_return(true)
+        trade.instance_variable_set(:@closeup, true)
+        trade.instance_variable_set(:@allow_expire, true)
+        trade.resume_at_caravan
+        expect(steps.last).to eq(:close_out)
+      end
+    end
+
+    describe '#top_up_grass' do
+      before do
+        trade.instance_variable_set(:@no_forage_rooms, ['Crossing'])
+        allow(trade).to receive(:be_outside_caravan)
+        allow(DRC).to receive(:bput).and_return('You put')
+      end
+
+      def bag_holds(count)
+        allow(trade).to receive(:count_grass) { trade.instance_variable_set(:@current_grass_count, count) }
+      end
+
+      it 'counts the bag, then forages until it holds 70' do
+        bag_holds(60)
+        allow(XMLData).to receive(:room_title).and_return('[Arthe Dale, Trader Outpost]')
+        allow(trade).to receive(:forage?).and_return(true)
+        trade.top_up_grass
+        expect(trade).to have_received(:forage?).twice
+        expect(trade.instance_variable_get(:@current_grass_count)).to eq(72)
+      end
+
+      it 'gives up after five forages in a row find nothing, and warns when the bag is nearly empty' do
+        bag_holds(4)
+        allow(XMLData).to receive(:room_title).and_return('[Arthe Dale, Trader Outpost]')
+        allow(trade).to receive(:forage?).and_return(false)
+        trade.top_up_grass
+        expect(trade).to have_received(:forage?).exactly(5).times
+        expect(messages).to include(a_string_matching(/down to 4 grass/))
+      end
+
+      it 'does not forage where foraging is futile' do
+        bag_holds(50)
+        allow(XMLData).to receive(:room_title).and_return('[The Crossing, Trader Outpost]')
+        expect(trade).not_to receive(:forage?)
+        trade.top_up_grass
+        expect(messages).to be_empty
+      end
+    end
+
+    describe '#run_scripts' do
+      it 'runs each entry in order with its arguments' do
+        calls = []
+        allow(DRC).to receive(:wait_for_script_to_complete) { |name, args| calls << [name, args] }
+        trade.run_scripts(['gosafe', 'magzon task once'])
+        expect(calls).to eq([['gosafe', []], ['magzon', %w[task once]]])
+      end
+
+      it 'does nothing for an unset list' do
+        expect(DRC).not_to receive(:wait_for_script_to_complete)
+        trade.run_scripts(nil)
+      end
+    end
+
+    it 'reset forgets the saved lead' do
+      save_trip
+      expect { trade.reset_caravan_state }.to raise_error(SystemExit)
+      expect(UserVars.trade_check).to be_nil
+    end
+
+    it 'runs town errands only in your trade town' do
+      trade.instance_variable_set(:@check_mode, true)
+      trade.instance_variable_set(:@trade_town, 'Crossing')
+      trade.instance_variable_set(:@caravan_training_skills, {})
+      allow(Room).to receive(:current).and_return(double('room', id: 4))
+      allow(trade).to receive(:find_closest_id).with('trader_outpost').and_return(4)
+      allow(trade).to receive(:time_to_room).and_return(0.0)
+      allow(trade).to receive(:closest_town).and_return('Arthe Dale')
+      expect(trade).not_to receive(:turn_in_items)
+      trade.town_business
+    end
+
+    it 'leaves health to your training loop' do
+      trade.instance_variable_set(:@check_mode, true)
+      expect(DRC).not_to receive(:wait_for_script_to_complete)
+      trade.check_wounds
+    end
+  end
+
+  describe 'closing up with expire' do
+    describe '#start_up' do
+      before do
+        trade.instance_variable_set(:@trade_town, 'Crossing')
+        trade.instance_variable_set(:@caravan_coins_on_hand, 0)
+        allow(DRCM).to receive(:wealth).and_return(100)
+        allow(trade).to receive(:caravan_exists?).and_return(true)
+        allow(trade).to receive(:track_caravan)
+        allow(trade).to receive(:speed_up_caravan)
+        allow(trade).to receive(:close_out) { raise SystemExit }
+        allow(trade).to receive(:holding_contracts?).and_return(true)
+      end
+
+      it 'stables the caravan before looking at contracts or leading anywhere' do
+        trade.instance_variable_set(:@closeup, true)
+        trade.instance_variable_set(:@allow_expire, true)
+        expect(trade).not_to receive(:mark_towns)
+        expect { trade.start_up }.to raise_error(SystemExit)
+        expect(trade).to have_received(:close_out)
+      end
+
+      it 'carries on to the contracts when closing up without expire (unchanged)' do
+        trade.instance_variable_set(:@closeup, true)
+        allow(trade).to receive(:mark_towns) { raise 'reached the contracts' }
+        expect { trade.start_up }.to raise_error('reached the contracts')
+        expect(trade).not_to have_received(:close_out)
+      end
+    end
+
+    describe '#validate_requirements' do
+      before do
+        trade.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crossing', storage_containers: [], have_climbing_rope: true))
+        trade.instance_variable_set(:@trading_towns, { 'Crossing' => {} })
+        trade.instance_variable_set(:@trade_town, 'Crossing')
+        trade.instance_variable_set(:@caravan_training_skills, {})
+        trade.instance_variable_set(:@allow_expire, true)
+        allow(XMLData).to receive(:room_title).and_return('[Crossing, Trader Outpost]')
+        allow(DRCI).to receive(:exists?).and_return(true)
+      end
+
+      it 'stops when closing up with expire without stables' do
+        trade.instance_variable_set(:@closeup, true)
+        trade.instance_variable_set(:@use_stable, false)
+        expect { trade.validate_requirements(OpenStruct.new) }.to raise_error(SystemExit)
+      end
+
+      it 'allows check mode with expire without stables, since it only turns off emergency runs' do
+        trade.instance_variable_set(:@check_mode, true)
+        trade.instance_variable_set(:@province, 'Zoluren')
+        trade.instance_variable_set(:@use_stable, false)
+        expect { trade.validate_requirements(OpenStruct.new) }.not_to raise_error
+      end
+
+      it 'allows expire with stables' do
+        trade.instance_variable_set(:@use_stable, true)
+        expect { trade.validate_requirements(OpenStruct.new) }.not_to raise_error
+      end
+    end
+  end
+
+  describe '#reset_caravan_state' do
+    it 'forgets where the caravan was left, says what to do next, and stops' do
+      UserVars.last_seen_caravan = { 'room' => 1234, 'stabled' => true }
+      allow(DRC).to receive(:message)
+      expect { trade.reset_caravan_state }.to raise_error(SystemExit)
+      expect(UserVars.last_seen_caravan).to be_nil
+      expect(DRC).to have_received(:message).with(/Walk to your caravan/)
+    end
+  end
+
+  describe 'trade_town' do
+    describe '#trade_town_from' do
+      it 'uses trade_town first' do
+        settings = OpenStruct.new(trade_town: 'Shard', fang_cove_override_town: 'Crossing', hometown: 'Fang Cove')
+        expect(trade.trade_town_from(settings)).to eq('Shard')
+      end
+
+      it 'uses fang_cove_override_town for a Fang Cove hometown' do
+        settings = OpenStruct.new(fang_cove_override_town: 'Crossing', hometown: 'Fang Cove')
+        expect(trade.trade_town_from(settings)).to eq('Crossing')
+      end
+
+      it 'keeps a real hometown even when fang_cove_override_town is set for other scripts' do
+        settings = OpenStruct.new(fang_cove_override_town: 'Crossing', hometown: 'Shard')
+        expect(trade.trade_town_from(settings)).to eq('Shard')
+      end
+
+      it 'falls back to hometown (unchanged)' do
+        expect(trade.trade_town_from(OpenStruct.new(hometown: 'Crossing'))).to eq('Crossing')
+      end
+    end
+
+    describe '#validate_requirements' do
+      before do
+        trade.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crossing', storage_containers: [], have_climbing_rope: true))
+        trade.instance_variable_set(:@trading_towns, { 'Shard' => {}, 'Steelclaw Clan' => {} })
+        trade.instance_variable_set(:@caravan_training_skills, {})
+        allow(XMLData).to receive(:room_title).and_return('[Shard, Trader Outpost]')
+        allow(DRCI).to receive(:exists?).and_return(true)
+      end
+
+      it 'accepts a trade_town in the province even when hometown is not' do
+        trade.instance_variable_set(:@trade_town, 'Shard')
+        expect { trade.validate_requirements(OpenStruct.new) }.not_to raise_error
+      end
+
+      it 'stops when the trade town is outside the province' do
+        trade.instance_variable_set(:@trade_town, 'Crossing')
+        expect { trade.validate_requirements(OpenStruct.new) }.to raise_error(SystemExit)
+      end
+    end
+
+    it 'fetches coins from the trade town, not the hometown' do
+      settings = OpenStruct.new(hometown: 'Crossing')
+      trade.instance_variable_set(:@settings, settings)
+      trade.instance_variable_set(:@trade_town, 'Shard')
+      allow(trade).to receive(:count_materials).and_return(0)
+      allow(trade).to receive(:get_item)
+      allow(trade).to receive(:stow_item)
+      allow(DRCT).to receive(:walk_to)
+      allow(DRCT).to receive(:order_item)
+      allow(DRCI).to receive(:exists?).and_return(false)
+      allow(DRCI).to receive(:dispose_trash)
+      expect(DRCM).to receive(:ensure_copper_on_hand).with(1000, settings, 'Shard')
+      trade.check_pins({ 'tool-room' => 99 })
+    end
+  end
+
+  describe '#validate_requirements and the climbing rope' do
+    def validate_with(have_climbing_rope:)
+      trade.instance_variable_set(:@settings, OpenStruct.new(hometown: 'Crossing', storage_containers: [], have_climbing_rope: have_climbing_rope))
+      trade.instance_variable_set(:@trading_towns, { 'Crossing' => {} })
+      trade.instance_variable_set(:@trade_town, 'Crossing')
+      trade.instance_variable_set(:@caravan_training_skills, { 'Athletics' => 60, 'Appraisal' => 60 })
+      trade.instance_variable_set(:@lead_training_skills, { 'Athletics' => 60, 'Appraisal' => 60 })
+      trade.instance_variable_set(:@walk_training_skills, { 'Appraisal' => 60 })
+      allow(XMLData).to receive(:room_title).and_return('[Crossing, Trader Outpost]')
+      allow(DRCI).to receive(:exists?).and_return(true)
+      trade.validate_requirements(OpenStruct.new)
+    end
+
+    it 'drops Athletics from every training list without a climbing rope' do
+      validate_with(have_climbing_rope: false)
+      expect(trade.instance_variable_get(:@lead_training_skills).keys).to eq(['Appraisal'])
+      expect(trade.instance_variable_get(:@caravan_training_skills).keys).to eq(['Appraisal'])
+    end
+
+    it 'keeps Athletics with a climbing rope' do
+      validate_with(have_climbing_rope: true)
+      expect(trade.instance_variable_get(:@lead_training_skills)).to include('Athletics')
+    end
+  end
+
+  describe '#forage_grass' do
+    before do
+      trade.instance_variable_set(:@training_token, nil)
+      trade.instance_variable_set(:@no_forage_rooms, [])
+      trade.instance_variable_set(:@cooldown_timers, {})
+      allow(XMLData).to receive(:room_title).and_return('[Northern Trade Road]')
+      allow(trade).to receive(:be_outside_caravan)
+      allow(trade).to receive(:forage?).and_return(false)
+    end
+
+    it 'leaves the road alone while the feedbag holds more than 30 grass' do
+      trade.instance_variable_set(:@current_grass_count, 31)
+      trade.forage_grass
+      expect(trade).not_to have_received(:forage?)
+    end
+
+    it 'forages once the feedbag is down to 30 grass' do
+      trade.instance_variable_set(:@current_grass_count, 30)
+      trade.forage_grass
+      expect(trade).to have_received(:forage?).with('grass')
+    end
+  end
+
+  describe 'magic training while the caravan leads you' do
+    it 'keeps only Forging off the lead training list' do
+      expect(Trade::NOT_TRAINED_WHILE_LEADING).to eq(%w[Forging])
+    end
+
+    it 'casts from lead_training when a magic skill is picked' do
+      trade.instance_variable_set(:@lead_training_skills, { 'Augmentation' => 60 })
+      trade.instance_variable_set(:@training_token, 'Augmentation')
+      %i[check_training_token forage_grass attunement_routine locksmithing_routine outdoorsmanship_routine
+         performance_routine appraisal_routine first_aid_routine athletics_routine outfitting_routine
+         engineering_routine].each { |routine| allow(trade).to receive(routine) }
+      expect(trade).to receive(:magic_routine)
+      trade.lead_training
+    end
+  end
+
+  # find_contracts numbers the contracts in the contract container, and
+  # parse_contract reads them by that number, so both must look in the same
+  # place. A contract carried anywhere else used to be read in its place.
+  describe 'contracts are read from the contract container only' do
+    before do
+      trade.instance_variable_set(:@contract_container, 'satchel')
+      trade.instance_variable_set(:@town_data, {
+        'Crossing'   => { 'trader_outpost' => { 'id' => 1 }, 'shipment_clerk' => { 'id' => 2 }, 'trade_minister' => { 'id' => 3 } },
+        'Arthe Dale' => { 'trader_outpost' => { 'id' => 4 }, 'shipment_clerk' => { 'id' => 5 }, 'trade_minister' => { 'id' => 6 } }
+      })
+    end
+
+    describe '#parse_contract' do
+      it 'reads the numbered contract in the contract container' do
+        sent = []
+        allow(trade).to receive(:fput) { |command| sent << command }
+        allow(trade).to receive(:get).and_return(
+          ' Trading Contract Issued by:  The Crossing',
+          ' The guild office at Arthe Dale requires delivery of these goods.',
+          'You estimate these goods are currently worth 900 Kronars on delivery.'
+        )
+        contract = trade.parse_contract('second')
+        expect(sent).to eq(['read my second contract in my satchel'])
+        expect(contract.origin_town).to eq('Crossing')
+        expect(contract.destination_town).to eq('Arthe Dale')
+      end
+    end
+
+    describe '#holding_contracts?' do
+      it 'is true when the contract container holds a contract' do
+        allow(trade).to receive(:find_contracts).with('satchel').and_return(['a Trading contract'])
+        expect(trade.holding_contracts?).to be(true)
+      end
+
+      it 'is false when the contract container holds none' do
+        allow(trade).to receive(:find_contracts).with('satchel').and_return([])
+        expect(trade.holding_contracts?).to be(false)
+      end
+    end
+  end
+
+  describe '#feed_caravan' do
+    let(:messages) { [] }
+    let(:looks) { [] }
+    let(:three_grass) { 'In the feedbag you see some grass, some grass and some grass.' }
+
+    before do
+      trade.instance_variable_set(:@caravan, OpenStruct.new(adjective: 'ox-drawn', noun: 'caravan'))
+      trade.instance_variable_set(:@equipment_manager, double('equipment manager', empty_hands: nil))
+      trade.instance_variable_set(:@worn_feedbag, true)
+      trade.instance_variable_set(:@current_grass_count, 40)
+      allow(DRC).to receive(:message) { |text| messages << text }
+    end
+
+    def give_reply(line, look: three_grass)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        case command
+        when 'remove my feedbag'  then 'You remove'
+        when /^give /             then model_bput([line], patterns)
+        when 'look in my feedbag' then looks << command && model_bput([look], patterns)
+        else ''
+        end
+      end
+    end
+
+    def grass
+      trade.instance_variable_get(:@current_grass_count)
+    end
+
+    it 'counts the bag after the driver feeds, since a feeding eats one to five grass' do
+      give_reply('The driver takes the feedbag from you and feeds the oxen.')
+      trade.feed_caravan
+      expect(grass).to eq(3)
+      expect(looks.length).to eq(1)
+    end
+
+    it 'counts the bag after the animals eat from it' do
+      give_reply('The ox sticks its nose into your feedbag and munches away happily.')
+      trade.feed_caravan
+      expect(grass).to eq(3)
+    end
+
+    it 'counts the bag even when the animals are not hungry' do
+      give_reply('The ox sniffs disinterestedly at your canvas feedbag.')
+      trade.feed_caravan
+      expect(grass).to eq(3)
+    end
+
+    it 'says so, and counts zero, when the driver finds the feedbag empty' do
+      give_reply('The driver takes a look into the feedbag and shakes his head.', look: 'There is nothing in there.')
+      trade.feed_caravan
+      expect(grass).to eq(0)
+      expect(messages).to include(a_string_matching(/out of grass/))
+    end
+
+    it "ignores another player's speech about an empty feedbag" do
+      give_reply(player_lines('The driver takes a look into the feedbag and shakes his head').first)
+      trade.feed_caravan
+      expect(grass).to eq(3)
+      expect(messages).to be_empty
+    end
+
+    it 'leaves the counting to top_up_grass in check mode, so the bag is looked at once' do
+      trade.instance_variable_set(:@check_mode, true)
+      give_reply('The driver takes the feedbag from you and feeds the oxen.')
+      expect(trade).to receive(:top_up_grass)
+      expect(trade).not_to receive(:count_grass)
+      trade.feed_caravan
+    end
+  end
+
   describe '#count_grass' do
     let(:real_look) { 'In the feedbag you see some grass, some grass and some grass.' }
 
@@ -139,10 +1306,272 @@ RSpec.describe Trade do
       expect(trade.instance_variable_get(:@current_grass_count)).to eq(3)
     end
 
+    it 'counts zero in an empty feedbag' do
+      reply_with(['There is nothing in there.'])
+      trade.count_grass
+      expect(trade.instance_variable_get(:@current_grass_count)).to eq(0)
+    end
+
+    it "opens the feedbag and looks again on \"While it's closed\"" do
+      replies = ["While it's closed, you can't see inside.", real_look]
+      allow(DRC).to receive(:bput) { |_command, *patterns| model_bput([replies.shift], patterns) }
+      expect(trade).to receive(:fput).with('open my feedbag')
+      trade.count_grass
+      expect(trade.instance_variable_get(:@current_grass_count)).to eq(3)
+    end
+
     it "does not stop the script on another player's \"I could not find\"" do
       reply_with(player_lines('I could not find my horse') + [real_look])
       expect { trade.count_grass }.not_to raise_error
       expect(trade.instance_variable_get(:@current_grass_count)).to eq(3)
+    end
+  end
+
+  describe '#recall_caravan?' do
+    # The game's replies when the caravan isn't in your room, as seen in our
+    # logs. "located in..." is followed by the caravan's room title and
+    # description, and came once with a trailing carriage return.
+    let(:located) { 'You recall that your cherry-red caravan should be located in...' }
+    let(:nearby) { 'You seem to recall your cherry-red caravan should be somewhere to the west.' }
+    let(:here) { 'You seem to recall that you left your cherry-red caravan right behind you.' }
+
+    before do
+      trade.instance_variable_set(:@caravan, OpenStruct.new)
+      trade.instance_variable_set(:@last_seen_caravan, [])
+      allow(trade).to receive(:debugging?).and_return(false)
+      allow(Room).to receive(:current).and_return(double('room', id: 7))
+    end
+
+    def replies(*lines)
+      allow(DRC).to receive(:bput) { |_command, *patterns| model_bput([lines.shift], patterns) }
+    end
+
+    def caravan
+      trade.instance_variable_get(:@caravan).to_h
+    end
+
+    it 'learns the caravan from "should be located in..."' do
+      replies(located)
+      expect(trade.recall_caravan?).to be(false)
+      expect(caravan).to eq(adjective: 'cherry-red', noun: 'caravan')
+    end
+
+    it 'learns the caravan from "should be located in..." ending in a carriage return' do
+      replies("#{located}\r")
+      expect(trade.recall_caravan?).to be(false)
+      expect(caravan).to eq(adjective: 'cherry-red', noun: 'caravan')
+    end
+
+    it 'learns the caravan from "should be somewhere to the <direction>"' do
+      replies(nearby)
+      expect(trade.recall_caravan?).to be(false)
+      expect(caravan).to eq(adjective: 'cherry-red', noun: 'caravan')
+    end
+
+    it 'keeps the right noun when the caravan arrives after "located in..."' do
+      replies(located, here)
+      trade.recall_caravan?
+      expect(trade.recall_caravan?).to be(true)
+      expect(caravan).to eq(adjective: 'cherry-red', noun: 'caravan')
+    end
+
+    it 'learns nothing from a reply without "should"' do
+      replies('You recall that your cherry-red caravan is to the west.')
+      expect(trade.recall_caravan?).to be(false)
+      expect(caravan).to eq({})
+    end
+  end
+
+  describe '#track_caravan' do
+    let(:clock) { { now: Time.at(1_000_000) } }
+    let(:messages) { [] }
+
+    before do
+      allow(Time).to receive(:now) { clock[:now] }
+      allow(trade).to receive(:pause) { |secs| clock[:now] += secs }
+      allow(trade).to receive(:echo)
+      allow(trade).to receive(:caravan_exists?).and_return(true)
+      allow(DRC).to receive(:message) { |text| messages << text }
+      allow(Flags).to receive(:reset)
+    end
+
+    it 'stops the script once the caravan has been missing for CARAVAN_FIND_WAIT' do
+      checks = 0
+      allow(trade).to receive(:caravan_check?) { checks += 1; false }
+      expect { trade.track_caravan }.to raise_error(SystemExit)
+      expect(clock[:now] - Time.at(1_000_000)).to be > Trade::CARAVAN_FIND_WAIT
+      expect(messages.last).to include("Your caravan still isn't here")
+      expect(checks).to be > 2
+    end
+
+    context 'in check mode' do
+      before do
+        trade.instance_variable_set(:@check_mode, true)
+        allow(trade).to receive(:caravan_check?).and_return(false)
+        allow(trade).to receive(:current_room_id).and_return(1904)
+        UserVars.trade_check = nil
+      end
+
+      after { UserVars.trade_check = nil }
+
+      it 'marks the caravan lost and says to reset' do
+        expect { trade.track_caravan }.to raise_error(SystemExit)
+        expect(UserVars.trade_check).to eq('room' => 1904, 'lost' => true, 'missing' => true)
+        expect(messages.last).to include(';trade reset')
+      end
+
+      it 'makes the next check run stop at once, before any game command' do
+        expect { trade.track_caravan }.to raise_error(SystemExit)
+        messages.clear
+        expect(DRC).not_to receive(:bput)
+        expect { trade.exit_while_caravan_travels }.to raise_error(SystemExit)
+        expect(messages).to eq(['Your caravan was not with you (room 1904). Find it, then run ;trade reset and start trade with the caravan.'])
+      end
+
+      it 'remembers an unplaced room as unknown' do
+        allow(trade).to receive(:current_room_id).and_return(nil)
+        expect { trade.track_caravan }.to raise_error(SystemExit)
+        expect(trade.saved_trip).to include('room' => 'unknown', 'lost' => true)
+      end
+    end
+
+    it 'remembers nothing outside check mode' do
+      UserVars.trade_check = nil
+      allow(trade).to receive(:caravan_check?).and_return(false)
+      expect { trade.track_caravan }.to raise_error(SystemExit)
+      expect(UserVars.trade_check).to be_nil
+      expect(messages.last).not_to include(';trade reset')
+    end
+
+    it 'carries on when the caravan turns up during the wait' do
+      found_at = Time.at(1_000_000) + 60
+      allow(trade).to receive(:caravan_check?) { clock[:now] >= found_at }
+      expect { trade.track_caravan }.not_to raise_error
+      expect(messages).to be_empty
+      expect(clock[:now]).to be < Time.at(1_000_000) + Trade::CARAVAN_FIND_WAIT
+    end
+
+    it 'looks once more before giving up, so a caravan arriving on the last tick is found' do
+      # find_timer starts after the first 2 s pause; true only on the check
+      # made after CARAVAN_FIND_WAIT has run out.
+      allow(trade).to receive(:caravan_check?) { clock[:now] - Time.at(1_000_000) > Trade::CARAVAN_FIND_WAIT + 2 }
+      expect { trade.track_caravan }.not_to raise_error
+      expect(messages).to be_empty
+    end
+
+    it 'does not wait when the caravan is already here (unchanged)' do
+      allow(trade).to receive(:caravan_check?).and_return(true)
+      expect(trade).not_to receive(:pause)
+      trade.track_caravan
+    end
+  end
+
+  describe '#lead_caravan_to? when the guide gives up' do
+    let(:moves) { [] }
+
+    before do
+      trade.instance_variable_set(:@no_lead_towns, [])
+      trade.instance_variable_set(:@trading_towns, { 'Arthe Dale' => { 'trader_outpost' => { 'id' => '4' } } })
+      allow(Room).to receive(:current).and_return(double('room', id: 1, tags: []))
+      allow(trade).to receive(:track_caravan)
+      allow(trade).to receive(:in_stable?).and_return(false)
+      allow(trade).to receive(:command_caravan?).and_return(true)
+      allow(trade).to receive(:save_caravan_position)
+      allow(trade).to receive(:leave_caravan_on_lead)
+      allow(trade).to receive(:be_inside_caravan)
+      allow(trade).to receive(:training_cleanup)
+      allow(trade).to receive(:pause)
+      allow(trade).to receive(:waitrt?)
+      allow(trade).to receive(:move) { |dir| moves << dir }
+      Flags['lead-failed'] = true
+    end
+
+    after do
+      Flags['lead-failed'] = nil
+      XMLData.room_title = nil
+    end
+
+    it 'steps out of the interior so the next lead or walk starts beside the caravan' do
+      XMLData.room_title = '[Ox-drawn Caravan, Interior]'
+      expect(trade.lead_caravan_to?('Arthe Dale')).to be(false)
+      expect(moves).to eq(['go door'])
+    end
+
+    it 'stays put when you were outside it (unchanged)' do
+      XMLData.room_title = '[Northern Trade Road, Forest]'
+      expect(trade.lead_caravan_to?('Arthe Dale')).to be(false)
+      expect(moves).to be_empty
+    end
+  end
+
+  describe '#command_caravan? with the caravan in another room' do
+    let(:wrong_room) { 'You have to be in the same room as your cherry-red caravan to command it.' }
+    let(:matched) { [] }
+
+    before do
+      trade.instance_variable_set(:@caravan, OpenStruct.new(adjective: 'cherry-red', noun: 'caravan'))
+      allow(trade).to receive(:pause)
+      # model_bput returns '' (a full bput timeout) when no pattern matches.
+      allow(DRC).to receive(:bput) do |_command, *patterns|
+        model_bput([wrong_room], patterns).tap { |reply| matched << reply }
+      end
+    end
+
+    %w[follow wait].each do |order|
+      it "takes the wrong-room reply to #{order} instead of waiting out the timeout" do
+        trade.command_caravan?(order)
+        expect(matched).to eq([wrong_room.chomp('.')])
+      end
+    end
+
+    it 'reads the wrong-room reply to a lead as a failed lead' do
+      expect(trade.command_caravan?('lead to Crossing')).to be(false)
+      expect(matched).to eq([wrong_room.chomp('.')])
+    end
+
+    it "ignores another player's speech with the same words" do
+      allow(DRC).to receive(:bput) do |_command, *patterns|
+        model_bput(player_lines(wrong_room), patterns).tap { |reply| matched << reply }
+      end
+      trade.command_caravan?('wait')
+      expect(matched).to eq([''])
+    end
+  end
+
+  describe "#command_caravan?('go faster')" do
+    let(:sent) { [] }
+
+    before do
+      trade.instance_variable_set(:@caravan, OpenStruct.new(adjective: 'cherry-red', noun: 'caravan'))
+      allow(trade).to receive(:pause)
+    end
+
+    def replies(*lines)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        model_bput([lines.shift].compact, patterns)
+      end
+    end
+
+    let(:step) { 'You tell your driver to speed up the pace.' }
+    let(:top) { 'You tell your driver to speed up the pace, but he looks at you and says, "But your cherry-red caravan is going as fast as it can go already!"' }
+
+    it 'asks again after each step and stops at top speed (unchanged)' do
+      replies(step, step, top)
+      expect(trade.command_caravan?('go faster')).to be(true)
+      expect(sent.length).to eq(3)
+    end
+
+    it 'stops when the caravan is not in your room' do
+      replies('You have to be in the same room as your cherry-red caravan to command it.')
+      expect(trade.command_caravan?('go faster')).to be(true)
+      expect(sent.length).to eq(1)
+    end
+
+    it 'stops when the game gives no matching reply' do
+      replies
+      expect(trade.command_caravan?('go faster')).to be(true)
+      expect(sent.length).to eq(1)
     end
   end
 
@@ -666,7 +2095,7 @@ RSpec.describe Trade do
           next nil if world[:unknown].include?(world[:player])
 
           here = world[:player]
-          double('room', id: here, title: ['[Road]'], wayto: { (here + 1).to_s => 'east', (here - 1).to_s => 'west' })
+          double('room', id: here, title: ['[Road]'], tags: [], wayto: { (here + 1).to_s => 'east', (here - 1).to_s => 'west' })
         end
         allow(Map).to receive(:dijkstra) do |from, _to|
           [(8..14).to_h { |id| [id, id == from ? nil : id - (id <=> from)] }, {}]
@@ -678,7 +2107,7 @@ RSpec.describe Trade do
             if world[:caravan] == world[:player]
               'You seem to recall that you left your ox-drawn caravan right behind you.'
             else
-              'You recall that your ox-drawn caravan is to the west.'
+              'You seem to recall your ox-drawn caravan should be somewhere to the west.'
             end
           when /to follow/
             world[:follow_told_from] << world[:player]

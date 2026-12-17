@@ -66,62 +66,50 @@ hunting_buddies:
 gear:
 - :adjective: ring
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: vambraces
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: scale
   :name: aventail
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: insulated
   :name: vest
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: ring
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective:
   :name: bascinet
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective:
   :name: fauld
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: dented
   :name: targe
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: haon-hafted
   :name: spear
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
@@ -129,35 +117,30 @@ gear:
   :bound: true
 - :adjective:
   :name: akabo
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: battle
   :name: longbow
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective:
   :name: nightstick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: horseman
   :name: flail
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective:
   :name: falchion
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
@@ -165,21 +148,18 @@ gear:
   :wield: true
 - :adjective:
   :name: bola
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective:
   :name: cutlass
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective:
   :name: greataxe
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: false

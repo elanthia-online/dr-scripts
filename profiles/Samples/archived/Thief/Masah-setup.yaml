@@ -20,7 +20,6 @@ hunting_info:
 stance_override:
 gear:
 - :name: katavdar
-  :is_leather: false
   :is_worn: false
   :transforms_to: tailband
   :transform_verb: turn
@@ -32,26 +31,21 @@ gear:
   :transform_text: With a flick
 - :adjective: small
   :name: shield
-  :is_leather: true
   :is_worn: true
   :hinders_lockpicking: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :is_worn: true
 - :adjective: black
   :name: armor
-  :is_leather: true
   :is_worn: true
   :hinders_lockpicking: true
 - :adjective: battered
   :name: gloves
-  :is_leather: true
   :is_worn: true
   :hinders_lockpicking: true
 - :adjective: composite
   :name: bow
-  :is_leather: true
   :is_worn: true
 gear_sets:
   standard:

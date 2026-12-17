@@ -77,15 +77,12 @@ gear:
 # Weapons
 - :adjective:  maple
   :name:       stonebow
-  :is_leather: true
 - :adjective:  oak-hafted
   :name:       cudgel
 - :name:       nightstick
 - :name:       sling
-  :is_leather: true
 - :name:       shortbow
   :adjective:  Nisha
-  :is_leather: true
 - :name:       sword
   :adjective:  bastard
   :swappable:  true
@@ -94,53 +91,42 @@ gear:
   :swappable:  true
 - :name:       spear
   :adjective:  haon-hafted
-  :is_leather: false
   :is_worn:    true
   :bound:      false
 - :name:       axe
   :adjective:  throwing
-  :is_leather: false
 - :adjective:  small
   :name:       shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: black
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: black
   :name: leathers
-  :is_leather: true
   :is_worn: true
 - :adjective: quilted
   :name: shirt
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: steel
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :is_worn: true
 - :adjective: quilted
   :name: mask
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :is_worn: true
 - :adjective: scale
   :name: greaves
@@ -150,7 +136,6 @@ gear:
   :name: greaves
 - :adjective: quilted
   :name: pants
-  :is_leather: true
 - :adjective: scale
   :name: lorica
 - :adjective: light

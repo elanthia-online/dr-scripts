@@ -90,74 +90,57 @@ gear:
   :adjective: sturdy
 - :name: sword
   :adjective: bastard
-  :is_leather: false
   :wield: false
   :swappable: true
 - :name: mace
   :adjective: bar
-  :is_leather: false
   :wield: false
   :swappable: true
 - :name: crossbow
   :adjective: forester's
-  :is_leather: false
   :wield: false
   :is_worn: true
 - :name: club
   :adjective: throwing
-  :is_leather: false
   :wield: false
 - :name: longbow
   :adjective: azurelle
-  :is_leather: false
   :wield: false
 - :name: mace
   :adjective: flanged
-  :is_leather: false
   :wield: false
 - :name: scimitar
   :adjective:
-  :is_leather: false
   :wield: false
 - :adjective: ring
   :name: gloves
-  :is_leather: false
   :is_worn: true
 - :adjective: padded
   :name: vambraces
-  :is_leather: false
   :is_worn: true
 - :adjective: padded
   :name: tabard
-  :is_leather: false
   :is_worn: true
 - :adjective: padded
   :name: hood
-  :is_leather: false
   :is_worn: true
 - :adjective: padded
   :name: pants
-  :is_leather: false
   :is_worn: true
 - :adjective: padded
   :name: mask
-  :is_leather: false
   :is_worn: true
 - :adjective: target
   :name: shield
-  :is_leather: false
   :is_worn: true
 - :adjective: plate
   :name: gauntlet
-  :is_leather: false
   :is_worn: true
 - :adjective: scale
   :name: helm
-  :is_leather: false
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :is_worn: true
 
 hand_armor: gloves

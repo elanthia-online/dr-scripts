@@ -588,26 +588,21 @@ gear:
 # ARMOR
 - :adjective: small
   :name: shield
-  :is_leather: true
   :is_worn: true
 - :adjective: padded
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: padded
   :name: mask
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: padded
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: padded
   :name: hauberk
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :name: sallet

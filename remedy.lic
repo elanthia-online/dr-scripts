@@ -27,7 +27,8 @@
 # when it cannot count the one stack it would put in, it puts the herb away
 # and stops before anything goes into the vessel. Without it
 # remedy gathers 25 pieces and, short of them, says so and crafts with what
-# it holds, as it always has. No caller passes it.
+# it holds, as it always has. No book-form caller passes it; taskmaster
+# passes it in the instructions form (25, or what task_remedy_herbs says).
 #   ;remedy remedies 2 "blister cream" nemoih na bar mortar cream 50
 #
 # The continue form resumes an unfinished remedy in the vessel in hand: it

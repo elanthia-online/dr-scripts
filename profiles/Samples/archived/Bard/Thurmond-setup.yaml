@@ -8,73 +8,61 @@ hunting_info:
 gear:
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :adjective: chain
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :adjective: chain
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :adjective: chain
   :name: shirt
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :adjective: target
   :name: shield
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :adjective: chain
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :adjective: light
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :adjective: war
   :name: sword
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: true
 - :adjective: pine-handled
   :name: sledgehammer
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
 - :adjective: triple-weighted
   :name: bola
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false

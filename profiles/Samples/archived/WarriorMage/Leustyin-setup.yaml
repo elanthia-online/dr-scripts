@@ -292,42 +292,36 @@ gear:
 #Weapons
 - :adjective:
   :name: scimitar
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :wield: true
   
 - :adjective: broken
   :name: bottle
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :wield: true
   
 - :adjective:
   :name: table-leg
-  :is_leather: true
   :is_worn: false
   :swappable: false
   :wield: true
   
 - :adjective: thick
   :name: book
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :wield: true
   
 - :adjective: anchor
   :name: chain
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :wield: true
   
 - :adjective:
   :name: shoe
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :wield: false
@@ -335,14 +329,12 @@ gear:
   
 - :adjective:
   :name: pitchfork
-  :is_leather: false
   :is_worn: false
   :swappable: false
   :wield: true
   
 - :adjective: thin-bladed
   :name: fan
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: false
   :swappable: true
@@ -350,7 +342,6 @@ gear:
   
 - :adjective: bastard
   :name: sword
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: false
   :swappable: true
@@ -358,7 +349,6 @@ gear:
 
 - :adjective: dire
   :name: mace
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: false
   :swappable: false
@@ -367,28 +357,24 @@ gear:
 #Ranged
 - :adjective: forester's
   :name: crossbow
-  :is_leather: true
   :is_worn: false
   :swappable: false
   :tie_to: haversack
   
 - :adjective: composite
   :name: bow
-  :is_leather: true
   :is_worn: false
   :swappable: false
   :tie_to: haversack
   
 - :adjective:
   :name: sling
-  :is_leather: true
   :is_worn: false
   :swappable: false
   
 #Armor
 - :adjective: quilted
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
@@ -397,7 +383,6 @@ gear:
   
 - :adjective: padded
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
@@ -406,7 +391,6 @@ gear:
   
 - :adjective: padded
   :name: robe
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
@@ -415,7 +399,6 @@ gear:
  
 - :adjective: quilted
   :name: mask
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
@@ -424,7 +407,6 @@ gear:
   
 - :adjective: padded
   :name: vambraces
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
@@ -433,7 +415,6 @@ gear:
   
 - :adjective: plate
   :name: vambraces
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
@@ -442,7 +423,6 @@ gear:
   
 - :adjective: chain
   :name: vambraces
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
@@ -451,7 +431,6 @@ gear:
   
 - :adjective: scale
   :name: vambraces
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
@@ -460,7 +439,6 @@ gear:
   
 - :adjective: 
   :name: buckler
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
@@ -469,7 +447,6 @@ gear:
 #Brawling
 - :adjective: parry
   :name: stick
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
@@ -477,7 +454,6 @@ gear:
   
 - :adjective: 
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
@@ -485,21 +461,18 @@ gear:
   
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   
 - :adjective: dolomar
   :name: footwraps
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   
 - :adjective: knee
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false

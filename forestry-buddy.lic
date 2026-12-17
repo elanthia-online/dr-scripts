@@ -60,7 +60,12 @@ class ForestryBuddy
 
     return unless /roundtime/i =~ result
 
-    repair = get_data('town')[@hometown]['metal_repair']
+    repair = town_repairer
+    unless repair
+      DRC.message("No repairer for #{@hometown} in base-town.yaml; not repairing your #{@lumber_implement}.")
+      return
+    end
+
     DRCT.walk_to(repair['id'])
     fput("get #{@lumber_implement}")
     fput("give #{repair['name']}")
@@ -68,6 +73,24 @@ class ForestryBuddy
     pause 10 until DRC.bput('look at my ticket', 'should be ready by now', 'Looking at the') == 'should be ready by now'
     fput("give #{repair['name']}")
     fput("stow #{@lumber_implement}")
+  end
+
+  # The hometown's repairer in base-town.yaml: the first of its `repairers`
+  # list, else its metal_repair, else its leather_repair (the older keys, in
+  # a data/custom/base-town.yaml copied before the list); nil when the town
+  # has none or is not listed. A `repairers` written as one entry (not a
+  # list) counts as that entry, and an entry with no id or no name is passed
+  # over, as repair.lic and lich-5's DRCT.town_repairers read the list.
+  #
+  # @return [Hash, nil] {'id' => room, 'name' => repairer}
+  def town_repairer
+    data = get_data('town')[@hometown]
+    return nil unless data.is_a?(Hash)
+
+    list = data['repairers']
+    list = [list] if list.is_a?(Hash)
+    list = [data['metal_repair'], data['leather_repair']] unless list.is_a?(Array) && !list.empty?
+    list.find { |entry| entry.is_a?(Hash) && entry['id'] && entry['name'].is_a?(String) }
   end
 
   def chop_rooms(rooms)

@@ -83,8 +83,8 @@ RSpec.describe 'base-crafting.yaml repair_replies' do
     expect { patterns.each { |pattern| Regexp.new(pattern) } }.not_to raise_error
   end
 
-  # A town repairer's answers to a tool, as crossing-repair.lic:218 matches
-  # them (Fang Cove's Osmandikar among them, base-town.yaml metal_repair).
+  # A town repairer's answers to a tool, as crossing-repair's REPAIR_REPLIES match
+  # them (Fang Cove's Osmandikar among them, the first of its base-town.yaml repairers).
   let(:not_damaged) { "Osmandikar says, \"Lucky for you!  That isn't damaged!\"" }
   let(:wrong_material) { 'Osmandikar says, "I don\'t work on those here."' }
 
@@ -99,7 +99,7 @@ RSpec.describe 'base-crafting.yaml repair_replies' do
   end
 
   # A ticket handed in: taken (Kurtus, 2026-11-18 23:15:27; crossing-repair
-  # also takes "takes your ticket"), or not (crossing-repair.lic:277).
+  # also takes "takes your ticket"), or not (crossing-repair's turn_in_ticket).
   it 'tells a ticket taken from one not taken' do
     taken = ['You hand Catrox your ticket and are handed back a large purpleheart bowl edged with ivory.', 'The clerk takes your ticket and hands you a hammer.']
     not_taken = ['The clerk says, "That one is almost done."', 'Rangu says, "Well that isn\'t gonna be done for a while yet."', "That's not ready yet.", "What is it you're trying to give?"]
@@ -117,6 +117,74 @@ RSpec.describe 'base-crafting.yaml repair_replies' do
     [WorkOrders, TaskMaster].each do |script|
       expect(replies.keys).to match_array(script::REPAIR_REPLY_KEYS)
       expect(replies.select { |_key, value| value.is_a?(Array) }.keys).to match_array(script::REPAIR_REPLY_LISTS)
+    end
+  end
+
+  # Leth Deriel's repairer quotes in another wording, the cost ending "to do
+  # so", and turns the second give down for coin in her own words (log of
+  # 2026-12-11, as repair.lic's REPAIR_QUOTE and NO_COIN take them).
+  let(:verrys_quote) do
+    %(The Crafty Lady Verrys looks over the hauberk and says, "I could repair that in about 10 roisaen, ) +
+      %(and it would cost 243909 Kronars to do so.  If you agree, give it to me again.")
+  end
+  let(:verrys_no_coin) { %(Crafty Lady Verrys shakes her head with a sigh.  "Sorry, sir, but you don't have the coin for that.") }
+  # The other repairers' wording (log of 2026-12-09, repair.lic's
+  # NO_COIN).
+  let(:catrox_no_coin) { %(Catrox mutters, "You will need more coin if I am to be repairing that!") }
+
+  it "matches Verrys' quote with the quote pattern, cost first, so workorders reads her price" do
+    matched = verrys_quote[/#{replies['quote']}/i]
+
+    expect(matched).to start_with('cost 243909 Kronars to do so.')
+    expect(WorkOrders.allocate.send(:repair_cost_copper, matched)).to eq(243_909)
+  end
+
+  it "hands back Verrys' cost from the answers to the first give, not her bare prompt" do
+    first = replies['offered'].find { |pattern| bput_match?(pattern, verrys_quote) }
+
+    expect(WorkOrders.allocate.send(:repair_cost_copper, verrys_quote[/#{first}/i])).to eq(243_909)
+  end
+
+  it 'does not decline, and is not a ticket in, Verrys\' quote' do
+    expect(replies['declined'].none? { |pattern| bput_match?(pattern, verrys_quote) }).to be(true)
+    expect(bput_match?(replies['ticket'], verrys_quote)).to be(false)
+    expect(bput_match?(replies['need_coin'], verrys_quote)).to be(false)
+  end
+
+  # Every quote line the repair specs hand workorders, taskmaster or
+  # repair in the "to repair" wording, the comma in a cost
+  # included: each still matched, its cost first and read whole.
+  {
+    'Rangu, 240 Kronars'     => [%(Rangu looks over the mortar and says, "That will cost 240 Kronars to repair.  Just give it to me again if you want, and I'll have it ready in 1 roisaen."), 240],
+    'Catrox, 4036 Kronars'   => [%(Catrox looks over the needles and says, "That will cost 4036 Kronars to repair.  Just give it to me again if you want, and I'll have it ready in 3 roisaen."), 4036],
+    'Catrox, 243909 Kronars' => [%(Catrox looks over the hauberk and says, "That will cost 243909 Kronars to repair.  Just give it to me again if you want, and I'll have it ready in 10 roisaen."), 243_909],
+    'a clerk, 190 Dokoras'   => [%(A clerk looks over the cauldron and says, "That will cost 190 Dokoras to repair.  Just give it to me again if you want, and I'll have it ready in 1 roisaen."), 190],
+    'a cost with a comma'    => ['cost 4,447 Kronars to repair.  Just give it to me again', 4447]
+  }.each do |who, (line, cost)|
+    it "still matches the quote in the \"to repair\" wording (#{who}), cost first" do
+      matched = line[/#{replies['quote']}/i]
+
+      expect(matched).to start_with('cost ')
+      expect(WorkOrders.allocate.send(:repair_cost_copper, matched)).to eq(cost)
+    end
+  end
+
+  it 'reads both refusals for coin, Verrys\' and the other repairers\', as need_coin' do
+    expect(bput_match?(replies['need_coin'], verrys_no_coin)).to be(true)
+    expect(bput_match?(replies['need_coin'], catrox_no_coin)).to be(true)
+  end
+
+  it 'reads no quote, ticket or no-wear answer as need_coin' do
+    [rangu_quote, catrox_quote, verrys_quote, rangu_ticket, no_scratch, not_damaged].each do |line|
+      expect(bput_match?(replies['need_coin'], line)).to be(false)
+    end
+  end
+
+  it 'takes neither refusal for coin as an answer to the first give, a decline or a ticket' do
+    [verrys_no_coin, catrox_no_coin].each do |line|
+      expect(replies['offered'].none? { |pattern| bput_match?(pattern, line) }).to be(true)
+      expect(replies['declined'].none? { |pattern| bput_match?(pattern, line) }).to be(true)
+      expect(bput_match?(replies['ticket'], line)).to be(false)
     end
   end
 

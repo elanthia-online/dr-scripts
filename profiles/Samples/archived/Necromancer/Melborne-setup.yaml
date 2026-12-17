@@ -415,53 +415,43 @@ gear:
 # ARMOR
 - :adjective: small
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: silverweave
   :name: cowl
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: black
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: black
   :name: leathers
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :name: sallet
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 #BRAWLING
 - :adjective: pugilist
   :name: armguard
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: hand
   :name: claws
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 #WEAPONS
 - :adjective: dragon
   :name: amulet
-  :is_leather: true
 - :adjective: steel
   :name: scythe
   :is_worn: true
@@ -493,15 +483,12 @@ gear:
 # - :adjective: nisha
 #   :name: shortbow
 #   :wield: true
-#   :is_leather: true
 # - :adjective:
 #   :name: stonebow
 #   :wield: true
-#   :is_leather: true
 # - :adjective:
 #   :name: sling
 #   :wield: true
-#   :is_leather: true
 
 scroll_stackers:
 - booklet

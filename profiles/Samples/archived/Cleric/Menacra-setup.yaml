@@ -8,61 +8,51 @@ hunting_info:
 gear:
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :adjective: rugged
   :name: cowl
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :adjective: chain
   :name: shirt
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :adjective: scale
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :adjective: laminated
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :adjective: bastard
   :name: sword
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: true
 - :adjective: throwing
   :name: hammer
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false

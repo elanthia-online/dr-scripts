@@ -26,6 +26,12 @@ class HuntingBuddy
   # BEFORE_ANY_QUOTE: text before which no `"` opens outside tags, so a match
   # isn't inside someone's quoted speech, whisper or thought.
   BEFORE_ANY_QUOTE = %q{(?:<[^>]*>|[^"<])*?}
+  # NOT_A_PRESENCE: follows "You hear" and fails on the game lines that say
+  # nothing about anyone being in the room -- a sanowret crystal's exhale, a
+  # creature padding in (same sentence, outside quotes), a brief ringing in the
+  # ears. Every other "You hear" line still counts, since an uncatalogued one
+  # may be the only sign of someone hidden.
+  NOT_A_PRESENCE = %q{(?! in your mind a quiet recollection of wisdom| a brief ringing in your ears|[^".]*?pads heavily into the area)}
 
   @registered_plugins = []
 
@@ -45,17 +51,38 @@ class HuntingBuddy
     end
 
     # Cleans up when the script exits, normally or killed (before_dying calls
-    # this): restores room descriptions, stops combat-trainer and the current
-    # hunt's during scripts, releases cyclics, deletes hunting-buddy's flags
-    # and fires the plugins' cleanup hook.
+    # this): restores room descriptions, stops the combat-trainer this run
+    # started and the current hunt's during scripts, releases cyclics,
+    # deletes hunting-buddy's flags and fires the plugins' cleanup hook.
+    # A blocking script it was waiting on (run_blocking_script) is its child:
+    # Lich starts stopping it, and waits up to a second for it, before this
+    # runs (not when Lich itself shuts down, which stops every script). It
+    # stops the go2 of a walk hunting-buddy, or a plugin hook it was running,
+    # was making (see #walking); a go2 that a blocking script or a plugin's
+    # own thread started is not stopped (DRCT.walk_to starts go2 unparented).
     #
-    # @param buddy [HuntingBuddy, nil] the instance; if hunting-buddy died
-    #   before it finished starting, nil or an earlier run's instance
+    # It stops combat-trainer only while one that a hunt of this run started
+    # may still be running (#hunt marks it started, and clears the mark when
+    # #stop_combat_trainer reports the script gone at the end of the hunt),
+    # so a combat-trainer started by hand or by another script outside a hunt
+    # keeps running. It clears the mark itself once it has acted on it, so the
+    # same instance reaching it again stops nothing started since.
+    #
+    # @param buddy [HuntingBuddy, nil] this run's instance ($HUNTING_BUDDY);
+    #   partly built if hunting-buddy died inside #initialize, nil if it died
+    #   before #initialize started
     # @return [void]
     def on_death(buddy)
       fput('flag description on') if buddy&.instance_variable_get(:@disable_room_descriptions)
-      stop_script('combat-trainer') if Script.running?('combat-trainer')
+      if buddy&.instance_variable_get(:@combat_trainer_started)
+        stop_script('combat-trainer') if Script.running?('combat-trainer')
+        buddy.instance_variable_set(:@combat_trainer_started, false)
+      end
       buddy&.stop_running_actions
+      if buddy&.instance_variable_get(:@walking)
+        stop_script('go2') if Script.running?('go2')
+        buddy.instance_variable_set(:@walking, false)
+      end
       DRCA.release_cyclics(get_settings.cyclic_no_release)
       Flags.flags.keys
            .select { |flag_name| flag_name.start_with?('hunting-buddy-') }
@@ -98,9 +125,94 @@ class HuntingBuddy
   attr_accessor :stopped_for_bleeding
   # @return [Symbol, nil] why the last hunt ended: :bleeding, :boxes_full,
   #   :no_moons, :high_skills, :low_skills, :manual_stop, :too_injured,
-  #   :duration, :burgle_time, :familiar_drag or :encumbrance; nil when a
-  #   plugin's hunt_tick returned :break
+  #   :duration, :burgle_time, :familiar_drag, :encumbrance, :next_hunt (a
+  #   next_hunt no plugin took ended or skipped the hunt) or
+  #   :combat_trainer_stopped (the combat-trainer script died mid-hunt or
+  #   never started, Lich refused to start it, or one already running at
+  #   hunt start could not be stopped; every remaining hunt ends too); nil
+  #   when a plugin's hunt_tick returned :break. A hunt ended by
+  #   #stop_hunting reports the cause it was called with (:manual_stop when
+  #   called with none), so it can be any Symbol a caller passes;
+  #   combat-trainer's safety stops pass :ct_vanish, :ct_stunned,
+  #   :ct_concentration or :bleeding. Both bleed stops end every remaining
+  #   hunt, and the same profile key (stop_hunting_if_bleeding) turns on
+  #   both. Both wind down the same way: a combat-trainer :bleeding stop
+  #   comes in through #stop_hunting, and when another hunt follows, #main's
+  #   stop path (#end_all_hunting_if_stopped) takes #stop_for_bleeding for
+  #   it, with its retreat and tendme stop, as for hunting-buddy's own bleed
+  #   check; when the bleed ended the last hunt,
+  #   #finish_bleed_stop_after_last_hunt says so and stops tendme before the
+  #   walk to the safe room (the hunt has already retreated). A later
+  #   stop_hunting does not change that cause; hunting-buddy's own stops
+  #   (too injured, combat-trainer stuck or refused) still name themselves.
   attr_accessor :hunt_stop_reason
+
+  # Seconds the end of a hunt waits for combat-trainer to exit after telling
+  # it to stop, before stopping its script. Above combat-trainer's own 120 s
+  # cap on its last kill plus its cleanup; measured stops (1,204 of them, in
+  # December 2026 logs) took 26 s at most, p99 15 s. Counted in hunting-buddy's
+  # own one-second pauses, so time spent paused (an operator or another script
+  # pausing every script) does not count.
+  COMBAT_TRAINER_STOP_TIMEOUT = 180
+
+  # Seconds the end of a hunt waits for the combat-trainer script to exit
+  # after stopping it (Lich runs its before_dying cleanup on another thread
+  # and keeps it listed as running until that ends), so the retreat does not
+  # send game commands alongside that cleanup. Counted the same way as
+  # COMBAT_TRAINER_STOP_TIMEOUT.
+  COMBAT_TRAINER_KILL_TIMEOUT = 10
+
+  # What hunting-buddy says when a stop ends the hunt or every remaining
+  # hunt, by the cause #hunt, the room search or a #stop_hunting caller left
+  # in @stop_hunting_cause. :manual_stop (a stop_hunting with no cause) reads
+  # as manual intervention; any other cause names itself
+  # (#stop_all_hunting_why). The ct_ causes and :bleeding are the ones
+  # combat-trainer's SafetyProcess passes.
+  STOP_ALL_HUNTING_WHY = {
+    too_injured: 'you are too injured to hunt',
+    combat_trainer_stopped: 'combat-trainer is not running',
+    combat_trainer_stuck: 'combat-trainer could not be stopped',
+    combat_trainer_refused: 'Lich refused to start combat-trainer',
+    ct_vanish: 'combat-trainer stopped to escape with Khri Vanish',
+    ct_stunned: 'combat-trainer stopped for a stun at low health',
+    ct_concentration: 'combat-trainer stopped for low concentration',
+    bleeding: 'you are bleeding'
+  }.freeze
+
+  # What hunting-buddy says when a next_hunt called while a hunt was being
+  # set up skips that hunt.
+  NEXT_HUNT_SKIP_MESSAGE = '***STATUS*** Skipping hunt because next_hunt was called'.freeze
+
+  # What the hunt loop says when it ends the hunt for a next_hunt no plugin
+  # took (it used to say "manual intervention", like a stop_hunting).
+  NEXT_HUNT_STOP_MESSAGE = '***STATUS*** Stopping because next_hunt was called'.freeze
+
+  # What hunting-buddy says when it drops a next_hunt called outside any hunt
+  # (during the previous hunt's wind-down or after scripts, or while the run
+  # was being built) at the top of the next hunt.
+  NEXT_HUNT_IGNORED_MESSAGE = '***STATUS*** Ignoring next_hunt called between hunts'.freeze
+
+  # What hunting-buddy says when it skips a hunt because the room search
+  # (or a find_room plugin) found no room to hunt in.
+  NO_HUNTING_ROOM_SKIP_MESSAGE = '***STATUS*** Skipping hunt because no hunting room was found'.freeze
+
+  # What hunting-buddy says when it skips a hunt whose :zone: is missing or
+  # an empty list, so there is nowhere to search (and no find_room plugin
+  # took the hunt).
+  NO_HUNTING_ZONE_SKIP_MESSAGE = '***STATUS*** Skipping hunt because it has no :zone: list'.freeze
+
+  # start_script calls #hunt makes for combat-trainer, one second apart,
+  # before it gives up on a start Lich keeps refusing (a stopped copy whose
+  # cleanup is still finishing; lich-5 normally clears it in milliseconds).
+  COMBAT_TRAINER_START_ATTEMPTS = 5
+
+  # Hunt-loop ticks in a row (one second apart) the combat-trainer script must
+  # be missing before the hunt calls it dead. Two, so a restart that kills
+  # combat-trainer and starts it again at once (a fleet manager's restart, which
+  # restarts it with the same args) never ends the hunt: the gap between the
+  # old copy leaving Lich's list and the new one joining it is a fraction of a
+  # second, too short to span two ticks.
+  COMBAT_TRAINER_MISSING_TICKS = 2
 
   # One hunting_info entry with its key aliases and defaults resolved. The
   # field names (and order) are what hunting-buddy prints in debug mode.
@@ -148,10 +260,11 @@ class HuntingBuddy
 
   # Fires a decision hook: calls each plugin that implements it, in
   # registration order, and returns the first non-nil result. A plugin that
-  # raises (a StandardError or ScriptError such as NotImplementedError) is
-  # skipped, logged only with $debug_mode_hunting.
+  # raises (a StandardError, a ScriptError such as NotImplementedError, or a
+  # SystemStackError from runaway recursion) is skipped, logged only with
+  # $debug_mode_hunting.
   #
-  # @param hook_name [Symbol] hook to call, e.g. :find_room or :hunt_tick
+  # @param hook_name [Symbol] hook to call, e.g. :find_room
   # @param args [Array] positional arguments for the hook
   # @param kwargs [Hash] keyword arguments for the hook
   # @return [Object, nil] the first non-nil plugin result, or nil if every
@@ -162,7 +275,7 @@ class HuntingBuddy
       begin
         result = plugin.send(hook_name, *args, **kwargs)
         return result unless result.nil?
-      rescue StandardError, ScriptError => e
+      rescue StandardError, ScriptError, SystemStackError => e
         echo "Plugin #{plugin.class.name} error in #{hook_name}: #{e.message}" if $debug_mode_hunting
       end
     end
@@ -170,21 +283,53 @@ class HuntingBuddy
   end
 
   # Fires a notification hook: calls every plugin that implements it and
-  # ignores the results. A plugin that raises (a StandardError or
-  # ScriptError) does not stop the others.
+  # ignores the results. A plugin that raises (a StandardError, ScriptError
+  # or SystemStackError) does not stop the others.
   #
   # @param hook_name [Symbol] hook to call, e.g. :before_hunt
   # @param args [Array] positional arguments for the hook
   # @param kwargs [Hash] keyword arguments for the hook
-  # @return [void]
+  # @return [nil]
   def notify_hook(hook_name, *args, **kwargs)
-    self.class.registered_plugins.each do |plugin|
+    invoke_every_plugin(hook_name, *args, **kwargs)
+    nil
+  end
+
+  # Fires a break hook: calls every plugin that implements it, as
+  # #notify_hook does, and reports whether any of them returned :break.
+  # One plugin's answer never hides another's: a plugin returning anything
+  # else (false, true, :continue) does not stop a later plugin from running
+  # or its :break from counting, and plugins after a :break still run that
+  # tick. Only the symbol :break counts; a plugin that raises counts as not
+  # asking to stop.
+  #
+  # @param hook_name [Symbol] hook to call, e.g. :hunt_tick
+  # @param args [Array] positional arguments for the hook
+  # @param kwargs [Hash] keyword arguments for the hook
+  # @return [Boolean] true when at least one plugin returned :break
+  # @example The hunt loop's per-tick check
+  #   break if walking { break_requested?(:hunt_tick, self, counter: counter) }
+  def break_requested?(hook_name, *args, **kwargs)
+    invoke_every_plugin(hook_name, *args, **kwargs).any? { |result| result.equal?(:break) }
+  end
+
+  # Calls hook_name on every registered plugin that implements it, in
+  # registration order. A plugin that raises (a StandardError, ScriptError
+  # or SystemStackError) is skipped, logged only with $debug_mode_hunting.
+  #
+  # @param hook_name [Symbol] hook to call
+  # @param args [Array] positional arguments for the hook
+  # @param kwargs [Hash] keyword arguments for the hook
+  # @return [Array<Object>] one entry per registered plugin, in registration
+  #   order: its result, or nil when it does not implement the hook or raised
+  def invoke_every_plugin(hook_name, *args, **kwargs)
+    self.class.registered_plugins.map do |plugin|
       next unless plugin.respond_to?(hook_name)
-      begin
-        plugin.send(hook_name, *args, **kwargs)
-      rescue StandardError, ScriptError => e
-        echo "Plugin #{plugin.class.name} error in #{hook_name}: #{e.message}" if $debug_mode_hunting
-      end
+
+      plugin.send(hook_name, *args, **kwargs)
+    rescue StandardError, ScriptError, SystemStackError => e
+      echo "Plugin #{plugin.class.name} error in #{hook_name}: #{e.message}" if $debug_mode_hunting
+      nil
     end
   end
 
@@ -194,8 +339,21 @@ class HuntingBuddy
   # setup file, or from the files named on the command line or in
   # hunting_file_list. Fires after_initialize.
   #
+  # It publishes itself in +$HUNTING_BUDDY+ before any of that, then loads
+  # the plugins (HuntingBuddy.load_plugins), so a #stop_hunting sent while
+  # it is being built (a fleet manager, coordinator, a messaging bus, a plugin's
+  # after_initialize) reaches this run, not nil or the previous run's
+  # instance, and is kept: #main then skips its rope check and restock and
+  # stops all hunting at the first hunt. If the script dies while it is
+  # being built, before_dying hands this partly built instance to
+  # HuntingBuddy.on_death.
+  #
   # @return [HuntingBuddy]
+  # @note Sets the +$HUNTING_BUDDY+ global (the script clears it again when it
+  #   ends) and loads every hunting-buddy-plugin-*.rb in scripts/custom.
   def initialize
+    $HUNTING_BUDDY = self
+    self.class.load_plugins
     arg_definitions = [[]]
     args = parse_args(arg_definitions, true)
 
@@ -271,14 +429,72 @@ class HuntingBuddy
   # boxes hunt you have enough boxes for (no scripts run); run the before
   # scripts; skip the hunt for moons, encumbrance or skills (running the
   # after scripts); cast prehunt buffs; find a room (always for the first
-  # hunt, later only when you aren't already in one of the hunt's zones);
+  # hunt, later only when you aren't already in one of the hunt's zones),
+  # skipping the hunt (running the after scripts) when none is found;
   # then run the during scripts around the hunt and the after scripts.
-  # Restocks first and ends in safe_room wearing the combat gear set.
+  # Checks the bundling rope and restocks first, unless stop_hunting was
+  # called while #initialize ran (the first hunt then stops all hunting at
+  # once), and ends in safe_room wearing the combat gear set. A bleed stop
+  # that ended the last hunt still stops tendme before that walk
+  # (#finish_bleed_stop_after_last_hunt).
+  #
+  # A stop_hunting that lands while a hunt is being set up is honoured at
+  # the next step. A stop during the bundling rope trip skips the
+  # restock. During the before scripts (the rest of them do not run), the
+  # prehunt buffs (a stop during the walk to the buffing room skips the
+  # buff), a room search that ends without a room (see
+  # #search_rooms_for_hunting? for where the search itself ends) or the walk
+  # to an escort zone's base (the escort is not taken), all hunting stops
+  # there, as for a stop between hunts: the hunt's after scripts run and no
+  # later hunt does.
+  # Once a room is found, the stop ends the hunt the way a stop during it
+  # would: #hunt still runs the plugins' before_hunt/after_hunt (a
+  # find_room plugin's room claim is released in after_hunt), the escort
+  # out and the after scripts run, but the during scripts are not started
+  # just to be stopped. A room is found by a find_room plugin, by entering
+  # an escort zone, or by the ordinary search when the room check took the
+  # room before it saw the stop: one that lands in the 1 s wait after a
+  # SEARCH that named a hiding buddy, or in lich-5's mana PERC of a room the
+  # check accepted, and the too-injured stop when lich-5 accepts that room.
+  #
+  # A next_hunt that lands while a hunt is being set up is honoured at the
+  # same steps, and the same way, except that it skips only that hunt:
+  # it is used up, main says "Skipping hunt because next_hunt was
+  # called" (NEXT_HUNT_SKIP_MESSAGE), a combat-trainer already running is
+  # stopped (as the hunt's start would have), the hunt's after scripts run
+  # and the next hunt is set up as usual; once a room is found #hunt calls
+  # the hunt off the same way and says so. A stop that comes in with it
+  # wins. A next_hunt from
+  # outside any hunt (one called during the previous hunt's wind-down or
+  # after scripts, or while the run was being built) is cleared at the top of
+  # each hunt, saying so (NEXT_HUNT_IGNORED_MESSAGE): it does not skip or end
+  # the hunt that follows.
+  #
+  # A hunt whose room search gives up (or whose find_room plugin finds no
+  # room, even for a hunt with no :zone: list), or that has no :zone: to
+  # search and no plugin took it, is skipped with a message saying which
+  # (NO_HUNTING_ROOM_SKIP_MESSAGE, NO_HUNTING_ZONE_SKIP_MESSAGE); like a
+  # hunt skipped for moons, encumbrance or skills, its during scripts are
+  # stopped and its after scripts run (#skip_hunt), wherever the search left
+  # you, and the next hunt is set up as usual. A hunt whose :zone: list
+  # names no zone with rooms and no escort zone (a yaml mistake) still ends
+  # the script, as before, but only after its during scripts are stopped
+  # and its after scripts have run; a stop or next_hunt pending then does
+  # not change that.
+  #
+  # A hunt's after scripts run in the hunting room, except after a safety
+  # Vanish that left you unseen: then hunting-buddy walks to the safe room
+  # first (#leave_unseen_before_after_scripts).
   #
   # @return [void]
   def main
-    check_bundling_rope
-    DRC.wait_for_script_to_complete('restock') unless @settings.sell_loot_skip_bank
+    # A stop that came while this run was being built: no rope check or
+    # bank and shop trip before the first hunt says it is stopping.
+    # A stop during the rope trip skips the restock too.
+    unless @stop_hunting
+      check_bundling_rope
+      run_blocking_script('restock') unless @settings.sell_loot_skip_bank || @stop_hunting
+    end
 
     @hunting_info.each_with_index do |info, index|
       plan = HuntPlan.from_info(info, @settings)
@@ -289,10 +505,18 @@ class HuntingBuddy
         plan.each_pair { |name, value| echo("  #{name}: #{value}") }
       end
 
-      if @stop_hunting
-        skip_hunt("***STATUS*** Stopping all hunting because manual intervention", plan.during_actions, plan.after_actions)
-        break
+      # A next_hunt from outside a hunt (called during the previous hunt's
+      # wind-down or after scripts, or while this run was being built) has
+      # no hunt left to end: it must not skip or end this one. Say
+      # so, so a dropped request can be told from one that never arrived.
+      # Cleared before the message, so one that comes in while it prints
+      # is kept for this hunt's setup to honour.
+      if @next_hunt
+        @next_hunt = false
+        DRC.message(NEXT_HUNT_IGNORED_MESSAGE)
       end
+
+      break if end_all_hunting_if_stopped(plan)
 
       if @stopped_for_bleeding
         stop_for_bleeding(plan.during_actions, plan.after_actions)
@@ -307,7 +531,9 @@ class HuntingBuddy
       end
 
       # Execute scripts to run before the hunt
-      execute_actions(plan.before_actions)
+      execute_actions(plan.before_actions, until_stopped: true)
+      break if end_all_hunting_if_stopped(plan)
+      next if skip_hunt_if_next_hunt(plan)
 
       if plan.stop_on_no_moons && !DRCMM.moons_visible?
         skip_hunt("***STATUS*** Skipping hunt because no moons", plan.during_actions, plan.after_actions)
@@ -331,48 +557,191 @@ class HuntingBuddy
       end
 
       check_prehunt_buffs
+      break if end_all_hunting_if_stopped(plan)
+      next if skip_hunt_if_next_hunt(plan)
 
       # We need to find a hunting room when we start our first hunt
       # or on subsequent hunts if where we currently are isn't where
       # that next hunt wants to be. These checks help reduce moving
       # around if it's fine for us to start the next hunt in the same spot.
-      if index == 0 || !in_hunting_zone?(plan.hunting_zones)
-        next unless find_hunting_room?(plan.hunting_zones, plan.waiting_room, plan.prefer_buddies, plan.avoid_buddies)
-      end
+      needs_room = index == 0 || !in_hunting_zone?(plan.hunting_zones)
+      room_found = !needs_room || find_hunting_room?(plan.hunting_zones, plan.waiting_room, plan.prefer_buddies, plan.avoid_buddies)
 
       if @stopped_for_bleeding
         stop_for_bleeding(plan.during_actions, plan.after_actions)
         break
       end
 
-      # Execute background scripts to run during the hunt
-      execute_nonblocking_actions(plan.during_actions)
+      unless room_found
+        # A :zone: list naming no zone with rooms (a yaml mistake, which
+        # find_hunting_room? has already reported) exits the script, once
+        # the during scripts are stopped and the after scripts have run.
+        # A search called off by a stop ends all hunting; one called off by
+        # a next_hunt skips this hunt; one that gave up, or a hunt with no
+        # :zone: to search, says which and skips this hunt. Every skip stops
+        # the during scripts and runs the after scripts, as the before
+        # scripts have run.
+        if @no_known_zone
+          stop_actions(plan.during_actions)
+          execute_actions(plan.after_actions)
+          exit
+        end
+        break if end_all_hunting_if_stopped(plan)
+        next if skip_hunt_if_next_hunt(plan)
+
+        skip_hunt(@no_zone_to_search ? NO_HUNTING_ZONE_SKIP_MESSAGE : NO_HUNTING_ROOM_SKIP_MESSAGE,
+                  plan.during_actions, plan.after_actions)
+        next
+      end
+
+      # A stop or next_hunt since the room was found (or the search found you
+      # too injured): #hunt returns at once, after its plugin hooks (it says
+      # why for a next_hunt).
+      # @stop_hunting is read once: a stop landing between two reads would
+      # leave the during scripts unstarted yet still stopped after the hunt.
+      stopped = @stop_hunting
+      stopped_before_hunt = stopped || @next_hunt ? true : false
+      if stopped
+        DRC.message("***STATUS*** Stopping because #{stop_all_hunting_why}")
+      elsif !stopped_before_hunt
+        # Execute background scripts to run during the hunt
+        execute_nonblocking_actions(plan.during_actions)
+      end
 
       hunt(plan)
 
       # Stop background scripts that ran during the hunt
-      stop_actions(plan.during_actions)
+      stop_actions(plan.during_actions) unless stopped_before_hunt
 
       DRCI.stow_hand('left') unless !DRC.right_hand || !DRC.left_hand
       while DRC.bput('stow feet', /You pick up/, /Stow what/) =~ /You pick up/
       end
 
       if @exit
-        DRC.wait_for_script_to_complete('bescort', @exit)
+        run_blocking_script('bescort', @exit)
         # Out of the escort zone now; a next hunt that stays put mustn't exit again.
         @exit = nil
       end
       DRCA.release_cyclics(@settings.cyclic_no_release)
 
-      # Execute scripts to run after the hunt
+      # Execute scripts to run after the hunt (from the safe room after a safety Vanish)
+      leave_unseen_before_after_scripts
       execute_actions(plan.after_actions)
     end
 
+    finish_bleed_stop_after_last_hunt
     DRC.message("***STATUS*** Returning to safe room: #{@settings.safe_room}")
-    DRCT.walk_to(@settings.safe_room)
+    walking { DRCT.walk_to(@settings.safe_room) }
     worngear = @settings.combat_trainer_gear_set || "standard"
     EquipmentManager.new(@settings).wear_equipment_set?(worngear)
   end
+
+  # Ends all hunting, at whichever step of #main it is called, if
+  # stop_hunting has been called: says why ("Stopping all hunting because
+  # ..."), stops the hunt's during scripts and runs its after scripts
+  # (#skip_hunt). A bleed stop (cause :bleeding, combat-trainer's bleed
+  # stop, or stopped_for_bleeding set by hunting-buddy's own bleed check or
+  # the room search) winds down by #stop_for_bleeding instead, so it
+  # retreats and stops tendme too; a bleed stop that ended the last
+  # hunt never reaches here, and #finish_bleed_stop_after_last_hunt winds it
+  # down instead. #main breaks out of its hunt loop when it returns true.
+  #
+  # @param plan [HuntPlan] the hunt being set up
+  # @return [Boolean] true when it ended all hunting; false (and nothing
+  #   done) when no stop is pending
+  def end_all_hunting_if_stopped(plan)
+    return false unless @stop_hunting
+
+    if @stopped_for_bleeding || @stop_hunting_cause == :bleeding
+      stop_for_bleeding(plan.during_actions, plan.after_actions)
+    else
+      skip_hunt("***STATUS*** Stopping all hunting because #{stop_all_hunting_why}", plan.during_actions, plan.after_actions)
+    end
+    true
+  end
+
+  # Why hunting stopped, for the status lines: the STOP_ALL_HUNTING_WHY
+  # text for @stop_hunting_cause; "manual intervention" for :manual_stop
+  # (or no cause); for any other cause a #stop_hunting caller passed,
+  # "stop_hunting was called with :<cause>", so the line still names it.
+  #
+  # @return [String]
+  def stop_all_hunting_why
+    cause = stop_hunting_reason
+    return 'manual intervention' if cause == :manual_stop
+
+    STOP_ALL_HUNTING_WHY.fetch(cause) { "stop_hunting was called with #{cause.inspect}" }
+  end
+
+  # The hunt_stop_reason for a hunt a stop ended: @stop_hunting_cause, else
+  # :manual_stop.
+  #
+  # @return [Symbol]
+  def stop_hunting_reason
+    @stop_hunting_cause || :manual_stop
+  end
+  private :stop_hunting_reason
+
+  # Skips the hunt being set up, at whichever step of #main it is called, if
+  # next_hunt has been called since the hunt came up: uses the
+  # next_hunt up, says so (NEXT_HUNT_SKIP_MESSAGE), stops a combat-trainer
+  # already running (#stop_combat_trainer_for_skipped_hunt), stops the
+  # hunt's during scripts and runs its after scripts (#skip_hunt). #main
+  # moves on to the next hunt when it returns true. Call it after
+  # #end_all_hunting_if_stopped, so a stop that came in too ends all hunting.
+  #
+  # @param plan [HuntPlan] the hunt being set up
+  # @return [Boolean] true when it skipped the hunt; false (and nothing done)
+  #   when no next_hunt is pending
+  def skip_hunt_if_next_hunt(plan)
+    return false unless @next_hunt
+
+    @next_hunt = false
+    skip_hunt(NEXT_HUNT_SKIP_MESSAGE, plan.during_actions, plan.after_actions, stop_running_combat_trainer: true)
+    true
+  end
+
+  # Stops a combat-trainer already running (started by hand or by another
+  # script) when a next_hunt skips the hunt before its combat-trainer start
+  # as that start would have (#stop_combat_trainer_already_running):
+  # no hunt of this run will stop it otherwise, and the after
+  # scripts (and, after the last hunt, main's walk to the safe room) would
+  # run beside it. If it outlives its kill, it ends every remaining hunt
+  # (stop_hunting, cause :combat_trainer_stuck), as a hunt's start does.
+  # A stop_hunting, or a hunt skipped for any other reason, does not stop
+  # one (see #hunt), even though those skips run the after scripts beside
+  # it too: a next_hunt asks to end the hunt under way, combat-trainer
+  # included, while the other skips (moons, encumbrance, skills, no room
+  # found) are hunting-buddy's own checks, and they leave alone a
+  # combat-trainer this run did not start. Stopping it for those skips as
+  # well would be a separate change.
+  #
+  # @return [Boolean] true once no combat-trainer is running, false when
+  #   the running copy outlived its kill
+  # @note Pauses up to COMBAT_TRAINER_STOP_TIMEOUT plus
+  #   COMBAT_TRAINER_KILL_TIMEOUT seconds when combat-trainer is running.
+  def stop_combat_trainer_for_skipped_hunt
+    return true unless Script.running?('combat-trainer')
+
+    DRC.message('***STATUS*** combat-trainer is already running; stopping it as this hunt is skipped')
+    return true if stop_combat_trainer(giving_up: 'ending all hunting')
+
+    @stop_hunting_cause = :combat_trainer_stuck
+    @stop_hunting = true
+    false
+  end
+
+  # Whether the hunt being set up has been called off: stop_hunting (every
+  # remaining hunt ends) or next_hunt (this hunt is skipped). Each step
+  # of a hunt's setup (before scripts, prehunt buffs, room search, escort, the
+  # start of #hunt) checks it before going on.
+  #
+  # @return [Boolean]
+  def hunt_called_off?
+    @stop_hunting || @next_hunt ? true : false
+  end
+  private :end_all_hunting_if_stopped, :stop_all_hunting_why, :skip_hunt_if_next_hunt,
+          :stop_combat_trainer_for_skipped_hunt, :hunt_called_off?
 
   # Ends a hunt that won't go ahead (or all hunting): says why, stops the
   # hunt's during scripts and runs its after scripts.
@@ -380,26 +749,60 @@ class HuntingBuddy
   # @param message [String] status message to show
   # @param during_actions [Array<String>, nil] the hunt's during scripts
   # @param after_actions [Array<String>, nil] the hunt's after scripts
+  # @param stop_running_combat_trainer [Boolean] when true, also stops a
+  #   combat-trainer already running before the after scripts
+  #   (#stop_combat_trainer_for_skipped_hunt; a next_hunt skip)
   # @return [void]
-  def skip_hunt(message, during_actions, after_actions)
+  def skip_hunt(message, during_actions, after_actions, stop_running_combat_trainer: false)
     DRC.message(message)
+    stop_combat_trainer_for_skipped_hunt if stop_running_combat_trainer
     stop_actions(during_actions)
     execute_actions(after_actions)
   end
 
   # Stops all hunting because you are bleeding: retreats, stops tendme and
-  # the hunt's during scripts, and runs its after scripts.
+  # the hunt's during scripts, and runs its after scripts. Marks the bleed
+  # stop wound down, so #finish_bleed_stop_after_last_hunt does not repeat
+  # it. While a safety Vanish has left you unseen (#hidden_after_vanish?) it
+  # does not retreat and says so, as the after-hunt retreat in #hunt does, and
+  # walks to the safe room before the after scripts
+  # (#leave_unseen_before_after_scripts).
   #
   # @param during_actions [Array<String>, nil] the hunt's during scripts
   # @param after_actions [Array<String>, nil] the hunt's after scripts
   # @return [void]
   def stop_for_bleeding(during_actions, after_actions)
+    @bleed_stop_wound_down = true
     DRC.message("***STATUS*** Stopping all hunting because bleeding")
-    DRC.retreat
+    if hidden_after_vanish?
+      DRC.message('Not retreating: still unseen after a Vanish.')
+    else
+      DRC.retreat
+    end
     stop_script('tendme') if Script.running?('tendme')
     stop_actions(during_actions)
+    leave_unseen_before_after_scripts
     execute_actions(after_actions)
   end
+
+  # Winds down a bleed stop that ended the last hunt: #main checks
+  # for a bleed stop only at the top of the next hunt, so when no hunt
+  # follows, its hunt loop just ends. Says so and stops tendme, as
+  # #stop_for_bleeding does; the hunt itself has already retreated, stopped
+  # its during scripts and run its after scripts. Does nothing when no
+  # bleed stop (stopped_for_bleeding, or a stop with cause :bleeding) is
+  # pending, or when #stop_for_bleeding already ran for it.
+  #
+  # @return [void]
+  def finish_bleed_stop_after_last_hunt
+    return if @bleed_stop_wound_down
+    return unless @stopped_for_bleeding || (@stop_hunting && @stop_hunting_cause == :bleeding)
+
+    @bleed_stop_wound_down = true
+    DRC.message("***STATUS*** Stopping all hunting because bleeding")
+    stop_script('tendme') if Script.running?('tendme')
+  end
+  private :finish_bleed_stop_after_last_hunt
 
   # Splits an action into the script name and its arguments.
   #
@@ -412,17 +815,100 @@ class HuntingBuddy
     [script_args.shift, script_args]
   end
 
-  # Runs each action as a script and waits for it to finish.
+  # Runs each action as a script and waits for it to finish (see
+  # run_blocking_script: hunting-buddy dying stops it).
   #
   # @param actions [Array<String>, nil] actions such as "sell-loot" or
   #   "buff prehunt"
+  # @param until_stopped [Boolean] when true, starts no further action once
+  #   stop_hunting or next_hunt has been called (the hunt's before scripts);
+  #   after scripts always all run
   # @return [void]
-  def execute_actions(actions)
+  # @example
+  #   execute_actions(['sell-loot', 'buff prehunt'])
+  #   execute_actions(plan.before_actions, until_stopped: true)
+  def execute_actions(actions, until_stopped: false)
     (actions.nil? ? [] : actions).each do |action|
+      break if until_stopped && hunt_called_off?
+
       DRC.message("***STATUS*** EXECUTE #{action}")
       script_name, script_args = parse_action(action)
-      DRC.wait_for_script_to_complete(script_name, script_args)
+      run_blocking_script(script_name, script_args)
     end
+  end
+
+  # Runs a script and waits for it to end, the way
+  # DRC.wait_for_script_to_complete does (two seconds, then half a second at
+  # a time), but starts it as hunting-buddy's child (Script.start_child), so
+  # Lich stops it when hunting-buddy dies: a restock, before or after script,
+  # prehunt buff or bescort does not carry on without hunting-buddy (a
+  # surviving bescort could walk into the hunting zone with no
+  # combat-trainer). DRC.wait_for_script_to_complete starts the script with
+  # start_script, which leaves it unparented, and hands its handle back only
+  # after it ended. Lich sends the child a kill and waits up to a second for
+  # it before on_death runs. A go2 the child started itself survives it (see
+  # #walking).
+  #
+  # It waits on the script itself rather than on Script.running, which
+  # leaves out hidden scripts: a child of a hidden hunting-buddy is hidden too.
+  # It does not use Script.run_child, which starts and joins a child the same
+  # way, so the timing stays that of DRC.wait_for_script_to_complete (the
+  # two-second settle, then half-second checks through pause) and a script
+  # Lich does not start returns nil, as before, rather than raising
+  # Script::StartError.
+  #
+  # @param script_name [String] the script, e.g. "sell-loot"
+  # @param script_args [Array<#to_s>] its arguments; one with whitespace is
+  #   passed in double quotes so it stays one argument
+  # @return [Script, nil] the script, ended, or nil when Lich did not start
+  #   it (Lich says why; a script it cannot find is also reported by
+  #   DRC.verify_script)
+  # @example
+  #   run_blocking_script('buff', ['prehunt']) # starts ;buff prehunt, waits
+  def run_blocking_script(script_name, script_args = [])
+    DRC.verify_script(script_name)
+    quoted_args = script_args.map { |arg| arg.to_s.match?(/\s/) ? "\"#{arg}\"" : arg.to_s }
+    script = Script.start_child(script_name, quoted_args.join(' '))
+    return nil unless script
+
+    pause 2
+    pause 0.5 while script.running?
+    script
+  end
+
+  # Runs a walk (DRCT.walk_to, or a DRCT helper that walks with it) and
+  # marks hunting-buddy as walking while it runs, so on_death stops its go2:
+  # DRCT.walk_to starts go2 with start_script, which leaves it unparented, so
+  # Lich does not stop it with hunting-buddy, and a go2 left running could
+  # walk into the hunting zone with no combat-trainer. The plugin hooks that
+  # can walk (find_room, before_hunt, hunt_tick: a relocating plugin walks
+  # between hunting rooms in them, on hunting-buddy's own thread) run inside
+  # it too.
+  #
+  # The mark is cleared only when the walk returns, not in an ensure: Lich
+  # kills hunting-buddy's thread, whose ensure blocks may run before or while
+  # before_dying runs on_death, so an ensure could clear the mark too early.
+  # A walk that raises leaves it set, and hunting-buddy then dies with its
+  # go2 possibly still running, which on_death stops. A walk inside another
+  # (a plugin hook calling one of hunting-buddy's walks) puts the outer mark
+  # back when it returns.
+  #
+  # Not covered (no handle to go2, and its starter is not hunting-buddy): a
+  # go2 started by a blocking script (bescort, restock, sell-loot) or by a
+  # plugin's own thread. Lich stops the blocking script, but not the go2 it
+  # started. The fix for those is DRCT.walk_to starting go2 with
+  # Script.start_child, in lich-5.
+  #
+  # @yield the walk
+  # @return [Object] what the block returns
+  # @example
+  #   walking { DRCT.walk_to(@settings.safe_room) }
+  def walking
+    outer = @walking
+    @walking = true
+    result = yield
+    @walking = outer
+    result
   end
 
   # Starts each action as a background script and remembers it so
@@ -474,24 +960,28 @@ class HuntingBuddy
     return if DRCI.wearing?('bundle')
     return if DRCI.exists?('bundling rope')
 
-    DRCT.ask_for_item?(
-      @town_data['tannery']['id'],
-      @town_data['tannery']['name'],
-      'bundling rope'
-    )
+    walking do
+      DRCT.ask_for_item?(
+        @town_data['tannery']['id'],
+        @town_data['tannery']['name'],
+        'bundling rope'
+      )
+    end
     DRCI.stow_item?('bundling rope')
   end
 
   # Walks to prehunt_buffing_room and runs ;buff with the prehunt_buff_waggle
-  # set, if that waggle set exists.
+  # set, if that waggle set exists. A stop_hunting or next_hunt
+  # that lands during the walk skips the buff.
   #
   # @return [void]
   def check_prehunt_buffs
     return unless @settings.waggle_sets[@prehunt_buff_waggle]
 
-    DRCT.walk_to(@prehunt_buffing_room)
+    walking { DRCT.walk_to(@prehunt_buffing_room) }
+    return if hunt_called_off?
 
-    DRC.wait_for_script_to_complete('buff', [@prehunt_buff_waggle])
+    run_blocking_script('buff', [@prehunt_buff_waggle])
   end
 
   # ------------------------------------------------------------
@@ -542,9 +1032,11 @@ class HuntingBuddy
   # Finds a room to hunt in and moves you there. A find_room plugin can take
   # this over. Otherwise a leading escort zone is entered; else the rooms of
   # every ordinary zone are searched together, in list order, with the first
-  # escort zone as the fallback. Exits the script if no ordinary zone has any
-  # rooms and there is no escort zone to fall back on; an empty list skips
-  # the hunt.
+  # escort zone as the fallback. If no ordinary zone has any rooms and there
+  # is no escort zone to fall back on, it says so and sets @no_known_zone, so
+  # main winds the hunt down and exits the script; an empty list skips the
+  # hunt. Sets @no_zone_to_search to whether it gave up only because the
+  # list was empty (no plugin took the hunt), so main can say why it skipped.
   #
   # @param zones_to_search [Array<String>] the hunt's :zone: list
   # @param waiting_room [Integer] room to wait in between search attempts
@@ -552,8 +1044,9 @@ class HuntingBuddy
   # @param avoid_buddies [Boolean] treat a room with a hunting buddy in it
   #   (seen, found hiding or heard) as occupied, unless they're in your group
   # @return [Boolean, Object] true when a room was found (or an escort zone
-  #   entered), false when the search gave up; a find_room plugin's result
-  #   is returned as-is
+  #   entered), false when the search gave up or a stop_hunting or next_hunt
+  #   called it off (an escort zone is then not entered); a find_room
+  #   plugin's result is returned as-is
   def find_hunting_room?(zones_to_search, waiting_room, prefer_buddies = false, avoid_buddies = false)
     # Game-cased names (the game capitalises them; DRRoom.pcs and
     # DRRoom.group_members use that form), without blank entries -- an empty
@@ -563,41 +1056,45 @@ class HuntingBuddy
 
     # Forget the previous hunt's escort zone, whoever finds this hunt's room.
     @exit = nil
+    @no_zone_to_search = false
+    @no_known_zone = false
 
-    # Let plugins handle room finding first
-    plugin_result = fire_hook(:find_room, self, zones_to_search, waiting_room)
+    # Let plugins handle room finding first; the hook can walk (#walking).
+    plugin_result = walking { fire_hook(:find_room, self, zones_to_search, waiting_room) }
     return plugin_result unless plugin_result.nil?
 
-    return false if zones_to_search.empty?
+    if zones_to_search.empty?
+      @no_zone_to_search = true
+      return false
+    end
 
-    # Entering an escort zone always succeeds, so a leading escort zone is
-    # simply entered. Otherwise the rooms of every ordinary zone are searched
+    # Entering an escort zone succeeds unless a stop comes during the walk to
+    # it, so a leading escort zone is simply entered. Otherwise the rooms of every ordinary zone are searched
     # together, in :zone: list order, and the first escort zone in the list
     # is the fallback if that search gives up (after hunting_room_max_searches
     # rounds, each followed by a 20-40 second wait).
     leading_escort = escort_zone_info(zones_to_search.first)
-    if leading_escort
-      enter_escort_zone(leading_escort)
-      return true
-    end
+    return enter_escort_zone(leading_escort) if leading_escort
 
     rooms_to_search = zones_to_search.reject { |zone| escort_zone_info(zone) }.flat_map { |zone| hunting_zone_rooms(zone) }
     fallback_escort = zones_to_search.lazy.filter_map { |zone| escort_zone_info(zone) }.first
 
-    # Make sure our aggregated room list isn't empty. If it is, warn and don't go hunting.
+    # Make sure our aggregated room list isn't empty. If it is, warn and
+    # don't go hunting: main winds the hunt down and exits the script.
     if rooms_to_search.empty? && !fallback_escort
       DRC.message("Unable to look up any hunting rooms for your yaml-specified hunting :zone: list.")
       DRC.message("Check your yaml syntax and ensure your :zone:'s name matches base-hunting.yaml or your custom zone name.")
-      exit
+      @no_known_zone = true
+      return false
     end
 
     return true if !rooms_to_search.empty? && search_rooms_for_hunting?(rooms_to_search, waiting_room, prefer_buddies, avoid_buddies)
     return false unless fallback_escort
-    # Hunting was called off during the search (stop request, or too injured).
-    return false if @stop_hunting
+    # Hunting was called off during the search (stop request, too injured,
+    # or next_hunt).
+    return false if hunt_called_off?
 
     enter_escort_zone(fallback_escort)
-    true
   end
 
   # The base-hunting.yaml escort zone with this name, unless your
@@ -612,14 +1109,20 @@ class HuntingBuddy
   end
 
   # Walks to an escort zone's entrance and takes the escort in; main takes
-  # the escort out again after the hunt.
+  # the escort out again after the hunt. A stop_hunting or
+  # next_hunt that lands during the walk leaves the escort untaken.
   #
   # @param escort_info [Hash] an escort_zones entry (base, area, enter)
-  # @return [void]
+  # @return [Boolean] true when the escort was taken in; false (no escort,
+  #   @exit left unset) when a stop or next_hunt came during the walk to its
+  #   base
   def enter_escort_zone(escort_info)
-    DRCT.walk_to(escort_info['base'])
-    DRC.wait_for_script_to_complete('bescort', [escort_info['area'], escort_info['enter']])
+    walking { DRCT.walk_to(escort_info['base']) }
+    return false if hunt_called_off?
+
+    run_blocking_script('bescort', [escort_info['area'], escort_info['enter']])
     @exit = [escort_info['area'], 'exit']
+    true
   end
 
   # Room ids for one hunting zone (see zone_rooms), saying when a custom zone
@@ -638,101 +1141,151 @@ class HuntingBuddy
   # Walks the given rooms looking for one to hunt in, using the
   # hunting_buddies/hunting_nemesis rules and the empty-room check.
   #
+  # A stop_hunting that lands during the search (a fleet manager, the coordinator,
+  # combat-trainer) ends it at the next room where lich-5 asks the room
+  # check, before that room's SEARCH and say, with no more rounds or waits
+  # between them; so does a next_hunt, and each "stop" below
+  # means either. One that lands while the room check runs ends it there
+  # too, once the SEARCH returns (no say, no listen) or at the next half
+  # second of the 10 s listen for buddies, so the room is not taken.
+  # The room check throws out of DRCT.find_empty_room for that: answering
+  # "this room will do" would not end it, since lich-5
+  # still checks the room's mana (a PERC) and, with
+  # hunting_room_strict_mana, goes on searching when the room is short. A
+  # stop that lands while it walks, or while it waits between rounds, takes
+  # effect at the next room it reaches; a room the walk could not reach is
+  # skipped without the check. With prefer_buddies, lich-5's first (buddy)
+  # pass asks the check only in rooms holding a hunting buddy, so a stop
+  # during that pass takes effect at the next such room or, failing one,
+  # once the pass has walked every room, at the first room of the
+  # empty-room pass. Ending the buddy pass sooner needs a change in lich-5.
+  #
+  # The room check's Flags (hunting-buddy-room-check and one
+  # hunting-buddy-room-check-<buddy> per buddy) are deleted when the search
+  # ends, however it ends (room found, stopped, or an exception).
+  #
   # @param rooms_to_search [Array<Integer>] candidate rooms, in priority order
   # @param waiting_room [Integer] room to wait in between search attempts
   # @param prefer_buddies [Boolean] look first for a room a hunting buddy is in
   # @param avoid_buddies [Boolean] treat a room with a hunting buddy in it
   #   (seen, found hiding or heard) as occupied, unless they're in your group
-  # @return [Boolean] whether a room was found
+  # @return [Boolean] whether a room was found; false when a stop_hunting or
+  #   next_hunt ended the search. When the search finds you too injured to
+  #   search, true if lich-5 accepts that room; false if its mana check
+  #   rejects it (hunting_room_min_mana set, not a Moon Mage or Trader),
+  #   since the stop then ends the search at the next room
   def search_rooms_for_hunting?(rooms_to_search, waiting_room, prefer_buddies, avoid_buddies)
     echo "Aggregated hunting room list: #{rooms_to_search}" if $debug_mode_hunting
 
-    DRCT.find_empty_room(rooms_to_search, waiting_room,
-                         lambda do |_search_attempt|
-                           # Skip room if has more people than your max limit
-                           return false if DRRoom.pcs.size > @hunting_buddies_max
-                           # Skip if one of your nemesis is in the room
-                           return false if (DRRoom.pcs & UserVars.hunting_nemesis).any?
+    # find_empty_room walks the rooms with DRCT.walk_to: mark the walk as
+    # #walking does (set and cleared by hand only because the call is long).
+    @walking = true
+    found = catch do |search_stopped|
+      DRCT.find_empty_room(rooms_to_search, waiting_room,
+                           lambda do |_search_attempt|
+                             throw search_stopped, false if hunt_called_off?
 
-                           unless avoid_buddies
-                             # Continue if one of your friends is in the room
-                             return true if (DRRoom.pcs & UserVars.friends).any?
-                           end
-                           # Skip if anyone not in your group is in the room
-                           return false if (DRRoom.pcs - DRRoom.group_members).any?
+                             # Skip room if has more people than your max limit
+                             return false if DRRoom.pcs.size > @hunting_buddies_max
+                             # Skip if one of your nemesis is in the room
+                             return false if (DRRoom.pcs & UserVars.hunting_nemesis).any?
 
-                           # No visible friends in the room and no visible people
-                           # A buddy's (capitalised) name as a whole word ("Will" shouldn't match
-                           # "will not"), on a room line (ROOM_LINE), and not inside someone
-                           # else's quoted words (BEFORE_ANY_QUOTE).
-                           UserVars.friends.each do |friend|
-                             Flags.add("hunting-buddy-room-check-#{friend}",
-                                       /\A#{ROOM_LINE}#{BEFORE_ANY_QUOTE}\b#{Regexp.escape(friend)}\b/)
-                           end
-                           # Each of these only counts on a room line (ROOM_LINE) and outside
-                           # anyone's quoted words (BEFORE_ANY_QUOTE), so talk from elsewhere
-                           # doesn't mark the room occupied.
-                           Flags.add('hunting-buddy-room-check',
-                                     # someone else speaks. Others "say/ask/exclaim" in the
-                                     # third person ("Bob politely says, ..."), our own echo of
-                                     # the empty_hunting_room_messages line in the first ("You
-                                     # say, ..."), so the verb form alone tells them apart --
-                                     # whatever precedes the speaker (tags, a prompt, spaces).
-                                     # Up to 60 characters or tags may sit between the verb and
-                                     # the `, "` (an adverb's </preset>, "to Bob", "you").
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}\b(?:says|asks|exclaims)\b(?:[^,"]|<[^>]*>){0,60}?, "/,
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}You hear/,
-                                     # someone attacks from the shadows
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}Someone snipes a/,
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}leaps from hiding and ambushes/,
-                                     # someone is already hunting here
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}[A-Z][a-z]+ begins to advance/,
-                                     /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}[A-Z][a-z]+ (jabs|slices|draws|chops|sweeps|lunges|thrusts|claws|gouges|elbows|kicks|punches|knees|shoves|lobs|throws|hurls|fires|shoots|feints) (a|an|some|his|her|their)/)
-                           case DRC.bput('search', 'roundtime', "You're not in any condition to be searching around")
-                           when /roundtime/i
-                             # The SEARCH result lines, read back from the (tag-stripped) game
-                             # text; only the game's own lines, not quoted player text.
-                             data = reget(40).reverse.take_while { |x| x !~ /^[^"]*?You search around/ }
-                             if data.grep(/^[^"]*?(?:vague silhouette|You notice \w+, who is|see signs that)/).any?
-                               pause
-                               waitrt?
-                               # Someone is hidden here. Take the room only if a buddy has been named
-                               # (found by the SEARCH, or speaking up) -- with avoid_buddies, only if
-                               # every buddy named is in your group.
-                               named = UserVars.friends.select { |friend| Flags["hunting-buddy-room-check-#{friend}"] }
-                               return false if named.empty?
-
-                               return !avoid_buddies || (named - DRRoom.group_members).empty?
+                             unless avoid_buddies
+                               # Continue if one of your friends is in the room
+                               return true if (DRRoom.pcs & UserVars.friends).any?
                              end
-                             fput("say #{@settings.empty_hunting_room_messages.sample}") unless @settings.empty_hunting_room_messages.empty?
-                             room_is_empty = true
-                             20.times do |_|
-                               pause 0.5
-                               # A buddy was heard: the room is theirs to share by default; with
-                               # avoid_buddies only buddies in your group are welcome.
-                               heard = UserVars.friends.select { |friend| Flags["hunting-buddy-room-check-#{friend}"] }
-                               return !avoid_buddies || (heard - DRRoom.group_members).empty? unless heard.empty?
-                               return false if Flags['hunting-buddy-room-check']
+                             # Skip if anyone not in your group is in the room
+                             return false if (DRRoom.pcs - DRRoom.group_members).any?
 
-                               welcome = avoid_buddies ? DRRoom.group_members : DRRoom.group_members + UserVars.friends
-                               room_is_empty = (DRRoom.pcs - welcome).empty?
+                             # No visible friends in the room and no visible people
+                             # A buddy's (capitalised) name as a whole word ("Will" shouldn't match
+                             # "will not"), on a room line (ROOM_LINE), and not inside someone
+                             # else's quoted words (BEFORE_ANY_QUOTE).
+                             UserVars.friends.each do |friend|
+                               Flags.add("hunting-buddy-room-check-#{friend}",
+                                         /\A#{ROOM_LINE}#{BEFORE_ANY_QUOTE}\b#{Regexp.escape(friend)}\b/)
                              end
-                             room_is_empty
-                           when /You're not in any condition to be searching around/i
-                             DRC.message("***STATUS*** You're too injured to hunt!")
-                             @stop_hunting = true
-                             @stop_hunting_cause = :too_injured
-                             @stopped_for_bleeding = bleeding?
-                             # Ironically, return true so the search for a suitable hunting room
-                             # stops and then the hunting buddy loop will detect that you need help
-                             # sooner rather than later.
-                             true
-                           end
-                         end,
-                         @settings.hunting_room_min_mana,
-                         @settings.hunting_room_strict_mana,
-                         @settings.hunting_room_max_searches,
-                         prefer_buddies)
+                             # Each of these only counts on a room line (ROOM_LINE) and outside
+                             # anyone's quoted words (BEFORE_ANY_QUOTE), so talk from elsewhere
+                             # doesn't mark the room occupied.
+                             Flags.add('hunting-buddy-room-check',
+                                       # someone else speaks. Others "say/ask/exclaim" in the
+                                       # third person ("Bob politely says, ..."), our own echo of
+                                       # the empty_hunting_room_messages line in the first ("You
+                                       # say, ..."), so the verb form alone tells them apart --
+                                       # whatever precedes the speaker (tags, a prompt, spaces).
+                                       # Up to 60 characters or tags may sit between the verb and
+                                       # the `, "` (an adverb's </preset>, "to Bob", "you").
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}\b(?:says|asks|exclaims)\b(?:[^,"]|<[^>]*>){0,60}?, "/,
+                                       # someone unseen makes a sound (not the lines in NOT_A_PRESENCE)
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}You hear#{NOT_A_PRESENCE}/,
+                                       # someone attacks from the shadows
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}Someone snipes a/,
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}leaps from hiding and ambushes/,
+                                       # someone is already hunting here
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}[A-Z][a-z]+ begins to advance/,
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}[A-Z][a-z]+ (jabs|slices|draws|chops|sweeps|lunges|thrusts|claws|gouges|elbows|kicks|punches|knees|shoves|lobs|throws|hurls|fires|shoots|feints) (a|an|some|his|her|their)/)
+                             case DRC.bput('search', 'roundtime', "You're not in any condition to be searching around")
+                             when /roundtime/i
+                               # A stop that landed during the SEARCH: no say, no listen.
+                               throw search_stopped, false if hunt_called_off?
+
+                               # The SEARCH result lines, read back from the (tag-stripped) game
+                               # text; only the game's own lines, not quoted player text.
+                               data = reget(40).reverse.take_while { |x| x !~ /^[^"]*?You search around/ }
+                               if data.grep(/^[^"]*?(?:vague silhouette|You notice \w+, who is|see signs that)/).any?
+                                 pause
+                                 waitrt?
+                                 # Someone is hidden here. Take the room only if a buddy has been named
+                                 # (found by the SEARCH, or speaking up) -- with avoid_buddies, only if
+                                 # every buddy named is in your group.
+                                 named = UserVars.friends.select { |friend| Flags["hunting-buddy-room-check-#{friend}"] }
+                                 return false if named.empty?
+
+                                 return !avoid_buddies || (named - DRRoom.group_members).empty?
+                               end
+                               fput("say #{@settings.empty_hunting_room_messages.sample}") unless @settings.empty_hunting_room_messages.empty?
+                               room_is_empty = true
+                               20.times do |_|
+                                 pause 0.5
+                                 throw search_stopped, false if hunt_called_off?
+
+                                 # A buddy was heard: the room is theirs to share by default; with
+                                 # avoid_buddies only buddies in your group are welcome.
+                                 heard = UserVars.friends.select { |friend| Flags["hunting-buddy-room-check-#{friend}"] }
+                                 return !avoid_buddies || (heard - DRRoom.group_members).empty? unless heard.empty?
+                                 return false if Flags['hunting-buddy-room-check']
+
+                                 welcome = avoid_buddies ? DRRoom.group_members : DRRoom.group_members + UserVars.friends
+                                 room_is_empty = (DRRoom.pcs - welcome).empty?
+                               end
+                               room_is_empty
+                             when /You're not in any condition to be searching around/i
+                               DRC.message("***STATUS*** You're too injured to hunt!")
+                               @stop_hunting = true
+                               @stop_hunting_cause = :too_injured
+                               @stopped_for_bleeding = bleeding?
+                               # Ironically, return true so the search for a suitable hunting room
+                               # stops and then the hunting buddy loop will detect that you need help
+                               # sooner rather than later.
+                               true
+                             end
+                           end,
+                           @settings.hunting_room_min_mana,
+                           @settings.hunting_room_strict_mana,
+                           @settings.hunting_room_max_searches,
+                           prefer_buddies)
+    end
+    @walking = false
+    found
+  ensure
+    # The room check reads its flags only while the search runs. Left
+    # registered, Lich would match their patterns against every game line for
+    # the rest of the run. By prefix, so a buddy taken off the friends list
+    # mid-search goes too.
+    Flags.flags.keys
+         .select { |flag_name| flag_name.start_with?('hunting-buddy-room-check') }
+         .each   { |flag_name| Flags.delete(flag_name) }
   end
 
   # ------------------------------------------------------------
@@ -867,37 +1420,154 @@ class HuntingBuddy
   end
 
   # Has combat-trainer reached box_loot_limit? Called while it is running, to
-  # end a boxes: true hunt.
+  # end a boxes: true hunt. Falsy, not an error, while combat-trainer has not
+  # published its handle yet ($COMBAT_TRAINER nil) or is still being built (no
+  # loot process yet): #hunt hunts on when combat-trainer is not ready after
+  # 30 s.
   #
-  # @return [Boolean, nil]
+  # @return [Boolean, nil] nil while there is no handle or no loot process
   def over_box_limit?
-    $COMBAT_TRAINER.get_process('loot').at_box_limit?
+    $COMBAT_TRAINER&.get_process('loot')&.at_box_limit?
   end
+
+  # Should the hunt end without its retreat? True while combat-trainer reports
+  # the character still unseen after a safety stop's Khri Vanish
+  # (CombatTrainer#hidden_after_vanish?): retreating could end the hiding the
+  # Vanish bought, so combat-trainer leaves its own retreat out too. False when
+  # the Vanish failed, once the character is seen again, when no combat-trainer
+  # handle is left (it died in setup), and for an older combat-trainer without
+  # the method (a partial update or a custom/ copy), so those stops still
+  # retreat.
+  #
+  # @return [Boolean]
+  def hidden_after_vanish?
+    trainer = $COMBAT_TRAINER
+    return false unless trainer.respond_to?(:hidden_after_vanish?)
+
+    trainer.hidden_after_vanish? ? true : false
+  end
+  private :hidden_after_vanish?
+
+  # Walks to the safe room before a hunt's after scripts while a safety Vanish
+  # has left you unseen (#hidden_after_vanish?), so an after script that drops
+  # khris (khri stop) cannot end the Vanish in the room you are escaping. The
+  # after scripts then run in the safe room, and #main's own walk there at the
+  # end has nothing left to do. Does nothing otherwise: the after scripts run
+  # in the hunting room as before.
+  #
+  # @return [void]
+  def leave_unseen_before_after_scripts
+    return unless hidden_after_vanish?
+
+    DRC.message('***STATUS*** Leaving for the safe room before the after scripts: still unseen after a Vanish')
+    walking { DRCT.walk_to(@settings.safe_room) }
+  end
+  private :leave_unseen_before_after_scripts
 
   # ------------------------------------------------------------
 
   # Runs one hunt: starts combat-trainer and checks once a second for a
-  # reason to stop (bleeding, boxes, moons, skills, time, burgle cooldown,
-  # familiar drag, encumbrance, manual stop or a plugin's :break), then stops
-  # combat-trainer and retreats. If your health drops below health_threshold
-  # it sends AVOID ALL and EXIT, logging you out. Sets hunt_stop_reason and fires before_hunt,
+  # reason to stop (bleeding, combat-trainer no longer running, boxes, moons,
+  # skills, time, burgle cooldown, familiar drag, encumbrance, manual stop or
+  # a plugin's :break), then stops combat-trainer (#stop_combat_trainer) and
+  # retreats, unless a safety Vanish left you unseen (#hidden_after_vanish?).
+  # If your health drops below health_threshold it sends AVOID ALL and EXIT,
+  # logging you out. Sets hunt_stop_reason and fires before_hunt,
   # hunt_tick, hunt_status and after_hunt.
+  #
+  # The plan's duration is minutes on the clock from the first loop tick
+  # (#minutes_since a #monotonic_seconds reading), and the "minutes of
+  # hunting" status lines count the same minutes. The counter that
+  # hunt_tick, hunt_status and after_hunt get counts loop ticks, as before;
+  # hunt_status and the status lines still come every 60th tick, so with
+  # slow ticks they come less often than once a minute. Time hunting-buddy
+  # spends paused (a manual ;pa, or another script's DRC.pause_all or
+  # DRC.safe_pause_list) counts toward the duration too, so a long pause
+  # shortens the hunting left, and if the duration is used up the hunt
+  # stops on the first tick after the unpause.
+  #
+  # When the combat-trainer script is not running (it died mid-hunt, or
+  # exited before it was ready) on COMBAT_TRAINER_MISSING_TICKS ticks in a
+  # row, the hunt ends with :combat_trainer_stopped and every remaining hunt
+  # ends too, through the stop_hunting flag (a combat-trainer
+  # that keeps dying must not walk you into one hunting area after another
+  # with nothing fighting). A stop_hunting that came in first (SafetyProcess
+  # calls it as it stops combat-trainer) keeps its own reason. A fleet-manager
+  # restart_script of combat-trainer mid-hunt (which starts the new copy
+  # with the old copy's args straight after the old one exits) leaves the
+  # script missing on one tick at most, so the hunt goes on with the new
+  # copy. A ;kill by hand ends every hunt unless the new copy is running
+  # again within about a second. When the script is alive but combat-trainer
+  # is still not ready 30 s after it started, hunt says so and hunts on.
+  #
+  # A combat-trainer that is already running when the hunt is about to start
+  # its own (started by hand or by another script, or the previous hunt's
+  # copy that outlived its kill) would make Lich refuse the start, and the
+  # hunt would run with that copy's args and never reach it with a stop.
+  # hunt says so, stops it the way it stops its own at the end of a hunt
+  # (#stop_combat_trainer, bounded) and then starts a fresh one with this
+  # hunt's args. If that copy is still running after its kill, hunt starts
+  # nothing: it ends this hunt and every remaining one (as for a
+  # combat-trainer that never starts), with :combat_trainer_stopped. A
+  # stop_hunting or next_hunt that comes in during that stop ends the hunt
+  # before the start, with stop_hunting's cause; for a next_hunt alone it
+  # says the hunt is skipped (NEXT_HUNT_SKIP_MESSAGE), as :next_hunt.
+  #
+  # A stop_hunting or next_hunt already pending once the plugins'
+  # before_hunt has run (called while #main set the hunt up after its last
+  # check, or by a before_hunt plugin) calls the hunt off there: nothing is
+  # stopped or started, after_hunt fires with counter 0 and hunt_stop_reason
+  # is stop_hunting's cause. For a next_hunt it says the hunt is skipped
+  # (NEXT_HUNT_SKIP_MESSAGE), reports :next_hunt, uses the next_hunt up and
+  # stops a combat-trainer already running, as the start would have (if
+  # that copy outlives its kill, every remaining hunt ends, with
+  # :combat_trainer_stopped); a stop that came in with it wins, and a stop
+  # leaves a running combat-trainer alone. A next_hunt called during the
+  # hunt loop (from the 30 s start wait on) is left for the plugins'
+  # hunt_tick (a relocating plugin reads and clears @next_hunt there and
+  # relocates); if none takes it, the loop stops the hunt (:next_hunt),
+  # saying next_hunt was called. One still pending when the
+  # loop ends for another reason (boxes, moons, skills, ...) is used up with
+  # the hunt it asked to end. A stop_hunting ends the hunt with the cause it
+  # was called with (#stop_hunting), said in its status line.
+  #
+  # Lich refuses a start for a moment after a stopped copy has left its
+  # running list, while that copy's cleanup finishes (lich-5 Script.start
+  # also checks the stopping list; Script.running? does not). When
+  # start_script answers nil, hunt pauses a second and tries again, up to
+  # COMBAT_TRAINER_START_ATTEMPTS starts in all. If Lich refuses every one,
+  # hunt says so and ends this hunt and every remaining one, with
+  # :combat_trainer_stopped (main says Lich refused to start it).
+  #
+  # When combat-trainer is still running after the end-of-hunt kill, hunt
+  # sets stop_hunting (cause :combat_trainer_stuck) as it returns, so main
+  # skips every remaining hunt at once rather than walking to the next one
+  # and waiting on the same stuck copy again.
   #
   # @param plan [HuntPlan] the hunt to run
   # @return [void]
   def hunt(plan)
-    $COMBAT_TRAINER = nil
     @hunt_stop_reason = nil
     # Kept in an ivar too: before_dying turns room descriptions back on from it.
     @disable_room_descriptions = plan.disable_room_descriptions
     hunting_room = Room.current.id
 
-    notify_hook(:before_hunt, self, hunting_room: hunting_room)
+    # The hook can walk to another hunting room (#walking).
+    walking { notify_hook(:before_hunt, self, hunting_room: hunting_room) }
     hunting_room = Room.current.id # Update in case a plugin relocated us
-    if @stop_hunting
+    if hunt_called_off?
       # Keep before_hunt/after_hunt paired for plugins even when the hunt
-      # is called off before combat-trainer starts.
-      @hunt_stop_reason = @stop_hunting_cause || :manual_stop
+      # is called off before combat-trainer starts. A stop wins over a
+      # next_hunt that came in with it (main then ends every hunt).
+      # A combat-trainer already running is stopped for a next_hunt, as the
+      # start would have (a stop leaves it, as before).
+      @next_hunt = false
+      if @stop_hunting
+        @hunt_stop_reason = stop_hunting_reason
+      else
+        DRC.message(NEXT_HUNT_SKIP_MESSAGE)
+        @hunt_stop_reason = stop_combat_trainer_for_skipped_hunt ? :next_hunt : :combat_trainer_stopped
+      end
       notify_hook(:after_hunt, self, hunting_room: hunting_room, counter: 0)
       return
     end
@@ -909,21 +1579,58 @@ class HuntingBuddy
     fput('flag description off') if @disable_room_descriptions
 
     DRC.verify_script('combat-trainer')
-    start_script('combat-trainer', plan.args)
+    # A stop or next_hunt that comes in from here until start_combat_trainer
+    # is called (mostly during the stop below) calls the hunt off before the
+    # start; either is new here, as the check above returns on both. One
+    # that comes in during start_combat_trainer's 1 s retry pauses is left
+    # for the hunt loop.
+    unless stop_combat_trainer_already_running
+      DRC.message("***STATUS*** Stopping because combat-trainer could not be stopped")
+      @stop_hunting_cause = :combat_trainer_stuck
+      @stop_hunting = true
+      return call_off_hunt(hunting_room, :combat_trainer_stopped)
+    end
+    if hunt_called_off?
+      # As at the check above: a stop wins; a next_hunt alone skips the hunt.
+      DRC.message(@stop_hunting ? "***STATUS*** Stopping because #{stop_all_hunting_why}" : NEXT_HUNT_SKIP_MESSAGE)
+      reason = @stop_hunting ? stop_hunting_reason : :next_hunt
+      @next_hunt = false
+      return call_off_hunt(hunting_room, reason)
+    end
+    $COMBAT_TRAINER = nil
+    unless start_combat_trainer(plan.args)
+      DRC.message("***STATUS*** Stopping because Lich refused to start combat-trainer #{COMBAT_TRAINER_START_ATTEMPTS} times")
+      @stop_hunting_cause = :combat_trainer_refused
+      @stop_hunting = true
+      return call_off_hunt(hunting_room, :combat_trainer_stopped)
+    end
 
     # This pause "fixes" a race condition with combat starting and the monitors below trying to kill
     # it before it can get the 'stop' command.
-    # Wait 30 seconds or until combat trainer is all ready to roll
+    # Wait 30 seconds or until combat trainer is all ready to roll, or its
+    # script has already ended (Lich lists a script as running from the
+    # moment start_script returns).
     start = Time.now
-    pause until Time.now - start > 30 || $COMBAT_TRAINER.running
+    pause until Time.now - start > 30 || $COMBAT_TRAINER&.running || !Script.running?('combat-trainer')
+    combat_trainer_came_up = $COMBAT_TRAINER&.running || false
+    # The script is alive but CombatTrainer is not ready yet: hunt on (the
+    # per-tick check below ends the hunt if the script exits), but say so.
+    DRC.message("***STATUS*** combat-trainer not ready after 30 seconds; hunting on") if !combat_trainer_came_up && Script.running?('combat-trainer')
 
+    # counter counts loop ticks and is what the plugin hooks get; the
+    # duration check and the status lines go by the clock, since a tick lasts
+    # longer than its one-second pause whenever a plugin's hunt_tick, a walk
+    # back after a familiar drag or the status checks take time.
     counter = 0
+    hunt_started_at = monotonic_seconds
+    combat_trainer_missing_ticks = 0
     loop do
       clear
 
-      # Let plugins inject checks into the hunt loop
-      plugin_break = fire_hook(:hunt_tick, self, counter: counter)
-      break if plugin_break == :break
+      # Let plugins inject checks into the hunt loop; one can walk to another
+      # hunting room (#walking). Every plugin sees every tick, and any one
+      # returning :break ends the hunt.
+      break if walking { break_requested?(:hunt_tick, self, counter: counter) }
 
       if DRStats.health < @settings.health_threshold
         DRC.message("***STATUS*** Exiting because low health: #{DRStats.health} < #{@settings.health_threshold}")
@@ -936,6 +1643,19 @@ class HuntingBuddy
         @hunt_stop_reason = :bleeding
         break
       end
+      combat_trainer_missing_ticks = (!@stop_hunting && !Script.running?('combat-trainer')) ? combat_trainer_missing_ticks + 1 : 0
+      if combat_trainer_missing_ticks >= COMBAT_TRAINER_MISSING_TICKS
+        if combat_trainer_came_up
+          DRC.message("***STATUS*** Stopping because combat-trainer is no longer running")
+        else
+          DRC.message("***STATUS*** Stopping because combat-trainer never started")
+        end
+        @hunt_stop_reason = :combat_trainer_stopped
+        @stop_hunting_cause = :combat_trainer_stopped
+        @stop_hunting = true
+        break
+      end
+      combat_trainer_came_up ||= $COMBAT_TRAINER&.running || false
       if plan.stop_on_boxes && over_box_limit?
         DRC.message("***STATUS*** Stopping hunt because have enough boxes")
         @hunt_stop_reason = :boxes_full
@@ -957,13 +1677,20 @@ class HuntingBuddy
         @hunt_stop_reason = :low_skills
         break
       end
-      if @stop_hunting || @next_hunt
-        DRC.message("***STATUS*** Stopping because manual intervention")
-        @next_hunt = false
-        @hunt_stop_reason = :manual_stop
+      # A stop wins over a next_hunt that came in with it (used up after the
+      # loop, as for any other stop).
+      if @stop_hunting
+        DRC.message("***STATUS*** Stopping because #{stop_all_hunting_why}")
+        @hunt_stop_reason = stop_hunting_reason
         break
       end
-      if (plan.duration && (counter / 60) >= plan.duration) && yiamura_all_done?
+      if @next_hunt
+        DRC.message(NEXT_HUNT_STOP_MESSAGE)
+        @next_hunt = false
+        @hunt_stop_reason = :next_hunt
+        break
+      end
+      if (plan.duration && minutes_since(hunt_started_at) >= plan.duration) && yiamura_all_done?
         DRC.message("***STATUS*** Stopping because time")
         @hunt_stop_reason = :duration
         break
@@ -983,7 +1710,7 @@ class HuntingBuddy
       if Flags['hunting-buddy-familiar-drag'] && !@stop_on_familiar_drag
         DRC.message("***STATUS*** Heading back to the hunting room because your familiar dragged you away while stunned")
         pause_script('combat-trainer') if Script.running?('combat-trainer')
-        DRCT.walk_to(hunting_room)
+        walking { DRCT.walk_to(hunting_room) }
         fput('flag description off') if @disable_room_descriptions
         unpause_script('combat-trainer') if Script.running?('combat-trainer')
         Flags.reset('hunting-buddy-familiar-drag')
@@ -1000,41 +1727,267 @@ class HuntingBuddy
         # Skills still short of the stop_on threshold. Empty when they're all
         # done but the hunt goes on (e.g. waiting for a raised yiamura).
         waiting_on = plan.stop_on_high_skills ? get_skills_below_high_threshold(plan.stop_on_high_skills) : []
+        minutes_hunted = minutes_since(hunt_started_at)
         if plan.duration
           if waiting_on.any?
-            DRC.message("***STATUS*** #{plan.duration - (counter / 60)} minutes of hunting remaining or waiting on #{waiting_on.join(', ')}")
+            DRC.message("***STATUS*** #{plan.duration - minutes_hunted} minutes of hunting remaining or waiting on #{waiting_on.join(', ')}")
           else
-            DRC.message("***STATUS*** #{plan.duration - (counter / 60)} minutes of hunting remaining")
+            DRC.message("***STATUS*** #{plan.duration - minutes_hunted} minutes of hunting remaining")
           end
         else
           if waiting_on.any?
-            DRC.message("***STATUS*** #{counter / 60} minutes of hunting, still waiting on #{waiting_on.join(', ')}")
+            DRC.message("***STATUS*** #{minutes_hunted} minutes of hunting, still waiting on #{waiting_on.join(', ')}")
           else
-            DRC.message("***STATUS*** #{counter / 60} minutes of hunting")
+            DRC.message("***STATUS*** #{minutes_hunted} minutes of hunting")
           end
         end
       end
       counter += 1
       pause 1
     end
+    # The hunt is over: a next_hunt that came in on a tick another check
+    # ended it is used up with it, not reported as called between hunts by
+    # the next hunt.
+    @next_hunt = false
 
     notify_hook(:after_hunt, self, hunting_room: hunting_room, counter: counter)
 
-    $COMBAT_TRAINER.stop
-    pause 1 while $COMBAT_TRAINER.running || Script.running?('combat-trainer')
+    if stop_combat_trainer
+      @combat_trainer_started = false
+    else
+      # Still running after its kill: the next hunt's start would wait on it
+      # again and then be refused, so end every remaining hunt now.
+      @stop_hunting_cause = :combat_trainer_stuck
+      @stop_hunting = true
+    end
+    fput('flag description on') if @disable_room_descriptions
+    if hidden_after_vanish?
+      DRC.message('Not retreating: still unseen after a Vanish.')
+    else
+      DRC.retreat
+    end
+  end
+
+  # Seconds on a clock that only moves forward (Process::CLOCK_MONOTONIC),
+  # for timing a hunt: unlike Time.now it does not jump when the computer's
+  # clock is set, by hand or by a time sync.
+  #
+  # @return [Float] seconds since an arbitrary fixed point; only differences
+  #   between two readings mean anything
+  def monotonic_seconds
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+  private :monotonic_seconds
+
+  # Whole minutes gone by since a #monotonic_seconds reading, rounded down.
+  #
+  # @param started_at [Float] an earlier #monotonic_seconds reading
+  # @return [Integer] the whole minutes since started_at (0 for the first 59
+  #   seconds)
+  # @example A hunt 61.5 seconds in
+  #   minutes_since(monotonic_seconds - 61.5) # => 1
+  def minutes_since(started_at)
+    ((monotonic_seconds - started_at) / 60).floor
+  end
+  private :minutes_since
+
+  # Starts this hunt's combat-trainer with its args. Marks it started first,
+  # so a kill that lands while it is starting still has on_death stop it.
+  # When Lich refuses the start (start_script answers nil: a stopped copy's
+  # cleanup is still finishing, see #hunt), it pauses a second and tries
+  # again, up to COMBAT_TRAINER_START_ATTEMPTS starts; if every one is
+  # refused it clears the mark, as nothing of this run's was started.
+  #
+  # @param args [Array<String>] the hunt's combat-trainer args
+  # @return [Boolean] true once Lich started the script, false when it
+  #   refused every attempt
+  # @note Pauses up to COMBAT_TRAINER_START_ATTEMPTS - 1 seconds when Lich
+  #   refuses.
+  def start_combat_trainer(args)
+    @combat_trainer_started = true
+    COMBAT_TRAINER_START_ATTEMPTS.times do |attempt|
+      pause 1 unless attempt.zero?
+      return true if start_script('combat-trainer', args)
+    end
+    @combat_trainer_started = false
+    false
+  end
+  private :start_combat_trainer
+
+  # Ends a hunt called off after it began but before its combat-trainer
+  # started: sets hunt_stop_reason, fires after_hunt with counter 0 (keeping
+  # it paired with before_hunt), turns room descriptions back on and
+  # retreats, as the end of a hunt does.
+  #
+  # @param hunting_room [Integer] the room the hunt was to run in
+  # @param reason [Symbol] the hunt_stop_reason to report
+  # @return [void]
+  def call_off_hunt(hunting_room, reason)
+    @hunt_stop_reason = reason
+    notify_hook(:after_hunt, self, hunting_room: hunting_room, counter: 0)
     fput('flag description on') if @disable_room_descriptions
     DRC.retreat
   end
+  private :call_off_hunt
+
+  # Stops a combat-trainer that is already running as #hunt is about to
+  # start its own, and waits for it to exit (#stop_combat_trainer, so the
+  # same bounds apply); does nothing when combat-trainer is not running.
+  # If that copy still has not exited after its kill, it says so and
+  # returns false: Lich would refuse the new start, so #hunt starts nothing.
+  #
+  # @return [Boolean] true once no combat-trainer is running, false when
+  #   the running copy outlived its kill
+  # @note Pauses up to COMBAT_TRAINER_STOP_TIMEOUT plus
+  #   COMBAT_TRAINER_KILL_TIMEOUT seconds when combat-trainer is running;
+  #   sends a stop through the $COMBAT_TRAINER global, which may be nil or
+  #   another copy's handle.
+  def stop_combat_trainer_already_running
+    return true unless Script.running?('combat-trainer')
+
+    DRC.message("***STATUS*** combat-trainer is already running; stopping it to start this hunt's own")
+    stop_combat_trainer(giving_up: 'not starting this hunt')
+  end
+  private :stop_combat_trainer_already_running
+
+  # Ends combat-trainer at the end of a hunt (or one already running at its
+  # start, #stop_combat_trainer_already_running) and waits for its script to
+  # exit. Tells $COMBAT_TRAINER to stop at once and again every second, so a
+  # handle that is published late (CombatTrainer.new still running when the
+  # hunt ended) still gets the stop; a combat-trainer already stopping
+  # ignores the repeats. Waits on the script alone, not on #running, which a
+  # dead or foreign handle can leave stale. If the script is still running
+  # COMBAT_TRAINER_STOP_TIMEOUT seconds after the first stop, it says so,
+  # stops the script and waits up to COMBAT_TRAINER_KILL_TIMEOUT seconds more
+  # for it to exit, while its before_dying cleanup runs; if it still has not
+  # exited, it says so, ending the message with giving_up, and returns false.
+  # Both waits count their one-second pauses, not
+  # wall-clock time, so time hunting-buddy spends paused (by an operator or
+  # a fleet manager) does not use them up.
+  #
+  # @param giving_up [String] what the caller does next when the script is
+  #   still running after the kill, for the end of that message
+  # @return [Boolean] true once the combat-trainer script has exited (or was
+  #   not running), false when it is still running after the kill
+  # @note Pauses up to COMBAT_TRAINER_STOP_TIMEOUT plus
+  #   COMBAT_TRAINER_KILL_TIMEOUT seconds; reads and calls the
+  #   $COMBAT_TRAINER global, which may be nil.
+  def stop_combat_trainer(giving_up: 'retreating anyway')
+    waited = 0
+    loop do
+      $COMBAT_TRAINER&.stop
+      return true unless Script.running?('combat-trainer')
+      break if waited >= COMBAT_TRAINER_STOP_TIMEOUT
+
+      pause 1
+      waited += 1
+    end
+
+    DRC.message("***STATUS*** combat-trainer did not exit within #{COMBAT_TRAINER_STOP_TIMEOUT} seconds of being told to stop; stopping it")
+    stop_script('combat-trainer')
+    COMBAT_TRAINER_KILL_TIMEOUT.times do
+      return true unless Script.running?('combat-trainer')
+
+      pause 1
+    end
+    return true unless Script.running?('combat-trainer')
+
+    DRC.message("***STATUS*** combat-trainer still running #{COMBAT_TRAINER_KILL_TIMEOUT} seconds after being stopped; #{giving_up}")
+    false
+  end
+  private :stop_combat_trainer
 
   # Ends the current hunt and skips the rest (combat-trainer and coordinator
-  # call this through $HUNTING_BUDDY).
+  # call this through $HUNTING_BUDDY). The cause is what hunt_stop_reason
+  # reports for the hunt it ends and what the "Stopping because" status
+  # lines name (#stop_all_hunting_why); callers with none keep reporting
+  # :manual_stop ("manual intervention"). A later stop_hunting does not
+  # change the cause: hunting is already stopping, so a second call
+  # (combat-trainer's safety stop after a coordinator stop, say) does not
+  # overwrite why it stopped. hunting-buddy's own stops (too injured,
+  # combat-trainer stuck or refused) still name themselves. Safe to call
+  # from another script's thread: it never raises, and the cause is written
+  # before the flag the hunt loop reads, so the loop never sees the flag
+  # without a cause. A cause it cannot use is reported even when an earlier
+  # call already set one.
   #
+  # @param cause [Symbol, String, nil] why hunting stops; a String is taken
+  #   as the Symbol of the same name, and either is stripped of padding.
+  #   nil reads as :manual_stop; so does a blank String or Symbol or any
+  #   other type, with a status line naming what was passed
+  #   (stop_hunting(cause: :x) is one such slip: Ruby passes the keyword as
+  #   a Hash). Never raises (StandardError) whatever the cause does: the
+  #   flag is set as :manual_stop if the cause cannot even be shown
   # @return [true]
-  def stop_hunting
+  # @example From another script
+  #   $HUNTING_BUDDY&.stop_hunting               # reported as :manual_stop
+  #   $HUNTING_BUDDY&.stop_hunting(:too_injured) # reported as :too_injured
+  def stop_hunting(cause = :manual_stop)
+    cause = begin
+      normalize_stop_cause(cause)
+    rescue StandardError
+      :manual_stop # the status line itself failed; the stop must not
+    end
+    @stop_hunting_cause ||= cause
     @stop_hunting = true
   end
 
-  # Ends the current hunt and moves on to the next one.
+  # The Symbol #stop_hunting records for a cause it was passed. Says so
+  # (and reads as :manual_stop) for a cause it cannot use, so a caller's
+  # slip is not lost silently. Strings and Symbols are both stripped.
+  # Uses only methods every object answers (case/===), so a BasicObject or
+  # a cause whose #to_s or #inspect raises is reported, not raised.
+  #
+  # @param cause [Object] the cause #stop_hunting was called with
+  # @return [Symbol] the cause as a stripped Symbol; :manual_stop for nil,
+  #   a blank String or Symbol, anything that is neither a Symbol nor a
+  #   String, or a String whose #to_s raises
+  def normalize_stop_cause(cause)
+    case cause
+    when nil then return :manual_stop
+    when Symbol, String
+      name = cause.to_s.strip
+      return name.to_sym unless name.empty?
+    end
+    report_unusable_stop_cause(cause)
+  rescue StandardError
+    report_unusable_stop_cause(cause)
+  end
+  private :normalize_stop_cause
+
+  # Says #stop_hunting was passed a cause it cannot use.
+  #
+  # @param cause [Object] the cause, possibly a BasicObject
+  # @return [Symbol] :manual_stop
+  def report_unusable_stop_cause(cause)
+    DRC.message("***STATUS*** stop_hunting was called with #{describe_stop_cause(cause)}, " \
+                'not a Symbol or a non-blank String; reporting it as manual intervention')
+    :manual_stop
+  end
+  private :report_unusable_stop_cause
+
+  # "Class inspect" for a status line, even for a BasicObject (no #class)
+  # or an object whose #inspect raises.
+  #
+  # @param cause [Object] any object
+  # @return [String]
+  def describe_stop_cause(cause)
+    klass = Kernel.instance_method(:class).bind_call(cause)
+    shown = begin
+      cause.inspect
+    rescue StandardError => e
+      "(#inspect raised #{e.class})"
+    end
+    "#{klass} #{shown}"
+  end
+  private :describe_stop_cause
+
+  # Ends the current hunt and moves on to the next one. Called while a hunt
+  # is being set up (before scripts, prehunt buffs, room search, escort), it
+  # skips that hunt and its after scripts run. Called between hunts (during
+  # a hunt's wind-down or after scripts), it does nothing: the next hunt
+  # clears it as it comes up. During the hunt loop a plugin's
+  # hunt_tick may take it first (a relocating plugin relocates instead).
   #
   # @return [true]
   def next_hunt
@@ -1069,11 +2022,22 @@ class HuntingBuddy
   end
 end
 
+# Cleared once the class is defined (while Lich evaluates the class body
+# above, a few milliseconds, it still holds the previous run's instance).
+# This run's HuntingBuddy publishes itself as #initialize starts, before it
+# loads the plugins; between the two the handle is nil, so a stop (a fleet manager,
+# coordinator, a messaging bus) does not land on the previous run's
+# instance, and a run that dies before #initialize hands on_death nil.
+$HUNTING_BUDDY = nil
+
 before_dying do
-  HuntingBuddy.on_death($HUNTING_BUDDY)
+  buddy = $HUNTING_BUDDY
+  HuntingBuddy.on_death(buddy)
+ensure
+  # Cleared once the cleanup is done, even if it failed, so nothing reaches
+  # this run's instance after it has ended; left alone if it now holds
+  # another run's instance (one started with ;force).
+  $HUNTING_BUDDY = nil if $HUNTING_BUDDY.equal?(buddy)
 end
 
-HuntingBuddy.load_plugins
-
-$HUNTING_BUDDY = HuntingBuddy.new
-$HUNTING_BUDDY.main
+HuntingBuddy.new.main

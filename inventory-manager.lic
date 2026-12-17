@@ -200,10 +200,10 @@ class InventoryManager
         .gsub(/&(amp|lt|gt|quot|apos|#39);/) { XML_ENTITIES[Regexp.last_match(1)] }
   end
 
-  def capture_command(command, end_pattern, timeout: 3)
+  def capture_command(command, end_pattern, timeout: 3, usexml: true)
     CAPTURE_ATTEMPTS.times do
       waitrt?
-      capture = Lich::Util.issue_command(command, end_pattern, timeout: timeout)
+      capture = Lich::Util.issue_command(command, end_pattern, timeout: timeout, usexml: usexml)
       return capture if capture && !capture.empty?
     end
     DRC.message("inventory-manager: gave up on \"#{command}\" after #{CAPTURE_ATTEMPTS} tries.")
@@ -268,6 +268,10 @@ class InventoryManager
   # The character rents no vault at all. Nothing to list until they rent one,
   # so retrying is as pointless as for unpaid rent.
   VAULT_NOT_RENTED = /You currently do not have a vault rented\./
+
+  # VAULT STANDARD summons an urchin, which the game refuses beside a vault
+  # carousel. The player has to step away first, so retrying is pointless.
+  VAULT_NEAR_CAROUSEL = /It seems silly to summon an urchin while you.re this close to a carousel\./
 
   # The character has no family vault access. The game points at VAULT PAY
   # CONVERT; until then there is nothing to list, so retrying is pointless.
@@ -569,11 +573,12 @@ class InventoryManager
   end
 
   def add_vault_standard
-    check_inventory("vault standard", Regexp.union(/^Vault Inventory:/, VAULT_RENT_DUE, VAULT_IN_TRANSIT, VAULT_NOT_RENTED), 'vault',
+    check_inventory("vault standard", Regexp.union(/^Vault Inventory:/, VAULT_RENT_DUE, VAULT_IN_TRANSIT, VAULT_NOT_RENTED, VAULT_NEAR_CAROUSEL), 'vault',
                     refusals: {
-                      VAULT_RENT_DUE   => 'Pay yer rent, ya slob!',
-                      VAULT_IN_TRANSIT => 'inventory-manager: your vault is being moved between branch offices. Try again later.',
-                      VAULT_NOT_RENTED => 'inventory-manager: you do not have a vault rented, so there is nothing to save.'
+                      VAULT_RENT_DUE      => 'Pay yer rent, ya slob!',
+                      VAULT_IN_TRANSIT    => 'inventory-manager: your vault is being moved between branch offices. Try again later.',
+                      VAULT_NOT_RENTED    => 'inventory-manager: you do not have a vault rented, so there is nothing to save.',
+                      VAULT_NEAR_CAROUSEL => 'inventory-manager: VAULT STANDARD does not work this close to a vault carousel. Move away from the carousel and try again.'
                     })
   end
 
@@ -745,7 +750,9 @@ class InventoryManager
   def check_scroll_stacker(stacker)
     spells = []
     noun = stacker.split.last
-    capture = capture_command("flip my #{noun}", /^You flip through the #{noun}, checking each section before closing it.$/)
+    # Matched as plain text: the raw XML of the flip reply carries markup that
+    # breaks the ^/$ anchors, so the XML capture never found its start line.
+    capture = capture_command("flip my #{noun}", /^You flip through the #{noun}, checking each section before closing it\.$/, usexml: false)
     capture.each do |line|
       if line =~ /The (.+) section has (\d+)/
         spell = "#{Regexp.last_match(1)} (#{Regexp.last_match(2)})"

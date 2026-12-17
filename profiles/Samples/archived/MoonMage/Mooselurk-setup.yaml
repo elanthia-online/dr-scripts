@@ -50,106 +50,89 @@ braid_item: grass
 gear:
 - :adjective: ring
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: rugged
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: scale
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: rugged
   :name: greaves
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: ring
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: rugged
   :name: cowl
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective:
   :name: vest
-  :is_leather: true
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: small
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
   :tie_to:
 - :adjective: war
   :name: hammer
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective:
   :name: bow
-  :is_leather: true
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: light
   :name: crossbow
-  :is_leather: true
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
   :tie_to:
 - :adjective: triple-weighted
   :name: bola
-  :is_leather: false
   :is_worn: false
 - :adjective: plate
   :name: vambraces
-  :is_leather: false
   :is_worn: true
 - :adjective:
   :name: sling
-  :is_leather: false
   :is_worn: false
 - :adjective: bar
   :name: mace
-  :is_leather: false
   :is_worn: false
   :swappable: true
 - :adjective:
   :name: spear
-  :is_leather: false
   :is_worn: false
   :swappable: false
 - :name: stick
   :adjective: parry
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false

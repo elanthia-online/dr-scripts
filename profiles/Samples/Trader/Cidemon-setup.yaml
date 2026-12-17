@@ -12,56 +12,45 @@ hunting_info:
 gear:
 - :name: stick
   :adjective: parry
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :name: needles
   :adjective: knitting
-  :is_leather: false
 - :name: cowl
   :adjective: rugged
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :name: leathers
   :adjective: rugged
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :name: gloves
   :adjective: rugged
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :name: knuckles
   :adjective: brass
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: spikes
   :adjective: elbow
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :name: shield
   :adjective: target
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: blade
   :adjective: marauder
-  :is_leather: false
   :is_worn: false
 - :name: spear
   :adjective: light
-  :is_leather: false
 - :name: cutlass
   :adjective:
-  :is_leather: false
 
 gear_sets:
   standard:

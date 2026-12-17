@@ -42,62 +42,50 @@ hunting_buddies:
 gear:
 - :adjective: plate
   :name: gauntlets
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: gloves
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: balaclava
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: round
   :name: sipar
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: shirt
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: quilted
   :name: pants
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: scale
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: light
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: elbow
   :name: spikes
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
 gear_sets:

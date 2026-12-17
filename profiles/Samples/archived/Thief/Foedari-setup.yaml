@@ -431,19 +431,15 @@ gear:
   :is_worn: true
 - :adjective: insulated
   :name: hood
-  :is_leather: true
   :is_worn: true
 - :adjective: insulated
   :name: mask
-  :is_leather: true
   :is_worn: true
 - :adjective: battle
   :name: odaj
-  :is_leather: true
   :is_worn: true
 - :adjective: padded
   :name: sleeves
-  :is_leather: true
   :is_worn: true
 - :adjective: scale
   :name: sleeves
@@ -483,15 +479,12 @@ gear:
 - :name: kris
   :wield: true
 - :name: sling
-  :is_leather: true
   :wield: true
 - :adjective: cypress
   :name: bow
-  :is_leather: true
   :wield: true
 - :adjective: maple
   :name: stonebow
-  :is_leather: true
   :wield: true
 
 ###############

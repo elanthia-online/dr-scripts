@@ -3,103 +3,83 @@ gear:
 #armor
 - :adjective: quilted
   :name: hood
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: mask
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: small
   :name: shield
-  :is_leather: true
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: quilted
   :name: shirt
-  :is_leather: true
   :is_worn: true
 - :adjective: parry
   :name: stick
-  :is_leather: false
   :is_worn: true
 - :adjective: ring
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective:
   :name: gauntlets
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: gloves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: ring
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: light
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: scale
   :name: greaves
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 #weapons
 - :adjective: brass
   :name: knuckles
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :adjective: bar
   :name: mace
-  :is_leather: false
   :is_worn: false
   :wield: true
   :swappable: true
 - :adjective: bastard
   :name: sword
-  :is_leather: false
   :is_worn: false
   :wield: true
   :swappable: true
 - :adjective: light
   :name: spear
-  :is_leather: false
   :is_worn: false
   :wield: true
 - :adjective:
   :name: nightstick
-  :is_leather: false
   :is_worn: false
   :wield: true
 - :adjective: throwing
   :name: spike
-  :is_leather: false
   :is_worn: false
   :swappable: true
 - :adjective: forest
   :name: crossbow
-  :is_leather: true
   :is_worn: false
   :wield: true
 - :adjective:
   :name: sling
-  :is_leather: true
   :is_worn: false
   :wield: true
 - :adjective: comp
   :name: shortbow
-  :is_leather: true
   :is_worn: true
 gear_sets:
   standard:

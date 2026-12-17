@@ -3,7 +3,7 @@
 =begin
   Documentation: https://github.com/elanthia-online/dr-scripts/wiki/Documentation-for-moonwatch.lic
 
-  Moonwatch v4.5.6 - Bresenham Moons + Empirical Sun Table + Lunar Phase
+  Moonwatch v4.5.7 - Bresenham Moons + Empirical Sun Table + Lunar Phase
   ======================================================================
 
   This script provides real-time tracking of DragonRealms moons (Katamba, Xibar, Yavash)
@@ -126,6 +126,13 @@
   lock (Lich's 5 s busy timeout per lock wait, about 10 s at most) before it
   skips the alias upgrade, where it used to skip it at once.
 
+  v4.5.7 changes comments only. The notes on MOON_HIDDEN_PHASE_LINE_PATTERN
+  now say which moons each risen-new wording has been seen from. Later Moon Mage
+  observes timed to new-moon rises found no new wording, but they saw "strong
+  pulses" from Xibar and Yavash, "moderately near" from Yavash and "cannot see"
+  from Katamba, which the v4.5.5 sweep had seen from one other moon only. The
+  pattern already matched any moon, so readings are unchanged.
+
   Architecture (SOLID principles applied):
   - DRTime: Single responsibility for DR calendar calculations
   - Moons: Single responsibility for moon position calculations
@@ -166,7 +173,7 @@
 no_pause_all
 no_kill_all
 
-$MOONWATCH_VERSION = '4.5.6'
+$MOONWATCH_VERSION = '4.5.7'
 
 # =============================================================================
 # CONSTANTS: Game Event Patterns
@@ -215,22 +222,28 @@ MOON_PHASE_LINE_PATTERN = /\bmoon (?<moon>Katamba|Xibar|Yavash)\b(?<phase_desc>.
 #   - "<M> is not visible, though you can feel its presence." (Katamba; 9/9)
 #   - "The energy emanating from <M> is quite strong indeed, although you cannot
 #     see it in the skies above." (Xibar; 47/47)
-#   - "You feel the presence of a moderately near <M>." (Katamba; 39/39)
+#   - "You feel the presence of a moderately near <M>." (Katamba; 39/39; later
+#     also Yavash)
 #   - "A starless patch of sky above betrays the presence of <M> above you,
 #     hidden from view as a new moon." (Xibar; 38/38)
 #   - "You sense <M>'s very weak presence in the sky." (Yavash; 18/18)
-#   - "You cannot see <M>, but sense its weak presence above." (Yavash; 10/10)
+#   - "You cannot see <M>, but sense its weak presence above." (Yavash; 10/10;
+#     later also Katamba)
 #   - "You feel strong pulses of energy from <M>, hiding as a new moon above."
-#     (Katamba; 9/9)
-# All counts are one Moon Mage (Quilsilgas) checked against the model phase. Each
-# wording came from the moon(s) shown, but the moon is matched loosely in every
-# branch so a wording still maps if another moon (or observer) emits it. When the
-# moon name leads, phase_desc is the rest of the sentence, as it is after "moon
-# <M>" above; otherwise phase_desc is the whole sentence. A dark moon below the
-# horizon reads "fruitless" instead; that one already says "moon <M>", so
-# MOON_PHASE_LINE_PATTERN handles it. Clouded reads ("... lurking somewhere behind
-# the clouds.", "... glow ... betrays the presence of <M>.") span several phases
-# and are deliberately not matched.
+#     (Katamba; 9/9; later also Xibar and Yavash)
+# All counts are one Moon Mage (Quilsilgas) checked against the model phase,
+# from a sweep of every observe from Sep to early Oct 2026 (v4.5.5); the moon(s)
+# shown are the ones that sweep saw for each wording. Later observes timed to
+# model-predicted new-moon rises (31 readings, Oct-Dec 2026) found no new
+# wording, but three wordings came from moons the sweep had not seen them from
+# ("later also" above). So a wording is not tied to one moon, and the moon is
+# matched loosely in every branch: any moon (or observer) emitting any of these
+# wordings maps. When the moon name leads, phase_desc is the rest of the
+# sentence, as it is after "moon <M>" above; otherwise phase_desc is the whole
+# sentence. A dark moon below the horizon reads "fruitless" instead; that one
+# already says "moon <M>", so MOON_PHASE_LINE_PATTERN handles it. Clouded reads
+# ("... lurking somewhere behind the clouds.", "... glow ... betrays the
+# presence of <M>.") span several phases and are deliberately not matched.
 # @example "Xibar is hidden from you, but its energy is quite strong."
 # @example "Yavash's presence is on the very edge of your sensing."
 # @example "You feel the presence of a moderately near Katamba."

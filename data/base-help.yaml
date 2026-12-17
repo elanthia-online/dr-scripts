@@ -114,6 +114,14 @@ almanac_startup_delay:
   specific_descriptions:
     almanac:
 
+ambush_stun_weapons:
+  description: Weapon skills to train with AMBUSH STUN from hiding instead of a normal attack.
+  example: "- Small Blunt"
+  referenced_by:
+    - combat-trainer
+  specific_descriptions:
+    combat-trainer: While a listed weapon skill is in use, hides and attacks with AMBUSH STUN. Empty means never.
+
 appraisal_training:
   description: Specify the way to train appraisal.
   example: zills/pouches/gear/bundle/art
@@ -199,6 +207,14 @@ avtalia_array:
     - avtalia
   specific_descriptions:
     avtalia:
+
+backstab:
+  description: Weapon skill, or list of weapon skills, to backstab with from hiding.
+  example: "- Small Edged"
+  referenced_by:
+    - combat-trainer
+  specific_descriptions:
+    combat-trainer: While a listed weapon skill is in use, hides and backstabs until Backstab is mindlocked (always, with backstab_past_mindlock). Empty means never.
 
 bankbot_enabled:
   description: The name of your bankbot if you use one.
@@ -476,6 +492,14 @@ cycle_armors_time:
   specific_descriptions:
     combat-trainer:
 
+damaris_weapon_sets:
+  description: Damaris weapons, one entry per weapon. Each entry names the weapon and lists every form it can be turned into, written as in weapon_training and gear.
+  example: "my_damaris: [steel scimitar, steel morning star]"
+  referenced_by:
+    - combat-trainer
+  specific_descriptions:
+    combat-trainer: To train a skill whose weapon is a listed form, wields the Damaris weapon in its current form and turns it into that one, and never picks two forms of one Damaris weapon for both hands. Empty means no Damaris weapons.
+
 default_armor_type:
   description: Works with cycle_armors, regalia, and hysteresis.  Which armor type to use when all others on your list are trained.
   example: Light Armor
@@ -581,7 +605,7 @@ engineering_room:
 fang_cove_override_town:
   description: Multiple scripts won't run with Fang Cove as hometown, or require addtional settings to do so. This sets an alternate hometown for several such scripts, all at once. Individual script settings (like favor_town) are unnecessary with this, but if entered, they override this setting.
   example: Crossing
-  referenced by:
+  referenced_by:
     - athletics
     - attunement
     - burgle
@@ -591,6 +615,7 @@ fang_cove_override_town:
     - levelup
     - pick
     - restock
+    - trade
 
 exp_timers:
   description: Map of skill timers / cooldowns.
@@ -1085,6 +1110,16 @@ stomp_to_engage:
   referenced_by:
     - combat-trainer
 
+stop_hunting_if_bleeding:
+  description: Stop the hunt when you start bleeding, so you can get healed before you bleed out. Set to false to keep hunting through bleeds; they are still tended in stride via ;tendme.
+  example: true/false (default true)
+  referenced_by:
+    - combat-trainer
+    - hunting-buddy
+  specific_descriptions:
+    combat-trainer: Run on its own, combat-trainer stops on a bleed at once, unless a heal-over-time spell (Empath Heal/Regenerate, Necromancer Devour) is active; then it stops only once your vitality is also below safety_escape_health_threshold (80 when blank). Under hunting-buddy, hunting-buddy ends the hunt itself on any bleed, and this grace then covers only combat-trainer's last kill.
+    hunting-buddy: Checks for bleeding every second and ends the hunt on the first bleeding tick, even with a heal-over-time spell active, then ends every remaining hunt. combat-trainer then finishes its current kill, and during that kill (and during the last kill after any other hunt stop) its heal-over-time grace still applies; it breaks off only once vitality falls below safety_escape_health_threshold. With the deprecated safety_exit_on_bleeding alone (this key false), hunting-buddy's check is off and combat-trainer's grace applies for the whole hunt.
+
 symbiosis_setting:
   description: Specifies a symbiosis to use in spell casting.
   example: Resolve
@@ -1244,6 +1279,35 @@ touch_self_spells:
       prep_time: 4
   referenced_by:
     - touch
+
+town_repairer:
+  description: Which repairer crossing-repair and repair hand your gear to, in a repair town that base-town.yaml lists more than one repairer for (Therenborough and Langenfirth Dagul and Kamze, Aesry Shh'yris and Sefu, Fang Cove Osmandikar and Lakyan). A name or a list of names, matched ignoring case; the first that repairs in the repair town is used, else the town's first repairer (Dagul in Therenborough, Kamze in Langenfirth, Shh'yris in Aesry, Osmandikar in Fang Cove). Names of repairers in other towns are passed over, so one list can serve several towns; a name that is no repairer in any town is reported. Every repairer repairs every item.
+  example:
+    - Kamze
+    - Sefu
+  referenced_by:
+    - crossing-repair
+    - repair
+
+trade_after_scripts:
+  description: For ;trade check. Scripts to run, in order, each time it leaves the caravan leading itself to an outpost. They start at the outpost the lead left from, once you have stepped away from the caravan. Each entry is a script name followed by its arguments.
+  example:
+    - magzon task once
+  referenced_by:
+    - trade
+
+trade_before_scripts:
+  description: For ;trade check. Scripts to run, in order, each time it goes back to a caravan it left leading itself, before it walks there. Each entry is a script name followed by its arguments.
+  example:
+    - gosafe
+  referenced_by:
+    - trade
+
+trade_town:
+  description: By default, trade runs from hometown, or from fang_cove_override_town if your hometown is Fang Cove. This sets the town to trade from instead. It must be in the province you start trading in, and its bank and currency pay for the run.
+  example: Shard
+  referenced_by:
+    - trade
 
 training_box_list:
   description: Array of daily use training boxes for use with locksmithing

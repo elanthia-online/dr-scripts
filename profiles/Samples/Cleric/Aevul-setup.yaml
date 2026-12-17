@@ -20,74 +20,61 @@ hunting_info:
 gear:
 - :name: stick
   :adjective: parry
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :name: helm
   :adjective: ring
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :name: mask
   :adjective: plate
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :name: hauberk
   :adjective: padded
-  :is_leather: true
   :hinders_lockpicking: false
   :is_worn: true
 - :name: gloves
   :adjective: scale
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
 - :name: knuckles
   :adjective: flat
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: spikes
   :adjective: elbow
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: true
   :swappable: false
 - :name: shield
   :adjective: target
-  :is_leather: false
   :hinders_lockpicking: true
   :is_worn: true
   :swappable: false
 - :name: footwraps
   :adjective: steel-toed
-  :is_leather: false
   :hinders_lockpicking: false
   :is_worn: true
   :swappable: false
 - :name: sword
   :adjective: bastard
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: true
 - :name: axe
   :adjective: throwing
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
 - :name: cutlass
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
 - :name: spear
   :adjective: light
-  :is_leather: false
   :hinders_lockpicking:
   :is_worn: false
   :swappable: false
