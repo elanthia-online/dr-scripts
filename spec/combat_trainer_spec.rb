@@ -11764,7 +11764,7 @@ RSpec.describe LootProcess do
       redeemed: false, cycle_rituals: false, force_rituals: false,
       current_harvest_count: 0, necro_count: 0,
       dissect_and_butcher: true, butcher_count: 2, necro_store: false,
-      corpses_in_use: {}, corpses_in_use_lock: Mutex.new,
+      corpses_in_use: {}, corpses_searched_by_others: {}, corpses_in_use_lock: Mutex.new,
       equipment_manager: double('EquipmentManager', stow_weapon: nil, wield_weapon?: nil)
     }
     defaults.merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
@@ -12059,7 +12059,7 @@ RSpec.describe LootProcess do
       { skin: true, dissect: true, dissect_for_thanatology: false, arrange_for_dissect: false, arrange_count: 1,
         arrange_all: false, arrange_types: {}, tie_bundle: false, dissect_cycle_skills: ['Skinning', 'First Aid'],
         skinned_corpse_ids: [], dissected_corpse_ids: [], looted_corpse_ids: [],
-        corpses_in_use: {}, corpses_in_use_lock: Mutex.new, loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0, last_rites: false, last_rites_timer: Time.now,
+        corpses_in_use: {}, corpses_searched_by_others: {}, corpses_in_use_lock: Mutex.new, loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0, last_rites: false, last_rites_timer: Time.now,
         custom_loot_type: '', necro_store: true, necro_count: 5, current_harvest_count: 0, necro_container: 'satchel',
         equipment_manager: double('EquipmentManager', stow_weapon: nil, wield_weapon?: nil, is_listed_item?: false) }
         .merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
@@ -12219,7 +12219,7 @@ RSpec.describe LootProcess do
       loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0,
       last_rites: true, last_rites_timer: Time.now - 700, custom_loot_type: '',
       looted_corpse_ids: [], skinned_corpse_ids: [], dissected_corpse_ids: [],
-      corpses_in_use: {}, corpses_in_use_lock: Mutex.new
+      corpses_in_use: {}, corpses_searched_by_others: {}, corpses_in_use_lock: Mutex.new
     }
     defaults.merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
     lp
@@ -12640,8 +12640,9 @@ RSpec.describe LootProcess do
       expect(sent).to eq(['loot #10609750'])
     end
 
-    # The first line names another corpse (a search, which is not corpse
-    # work); only the second line's corpse is Qizhan's.
+    # The first line is Jazriel's search of one corpse, the second Qizhan
+    # skinning the other. Read as one string, the first corpse link would be
+    # taken for Qizhan's and the second corpse looted.
     it 'reads each line of a server string that carries several' do
       lp = started_loot_process
       Lich::DragonRealms::Creature._set_room([moradu(44308409), moradu(44308433)])
@@ -12650,7 +12651,7 @@ RSpec.describe LootProcess do
                  "moradu</a><popBold/>'s corpse briefly.\n#{qizhan_knife_line}")
       lp.dispose_body(loot_game_state)
 
-      expect(sent).to eq(['loot #44308433'])
+      expect(sent).to be_empty
     end
 
     it 'says in debug mode which corpses it leaves to another player' do
@@ -12782,6 +12783,213 @@ RSpec.describe LootProcess do
 
       expect(paused).to eq(15)
       expect(gs).to have_received(:next_clean_up_step)
+    end
+
+    # A group-mate's search of a corpse is the game line "<player> bends over
+    # the <corpse>'s corpse briefly.", with the corpse's exist id in the raw
+    # XML. A second search of that corpse only gets "The <mob> has already
+    # been searched for that!", so the search is skipped; skinning and
+    # dissection of the corpse still work. Real lines: Alexzander's log
+    # 2026-12-10 02:57:27 UTC (Fidon searched moth 37699919; Alexzander then
+    # dissected and skinned it, and 'loot #37699919' drew "already been
+    # searched") and Mahe's 2026-12-10 02:55:06 UTC (Kythkani, moradu 37697432).
+    context 'when another player has already searched the corpse' do
+      fidon_search_line = '<a exist="-10208088" noun="Fidon">Fidon</a> bends over the <pushBold/>' \
+                          '<a exist="37699919" noun="moth">moth</a><popBold/>\'s corpse briefly.'
+      kythkani_search_line = '<a exist="-10544759" noun="Kythkani">Kythkani</a> bends over the <pushBold/>' \
+                             '<a exist="37697432" noun="moradu">moradu</a><popBold/>\'s corpse briefly.'
+
+      def moth(id) = OpenStruct.new(id: id, noun: 'moth', name: 'void-black umbral moth')
+
+      it 'does not send loot for the moth Fidon already searched' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moth(37699919)])
+
+        game_sends(fidon_search_line)
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to be_empty
+      end
+
+      it "searches the room's next corpse on the following pass" do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(37697432), moradu(37697440)])
+
+        game_sends(kythkani_search_line)
+        lp.dispose_body(loot_game_state)
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #37697440'])
+      end
+
+      it 'still skins the moth Fidon searched, and only skips the search' do
+        lp = started_loot_process
+        lp.instance_variable_set(:@skin, true)
+        Lich::DragonRealms::Creature._set_room([moth(37699919)])
+        gs = loot_game_state
+        allow(gs).to receive(:skinnable?).and_return(true)
+        allow(gs).to receive(:need_bundle).and_return(false)
+
+        game_sends(fidon_search_line)
+        lp.dispose_body(gs)
+
+        expect(sent).to eq(['skin #37699919'])
+      end
+
+      it 'skips the search when Fidon searches while we are skinning the moth' do
+        lp = started_loot_process
+        lp.instance_variable_set(:@skin, true)
+        Lich::DragonRealms::Creature._set_room([moth(37699919)])
+        gs = loot_game_state
+        allow(gs).to receive(:skinnable?).and_return(true)
+        allow(gs).to receive(:need_bundle).and_return(false)
+        allow(DRC).to receive(:bput) do |command, *_|
+          sent << command
+          game_sends(fidon_search_line) if command == 'skin #37699919'
+          'Roundtime'
+        end
+
+        lp.dispose_body(gs)
+
+        expect(sent).to eq(['skin #37699919'])
+      end
+
+      it 'counts a search seen before the corpse shows in the dead roster' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([])
+        game_sends(fidon_search_line)
+        lp.dispose_body(loot_game_state)
+
+        Lich::DragonRealms::Creature._set_room([moth(37699919)])
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to be_empty
+      end
+
+      it 'still searches the moth with a loot type set, as a typed search may find what a plain one left' do
+        lp = started_loot_process
+        lp.instance_variable_set(:@custom_loot_type, 'treasure')
+        Lich::DragonRealms::Creature._set_room([moth(37699919)])
+
+        game_sends(fidon_search_line)
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #37699919 treasure'])
+      end
+
+      it "does not take a skinner's 'bends over ... briefly, before plunging' for a search" do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(44308409)])
+        carved_at = Time.now
+        allow(Time).to receive(:now).and_return(carved_at)
+        game_sends('<a exist="-10609750" noun="Qizhan">Qizhan</a> bends over the <pushBold/><a exist="44308409" noun="moradu">moradu</a>' \
+                   '<popBold/>\'s corpse briefly, before plunging <a exist="-10609750" noun="Qizhan">her</a> knife cruelly into the ' \
+                   'body and carving out a chunk of its flesh and blood!')
+
+        allow(Time).to receive(:now).and_return(carved_at + 15)
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #44308409'])
+      end
+
+      # No other line ending in "'s corpse briefly." turned up in two weeks of
+      # December 2026 logs; this one is made up, to pin that only the search
+      # wording counts.
+      it "goes on searching after another line that ends in \"'s corpse briefly.\"" do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moth(37699919)])
+
+        game_sends('<a exist="-10208088" noun="Fidon">Fidon</a> glances at the <pushBold/>' \
+                   '<a exist="37699919" noun="moth">moth</a><popBold/>\'s corpse briefly.')
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #37699919'])
+      end
+
+      it 'goes on searching when another player only says, whispers or thinks the line' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moth(37699919)])
+
+        [%(<pushStream id="thoughts"/>[General][Mallory] "#{fidon_search_line}"<popStream/>),
+         %(<preset id='speech'>Mallory says</preset>, "#{fidon_search_line}"),
+         %(<pushStream id="whispers"/><preset id="whisper">Mallory whispers,</preset> "#{fidon_search_line}"<popStream/>)]
+          .each { |line| game_sends(line) }
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #37699919'])
+      end
+
+      # The legacy stream (lich-5 with --keep-fe-string) sends no <a exist>
+      # links, so a search line names its corpse only by noun, the way
+      # lich-5's dr_legacy_hunt.xml fixture shows it. With no id there is no
+      # telling which corpse was searched, and skipping a corpse nobody
+      # searched would lose its loot, so the search is sent as before.
+      it 'marks nothing and goes on searching when the search line names no corpse by id (the legacy stream)' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(44308409)])
+
+        game_sends("Corwin bends over the moradu's corpse briefly.")
+        lp.dispose_body(loot_game_state)
+
+        expect(lp.instance_variable_get(:@corpses_searched_by_others)).to eq({})
+        expect(sent).to eq(['loot #44308409'])
+      end
+
+      it 'does not take the searcher for the corpse' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 10208088, noun: 'Fidon')])
+
+        game_sends(fidon_search_line)
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #10208088'])
+      end
+
+      it 'says in debug mode which search it skips and why' do
+        $debug_mode_ct = true
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moth(37699919)])
+
+        game_sends(fidon_search_line)
+        lp.dispose_body(loot_game_state)
+
+        expect(displayed_messages).to include('corpse-track: skip loot #37699919 (another player already searched it)')
+      ensure
+        $debug_mode_ct = false
+      end
+
+      it 'forgets a search two minutes after it was seen' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([])
+        searched_at = Time.now
+        allow(Time).to receive(:now).and_return(searched_at)
+        game_sends(fidon_search_line)
+
+        allow(Time).to receive(:now).and_return(searched_at + 119)
+        lp.dispose_body(loot_game_state)
+        expect(lp.instance_variable_get(:@corpses_searched_by_others).keys).to eq([37699919])
+
+        allow(Time).to receive(:now).and_return(searched_at + 120)
+        lp.dispose_body(loot_game_state)
+        expect(lp.instance_variable_get(:@corpses_searched_by_others)).to eq({})
+      end
+
+      # With loot_bodies off dispose_body never runs, but the hook still reads
+      # every search line, so the hook itself drops searches that have run
+      # out. Otherwise every other player's search in a session would stay in
+      # the table.
+      it 'drops run-out searches as new lines come in, with loot_bodies off' do
+        lp = started_loot_process(loot_bodies: false)
+        Lich::DragonRealms::Creature._set_room([])
+        first_search_at = Time.now
+        allow(Time).to receive(:now).and_return(first_search_at)
+        (1..500).each { |n| game_sends(fidon_search_line.sub('37699919', (37_600_000 + n).to_s)) }
+
+        allow(Time).to receive(:now).and_return(first_search_at + 3600)
+        game_sends(fidon_search_line)
+
+        expect(lp.instance_variable_get(:@corpses_searched_by_others)).to eq(37699919 => first_search_at + 3600)
+      end
     end
   end
 
