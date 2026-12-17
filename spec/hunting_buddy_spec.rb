@@ -5500,7 +5500,7 @@ RSpec.describe HuntingBuddy do
       loot = LootProcess.allocate
       { loot_specials: [], gem_nouns: [], box_nouns: %w[coffer strongbox], box_loot_limit: 30, current_box_count: 29 }
         .each { |name, value| loot.instance_variable_set(:"@#{name}", value) }
-      %w[container-full pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
       allow(loot).to receive(:pause)
       allow(DRC).to receive(:bput).with('stow coffer', any_args) do |_command, *patterns|
         line = "You put your coffer in your traveler's pack."
