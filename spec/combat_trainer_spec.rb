@@ -13475,18 +13475,87 @@ RSpec.describe LootProcess do
       expect(DRC).not_to have_received(:bput).with('dissect rat', any_args)
     end
 
-    it 'falls back to a bare dissect for the nil-corpse retry' do
+    # A bare `dissect` acts on whichever corpse the game picks, not the one
+    # chosen by id, so without a corpse nothing is sent.
+    it 'sends no dissect and returns false without a corpse' do
       allow(DRC).to receive(:bput).and_return('You succeed in dissecting the corpse')
-      build_dissect_loot.send(:dissected?, nil, dissect_game_state)
-      expect(DRC).to have_received(:bput).with('dissect', any_args)
+      lp = build_dissect_loot
+
+      result = lp.send(:dissected?, nil, dissect_game_state)
+
+      expect(DRC).not_to have_received(:bput)
+      expect(result).to be false
+      expect(lp.instance_variable_get(:@dissected_corpse_ids)).to be_empty
     end
 
-    it 'retries with a bare dissect when the corpse "would probably object"' do
-      responses = ['would probably object', 'You succeed in dissecting the corpse']
-      allow(DRC).to receive(:bput) { responses.shift }
-      build_dissect_loot.send(:dissected?, corpse, dissect_game_state)
-      expect(DRC).to have_received(:bput).with('dissect #111', any_args)
-      expect(DRC).to have_received(:bput).with('dissect', any_args)
+    # The game refuses this corpse. Retrying with a bare `dissect` would hit
+    # whatever corpse the game picks, and while the game kept refusing, the
+    # retry called itself again with no bound (one log showed 12 sends in 3 s).
+    context 'when the game refuses to let the corpse be dissected' do
+      let(:sent) { [] }
+
+      # Answer every dissect with the same refusal, as the game does, and stop
+      # the example if the method keeps sending.
+      def refuse_every_dissect_with(line)
+        allow(DRC).to receive(:bput) do |command, *_patterns|
+          sent << command
+          raise "still sending after #{sent.size} dissects" if sent.size >= 25
+
+          line
+        end
+      end
+
+      {
+        'should be left alone'  => 'Perhaps the juvenile wyvern should be left alone.',
+        'would probably object' => 'would probably object'
+      }.each do |phrase, line|
+        it "sends one dissect by id and no bare dissect on '#{phrase}'" do
+          refuse_every_dissect_with(line)
+
+          build_dissect_loot.send(:dissected?, corpse, dissect_game_state)
+
+          expect(sent).to eq(['dissect #111'])
+        end
+
+        it "returns false and does not record the corpse on '#{phrase}'" do
+          refuse_every_dissect_with(line)
+          lp = build_dissect_loot
+
+          result = lp.send(:dissected?, corpse, dissect_game_state)
+
+          expect(result).to be false
+          expect(lp.instance_variable_get(:@dissected_corpse_ids)).to be_empty
+        end
+
+        it "keeps the noun dissectable and dissection on after '#{phrase}'" do
+          refuse_every_dissect_with(line)
+          gs = dissect_game_state
+          lp = build_dissect_loot
+
+          lp.send(:dissected?, corpse, gs)
+
+          expect(gs).not_to have_received(:undissectable)
+          expect(gs).not_to have_received(:construct)
+          expect(lp.instance_variable_get(:@dissect)).to be true
+        end
+      end
+
+      it 'dissects the next corpse by its own id after a refusal' do
+        replies = ['Perhaps the juvenile wyvern should be left alone.', 'You succeed in dissecting the corpse']
+        allow(DRC).to receive(:bput) do |command, *_patterns|
+          sent << command
+          replies.shift
+        end
+        next_corpse = OpenStruct.new(id: 222, noun: 'rat', name: 'a giant rat')
+        lp = build_dissect_loot
+
+        lp.send(:dissected?, corpse, dissect_game_state)
+        result = lp.send(:dissected?, next_corpse, dissect_game_state)
+
+        expect(sent).to eq(['dissect #111', 'dissect #222'])
+        expect(result).to be true
+        expect(lp.instance_variable_get(:@dissected_corpse_ids)).to eq([222])
+      end
     end
 
     it 'marks a construct by noun when rituals do not work on it' do
@@ -13605,14 +13674,14 @@ RSpec.describe LootProcess do
         expect(result).to be false
       end
 
-      it 'does not retry the bare dissect it falls back to without a corpse' do
+      it 'sends nothing at all without a corpse, even with dissect_retry_once on' do
         Lich::DragonRealms::Creature._set_room([corpse])
         answer_dissects(fumble, success)
         lp = fumble_loot(dissect_retry_once: true)
 
         result = lp.send(:dissected?, nil, dissect_game_state)
 
-        expect(dissects.map(&:first)).to eq(['dissect'])
+        expect(dissects).to be_empty
         expect(fputs).to be_empty
         expect(result).to be false
       end

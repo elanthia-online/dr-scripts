@@ -1780,27 +1780,30 @@ class LootProcess
   # ("You'll gain no insights from this attempt") does not always ruin the
   # corpse, so with skinning.dissect_retry_once set the same corpse is tried
   # once more by id, after roundtime, while it is still lying dead in the room.
-  # A nil corpse falls back to a bare `dissect` on the game's current corpse,
-  # and is never retried.
+  # Without a corpse nothing is sent: a bare `dissect` would act on whichever
+  # corpse the game picks. A refusal ("would probably object", "should be left
+  # alone") is not retried either.
   #
   # @api private
-  # @param corpse [#id, #noun, nil] the dead roster entry to dissect, or nil for
-  #   a bare `dissect`
+  # @param corpse [#id, #noun, nil] the dead roster entry to dissect; nil sends
+  #   nothing and returns false
   # @param game_state [GameState] read for dissectable nouns; told about
   #   constructs and nouns that cannot be dissected
   # @param retry_fumble [Boolean] whether a fumble may still be retried; false
   #   on the retry itself, so a corpse is tried at most twice
   # @return [Boolean, nil] true when the corpse was dissected now or earlier;
-  #   false when it was not (skills locked, fumbled, refused, or no reply);
-  #   nil when the noun is not dissectable
+  #   false when it was not (no corpse, skills locked, fumbled, refused, or no
+  #   reply); nil when the noun is not dissectable
   # @note Sends `dissect` and waits for roundtime before a retry. May turn
   #   dissection off for the rest of the run (below Circle 10).
   def dissected?(corpse, game_state, retry_fumble: true)
-    mob_noun = corpse&.noun
+    return false unless corpse
+
+    mob_noun = corpse.noun
     return unless game_state.dissectable?(mob_noun)
     # Already dissected this corpse -> it's dissected; don't re-fire dissect at a
     # corpse still lingering dead in the roster until it decays.
-    if corpse && @dissected_corpse_ids.include?(corpse.id)
+    if @dissected_corpse_ids.include?(corpse.id)
       echo("corpse-track: skip dissect ##{corpse.id} (already dissected)") if $debug_mode_ct
       return true
     end
@@ -1811,10 +1814,7 @@ class LootProcess
       return false if DRSkill.getxp('First Aid') == 34
     end
 
-    # Address the specific corpse by id; a nil corpse (the 'would probably object'
-    # retry below) falls back to a bare `dissect` on the game's current corpse.
-    dissect_command = corpse ? "dissect ##{corpse.id}" : 'dissect'
-    case DRC.bput(dissect_command,
+    case DRC.bput("dissect ##{corpse.id}",
                   /^[^"]*?You'll gain no insights from this attempt/,
                   /^[^"]*?You succeed in dissecting the corpse/,
                   '^What exactly are you trying to dissect',
@@ -1834,10 +1834,8 @@ class LootProcess
                   /^[^"]*?With less concern than you'd give a fresh corpse/i,
                   /^[^"]*?Rituals do not work upon constructs/i)
     when /You succeed in dissecting the corpse/, /You learn something/i, /With less concern than you'd give a fresh corpse/
-      if corpse
-        @dissected_corpse_ids << corpse.id
-        echo("corpse-track: mark ##{corpse.id} dissected") if $debug_mode_ct
-      end
+      @dissected_corpse_ids << corpse.id
+      echo("corpse-track: mark ##{corpse.id} dissected") if $debug_mode_ct
       return true
     when /You'll gain no insights from this attempt/
       return false unless retry_fumble && @dissect_retry_once && corpse_present?(corpse)
@@ -1866,7 +1864,10 @@ class LootProcess
       @dissect = false
       return false
     when /would probably object/, /should be left alone./
-      return dissected?(nil, game_state)
+      # The game refuses this corpse. A bare `dissect` would act on whichever
+      # corpse the game picks instead, and kept repeating while the game kept
+      # refusing, so the corpse is left undissected.
+      return false
     end
     return false
   end
