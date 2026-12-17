@@ -22441,7 +22441,13 @@ RSpec.describe 'CTTargets creature picks and FACE/ENGAGE sends' do
 
       CTTargets.engage
 
-      expect(DRC).to have_received(:bput).with('engage', *CTTargets::ENGAGE_REPLIES)
+      expect(DRC).to have_received(:bput).with(
+        'engage',
+        /^You (are already|begin to) (stealthily )?(advanc(e|ing)|at melee)/,
+        /^There is nothing else/,
+        /is already quite dead/,
+        /^What do you want to advance towards/
+      )
     end
 
     it 'reads an advance, a quoted advance and a dead target apart' do
