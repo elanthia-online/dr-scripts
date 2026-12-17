@@ -40,10 +40,15 @@ module CTGameLine
   end
 end
 
-# Live, hostile creatures (keyed by stable <crtrStatus> id) minus any that an
-# `ignored_npcs` entry names by noun or full name (CreatureInstance#matches?,
-# case-insensitive). Player pets live in that list, so they never become
-# appraisal or manipulation targets.
+# Which live creature combat-trainer acts on, and the FACE and ENGAGE
+# commands that turn to it or close on it. The processes pick live creatures
+# here rather than reading Creature themselves (corpses are LootProcess's).
+# The noun list GameState#npcs counts (from DRRoom) does not come from here.
+#
+# The roster is the live, hostile creatures (keyed by stable <crtrStatus> id)
+# minus any that an `ignored_npcs` entry names by noun or full name
+# (CreatureInstance#matches?, case-insensitive). Player pets live in that
+# list, so they never become appraisal or manipulation targets.
 #
 # A creature whose name has not arrived yet is left out too. <crtrStatus>
 # registers a creature by id first, with no noun or name, and the name comes
@@ -52,7 +57,22 @@ end
 # the hostile flag like any creature, so an ignored pet would otherwise be
 # picked in that window. It becomes selectable on the first tick after its
 # name lands.
+#
+# The FACE and ENGAGE commands go out through DRC.bput here, with the reply
+# patterns each caller waits for. A caller that sends FACE without waiting
+# for a reply (fput) takes the command from here and sends it itself.
 module CTTargets
+  # The command that turns to whichever creature the game picks next.
+  FACE_NEXT = 'face next'
+
+  # Every reply ENGAGE waits for: advancing or already at melee, nothing to
+  # advance on, or a dead target.
+  ENGAGE_REPLIES = [/^You (are already|begin to) (stealthily )?(advanc(e|ing)|at melee)/, /^There is nothing else/, /is already quite dead/, /^What do you want to advance towards/].freeze
+
+  # The ENGAGE replies that mean the advance is under way, as the bput
+  # result (the matched text) reads.
+  ADVANCING_REPLIES = [/You are already advancing/, /You begin to advance/, /You begin to stealthily advance/].freeze
+
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting: nouns
   #   or full names (or a phrase of several words from a name) to leave out.
   # @return [Array<Lich::DragonRealms::CreatureInstance>] the live, hostile,
@@ -64,6 +84,78 @@ module CTTargets
         (creature.noun && ignored.include?(creature.noun)) ||
         ignored.any? { |entry| creature.matches?(entry) }
     end
+  end
+
+  # The next creature to act on: the first in {.unignored} whose id is not in
+  # +skip_ids+.
+  #
+  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
+  # @param skip_ids [Array<Integer>] ids already dealt with, e.g. creatures
+  #   already appraised
+  # @return [Lich::DragonRealms::CreatureInstance, nil] nil when every
+  #   selectable creature is skipped or none is there
+  def self.next_live(ignored_npcs, skip_ids = [])
+    unignored(ignored_npcs).find { |creature| !skip_ids.include?(creature.id) }
+  end
+
+  # The first creature in {.unignored} with exactly this noun.
+  #
+  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
+  # @param noun [String] a creature noun, e.g. a spell's or battle cry's
+  #   target_enemy setting
+  # @return [Lich::DragonRealms::CreatureInstance, nil] nil when no
+  #   selectable creature has that noun
+  def self.with_noun(ignored_npcs, noun)
+    unignored(ignored_npcs).find { |creature| creature.noun == noun }
+  end
+
+  # Whether the creature with this id is known to the creature registry and
+  # flagged dead. A creature the registry does not know (gone, or a nil id)
+  # is not dead.
+  #
+  # @param id [Integer, nil] a <crtrStatus> creature id
+  # @return [Boolean]
+  def self.dead?(id)
+    creature = Lich::DragonRealms::Creature[id]
+    creature ? creature.crtr_flag?(:dead) : false
+  end
+
+  # The FACE command for a creature chosen by noun: FACE #id for the first
+  # selectable creature with that noun, else FACE <noun>, which the game
+  # resolves on its own.
+  #
+  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
+  # @param noun [String] the creature noun to face
+  # @return [String] the command, e.g. "face #111" or "face kobold"
+  def self.face_command(ignored_npcs, noun)
+    target = with_noun(ignored_npcs, noun)
+    target ? "face ##{target.id}" : "face #{noun}"
+  end
+
+  # Sends FACE NEXT and waits for one of +replies+.
+  #
+  # @param replies [Array<String, Regexp>] the reply patterns the caller acts on
+  # @return [String] what DRC.bput matched, '' when no reply came in time
+  # @note Sends a game command.
+  def self.face_next(*replies)
+    DRC.bput(FACE_NEXT, *replies)
+  end
+
+  # Sends ENGAGE and waits for one of {ENGAGE_REPLIES}. Pausing while the
+  # advance runs is the caller's part (see {.advancing?}).
+  #
+  # @return [String] what DRC.bput matched, '' when no reply came in time
+  # @note Sends a game command.
+  def self.engage
+    DRC.bput('engage', *ENGAGE_REPLIES)
+  end
+
+  # Whether an {.engage} reply means the advance is under way.
+  #
+  # @param reply [String] what {.engage} returned
+  # @return [Boolean]
+  def self.advancing?(reply)
+    ADVANCING_REPLIES.any? { |pattern| pattern.match?(reply) }
   end
 end
 
@@ -3636,8 +3728,7 @@ class SpellProcess
   #
   # @return [Boolean]
   def pattern_target_dead?
-    creature = Lich::DragonRealms::Creature[@pattern_target_id]
-    creature ? creature.crtr_flag?(:dead) : false
+    CTTargets.dead?(@pattern_target_id)
   end
 
   # Drops a prepared spell whose target pattern sits on a dead creature,
@@ -4303,7 +4394,7 @@ class SpellProcess
     ready_spells = @offensive_spells.select do |spell|
       next false if spell_disabled?(spell['abbrev'])
       next false if shock_warning_cooldown?(spell['abbrev'])
-      next false if spell['target_enemy'] && CTTargets.unignored(@ignored_npcs).none? { |c| c.noun == spell['target_enemy'] }
+      next false if spell['target_enemy'] && CTTargets.with_noun(@ignored_npcs, spell['target_enemy']).nil?
       next false if spell['min_threshold'] && game_state.npcs.length < spell['min_threshold']
       next false if spell['max_threshold'] && game_state.npcs.length > spell['max_threshold']
       next false if spell['expire'] && !Flags["ct-#{spell['abbrev']}"]
@@ -4415,8 +4506,7 @@ class SpellProcess
     echo("prepare spell: #{data}") if $debug_mode_ct
     if data['target_enemy']
       echo("  Target found: #{data['target_enemy']}") if $debug_mode_ct
-      se_target = CTTargets.unignored(@ignored_npcs).find { |c| c.noun == data['target_enemy'] }
-      fput(se_target ? "face ##{se_target.id}" : "face #{data['target_enemy']}")
+      fput(CTTargets.face_command(@ignored_npcs, data['target_enemy']))
     end
 
     command = 'prep'
@@ -5235,7 +5325,7 @@ class AbilityProcess
     Flags.reset('ct-battle-cry-not-facing')
 
     battle_cries = @battle_cries
-                   .select { |battle_cry| battle_cry['target_enemy'] ? CTTargets.unignored(@ignored_npcs).any? { |c| c.noun == battle_cry['target_enemy'] } : true }
+                   .select { |battle_cry| battle_cry['target_enemy'] ? CTTargets.with_noun(@ignored_npcs, battle_cry['target_enemy']) : true }
                    .select { |battle_cry| battle_cry['min_threshold'] ? game_state.npcs.length >= battle_cry['min_threshold'] : true }
                    .select { |battle_cry| battle_cry['max_threshold'] ? game_state.npcs.length <= battle_cry['max_threshold'] : true }
 
@@ -5251,7 +5341,7 @@ class AbilityProcess
 
       command = battle_cry_data['command']
       if battle_cry_data['target_enemy']
-        bc_target = CTTargets.unignored(@ignored_npcs).find { |c| c.noun == battle_cry_data['target_enemy'] }
+        bc_target = CTTargets.with_noun(@ignored_npcs, battle_cry_data['target_enemy'])
         command += " at " + (bc_target ? "##{bc_target.id}" : battle_cry_data['target_enemy'])
       end
 
@@ -5263,7 +5353,7 @@ class AbilityProcess
       waitrt?
       if Flags['ct-battle-cry-not-facing']
         # Oops, you're not actually facing an enemy to roar/scream at
-        case DRC.bput('face next', 'You turn', 'There is nothing else to face', 'Face what')
+        case CTTargets.face_next('You turn', 'There is nothing else to face', 'Face what')
         when 'You turn'
           # Let's try that again... (bounded so a long face-next chain can't recurse unboundedly)
           check_battle_cries(game_state, retries + 1) if retries < 5
@@ -5628,7 +5718,7 @@ class TrainerProcess
     when /^PrayerMat$/i
       pray_mat(game_state)
     when /^Recall$/i
-      recall_target = CTTargets.unignored(@ignored_npcs).first
+      recall_target = CTTargets.next_live(@ignored_npcs)
       DRC.bput("recall ##{recall_target.id}", 'Roundtime', 'You are far too occupied', 'You search your mind') if recall_target
     when /^Barb Research Augmentation$/i
       DRC.bput('meditate research monkey', /^You clear your mind and begin to meditate/, /^What did you want to research/)
@@ -5949,7 +6039,7 @@ class TrainerProcess
 
     case DRC.bput('analyze', 'roundtime', 'Analyze what', 'Your analysis reveals a massive opening', /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/, 'You fail to find any holes', 'There is nothing else', 'Face what', 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack', 'Bumbling, you slip') # unless
     when 'Analyze what'
-      face_reply = DRC.bput('face next', 'There is nothing else', 'You turn', 'What are you trying', 'Face what')
+      face_reply = CTTargets.face_next('There is nothing else', 'You turn', 'What are you trying', 'Face what')
       game_state.engage if ['There is nothing else', 'What are you trying'].include?(face_reply)
       new_target = face_reply == 'You turn'
       next_count = new_target && !turned ? fail_count : fail_count + 1
@@ -5985,7 +6075,7 @@ class TrainerProcess
   def appraise(game_state, modifier)
     return if game_state.retreating?
 
-    target = CTTargets.unignored(@ignored_npcs).find { |c| !@no_app.include?(c.id) }
+    target = CTTargets.next_live(@ignored_npcs, @no_app)
     return unless target
     return if DRSkill.getrank('Appraisal') < 76
     return if DRC.bput("app ##{target.id} #{modifier}", 'Taking stock of', 'It\'s dead', 'You can\'t determine anything about this creature.', 'I could not find', 'You cannot appraise that', 'roundtime', '^Perhaps that', 'Appraise what') != 'Perhaps that'
@@ -6409,7 +6499,7 @@ class AttackProcess
 
     # reget patterns only match the game's own lines, not other players' speech/ESP.
     if reget(5, '^[^"]*?flying too high for you to attack')
-      case DRC.bput('face next', 'There is nothing', 'You turn to face', 'Face what')
+      case CTTargets.face_next('There is nothing', 'You turn to face', 'Face what')
       when 'There is nothing'
         pause 5
       end
@@ -6840,7 +6930,7 @@ class AttackProcess
     when 'What are you', 'There is nothing'
       return false unless action.include?('whip')
 
-      fput('face next')
+      fput(CTTargets::FACE_NEXT)
       return false
     end
     true
@@ -8420,25 +8510,33 @@ class GameState
     sheath_offhand_weapon(skill)
   end
 
+  # Closes to melee on the current target when engaging is allowed: War
+  # Stomp, pounce or a shield rush first when one is elected and goes off,
+  # else ENGAGE, pausing 2 seconds while the advance runs.
+  #
+  # @return [Object, nil] nil when engaging is not allowed or an engage
+  #   ability went off; else what the pause after an advancing reply
+  #   returned, or nil when the reply was not an advance
+  # @note Sends game commands (STOMP, POUNCE, MANEUVER or ENGAGE).
   def engage
     return unless can_engage?
     return if stomp
     return if pounce
     return if rush
 
-    case DRC.bput("engage", /^You (are already|begin to) (stealthily )?(advanc(e|ing)|at melee)/, /^There is nothing else/, /is already quite dead/, /^What do you want to advance towards/)
-    when /You are already advancing/, /You begin to advance/, /You begin to stealthily advance/
-      pause 2
-    end
+    advance
   end
 
+  # ENGAGE without trying War Stomp, pounce or a shield rush first, pausing 2
+  # seconds while the advance runs.
+  #
+  # @return [Object, nil] nil when engaging is not allowed or the reply was
+  #   not an advance; else what the pause returned
+  # @note Sends a game command (ENGAGE).
   def engage_slow
     return unless can_engage?
 
-    case DRC.bput("engage", /^You (are already|begin to) (stealthily )?(advanc(e|ing)|at melee)/, /^There is nothing else/, /is already quite dead/, /^What do you want to advance towards/)
-    when /You are already advancing/, /You begin to advance/, /You begin to stealthily advance/
-      pause 2
-    end
+    advance
   end
 
   def rush
@@ -8491,7 +8589,7 @@ class GameState
       Flags.reset('war-stomp-ready')
       if DRSpells.active_spells.include?('Heitak')
         waitrt?
-        DRC.bput('face next', *FACE_NEXT_REPLIES)
+        CTTargets.face_next(*FACE_NEXT_REPLIES)
         DRC.bput('stomp', *STOMP_REPLIES)
       end
       true
@@ -9772,6 +9870,18 @@ class GameState
 
   private
 
+  # Sends ENGAGE through {CTTargets.engage} and pauses 2 seconds when the
+  # reply says the advance is under way, so the next command does not cut it
+  # short.
+  #
+  # @return [Object, nil] what the pause returned, or nil when the reply was
+  #   not an advance (nothing to advance on, a dead target, no reply)
+  # @note Sends a game command (ENGAGE).
+  # @api private
+  def advance
+    pause 2 if CTTargets.advancing?(CTTargets.engage)
+  end
+
   # The skills from an offhand picker's list it may still train this hunt:
   # those with a weapon in weapon_training (Tactics needs none), minus the
   # skills suppressed for the offhand. gain_check deletes a suppressed skill
@@ -10033,7 +10143,7 @@ class GameState
               when 'You need to hold' then :no_weapon
               when 'You fail to find any' then :no_holes
               when 'Analyze what?'
-                DRC.bput('face next', 'There is nothing else', 'You turn', 'What are you trying', 'Face what') == 'You turn' ? :turned : :no_target
+                CTTargets.face_next('There is nothing else', 'You turn', 'What are you trying', 'Face what') == 'You turn' ? :turned : :no_target
               when 'What are you trying to attack?' then :no_target
               when '' then :timeout
               else store_analyze_combo(reply)

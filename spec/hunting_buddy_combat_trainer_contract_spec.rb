@@ -85,6 +85,7 @@ require_relative 'support/hunt_loop_harness'
 
 load_lic_class('hunting-buddy.lic', 'HuntingBuddy')
 load_lic_module('combat-trainer.lic', 'CTGameLine')
+load_lic_module('combat-trainer.lic', 'CTTargets')
 load_lic_module('combat-trainer.lic', 'CTItemNames')
 load_lic_module('combat-trainer.lic', 'CTHands')
 load_lic_class('combat-trainer.lic', 'LootProcess')
