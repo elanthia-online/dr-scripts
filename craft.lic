@@ -798,25 +798,31 @@ class Craft
     DRCC.stow_crafting_item('lumber', @bag, @belt)
   end
 
-  # Herbs is a hash of Key/Value pairs (HerbName => Count)
+  # The name a recipe flower's prepared stacks are got and counted by. By
+  # name the game reaches only the fresh flowers as "blue flower" or "red
+  # flower", and a fresh flower can't go in a remedy ("The flowers must
+  # first be prepared before it can be combined with anything else.",
+  # 2026-12-17 player log), so only the prepared name is checked.
+  PREPARED_FLOWER_NAMES = { 'red flower' => 'dried flower', 'blue flower' => 'crushed flower' }.freeze
+
+  # Herbs is a hash of Key/Value pairs (HerbName => Count). A flower is
+  # checked by its prepared name alone ({PREPARED_FLOWER_NAMES}): the fresh
+  # one, checked first before, was counted as the herb on hand, so a stack
+  # of a few fresh flowers sent craft foraging on every run (2026-12-17
+  # player report: two dozen fresh stacks in the pack).
   def check_alchemy_herbs(herbs)
     echo("Craft: check_alchemy_herbs herbs=#{herbs}") if @debug
     short = {}
     herbs.each do |herb, required|
-      names = [herb]
-      names << 'dried flower' if herb == 'red flower'
-      names << 'crushed flower' if herb == 'blue flower'
+      name = PREPARED_FLOWER_NAMES.fetch(herb, herb)
 
       count = 0
       held = nil
-      names.each do |name|
-        case DRC.bput("get my #{name}", 'You get', 'You are already', 'What were you')
-        when 'You get', 'You are already'
-          count = DRC.bput("count my #{name}", 'You count out \d+ pieces').scan(/\d+/).first.to_i
-          held = name
-          echo("Craft: check_alchemy_herbs found name=#{name} count=#{count} required=#{required}") if @debug
-          break
-        end
+      case DRC.bput("get my #{name}", 'You get', 'You are already', 'What were you')
+      when 'You get', 'You are already'
+        count = DRC.bput("count my #{name}", 'You count out \d+ pieces').scan(/\d+/).first.to_i
+        held = name
+        echo("Craft: check_alchemy_herbs found name=#{name} count=#{count} required=#{required}") if @debug
       end
       echo("Craft: check_alchemy_herbs missing herb=#{herb} required=#{required}") if @debug && held.nil?
 
