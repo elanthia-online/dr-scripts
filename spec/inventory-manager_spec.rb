@@ -1,9 +1,14 @@
 # frozen_string_literal: true
 
+require 'fileutils'
+require 'json'
+require 'tmpdir'
 require_relative 'spec_helper'
 
 load_lic_class('inventory-manager.lic', 'InventoryManager')
 load_lic_class('inventory-manager.lic', 'InventoryManagerGui')
+load_lic_class('inventory-manager.lic', 'InventoryManagerGtkGui')
+load_lic_class('inventory-manager.lic', 'InventoryManagerWebGui')
 
 RSpec.describe InventoryManager do
   describe '.search_matcher' do
@@ -855,7 +860,9 @@ RSpec.describe InventoryManagerGui do
       expect(gui.detail_for(row, true)).to eq('in vault')
     end
   end
+end
 
+RSpec.describe InventoryManagerGtkGui do
   describe '#refill' do
     # Stands in for Gtk::TreeStore: append_row only needs append to hand back
     # something it can index, so each appended row is a plain hash.
@@ -924,6 +931,493 @@ RSpec.describe InventoryManagerGui do
       items_for('/^(a+)+\\1$/')
 
       expect(status.text).to end_with('(pattern took too long, results incomplete)')
+    end
+  end
+end
+
+RSpec.describe 'inventory-manager GUI selection' do
+  let(:webui_api) { Module.new { def self.webui_contract_version = '2.54.0' } }
+  let(:presentation) { true }
+  let(:webui) do
+    enabled = presentation
+    Module.new { define_singleton_method(:presentation_enabled?) { enabled } }
+  end
+
+  context 'on a Lich with the native WebUI' do
+    before do
+      stub_const('Lich::API', webui_api)
+      stub_const('Lich::WebUI', webui)
+    end
+
+    it 'uses the native page' do
+      expect(InventoryManagerGui.view_class).to eq(InventoryManagerWebGui)
+    end
+
+    it 'still uses the native page where HAVE_GTK is the compatibility shim' do
+      stub_const('HAVE_GTK', true)
+
+      expect(InventoryManagerGui.view_class).to eq(InventoryManagerWebGui)
+    end
+
+    context 'with windows turned off (--no-gui)' do
+      let(:presentation) { false }
+
+      it 'opens nothing, since HAVE_GTK is false there too' do
+        stub_const('HAVE_GTK', false)
+
+        expect(InventoryManagerGui.view_class).to be_nil
+      end
+    end
+
+    context 'with a contract major version this page was not written for' do
+      let(:webui_api) { Module.new { def self.webui_contract_version = '3.0.0' } }
+
+      it 'falls back to the GTK window' do
+        stub_const('HAVE_GTK', true)
+
+        expect(InventoryManagerGui.view_class).to eq(InventoryManagerGtkGui)
+      end
+    end
+  end
+
+  context 'on Lich 5.26.0, whose Lich::API has no WebUI methods and which loads GTK' do
+    before { stub_const('Lich::API', Module.new { def self.active_sessions = [] }) }
+
+    it 'uses the GTK window' do
+      stub_const('HAVE_GTK', true)
+
+      expect(InventoryManagerGui.view_class).to eq(InventoryManagerGtkGui)
+    end
+  end
+
+  context 'on a Lich that can open no window' do
+    it 'finds no window' do
+      hide_const('HAVE_GTK')
+
+      expect(InventoryManagerGui.view_class).to be_nil
+    end
+
+    it 'says so and points at the text commands from gui' do
+      hide_const('HAVE_GTK')
+      allow(DRC).to receive(:message)
+
+      InventoryManager.allocate.launch_gui
+
+      expect(DRC).to have_received(:message).with(a_string_including('needs a Lich session that can open windows'))
+      expect(DRC).to have_received(:message).with('The text commands still work: ;inventory-manager list <name>, ;inventory-manager search <item>')
+    end
+  end
+end
+
+RSpec.describe InventoryManagerGui do
+  let(:row) { described_class::Row }
+
+  describe '#build_tree' do
+    let(:gui) do
+      described_class.allocate.tap do |g|
+        g.instance_variable_set(:@rows, [
+                                  described_class.parse_row('Alpha', 'a leather backpack (worn) (character)'),
+                                  described_class.parse_row('Alpha', 'a red pouch (in container - a leather backpack) (character)'),
+                                  described_class.parse_row('Alpha', 'a gem (nested container - a red pouch (in container - a leather backpack)) (character)'),
+                                  described_class.parse_row('Beta', 'a sack (in vault) (vault)')
+                                ])
+      end
+    end
+
+    it 'lists every parent before its children, with keys unique within the build' do
+      rows = gui.build_tree(query: '', character: nil, nest: true).rows
+
+      expect(rows.map(&:key).uniq.length).to eq(rows.length)
+      rows.each_with_index do |tree_row, index|
+        next unless tree_row.parent
+
+        expect(rows.first(index).map(&:key)).to include(tree_row.parent)
+      end
+    end
+
+    it 'nests containers under what holds them and counts each character' do
+      rows = gui.build_tree(query: '', character: nil, nest: true).rows
+      by_label = rows.to_h { |tree_row| [tree_row.label, tree_row] }
+
+      expect(by_label['a gem'].parent).to eq(by_label['a red pouch'].key)
+      expect(by_label['a red pouch'].parent).to eq(by_label['a leather backpack'].key)
+      expect(by_label['Alpha'].detail).to eq('3 items')
+      expect(by_label['a red pouch'].kind).to eq('container')
+    end
+
+    it 'describes what is shown in the status line' do
+      expect(gui.build_tree(query: '', character: nil, nest: true).status).to eq('4 items across 2 characters')
+      expect(gui.build_tree(query: 'gem', character: 'Alpha', nest: false).status).to eq('1 match for "gem"')
+    end
+  end
+
+  describe '#export_rows' do
+    let(:dir) { Dir.mktmpdir }
+    let(:gui) do
+      described_class.allocate.tap do |g|
+        g.instance_variable_set(:@db_path, File.join(dir, 'inventory.yaml'))
+        g.instance_variable_set(:@status_lines, [])
+        g.define_singleton_method(:show_status) { |text| @status_lines << text }
+        g.define_singleton_method(:show_status_link) { |text, uri, label| @status_lines << [text, uri, label] }
+      end
+    end
+
+    after { FileUtils.remove_entry(dir) }
+
+    it 'writes the RFC 4180 CSV the GUI has always written' do
+      allow(DRC).to receive(:message)
+      stub_const('DATA_DIR', dir)
+      rows = [
+        described_class.parse_row('Alpha', 'a "lucky" coin, worn smooth (in container - a red pouch) (character)'),
+        described_class.parse_row('Alpha', 'an agonite ingot (deed page 7, Metal - 3V 98Q) (register)')
+      ]
+
+      gui.export_rows('Alpha', rows, described_class::EXPORT_COLUMNS)
+
+      path = Dir[File.join(dir, 'inventory-alpha-*.csv')].first
+      expect(File.read(path)).to eq(<<~CSV)
+        Character,Source,Item,Container,Location,Nested,Worn,Note,Stored row
+        Alpha,Carried & Worn,"a ""lucky"" coin, worn smooth",a red pouch,,no,no,,"a ""lucky"" coin, worn smooth (in container - a red pouch) (character)"
+        Alpha,Deed Register,an agonite ingot,,,no,no,"page 7, Metal - 3V 98Q","an agonite ingot (deed page 7, Metal - 3V 98Q) (register)"
+      CSV
+      expect(gui.instance_variable_get(:@status_lines).last).to eq(['Exported 2 rows to', gui.file_uri(path), path])
+    end
+  end
+end
+
+RSpec.describe InventoryManagerWebGui do
+  # Records the component tree a render declares, the way Lich's TreeBuilder
+  # is driven: nested blocks are evaluated with the builder as self, so a
+  # render that reached for the GUI's own state from inside one would fail.
+  let(:builder_class) do
+    Class.new do
+      attr_reader :root, :submissions
+
+      def initialize
+        @root = { type: :page, props: {}, on: {}, children: [], cid: 'page' }
+        @stack = [@root]
+        @submissions = {}
+      end
+
+      %i[stack columns text_input select button checkbox group table text scroll].each do |type|
+        define_method(type) do |**props, &block|
+          parent = @stack.last
+          node = { type: type, props: props.except(:on), on: props.fetch(:on, {}), children: [],
+                   cid: "#{parent[:cid]}/#{type}:#{props[:key] || parent[:children].length}" }
+          parent[:children] << node
+          if block
+            @stack << node
+            instance_exec(self, &block)
+            @stack.pop
+          end
+          Struct.new(:cid).new(node[:cid])
+        end
+      end
+
+      def submit(terminal, inputs)
+        @submissions[terminal.cid] = inputs.map(&:cid)
+      end
+
+      def nodes(node = @root)
+        [node] + node[:children].flat_map { |child| nodes(child) }
+      end
+
+      def find(key)
+        nodes.find { |node| node[:props][:key] == key }
+      end
+    end
+  end
+
+  let(:manager) { Object.new }
+  let(:gui) do
+    described_class.new('data/inventory.yaml', 'version', manager).tap do |g|
+      g.instance_variable_set(:@rows, [
+                                InventoryManagerGui.parse_row('Alpha', 'a leather backpack (worn) (character)'),
+                                InventoryManagerGui.parse_row('Alpha', 'a red pouch (in container - a leather backpack) (character)'),
+                                InventoryManagerGui.parse_row('Beta', 'a sack (in vault) (vault)')
+                              ])
+      g.synchronize { g.redraw_view }
+    end
+  end
+
+  def render(gui)
+    builder_class.new.tap { |builder| gui.render(builder) }
+  end
+
+  before { allow(DRC).to receive(:message) }
+
+  describe '.table_rows' do
+    let(:tree) do
+      t = InventoryManagerGui::TreeRow
+      [t.new('r1', nil, 'Alpha', '2 items', 'character', ''),
+       t.new('r2', 'r1', 'Carried & Worn', '2 items', 'source', ''),
+       t.new('r3', 'r2', 'a leather backpack', 'container', 'container', 'a leather backpack'),
+       t.new('r4', 'r3', 'a red pouch', '', 'item', 'a red pouch')]
+    end
+
+    it 'expands only the characters when idle, everything while searching' do
+      expect(described_class.table_rows(tree, :default, '').select { |r| r[:expanded] }.map { |r| r[:key] }).to eq(['r1'])
+      expect(described_class.table_rows(tree, :default, 'pouch').select { |r| r[:expanded] }.map { |r| r[:key] }).to eq(%w[r1 r2 r3])
+    end
+
+    it 'follows Expand all and Collapse all, and never marks a leaf expanded' do
+      expect(described_class.table_rows(tree, :all, '').select { |r| r[:expanded] }.map { |r| r[:key] }).to eq(%w[r1 r2 r3])
+      expect(described_class.table_rows(tree, :none, 'pouch').none? { |r| r[:expanded] }).to be(true)
+    end
+
+    it 'maps each tree row to a keyed table row with string cells' do
+      expect(described_class.table_rows(tree, :none, '').last).to eq(key: 'r4', parent: 'r3', cells: { 'item' => 'a red pouch', 'details' => '' })
+    end
+
+    it 'stops at the contract row bound' do
+      stub_const('InventoryManagerWebGui::MAX_TABLE_ROWS', 3)
+
+      expect(described_class.table_rows(tree, :default, '').map { |r| r[:key] }).to eq(%w[r1 r2 r3])
+    end
+
+    it 'stops at the byte budget, keeping whole rows' do
+      budget = tree.first(2).sum { |t| described_class.row_bytes(t) }
+      stub_const('InventoryManagerWebGui::TABLE_BYTE_BUDGET', budget + 1)
+
+      expect(described_class.table_rows(tree, :default, '').map { |r| r[:key] }).to eq(%w[r1 r2])
+    end
+
+    it 'keeps 10,000 rows of long item names inside the 2 MiB message budget' do
+      long = "a #{'very ' * 30}long etched animite war hammer (closed)"
+      rows = Array.new(20_000) { |i| InventoryManagerGui::TreeRow.new("r#{i + 1}", i.zero? ? nil : 'r1', long, 'in a weathered leather backpack, worn', 'item', long) }
+
+      table = described_class.table_rows(rows, :all, '')
+
+      expect(table.length).to be <= described_class::MAX_TABLE_ROWS
+      expect(JSON.generate(table).bytesize).to be < 2 * 1024 * 1024
+    end
+  end
+
+  describe '#redraw_view' do
+    it 'notes in the status line when the table was cut' do
+      stub_const('InventoryManagerWebGui::MAX_TABLE_ROWS', 2)
+
+      gui.synchronize { gui.redraw_view }
+
+      expect(gui.snapshot[:status]).to eq('3 items across 2 characters -- showing the first 2 of 7 lines, search or pick a character to narrow it')
+    end
+
+    it 'drops a filter on a character that is no longer in the database' do
+      gui.character_changed('Gamma')
+
+      expect(gui.snapshot[:character]).to eq(InventoryManagerGui::ALL_CHARACTERS)
+    end
+  end
+
+  describe '#render' do
+    it 'declares the controls, the tree and the status line from state' do
+      builder = render(gui)
+      table = builder.nodes.find { |node| node[:type] == :table }
+
+      expect(builder.find('search')[:props]).to include(value: '', change_mode: :input, search: true)
+      expect(builder.find('character')[:props][:options].map { |o| o[:value] }).to eq(['All characters', 'Alpha', 'Beta'])
+      expect(builder.find('nest')[:props][:checked]).to be(true)
+      expect(table[:props]).to include(key: "tree-#{gui.snapshot[:revision]}", selection: :single, search_column: 'item')
+      expect(table[:props][:rows].map { |r| r[:cells]['item'] }).to include('Alpha', 'Carried & Worn', 'a leather backpack', 'a red pouch', 'Beta')
+      expect(table[:on].keys).to contain_exactly(:selection_change, :row_activate, :row_toggle)
+      expect(builder.find('status')[:props][:content]).to eq('3 items across 2 characters')
+      expect(builder.find('open-export')[:props][:hidden]).to be(true)
+      expect(builder.find('tree-box')[:props][:context_menu]).to eq('item-menu')
+      expect(builder.find('item-menu')[:children].map { |c| c[:props][:key] }).to eq(%w[menu-wiki menu-copy])
+      expect(builder.nodes.none? { |node| node[:props][:key].to_s.start_with?('copied-') }).to be(true)
+    end
+
+    it 'disables Scan while scans run, and without a manager' do
+      gui.scans_queued
+      expect(render(gui).find('scan')[:props][:disabled]).to be(true)
+
+      without = described_class.new('data/inventory.yaml', 'version', nil)
+      expect(render(without).find('scan')[:props][:disabled]).to be(true)
+    end
+
+    it 'shows Open file beside the exported path' do
+      gui.show_status_link('Exported 3 rows to', 'file:///tmp/x.csv', '/tmp/x.csv')
+
+      builder = render(gui)
+
+      expect(builder.find('open-export')[:props][:hidden]).to be(false)
+      expect(builder.find('status')[:props][:content]).to eq('Exported 3 rows to /tmp/x.csv')
+    end
+
+    it 'shows the name in a read-only box when no clipboard tool takes it' do
+      allow(gui).to receive(:copy_via_os).and_return(false)
+      gui.copy_to_clipboard('a red pouch')
+
+      builder = render(gui)
+
+      expect(builder.nodes.find { |node| node[:props][:key].to_s.start_with?('copied-') }[:props]).to include(value: 'a red pouch', read_only: true)
+      expect(builder.find('status')[:props][:content]).to eq('Copy the name from the box below the list.')
+      expect(DRC).to have_received(:message).with('Item name: a red pouch')
+    end
+
+    it 're-keys the table when the search changes, so the default expansion applies' do
+      before = render(gui).nodes.find { |node| node[:type] == :table }[:props][:key]
+      render(gui).find('search')[:on][:change].call(Struct.new(:payload).new({ value: 'pouch' }))
+      table = render(gui).nodes.find { |node| node[:type] == :table }
+
+      expect(table[:props][:key]).not_to eq(before)
+      expect(table[:props][:rows].map { |r| r[:cells]['item'] }).to eq(['Alpha', 'Carried & Worn', 'a leather backpack', 'a red pouch'])
+    end
+  end
+
+  describe 'selection, lookup and copy' do
+    let(:event) { Struct.new(:payload) }
+
+    before { allow(gui).to receive(:refresh) }
+
+    it 'looks up the row selected in the current table only' do
+      builder = render(gui)
+      table = builder.nodes.find { |node| node[:type] == :table }
+      pouch = table[:props][:rows].find { |r| r[:cells]['item'] == 'a red pouch' }
+      allow(gui).to receive(:open_uri)
+
+      table[:on][:selection_change].call(event.new({ rows: [pouch[:key]] }))
+      builder.find('menu-wiki')[:on][:activate].call(event.new({}))
+
+      expect(gui).to have_received(:open_uri).with("#{InventoryManagerGui::WIKI_SEARCH}red%20pouch")
+
+      gui.search_changed('sack')
+      table[:on][:selection_change].call(event.new({ rows: [pouch[:key]] }))
+      expect(gui.selected_term).to eq('')
+    end
+
+    it 'copies through the system clipboard tool when there is one' do
+      allow(gui).to receive(:copy_via_os).and_return(true)
+
+      gui.copy_to_clipboard('a red pouch')
+
+      expect(DRC).to have_received(:message).with('Copied: a red pouch')
+      expect(gui.snapshot[:copied]).to be_nil
+    end
+  end
+
+  describe 'Scan' do
+    let(:future) do
+      Class.new do
+        attr_reader :callbacks
+
+        def initialize = @callbacks = []
+        def then(&block) = @callbacks << block
+      end.new
+    end
+    let(:modal) { {} }
+
+    before do
+      opened = modal
+      handed = future
+      stub_const('Lich::API', Module.new do
+        define_singleton_method(:webui_modal) do |**options, &content|
+          opened[options[:id]] = options.merge(content: content)
+          handed
+        end
+        define_singleton_method(:webui_refresh) { |_page| nil }
+      end)
+      allow(gui).to receive(:refresh)
+    end
+
+    it 'only queues from the dialog; the save methods run later on the script thread' do
+      render(gui).find('scan')[:on][:activate].call(nil)
+      options = modal.fetch(InventoryManagerWebGui::SCAN_DIALOG_ID)
+      dialog = builder_class.new
+      terminal = Struct.new(:cid).new('dialog')
+      dialog.instance_exec(dialog, terminal, &options[:content])
+      picked = dialog.submissions['dialog'].select { |cid| cid.include?('add_current_inv') || cid.include?('add_ticket') }
+      submission = Object.new.tap { |s| s.define_singleton_method(:fetch) { |cid, &fallback| picked.include?(cid) || (fallback ? false : raise(KeyError)) } }
+      resolved = nil
+      done = Object.new.tap { |d| d.define_singleton_method(:resolve) { |button:| resolved = button } }
+      ran = []
+      allow(manager).to receive(:add_current_inv) { ran << :add_current_inv }
+      allow(manager).to receive(:add_ticket) { ran << :add_ticket }
+
+      options[:on_response].call(Struct.new(:payload, :submission).new({ button: 'run' }, submission), done)
+      future.callbacks.each { |callback| callback.call(Struct.new(:button, :reason).new(resolved, nil)) }
+
+      expect(resolved.map { |scan| scan[:method] }).to eq(%i[add_current_inv add_ticket])
+      expect(ran).to be_empty
+      expect(render(gui).find('scan')[:props][:disabled]).to be(true)
+
+      allow(gui).to receive(:load_rows)
+      gui.perform_scan(gui.next_job)
+      gui.perform_scan(gui.next_job)
+
+      expect(ran).to eq(%i[add_current_inv add_ticket])
+      expect(render(gui).find('scan')[:props][:disabled]).to be(false)
+      expect(gui.snapshot[:status]).to eq('Finished: Tickets and currency')
+    end
+
+    it 'queues nothing when the dialog is cancelled or closed' do
+      render(gui).find('scan')[:on][:activate].call(nil)
+      future.callbacks.each { |callback| callback.call(Struct.new(:button, :reason).new(nil, :cancelled)) }
+
+      expect(gui.next_job).to be_nil
+      expect(gui.claim_dialog(InventoryManagerWebGui::SCAN_DIALOG_ID)).to be(true)
+    end
+
+    it 'opens one scan dialog at a time' do
+      button = render(gui).find('scan')[:on][:activate]
+      button.call(nil)
+      modal.clear
+      button.call(nil)
+
+      expect(modal).to be_empty
+    end
+  end
+
+  describe '#run' do
+    let(:calls) { [] }
+    let(:page) { Struct.new(:window_geometry).new({ width: 900, height: 600, position: [10, 20] }) }
+    let(:settings) { { 'gui_width' => 800, 'gui_height' => 500, 'gui_position' => [1, 2] } }
+
+    before do
+      log = calls
+      handed = page
+      stub_const('CharSettings', settings)
+      stub_const('Lich::API', Module.new do
+        define_singleton_method(:webui_page) { |**options, &_render| log << [:page, options[:owner], options[:props].slice(:size, :position), options[:on].keys] && handed }
+        define_singleton_method(:webui_refresh) { |_page| log << :refresh }
+        define_singleton_method(:webui_start) { log << :start }
+        define_singleton_method(:webui_open) do |page:|
+          log << :open
+          !page.nil?
+        end
+      end)
+      stub_const('Lich::WebUI', Module.new { define_singleton_method(:close) { |_page| log << :close } })
+      allow(gui).to receive(:load_rows)
+    end
+
+    it 'renders, starts and opens in that order, owned by the script, and closes the page at the end' do
+      allow(gui).to receive(:process_jobs) { gui.window_closed }
+
+      gui.run
+
+      expect(calls.first).to eq([:page, Script.current, { size: [800, 500], position: [1, 2] }, %i[close configure]])
+      expect(calls.drop(1)).to eq(%i[refresh start open close])
+    end
+
+    it 'keeps the window geometry in CharSettings when the window closes' do
+      allow(gui).to receive(:process_jobs) { gui.window_closed }
+
+      gui.run
+
+      expect(settings).to eq('gui_width' => 900, 'gui_height' => 600, 'gui_position' => [10, 20])
+    end
+
+    it 'closes the page even when the window would not open' do
+      log = calls
+      Lich::API.define_singleton_method(:webui_open) do |page:|
+        log << :open
+        page.nil?
+      end
+
+      gui.run
+
+      expect(calls.drop(1)).to eq(%i[refresh start open close])
+      expect(DRC).to have_received(:message).with('inventory-manager: could not open the GUI window.')
     end
   end
 end
