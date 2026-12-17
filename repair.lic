@@ -1005,9 +1005,14 @@ class Repair
     # that can't be done -- no price was quoted, the town has no bank, the bank
     # can't cover it, or the repairer still says no after the fetch -- put the
     # item away (worn gear is worn again) with a message saying why, and carry on
-    # with the rest of the gear. A walk back that fails puts the item away and
-    # stops the run (#stop_repair): the rest of the gear would be given to a
-    # repairer who is not there, and the timer reset with nothing repaired.
+    # with the rest of the gear.
+    #
+    # A bank trip that fails can still leave the character at the bank
+    # (lich-5's DRCM walks to the teller before withdrawing), so the run walks
+    # back to the repairer after any trip, fetched or not. A walk back that
+    # fails puts the item away and stops the run (#stop_repair): the rest of
+    # the gear would be given to a repairer who is not there, and the timer
+    # reset with nothing repaired.
     #
     # @param repairer [String]
     # @param item [DRC::Item, String] the item in hand
@@ -1023,21 +1028,37 @@ class Repair
           "#{repairer} wants more coin and quoted no price"
         elsif !bank_listed?
           "#{repairer} asks #{cost} copper and this town has no bank listed in base-town"
-        elsif !DRCM.ensure_copper_on_hand(cost, @settings)
-          "#{repairer} asks #{cost} copper and the bank couldn't cover it"
         end
 
       return put_back_unrepaired(item, "Could not repair your #{item_label(item)}: #{why}") if why
 
-      DRC.message("Fetched #{cost} copper to repair your #{item_label(item)}; going back to #{repairer}.")
-      unless DRCT.walk_to(@repair_room)
-        problem = "Could not walk back to #{repairer} to repair your #{item_label(item)}."
-        # A failed put-away that left the hands empty anyway is not worth naming.
-        problem += " #{put_away_problem}" unless put_away_item(item) || hands_empty?
-        stop_repair(problem)
+      unless DRCM.ensure_copper_on_hand(cost, @settings)
+        put_away = put_back_unrepaired(item, "Could not repair your #{item_label(item)}: #{repairer} asks #{cost} copper and the bank couldn't cover it")
+        walk_back_to_repairer(repairer, 'for the rest of your gear') { put_away }
+        return put_away
       end
 
+      DRC.message("Fetched #{cost} copper to repair your #{item_label(item)}; going back to #{repairer}.")
+      walk_back_to_repairer(repairer, "to repair your #{item_label(item)}") { put_away_item(item) }
       repair(repairer, item, coin_fetched: true, held: true)
+    end
+
+    # Walks back to the repairer (@repair_room) after a bank trip. When that
+    # fails, stops the run, naming what is still in hand.
+    #
+    # @param repairer [String]
+    # @param purpose [String] what the walk back was for, to finish the message
+    # @yieldreturn [Boolean] whether the item in hand is put away; called only
+    #   when the walk fails
+    # @return [void]
+    # @raise [SystemExit] when the walk fails
+    def walk_back_to_repairer(repairer, purpose)
+      return if DRCT.walk_to(@repair_room)
+
+      problem = "Could not walk back to #{repairer} #{purpose}."
+      # A failed put-away that left the hands empty anyway is not worth naming.
+      problem += " #{put_away_problem}" unless yield || hands_empty?
+      stop_repair(problem)
     end
   end
 

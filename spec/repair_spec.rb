@@ -2095,8 +2095,27 @@ RSpec.describe 'Repair hand-in engine' do
       expect(repair.repair('Verrys', hauberk)).to be true
       expect(DRC).to have_received(:message).with(/Could not repair your ka'hurst.hauberk: Verrys asks 243909 copper and the bank couldn't cover it/)
       expect(equipment_manager).to have_received(:empty_hands)
-      expect(DRCT).not_to have_received(:walk_to)
       expect(DRC).to have_received(:bput).with("give my ka'hurst.hauberk to Verrys", any_args).once
+    end
+
+    # #8306: lich-5's DRCM walks to the teller before it withdraws, so a failed
+    # withdrawal leaves the character at the bank, and the next item went to a
+    # repairer who was not there.
+    it "walks back to the repairer when the bank can't cover it, for the rest of the gear" do
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+
+      expect(repair.repair('Verrys', hauberk)).to be true
+      expect(DRCT).to have_received(:walk_to).with(19_073)
+    end
+
+    it "stops when the bank can't cover it and it cannot walk back to the repairer" do
+      game_says("give my ka'hurst.hauberk to Verrys" => [quote], 'give Verrys' => [no_coin])
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+      allow(DRCT).to receive(:walk_to).and_return(false)
+
+      expect { repair.repair('Verrys', hauberk) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with('Could not walk back to Verrys for the rest of your gear. Stopping repair.')
     end
 
     it 'goes to the bank only once: a second refusal puts the item back' do

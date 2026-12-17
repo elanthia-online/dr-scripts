@@ -385,10 +385,18 @@ class CrossingRepair
   # item away (worn gear is worn again) with a message saying why, and carry on
   # with the rest of the gear.
   #
+  # A bank trip that fails can still leave the character at the bank
+  # (lich-5's DRCM walks to the teller before withdrawing), so the run walks
+  # back to the repairer after any trip, fetched or not. A walk back that
+  # fails puts the item away and stops the run (stop_repair): the rest of the
+  # gear would be given to a repairer who is not there, and the timer reset
+  # with nothing repaired (#8306). As repair.lic's.
+  #
   # @param repairer [String]
   # @param item [Object] the gear item in hand
   # @param coin_fetched [Boolean] coin was fetched for this item already
   # @return [Boolean] false when our hands could not be emptied afterwards
+  # @raise [SystemExit] when the walk back to the repairer fails
   def repair_short_of_coin(repairer, item, coin_fetched)
     cost = @quoted_cost
     why =
@@ -398,21 +406,47 @@ class CrossingRepair
         "#{repairer} wants more coin and quoted no price"
       elsif !(@hometown_data && @hometown_data['deposit'])
         "#{repairer} asks #{cost} copper and this town has no bank listed in base-town"
-      elsif !DRCM.ensure_copper_on_hand(cost, @settings)
-        "#{repairer} asks #{cost} copper and the bank couldn't cover it"
       end
 
-    if why
-      DRC.message("*** Could not repair your #{item.short_name}: #{why}. Putting it back, unrepaired. ***")
-      return put_away_item(item.name)
+    return put_back_unrepaired(item, why) if why
+
+    unless DRCM.ensure_copper_on_hand(cost, @settings)
+      put_away = put_back_unrepaired(item, "#{repairer} asks #{cost} copper and the bank couldn't cover it")
+      walk_back_to_repairer(repairer, 'for the rest of your gear') { put_away }
+      return put_away
     end
 
     DRC.message("Fetched #{cost} copper to repair your #{item.short_name}; going back to #{repairer}.")
-    unless DRCT.walk_to(@repair_room)
-      DRC.message("*** Could not walk back to #{repairer} to repair your #{item.short_name}. Putting it back, unrepaired. ***")
-      return put_away_item(item.name)
-    end
+    walk_back_to_repairer(repairer, "to repair your #{item.short_name}") { put_away_item(item.name) }
     repair(repairer, item, coin_fetched: true, held: true)
+  end
+
+  # Says why the item could not be repaired and puts it away.
+  #
+  # @param item [Object] the gear item in hand
+  # @param why [String]
+  # @return [Boolean] true when it is put away
+  def put_back_unrepaired(item, why)
+    DRC.message("*** Could not repair your #{item.short_name}: #{why}. Putting it back, unrepaired. ***")
+    put_away_item(item.name)
+  end
+
+  # Walks back to the repairer (@repair_room) after a bank trip. When that
+  # fails, stops the run, naming what is still in hand.
+  #
+  # @param repairer [String]
+  # @param purpose [String] what the walk back was for, to finish the message
+  # @yieldreturn [Boolean] whether the item in hand is put away; called only
+  #   when the walk fails
+  # @return [void]
+  # @raise [SystemExit] when the walk fails
+  def walk_back_to_repairer(repairer, purpose)
+    return if DRCT.walk_to(@repair_room)
+
+    problem = "Could not walk back to #{repairer} #{purpose}."
+    # A failed put-away that left the hands empty anyway is not worth naming.
+    problem += " Could not put away #{held_items}." unless yield || hands_empty?
+    stop_repair(problem)
   end
 
   # Remembers where the item just got came from, when the game said ("from
@@ -485,8 +519,19 @@ class CrossingRepair
     DRC.message("#{[@stop_problem, problem].compact.uniq.join(' ')} Stopping repair.")
     carried = carried_tickets
     DRC.message("Still carrying #{carried.join('; ')}.") unless carried.empty?
-    DRC.message("Once that is sorted out, run ;#{['crossing-repair', @town_arg, *@settings_files, 'force'].compact.join(' ')} to finish repairing and collect any tickets.")
+    rerun = ['crossing-repair', @town_arg, *@settings_files, 'force'].compact.map { |word| quoted(word) }.join(' ')
+    DRC.message("Once that is sorted out, run ;#{rerun} to finish repairing and collect any tickets.")
     exit
+  end
+
+  # A word of the re-run command, quoted when it has a space in it. Lich
+  # passes a quoted "Leth Deriel" as one word; unquoted, it comes back as two,
+  # and the second is taken for a settings file (#8307). As repair.lic's.
+  #
+  # @param word [String]
+  # @return [String]
+  def quoted(word)
+    word.to_s.match?(/\s/) ? %("#{word}") : word.to_s
   end
 
   # The tickets of this run's repairers still carried, read with LOOK AT, as
