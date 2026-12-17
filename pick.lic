@@ -943,7 +943,8 @@ class Pick
     end
 
     loot_nouns = @loot_nouns || []
-    if loot_nouns.find { |thing| item_long.to_s.include?(thing) && !item_long.to_s.include?('sunstone runestone') }
+    # A lootable written as a Regexp (a !ruby/regexp entry in loot_additions) matches the name; a string is looked for in it.
+    if loot_nouns.find { |thing| (thing.is_a?(Regexp) ? thing.match?(item_long.to_s) : item_long.to_s.include?(thing)) && !item_long.to_s.include?('sunstone runestone') }
       stow_gem(item)
       return
     end
