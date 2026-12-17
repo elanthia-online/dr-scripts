@@ -67,6 +67,24 @@ RSpec.describe Alchemy do
     allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
   end
 
+  # The inventory feed answers with these containers holding these stacks,
+  # each listed by Snapshot#all with its parent, as when the container
+  # settings are unset and every carried container is searched.
+  #
+  # @param bags [Hash{String => Hash{String => String}}] container noun =>
+  #   (id => full name); a "bucket" is a trash can
+  # @param closed [Array<String>] nouns of the closed containers
+  # @return [void]
+  def containers_hold(bags, closed: [])
+    items = bags.each_with_index.flat_map do |(noun, stacks), index|
+      bag = double("feed container #{noun}", id: "9#{index}", noun: noun, container?: true, closed?: closed.include?(noun), in_selector: nil)
+      stacks.map do |id, long|
+        double("feed item #{long}", id: id, long: long, name: long, noun: long.split.last, relation: 'in', parent_item: bag)
+      end
+    end
+    allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: items))
+  end
+
   # @return [Array<String>] the ids held, right hand first
   def held
     @held ||= []
@@ -104,16 +122,18 @@ RSpec.describe Alchemy do
       stack_sizes[partial] += stack_sizes.delete(made)
       release(made)
       'You combine the stacks of herbs together.'
+    when /\Acount my /
+      'I could not find what you were referring to.'
     else
       ''
     end
   end
 
   # An Alchemy set up the way initialize leaves it, with one feed snapshot.
-  def alchemy(prep_quantity: 100, herb_quantity_needed: 0)
+  def alchemy(prep_quantity: 100, herb_quantity_needed: 0, storage: 'mining pack', herb_container: 'mining pack')
     instance = Alchemy.allocate
-    instance.instance_variable_set(:@alchemy_herb_storage, 'mining pack')
-    instance.instance_variable_set(:@herb_container, 'mining pack')
+    instance.instance_variable_set(:@alchemy_herb_storage, storage)
+    instance.instance_variable_set(:@herb_container, herb_container)
     instance.instance_variable_set(:@alchemy_prep_quantity, prep_quantity)
     instance.instance_variable_set(:@alchemy_herb_quantity, 25)
     instance.instance_variable_set(:@herb_quantity_needed, herb_quantity_needed)
@@ -268,6 +288,59 @@ RSpec.describe Alchemy do
       stack_sizes.merge!('20' => 1)
 
       expect { alchemy(prep_quantity: 1).prepare_ingredient(blue_flower) }.to raise_error(SystemExit)
+    end
+
+    # 2026-12-17 player report: both settings nil (base.yaml leaves them
+    # blank) and two dozen stacks of fresh blue flowers in the pack. With an
+    # unset setting alchemy fell back to the by-name path, whose `count my
+    # first blue flower in my ` finds nothing, so nothing was ground.
+    context 'with alchemy_herb_storage and herb_container unset' do
+      it 'grinds the fresh stacks found in any carried container by id, merging into a crushed stack elsewhere' do
+        containers_hold({ 'pack'      => { '11' => 'some blue flowers', '12' => 'some blue flowers' },
+                          'haversack' => { '20' => 'some crushed blue flowers' } })
+        stack_sizes.merge!('11' => 6, '12' => 6, '20' => 30)
+        grinder_makes('11' => '41', '12' => '42')
+
+        alchemy(storage: nil, herb_container: nil).prepare_ingredient(blue_flower)
+
+        expect(sent).to eq([
+                             'count #20',
+                             'get #11 from ', 'put #11 in grinder', 'get #20 from ',
+                             'combine #41 with #20', 'count #20', 'put #20 in ',
+                             'get #12 from ', 'put #12 in grinder', 'get #20 from ',
+                             'combine #42 with #20', 'count #20', 'put #20 in '
+                           ])
+        expect(DRC).not_to have_received(:message).with(/found by name/)
+      end
+
+      it 'leaves alone stacks in a trash can or a closed container' do
+        containers_hold({ 'bucket' => { '11' => 'some blue flowers' }, 'sack' => { '12' => 'some blue flowers' } }, closed: ['sack'])
+
+        alchemy(storage: nil, herb_container: nil).prepare_ingredient(blue_flower)
+
+        expect(sent).to be_empty
+        expect(DRCC).not_to have_received(:find_press_grinder_room)
+      end
+
+      it 'counts the fresh stacks in any carried container toward a forage, so enough on hand forages nothing' do
+        allow(DRSkill).to receive(:getrank).and_return(1000)
+        allow(DRCT).to receive(:walk_to)
+        containers_hold({ 'pack' => { '11' => 'some blue flowers', '12' => 'some blue flowers' } })
+        stack_sizes.merge!('11' => 12, '12' => 13)
+
+        alchemy(storage: nil, herb_container: nil, herb_quantity_needed: 25).forage_ingredient(blue_flower)
+
+        expect(sent).to eq(['count #11', 'count #12'])
+        expect(DRCT).not_to have_received(:walk_to)
+      end
+
+      it 'names no container in the by-name counts when the feed does not answer' do
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+
+        alchemy(storage: nil, herb_container: nil).prepare_ingredient(blue_flower)
+
+        expect(sent).to eq(['count my first crushed flower', 'count my first blue flower'])
+      end
     end
 
     it 'falls back to finding herbs by name when the inventory feed does not answer' do

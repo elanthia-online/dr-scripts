@@ -212,25 +212,70 @@ class Alchemy
   end
 
   # The stacks named +full_name+ directly in the worn container named
-  # +container+, by id, from the snapshot taken at the start of the run.
+  # +container+ (in any open container carried when the setting is unset,
+  # {#listed_items}), by id, from the snapshot taken at the start of the run.
   # Reports a stack of the herb's noun that matches neither of its full
   # names ({#report_near_misses}), so a wrong full name in
   # base-ingredients.yaml shows up instead of the stack being skipped
   # silently.
   #
   # @param full_name [String] e.g. "crushed blue flowers"
-  # @param container [String] a container setting, e.g. "mining pack"
+  # @param container [String, nil] a container setting, e.g. "mining pack"
   # @param ingredient [Hash] the base-ingredients entry
-  # @return [Array<String>, nil] nil when the feed didn't answer, or the
+  # @return [Array<String>, nil] nil when the feed didn't answer, or a set
   #   setting names no single worn container the feed lists
   def stack_ids(full_name, container, ingredient)
-    ref = @snapshot && container && DRCI.worn_ref(container)
-    bag = ref&.start_with?('#') && @snapshot[ref.delete_prefix('#')]
-    return nil unless bag
+    items = listed_items(container)
+    return nil unless items
 
-    items = bag.contents(:in)
     report_near_misses(items, container, [fresh_name(ingredient), prepared_name(ingredient)])
     items.select { |item| full_name(item) == full_name }.map(&:id)
+  end
+
+  # The items the snapshot lists where a container setting keeps herbs.
+  #
+  # An unset setting (base.yaml leaves alchemy_herb_storage and
+  # herb_container blank) means no one container: a stack is put away with
+  # a plain stow and got with a plain get, so it can be in any container
+  # carried. Every open container the feed lists is searched then, as
+  # remedy's HerbStacks does. Before, an unset setting fell back to the
+  # by-name path, whose `count my first blue flower in my ` finds nothing:
+  # forage foraged the full amount every run and prepare ground nothing
+  # (2026-12-17 player report: two dozen stacks of fresh blue flowers in
+  # the pack, both settings nil).
+  #
+  # @param container [String, nil] a container setting
+  # @return [Array<Lich::Common::Inventory::Item>, nil] nil when the feed
+  #   didn't answer, or a set setting names no single worn container the
+  #   feed lists
+  def listed_items(container)
+    return nil unless @snapshot
+    return @snapshot.all.select { |item| reachable?(item) } if unset?(container)
+
+    ref = DRCI.worn_ref(container)
+    bag = ref&.start_with?('#') && @snapshot[ref.delete_prefix('#')]
+    bag ? bag.contents(:in) : nil
+  end
+
+  # @param container [String, nil] a container setting
+  # @return [Boolean] whether the setting is blank
+  def unset?(container)
+    container.to_s.strip.empty?
+  end
+
+  # Whether a feed item sits directly in an open container a get by id
+  # reaches: not in a closed one, nor in one reached another way (an eddy's
+  # in_selector), nor in a trash can (a worn bucket lists what was dropped
+  # in until it is flushed), nor recorded as thrown away. The rule
+  # remedy's HerbStacks.reachable? uses.
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @return [Boolean]
+  def reachable?(item)
+    bag = item.parent_item
+    return false unless item.relation == 'in' && !bag.nil? && bag.container? && !bag.closed? && bag.in_selector.nil?
+
+    !DRCI::TRASH_STORAGE.include?(bag.noun.to_s.downcase) && !DRCI.thrown_away?(item.id)
   end
 
   # Says so when the container holds stacks with the noun (singular or
@@ -253,7 +298,8 @@ class Alchemy
     return if @near_misses_reported.include?([container, names])
 
     @near_misses_reported << [container, names]
-    DRC.message("Alchemy: the #{container} holds #{names}, which matches neither #{known.uniq.join(' nor ')}; " \
+    where = unset?(container) ? 'carried containers hold' : "#{container} holds"
+    DRC.message("Alchemy: the #{where} #{names}, which matches neither #{known.uniq.join(' nor ')}; " \
                 'if that is this herb, its full_name or output_full_name in base-ingredients.yaml is wrong.')
   end
 
@@ -283,10 +329,13 @@ class Alchemy
     (ingredient['output_full_name'] || ingredient['output']).strip.downcase
   end
 
-  # Whether alchemy_herb_storage and herb_container are one container.
+  # Whether alchemy_herb_storage and herb_container are one container:
+  # both unset counts as one, as both then stow to the same place.
   #
   # @return [Boolean]
   def same_container?
+    return true if unset?(@alchemy_herb_storage) && unset?(@herb_container)
+
     ref = DRCI.worn_ref(@alchemy_herb_storage)
     !ref.nil? && ref == DRCI.worn_ref(@herb_container)
   end
@@ -310,7 +359,7 @@ class Alchemy
     exit if @alchemy_prep_quantity <= count(ingredient['output'], @herb_container)
     DRCC.find_press_grinder_room(@press_location)
     while 0 < count(ingredient['name'], @alchemy_herb_storage)
-      case DRC.bput("get my #{ingredient['name']} from my #{@alchemy_herb_storage}", 'You get', 'What were you referring to?')
+      case DRC.bput("get my #{ingredient['name']}#{in_my(@alchemy_herb_storage, 'from')}", 'You get', 'What were you referring to?')
       when 'You get'
         if ingredient['output'].include? "dried"
           fput("put my #{ingredient['name']} in press")
@@ -318,7 +367,7 @@ class Alchemy
           fput("put my #{ingredient['name']} in grinder")
         end
         waitrt?
-        case DRC.bput("get my #{ingredient['output']} from my #{@herb_container}", 'You get', 'What were you referring to?')
+        case DRC.bput("get my #{ingredient['output']}#{in_my(@herb_container, 'from')}", 'You get', 'What were you referring to?')
         when 'You get'
           case DRC.bput("combine #{ingredient['output']} with #{ingredient['output']}", "You combine", "That stack of", "You must be")
           when "You combine", "That stack of"
@@ -331,17 +380,28 @@ class Alchemy
             end
           end
         end
-        fput("put my #{ingredient['output']} in my #{@alchemy_herb_storage}")
+        fput(unset?(@alchemy_herb_storage) ? "stow my #{ingredient['output']}" : "put my #{ingredient['output']} in my #{@alchemy_herb_storage}")
       when 'What were you referring to?'
         return
       end
     end
   end
 
+  # The end of a by-name command that names a container setting: " in my
+  # <container>", or nothing when the setting is unset, so the command
+  # reaches the item wherever it is carried instead of ending in "in my ".
+  #
+  # @param container [String, nil] a container setting
+  # @param preposition [String] "in" or "from"
+  # @return [String]
+  def in_my(container, preposition = 'in')
+    unset?(container) ? '' : " #{preposition} my #{container}"
+  end
+
   def count(item, container)
     count = 0
     $ORDINALS.each do |ordinal|
-      count_msg = DRC.bput("count my #{ordinal} #{item} in my #{container}", 'I could not find what you were referring to.', 'tell you much of anything.', 'There is only one part', 'You count out (.+) pieces of material there.')
+      count_msg = DRC.bput("count my #{ordinal} #{item}#{in_my(container)}", 'I could not find what you were referring to.', 'tell you much of anything.', 'There is only one part', 'You count out (.+) pieces of material there.')
       case count_msg
       when 'I could not find what you were referring to.'
         break
