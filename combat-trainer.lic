@@ -154,9 +154,29 @@ module CTTargets
     # being gone.
     'stomp'    => { SMITE_GONE_REPLY => :gone }.freeze,
     'pounce'   => { SMITE_GONE_REPLY => :gone }.freeze,
-    'bob'      => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
-    'weave'    => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
-    'circle'   => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze
+    # 'Face what?' is the reply the Tactics ability has always waited for
+    # after a bare BOB, WEAVE or CIRCLE. Their answers to an id that is gone
+    # or dead have not been seen yet; until they have, it is read as the id
+    # being gone.
+    'bob'      => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'weave'    => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'circle'   => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze
+  }.freeze
+
+  # The first words of a dance, Tactics or fatigue action (the dance_actions,
+  # dance_actions_stealth and fatigue_regen_action settings, and
+  # $tactics_actions) that act on a creature, each mapped to the verb its
+  # replies are filed under in {TARGET_REPLIES}. These are the
+  # creature-directed verbs the shipped profiles put in those settings, the
+  # short forms 'anal' and 'eng' as written there. An action whose first
+  # word is not listed (hide, stalk, perc mana, perc planets, or any other)
+  # names no creature and goes out as written.
+  ACTION_VERBS = {
+    'analyze' => 'analyze', 'anal' => 'analyze',
+    'engage' => 'engage', 'eng' => 'engage',
+    'bob' => 'bob', 'weave' => 'weave', 'circle' => 'circle',
+    'feint' => 'feint', 'jab' => 'jab', 'gouge' => 'gouge', 'shove' => 'shove',
+    'punch' => 'punch', 'claw' => 'claw'
   }.freeze
 
   # The {.target_reply} answers that mean the id is no use any more, so
@@ -274,6 +294,66 @@ module CTTargets
     return :syntax if SYNTAX_REPLY.match?(reply)
 
     TARGET_REPLIES.fetch(verb, {}).find { |pattern, _meaning| pattern.match?(reply) }&.last
+  end
+
+  # The {TARGET_REPLIES} patterns that tell {.at_live} to drop a verb's id
+  # (gone or dead), for a caller to wait for ahead of its own replies.
+  #
+  # @param verb [String, nil] a {TARGET_REPLIES} verb, e.g. 'bob'
+  # @return [Array<Regexp>] empty for nil or a verb with no such reply
+  # @example
+  #   CTTargets.drop_replies('bob') # => [CTTargets::FACE_GONE_REPLY]
+  def self.drop_replies(verb)
+    TARGET_REPLIES.fetch(verb, {}).select { |_pattern, meaning| DROP_TARGET.include?(meaning) }.keys
+  end
+
+  # The verb a dance, Tactics or fatigue action acts on a creature with,
+  # from its first word ({ACTION_VERBS}, any case).
+  #
+  # @param action [String, nil] the action as configured, e.g. 'bob' or
+  #   'analyze flame'
+  # @return [String, nil] the {TARGET_REPLIES} verb, e.g. 'analyze' for
+  #   'anal'; nil when the action names no creature (e.g. 'hide') or is nil
+  def self.action_verb(action)
+    ACTION_VERBS[action.to_s.split.first.to_s.downcase]
+  end
+
+  # Sends a dance, Tactics or fatigue action. One that acts on a creature
+  # ({.action_verb}) goes to a live creature by id, `<action> #<id>`,
+  # through {.at_live}: the first creature that is not ignored, hidden or
+  # nameless, picked right before each send, and the next one when the
+  # reply says the id is gone or dead. A 'Face what?' reply to an id only
+  # means that id was gone, so it also clears the 'ct-face-what' flag
+  # AttackProcess engages on. Any other action goes out once, as written.
+  #
+  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
+  # @param action [String, nil] the action as configured
+  # @yieldparam command [String, nil] the command to send: the action with
+  #   the id last, or the action as written
+  # @yieldparam verb [String, nil] the {TARGET_REPLIES} verb, nil for an
+  #   action that names no creature
+  # @yieldreturn [String] the reply (what DRC.bput matched, or the line
+  #   fput returned; '' for none)
+  # @return [Array(Lich::DragonRealms::CreatureInstance, String), Array(nil, String), nil]
+  #   the creature last sent to and its reply (which can still be a gone or
+  #   dead reply when the last allowed send got one); [nil, reply] for an
+  #   action that names no creature; nil when the action acts on a creature
+  #   and none could be picked, or every creature tried after a gone or dead
+  #   reply left none, so nothing more was sent
+  # @example
+  #   CTTargets.action_at_live(@ignored_npcs, 'bob') { |command, _verb| DRC.bput(command, 'Roundtime') }
+  #   # sends "bob #46513978"
+  #   CTTargets.action_at_live(@ignored_npcs, 'hide') { |command, _verb| DRC.bput(command, 'Roundtime') }
+  #   # sends "hide"
+  def self.action_at_live(ignored_npcs, action)
+    verb = action_verb(action)
+    return [nil, yield(action, nil)] unless verb
+
+    at_live(ignored_npcs, verb) do |creature|
+      reply = yield(command_at(action, creature.id), verb)
+      Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(reply.to_s)
+      reply
+    end
   end
 
   # Whether the creature's <crtrStatus> says it is hidden. The game will not
@@ -6140,7 +6220,7 @@ class TrainerProcess
       waitrt?
       DRC.fix_standing
     when /^Tactics$/i
-      DRC.bput($tactics_actions.sample, 'roundtime', 'There is nothing else', 'Face what', 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack') if game_state.can_engage?
+      tactics if game_state.can_engage?
     when /^Analyze$/i
       analyze(game_state, 0)
     when /^Hunt$/i
@@ -6536,6 +6616,22 @@ class TrainerProcess
 
     DRC.bput("put my dirt in my #{@dirt_stacker}",
              'dumping some dirt', 'What were you referring')
+  end
+
+  # Trains Tactics with one of $tactics_actions (bob, weave or circle, at random) at a live
+  # creature by id, `<action> #<id>`, through CTTargets.action_at_live: the first creature
+  # that is not ignored, hidden or nameless, picked right before the send. "Face what?" to an
+  # id is read as the id being gone, and the action goes to the next creature,
+  # CTTargets::RETARGET_LIMIT creatures at most. With no creature to pick nothing is sent.
+  # No other reply is acted on, an out-of-reach one included.
+  #
+  # @return [void]
+  # @note Sends game commands (bob, weave or circle #<id>).
+  def tactics
+    sent = CTTargets.action_at_live(@ignored_npcs, $tactics_actions.sample) do |command, _verb|
+      DRC.bput(command, 'roundtime', 'There is nothing else', CTTargets::FACE_GONE_REPLY, 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack')
+    end
+    echo('tactics: no creature to aim the tactics action at') if sent.nil? && $debug_mode_ct
   end
 
   # Trains Tactics with ANALYZE at a live creature by id, `analyze #<id>`, retrying a failed
@@ -6970,7 +7066,7 @@ class AttackProcess
     end
 
     if game_state.fatigue_low?
-      fput(@fatigue_regen_action)
+      regen_fatigue(game_state)
       return false
     end
 
@@ -6999,6 +7095,24 @@ class AttackProcess
 
     game_state.engage
     Flags.reset('ct-face-what')
+  end
+
+  # Sends the fatigue_regen_action setting while fatigue is low. An action that acts on a
+  # creature (CTTargets::ACTION_VERBS, e.g. bob, analyze or circle) goes to a live creature
+  # by id, `<action> #<id>`, through CTTargets.action_at_live: the first creature that is not
+  # ignored, hidden or nameless, picked right before the send, and the next one when the
+  # first line fput returns says the id is gone or dead. With no creature to pick nothing is
+  # sent. Any other action goes out as written.
+  #
+  # @param game_state [GameState] the shared combat state (ignored_npcs)
+  # @return [void]
+  # @note Sends game commands (the fatigue regen action) through fput.
+  def regen_fatigue(game_state)
+    sent = CTTargets.action_at_live(game_state.ignored_npcs, @fatigue_regen_action) do |command, _verb|
+      reply = fput(command)
+      reply.is_a?(String) ? reply : ''
+    end
+    echo('fatigue: no creature to aim the fatigue regen action at') if sent.nil? && $debug_mode_ct
   end
 
   # The ids of the creatures an attack this run drew 'flying too high for you to attack'
@@ -7711,12 +7825,23 @@ class AttackProcess
   end
 
   # Sends the next dance action, and engages when the reply says nothing is in reach
-  # (DANCE_ENGAGE_REPLIES). Lines that answer neither list, such as creature actions
-  # arriving before the reply, are read past. With no dance actions configured nothing
-  # is sent. When nothing can be engaged, waits a second instead (unless retreating).
+  # (DANCE_ENGAGE_REPLIES), closing on the creature the action went to first. Lines that
+  # answer neither list, such as creature actions arriving before the reply, are read
+  # past. With no dance actions configured nothing is sent. When nothing can be engaged,
+  # waits a second instead (unless retreating).
   #
-  # @param game_state [GameState]
+  # An action that acts on a creature (CTTargets::ACTION_VERBS: bob, weave, circle,
+  # analyze, feint and the like) goes to a live creature by id, `<action> #<id>`, through
+  # CTTargets.action_at_live: the first creature that is not ignored, hidden or nameless,
+  # picked right before the send, and the next one when the reply says the id is gone or
+  # dead (CTTargets.drop_replies). With no creature to pick nothing is sent, and that
+  # action is used up from the queue. Any other action (hide, stalk, perc mana) goes out
+  # as written.
+  #
+  # @param game_state [GameState] the shared combat state (can_engage?, set_dance_queue,
+  #   next_dance_action, ignored_npcs, engage, retreating?)
   # @return [void]
+  # @note Sends game commands (the dance action, engage) and waits for roundtime.
   def dance(game_state)
     if game_state.can_engage?
       waitrt?
@@ -7727,10 +7852,16 @@ class AttackProcess
         return
       end
 
-      case DRC.bput(action, DANCE_BPUT_OPTIONS.dup, *DANCE_ENGAGE_REPLIES, *DANCE_DONE_REPLIES)
-      when *DANCE_ENGAGE_REPLIES
-        game_state.engage
+      sent = CTTargets.action_at_live(game_state.ignored_npcs, action) do |command, verb|
+        DRC.bput(command, DANCE_BPUT_OPTIONS.dup, *CTTargets.drop_replies(verb), *DANCE_ENGAGE_REPLIES, *DANCE_DONE_REPLIES)
       end
+      unless sent
+        echo("dance: no creature to aim '#{action}' at, nothing to send") if $debug_mode_ct
+        return
+      end
+
+      target, reply = sent
+      game_state.engage(prefer: target&.id) if DANCE_ENGAGE_REPLIES.include?(reply)
     elsif !game_state.retreating?
       pause 1
     end
