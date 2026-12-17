@@ -837,6 +837,20 @@ hometown:
     clean-leather: Used to look up stock vendors to buy from and banking settings.
     clerk-tools: Used to set the repair room and repair npc.
 
+ignored_npcs:
+  description: Creatures and pets in the room to leave alone, by noun (owl) or by name or a phrase from the name (alfar warrior). A phrase of two or more words matches only creatures whose name contains it, so it can skip one kind without skipping every creature that shares its noun. A character yaml that sets this replaces the default list (unless ignored_npcs is listed in union_keys), so copy the defaults you still want.
+  example: owl/plague spawn/alfar warrior
+  referenced_by:
+    - combat-trainer
+    - oshu_manor
+    - stabbity
+    - theurgy
+  specific_descriptions:
+    combat-trainer: Left out of the creatures it counts and of the ones it picks to appraise, manipulate, or aim a spell or battle cry at. The default lists familiars and pets, including an Empath's Guardian Spirit (alfar warrior).
+    oshu_manor: Not counted when checking whether the room is clear to dig.
+    stabbity: Never chosen as a target outside the arena.
+    theurgy: Not counted in the invasion check before gathering sirese seeds.
+
 immortal_aspect:
   description: Name of immortal aspect animal.
   example: boar/panther/etc.

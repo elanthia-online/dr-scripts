@@ -1845,7 +1845,10 @@ gem_pouch_noun: pouch
 # https://elanthipedia.play.net/Lich_script_repository#scout
 trail_override:
 # NPCs to ignore in combat, WM familiars are a common one. Without ignoring them you may appraise them.
+# An Empath's Guardian Spirit (an alfar warrior) is flagged hostile like a creature, so it is listed by the
+# phrase 'alfar warrior': the bare noun 'warrior' would also skip creatures such as Adan'f blood warriors.
 ignored_npcs:
+  - alfar warrior
   - cat
   - crow
   - dog
