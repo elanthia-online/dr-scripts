@@ -1935,6 +1935,50 @@ RSpec.describe Trade do
       expect(@replies['stow my ruby']).to eq('You put')
       expect(sent).not_to include('drop ruby')
     end
+
+    # A lootable written as a Regexp (a !ruby/regexp entry in loot_additions)
+    # keeps every item whose name it matches; a string entry is looked for in
+    # the name, as before.
+    context 'with a Regexp lootable for items made of senci or tyrium' do
+      let(:by_material) { /\b(?:senci|tyrium)\b/i }
+
+      def loot_nugget(get_line)
+        @replies = {}
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          @replies[command] = model_bput(command.start_with?('get ') ? [get_line] : ['You put your nugget in your gem pouch.'], patterns)
+        end
+        allow(DRC).to receive(:beep)
+        allow(trade).to receive(:echo)
+        trade.loot_item('nugget', 'strongbox')
+      end
+
+      it 'stows a senci nugget the Regexp matches' do
+        trade.instance_variable_set(:@loot_nouns, ['ruby', by_material])
+
+        loot_nugget('You get a senci nugget from inside your strongbox.')
+
+        expect(@replies).to have_key('stow my nugget')
+        expect(DRCI).not_to have_received(:dispose_trash)
+      end
+
+      it 'throws away a copper nugget the Regexp does not match' do
+        trade.instance_variable_set(:@loot_nouns, ['ruby', by_material])
+
+        loot_nugget('You get a copper nugget from inside your strongbox.')
+
+        expect(@replies).not_to have_key('stow my nugget')
+        expect(DRCI).to have_received(:dispose_trash).with('nugget', anything, anything)
+      end
+
+      it 'still stows a gem a string entry names (unchanged)' do
+        trade.instance_variable_set(:@loot_nouns, [by_material, 'ruby'])
+
+        loot([got_ruby], [stowed])
+
+        expect(@replies).to have_key('stow my ruby')
+        expect(DRCI).not_to have_received(:dispose_trash)
+      end
+    end
   end
 
   describe 'crafting cleanup taps the item' do

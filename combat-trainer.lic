@@ -1670,8 +1670,9 @@ class LootProcess
   # item either way ("drop my <item>", then "stow gem").
   #
   # @param item [String] the lootable as the lists name it: a box, gem or loot
-  #   noun, or "<adjective> <noun>" when it re-stows a box. It names the item
-  #   to GameState#unlootable and picks the loot_specials entry, and it is the
+  #   noun, or "<adjective> <noun>" when it re-stows a box, or the object's
+  #   noun when a Regexp lootable found it. It names the item to
+  #   GameState#unlootable and picks the loot_specials entry, and it is the
   #   command's name for the item when no id is given.
   # @param game_state [GameState] told which items cannot be looted
   #   (GameState#unlootable)
@@ -1785,6 +1786,11 @@ class LootProcess
   # and so is a box once box_loot_limit is reached, checked again before
   # every box. Right before each stow by id, the id must still be in
   # GameObj.loot: an item another player took in the meantime is skipped.
+  # A lootable written as a Regexp (a !ruby/regexp entry in loot_additions,
+  # such as /\b(?:senci|tyrium)\b/i) takes each GameObj.loot object whose
+  # name it matches, by id, and loots it as its noun: GameState#lootable?
+  # checks that noun, and stow_loot is given it. It is never stowed by name,
+  # so copies only DRRoom.room_objs lists are left for a Regexp.
   # When it found anything to stow, an item the stows left in a hand is
   # reported ("Out of room, failed to store: <item>"), marked unlootable by
   # its noun and thrown away by id. Only an item whose id neither hand held
@@ -1818,11 +1824,19 @@ class LootProcess
       .each do |item|
         pattern = loot_name_pattern(item)
         linked = ground_loot.select { |obj| pattern.match?(obj.name.to_s) }
-        unlinked = room_objs.grep(pattern).size - linked.size
-        ids = linked.map(&:id) - claimed_ids
-        claimed_ids.concat(ids)
-        tried_loot ||= ids.any? || unlinked.positive?
-        ids.each { |id| items_to_loot.push([item, id]) }
+        if item.is_a?(Regexp)
+          # A Regexp names no item to stow by name, so only the objects
+          # GameObj.loot links are taken, each looted as its noun, which is
+          # also how GameState tells whether it may be picked up.
+          linked = linked.select { |obj| game_state.lootable?(obj.noun.to_s) }
+          unlinked = 0
+        else
+          unlinked = room_objs.grep(pattern).size - linked.size
+        end
+        linked = linked.reject { |obj| claimed_ids.include?(obj.id) }
+        claimed_ids.concat(linked.map(&:id))
+        tried_loot ||= linked.any? || unlinked.positive?
+        linked.each { |obj| items_to_loot.push([item.is_a?(Regexp) ? obj.noun.to_s : item, obj.id]) }
         unlinked.times { items_to_loot.push([item, nil]) }
       end
     if items_to_loot.any?
@@ -1886,10 +1900,16 @@ class LootProcess
   # tooth" and "box" does not find "iron strongbox". Built once per lootable
   # and kept, as stow_lootables runs on every loop tick.
   #
-  # @param item [String] a lootable from the lists, not blank, or the
+  # A lootable written as a Regexp (a !ruby/regexp entry in loot_additions)
+  # is its own pattern.
+  #
+  # @param item [String, Regexp] a lootable from the lists, not blank, or the
   #   "<adjective> <noun>" a box is re-stowed by
-  # @return [Regexp] the same Regexp object on every call for that lootable
+  # @return [Regexp] the same Regexp object on every call for that lootable;
+  #   item itself when it is a Regexp
   def loot_name_pattern(item)
+    return item if item.is_a?(Regexp)
+
     (@loot_name_patterns ||= {})[item] ||= CTItemNames.pattern(item)
   end
   private :loot_name_pattern
@@ -10083,8 +10103,16 @@ class GameState
     @no_stab_mobs.push(mob_noun)
   end
 
+  # Whether combat-trainer may still pick +item+ up. An item stops being
+  # lootable once {#unlootable} marks it (a full container, a full gem pouch,
+  # a stow that left it in hand), in any case.
+  #
+  # @param item [String, Regexp] a lootable from the lists. A Regexp names no
+  #   item, so it is always lootable here: the items it finds on the ground
+  #   are checked by their nouns instead (LootProcess#stow_lootables).
+  # @return [Boolean]
   def lootable?(item)
-    !@no_loot.include?(item.downcase)
+    item.is_a?(Regexp) || !@no_loot.include?(item.downcase)
   end
 
   def unlootable(item)
