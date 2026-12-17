@@ -111,6 +111,8 @@ class CrossingRepair
     # Where a tool back from a ticket goes (#returned_tools_put_away?).
     @bag = settings.crafting_container
     @toolbelts_list, @toolset_list = build_tool_lists(settings)
+    @mining_implement = settings.mining_implement.to_s.strip
+    @forging_belt = settings.forging_belt
     # The town argument wins; else the first town setting given (force_repair_town, then
     # fang_cove_override_town); else the hometown.
     town_setting = TOWN_SETTINGS.find { |name| !settings[name].to_s.strip.empty? } unless args.town
@@ -534,20 +536,33 @@ class CrossingRepair
 
   # Puts each crafting tool back from a ticket (#tool_home) on its belt or in
   # the crafting container, where the crafting scripts look for it, instead of
-  # the STOW container empty_hands falls back on. Gear and anything the tool
-  # settings don't name are left for empty_hands. repair.lic puts a returned
-  # tool away the same way (Repair::Tickets#tools_put_away?).
+  # the STOW container empty_hands falls back on; and mining_implement on
+  # forging_belt or in the crafting container, as mining-buddy keeps it (a
+  # ticket a stopped ;repair left). Gear and anything the tool settings don't
+  # name are left for empty_hands. repair.lic puts a returned tool away the
+  # same way (Repair::Tickets#tools_put_away?).
   #
   # @param held_before [Array<Array(String, String)>] held, before the ticket
   # @return [Boolean] true when no returned item is left in hand
   def returned_tools_put_away?(held_before)
     new_items(held_before).each do |name, _noun|
       belt, entry = tool_home(name)
-      next unless entry && !gear?(name)
-
-      belt ? DRCC.stow_crafting_item(entry, @bag, belt) : DRCI.put_away_item?(entry, @bag)
+      if entry && !gear?(name)
+        belt ? DRCC.stow_crafting_item(entry, @bag, belt) : DRCI.put_away_item?(entry, @bag)
+      elsif mining_implement?(name) && !gear?(name)
+        DRCC.stow_crafting_item(@mining_implement, @bag, @forging_belt)
+      end
     end
     new_items(held_before).empty?
+  end
+
+  # Whether the item in hand is mining_implement, by the rule belt and
+  # toolset entries go by (#tool_entry?).
+  #
+  # @param name [String] the item's name in hand
+  # @return [Boolean]
+  def mining_implement?(name)
+    !@mining_implement.to_s.empty? && tool_entry?(@mining_implement, name)
   end
 
   # Where a tool goes back, by its name in hand: the first belt entry, then

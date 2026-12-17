@@ -52,45 +52,51 @@ class ForestryBuddy
   end
 
   def check_repair
+    shop_repair if implement_worn?
+  end
+
+  # Gets the implement, APPRAISEs it and STOWs it.
+  #
+  # @return [Boolean] whether APPRAISE takes roundtime: it needs repair
+  def implement_worn?
     fput("get #{@lumber_implement}")
     result = DRC.bput("app my #{@lumber_implement}", 'practically in mint', 'pristine condition', 'in good condition', 'Roundtime')
     waitrt?
 
     fput("stow #{@lumber_implement}")
-
-    return unless /roundtime/i =~ result
-
-    repair = town_repairer
-    unless repair
-      DRC.message("No repairer for #{@hometown} in base-town.yaml; not repairing your #{@lumber_implement}.")
-      return
-    end
-
-    DRCT.walk_to(repair['id'])
-    fput("get #{@lumber_implement}")
-    fput("give #{repair['name']}")
-    fput("give #{repair['name']}")
-    pause 10 until DRC.bput('look at my ticket', 'should be ready by now', 'Looking at the') == 'should be ready by now'
-    fput("give #{repair['name']}")
-    fput("stow #{@lumber_implement}")
+    /roundtime/i.match?(result)
   end
 
-  # The hometown's repairer in base-town.yaml: the first of its `repairers`
-  # list, else its metal_repair, else its leather_repair (the older keys, in
-  # a data/custom/base-town.yaml copied before the list); nil when the town
-  # has none or is not listed. A `repairers` written as one entry (not a
-  # list) counts as that entry, and an entry with no id or no name is passed
-  # over, as repair.lic and lich-5's DRCT.town_repairers read the list.
+  # Has ;repair repair the implement at the repair town's repairer (the
+  # hometown's, unless force_repair_town says otherwise). ;repair banks, walks
+  # there, hands it in, collects the ticket and puts the implement back (by
+  # the gear settings when it is gear, else with STOW); a walk that fails, a
+  # hand-in that gives no ticket, or a ticket still not ready after 20 minutes
+  # stops it, naming any ticket still carried and what to run (issue #8308:
+  # the hand-in here used to wait for a ticket forever). The implement is then
+  # APPRAISEd again: one not back, or still worn (;repair stopped before
+  # handing it in, or did not run), stops forestry-buddy with a message,
+  # rather than chopping on and starting ;repair again at every room.
   #
-  # @return [Hash, nil] {'id' => room, 'name' => repairer}
-  def town_repairer
-    data = get_data('town')[@hometown]
-    return nil unless data.is_a?(Hash)
+  # @return [void]
+  # @raise [SystemExit] when the implement is not back, or still worn
+  def shop_repair
+    DRC.wait_for_script_to_complete('repair', [@lumber_implement])
+    if !DRCI.exists?(@lumber_implement)
+      stop_buddy("Your #{@lumber_implement} is not back from ;repair: its messages above say what is left to do.")
+    elsif implement_worn?
+      stop_buddy("Your #{@lumber_implement} still needs repair after ;repair: its messages above say why.")
+    end
+  end
 
-    list = data['repairers']
-    list = [list] if list.is_a?(Hash)
-    list = [data['metal_repair'], data['leather_repair']] unless list.is_a?(Array) && !list.empty?
-    list.find { |entry| entry.is_a?(Hash) && entry['id'] && entry['name'].is_a?(String) }
+  # Says why forestry-buddy stops, and exits.
+  #
+  # @param problem [String] ending with a full stop
+  # @return [void] never returns
+  # @raise [SystemExit] always
+  def stop_buddy(problem)
+    DRC.message("*** #{problem} Stopping forestry-buddy. ***")
+    exit
   end
 
   def chop_rooms(rooms)

@@ -1248,6 +1248,121 @@ RSpec.describe Repair do
   end
 
   # ;repair <item> ...: the items named, by belt, toolset, gear or a plain GET.
+  # mining-buddy and forestry-buddy run ;repair "<implement>" (issue #8308):
+  # mining_implement and lumber_implement are items the settings name, kept
+  # where those scripts keep them.
+  describe 'gathering implements' do
+    include_context 'a ;repair run'
+
+    before do
+      allow(DRCC).to receive(:get_crafting_item) do |name, bag, _bag_items, belt, skip_exit|
+        step("get #{name} from #{belt ? belt['name'] : bag}#{' (skip_exit)' if skip_exit}")
+        $right_hand = name
+        true
+      end
+      allow(DRCC).to receive(:stow_crafting_item) do |name, bag, belt|
+        step("put #{name} on #{belt ? belt['name'] : bag}")
+        $right_hand = nil
+        true
+      end
+    end
+
+    it 'repairs mining_implement as mining-buddy keeps it: from the crafting container and back' do
+      settings.mining_implement = 'steel pickaxe'
+      carried << 'steel pickaxe'
+
+      expect { run_repair('"steel pickaxe"') }.not_to raise_error
+
+      expect(steps).to eq([
+                            'wear standard set', 'empty hands',
+                            'withdraw 20000 copper in Crossing',
+                            'walk to 19093',
+                            'get steel pickaxe from backpack (skip_exit)', 'give my steel pickaxe to Catrox', 'give Catrox', 'stow ticket',
+                            'deposit all but 3 copper in Crossing',
+                            'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'put steel pickaxe on backpack',
+                            'get my Catrox ticket',
+                            'sort auto head'
+                          ])
+      expect(messages).to be_empty
+    end
+
+    it 'puts mining_implement back on forging_belt when the belt lists it' do
+      settings.mining_implement = 'pickaxe'
+      settings.forging_belt = { 'name' => 'forging belt', 'items' => ['pickaxe'] }
+
+      expect { run_repair('pickaxe') }.not_to raise_error
+      expect(steps).to include('get pickaxe from forging belt (skip_exit)', 'put pickaxe on forging belt')
+    end
+
+    it 'puts back mining_implement by its setting when the ticket brings it back under a longer name' do
+      settings.mining_implement = 'pickaxe'
+      carried << 'pickaxe'
+      allow(DRCC).to receive(:get_crafting_item) do |name, *_rest|
+        step("get #{name}")
+        $right_hand = 'steel pickaxe'
+        true
+      end
+
+      expect { run_repair('pickaxe') }.not_to raise_error
+      expect(steps).to include('give my ticket to Catrox', 'put pickaxe on backpack')
+      expect(messages).not_to include(/Stopping repair/)
+    end
+
+    it 'repairs lumber_implement as forestry-buddy keeps it: a plain GET, then STOW' do
+      settings.lumber_implement = 'axe'
+      carried << 'axe'
+      hand_names['axe'] = 'steel axe'
+
+      expect { run_repair('axe') }.not_to raise_error
+      expect(steps).to include('get axe', 'give my axe to Catrox', 'give my ticket to Catrox', 'stow axe')
+      expect(messages).not_to include(/Stopping repair/)
+    end
+
+    it 'takes a lumber_implement that is gear through EquipmentManager, as chop-wood wields it' do
+      settings.lumber_implement = 'mortar'
+      carried << 'mortar'
+
+      expect { run_repair('mortar') }.not_to raise_error
+      expect(steps).to include('get stone mortar', 'return held gear')
+      expect(steps).not_to include('get mortar', 'stow mortar')
+    end
+
+    it 'still stops on a word no setting names, with no implement set' do
+      expect { run_repair('pickaxe') }.to raise_error(SystemExit)
+      expect(steps).to be_empty
+      expect(messages.first).to eq('Not a town or a settings file: pickaxe')
+    end
+
+    # Issue #8308, through ;repair: a walk that fails hands nothing in and
+    # waits for no ticket; it stops, saying what was not handed in.
+    it 'stops without a GIVE or a ticket wait when the walk to the repairer fails' do
+      settings.mining_implement = 'shovel'
+      carried << 'shovel'
+      allow(DRCT).to receive(:walk_to) do |room|
+        step("walk to #{room}")
+        false
+      end
+
+      expect { run_repair('shovel') }.to raise_error(SystemExit)
+      # One LOOK names the tickets still carried (none); no GIVE, no ticket got or handed in.
+      expect(steps.grep(/^give|^get my .*ticket/)).to be_empty
+      expect(messages.first).to eq('Could not walk to Catrox (room 19093); not handed in: shovel. Stopping repair.')
+    end
+
+    # Issue #8308, through ;repair: a hand-in that gives no ticket leaves the
+    # implement on the character and polls no ticket.
+    it 'puts the implement back and polls no ticket when the hand-in gives no ticket' do
+      settings.mining_implement = 'shovel'
+      carried << 'shovel'
+      game['give my shovel to Catrox'] = ['']
+
+      expect { run_repair('shovel') }.not_to raise_error
+      expect(steps).to include('put shovel on backpack')
+      expect(steps.count('get my Catrox ticket')).to eq(1)
+      expect(steps).not_to include('give my ticket to Catrox')
+    end
+  end
+
   describe 'items' do
     context 'from the command line' do
       include_context 'a ;repair run'
