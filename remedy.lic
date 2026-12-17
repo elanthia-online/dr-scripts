@@ -2019,10 +2019,10 @@ class Remedy
     # {HerbGatherer#gather_outside_bags}): a stack directly in an open
     # container the feed lists, except one reached another way (an eddy's
     # in_selector). herb_container's stacks come first, then the crafting
-    # container's, then the rest in the feed's order. A stack in a
-    # container setting that names one worn container is got from it by
-    # that name; any other by its container's id ("get #<id> from
-    # #<container id>").
+    # container's, then the rest in the feed's order. Every stack is got
+    # and put back by its container's id ("get #<id> from #<container
+    # id>"), the id the feed lists it under, so another carried container
+    # of the same name can't take its place.
     #
     # @param herb [String] herb1, e.g. "blue flower" or "crushed flower"
     # @param settings [OpenStruct] reads herb_container and crafting_container
@@ -2036,11 +2036,10 @@ class Remedy
 
       full_name = prepared_full_name(found)
       bags = [settings.herb_container, settings.crafting_container].compact.uniq
-      named = bags.filter_map { |bag| (ref = DRCI.worn_ref(bag)).to_s.start_with?('#') ? [ref.delete_prefix('#'), bag] : nil }.to_h
+      order = bags.map { |bag| DRCI.worn_ref(bag).to_s }.select { |ref| ref.start_with?('#') }
       stacks = snapshot.all.select { |item| reachable?(item) }
       report_near_misses(stacks, [fresh_full_name(found), full_name])
-      ids = stacks.select { |item| full_name(item) == full_name }.map { |item| [item.id, named[item.parent_id] || "##{item.parent_id}"] }
-      order = named.values
+      ids = stacks.select { |item| full_name(item) == full_name }.map { |item| [item.id, "##{item.parent_id}"] }
       new(full_name, ids.sort_by.with_index { |(_id, bag), index| [order.index(bag) || order.size, index] })
     end
 
@@ -2127,14 +2126,15 @@ class Remedy
     end
 
     # @param name [String] the full name matched
-    # @param ids [Array<Array(String, String)>] [id, container setting]
+    # @param ids [Array<Array(String, String)>] [id, "#<container id>"]
     def initialize(name, ids)
       @name = name
       @ids = ids
     end
 
     # @param id [String] a stack's id
-    # @return [String, nil] the container setting the stack was listed in
+    # @return [String, nil] "#<container id>" of the container the stack
+    #   was listed in
     def container_of(id)
       @ids.assoc(id)&.last
     end
@@ -2318,6 +2318,7 @@ class Remedy
     #   gathered, or the herb left after the put cannot be put away
     def gather_stacks(herb, stacks, vessel)
       @inventory.fetch!(vessel)
+      vessel_id = @inventory.held_id(vessel)
       @inventory.lower(vessel)
       held, container, counted = collect_stacks(stacks)
       unless held
@@ -2332,7 +2333,7 @@ class Remedy
         DRC.bput("tilt my #{vessel}", *Patterns::TILT_AGAIN_REPLIES)
         put_herb(herb, vessel, Patterns::HERB_PUT_AGAIN_REPLIES, id: held)
       end
-      put_back_leftover(stacks.name, vessel, container)
+      put_back_leftover(stacks.name, vessel, container, vessel_id)
       @inventory.pick_up(vessel)
     end
 
@@ -2437,21 +2438,30 @@ class Remedy
     # find no free hand for the stirrer, so remedy picks the vessel up and
     # stops.
     #
-    # The vessel is lowered and the hands were emptied before the gather, so
-    # whatever a hand holds now is the herb left over. It is put back by the
-    # id the hand shows, not the stack's id before the put: after "The bowl
-    # can only hold 25 pieces of material.  So you count off and place only
-    # that many inside." the rest sits in hand under another id
+    # The hands were emptied before the gather, so whatever a hand holds
+    # now, other than the vessel, is the herb left over. It is put back by
+    # the id the hand shows, not the stack's id before the put: after "The
+    # bowl can only hold 25 pieces of material.  So you count off and place
+    # only that many inside." the rest sits in hand under another id
     # (remedies2.txt, 2026-12-17: the old id was never seen in hand, nothing
     # was put back, and the stirrer's get found no free hand).
+    #
+    # The vessel's id is left out because the lower that comes before the
+    # gather is not checked ({Inventory#lower}). DRCI.lower_item? sends
+    # nothing when its own match misses a vessel the get found by the last
+    # word of its name, and the put by name into a held vessel still works.
+    # In that case the vessel stays in hand, as before this method put back
+    # every id.
     #
     # @param name [String] the herb's full name
     # @param vessel [String] the alchemy_tools entry, lowered
     # @param container [String] where the stack came from
+    # @param vessel_id [String, nil] the vessel's id when it was got
+    #   ({Inventory#held_id}); nil when the hand showed none
     # @return [void]
     # @raise [SystemExit] when the leftover is still in hand
-    def put_back_leftover(name, vessel, container)
-      return if DRCI.held_ids.all? { |id| DRCI.put_away_item?("##{id}", container) }
+    def put_back_leftover(name, vessel, container, vessel_id)
+      return if (DRCI.held_ids - [vessel_id]).all? { |id| DRCI.put_away_item?("##{id}", container) }
 
       @inventory.pick_up(vessel)
       Remedy.stop("could not put away the #{name} left in hand after the put, and crafting needs that hand.")
