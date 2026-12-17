@@ -35733,3 +35733,133 @@ RSpec.describe 'Releasing magic when combat-trainer finishes' do
     end
   end
 end
+
+require 'timeout'
+
+# CTTargets waiting, before each creature pick, for the roundtime and for a new
+# room's roster. Seen in game: combat-trainer picked a jeol
+# moradu, waited out roundtime inside DRC.bput, hunting-buddy paused it there and
+# moved to room 15080, and after the resume 'bob #77250379' went to the creature
+# in the room left behind; the game sent no reply and the bob waited 15 s. The
+# arrival and prompt tags are the game's.
+RSpec.describe 'CTTargets waiting for the new room before a pick' do
+  include GameLineFeed
+
+  let(:arrival) { "<nav rm='4217400'/>" }
+  let(:prompt) { '<prompt time="1797536898">&gt;</prompt>' }
+
+  def moradu(id)
+    Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
+  end
+
+  before(:each) do
+    CTTargets.watch_room_refresh
+    allow(CTTargets).to receive(:pause)
+  end
+
+  after(:each) { CTTargets.stop_watching_room_refresh }
+
+  describe '.note_room_refresh' do
+    it 'takes the roster as stale from a room arrival until the prompt that closes the refresh' do
+      deliver(arrival)
+      expect(CTTargets.room_roster_ready?).to be(false)
+
+      deliver(prompt)
+      expect(CTTargets.room_roster_ready?).to be(true)
+    end
+
+    it 'reads the order within one server string' do
+      deliver("#{arrival}<streamWindow id='room'/>#{prompt}")
+      expect(CTTargets.room_roster_ready?).to be(true)
+
+      deliver("#{prompt}#{arrival}")
+      expect(CTTargets.room_roster_ready?).to be(false)
+    end
+
+    it 'leaves the roster ready for lines that hold neither tag' do
+      deliver('You bob suddenly, lowering yourself into a smaller target.')
+
+      expect(CTTargets.room_roster_ready?).to be(true)
+    end
+  end
+
+  describe '.at_live after a move' do
+    it "waits for the new room's prompt and sends to a creature there, not to the one left behind" do
+      Lich::DragonRealms::Creature._set_room([moradu(77250379)])
+      deliver(arrival)
+      allow(CTTargets).to receive(:pause) do
+        Lich::DragonRealms::Creature._set_room([moradu(77246657)])
+        deliver(prompt)
+      end
+      sent = []
+
+      CTTargets.at_live([], 'bob') { |creature| sent << CTTargets.command_at('bob', creature.id); 'Roundtime' }
+
+      expect(sent).to eq(['bob #77246657'])
+      expect(CTTargets).to have_received(:pause).with(0.05).once
+    end
+
+    it 'waits out roundtime before it picks, so no wait is left between the pick and the send' do
+      Lich::DragonRealms::Creature._set_room([moradu(77250379)])
+      order = []
+      allow(CTTargets).to receive(:waitrt?) { order << :roundtime }
+      allow(CTTargets).to(receive(:pickable).and_wrap_original { |original, *args, **kw| order << :pick; original.call(*args, **kw) })
+
+      CTTargets.at_live([], 'bob') { |_creature| order << :send; 'Roundtime' }
+
+      expect(order).to eq(%i[roundtime pick send])
+    end
+
+    it 'does not wait at all when no room arrival came since the last prompt' do
+      Lich::DragonRealms::Creature._set_room([moradu(77250379)])
+      deliver(prompt)
+
+      CTTargets.at_live([], 'bob') { |_creature| 'Roundtime' }
+
+      expect(CTTargets).not_to have_received(:pause)
+    end
+
+    it 'gives up waiting after ROOM_ROSTER_WAIT seconds when the refresh never closes, and picks from the roster it has' do
+      Lich::DragonRealms::Creature._set_room([moradu(77246657)])
+      deliver(arrival)
+      start = Time.now
+      clock = [start, start + 1, start + CTTargets::ROOM_ROSTER_WAIT]
+      allow(Time).to receive(:now) { clock.size > 1 ? clock.shift : clock.first }
+      sent = []
+
+      CTTargets.at_live([], 'bob') { |creature| sent << creature.id; 'Roundtime' }
+
+      expect(sent).to eq([77246657])
+      expect(CTTargets).to have_received(:pause).with(0.05).once
+    end
+
+    # A frozen clock (as in many examples here) must not turn the wait into a
+    # loop that never ends: it also stops after ROOM_ROSTER_POLLS looks.
+    it 'stops waiting after ROOM_ROSTER_POLLS looks when the clock does not move' do
+      Lich::DragonRealms::Creature._set_room([moradu(77246657)])
+      deliver(arrival)
+      frozen = Time.now
+      allow(Time).to receive(:now).and_return(frozen)
+      sent = []
+
+      Timeout.timeout(5) do
+        CTTargets.at_live([], 'bob') { |creature| sent << creature.id; 'Roundtime' }
+      end
+
+      expect(sent).to eq([77246657])
+      expect(CTTargets).to have_received(:pause).with(0.05).exactly(CTTargets::ROOM_ROSTER_POLLS).times
+    end
+  end
+
+  describe '.stop_watching_room_refresh' do
+    it 'forgets an arrival still waiting for its prompt, so a later pick does not wait for it' do
+      deliver(arrival)
+      expect(CTTargets.room_roster_ready?).to be(false)
+
+      CTTargets.stop_watching_room_refresh
+
+      expect(CTTargets.room_roster_ready?).to be(true)
+      expect(DownstreamHook.list).not_to include(CTTargets::ROOM_REFRESH_HOOK)
+    end
+  end
+end
