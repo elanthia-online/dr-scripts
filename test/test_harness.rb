@@ -1605,7 +1605,13 @@ module Harness
   end
 
   module DRCI
+    # lich-5's default trash-receptacle nouns (common-items.rb TRASH_STORAGE).
+    TRASH_STORAGE = %w[arms barrel basin basket bin birdbath bucket chamberpot gloop hole log puddle statue stump tangle tree turtle urn gelapod].freeze unless const_defined?(:TRASH_STORAGE)
+
     class << self
+      # lich-5's DRCI.thrown_away? (5.24.2+): whether an id was recorded as
+      # thrown away. Nothing is, here; a spec stubs it.
+      def thrown_away?(_id); false; end
       def in_hands?(*_args); false; end
       def in_left_hand?(*_args); false; end
       def in_right_hand?(*_args); false; end

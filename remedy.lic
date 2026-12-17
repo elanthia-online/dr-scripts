@@ -263,6 +263,11 @@ class Remedy
     # there." (25:8678), 25 (25:33679), 21 (25:12538).
     HERB_COUNT_REPLIES = [/^You count out \d+/i].freeze
 
+    # The reply to `count #<id>` of a one-piece stack, as DR words it for
+    # other stackables ("There is only one part left of the burnt
+    # incense."); no log counts a one-piece herb stack.
+    ONE_PART = /^There is only one part/i
+
     # The reply to `count my first <herb>` (25:8678's wording).
     FIRST_STACK_COUNT_REPLIES = [/^You count out \d+ pieces/i].freeze
 
@@ -2005,36 +2010,75 @@ class Remedy
     # @return [String] the full name matched, e.g. "crushed blue flowers"
     attr_reader :name
 
-    # @return [Array<Array(String, String)>] [id, container setting] of each
-    #   stack, herb_container's first
+    # @return [Array<Array(String, String)>] [id, container] of each stack:
+    #   the container setting, or "#<container id>" for any other container;
+    #   herb_container's first, then the crafting container's
     attr_reader :ids
 
-    # The stacks of a herb's prepared form, or nil when they can't be listed
-    # by id: base-ingredients.yaml names no single prepared form for the
-    # herb ({.prepared_name}), herb_container or crafting_container names no
-    # single worn container, or the inventory feed doesn't answer. remedy
-    # then gathers by name, as before.
+    # The stacks of a herb's prepared form anywhere the character can get
+    # them, or nil when they can't be listed by id: base-ingredients.yaml
+    # names no single prepared form for the herb ({.ingredient}), or the
+    # inventory feed doesn't answer. remedy then gathers by name, as before.
+    #
+    # Every carried container is searched, as the by-name get reached any of
+    # them (Inventory#get falls through to a get with no container, then
+    # {HerbGatherer#gather_outside_bags}): a stack directly in an open
+    # container the feed lists, except one reached another way (an eddy's
+    # in_selector). herb_container's stacks come first, then the crafting
+    # container's, then the rest in the feed's order. A stack in a
+    # container setting that names one worn container is got from it by
+    # that name; any other by its container's id ("get #<id> from
+    # #<container id>").
     #
     # @param herb [String] herb1, e.g. "blue flower" or "crushed flower"
     # @param settings [OpenStruct] reads herb_container and crafting_container
     # @return [HerbStacks, nil]
     def self.find(herb, settings)
-      full_name = prepared_name(herb)
-      return nil unless full_name
-
-      refs = [settings.herb_container, settings.crafting_container].compact.uniq.map { |bag| [bag, DRCI.worn_ref(bag)] }
-      return nil if refs.empty? || refs.any? { |_bag, ref| !ref.to_s.start_with?('#') }
+      found = ingredient(herb)
+      return nil unless found
 
       snapshot = Lich::Common::Inventory.refresh
       return nil unless snapshot
 
-      bags = refs.map { |bag, ref| [bag, snapshot[ref.delete_prefix('#')]] }
-      return nil if bags.any? { |_bag, item| item.nil? }
+      full_name = prepared_full_name(found)
+      bags = [settings.herb_container, settings.crafting_container].compact.uniq
+      named = bags.filter_map { |bag| (ref = DRCI.worn_ref(bag)).to_s.start_with?('#') ? [ref.delete_prefix('#'), bag] : nil }.to_h
+      stacks = snapshot.all.select { |item| reachable?(item) }
+      report_near_misses(stacks, [fresh_full_name(found), full_name])
+      ids = stacks.select { |item| full_name(item) == full_name }.map { |item| [item.id, named[item.parent_id] || "##{item.parent_id}"] }
+      order = named.values
+      new(full_name, ids.sort_by.with_index { |(_id, bag), index| [order.index(bag) || order.size, index] })
+    end
 
-      ids = bags.flat_map do |bag, item|
-        item.contents(:in).select { |stack| full_name(stack) == full_name }.map { |stack| [stack.id, bag] }
-      end
-      new(full_name, ids)
+    # Whether a feed item sits directly in an open container a get can reach
+    # by id: not in a closed one, nor in one the feed reaches another way,
+    # nor in a trash can (a worn bucket lists what was dropped in until it
+    # is flushed), nor recorded as thrown away (DRCI.thrown_away?).
+    #
+    # @param item [Lich::Common::Inventory::Item]
+    # @return [Boolean]
+    def self.reachable?(item)
+      bag = item.parent_item
+      return false unless item.relation == 'in' && !bag.nil? && bag.container? && !bag.closed? && bag.in_selector.nil?
+
+      !DRCI::TRASH_STORAGE.include?(bag.noun.to_s.downcase) && !DRCI.thrown_away?(item.id)
+    end
+
+    # Says so when a reachable stack has the noun (singular or plural) of
+    # either of the herb's full names but neither name: most likely the game
+    # names the herb other than base-ingredients.yaml does, and that stack
+    # isn't gathered.
+    #
+    # @param stacks [Array<Lich::Common::Inventory::Item>]
+    # @param known [Array<String>] the herb's fresh and prepared full names
+    # @return [void]
+    def self.report_near_misses(stacks, known)
+      nouns = known.map { |name| name.split.last.to_s.sub(/s\z/, '') }
+      misses = stacks.select { |item| nouns.include?(item.noun.to_s.downcase.sub(/s\z/, '')) && !known.include?(full_name(item)) }
+      return if misses.empty?
+
+      DRC.message("Remedy: carrying #{misses.map { |item| full_name(item) }.uniq.join(', ')}, which matches neither #{known.uniq.join(' nor ')}; " \
+                  'if that is this herb, its full_name or output_full_name in base-ingredients.yaml is wrong.')
     end
 
     # The full name of a herb's prepared form, from base-ingredients.yaml:
@@ -2047,6 +2091,16 @@ class Remedy
     # @return [String, nil] e.g. "crushed blue flowers"; nil when no single
     #   ingredient matches
     def self.prepared_name(herb)
+      found = ingredient(herb)
+      found && prepared_full_name(found)
+    end
+
+    # The base-ingredients.yaml entry a herb names: the one ingredient whose
+    # name or output it is, or the start of one of their words.
+    #
+    # @param herb [String]
+    # @return [Hash, nil] nil when no single ingredient matches
+    def self.ingredient(herb)
       word = herb.to_s.strip.downcase
       ingredients = get_data('ingredients')&.ingredients || []
       found = ingredients.select { |each| each['name'] == word || each['output'].to_s.strip == word }
@@ -2055,9 +2109,19 @@ class Remedy
           "#{each['name']} #{each['output']}".split.any? { |part| part.start_with?(word) }
         end
       end
-      return nil unless found.size == 1
+      found.first if found.size == 1
+    end
 
-      (found.first['output_full_name'] || found.first['output']).to_s.strip.downcase
+    # @param ingredient [Hash] a base-ingredients.yaml entry
+    # @return [String] its prepared full name: output_full_name, else output
+    def self.prepared_full_name(ingredient)
+      (ingredient['output_full_name'] || ingredient['output']).to_s.strip.downcase
+    end
+
+    # @param ingredient [Hash] a base-ingredients.yaml entry
+    # @return [String] its fresh full name: full_name, else name
+    def self.fresh_full_name(ingredient)
+      (ingredient['full_name'] || ingredient['name']).to_s.strip.downcase
     end
 
     # An inventory feed item's full name, without its article, lowercased.
@@ -2264,7 +2328,7 @@ class Remedy
       held, container, counted = collect_stacks(stacks)
       unless held
         @inventory.pick_up(vessel)
-        Remedy.stop("found no #{stacks.name} to get in #{stacks.ids.empty? ? 'herb_container or crafting_container' : 'the stacks listed'}.")
+        Remedy.stop(stacks.ids.empty? ? "found no #{stacks.name} in any open container carried." : "could not get any of the #{stacks.name} listed.")
       end
       stop_short_stacks(stacks.name, vessel, held, container, counted) if @minimum && !enough?(counted)
       report_short(stacks.name, counted)
@@ -2289,7 +2353,7 @@ class Remedy
     # @return [Array(String, String, Integer)] the id in hand (nil when no
     #   stack could be got), the container it came from, and its pieces
     def collect_stacks(stacks)
-      counts = stacks.ids.to_h { |id, _bag| [id, Remedy.counted("count ##{id}", Patterns::HERB_COUNT_REPLIES).to_i] }
+      counts = stacks.ids.to_h { |id, _bag| [id, count_stack(id)] }
       held = container = nil
       counted = 0
       stacks_to_take(counts).each do |id|
@@ -2314,21 +2378,43 @@ class Remedy
       [held, container, counted]
     end
 
-    # The stacks to get: the smallest one that reaches the target on its
-    # own, else the largest first until their pieces do. Stacks counted 0
-    # (gone since the listing, or no count) are left out.
+    # Most stacks {#stacks_to_take} looks at together. Two always reach a
+    # handful; three cover a hand-given herb quantity up to 75.
+    MAX_STACKS_COMBINED = 3
+
+    # The pieces in one stack, by its id: the count, 1 for DR's one-piece
+    # reply ("There is only one part left of ...", its wording for other
+    # stackables), 0 when the id names nothing in reach.
+    #
+    # @param id [String]
+    # @return [Integer]
+    def count_stack(id)
+      reply = DRC.bput("count ##{id}", *Patterns::HERB_COUNT_REPLIES, Patterns::ONE_PART)
+      return 1 if reply.match?(Patterns::ONE_PART)
+
+      reply[/\d+/].to_i
+    end
+
+    # The stacks to get: the fewest that together reach the target without
+    # passing {FULL_STACK}, the one stack that holds (a combine past it is
+    # refused as too large), with the smallest total among them; with none
+    # such, the largest first while they fit. Stacks counted 0 (gone since
+    # the listing, or no count) are left out.
     #
     # @param counts [Hash{String => Integer}] id => pieces
-    # @return [Array<String>] ids, in the order to get them
+    # @return [Array<String>] ids, the largest first
     def stacks_to_take(counts)
-      counted = counts.reject { |_id, pieces| pieces.zero? }
-      enough = counted.select { |_id, pieces| pieces >= @target }.min_by { |_id, pieces| pieces }
-      return [enough.first] if enough
+      counted = counts.reject { |_id, pieces| pieces.zero? }.to_a
+      (1..[MAX_STACKS_COMBINED, counted.size].min).each do |size|
+        best = counted.combination(size).select { |set| (@target..FULL_STACK).cover?(set.sum(&:last)) }.min_by { |set| set.sum(&:last) }
+        return best.sort_by { |_id, pieces| -pieces }.map(&:first) if best
+      end
 
       taken = []
       total = 0
       counted.sort_by { |_id, pieces| -pieces }.each do |id, pieces|
         break if total >= @target
+        next if total + pieces > FULL_STACK
 
         taken << id
         total += pieces
@@ -4019,6 +4105,13 @@ class Remedy
   # crafts with the right prepared flower. Any herb1 that is no part of a
   # flower name is crafted as given and nothing is sent.
   #
+  # With +always+ (herb1 is gathered by id, {HerbStacks}) the prepared
+  # flower is crafted with even when fresh flowers are carried: the by-id
+  # gather took the prepared one, and the commands that name herb1 later (a
+  # mortar's first crush) must name it too, since "red flower" reaches only
+  # fresh red flowers.
+  #
+  # @param always [Boolean] swap whether or not fresh flowers are carried
   # @return [void]
   # @note A part of a flower name other than flower is not a noun the game
   #   knows (DR matches a command noun by the start of the item's noun), so
@@ -4030,9 +4123,9 @@ class Remedy
   #   container (workorders' count_combine_rem), the wrong herb for a red-flower
   #   recipe when a crushed flower comes first, and remedy cannot tell
   #   which flower the recipe needs.
-  def substitute_flower
+  def substitute_flower(always: false)
     fresh, prepared = FLOWER_SUBSTITUTES.find { |name, _| name.include?(@order.herb1) }
-    use_herb1(prepared) if fresh && !DRCI.exists?(fresh)
+    use_herb1(prepared) if fresh && (always || !DRCI.exists?(fresh))
   end
 
   # Studies the recipe from its source ({Recipe.for}: the book, or in the
@@ -4056,9 +4149,13 @@ class Remedy
 
     DRC.bput("touch my #{@cube}", *Patterns::CUBE_TOUCH_REPLIES) if @cube
 
-    substitute_flower
-    gatherer = HerbGatherer.new(@inventory, minimum: @order.herb_quantity)
     stacks = HerbStacks.find(@order.herb1, @settings)
+    # By id the prepared flower is gathered whatever else is carried, so the
+    # later commands that name herb1 (a mortar's first crush) name it too:
+    # "red flower" reaches only fresh red flowers. The swap replaces
+    # @inventory (use_herb1), so the gatherer is made after it.
+    substitute_flower(always: !stacks.nil?)
+    gatherer = HerbGatherer.new(@inventory, minimum: @order.herb_quantity)
     if stacks
       gatherer.gather_stacks(@order.herb1, stacks, @tools.container)
     else

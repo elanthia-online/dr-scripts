@@ -935,20 +935,27 @@ RSpec.describe Remedy do
       # combined with anything else."). Ids are made up (code-derived).
       describe 'by id from the inventory feed (HerbStacks)' do
         let(:bag_id) { '900' }
+        let(:apron) { 'seasilk apron' }
+        let(:apron_id) { '901' }
+        let(:item_ids) { { toolbag => bag_id, apron => apron_id } }
+        # [id, name] in the toolbag, and [id, name, container] elsewhere
         let(:stacks) { [] }
-        let(:inventory) { logged_tools.merge(logged_supplies).to_a + stacks.map { |id, name| [name, toolbag, id] } }
+        let(:inventory) { logged_tools.merge(logged_supplies).to_a + stacks.map { |id, name, bag| [name, bag || toolbag, id] } }
 
-        # The feed lists the toolbag with the stacks, the toolbag is worn,
-        # and base-ingredients.yaml is loaded.
+        # The feed lists the stacks in their containers (the toolbag, worn,
+        # unless a stack names another), and base-ingredients.yaml is loaded.
         def feed_lists_stacks
           $worn_items = [OpenStruct.new(name: toolbag, noun: 'toolbag', id: bag_id)]
           $test_data[:ingredients] = OpenStruct.new(ingredients: YAML.unsafe_load_file(File.expand_path('../data/base-ingredients.yaml', __dir__))['ingredients'])
-          items = stacks.map { |id, name| double("feed item #{name}", id: id, long: "some #{name}", name: "some #{name}") }
-          bag = double('feed toolbag')
-          allow(bag).to receive(:contents).with(:in).and_return(items)
-          snapshot = double('feed snapshot')
-          allow(snapshot).to receive(:[]) { |id| id == bag_id ? bag : nil }
-          allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
+          bags = { toolbag => [bag_id, 'toolbag'], apron => [apron_id, 'apron'], 'darkstone bucket' => %w[902 bucket] }.transform_values do |id, noun|
+            double("feed container #{id}", id: id, noun: noun, container?: true, closed?: false, in_selector: nil)
+          end
+          items = stacks.map do |id, name, bag|
+            parent = bags.fetch(bag || toolbag)
+            double("feed item #{name}", id: id, long: "some #{name}", name: "some #{name}", noun: name.split.last,
+                                        relation: 'in', parent_id: parent.id, parent_item: parent)
+          end
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: items))
         end
 
         def blister_cream(herb1)
@@ -1005,6 +1012,97 @@ RSpec.describe Remedy do
           expect(herbs.to_h { |herb| [herb, workorders.send(:prepared_herb_name, herb)] }).to eq(names)
           expect(names.values_at('blue flower', 'crushed flower', 'blue')).to all(eq('crushed blue flowers'))
           expect(names['flower']).to be_nil
+        end
+
+        # Review of #8406 (item 1): the by-name get reached a herb in any
+        # container; by id the whole snapshot is searched, the container
+        # settings first.
+        context 'with the only prepared stack outside herb_container and the crafting container' do
+          let(:stacks) { [['301', 'crushed blue flowers', 'seasilk apron']] }
+
+          it 'gets it by id from its container\'s id and crafts' do
+            game.script('count #301', log('25:33679'))
+            game.script('put #301 in my large mortar', log('26:10749'), after: ->(_game) { commons.release('#301') })
+            run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
+            expect(game.sent.first(2)).to eq(['count #301', 'put #301 in my large mortar'])
+            expect(commons.calls).to include(['DRCI.get_item?', '#301', '#901'])
+          end
+        end
+
+        context 'with a stack in the toolbag and one in another container' do
+          let(:stacks) { [['301', 'crushed blue flowers', 'seasilk apron'], %w[201 crushed\ blue\ flowers]] }
+
+          it 'gets the toolbag\'s stack, as a container setting comes first' do
+            game.script('count #201', log('25:33679'))
+            game.script('count #301', log('25:33679'))
+            run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
+            expect(game.sent.first(2)).to eq(['count #201', 'count #301'])
+            expect(commons.calls).to include(['DRCI.get_item?', '#201', toolbag])
+            expect(commons.calls).not_to include(['DRCI.get_item?', '#301', '#901'])
+          end
+        end
+
+        # A worn trash can lists what was dropped in until it is flushed;
+        # nothing comes back out of it, nor any id recorded as thrown away.
+        context 'with prepared stacks only in a worn trash can or thrown away' do
+          let(:stacks) { [['401', 'crushed blue flowers', 'darkstone bucket'], %w[201 crushed\ blue\ flowers]] }
+
+          it 'gets neither, and stops with nothing in the mortar' do
+            allow(DRCI).to receive(:thrown_away?) { |id| id == '201' }
+            expect(run_remedy(blister_cream('blue flower')) { feed_lists_stacks }).to eq(:exited)
+            expect(remedy_messages.join("\n")).to include('found no crushed blue flowers')
+            expect(game.sent.grep(/#401|#201/)).to be_empty
+          end
+        end
+
+        # Review of #8406 (item 2): 50 + 40 is refused as too large; 40 + 35
+        # holds a herb quantity of 75.
+        context 'with stacks of 50, 40 and 35 and a herb quantity of 75' do
+          let(:stacks) { [%w[201 crushed\ blue\ flowers], %w[202 crushed\ blue\ flowers], %w[203 crushed\ blue\ flowers]] }
+
+          it 'takes the 40 and the 35, which fit in one stack' do
+            game.script('count #201', merged_count(50))
+            game.script('count #202', merged_count(40))
+            game.script('count #203', merged_count(35))
+            game.script('combine #202 with #203', log('25:11425'), after: ->(_game) { commons.release('#203') })
+            run_remedy(typed('remedies 2 "some blister cream" "blue flower" nemoih "pewter ingot" mortar cream 75')) { feed_lists_stacks }
+            expect(game.sent.first(5)).to eq(['count #201', 'count #202', 'count #203', 'combine #202 with #203', 'put #202 in my large mortar'])
+          end
+        end
+
+        # Review of #8406 (question): with fresh red flowers carried, the
+        # first crush must name the prepared flower in the mortar, not
+        # "red flower", which reaches only the fresh ones.
+        context 'with fresh red flowers carried beside the dried ones' do
+          let(:stacks) { [%w[101 red\ flowers], %w[201 dried\ red\ flowers]] }
+
+          it 'crushes "dried flower", the prepared flower it put in' do
+            game.script('count #201', log('25:33679'))
+            game.script('put #201 in my large mortar', log('26:10749'), after: ->(_game) { commons.release('#201') })
+            run_remedy(blister_cream('red flower')) { feed_lists_stacks }
+            expect(game.sent.first(3)).to eq(['count #201', 'put #201 in my large mortar', 'crush my dried flower with my rounded pestle'])
+          end
+        end
+
+        context 'with a stack of the herb\'s noun by neither of its full names' do
+          let(:stacks) { [%w[201 crushed\ blue\ flowers], %w[202 blue\ flowers\ crushed\ flowers]] }
+
+          it 'says so, and gathers the stack that matches' do
+            game.script('count #201', log('25:33679'))
+            run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
+            expect(remedy_messages.join("\n")).to include('carrying blue flowers crushed flowers, which matches neither blue flowers nor crushed blue flowers')
+            expect(game.sent.first).to eq('count #201')
+          end
+        end
+
+        context 'with a one-piece stack' do
+          let(:stacks) { [%w[201 crushed\ blue\ flowers]] }
+
+          it 'counts it as 1 from DR\'s one-part reply' do
+            game.script('count #201', code('There is only one part left of the crushed blue flowers.', from: 'DR one-part wording for stackables, 2022 logs'))
+            run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
+            expect(remedy_messages.join("\n")).to include('gathered only 1 pieces of crushed blue flowers')
+          end
         end
 
         context 'with a crushed stack in the toolbag and no feed' do
