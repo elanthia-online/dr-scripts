@@ -9693,6 +9693,47 @@ RSpec.describe AttackProcess do
       end
 
       describe '#shoot_aimed' do
+        # Seen in game at the void-black moths, at melee: AIM #<id> at a creature other
+        # than the one faced draws these two lines and no aim.
+        it 'aims bare at the creature faced when the aimed id cannot be faced at melee, and shoots it bare' do
+          Lich::DragonRealms::Creature._set_room([moradu(77004524), moradu(77004526)])
+          attack = build_attack
+          gs = ready_sling
+          sent = game_answers('aim #77004524' => 'You are too closely engaged and will have to retreat first.',
+                              'aim'           => 'You begin to target a void-black umbral moth.',
+                              'shoot'         => stone_fired)
+
+          attack.send(:aim, gs)
+          attack.send(:shoot_aimed, 'shoot', gs)
+
+          expect(sent).to eq(['aim #77004524', 'aim', 'shoot', 'stow my stone'])
+          expect(gs).to have_received(:loaded=).with(true)
+        end
+
+        it 'goes back to aiming by id once an aim by id succeeds again' do
+          Lich::DragonRealms::Creature._set_room([moradu(77004524)])
+          attack = build_attack
+          sent = game_answers('aim #77004524' => 'You begin to target a void-black umbral moth.', 'shoot #77004524' => stone_fired)
+          attack.instance_variable_set(:@aimed_bare, true)
+
+          attack.send(:aim, ready_sling)
+          attack.send(:shoot_aimed, 'shoot', ready_sling)
+
+          expect(sent).to eq(['aim #77004524', 'shoot #77004524', 'stow my stone'])
+        end
+
+        # Seen in game: the blademaster died to another blow between the pick and the shot.
+        it 'takes the shot at the next creature when the game says the aimed one is already quite dead' do
+          Lich::DragonRealms::Creature._set_room([moradu(76991743), moradu(76991744)])
+          gs = ready_sling
+          sent = game_answers('shoot #76991743' => 'The Adan\'f blademaster is already quite dead.', 'shoot #76991744' => fired_at_another)
+
+          build_attack.send(:shoot_aimed, 'shoot', gs)
+
+          expect(sent).to eq(['shoot #76991743', 'shoot #76991744'])
+          expect(gs).to have_received(:action_taken)
+        end
+
         it 'shoots the creature the aim named, not the first in the roster' do
           Lich::DragonRealms::Creature._set_room([moradu(46502830, statuses: ['hidden']), moradu(46502818)])
           attack = build_attack
@@ -9884,6 +9925,22 @@ RSpec.describe AttackProcess do
         build_attack.send(:dance, gs)
 
         expect(sent).to eq(['weave #46502818'])
+      end
+
+      # Seen in game: an analyze that finds no opening has no
+      # roundtime line, so the dance used to wait out DRC.bput's timeout.
+      it "takes an analyze that finds no holes as the action's reply" do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(76938860, 'moradu', 'jeol moradu')])
+        line = "You fail to find any holes in the moradu's defenses."
+        replies = []
+        allow(DRC).to receive(:bput) do |_command, *patterns|
+          replies << game_reply([line], patterns)
+          replies.last
+        end
+
+        build_attack.send(:dance, gs_double(next_dance_action: 'analyze'))
+
+        expect(replies).to eq(['You fail to find any holes'])
       end
     end
 
@@ -27303,8 +27360,26 @@ RSpec.describe 'CTTargets creature picks and FACE/ENGAGE sends' do
         CTTargets::ENGAGE_ADVANCE_REPLY,
         CTTargets::ENGAGE_NOTHING_REPLY,
         CTTargets::ENGAGE_DEAD_REPLY,
-        CTTargets::ENGAGE_GONE_REPLY
+        CTTargets::ENGAGE_GONE_REPLY,
+        CTTargets::ENGAGE_FACED_REPLY,
+        CTTargets::ENGAGE_IN_MELEE_REPLY
       )
+    end
+
+    # Seen in game at the jeol moradus: ENGAGE #<id> at a creature
+    # already at melee turns to it, and at melee with another creature asks for a
+    # retreat. Neither is an advance, and both used to wait out DRC.bput's timeout.
+    it 'takes a turn to a creature at melee and melee with another as replies, not as advances' do
+      spun = engage_with('You spin around to face a jeol moradu.')
+      in_melee = engage_with('You will have to retreat from your current melee first.')
+
+      expect([spun, in_melee]).to all(be_a(String).and(satisfy { |reply| !reply.empty? }))
+      expect(CTTargets.advancing?(spun)).to be(false)
+      expect(CTTargets.advancing?(in_melee)).to be(false)
+    end
+
+    it 'does not take another player quoting the turn as a reply' do
+      expect(engage_with('Mallory says, "You spin around to face a jeol moradu."')).to eq('')
     end
 
     it 'reads an advance, a quoted advance and a dead target apart' do
@@ -27365,6 +27440,16 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
 
     it 'reads the ENGAGE reply for a dead creature' do
       expect(CTTargets.target_reply('engage', 'The jeol moradu is already quite dead.')).to eq(:dead)
+    end
+
+    # Seen in game: the same answer came back to every verb aimed at an id that had
+    # just died ('jab left', 'attack', 'shoot', 'analyze' and 'bob'), each time waiting
+    # out DRC.bput's timeout.
+    it 'reads "is already quite dead" as dead for any verb, but not when another player quotes it' do
+      verbs = %w[attack jab gouge shoot aim analyze bob circle stomp maneuver]
+
+      expect(verbs.map { |verb| CTTargets.target_reply(verb, 'The void-black moth is already quite dead.') }).to all(eq(:dead))
+      expect(CTTargets.target_reply('jab', 'Mallory says, "The moth is already quite dead."')).to be_nil
     end
 
     it 'reads the out-of-reach reply for each tactical ability' do
@@ -27494,6 +27579,19 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
 
       expect(sent).to eq([901, 902, 903])
       expect([target.id, reply]).to eq([903, 'You turn to face'])
+    end
+
+    # Seen in game: the first jab killed the moth, and the next one went to
+    # its id before the roster caught up.
+    it 'drops an id the game says is already quite dead and jabs the next creature' do
+      Lich::DragonRealms::Creature._set_room([moradu(76998462), moradu(77000745)])
+      replies = { 76998462 => 'The void-black moth is already quite dead.', 77000745 => 'Roundtime' }
+      sent = []
+
+      target, reply = CTTargets.at_live([], 'jab') { |creature| sent << creature.id; replies[creature.id] }
+
+      expect(sent).to eq([76998462, 77000745])
+      expect([target.id, reply]).to eq([77000745, 'Roundtime'])
     end
 
     it "leaves the caller's skip_ids unchanged after dropping a gone id" do
@@ -27765,15 +27863,15 @@ RSpec.describe 'CTTargets dance, Tactics and fatigue actions' do
   end
 
   describe '.drop_replies' do
-    it 'lists the gone and dead replies of a verb, not its out-of-reach reply' do
-      expect(CTTargets.drop_replies('bob')).to eq([CTTargets::FACE_GONE_REPLY])
-      expect(CTTargets.drop_replies('analyze')).to eq([CTTargets::ANALYZE_GONE_REPLY])
-      expect(CTTargets.drop_replies('engage')).to eq([CTTargets::ENGAGE_GONE_REPLY, CTTargets::ENGAGE_DEAD_REPLY])
+    it 'lists the gone and dead replies of a verb, then the dead reply every verb can draw, not its out-of-reach reply' do
+      expect(CTTargets.drop_replies('bob')).to eq([CTTargets::FACE_GONE_REPLY, CTTargets::DEAD_REPLY])
+      expect(CTTargets.drop_replies('analyze')).to eq([CTTargets::ANALYZE_GONE_REPLY, CTTargets::DEAD_REPLY])
+      expect(CTTargets.drop_replies('engage')).to eq([CTTargets::ENGAGE_GONE_REPLY, CTTargets::DEAD_REPLY])
     end
 
-    it 'is empty for nil and a verb with no gone or dead reply' do
-      expect(CTTargets.drop_replies(nil)).to eq([])
-      expect(CTTargets.drop_replies('feint')).to eq([])
+    it 'is the dead reply alone for nil and a verb with no gone or dead reply of its own' do
+      expect(CTTargets.drop_replies(nil)).to eq([CTTargets::DEAD_REPLY])
+      expect(CTTargets.drop_replies('feint')).to eq([CTTargets::DEAD_REPLY])
     end
   end
 
