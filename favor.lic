@@ -71,11 +71,7 @@ class CrossingFavor
     else
       DRCM.ensure_copper_on_hand(250, @settings, @hometown)
     end
-    unless DRCI.exists?("#{@aspect} primer")
-      DRC.wait_for_script_to_complete('find', [@npc_name])
-      DRC.bput("order #{@primer_number} from #{@npc_name}", 'You decide to purchase')
-      DRCI.stow_hands
-    end
+    buy_primer unless DRCI.exists?("#{@aspect} primer")
     get_water unless DRCI.inside?('holy water', @water_holder)
     DRCT.walk_to(@room)
     clean_altar
@@ -91,6 +87,32 @@ class CrossingFavor
     DRC.bput("get orb from #{@altar_noun} altar", 'You get')
     DRC.fix_standing
     DRCI.stow_hands
+  end
+
+  # Buys the primer for the altar's aspect from the wandering primer NPC
+  # (+primer_npc+ in base-theurgy) and stows it. Exits on any other result,
+  # so the run never walks to the altar without a primer.
+  #
+  # No town is passed: find searches the NPC's own town (shaman: Dirge,
+  # theurgist: Shard, monk: Boar Clan), which is not the hometown for
+  # Crossing, Riverhaven or Aesry.
+  #
+  # @return [void]
+  def buy_primer
+    case DRCT.order_from_npc_result(@npc_name, @primer_number)
+    when :bought
+      DRCI.stow_hands
+      return
+    when :no_coins
+      DRC.message("Not enough coin to buy a #{@aspect} primer from the #{@npc_name}, exiting.")
+    when :hands_full
+      DRC.message("Your hands are full, so could not buy a #{@aspect} primer from the #{@npc_name}, exiting.")
+    when :not_found
+      DRC.message("Could not find the #{@npc_name} to buy a #{@aspect} primer, exiting.")
+    else
+      DRC.message("No known reply from the #{@npc_name} to the order for a #{@aspect} primer. Check whether you got one, exiting.")
+    end
+    exit
   end
 
   def clean_altar
