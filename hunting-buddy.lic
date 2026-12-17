@@ -26,6 +26,12 @@ class HuntingBuddy
   # BEFORE_ANY_QUOTE: text before which no `"` opens outside tags, so a match
   # isn't inside someone's quoted speech, whisper or thought.
   BEFORE_ANY_QUOTE = %q{(?:<[^>]*>|[^"<])*?}
+  # NOT_A_PRESENCE: follows "You hear" and fails on the game lines that say
+  # nothing about anyone being in the room -- a sanowret crystal's exhale, a
+  # creature padding in (same sentence, outside quotes), a brief ringing in the
+  # ears. Every other "You hear" line still counts, since an uncatalogued one
+  # may be the only sign of someone hidden.
+  NOT_A_PRESENCE = %q{(?! in your mind a quiet recollection of wisdom| a brief ringing in your ears|[^".]*?pads heavily into the area)}
 
   @registered_plugins = []
 
@@ -1159,7 +1165,8 @@ class HuntingBuddy
                                        # Up to 60 characters or tags may sit between the verb and
                                        # the `, "` (an adverb's </preset>, "to Bob", "you").
                                        /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}\b(?:says|asks|exclaims)\b(?:[^,"]|<[^>]*>){0,60}?, "/,
-                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}You hear/,
+                                       # someone unseen makes a sound (not the lines in NOT_A_PRESENCE)
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}You hear#{NOT_A_PRESENCE}/,
                                        # someone attacks from the shadows
                                        /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}Someone snipes a/,
                                        /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}leaps from hiding and ambushes/,
