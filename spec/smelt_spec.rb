@@ -129,91 +129,105 @@ RSpec.describe Smelt do
     expect(sent).to eq(['stir #77846 with #8678372'])
   end
 
-  # Lines from Saelia's private forge, Crossing, 2026-12-04 and 2026-11-01.
+  # The READ/MARK protocol is lich-5's (DRCC); smelt names the notice and
+  # decides what each outcome means.
   describe 'private forge rental' do
     let(:notice) { OpenStruct.new(id: '77841', noun: 'notice', name: 'prominent notice') }
-    let(:expire_line) { '[It will expire Thu Dec  3 23:34:47 ET 2026.]' }
-    let(:renewed) { '[Your private forge rental has been extended until Thu Dec  3 23:34:47 ET 2026.]' }
-    let(:no_coin) do
-      'You reach to make your mark, signaling your intent to extend your forge rental.  The sentry blocks your path, ' \
-        'shaking her head.  "Costs 25704 Kronars.  I ain\'t got no runners helpin\' me, so you gotta hoof it yerself."'
-    end
     let(:messages) { [] }
-
-    # Plays +lines+ through the real bput matching: the first pattern a line
-    # matches gives the returned text, as DRC.bput does.
-    def game(*lines)
-      allow(DRC).to receive(:bput) do |command, *patterns|
-        sent << command
-        line = lines.shift.to_s
-        hit = patterns.flatten.lazy.map { |pat| line.match(pat.is_a?(Regexp) ? pat : /#{Regexp.escape(pat)}/i) }.find(&:itself)
-        hit ? hit[0] : ''
-      end
-    end
 
     before do
       $room_loot = forge_loot + [notice]
       allow(DRC).to receive(:message) { |text| messages << text }
-      # 04:30:47 UTC is 23:30:47 EST, four minutes before the notice's time.
-      allow(Time).to receive(:now).and_return(Time.utc(2026, 12, 4, 4, 30, 47))
+      allow(DRCC).to receive(:renew_private_forge_rental).and_return(:renewed)
     end
 
-    after { XMLData.room_title = nil }
+    # The startup check runs only in a private forge (DRCC.in_private_forge?).
+    { true => 'checks', false => 'does not check' }.each do |inside, does|
+      it "#{does} the rental at the start when DRCC.in_private_forge? is #{inside}" do
+        $test_settings = OpenStruct.new(crafting_container: 'odaj', crafting_items_in_container: [], forging_belt: nil,
+                                        forging_tools: ['stirring rod'], adjustable_tongs: false)
+        $parsed_args = OpenStruct.new(refine: nil)
+        allow(smelter).to receive(:work)
+        allow(smelter).to receive(:check_rental)
+        allow(DRCC).to receive(:in_private_forge?).and_return(inside)
+        smelter.send(:initialize)
 
-    it 'knows a private forge by its room title' do
-      XMLData.room_title = '[[Crossing Forging Society, A Private Forge]]'
-      expect(smelter.private_forge?).to be(true)
-      XMLData.room_title = '[[Crossing Forging Society, Supplies]]'
-      expect(smelter.private_forge?).to be(false)
+        if inside
+          expect(smelter).to have_received(:check_rental)
+        else
+          expect(smelter).not_to have_received(:check_rental)
+        end
+      end
     end
 
     it 'reads the notice by id and renews by id when under ten minutes are left' do
-      game(expire_line, renewed)
+      expect(DRCC).to receive(:private_forge_rental_minutes_left).with('#77841').and_return(4)
       smelter.check_rental
 
-      expect(sent).to eq(['read #77841', 'mark #77841'])
+      expect(DRCC).to have_received(:renew_private_forge_rental).with('#77841')
       expect(messages).to be_empty
     end
 
-    it 'leaves a rental with ten minutes or more alone' do
-      allow(Time).to receive(:now).and_return(Time.utc(2026, 12, 4, 4, 24, 47))
-      game(expire_line)
+    it 'names the notice by noun when the room has no link for it' do
+      $room_loot = forge_loot
+      expect(DRCC).to receive(:private_forge_rental_minutes_left).with('notice').and_return(4)
       smelter.check_rental
 
-      expect(sent).to eq(['read #77841'])
+      expect(DRCC).to have_received(:renew_private_forge_rental).with('notice')
     end
 
-    it 'reads the notice in EDT in the summer' do
-      expect(smelter.rental_minutes_left('Sat Jul  4 12:00:00 ET 2026', Time.utc(2026, 7, 4, 15, 30))).to eq(30)
-      expect(smelter.rental_minutes_left('Fri Dec  4 12:00:00 ET 2026', Time.utc(2026, 12, 4, 16, 30))).to eq(30)
-    end
+    it 'leaves a rental with ten minutes or more alone' do
+      allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(10)
+      smelter.check_rental
 
-    it 'says so when the sentry wants coin the character does not carry' do
-      game(no_coin)
-
-      expect(smelter.renew_rental).to be(false)
-      expect(messages).to eq(['*** Could not renew the private forge rental (not enough coin on hand). MARK NOTICE by hand before it runs out. ***'])
+      expect(DRCC).not_to have_received(:renew_private_forge_rental)
     end
 
     it 'does nothing when the notice can not be read' do
-      game('I could not find what you were referring to.')
+      allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(nil)
       smelter.check_rental
 
-      expect(sent).to eq(['read #77841'])
+      expect(DRCC).not_to have_received(:renew_private_forge_rental)
+      expect(messages).to be_empty
+    end
+
+    it 'reports nothing when the rental is renewed' do
+      expect(smelter.renew_rental).to be(true)
+      expect(messages).to be_empty
+    end
+
+    {
+      no_coin: 'not enough coin on hand',
+      no_notice: 'no notice here',
+      no_reply: 'no reply'
+    }.each do |outcome, reason|
+      it "says so on :#{outcome} and carries on" do
+        allow(DRCC).to receive(:renew_private_forge_rental).and_return(outcome)
+
+        expect(smelter.renew_rental).to be(false)
+        expect(messages).to eq(["*** Could not renew the private forge rental (#{reason}). MARK NOTICE by hand before it runs out. ***"])
+      end
     end
 
     it 'renews mid-smelt on the game warning, then keeps stirring' do
       Flags['smelt-rental-warning'] = ['[You have less than 10 minutes remaining.  If you wish to renew your rental, simply MARK NOTICE to signal the sentry.]']
-      game('Roundtime: 12 sec.', renewed, 'You can only mix a crucible')
+      reply_with('Roundtime: 12 sec.', 'You can only mix a crucible')
       smelter.work(:stir, 'stirring rod')
 
-      expect(sent).to eq(['stir #77846 with #8678372', 'mark #77841', 'stir #77846 with #8678372'])
+      expect(sent).to eq(['stir #77846 with #8678372', 'stir #77846 with #8678372'])
+      expect(DRCC).to have_received(:renew_private_forge_rental).with('#77841').once
       expect(Flags['smelt-rental-warning']).to be_falsey
     end
 
-    it 'matches the game warning line, not a player repeating it' do
-      expect(Smelt::RENTAL_WARNING_PATTERN).to match('[You have less than 5 minutes remaining.  If you wish to renew your rental, simply MARK NOTICE to signal the sentry.]')
-      expect(Smelt::RENTAL_WARNING_PATTERN).not_to match('Bob says, "[You have less than 5 minutes remaining.  If you wish to renew your rental"')
+    # The rental protocol and the private forge title live in lich-5 DRCC (#8221).
+    it 'keeps no copy of the DRCC private forge rental lines' do
+      %i[PRIVATE_FORGE_TITLE RENTAL_EXPIRE_PATTERN RENTAL_NOT_FOUND_PATTERNS RENTAL_WARNING_PATTERN RENTAL_RENEW_SUCCESS_PATTERN
+         RENTAL_RENEW_NO_COIN_PATTERN RENTAL_RENEW_FAILURE_PATTERNS].each do |name|
+        expect(Smelt.const_defined?(name, false)).to be(false), "Smelt::#{name} is defined"
+      end
+      %i[private_forge? rental_minutes_left eastern_utc_offset].each do |name|
+        expect(Smelt.method_defined?(name)).to be(false), "Smelt##{name} is defined"
+      end
     end
   end
 end
