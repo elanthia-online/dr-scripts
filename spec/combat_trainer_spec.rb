@@ -80,6 +80,7 @@ $weapon_buffs ||= ['Ignite', "Rutilor's Edge", 'Resonance']
 
 # CTGameLine first, as in the script: LootProcess's class body reads CTGameLine::LINE_START.
 load_lic_module('combat-trainer.lic', 'CTGameLine')
+load_lic_module('combat-trainer.lic', 'CTItemNames')
 load_lic_class('combat-trainer.lic', 'LootProcess')
 load_lic_class('combat-trainer.lic', 'GameState')
 load_lic_class('combat-trainer.lic', 'SetupProcess')
@@ -7214,6 +7215,17 @@ RSpec.describe AttackProcess do
         build_attack.send(:attack_thrown, gs)
 
         expect(sent.last).to eq('get spear')
+      end
+
+      # A hyphenated word is one noun: "get dart" names no blow-dart, so the id path must
+      # not hand one over either.
+      it 'does not take an object whose hyphenated noun ends with the weapon word: "dart" leaves an iron blow-dart' do
+        $room_loot = [ground_object('38900536', 'blow-dart', 'iron blow-dart')]
+        sent = game_answers('get my dart' => 'What were you referring to?')
+
+        build_attack.send(:attack_thrown, lobbed_dart)
+
+        expect(sent.last).to eq('get dart')
       end
 
       # No thrown weapon configured: the retrieve and the pick-up name nothing, as before,
@@ -18762,6 +18774,17 @@ RSpec.describe LootProcess do
 
       expect(sent).to eq(['stow strongbox'])
     end
+
+    # "stone" is a fixture entry, as a profile's loot_additions might add one;
+    # star-stone is from gem_nouns.
+    it 'does not start a word at a hyphen: a "blue star-stone" is stowed as "star-stone", never also as "stone"' do
+      DRRoom.room_objs = ['blue star-stone']
+      instance = build_loot_process(lootables: %w[stone star-stone])
+
+      loot(instance)
+
+      expect(sent).to eq(['stow star-stone'])
+    end
   end
 
   # Picking up ground loot by its GameObj id. GameObj.loot holds the linked
@@ -21676,6 +21699,36 @@ RSpec.describe 'GameState summoned-weapon store/restore' do
 
         expect(DRC).to have_received(:bput).with('app #901 quick', any_args)
       end
+    end
+  end
+end
+
+# CTItemNames: the one name rule LootProcess's loot stows and AttackProcess's
+# thrown-weapon pick-up share. The names are fixtures.
+RSpec.describe CTItemNames do
+  describe '.pattern' do
+    it 'finds the words in order with other words between them, up to the end of the name' do
+      expect(described_class.pattern('throwing club')).to match('steel throwing club')
+      expect(described_class.pattern('light spear')).to match('light steel-tipped spear')
+      expect(described_class.pattern('dart')).not_to match('dart tipped blunt')
+    end
+
+    it 'starts only at a word start, and a hyphen does not start one' do
+      expect(described_class.pattern('box')).not_to match('iron strongbox')
+      expect(described_class.pattern('dart')).not_to match('iron blow-dart')
+      expect(described_class.pattern('spear')).not_to match('boar-spear')
+      expect(described_class.pattern('star-stone')).to match('blue star-stone')
+    end
+
+    it 'matches each word as plain text' do
+      expect(described_class.pattern('st.ne')).not_to match('stone')
+      expect(described_class.pattern('dart (blunt)')).to match('iron dart (blunt)')
+    end
+
+    it 'is the pattern the loot stows use' do
+      instance = LootProcess.allocate
+
+      expect(instance.send(:loot_name_pattern, 'iron dart')).to eq(described_class.pattern('iron dart'))
     end
   end
 end

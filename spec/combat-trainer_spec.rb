@@ -8,7 +8,10 @@ require 'spec_helper'
 # hurl ...") so it returns as soon as the attack resolves and lets waitrt? handle
 # the actual roundtime from XML.
 describe 'AttackProcess#attack_thrown' do
-  before(:all) { load_lic_class('combat-trainer.lic', 'AttackProcess') }
+  before(:all) do
+    load_lic_class('combat-trainer.lic', 'AttackProcess')
+    load_lic_module('combat-trainer.lic', 'CTItemNames')
+  end
 
   # The exact strike line from issue #7529 - a limb-shatter lob with no roundtime
   # text anywhere in the game output. Note the combat-maneuver prefix means the
@@ -85,7 +88,10 @@ end
 # when no listed reply arrives within its timeout (a game reply the list doesn't know,
 # or no reply), and the old loop resent 'stow blade' on every one of those, forever.
 describe 'AttackProcess#attack_thrown with blades' do
-  before(:all) { load_lic_class('combat-trainer.lic', 'AttackProcess') }
+  before(:all) do
+    load_lic_class('combat-trainer.lic', 'AttackProcess')
+    load_lic_module('combat-trainer.lic', 'CTItemNames')
+  end
 
   let(:attack_process) { AttackProcess.allocate }
   let(:game_state) do
