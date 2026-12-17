@@ -125,29 +125,6 @@ RSpec.describe Forge do
       end
     end
 
-    it 'defines RENTAL_EXPIRE_PATTERN with named capture' do
-      pattern = Forge::RENTAL_EXPIRE_PATTERN
-      expect(pattern).to be_a(Regexp)
-      match = 'It will expire Sun Dec 28 23:39:15 ET 2025.'.match(pattern)
-      expect(match).not_to be_nil
-      expect(match[:expire_time]).to eq('Sun Dec 28 23:39:15 ET 2025')
-    end
-
-    it 'defines RENTAL_NOT_FOUND_PATTERNS as frozen array' do
-      expect(Forge::RENTAL_NOT_FOUND_PATTERNS).to be_frozen
-      expect(Forge::RENTAL_NOT_FOUND_PATTERNS).to include('I could not find')
-      expect(Forge::RENTAL_NOT_FOUND_PATTERNS).to include('What were you referring to')
-    end
-
-    it 'defines RENTAL_RENEW_SUCCESS_PATTERNS as frozen array' do
-      expect(Forge::RENTAL_RENEW_SUCCESS_PATTERNS).to be_frozen
-    end
-
-    it 'defines RENTAL_RENEW_FAILURE_PATTERNS as frozen array' do
-      expect(Forge::RENTAL_RENEW_FAILURE_PATTERNS).to be_frozen
-      expect(Forge::RENTAL_RENEW_FAILURE_PATTERNS).to include("You don't have enough")
-    end
-
     it 'defines TONGS_ERROR_PATTERNS as frozen array' do
       expect(Forge::TONGS_ERROR_PATTERNS).to be_frozen
       expect(Forge::TONGS_ERROR_PATTERNS).to include('You must be holding some metal tongs')
@@ -254,6 +231,14 @@ RSpec.describe Forge do
       expect(Forge.const_defined?(:PRIVATE_FORGE_ENTRY_SUCCESS, false)).to be(false)
       expect(Forge.const_defined?(:PRIVATE_FORGE_ENTRY_BLOCKED, false)).to be(false)
     end
+
+    # The rental protocol lives in lich-5 DRCC too (#8219).
+    it 'does not keep its own copy of the DRCC private forge rental lines' do
+      %i[RENTAL_EXPIRE_PATTERN RENTAL_NOT_FOUND_PATTERNS RENTAL_RENEW_SUCCESS_PATTERNS RENTAL_WARNING_PATTERN RENTAL_RENEW_FAILURE_PATTERNS].each do |name|
+        expect(Forge.const_defined?(name, false)).to be(false), "Forge::#{name} is defined"
+      end
+      expect(Forge.private_method_defined?(:eastern_utc_offset)).to be(false)
+    end
   end
 
   describe 'private methods' do
@@ -332,23 +317,6 @@ RSpec.describe Forge do
       it 'calls Lich::Messaging.msg with plain styling' do
         expect(Lich::Messaging).to receive(:msg).with('plain', 'Forge: info message')
         forge_instance.send(:info_log, 'info message')
-      end
-    end
-
-    describe '#eastern_utc_offset' do
-      it 'returns -0500 for EST dates (January)' do
-        allow(Time).to receive(:now).and_return(Time.utc(2026, 1, 15, 12, 0, 0))
-        expect(forge_instance.send(:eastern_utc_offset)).to eq('-0500')
-      end
-
-      it 'returns -0400 for EDT dates (July)' do
-        allow(Time).to receive(:now).and_return(Time.utc(2026, 7, 15, 12, 0, 0))
-        expect(forge_instance.send(:eastern_utc_offset)).to eq('-0400')
-      end
-
-      it 'returns -0500 for December (EST)' do
-        allow(Time).to receive(:now).and_return(Time.utc(2026, 12, 1, 12, 0, 0))
-        expect(forge_instance.send(:eastern_utc_offset)).to eq('-0500')
       end
     end
 
@@ -470,44 +438,45 @@ RSpec.describe Forge do
     describe '#check_rental_status' do
       before { stub_flags_class }
 
-      it 'returns early when notice not found' do
-        allow(DRC).to receive(:bput).and_return('I could not find')
+      it 'reads the notice by its noun' do
+        expect(DRCC).to receive(:private_forge_rental_minutes_left).with('notice').and_return(nil)
+        forge_instance.send(:check_rental_status)
+      end
+
+      it 'does nothing when the notice cannot be read' do
+        allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(nil)
+        expect(forge_instance).not_to receive(:renew_forge_rental)
+        expect(Lich::Messaging).not_to receive(:msg)
         expect(forge_instance.send(:check_rental_status)).to be_nil
       end
 
-      it 'parses expiration time with named capture' do
-        expire_str = 'It will expire Sun Dec 28 23:39:15 ET 2025.'
-        allow(DRC).to receive(:bput).and_return(expire_str)
-        # Should not raise an error
-        expect { forge_instance.send(:check_rental_status) }.not_to raise_error
+      it 'renews when fewer than 10 minutes remain' do
+        allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(4)
+        allow(forge_instance).to receive(:renew_forge_rental)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: RENTAL LOW (4 min) - PRE-EMPTIVELY RENEWING')
+        forge_instance.send(:check_rental_status)
+        expect(forge_instance).to have_received(:renew_forge_rental)
       end
 
-      it 'calls renew_forge_rental when minutes remaining < 10' do
-        # Create a mock that simulates low rental time
-        # The method parses the expiration string and calculates minutes remaining
-        allow(DRC).to receive(:bput).and_return('It will expire Sun Dec 28 23:39:15 ET 2025.')
-        # Stub Time.now to make the rental appear to expire soon
-        allow(Time).to receive(:now).and_return(Time.parse('Sun Dec 28 23:35:00 -0500 2025'))
-        allow(Time).to receive(:parse).and_call_original
+      it 'renews a rental already past its expiry' do
+        allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(-3)
+        allow(Lich::Messaging).to receive(:msg)
         allow(forge_instance).to receive(:renew_forge_rental)
         forge_instance.send(:check_rental_status)
         expect(forge_instance).to have_received(:renew_forge_rental)
       end
 
-      it 'logs warning when minutes remaining between 10 and 20' do
-        # Create a mock that simulates moderate rental time (15 min remaining)
-        allow(DRC).to receive(:bput).and_return('It will expire Sun Dec 28 23:39:15 ET 2025.')
-        # Stub Time.now to make rental have ~15 minutes
-        allow(Time).to receive(:now).and_return(Time.parse('Sun Dec 28 23:24:00 -0500 2025'))
-        allow(Time).to receive(:parse).and_call_original
-        allow(Lich::Messaging).to receive(:msg)
+      it 'logs the minutes left without renewing between 10 and 20' do
+        allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(15)
+        expect(forge_instance).not_to receive(:renew_forge_rental)
+        expect(Lich::Messaging).to receive(:msg).with('plain', 'Forge: Rental has 15 minutes remaining')
         forge_instance.send(:check_rental_status)
-        expect(Lich::Messaging).to have_received(:msg).with('plain', /Forge: Rental has \d+ minutes remaining/)
       end
 
-      it 'handles ArgumentError from time parsing' do
-        allow(DRC).to receive(:bput).and_return('It will expire invalid time format.')
-        expect(Lich::Messaging).to receive(:msg).with('bold', /Could not parse rental time/)
+      it 'stays quiet with 20 minutes or more left' do
+        allow(DRCC).to receive(:private_forge_rental_minutes_left).and_return(45)
+        expect(forge_instance).not_to receive(:renew_forge_rental)
+        expect(Lich::Messaging).not_to receive(:msg)
         forge_instance.send(:check_rental_status)
       end
     end
@@ -517,86 +486,35 @@ RSpec.describe Forge do
         stub_flags_class
         Flags.add('forge-rental-warning', 'test')
         Flags['forge-rental-warning'] = true
+        allow(Lich::Messaging).to receive(:msg)
       end
 
-      # The game's reply to MARK NOTICE (angua DR logs, 2026-10-12 to
-      # 2026-11-02): one line with the sentry's speech, then a bracketed line.
-      let(:renewal_reply) do
-        [
-          %(You reach to make your mark, signaling your intent to extend your forge rental.  The sentry holds out his hand, saying, "That'll be 23220 Kronars, sir."  You hand over the coins.  The sentry drops them into a nearby locked coffer.  "Right then, that's all settled.  You've got more time."),
-          '[Your private forge rental has been extended until Mon Nov  2 01:23:58 ET 2026.]'
-        ]
-      end
-
-      def bput_returns
-        @bput_returns ||= []
-      end
-
-      # Answers bput the way lich-5's DRC.bput does: strings become
-      # case-insensitive regexes, each line is tried against every pattern,
-      # the first match's text is returned, and '' means it timed out.
-      def reply_with(lines)
-        allow(DRC).to receive(:bput) do |_command, *matches|
-          regexes = matches.flatten.map { |m| m.is_a?(Regexp) ? m : /#{m}/i }
-          hit = nil
-          lines.find { |line| regexes.find { |re| (hit = line.match(re)) } }
-          (bput_returns << (hit ? hit.to_a.first : '')).last
-        end
-      end
-
-      it 'resets the forge-rental-warning flag' do
-        reply_with(renewal_reply)
+      it 'marks the notice by its noun and resets the forge-rental-warning flag' do
+        expect(DRCC).to receive(:renew_private_forge_rental).with('notice').and_return(:renewed)
         forge_instance.send(:renew_forge_rental)
         expect(Flags['forge-rental-warning']).to eq(false)
       end
 
-      it "logs success on the game's renewal reply instead of timing out" do
-        reply_with(renewal_reply)
-        expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: FORGE RENTAL EXPIRING - AUTO-RENEWING')
-        expect(Lich::Messaging).to receive(:msg).with('plain', 'Forge: RENTAL RENEWED')
-        forge_instance.send(:renew_forge_rental)
-        expect(bput_returns).to eq(['[Your private forge rental has been extended until'])
+      {
+        renewed: ['plain', 'Forge: RENTAL RENEWED'],
+        no_coin: ['bold', 'Forge: INSUFFICIENT FUNDS TO RENEW RENTAL'],
+        no_notice: ['bold', 'Forge: COULD NOT FIND NOTICE - CHECK LOCATION'],
+        no_reply: ['bold', 'Forge: RENTAL RENEWAL NOT CONFIRMED - CHECK THE NOTICE']
+      }.each do |outcome, (style, message)|
+        it "announces the renewal, then logs #{message.inspect} on :#{outcome}" do
+          allow(DRCC).to receive(:renew_private_forge_rental).and_return(outcome)
+          forge_instance.send(:renew_forge_rental)
+          expect(Lich::Messaging).to have_received(:msg).with('bold', 'Forge: FORGE RENTAL EXPIRING - AUTO-RENEWING').ordered
+          expect(Lich::Messaging).to have_received(:msg).with(style, message).ordered
+        end
       end
 
-      it 'logs success when the bracketed line carries leading XML tags' do
-        reply_with(['<pushBold/>[Your private forge rental has been extended until Thu Dec  3 00:56:41 ET 2026.]'])
-        expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: FORGE RENTAL EXPIRING - AUTO-RENEWING')
-        expect(Lich::Messaging).to receive(:msg).with('plain', 'Forge: RENTAL RENEWED')
-        forge_instance.send(:renew_forge_rental)
-        expect(bput_returns).to eq(['<pushBold/>[Your private forge rental has been extended until'])
-      end
-
-      it 'does not log a renewal when no reply is recognized' do
-        reply_with(['You glance around.'])
-        expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: FORGE RENTAL EXPIRING - AUTO-RENEWING')
-        expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: RENTAL RENEWAL NOT CONFIRMED - CHECK THE NOTICE')
-        expect(Lich::Messaging).not_to receive(:msg).with('plain', 'Forge: RENTAL RENEWED')
-        forge_instance.send(:renew_forge_rental)
-      end
-
-      it "does not take other players' text of the bracketed line as a renewal" do
-        line = '[Your private forge rental has been extended until Mon Nov  2 01:23:58 ET 2026.]'
-        allow(Lich::Messaging).to receive(:msg)
-        [%([General][Mallory] "#{line}"), %(Mallory says, "#{line}"), %(Mallory whispers, "#{line}")].each do |heard|
-          reply_with([heard])
+      it 'does not log a renewal unless DRCC renewed' do
+        %i[no_coin no_notice no_reply].each do |outcome|
+          allow(DRCC).to receive(:renew_private_forge_rental).and_return(outcome)
           forge_instance.send(:renew_forge_rental)
         end
         expect(Lich::Messaging).not_to have_received(:msg).with('plain', 'Forge: RENTAL RENEWED')
-      end
-
-      # Unverified wording: no failed renewal is in the logs.
-      it 'logs error when insufficient funds' do
-        allow(DRC).to receive(:bput).and_return("You don't have enough")
-        expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: FORGE RENTAL EXPIRING - AUTO-RENEWING')
-        expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: INSUFFICIENT FUNDS TO RENEW RENTAL')
-        forge_instance.send(:renew_forge_rental)
-      end
-
-      it 'logs error when notice not found' do
-        allow(DRC).to receive(:bput).and_return('I could not find')
-        expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: FORGE RENTAL EXPIRING - AUTO-RENEWING')
-        expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: COULD NOT FIND NOTICE - CHECK LOCATION')
-        forge_instance.send(:renew_forge_rental)
       end
     end
 

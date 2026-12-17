@@ -76,28 +76,7 @@ class Forge
     ]
   ].freeze
 
-  # @!group Rental Patterns
-
-  # Pattern to extract rental expiration time
-  # @return [Regexp]
-  RENTAL_EXPIRE_PATTERN = /It will expire (?<expire_time>.+)\./
-
-  # Patterns indicating rental notice not found
-  # @return [Array<String>]
-  RENTAL_NOT_FOUND_PATTERNS = ['I could not find', 'What were you referring to'].freeze
-
-  # Pattern for the game's bracketed line confirming a renewal, e.g.
-  # "[Your private forge rental has been extended until Sat Nov 14 14:56:41 ET 2026.]".
-  # Anchored at line start (leading tags allowed) so player text can't fake it.
-  # @return [Array<Regexp>]
-  RENTAL_RENEW_SUCCESS_PATTERNS = [/^(?:<[^>]+>)*\[Your [^\]]*rental has been extended until/].freeze
-
-  # Pattern for the game's bracketed rental warning, e.g. "[You have less than
-  # 10 minutes remaining.  If you wish to renew your rental, simply MARK NOTICE
-  # to signal the sentry.]". The sentry's spoken warning before it has a quote
-  # before its text, so it can't be told from player speech.
-  # @return [Regexp]
-  RENTAL_WARNING_PATTERN = /^(?:<[^>]+>)*\[You have less than \d+ minutes remaining\.\s+If you wish to renew your rental/
+  # @!group Ingot Patterns
 
   # The game's line when the item needs less metal than the ingot holds: "You
   # realize the tinker's tools will not require as much metal as you have,
@@ -115,10 +94,6 @@ class Forge
   # Captures the container the game names, without the period.
   # @return [Regexp]
   INGOT_RESTOW_PATTERN = %r{^(?:<inv\b[^>]*>[^<]*</inv>|<[^>]+>)*You realize .* will not require as much metal as you have, and so you split the ingot and leave the portion you won't be using in your ([^.]+)\.}
-
-  # Patterns indicating failed rental renewal
-  # @return [Array<String>]
-  RENTAL_RENEW_FAILURE_PATTERNS = ["You don't have enough", 'I could not find'].freeze
 
   # @!endgroup
 
@@ -426,7 +401,7 @@ class Forge
               /^(?:<[^>]+>)*Applying the final touches/i,
               /^(?:<[^>]+>)*The .* was successfully/)
     Flags.add('ingot-restow', INGOT_RESTOW_PATTERN)
-    Flags.add('forge-rental-warning', RENTAL_WARNING_PATTERN)
+    Flags.add('forge-rental-warning', DRCC::PRIVATE_FORGE_RENTAL_WARNING)
   end
 
   # Load settings from YAML configuration and command-line arguments.
@@ -760,31 +735,16 @@ class Forge
 
   # Check current rental status and renew if expiring soon.
   #
-  # Reads the rental notice, parses expiration time, and triggers
-  # renewal if less than 10 minutes remain.
+  # Reads the rental notice (DRCC.private_forge_rental_minutes_left) and
+  # renews if fewer than 10 minutes remain. A notice that can't be read or
+  # parsed changes nothing; DRCC reports an unparseable time itself.
   #
   # @return [void]
   def check_rental_status
-    result = DRC.bput('read notice', RENTAL_EXPIRE_PATTERN, *RENTAL_NOT_FOUND_PATTERNS)
-    match = result.match(RENTAL_EXPIRE_PATTERN)
-    return unless match
+    minutes_remaining = DRCC.private_forge_rental_minutes_left('notice')
+    return unless minutes_remaining
 
-    expire_str = match[:expire_time]
-    process_rental_expiration(expire_str)
-  end
-
-  # Process rental expiration time and renew if needed.
-  #
-  # @param expire_str [String] the expiration time string from game
-  # @return [void]
-  def process_rental_expiration(expire_str)
-    # Parse format: "Sun Dec 28 23:39:15 ET 2025"
-    # Game always uses US Eastern Time -- determine EST (-0500) vs EDT (-0400)
-    expire_str_normalized = expire_str.sub(' ET ', " #{eastern_utc_offset} ")
-    expire_time = Time.parse(expire_str_normalized)
-    minutes_remaining = ((expire_time - Time.now) / 60).to_i
-
-    debug_log("Rental expires: #{expire_str} (#{minutes_remaining} minutes remaining)")
+    debug_log("Rental has #{minutes_remaining} minutes remaining")
 
     if minutes_remaining < 10
       error_log("RENTAL LOW (#{minutes_remaining} min) - PRE-EMPTIVELY RENEWING")
@@ -792,48 +752,25 @@ class Forge
     elsif minutes_remaining < 20
       info_log("Rental has #{minutes_remaining} minutes remaining")
     end
-  rescue ArgumentError => e
-    error_log("Could not parse rental time: #{expire_str} - #{e.message}")
-  end
-
-  # Determine the current US Eastern timezone UTC offset.
-  #
-  # DragonRealms always uses US Eastern Time (ET). This method
-  # determines whether EST (-0500) or EDT (-0400) is currently
-  # in effect based on US DST rules (second Sunday of March
-  # to first Sunday of November).
-  #
-  # @return [String] UTC offset string ('-0500' or '-0400')
-  def eastern_utc_offset
-    now = Time.now.utc
-    year = now.year
-
-    march_day = (8..14).find { |d| Time.utc(year, 3, d).sunday? }
-    november_day = (1..7).find { |d| Time.utc(year, 11, d).sunday? }
-
-    dst_start = Time.utc(year, 3, march_day, 7) # 2am EST = 7:00 UTC
-    dst_end = Time.utc(year, 11, november_day, 6) # 2am EDT = 6:00 UTC
-
-    (now >= dst_start && now < dst_end) ? '-0400' : '-0500'
   end
 
   # Renew the private forge rental.
   #
-  # Marks the rental notice to extend the rental period.
+  # Marks the rental notice (DRCC.renew_private_forge_rental) and logs the
+  # outcome: renewed, no coin on hand, no notice here, or no reply.
   #
   # @return [void]
   def renew_forge_rental
     error_log('FORGE RENTAL EXPIRING - AUTO-RENEWING')
     Flags.reset('forge-rental-warning')
-    result = DRC.bput('mark notice', *RENTAL_RENEW_SUCCESS_PATTERNS, *RENTAL_RENEW_FAILURE_PATTERNS)
-    case result
-    when *RENTAL_RENEW_SUCCESS_PATTERNS
+    case DRCC.renew_private_forge_rental('notice')
+    when :renewed
       info_log('RENTAL RENEWED')
-    when "You don't have enough"
+    when :no_coin
       error_log('INSUFFICIENT FUNDS TO RENEW RENTAL')
-    when 'I could not find'
+    when :no_notice
       error_log('COULD NOT FIND NOTICE - CHECK LOCATION')
-    else
+    else # :no_reply
       error_log('RENTAL RENEWAL NOT CONFIRMED - CHECK THE NOTICE')
     end
   end
