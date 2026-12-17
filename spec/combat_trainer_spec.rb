@@ -4922,6 +4922,103 @@ RSpec.describe AbilityProcess do
     end
   end
 
+  # battle_cry_cycle sets the order to roar or scream in (profiles/base.yaml).
+  # Each cry used moves the cycle past that cry, so the next one used is the
+  # next ready cry after it. A cry that never lands leaves the cycle alone.
+  describe '#check_battle_cries with a battle_cry_cycle' do
+    include GameLineFeed
+
+    # Roar A only works at an orc; no orc is in the room, so it is never ready.
+    def cycle_ability
+      ap = build_ability(
+        battle_cries: [
+          { 'name' => 'Roar A', 'command' => 'roar a', 'target_enemy' => 'orc' },
+          { 'name' => 'Roar B', 'command' => 'roar b' },
+          { 'name' => 'Roar C', 'command' => 'roar c' }
+        ],
+        battle_cry_cycle: ['Roar A', 'Roar B', 'Roar C']
+      )
+      allow(ap).to receive(:waitrt?)
+      allow(ap).to receive(:fput)
+      ap
+    end
+
+    before { allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([]) }
+
+    it 'alternates Roar B and Roar C, never using one twice in a row, while Roar A has no orc to target' do
+      ap = cycle_ability
+      roared = []
+      allow(ap).to receive(:fput) { |command| roared << command }
+
+      4.times { ap.send(:check_battle_cries, gs_double(cooldown_timers: {})) }
+
+      expect(roared).to eq(['roar b', 'roar c', 'roar b', 'roar c'])
+    end
+
+    it 'moves Roar B to the back of the cycle after using it in place of Roar A' do
+      ap = cycle_ability
+
+      ap.send(:check_battle_cries, gs_double(cooldown_timers: {}))
+
+      expect(ap.instance_variable_get(:@battle_cry_cycle)).to eq(['Roar C', 'Roar A', 'Roar B'])
+    end
+
+    it 'moves Roar B to the back once it lands after the face-next retry' do
+      AbilityProcess.new(OpenStruct.new(buff_nonspells: {}, battle_cries: [], battle_cry_cycle: []))
+      ap = cycle_ability
+      roars = 0
+      allow(ap).to receive(:fput) do |command|
+        roars += 1 if command == 'roar b'
+        deliver('You are not facing an enemy!') if roars == 1
+      end
+      sent = bput_replying('You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!')
+
+      ap.send(:check_battle_cries, gs_double(cooldown_timers: {}))
+
+      expect(sent).to eq(['face next'])
+      expect(roars).to eq(2)
+      expect(ap.instance_variable_get(:@battle_cry_cycle)).to eq(['Roar C', 'Roar A', 'Roar B'])
+    end
+
+    it 'leaves the cycle where it was when the cry is not facing anything and there is nothing else to face' do
+      AbilityProcess.new(OpenStruct.new(buff_nonspells: {}, battle_cries: [], battle_cry_cycle: []))
+      ap = cycle_ability
+      allow(ap).to receive(:fput) { |command| deliver('You are not facing an enemy!') if command == 'roar b' }
+      bput_replying('There is nothing else to face!')
+
+      ap.send(:check_battle_cries, gs_double(cooldown_timers: {}))
+
+      expect(ap.instance_variable_get(:@battle_cry_cycle)).to eq(['Roar A', 'Roar B', 'Roar C'])
+    end
+
+    it 'leaves the cycle where it was when no cry in it is ready' do
+      ap = build_ability(
+        battle_cries: [{ 'name' => 'Roar A', 'command' => 'roar a', 'target_enemy' => 'orc' }],
+        battle_cry_cycle: ['Roar A', 'Roar B']
+      )
+      allow(ap).to receive(:fput)
+
+      ap.send(:check_battle_cries, gs_double(cooldown_timers: {}))
+
+      expect(ap).not_to have_received(:fput)
+      expect(ap.instance_variable_get(:@battle_cry_cycle)).to eq(['Roar A', 'Roar B'])
+    end
+
+    # A cry with no name, and an empty cycle: the empty cycle finds no name,
+    # and the nameless cry matches that nil, so it is used. The cycle has
+    # nothing to move past and must stay empty without raising.
+    it 'uses a nameless cry with an empty cycle and leaves the cycle empty' do
+      ap = build_ability(battle_cries: [{ 'command' => 'roar' }], battle_cry_cycle: [])
+      allow(ap).to receive(:waitrt?)
+      allow(ap).to receive(:fput)
+
+      ap.send(:check_battle_cries, gs_double(cooldown_timers: {}))
+
+      expect(ap).to have_received(:fput).with('roar')
+      expect(ap.instance_variable_get(:@battle_cry_cycle)).to eq([])
+    end
+  end
+
   describe 'battle cry and pilgrim badge replies only from the game' do
     include GameLineFeed
 
@@ -10499,6 +10596,97 @@ RSpec.describe SpellProcess do
 
       expect(instance).not_to receive(:prepare_spell)
       instance.send(:check_offensive, gs)
+    end
+  end
+
+  # offensive_spell_cycle lists spell names "in the order you want to cast
+  # them" (profiles/base.yaml). Each tick casts the first ready name in the
+  # cycle; the cycle must then move past that name, so the next tick starts
+  # with the spell after it. A tick that casts nothing leaves the cycle alone.
+  describe '#check_offensive with an offensive_spell_cycle' do
+    def cycle_spell(name, **extra)
+      { 'name' => name, 'abbrev' => name.delete(' ').downcase, 'skill' => 'Targeted Magic', 'mana' => 1 }
+        .merge(extra.transform_keys(&:to_s))
+    end
+
+    def cycle_caster(spells, cycle)
+      DRStats.mana = 100
+      build_spell_process(offensive_spells: spells, offensive_spell_cycle: cycle,
+                          offensive_spell_mana_threshold: 0, ignored_npcs: [])
+    end
+
+    # Runs +count+ ticks against one goblin and returns the spell names cast, in order.
+    def cast_names(caster, count)
+      cast = []
+      allow(caster).to receive(:prepare_spell) { |data, _game_state| cast << data['name'] }
+      count.times do
+        caster.send(:check_offensive, build_game_state(npcs: ['goblin'], is_offense_allowed?: true, dancing?: false))
+      end
+      cast
+    end
+
+    it 'casts the cycle in order when every spell is ready' do
+      caster = cycle_caster([cycle_spell('Fire Shards'), cycle_spell('Fire Ball'), cycle_spell('Paralysis')],
+                            ['Fire Shards', 'Fire Ball', 'Paralysis'])
+
+      expect(cast_names(caster, 6)).to eq(['Fire Shards', 'Fire Ball', 'Paralysis', 'Fire Shards', 'Fire Ball', 'Paralysis'])
+    end
+
+    it 'keeps the listed order when a spell is listed twice to cast it more often' do
+      caster = cycle_caster([cycle_spell('Fire Shards'), cycle_spell('Fire Ball'), cycle_spell('Paralysis')],
+                            ['Fire Ball', 'Paralysis', 'Fire Ball', 'Fire Shards'])
+
+      expect(cast_names(caster, 8)).to eq(['Fire Ball', 'Paralysis', 'Fire Ball', 'Fire Shards',
+                                           'Fire Ball', 'Paralysis', 'Fire Ball', 'Fire Shards'])
+    end
+
+    it 'alternates the two ready spells, never casting one twice in a row, while the first is not ready' do
+      # max_threshold 0 with one goblin in the room: Fire Shards is never ready.
+      caster = cycle_caster([cycle_spell('Fire Shards', max_threshold: 0), cycle_spell('Fire Ball'), cycle_spell('Paralysis')],
+                            ['Fire Shards', 'Fire Ball', 'Paralysis'])
+
+      expect(cast_names(caster, 4)).to eq(['Fire Ball', 'Paralysis', 'Fire Ball', 'Paralysis'])
+    end
+
+    it 'moves Fire Ball to the back of the cycle after casting it in place of an unready Fire Shards' do
+      caster = cycle_caster([cycle_spell('Fire Shards', max_threshold: 0), cycle_spell('Fire Ball'), cycle_spell('Paralysis')],
+                            ['Fire Shards', 'Fire Ball', 'Paralysis'])
+
+      cast_names(caster, 1)
+
+      expect(caster.instance_variable_get(:@offensive_spell_cycle)).to eq(['Paralysis', 'Fire Shards', 'Fire Ball'])
+    end
+
+    it 'resumes after the last spell cast once the skipped spell is ready again' do
+      shards = cycle_spell('Fire Shards', max_threshold: 0)
+      caster = cycle_caster([shards, cycle_spell('Fire Ball'), cycle_spell('Paralysis')],
+                            ['Fire Shards', 'Fire Ball', 'Paralysis'])
+      first_tick = cast_names(caster, 1)
+
+      shards.delete('max_threshold')
+
+      expect(first_tick).to eq(['Fire Ball'])
+      expect(cast_names(caster, 3)).to eq(['Paralysis', 'Fire Shards', 'Fire Ball'])
+    end
+
+    it 'leaves the cycle where it was when no spell in it is ready' do
+      caster = cycle_caster([cycle_spell('Fire Shards', max_threshold: 0), cycle_spell('Fire Ball', max_threshold: 0)],
+                            ['Fire Shards', 'Fire Ball'])
+
+      cast = cast_names(caster, 1)
+
+      expect(cast).to be_empty
+      expect(caster.instance_variable_get(:@offensive_spell_cycle)).to eq(['Fire Shards', 'Fire Ball'])
+    end
+
+    it 'leaves the cycle where it was when the only ready spell is not in the cycle' do
+      caster = cycle_caster([cycle_spell('Fire Shards', max_threshold: 0), cycle_spell('Paralysis')],
+                            ['Fire Shards', 'Fire Ball'])
+
+      cast = cast_names(caster, 1)
+
+      expect(cast).to be_empty
+      expect(caster.instance_variable_get(:@offensive_spell_cycle)).to eq(['Fire Shards', 'Fire Ball'])
     end
   end
 
