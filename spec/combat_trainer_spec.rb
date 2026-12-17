@@ -11112,6 +11112,136 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
 
         expect(steps).to be_empty
       end
+
+      # After the first take by name, the badge is named by the id of the
+      # item that take put in hand. The game's replies to 'pray #<id>' and to
+      # a take or put-away by id have not been seen in a log yet; the reply
+      # patterns are the ones the badge commands always waited for.
+      context 'by the id of the badge in hand' do
+        # Records the steps like record_badge_steps; each take that the game
+        # answers puts the badge (+id+) in the right hand, and a put-away
+        # empties it.
+        def record_badge_steps_in_hand(replies, id: '41237700', name: 'pilgrim badge')
+          steps = []
+          allow(DRC).to receive(:retreat) { steps << :retreat }
+          allow(DRC).to receive(:bput) do |command, *_patterns|
+            steps << command
+            reply = replies.fetch(command, '')
+            if %w[get remove].include?(command.split.first) && reply.start_with?('You get', 'You take off')
+              $right_hand = name
+              $hand_item_ids[:right] = [name, id]
+            end
+            $right_hand = nil if %w[stow wear].include?(command.split.first)
+            reply
+          end
+          steps
+        end
+
+        it 'prays with the badge, and stows it, by the id of the badge the take put in hand' do
+          UserVars.paladin_last_badge_use = Time.now - 3600
+          ability = ability_from(paladin_use_badge: true)
+          steps = record_badge_steps_in_hand({ 'get my pilgrim badge' => 'You get' })
+
+          ability.send(:check_paladin_skills)
+
+          expect(steps).to eq(['get my pilgrim badge', :retreat, 'pray #41237700', 'stow #41237700'])
+        end
+
+        it 'wears the badge again by its id when it starts out worn' do
+          UserVars.paladin_last_badge_use = Time.now - 3600
+          allow(DRCI).to receive(:wearing?).with('pilgrim badge').and_return(true)
+          ability = ability_from(paladin_use_badge: true)
+          steps = record_badge_steps_in_hand({ 'remove my pilgrim badge' => 'You take off' })
+
+          ability.send(:check_paladin_skills)
+
+          expect(steps).to eq(['remove my pilgrim badge', :retreat, 'pray #41237700', 'wear #41237700'])
+        end
+
+        it 'takes the badge by its id at the next prayer' do
+          start = Time.now
+          at(start, 0)
+          UserVars.paladin_last_badge_use = start - 3600
+          ability = ability_from(paladin_use_badge: true)
+          steps = record_badge_steps_in_hand({ 'get my pilgrim badge' => 'You get', 'get #41237700' => 'You get' })
+          ability.send(:check_paladin_skills)
+
+          at(start, 1861)
+          ability.send(:check_paladin_skills)
+
+          expect(steps.last(4)).to eq(['get #41237700', :retreat, 'pray #41237700', 'stow #41237700'])
+        end
+
+        it 'keeps naming the badge by its id when a take by id shows no new item in hand' do
+          start = Time.now
+          at(start, 0)
+          UserVars.paladin_last_badge_use = start - 3600
+          ability = ability_from(paladin_use_badge: true)
+          record_badge_steps_in_hand({ 'get my pilgrim badge' => 'You get' })
+          ability.send(:check_paladin_skills)
+          at(start, 1861)
+          steps = record_badge_steps('get #41237700' => 'You get')
+
+          ability.send(:check_paladin_skills)
+
+          expect(steps).to eq(['get #41237700', :retreat, 'pray #41237700', 'stow #41237700'])
+        end
+
+        it 'keeps the badge in the hunt when a take by id finds nothing, and takes it by name on the next tick' do
+          start = Time.now
+          at(start, 0)
+          UserVars.paladin_last_badge_use = start - 3600
+          ability = ability_from(paladin_use_badge: true)
+          steps = record_badge_steps_in_hand({ 'get my pilgrim badge' => 'You get', 'get #41237700' => 'What were you referring to' })
+          ability.send(:check_paladin_skills)
+          at(start, 1861)
+
+          ability.send(:check_paladin_skills)
+          ability.send(:check_paladin_skills)
+
+          expect(steps.last(5)).to eq(['get #41237700', 'get my pilgrim badge', :retreat, 'pray #41237700', 'stow #41237700'])
+          expect(ability.instance_variable_get(:@paladin_use_badge)).to be(true)
+        end
+
+        it 'removes the badge from the hunt when the take by name then finds nothing too' do
+          start = Time.now
+          at(start, 0)
+          UserVars.paladin_last_badge_use = start - 3600
+          ability = ability_from(paladin_use_badge: true)
+          steps = record_badge_steps_in_hand({ 'get my pilgrim badge' => 'You get', 'get #41237700' => 'What were you referring to' })
+          ability.send(:check_paladin_skills)
+          at(start, 1861)
+          ability.send(:check_paladin_skills)
+          allow(DRC).to receive(:bput) { |command, *_| steps << command and 'What were you referring to' }
+
+          ability.send(:check_paladin_skills)
+
+          expect(steps.last(2)).to eq(['get #41237700', 'get my pilgrim badge'])
+          expect(ability.instance_variable_get(:@paladin_use_badge)).to be(false)
+        end
+
+        it 'names the badge by name when the item the take put in hand is not a badge' do
+          UserVars.paladin_last_badge_use = Time.now - 3600
+          ability = ability_from(paladin_use_badge: true)
+          steps = record_badge_steps_in_hand({ 'get my pilgrim badge' => 'You get' }, name: 'pilgrim sash')
+
+          ability.send(:check_paladin_skills)
+
+          expect(steps).to eq(['get my pilgrim badge', :retreat, 'pray my pilgrim badge', 'stow my pilgrim badge'])
+        end
+
+        it 'does not take a badge already in hand before the take for the one the take got' do
+          UserVars.paladin_last_badge_use = Time.now - 3600
+          $left_hand = 'pilgrim badge'
+          $hand_item_ids[:left] = ['pilgrim badge', '41230001']
+          ability = ability_from(paladin_use_badge: true)
+          steps = record_badge_steps('get my pilgrim badge' => 'You get')
+
+          ability.send(:check_paladin_skills)
+
+          expect(steps).to eq(['get my pilgrim badge', :retreat, 'pray my pilgrim badge', 'stow my pilgrim badge'])
+        end
+      end
     end
 
     describe 'glyph of mana' do
@@ -20331,6 +20461,235 @@ RSpec.describe SpellProcess, 'running the cast pipeline' do
       expect(DRCA).to have_received(:prepare?).with('LETH', 20, true, 'prep', nil, nil, nil, nil)
       expect(UserVars.discerns['LETH']['more']).to eq(2)
       expect(DRC).to have_received(:message).with('Casting spell LETH failed - will no longer automatically increase')
+    end
+  end
+
+  # The items a spell is cast at or throws are named by GameObj id where the
+  # hands or the room's object list give one, read right before the command:
+  # Bless at the held item, a weapon buff at the weapon in hand, and the
+  # telekinetic ammo dropped and stowed again. Where no id is to be had, the
+  # commands are the ones sent before. The game's replies to 'cast #<item>',
+  # 'drop #<item>' and 'stow #<item>' have not been seen in a log yet.
+  describe 'naming the items spells use by id' do
+    # Telekinetic Throw, which throws the tk_ammo lying on the ground.
+    def telekinetic_throw
+      { 'name' => 'Telekinetic Throw', 'abbrev' => 'tkt', 'skill' => 'Targeted Magic', 'mana' => 5 }
+    end
+
+    # Ignite, a weapon buff ($weapon_buffs).
+    def ignite
+      { 'name' => 'Ignite', 'abbrev' => 'IGNITE', 'skill' => 'Augmentation', 'mana' => 5 }
+    end
+
+    # Puts +name+ in +hand+ (:right or :left) with the GameObj id +id+.
+    def hold(hand, name, id)
+      hand == :right ? $right_hand = name : $left_hand = name
+      $hand_item_ids[hand] = [name, id]
+    end
+
+    # A SpellProcess set up for +tk_ammo+. Each 'get my <tk_ammo>' puts the
+    # next of +rocks+ (an id) in the right hand as +held_as+; a drop empties it.
+    def tk_caster(rocks: [], tk_ammo: 'rock', held_as: 'smooth rock')
+      process = spell_process(offensive_spells: [telekinetic_throw], tk_ammo: tk_ammo)
+      sent.clear
+      allow(process).to receive(:fput) do |command|
+        sent << command
+        if command == "get my #{tk_ammo}" && (id = rocks.shift)
+          hold(:right, held_as, id)
+        elsif command.start_with?('drop ')
+          $right_hand = nil
+        end
+        command
+      end
+      process
+    end
+
+    # A hunting GameState at the clean-up's clear_magic step.
+    def clear_magic_state
+      game_state = hunting_game_state
+      game_state.instance_variable_set(:@clean_up_step, 'clear_magic')
+      game_state
+    end
+
+    # A rock lying in the room, as GameObj.loot lists it.
+    def rock_on_the_ground(id)
+      OpenStruct.new(name: 'smooth rock', noun: 'rock', id: id)
+    end
+
+    context 'with telekinetic ammo' do
+      it 'drops the rock the get put in hand by its id when the game says nothing can be thrown' do
+        process = tk_caster(rocks: ['52107734'])
+        Flags['need-tkt-ammo'] = true
+
+        process.execute(hunting_game_state)
+
+        expect(sent.first(2)).to eq(['get my rock', 'drop #52107734'])
+      end
+
+      it 'drops the new rock, not the rock already in the other hand' do
+        process = tk_caster(rocks: ['52107734'])
+        hold(:left, 'smooth rock', '52100001')
+
+        process.send(:drop_tkt_ammo)
+
+        expect(sent).to eq(['get my rock', 'drop #52107734'])
+      end
+
+      it 'drops what the get took when tk_ammo is written shorter than its noun' do
+        process = tk_caster(rocks: ['52107751'], tk_ammo: 'raz', held_as: 'brass razor')
+
+        process.send(:drop_tkt_ammo)
+
+        expect(sent).to eq(['get my raz', 'drop #52107751'])
+      end
+
+      it 'drops nothing when the get put nothing in hand' do
+        process = tk_caster(rocks: [])
+
+        process.send(:drop_tkt_ammo)
+
+        expect(sent).to eq(['get my rock'])
+      end
+
+      it 'stows the rock it dropped by its id at the clean-up while the room lists it' do
+        process = tk_caster(rocks: ['52107734'])
+        process.send(:drop_tkt_ammo)
+        $room_loot = [rock_on_the_ground('52100002'), rock_on_the_ground('52107734')]
+        sent.clear
+
+        process.execute(clear_magic_state)
+
+        expect(sent.last).to eq('stow #52107734')
+      end
+
+      it 'stows the rock it dropped last, after a second drop' do
+        process = tk_caster(rocks: %w[52107734 52107740])
+        2.times { process.send(:drop_tkt_ammo) }
+        $room_loot = [rock_on_the_ground('52107734'), rock_on_the_ground('52107740')]
+        sent.clear
+
+        process.execute(clear_magic_state)
+
+        expect(sent.last).to eq('stow #52107740')
+      end
+
+      it 'stows by name at the clean-up when the room no longer lists the rock it dropped' do
+        process = tk_caster(rocks: ['52107734'])
+        process.send(:drop_tkt_ammo)
+        $room_loot = [rock_on_the_ground('52100002')]
+        sent.clear
+
+        process.execute(clear_magic_state)
+
+        expect(sent.last).to eq('stow rock')
+      end
+
+      it 'stows by name at the clean-up when it never dropped a rock' do
+        process = tk_caster(rocks: [])
+        $room_loot = [rock_on_the_ground('52100002')]
+
+        process.execute(clear_magic_state)
+
+        expect(sent.last).to eq('stow rock')
+      end
+    end
+
+    context 'with Bless' do
+      # A SpellProcess with Bless among its buffs, after the game said the
+      # weapon passed through a creature with no effect.
+      def blessing_caster
+        process = spell_process(buff_spells: { 'Bless' => { 'abbrev' => 'BLESS', 'mana' => 1 } })
+        Flags['ct-need-bless'] = true
+        process
+      end
+
+      it 'casts at the item in the right hand by its id' do
+        hold(:right, 'steel scimitar', '41234567')
+        hold(:left, 'target shield', '41234500')
+
+        blessing_caster.send(:check_bless, hunting_game_state)
+
+        expect(sent).to eq(['cast #41234567'])
+      end
+
+      it 'casts at the item in the left hand by its id when the right hand is empty' do
+        hold(:left, 'steel scimitar', '41234567')
+
+        blessing_caster.send(:check_bless, hunting_game_state)
+
+        expect(sent).to eq(['cast #41234567'])
+      end
+
+      it "casts a bare 'cast ' with both hands empty, as before" do
+        blessing_caster.send(:check_bless, hunting_game_state)
+
+        expect(sent).to eq(['cast '])
+      end
+    end
+
+    context 'with a weapon buff' do
+      # Prepares Ignite while training with +weapon_name+, as check_buffs
+      # does for a weapon buff, then casts it.
+      def cast_ignite(weapon_name)
+        process = spell_process
+        game_state = hunting_game_state
+        allow(game_state).to receive(:weapon_name).and_return(weapon_name)
+        process.send(:prepare_spell, ignite, game_state)
+        game_state.casting_weapon_buff = true
+        Flags['ct-spellcast'] = true
+        process.execute(game_state)
+        process
+      end
+
+      it 'casts at the weapon in hand by its id' do
+        hold(:right, 'steel scimitar', '41234567')
+
+        cast_ignite('steel scimitar')
+
+        expect(sent).to eq(['cast #41234567'])
+      end
+
+      it 'casts at the weapon by its id when it is in the left hand' do
+        hold(:right, 'target shield', '41234500')
+        hold(:left, 'steel scimitar', '41234567')
+
+        cast_ignite('steel scimitar')
+
+        expect(sent).to eq(['cast #41234567'])
+      end
+
+      it "casts at 'my <weapon>' when the weapon is not in hand, as before" do
+        hold(:right, 'target shield', '41234500')
+
+        cast_ignite('steel scimitar')
+
+        expect(sent).to eq(['cast my steel scimitar'])
+      end
+
+      it "casts at 'my <weapon>' when both hands hold one, as before" do
+        hold(:right, 'steel scimitar', '41234567')
+        hold(:left, 'steel scimitar', '41234568')
+
+        cast_ignite('steel scimitar')
+
+        expect(sent).to eq(['cast my steel scimitar'])
+      end
+
+      it 'does not cast at a held item when no weapon is named' do
+        hold(:right, 'target shield', '41234500')
+
+        cast_ignite(nil)
+
+        expect(sent).to eq(['cast my '])
+      end
+
+      it 'remembers the weapon by name, not by id, for the next recast check' do
+        hold(:right, 'steel scimitar', '41234567')
+
+        process = cast_ignite('steel scimitar')
+
+        expect(process.instance_variable_get(:@last_seen_weapon_buff_name)).to eq('steel scimitar')
+      end
     end
   end
 
