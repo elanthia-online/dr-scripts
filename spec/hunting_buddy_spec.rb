@@ -1627,33 +1627,26 @@ RSpec.describe HuntingBuddy do
 
         HuntingBuddy.on_death(buddy)
 
-        # The kill landed inside a hunt_tick hook, which can walk (#walking),
-        # so a running go2 is stopped too.
-        expect(stopped).to eq(%w[combat-trainer go2])
+        expect(stopped).to eq(['combat-trainer'])
       ensure
         HuntingBuddy.instance_variable_set(:@registered_plugins, [])
       end
 
-      it 'stops the combat-trainer and go2 when hunting-buddy is killed while a hunt_tick plugin walks to another hunting room' do
+      # go2 is never stopped by name: DRCT.walk_to starts it as the walking
+      # script's child (Script.start_child), so Lich stops it with
+      # hunting-buddy, and a go2 started by hand or by another script is not
+      # hunting-buddy's to stop.
+      it 'stops the combat-trainer, and leaves go2 to Lich, when hunting-buddy is killed while a hunt_tick plugin walks to another hunting room' do
         allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
         walking_plugin(:hunt_tick)
         killed_mid_walk
 
         expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }.to raise_error(Interrupt)
 
-        expect(stopped).to eq(%w[combat-trainer go2])
+        expect(stopped).to eq(['combat-trainer'])
       end
 
-      it 'stops go2 when hunting-buddy is killed while a before_hunt plugin walks to another hunting room' do
-        walking_plugin(:before_hunt)
-        killed_mid_walk
-
-        expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }.to raise_error(Interrupt)
-
-        expect(stopped).to eq(['go2'])
-      end
-
-      it 'stops the combat-trainer and go2 when hunting-buddy is killed walking back to the hunting room after a familiar drag' do
+      it 'stops the combat-trainer, and leaves go2 to Lich, when hunting-buddy is killed walking back to the hunting room after a familiar drag' do
         allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
         allow(buddy).to receive_messages(pause_script: nil, unpause_script: nil)
         drags = Object.new
@@ -1667,7 +1660,7 @@ RSpec.describe HuntingBuddy do
         expect { buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30)) }.to raise_error(Interrupt)
 
         expect(DRCT).to have_received(:walk_to).with(100)
-        expect(stopped).to eq(%w[combat-trainer go2])
+        expect(stopped).to eq(['combat-trainer'])
       end
 
       it 'stops the combat-trainer when hunting-buddy is killed inside start_script, once the script exists' do
@@ -1714,166 +1707,6 @@ RSpec.describe HuntingBuddy do
         expect(stopped).not_to include('combat-trainer')
       ensure
         HuntingBuddy.instance_variable_set(:@registered_plugins, [])
-      end
-    end
-
-    # DRCT.walk_to starts go2 with start_script, unparented, so Lich
-    # leaves it running when hunting-buddy dies; a go2 still walking could
-    # take the character into the hunting zone with no combat-trainer.
-    # hunting-buddy marks its own walks (#walking) and on_death stops go2
-    # while one is marked. The walk stub below runs on_death the way Lich
-    # does after a kill mid-walk: hunting-buddy's thread is gone, the walk
-    # never returned.
-    describe 'a walk hunting-buddy was making' do
-      it 'stops go2 when hunting-buddy is killed inside #walking' do
-        killed_mid_walk
-
-        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
-
-        expect(stopped).to eq(['go2'])
-      end
-
-      # Lich kills the thread without joining it, so its ensure blocks may run
-      # before on_death; a mark cleared in an ensure would be gone by then.
-      it 'stops go2 when the killed walk has unwound before on_death runs' do
-        allow(DRCT).to receive(:walk_to).and_raise(Interrupt, 'killed walking')
-
-        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
-        HuntingBuddy.on_death(buddy)
-
-        expect(stopped).to eq(['go2'])
-      end
-
-      it 'does not stop go2 when none is running, and clears the mark' do
-        allow(Script).to receive(:running?).with('go2').and_return(false)
-        killed_mid_walk
-
-        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
-
-        expect(stopped).to eq([])
-        expect(buddy.instance_variable_get(:@walking)).to be(false)
-      end
-
-      it 'stops go2 once, not again when the same instance reaches on_death later' do
-        killed_mid_walk
-        expect { buddy.walking { DRCT.walk_to(1234) } }.to raise_error(Interrupt)
-        expect(stopped).to eq(['go2'])
-        stopped.clear
-
-        HuntingBuddy.on_death(buddy)
-
-        expect(stopped).to eq([])
-      end
-
-      it 'keeps the mark of an outer walk when a walk inside it returns' do
-        killed_mid_walk
-
-        expect { buddy.walking { buddy.walking { :inner }; DRCT.walk_to(1234) } }.to raise_error(Interrupt)
-
-        expect(stopped).to eq(['go2'])
-      end
-
-      it 'stops go2 when hunting-buddy is killed walking back to the safe room at the end of main' do
-        buddy.instance_variable_set(:@settings, OpenStruct.new(sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [],
-                                                               skinning: { 'skin' => false }))
-        buddy.instance_variable_set(:@hunting_info, [])
-        killed_mid_walk
-
-        expect { buddy.main }.to raise_error(Interrupt)
-
-        expect(DRCT).to have_received(:walk_to).with(851)
-        expect(stopped).to eq(['go2'])
-      end
-
-      it 'stops go2 when hunting-buddy is killed walking to the prehunt buffing room' do
-        buddy.instance_variable_set(:@settings, OpenStruct.new(waggle_sets: { 'prehunt_buffs' => {} }))
-        buddy.instance_variable_set(:@prehunt_buff_waggle, 'prehunt_buffs')
-        buddy.instance_variable_set(:@prehunt_buffing_room, 1234)
-        killed_mid_walk
-
-        expect { buddy.check_prehunt_buffs }.to raise_error(Interrupt)
-
-        expect(stopped).to eq(['go2'])
-      end
-
-      it 'stops go2 when hunting-buddy is killed walking to the tannery for a bundling rope' do
-        buddy.instance_variable_set(:@settings, OpenStruct.new(skinning: { 'skin' => true }))
-        buddy.instance_variable_set(:@town_data, { 'tannery' => { 'id' => 77, 'name' => 'tanner' } })
-        allow(DRCI).to receive_messages(wearing?: false, exists?: false)
-        killed_mid_walk(:ask_for_item?)
-
-        expect { buddy.check_bundling_rope }.to raise_error(Interrupt)
-
-        expect(stopped).to eq(['go2'])
-      end
-
-      it 'stops go2 when hunting-buddy is killed while a find_room plugin walks into the hunting zone' do
-        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_buddies: [], hunting_nemesis: []))
-        walking_plugin(:find_room)
-        killed_mid_walk
-
-        expect { buddy.find_hunting_room?(['moradu_best'], 851) }.to raise_error(Interrupt)
-
-        expect(stopped).to eq(['go2'])
-      end
-
-      it 'leaves go2 alone once a plugin hook that walked has returned' do
-        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_buddies: [], hunting_nemesis: []))
-        plugin = Object.new
-        plugin.define_singleton_method(:find_room) { |*| DRCT.walk_to(200) && true }
-        HuntingBuddy.register_plugin(plugin)
-        allow(DRCT).to receive(:walk_to).and_return(true)
-
-        expect(buddy.find_hunting_room?(['moradu_best'], 851)).to be(true)
-        HuntingBuddy.on_death(buddy)
-
-        expect(stopped).to eq([])
-      end
-
-      it 'stops go2 when hunting-buddy is killed walking to the escort base' do
-        killed_mid_walk
-
-        expect { buddy.enter_escort_zone({ 'base' => 9, 'area' => 'ship_area', 'enter' => 'board' }) }
-          .to raise_error(Interrupt)
-
-        expect(stopped).to eq(['go2'])
-      end
-
-      it 'stops go2 when hunting-buddy is killed searching the hunting zone for a room' do
-        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_room_min_mana: 0, hunting_room_strict_mana: false,
-                                                               hunting_room_max_searches: 3))
-        allow(DRCT).to receive(:find_empty_room) do
-          HuntingBuddy.on_death(buddy)
-          raise(Interrupt, 'killed searching')
-        end
-
-        expect { buddy.search_rooms_for_hunting?([1, 2], 3, false, false) }.to raise_error(Interrupt)
-
-        expect(stopped).to eq(['go2'])
-      end
-
-      it 'leaves go2 alone once the walk has returned (a go2 started by hand or by another script)' do
-        allow(DRCT).to receive(:walk_to).and_return(true)
-        buddy.walking { DRCT.walk_to(1234) }
-
-        HuntingBuddy.on_death(buddy)
-
-        expect(stopped).to eq([])
-      end
-
-      it 'leaves go2 alone after the room search has returned' do
-        buddy.instance_variable_set(:@settings, OpenStruct.new(hunting_room_min_mana: 0, hunting_room_strict_mana: false,
-                                                               hunting_room_max_searches: 3))
-        allow(DRCT).to receive(:find_empty_room).and_return(true)
-
-        expect(buddy.search_rooms_for_hunting?([1, 2], 3, false, false)).to be(true)
-        HuntingBuddy.on_death(buddy)
-
-        expect(stopped).to eq([])
-      end
-
-      it 'returns what the walk returns' do
-        expect(buddy.walking { :arrived }).to eq(:arrived)
       end
     end
 
@@ -5367,7 +5200,6 @@ RSpec.describe HuntingBuddy do
       expect(without_messages.reject { |event| %i[attempt walk search].include?(event.first) })
         .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
       expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'])
-      expect(buddy.instance_variable_get(:@walking)).to be false
     end
 
     # An empty room: without the checks after the SEARCH and in the listen
@@ -5708,7 +5540,6 @@ RSpec.describe HuntingBuddy do
         expect(without_messages.reject { |event| search_noise.include?(event.first) })
           .to eq([[:run, 'prep', []], [:buffs], [:run, 'wrapup', ['x']]])
         expect(events).to include([:message, '***STATUS*** Skipping hunt because next_hunt was called'])
-        expect(buddy.instance_variable_get(:@walking)).to be false
       end
 
       # An empty room: without the check after the SEARCH the room check
