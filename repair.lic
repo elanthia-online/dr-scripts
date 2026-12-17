@@ -116,7 +116,12 @@
   crafting_container                for tools named or by discipline: <discipline>_belt tools are
   crafting_items_in_container       untied from and tied back to the belt, <discipline>_tools
   <discipline>_belt                 entries are got from and put back in crafting_container.
-  <discipline>_tools                self_repair keeps its wire brush and oil in crafting_container
+  <discipline>_tools                A tool back on any ticket goes back the same way, in every
+                                    mode (a whole-gear run and pick_up collect every ticket of
+                                    the repairer, a drop_off's or taskmaster's too). An entry
+                                    names a tool as the game reads a name: 'tong' and 'bellow'
+                                    name steel tongs and bellows.
+                                    self_repair keeps its wire brush and oil in crafting_container
                                     and buys more at the town's finisher (blacksmithing in
                                     base-crafting.yaml; a town without one can't self_repair).
 
@@ -502,13 +507,27 @@ class Repair
     end
 
     # Whether a belt or toolset entry names the item: the entry holds the name
-    # as whole words or, with inside_name, the name holds the entry.
+    # as whole words or, with inside_name, the name holds the entry as the
+    # game reads a name (#parser_words?). So the default forging_tools entries
+    # 'tong' and 'bellow' name the 'steel tongs' and 'bellows' a ticket brings
+    # back, while a shorter name stays whole: 'bow' is not the alchemy 'bowl'.
     # @param entry [String] the belt or toolset entry
     # @param gear_item [String] the item's name
     # @param inside_name [Boolean] as for #belt_entry
     # @return [Boolean]
     def names_tool?(entry, gear_item, inside_name)
-      inside_name ? whole_words?(gear_item, entry) : whole_words?(entry, gear_item)
+      inside_name ? parser_words?(gear_item, entry) : whole_words?(entry, gear_item)
+    end
+
+    # Whether text holds words as the game's parser matches a name: starting at
+    # the start of a word, ignoring case, the last word free to run on to the
+    # end of a longer one ('tong' in 'steel tongs', 'bellow' in 'bellows'), any
+    # regexp characters in words taken literally.
+    # @param text [String]
+    # @param words [String]
+    # @return [Boolean]
+    def parser_words?(text, words)
+      /(?<!\w)#{Regexp.escape(words.to_s)}/i.match?(text.to_s)
     end
 
     # Whether text holds words as whole words, ignoring case, with any regexp
@@ -1504,10 +1523,12 @@ class Repair
     # After a ticket brought an item back: whether every item now in hand was
     # already there before the ticket was got, after putting the new ones away
     # (gear where the gear settings keep it, a named item where smart_stow_gear
-    # puts it), or else where they were got from. pick_up names no items, but
-    # its tickets can be for tools a `;repair forging drop_off` handed in: a
-    # returned item that is not gear goes where smart_stow_gear puts it too,
-    # not to the STOW container empty_hands falls back on.
+    # puts it), or else where they were got from. A run that names no items
+    # (the whole gear, or pick_up) collects every ticket of the repairer, and
+    # one can be for a tool a `;repair forging drop_off` or taskmaster left: a
+    # returned item that is not gear goes where smart_stow_gear puts it too
+    # (its belt, or the crafting container), not to the STOW container
+    # empty_hands falls back on.
     #
     # @param held_before [Array<Array(String, String)>] held, before the ticket
     # @return [Boolean]
@@ -1515,9 +1536,7 @@ class Repair
       if @named_items
         new_items(held_before).each { |name, _noun| smart_stow_gear(name) }
         return true if new_items(held_before).empty?
-      elsif @pick_up && tools_put_away?(held_before)
-        return true
-      elsif @equipment_manager.empty_hands || hands_empty?
+      elsif tools_put_away?(held_before) || @equipment_manager.empty_hands || hands_empty?
         return true
       end
 
@@ -1525,14 +1544,26 @@ class Repair
       new_items(held_before).empty?
     end
 
-    # Puts each returned item that is not gear away with smart_stow_gear (its
-    # belt or the crafting container).
+    # Puts each returned tool (#returned_tool?) away with smart_stow_gear (its
+    # belt or the crafting container). Anything else returned is left for
+    # empty_hands.
     #
     # @param held_before [Array<Array(String, String)>] held, before the ticket
     # @return [Boolean] true when no returned item is left in hand
     def tools_put_away?(held_before)
-      new_items(held_before).each { |name, _noun| smart_stow_gear(name) unless gear_named(name) }
+      new_items(held_before).each { |name, _noun| smart_stow_gear(name) if returned_tool?(name) }
       new_items(held_before).empty?
+    end
+
+    # Whether an item back from a ticket is a crafting tool: a belt or toolset
+    # entry names it (either way round) and no gear item does. The tool
+    # settings are read first, so an item they don't name is not looked for
+    # in the gear.
+    #
+    # @param name [String] the item's name in hand
+    # @return [Boolean]
+    def returned_tool?(name)
+      (belt_names?(name) || toolset_names?(name)) && !gear_named(name)
     end
 
     # Items in hand now that were not in hand before (by name, one for one).
@@ -1865,7 +1896,6 @@ class Repair
 
     mode = %w[drop_off pick_up self_repair].find { |name| args[name] }
     @drop_off = args.drop_off
-    @pick_up = args.pick_up
     # For the re-run command stop_repair prints.
     @town_arg = args.town
     @mode_words = [mode, *words].compact

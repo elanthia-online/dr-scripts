@@ -76,6 +76,10 @@ class CrossingRepair
   # Settings that name the town to repair in, in the order they are read.
   TOWN_SETTINGS = %w[force_repair_town fang_cove_override_town].freeze
 
+  # The crafting disciplines whose <discipline>_belt and <discipline>_tools
+  # settings say where a tool back from a ticket goes (repair.lic's list).
+  DISCIPLINES = %w[forging tinkering carving shaping outfitting alchemy enchanting engineering].freeze
+
   def initialize
     arg_definitions = [
       [
@@ -104,6 +108,9 @@ class CrossingRepair
     end
 
     settings = get_settings(args.flex)
+    # Where a tool back from a ticket goes (#returned_tools_put_away?).
+    @bag = settings.crafting_container
+    @toolbelts_list, @toolset_list = build_tool_lists(settings)
     # The town argument wins; else the first town setting given (force_repair_town, then
     # fang_cove_override_town); else the hometown.
     town_setting = TOWN_SETTINGS.find { |name| !settings[name].to_s.strip.empty? } unless args.town
@@ -556,15 +563,98 @@ class CrossingRepair
 
   # After a ticket brought an item back: whether every item now in hand was
   # already there before the ticket was got, after putting the new ones away
-  # where the gear settings keep them, or else where they were got from.
+  # (a crafting tool on its belt or in the crafting container, anything else
+  # where the gear settings keep it), or else where they were got from. Every
+  # ticket of the repairer is collected, and one can be for a tool a
+  # `;repair forging drop_off` or taskmaster left.
   #
   # @param held_before [Array<Array(String, String)>] held, before the ticket
   # @return [Boolean]
   def put_away_returned?(held_before)
-    return true if @equipment_manager.empty_hands || hands_empty?
+    return true if returned_tools_put_away?(held_before) || @equipment_manager.empty_hands || hands_empty?
 
     new_items(held_before).each { |_name, noun| put_back(noun) if noun }
     new_items(held_before).empty?
+  end
+
+  # Puts each crafting tool back from a ticket (#tool_home) on its belt or in
+  # the crafting container, where the crafting scripts look for it, instead of
+  # the STOW container empty_hands falls back on. Gear and anything the tool
+  # settings don't name are left for empty_hands. repair.lic puts a returned
+  # tool away the same way (Repair::Tickets#tools_put_away?).
+  #
+  # @param held_before [Array<Array(String, String)>] held, before the ticket
+  # @return [Boolean] true when no returned item is left in hand
+  def returned_tools_put_away?(held_before)
+    new_items(held_before).each do |name, _noun|
+      belt, entry = tool_home(name)
+      next unless entry && !gear?(name)
+
+      belt ? DRCC.stow_crafting_item(entry, @bag, belt) : DRCI.put_away_item?(entry, @bag)
+    end
+    new_items(held_before).empty?
+  end
+
+  # Where a tool goes back, by its name in hand: the first belt entry, then
+  # the first toolset entry, that names it either way round (#parser_words?).
+  # The entry is what the tool is tied or put away by.
+  #
+  # @param name [String] the item's name in hand ('steel tongs')
+  # @return [Array(Hash, String), Array(nil, String), nil] the belt and its
+  #   entry, nil and a toolset entry, or nil when no tool setting names it
+  def tool_home(name)
+    @toolbelts_list.each do |belt|
+      entry = Array(belt['items']).find { |item| tool_entry?(item, name) }
+      return [belt, entry] if entry
+    end
+    entry = @toolset_list.flatten.find { |item| tool_entry?(item, name) }
+    entry && [nil, entry]
+  end
+
+  # Whether a belt or toolset entry names the item: the name holds the entry
+  # as the game reads a name (#parser_words?: 'tong' in 'steel tongs'), or the
+  # entry holds the name as whole words (repair.lic's Tools#names_tool?).
+  #
+  # @param entry [String]
+  # @param name [String]
+  # @return [Boolean]
+  def tool_entry?(entry, name)
+    parser_words?(name, entry) || /(?<!\w)#{Regexp.escape(name)}(?!\w)/i.match?(entry.to_s)
+  end
+
+  # Whether text holds words as the game's parser matches a name: starting at
+  # the start of a word, ignoring case, the last word free to run on to the
+  # end of a longer one ('tong' in 'steel tongs', 'bellow' in 'bellows'), any
+  # regexp characters in words taken literally (repair.lic's rule).
+  #
+  # @param text [String]
+  # @param words [String]
+  # @return [Boolean]
+  def parser_words?(text, words)
+    /(?<!\w)#{Regexp.escape(words.to_s)}/i.match?(text.to_s)
+  end
+
+  # Whether a gear item is the item in hand: its short_regex matches the name,
+  # or its noun holds the name as whole words (repair.lic's Tools#gear_named).
+  #
+  # @param name [String]
+  # @return [Boolean]
+  def gear?(name)
+    @equipment_manager.items.any? do |gear|
+      gear.short_regex =~ name || /(?<!\w)#{Regexp.escape(name)}(?!\w)/i.match?(gear.name.to_s)
+    end
+  end
+
+  # The belts and toolsets of the disciplines that set them: each
+  # <discipline>_belt (a Hash with 'name' and 'items') and <discipline>_tools
+  # (a list of tool names), skipping those left unset.
+  #
+  # @param settings [OpenStruct]
+  # @return [Array(Array<Hash>, Array<Array<String>>)] the belts and the toolsets
+  def build_tool_lists(settings)
+    belts = DISCIPLINES.filter_map { |name| settings["#{name}_belt"] }
+    toolsets = DISCIPLINES.filter_map { |name| settings["#{name}_tools"] }
+    [belts, toolsets]
   end
 
   # Items in hand now that were not in hand before (by name, one for one).

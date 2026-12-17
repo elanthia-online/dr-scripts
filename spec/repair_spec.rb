@@ -50,6 +50,9 @@ RSpec.shared_context 'a ;repair run' do
   # Names a plain get does not find, and names TAP finds.
   let(:missing) { [] }
   let(:carried) { [] }
+  # The name an item got by a tool word has in hand, where the two differ
+  # ('tong' => 'steel tongs'); else the word itself.
+  let(:hand_names) { {} }
   # Replies per game command, in order; none left is the model's reply.
   let(:game) { {} }
 
@@ -126,7 +129,7 @@ RSpec.shared_context 'a ;repair run' do
       step(container ? "get #{item} from #{container}" : "get #{item}")
       next false if missing.include?(item)
 
-      $right_hand = item
+      $right_hand = hand_names.fetch(item, item)
       true
     end
     allow(DRCI).to receive(:put_away_item?) do |item, container|
@@ -1068,6 +1071,25 @@ RSpec.describe Repair do
 
   # ;repair <discipline>: the tools in <discipline>_tools.
   describe 'disciplines' do
+    context 'with the default forging_tools' do
+      include_context 'a ;repair run'
+
+      # Issue #8309: base.yaml's forging_tools entries are the short forms 'tong'
+      # and 'bellow'. The hand-in gets each by its entry; its ticket brings back
+      # 'steel tongs' and 'bellows', which used to match no entry, so the run
+      # stopped with the tongs in hand.
+      it 'puts back the tongs and bellows a forging run hands in with the default forging_tools' do
+        settings.forging_tools = ['bellow', 'diagonal-peen hammer', 'shovel', 'tong']
+        carried.push('bellow', 'tong')
+        missing.push('diagonal-peen hammer', 'shovel')
+        hand_names.merge!('tong' => 'steel tongs', 'bellow' => 'bellows')
+
+        expect { run_repair('forging') }.not_to raise_error
+        expect(steps).to include('put bellow in backpack', 'put tong in backpack')
+        expect(messages).not_to include(/Stopping repair/)
+      end
+    end
+
     context 'from the command line' do
       include_context 'a ;repair run'
 
@@ -1536,6 +1558,79 @@ RSpec.describe Repair do
           expect(DRCI).to have_received(:put_away_item?).with('bowl', 'backpack')
           expect(equipmanager).not_to have_received(:return_held_gear)
         end
+
+        # Issue #8309: base.yaml's forging_tools say 'tong' and 'bellow', the
+        # short forms the game's parser takes for 'tongs' and 'bellows'. The
+        # names a ticket brings back run on past them.
+        context 'with the default forging_tools entries' do
+          let(:forging_tools) { ['bellow', 'diagonal-peen hammer', 'shovel', 'tong'] }
+
+          before(:each) do
+            repair.instance_variable_set(:@toolset_list, [forging_tools])
+          end
+
+          it 'puts returned steel tongs and bellows in the crafting container, with no belt set' do
+            repair.instance_variable_set(:@toolbelts_list, [])
+
+            repair.smart_stow_gear('steel tongs')
+            repair.smart_stow_gear('bellows')
+
+            expect(DRCI).to have_received(:put_away_item?).with('tong', 'backpack')
+            expect(DRCI).to have_received(:put_away_item?).with('bellow', 'backpack')
+            expect(equipmanager).not_to have_received(:return_held_gear)
+          end
+
+          it 'ties them to a forging belt that lists them, ahead of the crafting container' do
+            belt = { 'name' => 'forging belt', 'items' => %w[tong bellow] }
+            repair.instance_variable_set(:@toolbelts_list, [belt])
+
+            repair.smart_stow_gear('steel tongs')
+            repair.smart_stow_gear('bellows')
+
+            expect(DRCC).to have_received(:stow_crafting_item).with('tong', 'backpack', belt)
+            expect(DRCC).to have_received(:stow_crafting_item).with('bellow', 'backpack', belt)
+            expect(DRCI).not_to have_received(:put_away_item?)
+          end
+
+          it 'still puts a tool named in full by its own entry' do
+            repair.instance_variable_set(:@toolbelts_list, [])
+
+            repair.smart_stow_gear('diagonal-peen hammer')
+
+            expect(DRCI).to have_received(:put_away_item?).with('diagonal-peen hammer', 'backpack')
+          end
+
+          # Review: the default alchemy_tools 'bowl' starts with 'bow'. A gear
+          # bow (self_repair names gear by its noun) is gear, not the bowl.
+          it "takes a shorter name a toolset entry starts with ('bow' of 'bowl') for the gear it names" do
+            bow = OpenStruct.new(name: 'bow', short_regex: /\bbow/i)
+            allow(equipmanager).to receive(:items).and_return([bow])
+            allow(equipmanager).to receive(:get_item?).and_return(true)
+            repair.instance_variable_set(:@toolbelts_list, [])
+            repair.instance_variable_set(:@toolset_list, [%w[bowl mortar pestle]])
+            allow(DRCI).to receive(:get_item?)
+
+            repair.smart_get_gear('bow')
+            repair.smart_stow_gear('bow')
+
+            expect(equipmanager).to have_received(:get_item?).with(bow)
+            expect(equipmanager).to have_received(:return_held_gear)
+            expect(DRCI).not_to have_received(:get_item?)
+            expect(DRCI).not_to have_received(:put_away_item?)
+          end
+
+          # The entry must start a word: 'tong' does not name a sarong or a
+          # longtong, which go to the gear settings as before.
+          it 'does not take an entry found inside a longer word' do
+            repair.instance_variable_set(:@toolbelts_list, [])
+
+            repair.smart_stow_gear('silk sarong')
+            repair.smart_stow_gear('iron longtongs')
+
+            expect(DRCI).not_to have_received(:put_away_item?)
+            expect(equipmanager).to have_received(:return_held_gear).twice
+          end
+        end
       end
 
       it 'returns worn gear whose name holds a belt entry through EquipmentManager, not to the belt' do
@@ -1627,6 +1722,16 @@ RSpec.describe Repair do
     # not hand in something the character carries under that name.
     it 'sends nothing to the game (no TAP) about a word the settings do not name' do
       expect { run_repair('lantern') }.to raise_error(SystemExit)
+      expect(DRCI).not_to have_received(:exists?)
+    end
+
+    # The prefix rule ('tong' names 'steel tongs') reads only a longer name
+    # holding an entry: a word cut short is not the entry that holds it.
+    it "stops on a short word a toolset entry starts with ('b' of 'bowl')" do
+      settings.alchemy_tools = ['bowl']
+
+      expect { run_repair('b') }.to raise_error(SystemExit)
+      expect(steps).to be_empty
       expect(DRCI).not_to have_received(:exists?)
     end
 
@@ -1943,6 +2048,9 @@ RSpec.describe 'Repair hand-in engine' do
 
   before do
     repair.instance_variable_set(:@equipment_manager, equipment_manager)
+    # No belts or toolsets set, as #initialize builds them from such settings.
+    repair.instance_variable_set(:@toolbelts_list, [])
+    repair.instance_variable_set(:@toolset_list, [])
     allow(DRC).to receive(:bput) { |command, *_matches| responses.fetch(command, '') }
     allow(DRC).to receive(:message)
     allow(DRCT).to receive(:walk_to).and_return(true)
