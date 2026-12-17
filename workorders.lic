@@ -109,6 +109,15 @@ class WorkOrders
   TAP_HERB_PATTERN = /You tap (?<item>.*) inside your/.freeze
   HERB_COUNT_PATTERN = /You count out (?<count>\d+) pieces\./.freeze
 
+  # The word a prepared flower's name carries before the fresh flower's
+  # (base-ingredients.yaml output: dried flower, crushed flower; the game
+  # names them "some crushed blue flowers"). remedy.lic crafts a red or blue
+  # flower recipe with the prepared flower only (its FLOWER_SUBSTITUTES): the
+  # game refuses a fresh one ("The flowers must first be prepared before it
+  # can be combined with anything else."), so count_combine_rem counts no
+  # fresh flower as herb on hand.
+  PREPARED_FLOWER_WORDS = { 'red flower' => 'dried', 'blue flower' => 'crushed' }.freeze
+
   REMEDY_COUNT_PATTERN = /You count out (?<count>\d+) uses remaining\./.freeze
 
   # Uses in each stack an alchemy work order asks for: "I need 2 stacks (5
@@ -1247,7 +1256,7 @@ class WorkOrders
       else
         tap_item = match[:item]
         # Check to see if the generic item we just tapped matches the exact item we are looking for.
-        herb_volume = if tap_item.include?(herb)
+        herb_volume = if usable_herb?(tap_item, herb)
                         count_result = DRC.bput("count #{stack_descriptor} #{herb_for_tapping} in my #{@bag}", '^I could not find', '^You count out \d+ pieces.')
                         count_match = count_result.match(HERB_COUNT_PATTERN)
                         count_match ? count_match[:count].to_i : 0
@@ -1292,6 +1301,21 @@ class WorkOrders
     order_rem(stock_room, herb_to_purchase, herb_stock) if herb_stock && !@workorders_override_store
     stow_tool(DRC.left_hand)
     stow_tool(DRC.right_hand)
+  end
+
+  # Whether a stack count_combine_rem tapped is the herb a remedy crafts
+  # with: its name includes the herb's, and for a red or blue flower it is
+  # the prepared one ({PREPARED_FLOWER_WORDS}), not "some blue flowers"
+  # fresh from foraging, which remedy cannot use.
+  #
+  # @param tap_item [String] the item named by the tap, e.g. "some crushed blue flowers"
+  # @param herb [String] the recipe's herb, e.g. "blue flower"
+  # @return [Boolean]
+  def usable_herb?(tap_item, herb)
+    return false unless tap_item.include?(herb)
+
+    word = PREPARED_FLOWER_WORDS[herb]
+    word.nil? || tap_item.include?("#{word} #{herb}")
   end
 
   # Makes and bundles +quantity+ stacks of a remedy for an alchemy work

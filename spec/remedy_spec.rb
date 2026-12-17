@@ -3311,17 +3311,25 @@ RSpec.describe Remedy do
       # and still does: a typed red or blue names no item (DR matches a noun
       # by its start), so the prepared flower is what makes the run work. A
       # part of both names (flower, lower, e) takes the red flower's, as
-      # before (H10 left open).
+      # before (H10 left open). The swap sends no tap of the fresh flower.
       {
         'flower' => ['red flower', 'dried flower'],
         'red' => ['red flower', 'dried flower'], 'ed flower' => ['red flower', 'dried flower'],
         'lower' => ['red flower', 'dried flower'], 'e' => ['red flower', 'dried flower'],
         'blue' => ['blue flower', 'crushed flower'], 'ue flower' => ['blue flower', 'crushed flower']
       }.each do |herb1, (fresh, prepared)|
-        it "gathers #{prepared} for herb1 #{herb1.inspect}, after one tap of #{fresh}, when the character has none of it" do
+        it "gathers #{prepared} for herb1 #{herb1.inspect} even when the character has #{fresh}" do
+          inventory[fresh] = toolbag
           game.script("count my #{prepared}", log('25:33679')) # analog, as above
           run_remedy(called_with(['remedies', 2, 'some blister cream', herb1, 'nemoih', 'pewter ingot', 'mortar', 'cream']))
-          expect(flower_taps).to eq([fresh])
+          expect(herbs_looked_for.first).to eq(prepared)
+          expect(commons.moves.grep(/\A#{fresh}:/)).to be_empty
+        end
+
+        it "gathers #{prepared} for herb1 #{herb1.inspect}, with no tap of #{fresh}" do
+          game.script("count my #{prepared}", log('25:33679')) # analog, as above
+          run_remedy(called_with(['remedies', 2, 'some blister cream', herb1, 'nemoih', 'pewter ingot', 'mortar', 'cream']))
+          expect(flower_taps).to be_empty
           expect(herbs_looked_for.first).to eq(prepared)
           expect(game.sent.first).to eq("count my #{prepared}")
         end
@@ -3342,27 +3350,25 @@ RSpec.describe Remedy do
         expect(commons.moves.grep(/crushed flower/)).to be_empty
       end
 
-      it 'keeps a part of a flower name as given, after one tap, when the character has the fresh flower, as before' do
-        inventory['red flower'] = toolbag
-        run_remedy(called_with(['remedies', 2, 'some blister cream', 'red', 'nemoih', 'pewter ingot', 'mortar', 'cream']))
-        expect(flower_taps).to eq(['red flower'])
-        expect(herbs_looked_for.first).to eq('red')
-      end
-
       { 'red flower' => 'dried flower', 'blue flower' => 'crushed flower' }.each do |asked, prepared|
-        it "gathers #{asked} itself, after one tap of it, when the character has #{asked} and #{prepared}" do
+        # 2026-12-17 player log: with fresh blue flowers on hand remedy got
+        # them, and the game refused to combine them ("The flowers must first
+        # be prepared before it can be combined with anything else."); the
+        # next get found no free hand and the work order stopped.
+        it "gathers #{prepared}, not the fresh #{asked}, when the character has both" do
           inventory[asked] = toolbag
-          game.script("count my #{asked}", log('25:33679')) # analog, as above
+          game.script("count my #{prepared}", log('25:33679')) # analog, as above
           run_remedy(called_with(['remedies', 2, 'some blister cream', asked, 'nemoih', 'pewter ingot', 'mortar', 'cream']))
-          expect(flower_taps).to eq([asked])
-          expect(herbs_looked_for.first).to eq(asked)
-          expect(game.sent.first).to eq("count my #{asked}")
+          expect(flower_taps).to be_empty
+          expect(herbs_looked_for.first).to eq(prepared)
+          expect(game.sent.first).to eq("count my #{prepared}")
+          expect(commons.moves.grep(/\A#{asked}:/)).to be_empty
         end
 
-        it "gathers #{prepared} for a typed herb1 #{asked.split.map(&:capitalize).join(' ').inspect}, which Lich lowercases, after one tap of #{asked}" do
+        it "gathers #{prepared} for a typed herb1 #{asked.split.map(&:capitalize).join(' ').inspect}, which Lich lowercases" do
           game.script("count my #{prepared}", log('25:33679')) # analog, as above
           run_remedy(typed(%(remedies 2 "some blister cream" "#{asked.split.map(&:capitalize).join(' ')}" nemoih "pewter ingot" mortar cream)))
-          expect(flower_taps).to eq([asked])
+          expect(flower_taps).to be_empty
           expect(herbs_looked_for.first).to eq(prepared)
           expect(game.sent.first).to eq("count my #{prepared}")
         end

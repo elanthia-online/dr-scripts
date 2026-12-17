@@ -910,6 +910,36 @@ RSpec.describe WorkOrders do
         workorders.send(:count_combine_rem, 100, 1, 'jadice flower', 11)
         expect(DRCT).to have_received(:order_item).with(100, 11).once
       end
+
+      # 2026-12-17 player log: stacks of 6 fresh blue flowers were counted as
+      # herb on hand, nothing was gathered, and remedy got the fresh flowers,
+      # which the game refused ("The flowers must first be prepared before it
+      # can be combined with anything else.").
+      it 'counts no fresh blue flowers, so it gathers and prepares the herb' do
+        allow(workorders).to receive(:gather_process_herb)
+        reply('tap first flower', ['You tap some blue flowers inside your mining pack.'])
+        reply('tap second flower', ['You tap some blue flowers inside your mining pack.'])
+        reply('tap third flower', ['I could not find what you were referring to.'])
+        workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+        expect(workorders).to have_received(:gather_process_herb).with('blue flower', 25)
+        expect(sent?('count')).to be(false)
+      end
+
+      it 'counts crushed blue flowers as the herb on hand, past a fresh stack ahead of them' do
+        allow(workorders).to receive(:gather_process_herb)
+        reply('tap first flower', ['You tap some blue flowers inside your mining pack.'])
+        reply('tap second flower', ['You tap some crushed blue flowers inside your mining pack.'])
+        reply('tap third flower', ['I could not find what you were referring to.'])
+        reply('count second flower', ['You count out 25 pieces.'])
+        workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+        expect(workorders).not_to have_received(:gather_process_herb)
+      end
+
+      it 'counts dried red flowers but no fresh red flowers' do
+        expect(workorders.send(:usable_herb?, 'some dried red flowers', 'red flower')).to be(true)
+        expect(workorders.send(:usable_herb?, 'some red flowers', 'red flower')).to be(false)
+        expect(workorders.send(:usable_herb?, 'some crushed blue flowers', 'red flower')).to be(false)
+      end
     end
 
     describe '#complete_work_order give reply' do

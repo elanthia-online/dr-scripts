@@ -12,8 +12,9 @@
 # double quotes. A recipe name that is not a valid Ruby pattern (an unclosed
 # [ or a trailing \) stops remedy with a message before anything is sent.
 # herb1 red flower or blue flower, or a part of one such as red, blue or
-# flower, is crafted as dried flower or crushed flower when the character has
-# none of the fresh flower. herb2 is na, none or "not used" when the
+# flower, is crafted as dried flower or crushed flower: the game crafts with
+# no fresh flower ("The flowers must first be prepared before it can be
+# combined with anything else."). herb2 is na, none or "not used" when the
 # recipe needs one herb. The vessel is the start of a word of an
 # alchemy_tools entry (mort finds a large mortar; bowl finds a cauldron or a
 # bowl). Lich lowercases every value.
@@ -641,9 +642,12 @@ class Remedy
   ARG_DEFINITIONS = [BOOK_FORM, CONTINUE_FORM, INSTRUCTIONS_FORM].freeze
 
   # The prepared flower each fresh flower is crafted with when herb1 is that
-  # flower's name or a part of it (red, blue, ed flower) and the character has
-  # none of the fresh one. The order matters: a part of both names (flower,
-  # lower, e) takes the red flower's, as remedy always has.
+  # flower's name or a part of it (red, blue, ed flower). The game refuses a
+  # fresh flower ("The flowers must first be prepared before it can be
+  # combined with anything else.", 2026-12-17 player log), and `blue flower`
+  # also names the crushed one, so getting by the fresh name takes whichever
+  # comes first. The order matters: a part of both names (flower, lower, e)
+  # takes the red flower's, as remedy always has.
   # create_remedies.lic:36-45 swaps the whole names itself before it runs
   # remedy.
   FLOWER_SUBSTITUTES = { 'red flower' => 'dried flower', 'blue flower' => 'crushed flower' }.freeze
@@ -3790,17 +3794,17 @@ class Remedy
 
   # Crafts with the prepared flower ({FLOWER_SUBSTITUTES}) when herb1 is a
   # fresh flower's name or a part of it, the first such flower in
-  # {FLOWER_SUBSTITUTES}, and the character has none of that fresh flower
-  # (DRCI.exists? of its whole name, a tap). This is remedy's old
-  # 'red flower'.include?(herb1) rule, unchanged, so a typed red or blue
-  # crafts with the right prepared flower. Any herb1 that is no part of a
-  # flower name is crafted as given and nothing is sent.
+  # {FLOWER_SUBSTITUTES}, so a typed red or blue crafts with the right
+  # prepared flower. Any herb1 that is no part of a flower name is crafted
+  # as given and nothing is sent.
+  #
+  # The swap no longer waits for the character to have none of the fresh
+  # flower: with fresh flowers on hand remedy got them, the game refused to
+  # combine them ("The flowers must first be prepared before it can be
+  # combined with anything else."), the next get found no free hand and the
+  # run stopped (2026-12-17 player log, a hangover potion work order).
   #
   # @return [void]
-  # @note A part of a flower name other than flower is not a noun the game
-  #   knows (DR matches a command noun by the start of the item's noun), so
-  #   with the fresh flower on hand such a herb1 is kept as given and its get
-  #   fails, as it always has.
   # @note herb1 flower is a part of both names, so it takes the red flower's
   #   dried flower, even for a blue-flower recipe (H10, left open).
   #   Gathering it as given would take whichever flower comes first in the
@@ -3808,8 +3812,8 @@ class Remedy
   #   recipe when a crushed flower comes first, and remedy cannot tell
   #   which flower the recipe needs.
   def substitute_flower
-    fresh, prepared = FLOWER_SUBSTITUTES.find { |name, _| name.include?(@order.herb1) }
-    use_herb1(prepared) if fresh && !DRCI.exists?(fresh)
+    _fresh, prepared = FLOWER_SUBSTITUTES.find { |name, _| name.include?(@order.herb1) }
+    use_herb1(prepared) if prepared
   end
 
   # Studies the recipe from its source ({Recipe.for}: the book, or in the
