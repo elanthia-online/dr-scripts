@@ -10,6 +10,7 @@
 #     type mismatches, side-effect leakage, and boundary conditions
 
 require 'ostruct'
+require 'yaml'
 
 require_relative 'spec_helper'
 
@@ -7813,17 +7814,18 @@ RSpec.describe LootProcess do
       expect(DRCI).to have_received(:swap_out_full_gempouch?)
     end
 
-    it 'does not count a box another player claims was picked up' do
+    it 'does not count a box another player claims was picked up or put away' do
       instance = build_loot_process(box_nouns: ['strongbox'], box_loot_limit: 5, current_box_count: 0)
-      [esp('You get a strongbox'), say('You pick up a strongbox'), whisper('You get the strongbox')].each do |line|
+      [esp('You get a strongbox'), say('You pick up a strongbox'), whisper('You get the strongbox'),
+       esp('You put your strongbox in your pack'), say('You put your strongbox away'), whisper('You put your strongbox in your sack')].each do |line|
         stow_with(instance, 'strongbox', stow_lines: [line, "There isn't any more room in the backpack for that."])
       end
       expect(instance.instance_variable_get(:@current_box_count)).to eq(0)
     end
 
-    it 'counts a box the game says was picked up' do
+    it 'counts a box the game says it put away' do
       instance = build_loot_process(box_nouns: ['strongbox'], box_loot_limit: 5, current_box_count: 0)
-      stow_with(instance, 'strongbox', stow_lines: ['You pick up a battered iron strongbox.'])
+      stow_with(instance, 'strongbox', stow_lines: ["You put your strongbox in your traveler's pack."])
       expect(instance.instance_variable_get(:@current_box_count)).to eq(1)
     end
 
@@ -7837,6 +7839,126 @@ RSpec.describe LootProcess do
     it 'still re-stows as a gem on the game\'s already-in-inventory reply' do
       stow_with(build_loot_process, 'diamond', stow_lines: ['But that is already in your inventory.'])
       expect(sent).to include('stow gem')
+    end
+  end
+
+  # The box count behind at_box_limit?, which hunting-buddy's over_box_limit?
+  # reads to end a boxes hunt. The game answers "stow <box>" from the ground
+  # with "You put your <box> in your <container>." (every real box stow seen in
+  # the logs of three hunters since November), so a box stowed that way has to
+  # count, the re-stow after "already in your inventory" included.
+  describe '#stow_loot box count' do
+    let(:game_state) { build_game_state }
+    let(:sent) { [] }
+
+    # lich-5 DRC.bput: Strings become /x/i, and the first pattern that matches
+    # the game's line returns its matched text. replies maps each command to
+    # the game's line for it.
+    def stow_with_replies(instance, item, replies)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        line = replies.fetch(command)
+        match = patterns.flatten.lazy.map { |p| line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself)
+        match ? match.to_a.first : ''
+      end
+      instance.send(:stow_loot, item, game_state)
+    end
+
+    def box_count(instance) = instance.instance_variable_get(:@current_box_count)
+
+    # data/base-items.yaml's box_nouns, the list initialize reads.
+    def base_items_box_nouns
+      YAML.unsafe_load_file(File.join(__dir__, '..', 'data', 'base-items.yaml'))['box_nouns']
+    end
+
+    before(:each) do
+      %w[container-full pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      allow(DRCI).to receive(:get_item_unsafe).and_return(false)
+      allow_any_instance_of(LootProcess).to receive(:pause)
+    end
+
+    after(:each) { DRRoom.room_objs = [] }
+
+    %w[box skippet caddy strongbox crate coffer trunk casket chest].each do |noun|
+      it "counts a #{noun} the game puts away with \"You put your #{noun} in your traveler's pack.\"" do
+        instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+        stow_with_replies(instance, noun, "stow #{noun}" => "You put your #{noun} in your traveler's pack.")
+        expect(box_count(instance)).to eq(1)
+      end
+    end
+
+    it 'reaches the box limit when the box that makes 30 of 30 is put away' do
+      instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 29)
+      expect(instance.at_box_limit?).to be(false)
+      stow_with_replies(instance, 'strongbox', 'stow strongbox' => "You put your strongbox in your traveler's pack.")
+      expect(instance.at_box_limit?).to be(true)
+    end
+
+    it "counts the box once when it is re-stowed by its last two words after \"already in your inventory\" (a worn crate shares the noun)" do
+      DRRoom.room_objs = ['moldy ironwood crate', 'tiny mint green bloodstone', 'worm-eaten deobar crate']
+      instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+      stow_with_replies(instance, 'crate',
+                        'stow crate'          => 'But that is already in your inventory.',
+                        'stow ironwood crate' => "You put your crate in your traveler's pack.")
+      expect(sent).to eq(['stow crate', 'stow ironwood crate'])
+      expect(box_count(instance)).to eq(1)
+    end
+
+    # When the worn crate is an ironwood crate too, the two-word re-stow is
+    # also "already in your inventory" and falls through to "stow other". The
+    # reply to that retry is the one that says whether the box was put away.
+    it 'counts the box once when the two-word re-stow is "already in your inventory" too and "stow other" puts it away' do
+      DRRoom.room_objs = ['moldy ironwood crate', 'tiny mint green bloodstone']
+      instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+      stow_with_replies(instance, 'crate',
+                        'stow crate'                => 'But that is already in your inventory.',
+                        'stow ironwood crate'       => 'But that is already in your inventory.',
+                        'stow other ironwood crate' => "You put your crate in your traveler's pack.")
+      expect(sent).to eq(['stow crate', 'stow ironwood crate', 'stow other ironwood crate'])
+      expect(box_count(instance)).to eq(1)
+    end
+
+    # The decay patterns in the stow replies match from the start of the line
+    # and return all of it, so the count must only go by a reply that begins
+    # with "You put", "You pick up" or "You get". This line is made up to show
+    # that: a "you get" further along the returned text is not a stow.
+    it 'does not count a box whose returned reply only has "you get" partway along: "Just as you get hold of it, the strongbox rapidly decays away."' do
+      instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+      stow_with_replies(instance, 'strongbox',
+                        'stow strongbox' => 'Just as you get hold of it, the strongbox rapidly decays away.')
+      expect(box_count(instance)).to eq(0)
+    end
+
+    it 'still counts the "You pick up" and "You get" replies it has always counted' do
+      instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+      stow_with_replies(instance, 'coffer', 'stow coffer' => 'You pick up a battered iron coffer.')
+      stow_with_replies(instance, 'chest', 'stow chest' => 'You get a steel chest.')
+      expect(box_count(instance)).to eq(2)
+    end
+
+    {
+      'Stow what?  Type \'STOW HELP\' for details.'              => 'caddy',
+      'You stop as you realize the mahogany caddy is not yours.' => 'caddy',
+      'You stop as you realize the steel chest is not yours.'    => 'chest'
+    }.each do |line, noun|
+      it "does not count a #{noun} the game does not put away: #{line.inspect}" do
+        instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+        stow_with_replies(instance, noun, "stow #{noun}" => line)
+        expect(box_count(instance)).to eq(0)
+      end
+    end
+
+    it 'does not count an item that is not a box when the game puts it away' do
+      instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+      stow_with_replies(instance, 'diamond', 'stow diamond' => 'You put your diamond in your black pouch.')
+      expect(box_count(instance)).to eq(0)
+    end
+
+    it 'leaves the count alone when no box_loot_limit is set, as in base.yaml' do
+      instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: nil, current_box_count: 0)
+      stow_with_replies(instance, 'strongbox', 'stow strongbox' => "You put your strongbox in your traveler's pack.")
+      expect(box_count(instance)).to eq(0)
+      expect(instance.at_box_limit?).to be(false)
     end
   end
 
