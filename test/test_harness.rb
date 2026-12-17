@@ -2013,6 +2013,19 @@ module Harness
       def prepare?(*_args); true; end
       def segue?(*_args); true; end
       def activate_khri?(*_args); true; end
+
+      # As lich-5 DRCA.kneel_for_khri? decides it: a kneel_khri list names the
+      # khri to kneel for (without "Khri "); any other value answers for all.
+      #
+      # @param kneel [Array<String>, Boolean] the kneel_khri setting
+      # @param ability [String] the khri, e.g. "Khri Prowess"
+      # @return [Boolean, Object] whether to kneel to activate it
+      def kneel_for_khri?(kneel, ability)
+        return kneel unless kneel.is_a?(Array)
+
+        kneel.map(&:downcase).include?(ability.downcase.sub('khri ', ''))
+      end
+
       def activate_barb_buff?(*_args); true; end
       def shatter_regalia?(*_args); true; end
       def cast_spell(*_args); end
