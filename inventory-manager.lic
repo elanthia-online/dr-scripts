@@ -1333,9 +1333,12 @@ class InventoryManagerGui
       return
     end
 
-    selected.each { |scan| @jobs << scan }
-    # Undone by scan_finished once the queue drains.
+    # Before the push: the WebUI window calls this from a host thread, and a
+    # scan the script thread finishes at once must not find Scan still enabled
+    # and then have it disabled for good. Undone by scan_finished once the
+    # queue drains.
     scans_queued
+    selected.each { |scan| @jobs << scan }
     show_status("Queued #{selected.length} scan#{selected.length == 1 ? '' : 's'}...")
     DRC.message("inventory-manager: queued #{selected.map { |scan| scan[:label] }.join(', ')}")
   end
@@ -2112,6 +2115,9 @@ class InventoryManagerWebGui < InventoryManagerGui
     @character_options = [ALL_CHARACTERS]
     @selected_key = nil
     @status = ''
+    # Set while the table is cut short. Kept apart from @status so every later
+    # status message (a scan outcome, an export, a copy) still carries it.
+    @truncation = nil
     @export_uri = nil
     @copied = nil
     @copy_revision = 0
@@ -2237,9 +2243,9 @@ class InventoryManagerWebGui < InventoryManagerGui
     @expansion = :default
     @table_rows = self.class.table_rows(@tree_rows, @expansion, @query)
     @status = tree.status
-    if @table_rows.length < @tree_rows.length
-      @status = "#{@status} -- showing the first #{@table_rows.length} of #{@tree_rows.length} lines, search or pick a character to narrow it"
-    end
+    @truncation = if @table_rows.length < @tree_rows.length
+                    "showing the first #{@table_rows.length} of #{@tree_rows.length} lines, search or pick a character to narrow it"
+                  end
     @export_uri = nil
     @character_options = [ALL_CHARACTERS, *characters]
     @tree_revision += 1
@@ -2248,7 +2254,7 @@ class InventoryManagerWebGui < InventoryManagerGui
   def snapshot
     synchronize do
       { query: @query, character: @character, nest: @nest, options: @character_options, rows: @table_rows,
-        revision: @tree_revision, status: @status, export_uri: @export_uri, copied: @copied,
+        revision: @tree_revision, status: [@status, @truncation].compact.join(' -- '), export_uri: @export_uri, copied: @copied,
         copy_revision: @copy_revision, scanning: @scanning }
     end
   end
@@ -2344,10 +2350,13 @@ class InventoryManagerWebGui < InventoryManagerGui
     end
   end
 
+  # A new table key starts the page with nothing selected, so the selection is
+  # dropped here too, as redraw_view does.
   def expand_all(expanded)
     synchronize do
       @expansion = expanded ? :all : :none
       @table_rows = self.class.table_rows(@tree_rows, @expansion, @query)
+      @selected_key = nil
       @tree_revision += 1
     end
   end

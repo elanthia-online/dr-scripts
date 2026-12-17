@@ -1202,6 +1202,30 @@ RSpec.describe InventoryManagerWebGui do
       expect(gui.snapshot[:status]).to eq('3 items across 2 characters -- showing the first 2 of 7 lines, search or pick a character to narrow it')
     end
 
+    it 'keeps the cut notice after a scan outcome or any other status message' do
+      stub_const('InventoryManagerWebGui::MAX_TABLE_ROWS', 2)
+      allow(gui).to receive(:refresh)
+      allow(gui).to receive(:load_rows)
+      notice = 'showing the first 2 of 7 lines, search or pick a character to narrow it'
+
+      gui.scan_finished({ label: 'Tickets and currency' }, :done, 0)
+      expect(gui.snapshot[:status]).to eq("Finished: Tickets and currency -- #{notice}")
+
+      gui.show_status('Select an item first.')
+      expect(gui.snapshot[:status]).to eq("Select an item first. -- #{notice}")
+    end
+
+    it 'drops the cut notice once the table fits again' do
+      stub_const('InventoryManagerWebGui::MAX_TABLE_ROWS', 2)
+      gui.synchronize { gui.redraw_view }
+      stub_const('InventoryManagerWebGui::MAX_TABLE_ROWS', 10_000)
+
+      gui.synchronize { gui.redraw_view }
+      gui.show_status('Select an item first.')
+
+      expect(gui.snapshot[:status]).to eq('Select an item first.')
+    end
+
     it 'drops a filter on a character that is no longer in the database' do
       gui.character_changed('Gamma')
 
@@ -1286,6 +1310,18 @@ RSpec.describe InventoryManagerWebGui do
       expect(gui.selected_term).to eq('')
     end
 
+    it 'forgets the selection when Expand all or Collapse all replaces the table' do
+      [true, false].each do |expanded|
+        pouch = gui.snapshot[:rows].find { |r| r[:cells]['item'] == 'a red pouch' }
+        gui.row_selected(pouch[:key], gui.snapshot[:revision])
+        expect(gui.selected_term).to eq('a red pouch')
+
+        gui.expand_all(expanded)
+
+        expect(gui.selected_term).to eq('')
+      end
+    end
+
     it 'copies through the system clipboard tool when there is one' do
       allow(gui).to receive(:copy_via_os).and_return(true)
 
@@ -1348,6 +1384,26 @@ RSpec.describe InventoryManagerWebGui do
       expect(ran).to eq(%i[add_current_inv add_ticket])
       expect(render(gui).find('scan')[:props][:disabled]).to be(false)
       expect(gui.snapshot[:status]).to eq('Finished: Tickets and currency')
+    end
+
+    it 're-enables Scan when the only queued scan finishes before queue_scans returns' do
+      scan = InventoryManagerGui::SCANS.first
+      window = gui
+      jobs = window.instance_variable_get(:@jobs)
+      allow(window).to receive(:load_rows)
+      # The script thread takes the job and finishes it the moment it is pushed,
+      # before the window thread gets past the push.
+      jobs.define_singleton_method(:<<) do |job|
+        super(job)
+        taken = pop(true)
+        window.scan_finished(taken, :done, size)
+        self
+      end
+
+      gui.queue_scans([scan])
+
+      expect(jobs).to be_empty
+      expect(render(gui).find('scan')[:props][:disabled]).to be(false)
     end
 
     it 'queues nothing when the dialog is cancelled or closed' do
