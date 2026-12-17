@@ -6677,6 +6677,15 @@ class GameState
   # Seconds added to a maneuver's ready time when the game says "You must rest a bit
   # longer": the optimistic 45 second reduced cooldown was not enough.
   CHARGED_MANEUVER_REST_LONGER = 15
+  # The game line that opens an improved-whirlwind window.
+  WHIRLWIND_OPENS = '^Your inner fire roils with a rising desire to unleash a whirlwind attack!'
+  # The game line that closes an improved-whirlwind window nobody used.
+  WHIRLWIND_PASSES = '^The whirlwind moment passes.'
+  # Flags key that matches both window lines, so it holds whichever came last. The
+  # ct-barbarian-whirlwind and ct-barbarian-whirlwind-expired flags each hold one line, so
+  # alone they can't tell a window that opened after an unused one passed from one that
+  # passed.
+  WHIRLWIND_WINDOW_FLAG = 'ct-barbarian-whirlwind-window'
 
   attr_accessor :action_count, :aim_queue, :analyze_combo_array, :blessed_room, :cast_timer,
                 :casting, :casting_cfb, :casting_cfw, :casting_nr, :casting_consume, :casting_cyclic, :casting_moonblade,
@@ -6987,8 +6996,9 @@ class GameState
     end
 
     if DRStats.barbarian?
-      Flags.add('ct-barbarian-whirlwind', CTGameLine.matcher('^Your inner fire roils with a rising desire to unleash a whirlwind attack!'))
-      Flags.add('ct-barbarian-whirlwind-expired', CTGameLine.matcher('^The whirlwind moment passes.'))
+      Flags.add('ct-barbarian-whirlwind', CTGameLine.matcher(WHIRLWIND_OPENS))
+      Flags.add('ct-barbarian-whirlwind-expired', CTGameLine.matcher(WHIRLWIND_PASSES))
+      Flags.add(WHIRLWIND_WINDOW_FLAG, CTGameLine.matcher(WHIRLWIND_OPENS), CTGameLine.matcher(WHIRLWIND_PASSES))
       echo "Improved whirlwind flags reset" if $debug_mode_ct
     end
 
@@ -7399,9 +7409,9 @@ class GameState
   end
 
   def determine_whirlwind_action
-    if Flags['ct-barbarian-whirlwind'] && !Flags['ct-barbarian-whirlwind-expired']
+    if improved_whirlwind_open?
       echo "Performing improved whirlwind" if $debug_mode_ct
-      Flags.reset('ct-barbarian-whirlwind')
+      reset_whirlwind_window
       'whirlwind'
     elsif lacking_inner_fire? || (@flame_for_ww_expertise && need_expertise?)
       update_analyze_array('flame') if @analyze_combo_array.empty?
@@ -8193,11 +8203,36 @@ class GameState
     Flags.reset('ct-damage-ready')
   end
 
+  # Clears the improved-whirlwind flags once a window has passed unused, at the start of
+  # each attack pass. A window that opened after the one that passed is kept: both lines
+  # can arrive while combat-trainer is busy elsewhere (skinning, looting) with no attack
+  # pass between them, and a new window often opens a few seconds later.
+  #
+  # @return [void]
   def reset_barb_whirlwind_flags_if_needed
-    if Flags['ct-barbarian-whirlwind-expired']
-      Flags.reset('ct-barbarian-whirlwind')
-      Flags.reset('ct-barbarian-whirlwind-expired')
-    end
+    return unless Flags['ct-barbarian-whirlwind-expired']
+    return if improved_whirlwind_open?
+
+    reset_whirlwind_window
+  end
+
+  # Whether an improved-whirlwind window is open: the last of the two window lines the
+  # game sent (WHIRLWIND_OPENS, WHIRLWIND_PASSES) is the one that opens it.
+  #
+  # @return [Boolean] false when no window line came since the flags were last cleared,
+  #   or the last one was 'The whirlwind moment passes.'
+  def improved_whirlwind_open?
+    @whirlwind_opens_pattern ||= /#{CTGameLine.matcher(WHIRLWIND_OPENS)}/i
+    @whirlwind_opens_pattern.match?(Flags[WHIRLWIND_WINDOW_FLAG].to_s)
+  end
+
+  # Clears the improved-whirlwind flags, after a window was used or once it has passed.
+  #
+  # @return [void]
+  def reset_whirlwind_window
+    Flags.reset('ct-barbarian-whirlwind')
+    Flags.reset('ct-barbarian-whirlwind-expired')
+    Flags.reset(WHIRLWIND_WINDOW_FLAG)
   end
 
   def lacking_inner_fire?
@@ -8745,6 +8780,7 @@ before_dying do
   Flags.delete('ct-battle-cry-not-facing')
   Flags.delete('ct-barbarian-whirlwind')
   Flags.delete('ct-barbarian-whirlwind-expired')
+  Flags.delete(GameState::WHIRLWIND_WINDOW_FLAG)
   Flags.delete('war-stomp-ready')
   Flags.delete('pounce-ready')
 
