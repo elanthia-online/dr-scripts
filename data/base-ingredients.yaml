@@ -1,4 +1,10 @@
 #base-ingredients.yaml
+#
+# full_name / output_full_name: the herb's full name as the game shows it
+# (without the article), fresh and prepared, when it is not name / output.
+# alchemy.lic matches stacks by these exact names and handles them by id,
+# since a name like "blue flower" or "crushed flower" can't tell a fresh
+# stack from a prepared one.
 
 
 ingredients:
@@ -10,16 +16,21 @@ ingredients:
   ranks: 25
 - name: jadice flower
   output: dried jadice
+  full_name: jadice flowers
   Crossing: 8243
   Riverhaven:
   Shard:
   ranks: 25
 - name: red flower
   output: dried flower
+  full_name: red flowers
+  output_full_name: dried red flowers
   Crosing: 8243
   ranks: 35
 - name: blue flower
   output: crushed flower
+  full_name: blue flowers
+  output_full_name: crushed blue flowers
   Crossing: 8243
   ranks: 35
 - name: georin grass
@@ -76,6 +87,7 @@ ingredients:
   ranks: 181
 - name: hisan flower
   output: crushed hisan
+  full_name: hisan flowers
   Crossing: 1130
   ranks: 220 #250
 - name: cebi root

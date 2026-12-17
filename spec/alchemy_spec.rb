@@ -1,0 +1,315 @@
+# frozen_string_literal: true
+
+require 'yaml'
+require_relative 'spec_helper'
+
+# Load the Alchemy class (the trailing Alchemy.new is not executed;
+# load_lic_class extracts only the class body).
+load_lic_class('alchemy.lic', 'Alchemy')
+
+RSpec.describe Alchemy do
+  let(:ingredients) { YAML.unsafe_load_file(File.expand_path('../data/base-ingredients.yaml', __dir__))['ingredients'] }
+  let(:blue_flower) { ingredients.find { |ingredient| ingredient['name'] == 'blue flower' } }
+  let(:belradi) { ingredients.find { |ingredient| ingredient['name'] == 'belradi moss' } }
+
+  # The commands sent, in order: bput and fput commands, and the gets and
+  # puts made through DRCI.
+  let(:sent) { [] }
+
+  # Pieces in each stack, by id, as `count #<id>` reports them.
+  let(:stack_sizes) { {} }
+
+  # A worn mining pack (the storage and herb container of the 2026-12-17
+  # player log) as GameObj.inv lists it.
+  let(:pack) { OpenStruct.new(name: 'mining pack', noun: 'pack', id: '72628683') }
+
+  before do
+    $worn_items = [pack]
+    allow(DRC).to receive(:message)
+    allow(DRCI).to receive(:stow_hands)
+    allow(DRCC).to receive(:find_press_grinder_room)
+    allow(DRC).to receive(:bput) do |command, *_patterns|
+      sent << command
+      reply_to(command)
+    end
+    allow(DRCI).to receive(:get_item?) do |item, container|
+      sent << "get #{item} from #{container}"
+      hold(item.delete_prefix('#'))
+      true
+    end
+    allow(DRCI).to receive(:put_away_item?) do |item, container|
+      sent << "put #{item} in #{container}"
+      release(item.delete_prefix('#'))
+      true
+    end
+  end
+
+  # An item as lich-5's inventory feed reports it.
+  #
+  # @param id [String]
+  # @param long [String] the full name, e.g. "some crushed blue flowers"
+  # @param contents [Array] what is inside it
+  # @return [RSpec::Mocks::Double]
+  def feed_item(id, long, contents: [])
+    item = double("feed item #{long}", id: id, long: long, name: long, noun: long.split.last)
+    allow(item).to receive(:contents).with(:in).and_return(contents)
+    item
+  end
+
+  # The inventory feed answers with the pack holding these stacks.
+  #
+  # @param stacks [Hash{String => String}] id => full name
+  # @return [void]
+  def pack_holds(stacks)
+    bag = feed_item(pack.id, 'a mining pack', contents: stacks.map { |id, long| feed_item(id, long) })
+    snapshot = double('feed snapshot')
+    allow(snapshot).to receive(:[]) { |id| id == pack.id ? bag : nil }
+    allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
+  end
+
+  # @return [Array<String>] the ids held, right hand first
+  def held
+    @held ||= []
+  end
+
+  def hold(id)
+    held << id
+    show_hands
+  end
+
+  def release(id)
+    held.delete(id)
+    show_hands
+  end
+
+  # Shows the held ids in the GameObj hands.
+  def show_hands
+    right, left = held
+    $right_hand = right && "stack #{right}"
+    $left_hand = left && "stack #{left}"
+    $hand_item_ids = { right: ["stack #{right}", right], left: ["stack #{left}", left] }
+  end
+
+  # Replies to a bput: counts by id, and a combine that merges the stack
+  # in hand into the other one.
+  def reply_to(command)
+    case command
+    when /\Acount #(\d+)\z/
+      pieces = stack_sizes.fetch(Regexp.last_match(1))
+      pieces == 1 ? 'There is only one part left of the crushed blue flowers.' : "You count out #{pieces} pieces of material there."
+    when /\Acombine #(\d+) with #(\d+)\z/
+      made, partial = Regexp.last_match.captures
+      return 'That stack of herbs is too large to add more to.' if stack_sizes[made] + stack_sizes[partial] > Alchemy::FULL_STACK
+
+      stack_sizes[partial] += stack_sizes.delete(made)
+      release(made)
+      'You combine the stacks of herbs together.'
+    else
+      ''
+    end
+  end
+
+  # An Alchemy set up the way initialize leaves it, with one feed snapshot.
+  def alchemy(prep_quantity: 100, herb_quantity_needed: 0)
+    instance = Alchemy.allocate
+    instance.instance_variable_set(:@alchemy_herb_storage, 'mining pack')
+    instance.instance_variable_set(:@herb_container, 'mining pack')
+    instance.instance_variable_set(:@alchemy_prep_quantity, prep_quantity)
+    instance.instance_variable_set(:@alchemy_herb_quantity, 25)
+    instance.instance_variable_set(:@herb_quantity_needed, herb_quantity_needed)
+    instance.instance_variable_set(:@press_location, 'Crossing')
+    instance.instance_variable_set(:@snapshot, Lich::Common::Inventory.refresh)
+    instance
+  end
+
+  describe '#prepare_ingredient' do
+    # The grinder hands back a prepared stack with a new id.
+    #
+    # @param ground [Hash{String => String}] fresh id => id of the prepared
+    #   stack it becomes
+    def grinder_makes(ground)
+      allow_any_instance_of(Alchemy).to receive(:fput) do |_instance, command|
+        sent << command
+        fresh = command[/\Aput #(\d+) in grinder\z/, 1]
+        next unless fresh
+
+        release(fresh)
+        stack_sizes[ground.fetch(fresh)] = stack_sizes.delete(fresh)
+        hold(ground.fetch(fresh))
+      end
+      allow_any_instance_of(Alchemy).to receive(:waitrt?)
+    end
+
+    # 2026-12-17 player log: the pack held both "some blue flowers" and
+    # "some crushed blue flowers"; by name the game reaches only the fresh
+    # ones as "blue flower", and `count my first blue flower in my mining
+    # pack` found nothing, so nothing was ground. By id and full name, each
+    # fresh stack is ground and nothing else is touched.
+    it 'grinds each fresh blue flower stack by id and merges it into the crushed stack' do
+      pack_holds('11' => 'some blue flowers', '12' => 'some blue flowers', '20' => 'some crushed blue flowers')
+      stack_sizes.merge!('11' => 6, '12' => 6, '20' => 30)
+      grinder_makes('11' => '41', '12' => '42')
+
+      alchemy.prepare_ingredient(blue_flower)
+
+      expect(sent).to eq([
+                           'count #20',
+                           'get #11 from mining pack', 'put #11 in grinder', 'get #20 from mining pack',
+                           'combine #41 with #20', 'count #20', 'put #20 in mining pack',
+                           'get #12 from mining pack', 'put #12 in grinder', 'get #20 from mining pack',
+                           'combine #42 with #20', 'count #20', 'put #20 in mining pack'
+                         ])
+      expect(stack_sizes['20']).to eq(42)
+    end
+
+    it 'counts no fresh stack as prepared, so a pack of fresh flowers alone is still ground' do
+      pack_holds('11' => 'some blue flowers')
+      stack_sizes['11'] = 6
+      grinder_makes('11' => '41')
+
+      alchemy.prepare_ingredient(blue_flower)
+
+      expect(sent).to eq(['get #11 from mining pack', 'put #11 in grinder', 'count #41', 'put #41 in mining pack'])
+    end
+
+    it 'stops before the grinder when the prepared stacks already reach alchemy_prep_quantity' do
+      pack_holds('11' => 'some blue flowers', '20' => 'some crushed blue flowers')
+      stack_sizes.merge!('11' => 6, '20' => 75)
+
+      expect { alchemy(prep_quantity: 75).prepare_ingredient(blue_flower) }.to raise_error(SystemExit)
+      expect(sent).to eq(['count #20'])
+      expect(DRCC).not_to have_received(:find_press_grinder_room)
+    end
+
+    it 'puts a crushed stack back and keeps the new one apart when the two would pass 75' do
+      pack_holds('11' => 'some blue flowers', '20' => 'some crushed blue flowers')
+      stack_sizes.merge!('11' => 6, '20' => 72)
+      grinder_makes('11' => '41')
+
+      alchemy.prepare_ingredient(blue_flower)
+
+      expect(sent).to eq(['count #20', 'get #11 from mining pack', 'put #11 in grinder', 'get #20 from mining pack',
+                          'combine #41 with #20', 'put #20 in mining pack', 'count #20',
+                          'count #41', 'put #41 in mining pack'])
+    end
+
+    it 'matches a herb whose prepared name is its output, such as crushed belradi' do
+      pack_holds('11' => 'some belradi moss', '20' => 'some crushed belradi')
+      stack_sizes.merge!('11' => 6, '20' => 36)
+      grinder_makes('11' => '41')
+
+      alchemy.prepare_ingredient(belradi)
+
+      expect(sent.first(3)).to eq(['count #20', 'get #11 from mining pack', 'put #11 in grinder'])
+    end
+
+    # Review of #8404 (item 3): a forage and a prepare in one run. The
+    # snapshot is taken before the forage, so the foraged stacks' ids are
+    # carried over from the hand, not listed again.
+    it 'grinds the stacks foraged earlier in the same run, by the ids read off the hand' do
+      pack_holds('20' => 'some crushed blue flowers')
+      stack_sizes.merge!('20' => 30)
+      grinder_makes('51' => '41')
+      instance = alchemy
+      instance.instance_variable_set(:@foraged, ['51'])
+      stack_sizes['51'] = 6
+
+      instance.prepare_ingredient(blue_flower)
+
+      expect(sent.first(3)).to eq(['count #20', 'get #51 from mining pack', 'put #51 in grinder'])
+    end
+
+    # Review of #8404 (item 4): the game lists fresh jadice as "some jadice
+    # flowers" (room listings), so base-ingredients.yaml names it.
+    it 'grinds fresh jadice flowers by their plural full name' do
+      jadice = ingredients.find { |ingredient| ingredient['name'] == 'jadice flower' }
+      pack_holds('11' => 'some jadice flowers', '20' => 'some dried jadice')
+      stack_sizes.merge!('11' => 6, '20' => 30)
+      allow_any_instance_of(Alchemy).to receive(:fput) { |_instance, command| sent << command }
+      allow_any_instance_of(Alchemy).to receive(:waitrt?)
+
+      alchemy.prepare_ingredient(jadice)
+
+      expect(sent).to include('put #11 in press')
+    end
+
+    it 'says so when the container holds the herb by a full name base-ingredients.yaml does not give' do
+      unnamed = blue_flower.merge('full_name' => nil)
+      pack_holds('11' => 'some blue flowers', '20' => 'some crushed blue flowers')
+      stack_sizes.merge!('11' => 6, '20' => 30)
+
+      alchemy.prepare_ingredient(unnamed)
+
+      expect(DRC).to have_received(:message).with(/holds blue flowers, which matches neither blue flower nor crushed blue flowers/)
+    end
+
+    it 'reports a stack with the noun of the herb\'s other full name, such as dried jadice flowers' do
+      jadice = ingredients.find { |ingredient| ingredient['name'] == 'jadice flower' }
+      pack_holds('20' => 'some dried jadice flowers')
+
+      alchemy.prepare_ingredient(jadice)
+
+      expect(DRC).to have_received(:message).with(/holds dried jadice flowers, which matches neither jadice flowers nor dried jadice/).once
+    end
+
+    it 'says nothing when the container holds only the herb\'s other form' do
+      pack_holds('20' => 'some crushed blue flowers')
+      stack_sizes.merge!('20' => 30)
+
+      alchemy.prepare_ingredient(blue_flower)
+
+      expect(DRC).not_to have_received(:message)
+    end
+
+    # The by-id count reads DR's one-piece reply ("There is only one part
+    # left of ..."), so a one-piece stack counts 1, not 0.
+    it 'counts a one-piece stack as 1' do
+      pack_holds('20' => 'some crushed blue flowers')
+      stack_sizes.merge!('20' => 1)
+
+      expect { alchemy(prep_quantity: 1).prepare_ingredient(blue_flower) }.to raise_error(SystemExit)
+    end
+
+    it 'falls back to finding herbs by name when the inventory feed does not answer' do
+      allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+      instance = alchemy
+      allow(instance).to receive(:count).and_return(0)
+
+      instance.prepare_ingredient(blue_flower)
+
+      expect(DRC).to have_received(:message).with(/found by name/)
+    end
+  end
+
+  describe '#forage_ingredient' do
+    before do
+      allow(DRSkill).to receive(:getrank).and_return(1000)
+      allow(DRCT).to receive(:walk_to)
+    end
+
+    it 'counts only the fresh stacks toward what is on hand, by id' do
+      pack_holds('11' => 'some blue flowers', '20' => 'some crushed blue flowers')
+      stack_sizes.merge!('11' => 24, '20' => 75)
+
+      alchemy(herb_quantity_needed: 24).forage_ingredient(blue_flower)
+
+      expect(sent).to eq(['count #11'])
+      expect(DRCT).not_to have_received(:walk_to)
+    end
+
+    it 'puts each foraged stack away by the id it has in hand' do
+      pack_holds('20' => 'some crushed blue flowers')
+      stack_sizes['20'] = 75
+      ids = %w[51 52]
+      instance = alchemy(herb_quantity_needed: 6)
+      allow(instance).to receive(:forage_once) do
+        hold(ids.shift)
+        :found
+      end
+
+      instance.forage_ingredient(blue_flower)
+
+      expect(sent).to eq(['put #51 in mining pack', 'put #52 in mining pack'])
+    end
+  end
+end
