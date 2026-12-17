@@ -13554,13 +13554,13 @@ RSpec.describe LootProcess do
         expect(lp.instance_variable_get(:@skin)).to be true
       end
 
-      it 'still disables skinning on the game\'s cannot-be-skinned reply' do
+      it 'still marks the creature unskinnable on the game\'s cannot-be-skinned reply' do
         gs = corpse_game_state
         lp = build_corpse_loot
         replies('arrange' => ['The giant rat cannot be skinned.'])
         lp.send(:arrange_mob, 'rat', gs, corpse)
         expect(gs).to have_received(:unskinnable).with('rat')
-        expect(lp.instance_variable_get(:@skin)).to be false
+        expect(lp.instance_variable_get(:@skin)).to be true
       end
 
       it 'still records the corpse on the game\'s already-skinned reply' do
@@ -13647,13 +13647,13 @@ RSpec.describe LootProcess do
         expect(lp.instance_variable_get(:@dissected_corpse_ids)).to eq([111])
       end
 
-      it 'still disables dissecting on the game\'s waste-of-time reply' do
+      it 'still marks the creature undissectable on the game\'s waste-of-time reply' do
         gs = corpse_game_state
         lp = build_corpse_loot
         replies('dissect' => ["That'd be a waste of time."])
         lp.send(:dissected?, corpse, gs)
         expect(gs).to have_received(:undissectable).with('rat')
-        expect(lp.instance_variable_get(:@dissect)).to be false
+        expect(lp.instance_variable_get(:@dissect)).to be true
       end
     end
 
@@ -13681,6 +13681,140 @@ RSpec.describe LootProcess do
         build_corpse_loot.send(:necro_harvest_check)
         expect(sent).to include('drop material')
       end
+    end
+  end
+
+  # A creature that cannot be skinned or dissected says so by name, and the
+  # script already remembers that noun. Mixed hunts (an undead or construct
+  # next to ordinary creatures) must go on skinning and dissecting the others.
+  # Only a reply about the character, not the creature, turns the activity off
+  # for the rest of the run.
+  describe 'skinning and dissection are turned off per creature, not per run' do
+    let(:sent) { [] }
+    let(:moradu) { OpenStruct.new(id: 111, noun: 'moradu', name: 'a moradu') }
+    let(:gargoyle) { OpenStruct.new(id: 112, noun: 'gargoyle', name: 'a marble gargoyle') }
+    let(:zombie) { OpenStruct.new(id: 113, noun: 'goblin', name: 'a zombie goblin') }
+    let(:rat) { OpenStruct.new(id: 222, noun: 'rat', name: 'a giant rat') }
+    let(:skinned_rat) { 'You skin the giant rat, getting a fair quality rat pelt.  Roundtime: 3 sec.' }
+    let(:dissected_rat) { "You smoothly open the corpse of the giant rat, revealing several interesting anatomical structures and features.  Your understanding of the giant rat's bodily structure is reinforced.  You succeed in dissecting the corpse." }
+
+    # The real GameState noun memory, nothing else.
+    def noun_memory
+      gs = GameState.allocate
+      { no_skins: [], no_dissect: [], constructs: [], need_bundle: false }
+        .each { |k, v| gs.instance_variable_set(:"@#{k}", v) }
+      gs
+    end
+
+    def corpse_loot(**overrides)
+      lp = LootProcess.allocate
+      { skin: true, dissect: false, dissect_for_thanatology: false, dissect_priority: [], arrange_for_dissect: false,
+        arrange_count: 1, arrange_all: false, arrange_types: {}, tie_bundle: false, dissect_cycle_skills: ['Skinning'],
+        skinned_corpse_ids: [], dissected_corpse_ids: [], untyped_arrange_nouns: [],
+        equipment_manager: double('EquipmentManager', stow_weapon: nil, is_listed_item?: false) }
+        .merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
+      lp
+    end
+
+    # Answer each command (by its first word and corpse id) with one game line;
+    # DRC.bput returns the matched text of the first pattern that matches it.
+    def game_replies(map)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        line = map.find { |prefix, _| command.start_with?(prefix) }&.last || 'Roundtime: 1 sec.'
+        regex = patterns.flatten.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }.find { |r| line.match?(r) }
+        regex ? line.match(regex).to_a.first : ''
+      end
+    end
+
+    before(:each) do
+      Lich::DragonRealms::Creature._set_room([moradu, gargoyle, zombie, rat])
+      allow(DRSkill).to receive(:getxp).and_return(0)
+      allow(DRSkill).to receive(:getrank).and_return(0)
+    end
+
+    it 'goes on skinning other creatures after the arrange reply names one that cannot be skinned' do
+      gs = noun_memory
+      lp = corpse_loot
+      game_replies('arrange #111' => "The moradu cannot be skinned, so you can't arrange it either.",
+                   'arrange #222' => 'You complete arranging the giant rat.',
+                   'skin #222'    => skinned_rat)
+      lp.send(:skin_or_dissect, moradu, gs)
+      lp.send(:skin_or_dissect, rat, gs)
+
+      expect(gs.skinnable?('moradu')).to be false
+      expect(gs.skinnable?('rat')).to be true
+      expect(lp.instance_variable_get(:@skin)).to be true
+      expect(lp.instance_variable_get(:@dissect_cycle_skills)).to eq(['Skinning'])
+      expect(sent).to eq(['arrange #111 for skin', 'arrange #222 for skin', 'skin #222'])
+    end
+
+    it 'keeps skinning in the dissection cycle after one creature cannot be skinned' do
+      gs = noun_memory
+      lp = corpse_loot(dissect: true, dissect_cycle_skills: ['First Aid', 'Skinning'])
+      allow(DRSkill).to receive(:getxp) { |skill| skill == 'First Aid' ? 10 : 0 }
+      game_replies('arrange #111' => 'The moradu cannot be skinned.',
+                   'arrange #222' => 'You complete arranging the giant rat.',
+                   'skin #222'    => skinned_rat)
+      lp.send(:skin_or_dissect, moradu, gs)
+      lp.send(:skin_or_dissect, rat, gs)
+
+      expect(lp.instance_variable_get(:@dissect_cycle_skills)).to eq(['First Aid', 'Skinning'])
+      expect(sent.last).to eq('skin #222')
+    end
+
+    it 'goes on dissecting other creatures after one is a construct' do
+      gs = noun_memory
+      lp = corpse_loot(skin: false, dissect: true, dissect_cycle_skills: ['First Aid'])
+      game_replies('dissect #112' => 'While likely a fascinating study, the marble gargoyle would not be useful to your understanding of First Aid.',
+                   'dissect #222' => dissected_rat)
+      lp.send(:skin_or_dissect, gargoyle, gs)
+      lp.send(:skin_or_dissect, rat, gs)
+
+      expect(gs.dissectable?('gargoyle')).to be false
+      expect(lp.instance_variable_get(:@dissect)).to be true
+      expect(lp.instance_variable_get(:@dissect_cycle_skills)).to eq(['First Aid'])
+      expect(sent).to eq(['dissect #112', 'dissect #222'])
+    end
+
+    it 'goes on dissecting other creatures after one is undead' do
+      gs = noun_memory
+      lp = corpse_loot(skin: false, dissect: true, dissect_for_thanatology: true, dissect_cycle_skills: ['Thanatology', 'First Aid'])
+      game_replies('dissect #113' => "That'd be a waste of time. The rotted remains of the unliving are a poor study of how a body functions when alive.",
+                   'dissect #222' => dissected_rat)
+      lp.send(:skin_or_dissect, zombie, gs)
+      lp.send(:skin_or_dissect, rat, gs)
+
+      expect(gs.dissectable?('goblin')).to be false
+      expect(lp.instance_variable_get(:@dissect)).to be true
+      expect(lp.instance_variable_get(:@dissect_cycle_skills)).to eq(['Thanatology', 'First Aid'])
+      expect(sent).to eq(['dissect #113', 'dissect #222'])
+    end
+
+    it 'skins an undead creature it cannot dissect' do
+      gs = noun_memory
+      lp = corpse_loot(dissect: true, dissect_cycle_skills: ['First Aid', 'Skinning'])
+      allow(DRSkill).to receive(:getxp) { |skill| skill == 'Skinning' ? 10 : 0 }
+      game_replies('dissect #113' => "That'd be a waste of time. The rotted remains of the unliving are a poor study of how a body functions when alive.",
+                   'arrange #113' => 'You complete arranging the zombie goblin.',
+                   'skin #113'    => 'You skin the zombie goblin.  Roundtime: 3 sec.')
+      lp.send(:skin_or_dissect, zombie, gs)
+
+      expect(sent).to eq(['dissect #113', 'arrange #113 for skin', 'skin #113'])
+    end
+
+    # Below Circle 10 the game refuses every dissection, whatever the creature,
+    # so this one reply still ends dissection for the run.
+    it 'stops dissecting for the run when the character is not yet able to dissect' do
+      gs = noun_memory
+      lp = corpse_loot(skin: false, dissect: true, dissect_cycle_skills: ['First Aid'])
+      game_replies('dissect' => 'You do not yet possess the knowledge required to perform this task.')
+      lp.send(:skin_or_dissect, moradu, gs)
+      lp.send(:skin_or_dissect, rat, gs)
+
+      expect(lp.instance_variable_get(:@dissect)).to be false
+      expect(lp.instance_variable_get(:@dissect_cycle_skills)).to eq([])
+      expect(sent).to eq(['dissect #111'])
     end
   end
 
