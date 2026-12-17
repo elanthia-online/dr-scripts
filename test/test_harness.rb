@@ -1724,6 +1724,11 @@ module Harness
     PRIVATE_FORGE_ENTRY_SUCCESS = ['You head through', 'You walk', 'You go', 'Obvious exits'].freeze
     PRIVATE_FORGE_ENTRY_BLOCKED = ["You don't have enough", 'The sentry blocks', 'cannot enter', 'You need to pay'].freeze
 
+    # The game's bracketed private forge rental warning, mirroring lich-5's
+    # DRCC::PRIVATE_FORGE_RENTAL_WARNING (v5.26.0). Scripts (forge, sew,
+    # smelt) register their rental flag with it. Keep in sync with lich-5.
+    PRIVATE_FORGE_RENTAL_WARNING = /^(?:<[^>]+>)*\[You have less than \d+ minutes remaining\.\s+If you wish to renew your rental/
+
     # Stand-in for lich-5's DRCC::ItemIdMemo (common-crafting.rb:106-210):
     # the ids of crafting items DRCC moved, shared by every DRCC caller.
     # Only the public calls scripts make are here, and they keep nothing; a
@@ -1811,6 +1816,14 @@ module Harness
         DRC.bput('go door', *PRIVATE_FORGE_ENTRY_SUCCESS, *PRIVATE_FORGE_ENTRY_BLOCKED, 'What were you')
         Room.current.id == room
       end
+
+      # Private forge rental helpers (lich-5 v5.26.0). Inert seams: a spec
+      # stubs the outcome it drives (allow(DRCC).to receive(...)), since
+      # lich-5 covers the READ/MARK protocol itself. Not in a private forge,
+      # no notice read, and a MARK that renewed, unless a spec says otherwise.
+      def in_private_forge?; false; end
+      def private_forge_rental_minutes_left(_notice = 'notice', now: nil); end
+      def renew_private_forge_rental(_notice = 'notice'); :renewed; end
     end
   end
 
