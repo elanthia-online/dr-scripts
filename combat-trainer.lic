@@ -1782,7 +1782,11 @@ class LootProcess
   # once more by id, after roundtime, while it is still lying dead in the room.
   # Without a corpse nothing is sent: a bare `dissect` would act on whichever
   # corpse the game picks. A refusal ("would probably object", "should be left
-  # alone") is not retried either.
+  # alone") is not retried either. A corpse with nothing left to dissect ("You'll
+  # learn nothing further of value from the ... mutilated remains", already
+  # skinned or dissected) or no longer there ("What exactly are you trying to
+  # dissect?") is recorded like a success, so the caller does not go on to
+  # arrange and skin it.
   #
   # @api private
   # @param corpse [#id, #noun, nil] the dead roster entry to dissect; nil sends
@@ -1791,8 +1795,9 @@ class LootProcess
   #   constructs and nouns that cannot be dissected
   # @param retry_fumble [Boolean] whether a fumble may still be retried; false
   #   on the retry itself, so a corpse is tried at most twice
-  # @return [Boolean, nil] true when the corpse was dissected now or earlier;
-  #   false when it was not (no corpse, skills locked, fumbled, refused, or no
+  # @return [Boolean, nil] true when the corpse was dissected now or earlier,
+  #   or the game says it has nothing left to dissect or is gone; false when it
+  #   was not dissected (no corpse, skills locked, fumbled, refused, or no
   #   reply); nil when the noun is not dissectable
   # @note Sends `dissect` and waits for roundtime before a retry. May turn
   #   dissection off for the rest of the run (below Circle 10).
@@ -1836,6 +1841,17 @@ class LootProcess
     when /You succeed in dissecting the corpse/, /You learn something/i, /With less concern than you'd give a fresh corpse/
       @dissected_corpse_ids << corpse.id
       echo("corpse-track: mark ##{corpse.id} dissected") if $debug_mode_ct
+      return true
+    when /You'll learn nothing/i, /What exactly are you trying to dissect/
+      # Nothing is left to do with this corpse. "You'll learn nothing further of
+      # value from the <creature>'s mutilated remains" comes once the corpse has
+      # already been skinned or dissected (seen after another player skinned
+      # it), and a skin then only gets "has already been skinned". "What exactly
+      # are you trying to dissect?" comes when the corpse decayed before the
+      # dissect. Record it as done, so it is not dissected again, nor arranged
+      # and skinned.
+      @dissected_corpse_ids << corpse.id
+      echo("corpse-track: mark ##{corpse.id} done (nothing left to dissect)") if $debug_mode_ct
       return true
     when /You'll gain no insights from this attempt/
       return false unless retry_fumble && @dissect_retry_once && corpse_present?(corpse)

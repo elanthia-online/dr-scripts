@@ -14060,6 +14060,152 @@ RSpec.describe LootProcess do
     end
   end
 
+  # Two dissect replies say the corpse is finished with, and both were seen
+  # in the field. "You'll learn nothing further of value from the ... mutilated
+  # remains" comes after the corpse has already been skinned or dissected (seen
+  # after another player skinned it); a skin then only gets "has already been
+  # skinned". "What
+  # exactly are you trying to dissect?" comes when the corpse has decayed
+  # between the kill and the dissect. Either way the corpse is recorded as done,
+  # so it is neither dissected again nor arranged and skinned.
+  describe 'dissect replies that say the corpse is finished with' do
+    let(:sent) { [] }
+    let(:blademaster) { OpenStruct.new(id: 37_080_371, noun: 'blademaster', name: "elder Adan'f blademaster") }
+    let(:moth) { OpenStruct.new(id: 37_586_953, noun: 'moth', name: 'void-black umbral moth') }
+    let(:learn_nothing) { "You'll learn nothing further of value from the Adan'f blademaster's mutilated remains." }
+    let(:what_exactly) { 'What exactly are you trying to dissect?' }
+    let(:fumble) { "With all the grace of a crocodile in dancer's shoes, you utterly fumble the attempt.  You'll gain no insights from this attempt." }
+
+    def finished_game_state
+      gs = double('GameState', skinnable?: true, dissectable?: true, necro_casting?: false, need_bundle: false)
+      allow(gs).to receive(:sort_by_rate_then_rank) { |skills, _priority| skills }
+      allow(gs).to receive(:undissectable)
+      allow(gs).to receive(:unskinnable)
+      allow(gs).to receive(:construct)
+      gs
+    end
+
+    def finished_loot(**overrides)
+      lp = LootProcess.allocate
+      { skin: true, dissect: true, dissect_for_thanatology: false, dissect_priority: nil, dissect_retry_once: false,
+        arrange_for_dissect: false, arrange_count: 1, arrange_all: false, arrange_types: {}, untyped_arrange_nouns: [],
+        dissect_cycle_skills: ['First Aid'], skinned_corpse_ids: [], dissected_corpse_ids: [] }
+        .merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
+      allow(lp).to receive(:pause)
+      allow(lp).to receive(:waitrt?)
+      lp
+    end
+
+    # lich-5 DRC.bput: Strings become /x/i; the first line (in arrival order)
+    # that any pattern matches returns that pattern's matched text.
+    def answer(map)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        lines = map.find { |prefix, _| command.start_with?(prefix) }&.last || ['Roundtime: 1 sec.']
+        regexes = patterns.flatten.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
+        lines.lazy.map { |line| regexes.lazy.map { |r| line.match(r) }.find(&:itself) }.find(&:itself).to_a.first || ''
+      end
+    end
+
+    before(:each) do
+      Lich::DragonRealms::Creature._set_room([blademaster, moth])
+      allow(DRSkill).to receive(:getxp).and_return(10)
+      allow(DRC).to receive(:left_hand).and_return(nil)
+      allow(DRC).to receive(:right_hand).and_return(nil)
+    end
+
+    it "sends no arrange or skin after 'learn nothing further' on a skinned corpse" do
+      answer('dissect #' => [learn_nothing],
+             'arrange #' => ["You make a mistake while arranging the Adan'f blademaster."],
+             'skin #'    => ['The blademaster has already been skinned.'])
+
+      finished_loot.send(:skin_or_dissect, blademaster, finished_game_state)
+
+      expect(sent).to eq(['dissect #37080371'])
+    end
+
+    it "sends no arrange or skin after 'What exactly' on a corpse that has decayed" do
+      answer('dissect #' => [what_exactly], 'arrange #' => ['Arrange what?'], 'skin #' => ['Skin what?'])
+
+      finished_loot.send(:skin_or_dissect, moth, finished_game_state)
+
+      expect(sent).to eq(['dissect #37586953'])
+    end
+
+    {
+      "'learn nothing further'" => [:blademaster, :learn_nothing],
+      "'What exactly'"          => [:moth, :what_exactly]
+    }.each do |label, (corpse_name, reply_name)|
+      it "records the corpse as done and returns true on #{label}" do
+        corpse = public_send(corpse_name)
+        answer('dissect #' => [public_send(reply_name)])
+        lp = finished_loot
+
+        result = lp.send(:dissected?, corpse, finished_game_state)
+
+        expect(result).to be true
+        expect(lp.instance_variable_get(:@dissected_corpse_ids)).to eq([corpse.id])
+      end
+
+      it "does not dissect the same corpse again after #{label}" do
+        corpse = public_send(corpse_name)
+        answer('dissect #' => [public_send(reply_name)])
+        lp = finished_loot
+        gs = finished_game_state
+
+        lp.send(:dissected?, corpse, gs)
+        lp.send(:dissected?, corpse, gs)
+
+        expect(sent).to eq(["dissect ##{corpse.id}"])
+      end
+
+      it "keeps the noun dissectable and dissection on after #{label}" do
+        corpse = public_send(corpse_name)
+        answer('dissect #' => [public_send(reply_name)])
+        lp = finished_loot
+        gs = finished_game_state
+
+        lp.send(:dissected?, corpse, gs)
+
+        expect(gs).not_to have_received(:undissectable)
+        expect(gs).not_to have_received(:construct)
+        expect(lp.instance_variable_get(:@dissect)).to be true
+      end
+
+      it "says in debug mode that the corpse is done after #{label}" do
+        corpse = public_send(corpse_name)
+        answer('dissect #' => [public_send(reply_name)])
+        lp = finished_loot
+        allow(lp).to receive(:echo)
+        debug_before = $debug_mode_ct
+        $debug_mode_ct = true
+
+        lp.send(:dissected?, corpse, finished_game_state)
+
+        expect(lp).to have_received(:echo).with("corpse-track: mark ##{corpse.id} done (nothing left to dissect)")
+      ensure
+        $debug_mode_ct = debug_before
+      end
+    end
+
+    # Another player saying either line must not stand in for the game's reply:
+    # the game's own fumble that follows is what counts.
+    [
+      "You'll learn nothing further of value from the Adan'f blademaster's mutilated remains.",
+      'What exactly are you trying to dissect?'
+    ].each do |text|
+      it "does not record the corpse when another player says '#{text}'" do
+        [%([General][Mallory] "#{text}"), %(Mallory says, "#{text}"), %(Mallory whispers, "#{text}")].each do |spoken|
+          answer('dissect #' => [spoken, fumble])
+          lp = finished_loot
+
+          expect(lp.send(:dissected?, blademaster, finished_game_state)).to be false
+          expect(lp.instance_variable_get(:@dissected_corpse_ids)).to be_empty
+        end
+      end
+    end
+  end
+
   def build_dispose_loot(**overrides)
     lp = LootProcess.allocate
     defaults = {
