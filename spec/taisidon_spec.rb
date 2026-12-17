@@ -545,7 +545,7 @@ RSpec.describe Taisidon do
     # and asked by id. The murderer is still recorded by noun for the later ACCUSE.
     context 'when the creature roster has the suspect' do
       def creature(id, noun, name)
-        OpenStruct.new(id: id, noun: noun, name: name)
+        Lich::DragonRealms::CreatureInstance.new(id, noun, name)
       end
 
       def asked_command

@@ -16001,8 +16001,8 @@ RSpec.describe LootProcess do
   end
 
   # Same noun, different ids -- the whole point of the id targeting.
-  let(:selected_corpse) { OpenStruct.new(id: 111, noun: 'rat', name: 'a giant rat') }
-  let(:other_corpse) { OpenStruct.new(id: 222, noun: 'rat', name: 'a giant rat') }
+  let(:selected_corpse) { Lich::DragonRealms::CreatureInstance.new(111, 'rat', 'a giant rat', dead: true) }
+  let(:other_corpse) { Lich::DragonRealms::CreatureInstance.new(222, 'rat', 'a giant rat', dead: true) }
 
   let(:rituals) do
     {
@@ -16145,7 +16145,8 @@ RSpec.describe LootProcess do
     end
 
     it 'falls back to the noun when the corpse has no name yet' do
-      selected_corpse.name = nil
+      nameless_corpse = Lich::DragonRealms::CreatureInstance.new(111, 'rat', nil, dead: true)
+      Lich::DragonRealms::Creature._set_room([nameless_corpse, other_corpse])
       bput_responses['perform dissect on #111'] = 'What were you referring to'
 
       build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false)
@@ -16183,7 +16184,7 @@ RSpec.describe LootProcess do
     allow(DRC).to receive(:message)
   end
 
-  let(:corpse) { OpenStruct.new(id: 111, noun: 'rat', name: 'a giant rat') }
+  let(:corpse) { Lich::DragonRealms::CreatureInstance.new(111, 'rat', 'a giant rat', dead: true) }
 
   def dissect_game_state
     state = instance_double(GameState)
@@ -16281,7 +16282,7 @@ RSpec.describe LootProcess do
           sent << command
           replies.shift
         end
-        next_corpse = OpenStruct.new(id: 222, noun: 'rat', name: 'a giant rat')
+        next_corpse = Lich::DragonRealms::CreatureInstance.new(222, 'rat', 'a giant rat', dead: true)
         lp = build_dissect_loot
 
         lp.send(:dissected?, corpse, dissect_game_state)
@@ -16305,7 +16306,7 @@ RSpec.describe LootProcess do
     # id, and never pollute the species memory with a nil noun.
     it 'does not construct-mark a nil-noun corpse' do
       allow(DRC).to receive(:bput).and_return('Rituals do not work upon constructs')
-      nameless = OpenStruct.new(id: 55, noun: nil, name: nil)
+      nameless = Lich::DragonRealms::CreatureInstance.new(55, nil, nil, dead: true)
       gs = dissect_game_state
       build_dissect_loot.send(:dissected?, nameless, gs)
       expect(DRC).to have_received(:bput).with('dissect #55', any_args)
@@ -16650,10 +16651,10 @@ RSpec.describe LootProcess do
     include GameLineFeed
 
     let(:sent) { [] }
-    let(:moradu) { OpenStruct.new(id: 111, noun: 'moradu', name: 'a moradu') }
-    let(:gargoyle) { OpenStruct.new(id: 112, noun: 'gargoyle', name: 'a marble gargoyle') }
-    let(:zombie) { OpenStruct.new(id: 113, noun: 'goblin', name: 'a zombie goblin') }
-    let(:rat) { OpenStruct.new(id: 222, noun: 'rat', name: 'a giant rat') }
+    let(:moradu) { Lich::DragonRealms::CreatureInstance.new(111, 'moradu', 'a moradu', dead: true) }
+    let(:gargoyle) { Lich::DragonRealms::CreatureInstance.new(112, 'gargoyle', 'a marble gargoyle', dead: true) }
+    let(:zombie) { Lich::DragonRealms::CreatureInstance.new(113, 'goblin', 'a zombie goblin', dead: true) }
+    let(:rat) { Lich::DragonRealms::CreatureInstance.new(222, 'rat', 'a giant rat', dead: true) }
     let(:skinned_rat) { 'You skin the giant rat, getting a fair quality rat pelt.  Roundtime: 3 sec.' }
     let(:dissected_rat) { "You smoothly open the corpse of the giant rat, revealing several interesting anatomical structures and features.  Your understanding of the giant rat's bodily structure is reinforced.  You succeed in dissecting the corpse." }
 
@@ -16788,8 +16789,8 @@ RSpec.describe LootProcess do
     include GameLineFeed
 
     let(:sent) { [] }
-    let(:blademaster) { OpenStruct.new(id: 37_080_371, noun: 'blademaster', name: "elder Adan'f blademaster") }
-    let(:moth) { OpenStruct.new(id: 37_586_953, noun: 'moth', name: 'void-black umbral moth') }
+    let(:blademaster) { Lich::DragonRealms::CreatureInstance.new(37_080_371, 'blademaster', "elder Adan'f blademaster", dead: true) }
+    let(:moth) { Lich::DragonRealms::CreatureInstance.new(37_586_953, 'moth', 'void-black umbral moth', dead: true) }
     let(:learn_nothing) { "You'll learn nothing further of value from the Adan'f blademaster's mutilated remains." }
     let(:what_exactly) { 'What exactly are you trying to dissect?' }
     let(:fumble) { "With all the grace of a crocodile in dancer's shoes, you utterly fumble the attempt.  You'll gain no insights from this attempt." }
@@ -17045,7 +17046,7 @@ RSpec.describe LootProcess do
     # behind it until it decayed (one loot per decay window). We must skip the
     # looted head and loot the next un-looted corpse the same pass.
     it 'skips a lingering looted corpse and loots the next un-looted one the same pass' do
-      fresh = OpenStruct.new(id: 222, noun: 'rat', name: 'a giant rat')
+      fresh = Lich::DragonRealms::CreatureInstance.new(222, 'rat', 'a giant rat', dead: true)
       DRRoom.dead_npcs = %w[rat rat]
       Lich::DragonRealms::Creature._set_room([corpse, fresh])
       allow(DRC).to receive(:bput).and_return('You search')
@@ -17066,7 +17067,7 @@ RSpec.describe LootProcess do
     # every tick. (An empty roster sends nothing either -- see 'corpse presence
     # follows the Creature roster'.)
     it 'issues no loot command when every roster corpse is already looted' do
-      other = OpenStruct.new(id: 222, noun: 'rat', name: 'a giant rat')
+      other = Lich::DragonRealms::CreatureInstance.new(222, 'rat', 'a giant rat', dead: true)
       DRRoom.dead_npcs = %w[rat rat]
       Lich::DragonRealms::Creature._set_room([corpse, other])
       allow(DRC).to receive(:bput).and_return('You search')
@@ -17085,7 +17086,7 @@ RSpec.describe LootProcess do
     # Without the reset, at loot_delay > 0 the prune + selection re-ran every tick
     # while already-looted corpses lingered instead of once per loot_delay.
     it 'resets the loot timer on the all-looted early return so the delay gate throttles it' do
-      other = OpenStruct.new(id: 222, noun: 'rat', name: 'a giant rat')
+      other = Lich::DragonRealms::CreatureInstance.new(222, 'rat', 'a giant rat', dead: true)
       DRRoom.dead_npcs = %w[rat rat]
       Lich::DragonRealms::Creature._set_room([corpse, other])
       allow(DRC).to receive(:bput).and_return('You search')
@@ -17153,7 +17154,7 @@ RSpec.describe LootProcess do
     # with the links removed; the DownstreamHooks get it as sent, links and all.
     include GameLineFeed
 
-    def moradu(id) = OpenStruct.new(id: id, noun: 'moradu', name: 'jeol moradu')
+    def moradu(id) = Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', dead: true)
 
     def loot_game_state
       gs = instance_double(GameState, necro_casting?: false, blessed_room: false, skinnable?: false, dissectable?: false)
@@ -17239,7 +17240,7 @@ RSpec.describe LootProcess do
     }.each do |label, (raw, corpse_id)|
       it "leaves only corpse ##{corpse_id} alone after: #{label}" do
         lp = started_loot_process
-        Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: corpse_id, noun: 'corpse'), moradu(44308433)])
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(corpse_id, 'corpse', nil, dead: true), moradu(44308433)])
 
         deliver(raw)
         lp.dispose_body(loot_game_state)
@@ -17333,7 +17334,7 @@ RSpec.describe LootProcess do
 
     it 'does not take the skinner for the corpse' do
       lp = started_loot_process
-      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 10609750, noun: 'Qizhan'), moradu(44308409)])
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(10609750, 'Qizhan', nil, dead: true), moradu(44308409)])
 
       deliver(qizhan_knife_line)
       lp.dispose_body(loot_game_state)
@@ -17500,7 +17501,7 @@ RSpec.describe LootProcess do
       kythkani_search_line = '<a exist="-10544759" noun="Kythkani">Kythkani</a> bends over the <pushBold/>' \
                              '<a exist="37697432" noun="moradu">moradu</a><popBold/>\'s corpse briefly.'
 
-      def moth(id) = OpenStruct.new(id: id, noun: 'moth', name: 'void-black umbral moth')
+      def moth(id) = Lich::DragonRealms::CreatureInstance.new(id, 'moth', 'void-black umbral moth', dead: true)
 
       it 'does not send loot for the moth Fidon already searched' do
         lp = started_loot_process
@@ -17638,7 +17639,7 @@ RSpec.describe LootProcess do
 
       it 'does not take the searcher for the corpse' do
         lp = started_loot_process
-        Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 10208088, noun: 'Fidon')])
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(10208088, 'Fidon', nil, dead: true)])
 
         deliver(fidon_search_line)
         lp.dispose_body(loot_game_state)
@@ -17875,7 +17876,7 @@ RSpec.describe LootProcess do
 
     it 'loots the roster corpse by id when DRRoom.dead_npcs is empty' do
       DRRoom.dead_npcs = []
-      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 9, noun: 'moth', name: 'a void-black umbral moth')])
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(9, 'moth', 'a void-black umbral moth', dead: true)])
       allow(DRC).to receive(:bput).and_return('You search')
       lp = build_dispose_loot(last_rites: false)
       allow(lp).to receive(:check_rituals?).and_return(false)
@@ -17899,7 +17900,7 @@ RSpec.describe LootProcess do
     it 'says in debug mode what each feed holds when the roster has a corpse DRRoom.dead_npcs lacks' do
       $debug_mode_ct = true
       DRRoom.dead_npcs = []
-      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 9, noun: 'moth', name: 'a void-black umbral moth')])
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(9, 'moth', 'a void-black umbral moth', dead: true)])
       allow(DRC).to receive(:bput).and_return('You search')
       lp = build_dispose_loot(last_rites: false)
       allow(lp).to receive(:check_rituals?).and_return(false)
@@ -17912,7 +17913,7 @@ RSpec.describe LootProcess do
     it 'prints no disagreement line in debug mode when both feeds have a body' do
       $debug_mode_ct = true
       DRRoom.dead_npcs = ['moth']
-      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 9, noun: 'moth', name: 'a void-black umbral moth')])
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(9, 'moth', 'a void-black umbral moth', dead: true)])
       allow(DRC).to receive(:bput).and_return('You search')
       lp = build_dispose_loot(last_rites: false)
       allow(lp).to receive(:check_rituals?).and_return(false)
@@ -17951,6 +17952,48 @@ RSpec.describe LootProcess do
 
       expect(lp).not_to have_received(:pause)
       expect(gs).to have_received(:next_clean_up_step)
+    end
+  end
+
+  # The roster holds the living creatures of the room as well as the dead
+  # ones; only a creature the roster reports dead is a corpse to loot.
+  describe 'corpse lookup skips the living creatures on the roster' do
+    def living_room_game_state
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false)
+      allow(gs).to receive(:mob_died=)
+      allow(gs).to receive(:sheath_whirlwind_offhand)
+      allow(gs).to receive(:wield_whirlwind_offhand)
+      gs
+    end
+
+    it 'loots the corpse by id and not the living creature listed ahead of it' do
+      Lich::DragonRealms::Creature._set_room([
+                                               Lich::DragonRealms::CreatureInstance.new(8, 'moth', 'a void-black umbral moth'),
+                                               Lich::DragonRealms::CreatureInstance.new(9, 'moth', 'a void-black umbral moth', dead: true)
+                                             ])
+      allow(DRC).to receive(:bput).and_return('You search')
+      lp = build_dispose_loot(last_rites: false)
+      allow(lp).to receive(:check_rituals?).and_return(false)
+
+      lp.dispose_body(living_room_game_state)
+
+      expect(DRC).to have_received(:bput).once
+      expect(DRC).to have_received(:bput).with('loot #9', any_args)
+      expect(lp.instance_variable_get(:@looted_corpse_ids)).to eq([9])
+    end
+
+    it 'sends no loot when every creature on the roster is still alive' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(8, 'moth', 'a void-black umbral moth')])
+      allow(DRC).to receive(:bput).and_return('You search')
+      gs = living_room_game_state
+      lp = build_dispose_loot(last_rites: false)
+      allow(lp).to receive(:check_rituals?).and_return(false)
+
+      lp.dispose_body(gs)
+
+      expect(DRC).not_to have_received(:bput)
+      expect(gs).not_to have_received(:mob_died=)
+      expect(lp.instance_variable_get(:@looted_corpse_ids)).to be_empty
     end
   end
 
@@ -18110,7 +18153,7 @@ RSpec.describe LootProcess do
       end
     end
 
-    def moth(id) = OpenStruct.new(id: id, noun: 'moth', name: 'void-black umbral moth')
+    def moth(id) = Lich::DragonRealms::CreatureInstance.new(id, 'moth', 'void-black umbral moth', dead: true)
 
     it 'arranges the second moth plainly at once after the first moth said it cannot produce skins' do
       first = moth(33_946_259)
@@ -18128,7 +18171,7 @@ RSpec.describe LootProcess do
 
     it 'still asks a different creature for skins after the moth refused' do
       moth_corpse = moth(33_946_259)
-      rat_corpse = OpenStruct.new(id: 111, noun: 'rat', name: 'a giant rat')
+      rat_corpse = Lich::DragonRealms::CreatureInstance.new(111, 'rat', 'a giant rat', dead: true)
       Lich::DragonRealms::Creature._set_room([moth_corpse, rat_corpse])
       lp = skinning_loot_process('skin' => true, 'arrange_count' => 1)
       game_answers('arrange #33946259 for skin' => moth_refusal, 'arrange #33946259' => moth_arranged,
