@@ -91,6 +91,22 @@ module CTTargets
   # ENGAGE #<id> at a dead creature: 'The jeol moradu is already quite dead.'.
   ENGAGE_DEAD_REPLY = /^[^"]*?is already quite dead/.freeze
 
+  # ENGAGE #<id> at an id the game does not know: 'What do you want to advance
+  # towards?', the game's answer to ENGAGE with nothing to advance on. Its
+  # answer to ENGAGE at an id that is gone has not been seen yet; until it
+  # has, this reply is read as the id being gone.
+  ENGAGE_GONE_REPLY = /^[^"]*?What do you want to advance towards/.freeze
+
+  # ENGAGE #<id> that starts or continues an advance, or finds the creature
+  # already at melee: 'You begin to advance on a jeol moradu.', 'You are
+  # already advancing on a jeol moradu.'. The stealthy and at-melee forms are
+  # the shapes the script has always waited for; neither is in a log yet.
+  ENGAGE_ADVANCE_REPLY = /^[^"]*?You (are already|begin to) (stealthily )?(advanc(e|ing)|at melee)/.freeze
+
+  # ENGAGE with nothing left to advance on: 'There is nothing else ...', a
+  # shape the script has always waited for; it is not in a log yet.
+  ENGAGE_NOTHING_REPLY = /^[^"]*?There is nothing else/.freeze
+
   # ANALYZE, BOB, WEAVE or CIRCLE #<id> at a creature out of reach: 'You must
   # be closer to use tactical abilities on your opponent.'.
   TACTICS_OUT_OF_RANGE_REPLY = /^[^"]*?You must be closer to use tactical abilities on your opponent/.freeze
@@ -123,7 +139,7 @@ module CTTargets
   # applies to every verb and is not repeated here.
   TARGET_REPLIES = {
     'face'    => { FACE_GONE_REPLY => :gone, FACE_DEAD_REPLY => :dead }.freeze,
-    'engage'  => { ENGAGE_DEAD_REPLY => :dead }.freeze,
+    'engage'  => { ENGAGE_GONE_REPLY => :gone, ENGAGE_DEAD_REPLY => :dead }.freeze,
     'analyze' => { ANALYZE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'smite'   => { SMITE_GONE_REPLY => :gone }.freeze,
     'stalk'   => { STALK_GONE_REPLY => :gone }.freeze,
@@ -150,12 +166,10 @@ module CTTargets
   # come several times in one tick.
   FACE_REPLY_TIMEOUT = 3
 
-  # Every reply ENGAGE waits for: advancing or already at melee, nothing to
-  # advance on, or a dead target. The dead pattern here is still the
-  # unanchored one, so a quoted line can end the wait; it moves to
-  # {ENGAGE_DEAD_REPLY} with the rest of this list once every pattern in it
-  # is anchored, which changes the text the bput returns.
-  ENGAGE_REPLIES = [/^You (are already|begin to) (stealthily )?(advanc(e|ing)|at melee)/, /^There is nothing else/, /is already quite dead/, /^What do you want to advance towards/].freeze
+  # Every reply ENGAGE #<id> waits for: advancing or already at melee,
+  # nothing to advance on, a dead target, or an id the game does not know.
+  # None matches a line another player quotes, by speech or ESP.
+  ENGAGE_REPLIES = [ENGAGE_ADVANCE_REPLY, ENGAGE_NOTHING_REPLY, ENGAGE_DEAD_REPLY, ENGAGE_GONE_REPLY].freeze
 
   # The ENGAGE replies that mean the advance is under way, as the bput
   # result (the matched text) reads.
@@ -353,19 +367,34 @@ module CTTargets
     [:none, nil]
   end
 
-  # Sends ENGAGE and waits for one of {ENGAGE_REPLIES}. Pausing while the
-  # advance runs is the caller's part (see {.advancing?}).
+  # Advances on a live creature by id (ENGAGE #<id>) through {.at_live},
+  # waiting for one of {ENGAGE_REPLIES}: a creature that is gone or dead is
+  # passed over for the next one, and with no creature to pick nothing is
+  # sent. Pausing while the advance runs is the caller's part (see
+  # {.advancing?}).
   #
-  # @return [String] what DRC.bput matched, '' when no reply came in time
-  # @note Sends a game command.
-  def self.engage
-    DRC.bput('engage', *ENGAGE_REPLIES)
+  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
+  # @param prefer [Integer, nil] the id to advance on first while it can be
+  #   picked (see {.pickable}), e.g. the creature that answered out of
+  #   reach; nil advances on the first creature {.pickable} gives
+  # @return [String, nil] what DRC.bput matched for the last ENGAGE #<id>
+  #   sent, '' when no reply came in time; nil when no creature could be
+  #   picked, so nothing was sent
+  # @note Sends game commands (ENGAGE #<id>).
+  # @example
+  #   CTTargets.engage(@ignored_npcs)                        # sends "engage #46509316"
+  #   CTTargets.engage(@ignored_npcs, prefer: @aim_target_id) # that creature first
+  def self.engage(ignored_npcs, prefer: nil)
+    _target, reply = at_live(ignored_npcs, 'engage', prefer: prefer) do |creature|
+      DRC.bput(command_at('engage', creature.id), *ENGAGE_REPLIES)
+    end
+    reply
   end
 
   # Whether an {.engage} reply means the advance is under way.
   #
-  # @param reply [String] what {.engage} returned
-  # @return [Boolean]
+  # @param reply [String, nil] what {.engage} returned
+  # @return [Boolean] false for nil (nothing sent) and '' (no reply)
   def self.advancing?(reply)
     ADVANCING_REPLIES.any? { |pattern| pattern.match?(reply) }
   end
@@ -6544,7 +6573,7 @@ class TrainerProcess
     else
       case reply
       when 'You must be closer'
-        game_state.engage
+        game_state.engage(prefer: target.id)
       when 'Your analysis reveals a massive opening'
         waitrt?
         return
@@ -7080,7 +7109,7 @@ class AttackProcess
     end
 
     if reget(5, '^You aren\'t close enough to attack', '^It would help if you were closer')
-      game_state.engage
+      game_state.engage(prefer: target&.id)
     else
       game_state.action_taken
     end
@@ -7549,7 +7578,7 @@ class AttackProcess
     when 'close enough', 'must be closer'
       return false unless game_state.can_engage?
 
-      game_state.engage
+      game_state.engage(prefer: target.id)
     when 'What are you', 'There is nothing'
       return false unless action.include?('whip')
 
@@ -9147,33 +9176,43 @@ class GameState
     sheath_offhand_weapon(skill)
   end
 
-  # Closes to melee on the current target when engaging is allowed: War
-  # Stomp, pounce or a shield rush first when one is elected and goes off,
-  # else ENGAGE, pausing 2 seconds while the advance runs.
+  # Closes to melee when engaging is allowed: War Stomp, pounce or a shield
+  # rush first when one is elected and goes off, else ENGAGE #<id> at a live
+  # creature, pausing 2 seconds while the advance runs. The creature is
+  # picked right before the ENGAGE, after any stomp, pounce or rush (see
+  # {#advance}).
   #
+  # @param prefer [Integer, nil] the id to advance on first while it can be
+  #   picked, e.g. the creature that answered out of reach; nil advances on
+  #   the first live creature that is not ignored, hidden or nameless
   # @return [Object, nil] nil when engaging is not allowed or an engage
   #   ability went off; else what the pause after an advancing reply
-  #   returned, or nil when the reply was not an advance
-  # @note Sends game commands (STOMP, POUNCE, MANEUVER or ENGAGE).
-  def engage
+  #   returned, or nil when the reply was not an advance or no creature
+  #   could be picked
+  # @note Sends game commands (STOMP, POUNCE, MANEUVER or ENGAGE #<id>).
+  def engage(prefer: nil)
     return unless can_engage?
     return if stomp
     return if pounce
     return if rush
 
-    advance
+    advance(prefer)
   end
 
-  # ENGAGE without trying War Stomp, pounce or a shield rush first, pausing 2
-  # seconds while the advance runs.
+  # ENGAGE #<id> at a live creature without trying War Stomp, pounce or a
+  # shield rush first, pausing 2 seconds while the advance runs (see
+  # {#advance}).
   #
-  # @return [Object, nil] nil when engaging is not allowed or the reply was
-  #   not an advance; else what the pause returned
-  # @note Sends a game command (ENGAGE).
-  def engage_slow
+  # @param prefer [Integer, nil] the id to advance on first while it can be
+  #   picked; nil advances on the first live creature that is not ignored,
+  #   hidden or nameless
+  # @return [Object, nil] nil when engaging is not allowed, the reply was not
+  #   an advance or no creature could be picked; else what the pause returned
+  # @note Sends a game command (ENGAGE #<id>).
+  def engage_slow(prefer: nil)
     return unless can_engage?
 
-    advance
+    advance(prefer)
   end
 
   def rush
@@ -10507,16 +10546,20 @@ class GameState
 
   private
 
-  # Sends ENGAGE through {CTTargets.engage} and pauses 2 seconds when the
-  # reply says the advance is under way, so the next command does not cut it
-  # short.
+  # Sends ENGAGE #<id> through {CTTargets.engage} and pauses 2 seconds when
+  # the reply says the advance is under way, so the next command does not cut
+  # it short. A creature that answers gone or dead is passed over for the
+  # next one; with none to pick nothing is sent.
   #
+  # @param prefer [Integer, nil] the id to advance on first while it can be
+  #   picked; nil advances on the first creature CTTargets.pickable gives
   # @return [Object, nil] what the pause returned, or nil when the reply was
-  #   not an advance (nothing to advance on, a dead target, no reply)
-  # @note Sends a game command (ENGAGE).
+  #   not an advance (nothing to advance on, a dead target, no reply) or no
+  #   creature could be picked
+  # @note Sends game commands (ENGAGE #<id>).
   # @api private
-  def advance
-    pause 2 if CTTargets.advancing?(CTTargets.engage)
+  def advance(prefer = nil)
+    pause 2 if CTTargets.advancing?(CTTargets.engage(@ignored_npcs, prefer: prefer))
   end
 
   # The skills from an offhand picker's list it may still train this hunt:
