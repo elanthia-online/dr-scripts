@@ -1095,7 +1095,8 @@ RSpec.describe Remedy do
           end
         end
 
-        # 2026-12-17 player log (remedies2.txt): workorders combined two
+        # 2026-12-17 player logs (remedies2.txt, a bowl; remedies3.txt, a
+        # mortar, whose wording this uses): workorders combined two
         # stacks of 25 into one of 50, the bowl took 25 ("The bowl can only
         # hold 25 pieces of material.  So you count off and place only that
         # many inside."), and the 25 left in hand were never put back: remedy
@@ -1104,7 +1105,7 @@ RSpec.describe Remedy do
         # free hand to pick that up."). The new id is made up (code-derived).
         context 'with a stack of 50, more than the vessel takes' do
           let(:stacks) { [%w[201 crushed\ blue\ flowers]] }
-          let(:can_only_hold) { code('The bowl can only hold 25 pieces of material.  So you count off and place only that many inside.', from: 'remedies2.txt:409') }
+          let(:can_only_hold) { code('The mortar can only hold 25 pieces of material.  So you count off and place only that many inside.', from: 'remedies3.txt (2026-12-17), the reply to put #74870789 in my mortar') }
 
           it 'puts back the rest left in hand by its new id, and crafts' do
             game.script('count #201', merged_count(50))
