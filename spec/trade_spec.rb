@@ -250,7 +250,9 @@ RSpec.describe Trade do
       trade.instance_variable_set(:@outside_exits, {})
       allow(Room).to receive(:current) { double('room', id: here[:id], tags: []) }
       allow(trade).to receive(:track_caravan)
-      allow(trade).to receive(:command_caravan?).and_return(true)
+      allow(trade).to receive(:caravan_trip_seconds).and_return(0)
+      # The caravan arrives once the order goes out.
+      allow(trade).to receive(:command_caravan?) { Flags['lead-arrived'] = true }
       allow(trade).to receive(:save_caravan_position)
       allow(trade).to receive(:be_inside_caravan)
       allow(trade).to receive(:pause)
@@ -258,7 +260,6 @@ RSpec.describe Trade do
       allow(trade).to receive(:lead_training)
       Flags.add('lead-arrived', 'stops and waits')
       Flags.add('lead-failed', 'caravan guide comes to you')
-      Flags['lead-arrived'] = true
     end
 
     after do
@@ -1475,7 +1476,9 @@ RSpec.describe Trade do
       allow(Room).to receive(:current).and_return(double('room', id: 1, tags: []))
       allow(trade).to receive(:track_caravan)
       allow(trade).to receive(:in_stable?).and_return(false)
-      allow(trade).to receive(:command_caravan?).and_return(true)
+      allow(trade).to receive(:caravan_trip_seconds).and_return(0)
+      # The guide gives up once the order goes out.
+      allow(trade).to receive(:command_caravan?) { Flags['lead-failed'] = true }
       allow(trade).to receive(:save_caravan_position)
       allow(trade).to receive(:leave_caravan_on_lead)
       allow(trade).to receive(:be_inside_caravan)
@@ -1483,7 +1486,6 @@ RSpec.describe Trade do
       allow(trade).to receive(:pause)
       allow(trade).to receive(:waitrt?)
       allow(trade).to receive(:move) { |dir| moves << dir }
-      Flags['lead-failed'] = true
     end
 
     after do
@@ -1501,6 +1503,163 @@ RSpec.describe Trade do
       XMLData.room_title = '[Northern Trade Road, Forest]'
       expect(trade.lead_caravan_to?('Arthe Dale')).to be(false)
       expect(moves).to be_empty
+    end
+  end
+
+  # Issue #8169: a lead that the caravan accepts but that neither arrives nor
+  # fails used to wait forever. It now gives up after a deadline set from the
+  # lead's estimated length, and every caller already treats false as "walk it
+  # instead".
+  describe '#lead_caravan_to? when the lead never ends' do
+    let(:clock) { { t: 0.0 } }
+    let(:here) { { id: 1 } }
+    let(:orders) { [] }
+    let(:moves) { [] }
+    let(:messages) { [] }
+    let(:events) { {} }
+
+    before do
+      trade.instance_variable_set(:@no_lead_towns, [])
+      trade.instance_variable_set(:@trading_towns, { 'Arthe Dale' => { 'trader_outpost' => { 'id' => '4' } } })
+      trade.instance_variable_set(:@outside_exits, {})
+      allow(Room).to receive(:current) { double('room', id: here[:id], tags: []) }
+      allow(trade).to receive(:track_caravan)
+      allow(trade).to receive(:in_stable?).and_return(false)
+      allow(trade).to receive(:caravan_trip_seconds).and_return(0)
+      allow(trade).to receive(:command_caravan?) { |order| orders << order }
+      allow(trade).to receive(:save_caravan_position)
+      allow(trade).to receive(:leave_caravan_on_lead)
+      allow(trade).to receive(:be_inside_caravan)
+      allow(trade).to receive(:training_cleanup)
+      allow(trade).to receive(:lead_training)
+      allow(trade).to receive(:waitrt?)
+      allow(trade).to receive(:move) { |dir| moves << dir }
+      allow(trade).to receive(:monotonic_now) { clock[:t] }
+      # Game lines due at a time on the clock arrive once it gets there.
+      allow(trade).to receive(:pause) do |secs|
+        clock[:t] += secs
+        events.each { |flag, at| Flags[flag] = true if clock[:t] >= at }
+      end
+      allow(DRC).to receive(:message) { |text| messages << text }
+      Flags.add('lead-arrived', 'stops and waits')
+      Flags.add('lead-failed', 'caravan guide comes to you')
+      XMLData.room_title = '[Ox-drawn Caravan, Interior]'
+    end
+
+    after do
+      Flags.delete('lead-arrived')
+      Flags.delete('lead-failed')
+      XMLData.room_title = nil
+    end
+
+    it 'gives up, steps out and parks the caravan, and returns false' do
+      expect(trade.lead_caravan_to?('Arthe Dale')).to be(false)
+      expect(moves).to eq(['go door'])
+      expect(orders).to eq(['lead to Arthe Dale', 'wait'])
+      expect(messages).to include(a_string_matching(/lead to Arthe Dale hasn't arrived after 30 minutes/))
+    end
+
+    it 'waits LEAD_UNKNOWN_WAIT when the map has no estimate for the lead' do
+      trade.lead_caravan_to?('Arthe Dale')
+      expect(clock[:t]).to be_between(Trade::LEAD_UNKNOWN_WAIT, Trade::LEAD_UNKNOWN_WAIT + 5)
+    end
+
+    it 'waits LEAD_WAIT_FACTOR times a long estimate' do
+      allow(trade).to receive(:caravan_trip_seconds).with(4).and_return(400)
+      trade.lead_caravan_to?('Arthe Dale')
+      expect(clock[:t]).to be_between(1200, 1205)
+    end
+
+    it 'waits at least LEAD_MIN_WAIT for a short lead' do
+      allow(trade).to receive(:caravan_trip_seconds).with(4).and_return(60)
+      trade.lead_caravan_to?('Arthe Dale')
+      expect(clock[:t]).to be_between(Trade::LEAD_MIN_WAIT, Trade::LEAD_MIN_WAIT + 5)
+    end
+
+    it 'carries on as arrived when the caravan is at the stop after all' do
+      trade.instance_variable_set(:@outside_exits, { 'Arthe Dale' => 'go outpost' })
+      trade.instance_variable_set(:@caravan_interior, true)
+      allow(trade).to receive(:be_outside_caravan) { here[:id] = 4 }
+      allow(trade).to receive(:perform_outside_move)
+      expect(trade.lead_caravan_to?('Arthe Dale')).to be(true)
+      expect(trade).to have_received(:perform_outside_move).with('go outpost')
+      expect(orders).to eq(['lead to Arthe Dale'])
+      expect(messages).to be_empty
+    end
+
+    it 'does not end the wait on an arrival seen before the order' do
+      # Another trader's caravan arrived at the outpost before you set off.
+      Flags['lead-arrived'] = true
+      events['lead-arrived'] = 90
+      expect(trade.lead_caravan_to?('Arthe Dale')).to be(true)
+      expect(clock[:t]).to be >= 90
+    end
+
+    it 'clears the flags after giving up, so a late arrival cannot end the next lead' do
+      trade.lead_caravan_to?('Arthe Dale')
+      expect(Flags['lead-arrived']).to be_falsey
+      expect(Flags['lead-failed']).to be_falsey
+    end
+
+    it 'still returns true on an arrival before the deadline (unchanged)' do
+      events['lead-arrived'] = 300
+      expect(trade.lead_caravan_to?('Arthe Dale')).to be(true)
+      expect(orders).to eq(['lead to Arthe Dale'])
+    end
+  end
+
+  describe '#caravan_trip_seconds' do
+    let(:rooms) { Hash.new { |all, id| all[id] = OpenStruct.new(id: id, timeto: {}) } }
+
+    before do
+      allow(Room).to receive(:[]) { |id| rooms[id.to_i] }
+      allow(Room).to receive(:current).and_return(double('room', id: 1, tags: []))
+      allow(trade).to receive(:compute_path).with(4).and_return([1, 2, 3, 4])
+    end
+
+    it 'estimates CARAVAN_SECONDS_PER_ROOM a room and puts the edges back' do
+      expect(trade.caravan_trip_seconds(4)).to eq(3 * Trade::CARAVAN_SECONDS_PER_ROOM)
+      expect(Trade.transport_forbidden?).to be(false)
+    end
+
+    it 'leaves the edges forbidden when take_caravan_to forbade them first' do
+      trade.forbid_certain_transport
+      trade.caravan_trip_seconds(4)
+      expect(Trade.transport_forbidden?).to be(true)
+    end
+  end
+
+  describe '#lead_wait_seconds' do
+    it 'is LEAD_UNKNOWN_WAIT for a lead the map cannot estimate' do
+      expect(trade.lead_wait_seconds(0)).to eq(Trade::LEAD_UNKNOWN_WAIT)
+    end
+
+    it 'is LEAD_MIN_WAIT for a short lead' do
+      expect(trade.lead_wait_seconds(20)).to eq(Trade::LEAD_MIN_WAIT)
+    end
+
+    it 'is LEAD_WAIT_FACTOR times a long lead' do
+      expect(trade.lead_wait_seconds(500)).to eq(500 * Trade::LEAD_WAIT_FACTOR)
+    end
+  end
+
+  describe '#wait_for_lead' do
+    before do
+      Flags.add('lead-arrived', 'stops and waits')
+      Flags.add('lead-failed', 'caravan guide comes to you')
+      allow(trade).to receive(:pause)
+      allow(trade).to receive(:lead_training)
+    end
+
+    after do
+      Flags.delete('lead-arrived')
+      Flags.delete('lead-failed')
+    end
+
+    it 'reports a failed lead when the guide gives up and an arrival shows at once' do
+      Flags['lead-arrived'] = true
+      Flags['lead-failed'] = true
+      expect(trade.wait_for_lead(60)).to eq(:failed)
     end
   end
 
