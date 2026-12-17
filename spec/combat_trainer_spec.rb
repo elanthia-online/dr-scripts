@@ -22773,6 +22773,10 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
     end
 
     describe 'Ambush Choke' do
+      before(:each) do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(444, 'troll', 'a mountain troll')])
+      end
+
       def choke_trainer(dirt_stacker: 'sack')
         trainer_from(dirt_stacker: dirt_stacker, training_abilities: { 'Ambush Choke' => 60 })
       end
@@ -22781,22 +22785,22 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         game_state(can_ambush_stun?: can_ambush_stun, cooldown_timers: {})
       end
 
-      it "pushes out dirt and chokes once hidden, keeping nothing to put back after 'Roundtime'" do
+      it "pushes out dirt and chokes the live creature by id once hidden, keeping nothing to put back after 'Roundtime'" do
         allow(DRC).to receive(:hide?).and_return(true)
-        sent = bput_replying_to('push my sack' => ['You push'], 'ambush choke' => ['Roundtime: 3 sec.'])
+        sent = bput_replying_to('push my sack' => ['You push'], 'ambush choke #444' => ['Roundtime: 3 sec.'])
 
         choke_trainer.execute(choke_state)
 
-        expect(sent).to eq(['push my sack', 'ambush choke'])
+        expect(sent).to eq(['push my sack', 'ambush choke #444'])
       end
 
       it 'puts the dirt back when the choke misses' do
         allow(DRC).to receive(:hide?).and_return(true)
-        sent = bput_replying_to('push my sack' => ['You push'], 'ambush choke' => ["You aren't close enough to attack."])
+        sent = bput_replying_to('push my sack' => ['You push'], 'ambush choke #444' => ["You aren't close enough to attack."])
 
         choke_trainer.execute(choke_state)
 
-        expect(sent).to eq(['push my sack', 'ambush choke', 'put my dirt in my sack'])
+        expect(sent).to eq(['push my sack', 'ambush choke #444', 'put my dirt in my sack'])
       end
 
       it 'puts the dirt back without choking when the hide fails' do
@@ -22845,6 +22849,100 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         choke_trainer(dirt_stacker: nil).execute(choke_state)
 
         expect(sent).to be_empty
+      end
+    end
+
+    describe 'Ambush Choke picks a live creature by id' do
+      def choke_trainer(**overrides)
+        trainer_from(dirt_stacker: 'sack', training_abilities: { 'Ambush Choke' => 60 }, **overrides)
+      end
+
+      def choke_state
+        game_state(can_ambush_stun?: true, cooldown_timers: {})
+      end
+
+      def troll(id, **status)
+        Lich::DragonRealms::CreatureInstance.new(id, 'troll', 'a mountain troll', **status)
+      end
+
+      it 'pushes out no dirt and does not hide when there is no live creature to choke' do
+        Lich::DragonRealms::Creature._set_room([troll(801, dead: true), troll(802, statuses: ['hidden'])])
+        allow(DRC).to receive(:hide?).and_return(true)
+        sent = bput_replying_to('push my sack' => ['You push'])
+
+        choke_trainer.execute(choke_state)
+
+        expect(sent).to be_empty
+        expect(DRC).not_to have_received(:hide?)
+      end
+
+      it 'pushes out no dirt when the only creature is one ignored_npcs leaves alone' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'warrior', 'alfar warrior')])
+        sent = bput_replying_to('push my sack' => ['You push'])
+
+        choke_trainer(ignored_npcs: ['alfar warrior']).execute(choke_state)
+
+        expect(sent).to be_empty
+      end
+
+      it 'says there is no creature to choke, only in debug mode' do
+        $debug_mode_ct = true
+        Lich::DragonRealms::Creature._set_room([])
+        bput_replying_to('push my sack' => ['You push'])
+        trainer = choke_trainer
+        allow(trainer).to receive(:echo)
+
+        trainer.execute(choke_state)
+
+        expect(trainer).to have_received(:echo).with('ambush_choke: no creature to choke by id')
+      ensure
+        $debug_mode_ct = false
+      end
+
+      it 'chokes the hostile creature, passing over a dead one and an ignored one' do
+        Lich::DragonRealms::Creature._set_room([troll(801, dead: true), Lich::DragonRealms::CreatureInstance.new(901, 'warrior', 'alfar warrior'), troll(802)])
+        allow(DRC).to receive(:hide?).and_return(true)
+        sent = bput_replying_to('push my sack' => ['You push'], 'ambush choke #802' => ['Roundtime: 3 sec.'])
+
+        choke_trainer(ignored_npcs: ['alfar warrior']).execute(choke_state)
+
+        expect(sent).to eq(['push my sack', 'ambush choke #802'])
+      end
+
+      it 'chokes the next live creature when the first dies while hiding' do
+        Lich::DragonRealms::Creature._set_room([troll(801), troll(802)])
+        allow(DRC).to receive(:hide?) do
+          Lich::DragonRealms::Creature._set_room([troll(801, dead: true), troll(802)])
+          true
+        end
+        sent = bput_replying_to('push my sack' => ['You push'], 'ambush choke #802' => ['Roundtime: 3 sec.'])
+
+        choke_trainer.execute(choke_state)
+
+        expect(sent).to eq(['push my sack', 'ambush choke #802'])
+      end
+
+      it 'puts the dirt back without choking when the last creature dies while hiding' do
+        Lich::DragonRealms::Creature._set_room([troll(801)])
+        allow(DRC).to receive(:hide?) do
+          Lich::DragonRealms::Creature._set_room([troll(801, dead: true)])
+          true
+        end
+        sent = bput_replying_to('push my sack' => ['You push'])
+
+        choke_trainer.execute(choke_state)
+
+        expect(sent).to eq(['push my sack', 'put my dirt in my sack'])
+      end
+
+      it 'puts the dirt back when the choke gets no reply it knows' do
+        Lich::DragonRealms::Creature._set_room([troll(801), troll(802)])
+        allow(DRC).to receive(:hide?).and_return(true)
+        sent = bput_replying_to('push my sack' => ['You push'])
+
+        choke_trainer.execute(choke_state)
+
+        expect(sent).to eq(['push my sack', 'ambush choke #801', 'put my dirt in my sack'])
       end
     end
 
@@ -23002,21 +23100,34 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
     end
 
     describe 'Smite' do
+      before(:each) do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(444, 'troll', 'a mountain troll')])
+      end
+
       def smite_state(**attrs)
         game_state(**{ brawling?: false, offhand?: false, aimed_skill?: false }.merge(attrs))
       end
 
-      it "sends 'smite' with a weapon in the right hand and a creature in the room" do
+      it "sends 'smite #444' with a weapon in the right hand and a live creature in the room" do
         $right_hand = 'heavy mace'
         sent = bput_replying
 
         trainer_from(training_abilities: { 'Smite' => 60 }).execute(smite_state)
 
-        expect(sent).to eq(['smite'])
+        expect(sent).to eq(['smite #444'])
+      end
+
+      it 'sends nothing with no live creature in the room, whatever the room noun list holds' do
+        Lich::DragonRealms::Creature._set_room([])
+        $right_hand = 'heavy mace'
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Smite' => 60 }).execute(smite_state(npcs: ['goblin']))
+
+        expect(sent).to be_empty
       end
 
       {
-        'in an empty room'               => { npcs: [] },
         'while training Brawling'        => { brawling?: true },
         'while training Offhand Weapon'  => { offhand?: true },
         'while training an aimed weapon' => { aimed_skill?: true }
@@ -23038,6 +23149,110 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         trainer_from(training_abilities: { 'Smite' => 60 }).execute(smite_state)
 
         expect(sent).to be_empty
+      end
+    end
+
+    describe 'Smite picks a live creature by id' do
+      before(:each) { $right_hand = 'heavy mace' }
+
+      def smite_trainer(**overrides)
+        trainer_from(training_abilities: { 'Smite' => 60 }, **overrides)
+      end
+
+      def smite_state
+        game_state(brawling?: false, offhand?: false, aimed_skill?: false)
+      end
+
+      def troll(id, **status)
+        Lich::DragonRealms::CreatureInstance.new(id, 'troll', 'a mountain troll', **status)
+      end
+
+      it 'smites the hostile creature, passing over a dead, a hidden and an ignored one' do
+        Lich::DragonRealms::Creature._set_room([troll(801, dead: true), troll(802, statuses: ['hidden']),
+                                                Lich::DragonRealms::CreatureInstance.new(901, 'warrior', 'alfar warrior'), troll(803)])
+        sent = bput_replying
+
+        smite_trainer(ignored_npcs: ['alfar warrior']).execute(smite_state)
+
+        expect(sent).to eq(['smite #803'])
+      end
+
+      it 'sends nothing when the only creature is one ignored_npcs leaves alone' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'warrior', 'alfar warrior')])
+        sent = bput_replying
+
+        smite_trainer(ignored_npcs: ['alfar warrior']).execute(smite_state)
+
+        expect(sent).to be_empty
+      end
+
+      it 'smites a live creature that the room noun list does not hold yet' do
+        Lich::DragonRealms::Creature._set_room([troll(801)])
+        sent = bput_replying
+
+        smite_trainer.execute(game_state(brawling?: false, offhand?: false, aimed_skill?: false, npcs: []))
+
+        expect(sent).to eq(['smite #801'])
+      end
+
+      it 'says there is no creature to smite, only in debug mode' do
+        $debug_mode_ct = true
+        Lich::DragonRealms::Creature._set_room([])
+        bput_replying
+        trainer = smite_trainer
+        allow(trainer).to receive(:echo)
+
+        trainer.execute(smite_state)
+
+        expect(trainer).to have_received(:echo).with('smite: no creature to smite by id')
+      ensure
+        $debug_mode_ct = false
+      end
+
+      it "drops an id that answers 'What are you trying to attack?' and smites the next creature" do
+        Lich::DragonRealms::Creature._set_room([troll(801), troll(802)])
+        sent = bput_replying_to('smite #801' => ['What are you trying to attack?'],
+                                'smite #802' => ['Drawing strength from your conviction, you smite the troll.'])
+
+        smite_trainer.execute(smite_state)
+
+        expect(sent).to eq(['smite #801', 'smite #802'])
+      end
+
+      it 'does not smite the same id again when it was the only creature' do
+        Lich::DragonRealms::Creature._set_room([troll(801)])
+        sent = bput_replying('What are you trying to attack?')
+
+        smite_trainer.execute(smite_state)
+
+        expect(sent).to eq(['smite #801'])
+      end
+
+      it 'stops after three creatures in a row answer that way' do
+        Lich::DragonRealms::Creature._set_room([troll(801), troll(802), troll(803), troll(804)])
+        sent = bput_replying('What are you trying to attack?')
+
+        smite_trainer.execute(smite_state)
+
+        expect(sent).to eq(['smite #801', 'smite #802', 'smite #803'])
+      end
+
+      it 'smites no other creature when another player says the line, by speech or ESP' do
+        Lich::DragonRealms::Creature._set_room([troll(801), troll(802)])
+        sent = bput_replying('Evro says, "What are you trying to attack?"', '[General][Evro] "What are you trying to attack?"')
+
+        smite_trainer.execute(smite_state)
+
+        expect(sent).to eq(['smite #801'])
+      end
+
+      it "smites no other creature when the first is out of reach" do
+        Lich::DragonRealms::Creature._set_room([troll(801), troll(802)])
+        sent = bput_replying("You aren't close enough to attack.")
+
+        smite_trainer.execute(smite_state)
+
+        expect(sent).to eq(['smite #801'])
       end
     end
 
@@ -23874,6 +24089,21 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
         expect(CTTargets.target_reply(verb, %(Evro says, "#{line}"))).to be_nil, "#{verb} said"
         expect(CTTargets.target_reply(verb, %([General][Evro] "#{line}"))).to be_nil, "#{verb} over ESP"
       end
+    end
+  end
+
+  describe '.target_reply for SMITE at an id the game does not know' do
+    it 'reads "What are you trying to attack?" as the id being gone' do
+      expect(CTTargets.target_reply('smite', 'What are you trying to attack?')).to eq(:gone)
+    end
+
+    it 'keeps "What are you trying to attack?" to SMITE' do
+      expect(CTTargets.target_reply('ambush', 'What are you trying to attack?')).to be_nil
+    end
+
+    it 'is nil when another player quotes "What are you trying to attack?", by speech or ESP' do
+      expect(CTTargets.target_reply('smite', 'Evro says, "What are you trying to attack?"')).to be_nil
+      expect(CTTargets.target_reply('smite', '[General][Evro] "What are you trying to attack?"')).to be_nil
     end
   end
 
