@@ -22,11 +22,6 @@ arg_definitions = [
 args = parse_args(arg_definitions)
 
 nowindow = args.nowindow || get_settings.status_monitor_no_window
-# Without GTK (e.g. a headless host), run headless instead of exiting.
-unless nowindow || HAVE_GTK
-  echo 'ruby-gtk bindings are not installed or failed to load; running without a window.'
-  nowindow = true
-end
 
 require 'sqlite3'
 require 'fileutils'
@@ -958,18 +953,412 @@ module StatusMonitor
       []
     end
   end
-end
 
-# @param entry [Gtk::Entry] health bar widget to update
-# @return [void]
-def update_health_bar(entry)
-  hp = health
-  if hp >= 75
-    entry.override_background_color(:normal, Gdk::RGBA.parse('green'))
-  else
-    entry.override_background_color(:normal, Gdk::RGBA.parse('red'))
+  # Health at or above this percent shows green, below it red, in either window.
+  HEALTHY_PERCENT = 75
+
+  # Picks how the status window is shown. Lich's native WebUI comes first:
+  # on a WebUI build, HAVE_GTK and Gtk can be the compatibility layer over
+  # WebUI, which loses the health bar's colour and layout. Lich builds
+  # without WebUI (5.26.0 and earlier) keep the GTK window. With neither, or
+  # with `nowindow`, the monitor runs without a window.
+  #
+  # @param nowindow [Boolean] the `nowindow` argument or setting
+  # @param gtk [Boolean] whether Lich loaded the GTK bindings (HAVE_GTK)
+  # @return [Symbol] :webui, :gtk or :headless
+  def self.window_kind(nowindow:, gtk:)
+    return :headless if nowindow
+    return :webui if WebUIWindow.available?
+    return :gtk if gtk
+
+    :headless
   end
-  entry.text = "#{hp}%"
+
+  # The GTK window's size and position, kept per character in CharSettings.
+  # The WebUI window opens there too until Lich has saved its own.
+  module WindowSettings
+    DEFAULT_WIDTH = 300
+    DEFAULT_HEIGHT = 100
+
+    # @param settings [#[]] the character's settings (CharSettings)
+    # @return [Array(Array, Object, Object)] saved position ([] when unset), width and height
+    def self.load(settings)
+      [settings['window_position'] || [], settings['window_width'] || DEFAULT_WIDTH, settings['window_height'] || DEFAULT_HEIGHT]
+    end
+
+    # Saves the values worth keeping: an on-screen position, and a width or
+    # height above 100. Anything else leaves that setting as it was.
+    #
+    # @param settings [#[]=] the character's settings (CharSettings)
+    # @param position [Array<Integer>, nil] window position
+    # @param width [Integer, nil] window width
+    # @param height [Integer, nil] window height
+    # @return [void]
+    def self.save(settings, position, width, height)
+      settings['window_position'] = position if (position.class == Array) && (position[0].to_i >= 0) && (position[1].to_i >= 0)
+      settings['window_width']    = width    if (width.class == Integer) && (width > 100)
+      settings['window_height']   = height   if (height.class == Integer) && (height > 100)
+    end
+  end
+
+  # Drives a status window from the script's thread: hands it health changes
+  # and alerted lines, and returns once the window is closed. Filtering,
+  # learning and alerting all happen here, never in a window callback.
+  class WindowLoop
+    # @param monitor [Monitor] the line pipeline
+    # @param window [WebUIWindow, GtkWindow] the window to update
+    # @param debug_log [#call, nil] called with (raw, cleaned, player_line) for
+    #   each alerted line in debug mode; nil when not debugging
+    def initialize(monitor, window, debug_log: nil)
+      @monitor = monitor
+      @window = window
+      @debug_log = debug_log
+    end
+
+    # @param source [#gets?] the script, read for game lines without blocking
+    # @return [void] once the window has been closed
+    def run(source)
+      prev_health = 0
+      loop do
+        line = source.gets?
+        if prev_health != health
+          prev_health = health
+          @window.health = prev_health
+        end
+        if @monitor.process(line)
+          @debug_log&.call(line, @monitor.last_clean_line, @monitor.last_player_line)
+        else
+          pause 0.1 unless @debug_log && line
+        end
+        if (spam = @monitor.consume_spam_line)
+          @window.append("new:'#{spam}'")
+        end
+        break if @window.closed?
+      end
+    end
+  end
+
+  # The status window on Lich's native WebUI: alerted lines on top, health at
+  # the bottom, kept above other windows.
+  #
+  # Window callbacks run on Lich's WebUI threads, where Script.current is nil:
+  # they only record that the window closed. Everything else, including every
+  # refresh, happens on the script's thread.
+  class WebUIWindow
+    PAGE_ID = 'status-monitor'
+    # The WebUI contract major version this page is written against.
+    CONTRACT_MAJOR = 2
+    # Lines kept on screen. The cap on characters keeps every update well
+    # inside the WebUI's 2 MiB message limit, even with long lines.
+    MAX_LINES = 1000
+    MAX_TOTAL_CHARS = 262_144
+    # The WebUI's limit on one log line.
+    MAX_LINE_CHARS = 4096
+    # The colours of the GTK health bar (Gdk::RGBA.parse('green') and ('red')).
+    GREEN = { r: 0, g: 128, b: 0, a: 1.0 }.freeze
+    RED = { r: 255, g: 0, b: 0, a: 1.0 }.freeze
+    # Bounds of a window size or position in the WebUI contract.
+    MAX_GEOMETRY = 65_536
+
+    # Whether this Lich can show a native WebUI window: it has the WebUI
+    # author API, at the contract major version this page was written for,
+    # with presentation on (not --no-gui).
+    #
+    # @return [Boolean]
+    def self.available?
+      return false unless defined?(Lich::API) && Lich::API.respond_to?(:webui_contract_version)
+      return false unless Lich::API.webui_contract_version.to_s.split('.').first == CONTRACT_MAJOR.to_s
+      return false unless defined?(Lich::WebUI) && Lich::WebUI.respond_to?(:presentation_enabled?)
+
+      Lich::WebUI.presentation_enabled? ? true : false
+    rescue StandardError
+      false
+    end
+
+    # @param hp [Integer] health percent
+    # @return [Hash] the health bar's background colour
+    def self.health_colour(hp)
+      hp >= HEALTHY_PERCENT ? GREEN : RED
+    end
+
+    # @param owner [Lich::Common::Script] the script, captured on its own thread
+    # @param title [String] window title
+    # @param settings [#[]] the character's settings (CharSettings), read for
+    #   the GTK window's saved size and position
+    def initialize(owner, title, settings)
+      @owner = owner
+      @title = title
+      @settings = settings
+      @mutex = Mutex.new
+      @lines = []
+      @chars = 0
+      @health = nil
+      @closed = false
+      @released = false
+      @refresh_failed = false
+      @page = nil
+    end
+
+    # Registers, renders and opens the window, in the order Lich requires.
+    #
+    # Lich keeps the window's size and position per character: with no
+    # configure handler here, it saves them when the window closes and opens
+    # the window there next time. Until it has saved any, the window opens
+    # at the size and position the GTK window saved, or the GTK default.
+    #
+    # @return [Boolean] false if no window could be opened (nothing is left registered)
+    def open
+      window = self
+      @page = Lich::API.webui_page(owner: @owner, id: PAGE_ID, title: @title, props: page_props,
+                                   on: { close: proc { window.window_closed } }) do |ui|
+        window.render(ui)
+      end
+      Lich::API.webui_refresh(@page)
+      Lich::API.webui_start
+      return true if Lich::API.webui_open(page: @page)
+
+      release_page
+      false
+    rescue StandardError => e
+      # The class only: an opener error could carry the window's launch URL,
+      # which is a credential.
+      echo "status-monitor: the WebUI window failed to open (#{e.class})."
+      release_page
+      false
+    end
+
+    # @return [Boolean] whether the user has closed the window
+    def closed?
+      @mutex.synchronize { @closed }
+    end
+
+    # Close callback, on a WebUI thread: only records the close for the
+    # script's thread to act on.
+    #
+    # @return [void]
+    def window_closed
+      @mutex.synchronize { @closed = true }
+    end
+
+    # @param hp [Integer] health percent
+    # @return [void]
+    def health=(hp)
+      @mutex.synchronize { @health = hp }
+      refresh
+    end
+
+    # Adds a line, dropping the oldest past MAX_LINES or MAX_TOTAL_CHARS.
+    #
+    # @param text [String] the line to show
+    # @return [void]
+    def append(text)
+      line = displayable(text)
+      @mutex.synchronize do
+        @lines << line
+        @chars += line.length
+        @chars -= @lines.shift.length while @lines.size > MAX_LINES || @chars > MAX_TOTAL_CHARS
+      end
+      refresh
+    end
+
+    # Closes the window (Lich saves its size and position as it does). Safe
+    # to call more than once.
+    #
+    # @return [void]
+    def close
+      first = @mutex.synchronize do
+        next false if @released
+
+        @released = true
+      end
+      release_page if first
+    end
+
+    # Builds the page. Runs on whichever thread renders, so it only reads a
+    # snapshot of the state. Nested blocks run with the builder as self, so
+    # they use locals only.
+    #
+    # @param ui [Lich::WebUI::TreeBuilder]
+    # @return [void]
+    def render(ui)
+      lines, hp = @mutex.synchronize { [@lines.dup, @health] }
+      health_props = hp.nil? ? { content: '' } : { content: "#{hp}%", background: self.class.health_colour(hp) }
+      max_lines = MAX_LINES
+      ui.presentation(always_on_top: true)
+      ui.stack(key: 'window', gap: 0) do
+        ui.scroll(key: 'messages-scroll', fill: true) do
+          ui.log(key: 'messages', lines: lines, max_lines: max_lines, follow: true, wrap: :none)
+        end
+        ui.text(key: 'health', align: :center, emphasis: :strong, padding_y: 4, **health_props)
+      end
+    end
+
+    private
+
+    # @return [Hash] page properties: no in-window title, filling the window,
+    #   at the GTK window's saved size and position (Lich uses these only
+    #   until it has saved the window's own)
+    def page_props
+      position, width, height = WindowSettings.load(@settings)
+      props = { bare: true, density: :compact, viewport: true,
+                size: [dimension(width, WindowSettings::DEFAULT_WIDTH), dimension(height, WindowSettings::DEFAULT_HEIGHT)] }
+      props[:position] = position if position.is_a?(Array) && position.size == 2 &&
+                                     position.all? { |v| v.is_a?(Integer) && v.abs <= MAX_GEOMETRY }
+      props
+    end
+
+    # @return [Integer] the saved dimension, or the default when it is not one the WebUI accepts
+    def dimension(value, default)
+      value.is_a?(Integer) && value.between?(1, MAX_GEOMETRY) ? value : default
+    end
+
+    # Game lines arrive as binary strings, which the WebUI refuses unless they
+    # are ASCII. Shows them as UTF-8 (invalid bytes replaced), control
+    # characters as spaces, cut to the WebUI's line limit.
+    #
+    # @param text [String]
+    # @return [String]
+    def displayable(text)
+      String.new(text.to_s, encoding: Encoding::UTF_8).scrub.gsub(/[[:cntrl:]]/, ' ')[0, MAX_LINE_CHARS]
+    end
+
+    # Renders the current state on the calling (script) thread. A failed
+    # update is reported once and never stops monitoring.
+    #
+    # @return [void]
+    def refresh
+      return if @page.nil? || closed?
+
+      Lich::API.webui_refresh(@page)
+    rescue StandardError => e
+      return if @refresh_failed
+
+      @refresh_failed = true
+      echo "status-monitor: the window could not be updated (#{e.class}: #{e.message}); monitoring continues."
+    end
+
+    # @return [void]
+    def release_page
+      Lich::WebUI.close(@page) if @page
+    rescue StandardError
+      nil
+    end
+  end
+
+  # The status window on GTK, for Lich builds without WebUI. Delete with the
+  # :gtk branch of StatusMonitor.window_kind once WebUI is the oldest
+  # supported Lich.
+  class GtkWindow
+    # @param title [String] window title
+    # @param settings [#[], #[]=] the character's settings (CharSettings)
+    def initialize(title, settings)
+      @title = title
+      @settings = settings
+      @window = nil
+      @window_done = false
+      @released = false
+      @save_window_position = nil
+      @save_window_width    = nil
+      @save_window_height   = nil
+      @healthbar_et = nil
+      @messages_tv = nil
+    end
+
+    # Queues the window to be built and shown on the GTK thread.
+    #
+    # @return [Boolean] always true
+    def open
+      load_window_position, load_window_width, load_window_height = WindowSettings.load(@settings)
+      window_title = @title
+      Gtk.queue do
+        @messages_tv = Gtk::TextView.new
+        @messages_tv.editable = false
+        @messages_tv.cursor_visible = false
+
+        messages_sw = Gtk::ScrolledWindow.new
+        messages_sw.add(@messages_tv)
+        messages_sw.set_policy(:automatic, :automatic)
+
+        @healthbar_et = Gtk::Entry.new
+        @healthbar_et.editable = false
+        @healthbar_et.xalign = 0.5
+        health_font = Pango::FontDescription.new
+        health_font.weight = :bold
+        @healthbar_et.override_font(health_font)
+
+        vbox = Gtk::Box.new(:vertical, 0)
+        vbox.pack_start(messages_sw)
+        vbox.pack_start(@healthbar_et, :expand => false)
+
+        @window              = Gtk::Window.new
+        @window.title        = window_title
+        @window.keep_above = true
+        @window.border_width = 1
+        @window.resize(load_window_width, load_window_height)
+        unless load_window_position.empty?
+          @window.move(load_window_position[0], load_window_position[1])
+        end
+        @window.add(vbox)
+
+        @window.signal_connect('delete_event') do
+          @save_window_position = @window.position
+          @save_window_width    = @window.allocation.width
+          @save_window_height   = @window.allocation.height
+          @window_done = true
+        end
+        @window.show_all
+      end
+      true
+    end
+
+    # @return [Boolean] whether the user has closed the window
+    def closed?
+      @window_done
+    end
+
+    # @param hp [Integer] health percent
+    # @return [void]
+    def health=(hp)
+      Gtk.queue { update_health_bar(@healthbar_et, hp) }
+    end
+
+    # @param text [String] the line to show
+    # @return [void]
+    def append(text)
+      Gtk.queue do
+        text_buffer = @messages_tv.buffer
+        text_buffer.insert(text_buffer.end_iter, text)
+        text_buffer.insert(text_buffer.end_iter, "\r\n")
+        @messages_tv.scroll_to_iter(text_buffer.end_iter, 0.0, true, 0, 0)
+      end
+    end
+
+    # Saves the size and position the window had when the user closed it,
+    # and destroys it. Safe to call more than once.
+    #
+    # @return [void]
+    def close
+      return if @released
+
+      @released = true
+      WindowSettings.save(@settings, @save_window_position, @save_window_width, @save_window_height)
+      Gtk.queue { @window&.destroy }
+    end
+
+    private
+
+    # @param entry [Gtk::Entry] health bar widget to update
+    # @param hp [Integer] health percent
+    # @return [void]
+    def update_health_bar(entry, hp)
+      if hp >= HEALTHY_PERCENT
+        entry.override_background_color(:normal, Gdk::RGBA.parse('green'))
+      else
+        entry.override_background_color(:normal, Gdk::RGBA.parse('red'))
+      end
+      entry.text = "#{hp}%"
+    end
+  end
 end
 
 # @param raw [String, nil] original raw line as received from the game stream
@@ -992,6 +1381,19 @@ before_dying do
   monitor.shutdown
 end
 
+window_title = "#{checkname} Status"
+window = case StatusMonitor.window_kind(nowindow: nowindow, gtk: defined?(HAVE_GTK) && HAVE_GTK)
+         when :webui then StatusMonitor::WebUIWindow.new(Script.current, window_title, CharSettings)
+         when :gtk then StatusMonitor::GtkWindow.new(window_title, CharSettings)
+         end
+if window.nil? && !nowindow
+  echo 'status-monitor: no WebUI window or ruby-gtk bindings available; running without a window.'
+elsif window && !window.open
+  echo 'status-monitor: could not open a window; running without a window.'
+  window = nil
+end
+nowindow = true if window.nil?
+
 if nowindow
   loop do
     line = script.gets
@@ -1002,85 +1404,12 @@ if nowindow
   end
 end
 
-window = nil
-window_done = false
-load_window_position = CharSettings['window_position'] || []
-load_window_width    = CharSettings['window_width'] || 300
-load_window_height   = CharSettings['window_height'] || 100
-window_title = "#{checkname} Status"
-save_window_position = nil
-save_window_width    = nil
-save_window_height   = nil
-healthbar_et = nil
-messages_tv = nil
-
 before_dying do
-  CharSettings['window_position'] = save_window_position if (save_window_position.class == Array) && (save_window_position[0].to_i >= 0) && (save_window_position[1].to_i >= 0)
-  CharSettings['window_width']    = save_window_width    if (save_window_width.class == Integer) && (save_window_width > 100)
-  CharSettings['window_height']   = save_window_height   if (save_window_height.class == Integer) && (save_window_height > 100)
-  Gtk.queue { window.destroy }
+  window.close
 end
 
 begin
-  Gtk.queue do
-    messages_tv = Gtk::TextView.new
-    messages_tv.editable = false
-    messages_tv.cursor_visible = false
-
-    messages_sw = Gtk::ScrolledWindow.new
-    messages_sw.add(messages_tv)
-    messages_sw.set_policy(:automatic, :automatic)
-
-    healthbar_et = Gtk::Entry.new
-    healthbar_et.editable = false
-    healthbar_et.xalign = 0.5
-    health_font = Pango::FontDescription.new
-    health_font.weight = :bold
-    healthbar_et.override_font(health_font)
-
-    vbox = Gtk::Box.new(:vertical, 0)
-    vbox.pack_start(messages_sw)
-    vbox.pack_start(healthbar_et, :expand => false)
-
-    window              = Gtk::Window.new
-    window.title        = window_title
-    window.keep_above = true
-    window.border_width = 1
-    window.resize(load_window_width, load_window_height)
-    unless load_window_position.empty?
-      window.move(load_window_position[0], load_window_position[1])
-    end
-    window.add(vbox)
-
-    window.signal_connect('delete_event') do
-      save_window_position = window.position
-      save_window_width    = window.allocation.width
-      save_window_height   = window.allocation.height
-      window_done = true
-    end
-    window.show_all
-  end
-  prev_health = 0
-
-  loop do
-    line = script.gets?
-    if prev_health != health
-      prev_health = health
-      Gtk.queue { update_health_bar(healthbar_et) }
-    end
-    if monitor.process(line)
-      write_debug_log(line, monitor.last_clean_line, monitor.last_player_line) if args.debug
-    else
-      pause 0.1 unless args.debug && line
-    end
-    if (spam = monitor.consume_spam_line)
-      Gtk.queue do
-        text_buffer = messages_tv.buffer
-        text_buffer.insert(text_buffer.end_iter, "new:'#{spam}'")
-        text_buffer.insert(text_buffer.end_iter, "\r\n")
-        messages_tv.scroll_to_iter(text_buffer.end_iter, 0.0, true, 0, 0)
-      end
-    end
-    break if window_done
-  end
+  StatusMonitor::WindowLoop.new(monitor, window, debug_log: args.debug ? method(:write_debug_log) : nil).run(script)
+ensure
+  window.close
 end

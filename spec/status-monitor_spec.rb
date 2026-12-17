@@ -1620,3 +1620,502 @@ RSpec.describe StatusMonitor::Monitor do
     expect(monitor.spam_line).to be_nil
   end
 end
+
+# ---------------------------------------------------------------------------
+# Window -- which window is shown, the native WebUI window, the GTK window and
+# the loop that drives either from the script's thread. dr-scripts CI has no
+# lich-5 WebUI code, so Lich::API / Lich::WebUI are per-example stub_consts,
+# and the render goes to a builder fake that, like Lich's TreeBuilder, runs
+# nested blocks with the builder as self.
+# ---------------------------------------------------------------------------
+
+# Fakes of the lich-5 WebUI pieces the status window uses, kept in one module
+# so no top-level method or class leaks into other specs.
+module StatusMonitorWebUIFakes
+  # Records the page a render describes, as a tree of [type, props, children].
+  class Builder
+    attr_reader :tree, :facilities
+
+    def initialize
+      @tree = []
+      @stack = [@tree]
+      @facilities = {}
+    end
+
+    def presentation(value)
+      @facilities[:presentation] = value
+    end
+
+    %i[stack scroll log text].each do |type|
+      define_method(type) do |**props, &block|
+        node = [type, props, []]
+        @stack.last << node
+        if block
+          @stack << node[2]
+          instance_exec(&block)
+          @stack.pop
+        end
+        node
+      end
+    end
+
+    # @return [Array] the first node of the given type, depth first
+    def find(type, nodes = @tree)
+      nodes.each do |node|
+        return node if node[0] == type
+
+        found = find(type, node[2])
+        return found if found
+      end
+      nil
+    end
+  end
+
+  # A fake author API recording every call, in order.
+  def self.api(calls, open_result: true, contract: '2.54.0')
+    Module.new do
+      define_singleton_method(:webui_contract_version) { contract }
+      define_singleton_method(:webui_page) do |**options, &block|
+        page = Struct.new(:options, :block, :window_geometry).new(options, block, nil)
+        calls << [:webui_page, page]
+        page
+      end
+      define_singleton_method(:webui_refresh) do |page|
+        builder = StatusMonitorWebUIFakes::Builder.new
+        page.block.call(builder)
+        calls << [:webui_refresh, builder]
+        1
+      end
+      define_singleton_method(:webui_start) { calls << [:webui_start] }
+      define_singleton_method(:webui_open) do |page:|
+        calls << [:webui_open, page]
+        open_result
+      end
+    end
+  end
+
+  # A fake Lich::WebUI: the presentation switch and close.
+  def self.webui(calls, enabled: true)
+    Module.new do
+      define_singleton_method(:presentation_enabled?) { enabled }
+      define_singleton_method(:close) { |page| calls << [:close, page] }
+    end
+  end
+end
+
+RSpec.describe 'StatusMonitor.window_kind' do
+  let(:calls) { [] }
+
+  it 'runs without a window on nowindow, even when a window is available' do
+    stub_const('Lich::API', StatusMonitorWebUIFakes.api(calls))
+    stub_const('Lich::WebUI', StatusMonitorWebUIFakes.webui(calls))
+    expect(StatusMonitor.window_kind(nowindow: true, gtk: true)).to eq(:headless)
+  end
+
+  it 'prefers the native WebUI window when GTK is also loaded (on WebUI builds Gtk is the compatibility layer)' do
+    stub_const('Lich::API', StatusMonitorWebUIFakes.api(calls))
+    stub_const('Lich::WebUI', StatusMonitorWebUIFakes.webui(calls))
+    expect(StatusMonitor.window_kind(nowindow: false, gtk: true)).to eq(:webui)
+  end
+
+  it 'keeps GTK on Lich 5.26.0, whose Lich::API has no WebUI methods' do
+    stub_const('Lich::API', Module.new)
+    stub_const('Lich::WebUI', StatusMonitorWebUIFakes.webui(calls))
+    expect(StatusMonitor.window_kind(nowindow: false, gtk: true)).to eq(:gtk)
+  end
+
+  it 'keeps GTK when Lich has no Lich::API at all' do
+    hide_const('Lich::API')
+    expect(StatusMonitor.window_kind(nowindow: false, gtk: true)).to eq(:gtk)
+  end
+
+  it 'keeps GTK on a WebUI contract of another major version' do
+    stub_const('Lich::API', StatusMonitorWebUIFakes.api(calls, contract: '3.0.0'))
+    stub_const('Lich::WebUI', StatusMonitorWebUIFakes.webui(calls))
+    expect(StatusMonitor.window_kind(nowindow: false, gtk: true)).to eq(:gtk)
+  end
+
+  it 'does not use WebUI with presentation off (--no-gui), and runs without a window when GTK is not loaded either' do
+    stub_const('Lich::API', StatusMonitorWebUIFakes.api(calls))
+    stub_const('Lich::WebUI', StatusMonitorWebUIFakes.webui(calls, enabled: false))
+    expect(StatusMonitor.window_kind(nowindow: false, gtk: false)).to eq(:headless)
+  end
+
+  it 'runs without a window when there is neither WebUI nor GTK (HAVE_GTK false or undefined)' do
+    hide_const('Lich::API')
+    expect(StatusMonitor.window_kind(nowindow: false, gtk: nil)).to eq(:headless)
+  end
+
+  it 'treats a WebUI check that raises as no WebUI' do
+    stub_const('Lich::API', StatusMonitorWebUIFakes.api(calls))
+    stub_const('Lich::WebUI', Module.new { def self.presentation_enabled? = raise('not configured') })
+    expect(StatusMonitor.window_kind(nowindow: false, gtk: true)).to eq(:gtk)
+  end
+end
+
+RSpec.describe StatusMonitor::WindowSettings do
+  it 'loads the GTK defaults when nothing is saved' do
+    expect(described_class.load({})).to eq([[], 300, 100])
+  end
+
+  it 'saves an on-screen position and sizes above 100, as the GTK window did' do
+    saved = {}
+    described_class.save(saved, [20, 30], 480, 340)
+    expect(saved).to eq('window_position' => [20, 30], 'window_width' => 480, 'window_height' => 340)
+  end
+
+  it 'keeps the old values for a negative position, sizes of 100 or less, and missing values' do
+    saved = { 'window_width' => 480 }
+    described_class.save(saved, [-5, 10], 100, 99)
+    described_class.save(saved, nil, nil, nil)
+    expect(saved).to eq('window_width' => 480)
+  end
+end
+
+RSpec.describe StatusMonitor::WebUIWindow do
+  let(:calls) { [] }
+  let(:settings) { {} }
+  let(:owner) { Object.new }
+  let(:window) { described_class.new(owner, 'Testchar Status', settings) }
+
+  before do
+    stub_const('Lich::API', StatusMonitorWebUIFakes.api(calls))
+    stub_const('Lich::WebUI', StatusMonitorWebUIFakes.webui(calls))
+  end
+
+  def page
+    calls.find { |name, _| name == :webui_page }&.last
+  end
+
+  def last_render
+    calls.reverse.find { |name, _| name == :webui_refresh }&.last
+  end
+
+  def render_now
+    builder = StatusMonitorWebUIFakes::Builder.new
+    window.render(builder)
+    builder
+  end
+
+  describe '#open' do
+    it 'registers, renders, starts and opens, in that order, owned by the script' do
+      expect(window.open).to be(true)
+      expect(calls.map(&:first)).to eq(%i[webui_page webui_refresh webui_start webui_open])
+      expect(page.options).to include(owner: owner, id: 'status-monitor', title: 'Testchar Status')
+      expect(calls.last.last).to be(page)
+    end
+
+    it 'opens a bare window that fills its viewport, at the GTK default size' do
+      window.open
+      expect(page.options[:props]).to eq(bare: true, density: :compact, viewport: true, size: [300, 100])
+    end
+
+    it 'opens at the size and position saved in the character settings' do
+      settings.merge!('window_width' => 480, 'window_height' => 340, 'window_position' => [20, 30])
+      window.open
+      expect(page.options[:props]).to include(size: [480, 340], position: [20, 30])
+    end
+
+    it 'falls back to the default size for saved values the WebUI would refuse' do
+      settings.merge!('window_width' => 70_000, 'window_height' => '340', 'window_position' => [1])
+      window.open
+      expect(page.options[:props][:size]).to eq([300, 100])
+      expect(page.options[:props]).not_to have_key(:position)
+    end
+
+    it 'binds only close, leaving the window geometry to Lich (no configure handler)' do
+      window.open
+      expect(page.options[:on].keys).to eq([:close])
+    end
+
+    it 'returns false and closes the page when no window opens' do
+      stub_const('Lich::API', StatusMonitorWebUIFakes.api(calls, open_result: false))
+      expect(window.open).to be(false)
+      expect(calls.last).to eq([:close, page])
+    end
+
+    it 'returns false, reports the error and closes the page when opening raises' do
+      allow(Lich::API).to receive(:webui_start).and_raise(RuntimeError, 'listener down')
+      expect(window.open).to be(false)
+      expect(calls.last).to eq([:close, page])
+      expect(displayed_messages.last).to include('failed to open (RuntimeError)')
+      expect(displayed_messages.last).not_to include('listener down')
+    end
+  end
+
+  describe '#render' do
+    it 'stacks the lines above the health bar, keeps the window on top, and follows new lines' do
+      window.append("new:'a line'")
+      builder = render_now
+      expect(builder.facilities).to eq(presentation: { always_on_top: true })
+      root = builder.tree.first
+      expect(root[0..1]).to eq([:stack, { key: 'window', gap: 0 }])
+      expect(root[2].map(&:first)).to eq(%i[scroll text])
+      scroll = root[2].first
+      expect(scroll[1]).to eq(key: 'messages-scroll', fill: true)
+      expect(scroll[2].first).to eq([:log, { key: 'messages', lines: ["new:'a line'"], max_lines: 1000, follow: true, wrap: :none }, []])
+    end
+
+    it 'shows an empty, uncoloured health bar until health is known, as GTK did' do
+      expect(render_now.find(:text)[1]).to eq(key: 'health', align: :center, emphasis: :strong, padding_y: 4, content: '')
+    end
+
+    {
+      100 => :GREEN, 75 => :GREEN, 74 => :RED, 60 => :RED, 40 => :RED, 0 => :RED
+    }.each do |hp, colour|
+      it "colours #{hp}% health #{colour.downcase}, bold and centred" do
+        window.health = hp
+        bar = render_now.find(:text)[1]
+        expect(bar).to include(content: "#{hp}%", background: described_class.const_get(colour), align: :center, emphasis: :strong)
+      end
+    end
+
+    it 'uses the GTK colours (CSS green and red)' do
+      expect(described_class::GREEN).to eq(r: 0, g: 128, b: 0, a: 1.0)
+      expect(described_class::RED).to eq(r: 255, g: 0, b: 0, a: 1.0)
+    end
+
+    it 'shows an empty log with no lines yet' do
+      expect(render_now.find(:log)[1][:lines]).to eq([])
+    end
+  end
+
+  describe '#append' do
+    it 'keeps at most MAX_LINES lines, dropping the oldest' do
+      (described_class::MAX_LINES + 3).times { |i| window.append("line #{i}") }
+      lines = render_now.find(:log)[1][:lines]
+      expect(lines.size).to eq(described_class::MAX_LINES)
+      expect(lines.first).to eq('line 3')
+    end
+
+    it 'drops the oldest lines past MAX_TOTAL_CHARS, keeping updates inside the message limit' do
+      200.times { |i| window.append(i.to_s.ljust(described_class::MAX_LINE_CHARS, 'x')) }
+      lines = render_now.find(:log)[1][:lines]
+      expect(lines.sum(&:length)).to be <= described_class::MAX_TOTAL_CHARS
+      expect(lines.last).to start_with('199')
+    end
+
+    it 'cuts a line to the WebUI line limit' do
+      window.append('y' * (described_class::MAX_LINE_CHARS + 10))
+      expect(render_now.find(:log)[1][:lines].first.length).to eq(described_class::MAX_LINE_CHARS)
+    end
+
+    it 'shows a binary game line with non-ASCII bytes as valid UTF-8 (the WebUI refuses other byte strings)' do
+      # "new:'cafe-acute <invalid byte>'" as the game delivers it: binary bytes.
+      window.append("new:'caf".b + [0xC3, 0xA9, 0x20, 0xFF].pack('C*') + "'".b)
+      line = render_now.find(:log)[1][:lines].first
+      expect(line.encoding).to eq(Encoding::UTF_8)
+      expect(line).to be_valid_encoding
+      expect(line).to eq("new:'caf#{[0xE9].pack('U')} #{[0xFFFD].pack('U')}'")
+    end
+
+    it 'shows control characters as spaces' do
+      window.append("bell\a and\ttab")
+      expect(render_now.find(:log)[1][:lines].first).to eq('bell  and tab')
+    end
+
+    it 'refreshes an open window on each line and health change' do
+      window.open
+      refreshes = calls.count { |name, _| name == :webui_refresh }
+      window.append('a line')
+      window.health = 50
+      expect(calls.count { |name, _| name == :webui_refresh }).to eq(refreshes + 2)
+      expect(last_render.find(:text)[1][:content]).to eq('50%')
+    end
+
+    it 'reports a failed update once and keeps going' do
+      window.open
+      allow(Lich::API).to receive(:webui_refresh).and_raise(RuntimeError, 'render refused')
+      expect { 3.times { window.append('a line') } }.not_to raise_error
+      expect(displayed_messages.grep(/could not be updated/).size).to eq(1)
+    end
+  end
+
+  describe 'the close callback' do
+    it 'only records the close, from a WebUI thread: no echo, settings write or refresh' do
+      window.open
+      before = calls.size
+      Thread.new { page.options[:on][:close].call(Object.new) }.join
+      expect(window.closed?).to be(true)
+      expect(calls.size).to eq(before)
+      expect(settings).to be_empty
+      expect(displayed_messages).to be_empty
+    end
+
+    it 'stops refreshing once the window is closed' do
+      window.open
+      page.options[:on][:close].call(Object.new)
+      before = calls.size
+      window.append('late line')
+      window.health = 50
+      expect(calls.size).to eq(before)
+    end
+  end
+
+  describe '#close' do
+    it 'closes the page through Lich, which saves the geometry itself' do
+      window.open
+      window.close
+      expect(calls.last).to eq([:close, page])
+    end
+
+    it 'writes no character settings, even when Lich measured the window' do
+      settings['window_width'] = 480
+      window.open
+      page.window_geometry = { width: 510, height: 300, position: [70, 80] }
+      window.close
+      expect(settings).to eq('window_width' => 480)
+    end
+
+    it 'runs once, however often it is called (ensure and before_dying both call it)' do
+      window.open
+      2.times { window.close }
+      expect(calls.count { |name, _| name == :close }).to eq(1)
+    end
+
+    it 'does nothing when the window was never opened' do
+      expect { window.close }.not_to raise_error
+      expect(calls).to be_empty
+    end
+  end
+end
+
+RSpec.describe StatusMonitor::WindowLoop do
+  # A window double recording what the loop hands it.
+  let(:window) do
+    Class.new do
+      attr_reader :events
+
+      def initialize
+        @events = []
+        @closed = false
+      end
+
+      def health=(hp)
+        @events << [:health, hp]
+      end
+
+      def append(text)
+        @events << [:append, text]
+      end
+
+      def close!
+        @closed = true
+      end
+
+      def closed?
+        @closed
+      end
+    end.new
+  end
+  let(:monitor) { instance_double(StatusMonitor::Monitor, last_clean_line: 'clean', last_player_line: 'players') }
+
+  # Feeds the given lines, then closes the window from another thread, the
+  # way the WebUI close callback does. Fails, rather than hangs, if the loop
+  # keeps reading after the close.
+  def source_for(lines, closer: window)
+    queue = lines.dup
+    reads_after_close = 0
+    Object.new.tap do |source|
+      source.define_singleton_method(:gets?) do
+        if queue.empty?
+          raise 'the loop kept running after the window closed' if (reads_after_close += 1) > 1
+
+          Thread.new { closer.close! }.join
+        end
+        queue.shift
+      end
+    end
+  end
+
+  it 'hands health changes and alerted lines to the window, and returns once it is closed' do
+    allow(monitor).to receive(:process) { |line| line == 'alert me' }
+    allow(monitor).to receive(:consume_spam_line).and_return(nil, 'alert me', nil)
+    loop_runner = described_class.new(monitor, window)
+    allow(loop_runner).to receive(:health).and_return(90, 90, 90, 60, 60)
+    loop_runner.run(source_for(['quiet', 'alert me']))
+    expect(window.events).to eq([[:health, 90], [:append, "new:'alert me'"], [:health, 60]])
+  end
+
+  it 'writes the debug log for alerted lines in debug mode' do
+    logged = []
+    allow(monitor).to receive(:process) { |line| line == 'alert me' }
+    allow(monitor).to receive(:consume_spam_line).and_return(nil)
+    loop_runner = described_class.new(monitor, window, debug_log: ->(*args) { logged << args })
+    loop_runner.run(source_for(['alert me']))
+    expect(logged).to eq([['alert me', 'clean', 'players']])
+  end
+
+  it 'filters, learns and alerts on the thread that runs it' do
+    threads = []
+    allow(monitor).to receive(:process) { threads << Thread.current && false }
+    allow(monitor).to receive(:consume_spam_line).and_return(nil)
+    described_class.new(monitor, window).run(source_for(%w[one two]))
+    expect(threads.uniq).to eq([Thread.current])
+  end
+
+  it 'runs a WebUI window to its close: the close callback ends the loop' do
+    calls = []
+    stub_const('Lich::API', StatusMonitorWebUIFakes.api(calls))
+    stub_const('Lich::WebUI', StatusMonitorWebUIFakes.webui(calls))
+    webui = StatusMonitor::WebUIWindow.new(Object.new, 'Testchar Status', {})
+    webui.open
+    close_callback = calls.first.last.options[:on][:close]
+    closer = Object.new.tap { |c| c.define_singleton_method(:close!) { close_callback.call(Object.new) } }
+    allow(monitor).to receive(:process).and_return(false)
+    allow(monitor).to receive(:consume_spam_line).and_return(nil)
+    expect { described_class.new(monitor, webui).run(source_for(['a line'], closer: closer)) }.not_to raise_error
+    expect(webui.closed?).to be(true)
+  end
+end
+
+RSpec.describe StatusMonitor::GtkWindow do
+  # Just enough GTK for the health bar, the message view and close: Gtk.queue
+  # runs its block at once, as the GTK main loop later would.
+  let(:entry) do
+    Class.new do
+      attr_reader :background, :text
+
+      def override_background_color(_state, colour)
+        @background = colour
+      end
+
+      def text=(value)
+        @text = value
+      end
+    end.new
+  end
+  let(:destroyed) { [] }
+  let(:settings) { {} }
+  let(:window) { described_class.new('Testchar Status', settings) }
+
+  before do
+    stub_const('Gtk', Module.new { def self.queue = yield })
+    stub_const('Gdk::RGBA', Module.new { def self.parse(name) = "rgba:#{name}" })
+    window.instance_variable_set(:@healthbar_et, entry)
+  end
+
+  it 'colours the health bar green at 75% and up, red below, as before' do
+    window.health = 75
+    expect([entry.background, entry.text]).to eq(['rgba:green', '75%'])
+    window.health = 74
+    expect([entry.background, entry.text]).to eq(['rgba:red', '74%'])
+  end
+
+  it 'saves the geometry captured when the user closed the window, and destroys it once' do
+    log = destroyed
+    gtk_window = Object.new.tap { |w| w.define_singleton_method(:destroy) { log << :destroy } }
+    window.instance_variable_set(:@window, gtk_window)
+    window.instance_variable_set(:@save_window_position, [20, 30])
+    window.instance_variable_set(:@save_window_width, 480)
+    window.instance_variable_set(:@save_window_height, 340)
+    2.times { window.close }
+    expect(settings).to eq('window_position' => [20, 30], 'window_width' => 480, 'window_height' => 340)
+    expect(destroyed).to eq([:destroy])
+  end
+
+  it 'saves nothing and does not fail when killed before the window was built' do
+    expect { window.close }.not_to raise_error
+    expect(settings).to be_empty
+  end
+end
