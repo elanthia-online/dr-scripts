@@ -601,6 +601,27 @@ class LootProcess
   # line.
   BOX_STOWED_REPLY = /\AYou (?:put|pick up|get)/i
 
+  # Another player arranging or skinning a corpse, in the game's own line.
+  # Anchored with FLAG_NO_QUOTE, so speech, whispers and ESP that quote these
+  # words never count.
+  OTHERS_CORPSE_WORK = /#{FLAG_NO_QUOTE}(?:begins arranging|completes arranging|kneels down briefly and draws a knife|cruelly into the body and carving out a chunk|makes additional cuts, purposeful but seemingly at random)/i
+
+  # The corpse a line names, from the raw XML: "the <pushBold/><a exist="44308409"
+  # noun="moradu">moradu</a><popBold/>'s corpse". Flags only see the line with
+  # its links removed, so the id is read by a DownstreamHook instead. Only the
+  # link right before "'s corpse" counts, and only a positive id: the acting
+  # player's own links (negative ids) are never taken for the corpse.
+  CORPSE_LINK_ID = %r{<a exist="(?<id>\d+)"[^>]*>[^<]*</a>(?:<popBold/>)*'s corpse}
+
+  # How long another player's line keeps their corpse off limits. Each new
+  # line about the corpse starts the time again. In the logs a player's lines
+  # about one corpse came 1.5-4 s apart, and the corpse was gone about 2 s
+  # after the last one (Qizhan on a moradu, Mahe on a moth, December 2026).
+  CORPSE_IN_USE_SECONDS = 15
+
+  # The DownstreamHook that reads other players' corpse lines.
+  CORPSE_WATCH_HOOK = 'combat-trainer-corpse-watch'
+
   def initialize(settings, equipment_manager)
     @equipment_manager = equipment_manager
     echo('New LootProcess') if $debug_mode_ct
@@ -776,12 +797,7 @@ class LootProcess
       echo("  @box_loot_limit: #{@box_loot_limit}") if $debug_mode_ct
     end
 
-    Flags.add('using-corpse',
-              /#{FLAG_NO_QUOTE}begins arranging/i,
-              /#{FLAG_NO_QUOTE}completes arranging/i,
-              /#{FLAG_NO_QUOTE}kneels down briefly and draws a knife/i,
-              /#{FLAG_NO_QUOTE}cruelly into the body and carving out a chunk/i,
-              /#{FLAG_NO_QUOTE}makes additional cuts, purposeful but seemingly at random/i)
+    watch_others_corpse_work
     # Not 'pouch-full': lich-5's DRCI.fill_gem_pouch_with_container, which
     # fill_pouch_with_autolooter calls, adds and then deletes a flag of that
     # name, and would take this matcher with it after the first autoloot fill.
@@ -825,9 +841,9 @@ class LootProcess
     stow_lootables(game_state)
 
     if (game_state.mob_died || game_state.npcs.empty?) && game_state.finish_killing?
+      # Give another player up to 15 pauses to finish a corpse they are working.
       15.times do
-        break unless Flags['using-corpse']
-        break if dead_corpses_in_room.empty?
+        break unless dead_corpses_in_room.any? { |c| corpse_in_use?(c) }
 
         pause
       end
@@ -1034,7 +1050,9 @@ class LootProcess
   def check_rituals?(game_state)
     return true unless DRStats.necromancer?
 
-    corpse = dead_corpses_in_room.first
+    # Not a corpse another player is arranging or skinning: dispose_body
+    # leaves those to them.
+    corpse = dead_corpses_in_room.reject { |c| corpse_in_use?(c) }.first
     return true if corpse.nil?
     return true if game_state.construct?(corpse.noun)
 
@@ -1271,6 +1289,9 @@ class LootProcess
   # to loot, and a bare LOOT mostly drew "I could not find what you were
   # referring to."
   #
+  # A corpse another player is arranging or skinning ({#corpse_in_use?}) is
+  # skipped; the room's other corpses are worked as usual.
+  #
   # @param game_state [GameState] the current hunt state; mob_died is set when a
   #   corpse is present and the loot delay has passed.
   # @return [void]
@@ -1284,8 +1305,8 @@ class LootProcess
       roster = dead_corpses.map { |c| "##{c.id} #{c.noun}" }
       echo("corpse feeds disagree: Creature roster #{roster} vs DRRoom.dead_npcs #{DRRoom.dead_npcs}; going by the roster")
     end
+    forget_expired_corpse_use
     if dead_corpses.empty?
-      Flags.reset('using-corpse')
       @last_ritual = nil
       return
     end
@@ -1293,7 +1314,6 @@ class LootProcess
 
     game_state.mob_died = true
     waitrt?
-    return if Flags['using-corpse']
 
     # Target the specific dead body by its stable <crtrStatus> id, not a noun --
     # with a live same-noun mob in the room the noun can bind to the living
@@ -1319,7 +1339,19 @@ class LootProcess
     @skinned_corpse_ids &= present_ids
     @dissected_corpse_ids &= present_ids
 
-    corpse = dead_corpses.reject { |c| @looted_corpse_ids.include?(c.id) }.first
+    unlooted = dead_corpses.reject { |c| @looted_corpse_ids.include?(c.id) }
+    # A corpse another player is arranging or skinning is left to them until
+    # their lines stop (CORPSE_IN_USE_SECONDS); the room's other corpses are
+    # still ours to work.
+    corpse = unlooted.reject { |c| corpse_in_use?(c) }.first
+
+    # Every corpse we have not looted is being worked by another player. Check
+    # again next pass, without resetting the loot timer, so we pick it up as
+    # soon as they are done.
+    if corpse.nil? && !unlooted.empty?
+      echo("corpse-track: skip #{unlooted.map { |c| "##{c.id}" }.join(', ')} (another player is working on it)") if $debug_mode_ct
+      return
+    end
 
     # Every corpse the roster still knows about is one we have already looted (a
     # looted body lingers dead until it decays). Nothing left to do this pass --
@@ -1384,6 +1416,95 @@ class LootProcess
   #   empty when no corpse is in the room.
   def dead_corpses_in_room
     Lich::DragonRealms::Creature.in_room(:dead)
+  end
+
+  # Starts reading other players' corpse lines: sets up the empty in-use table
+  # and its lock, and adds the CORPSE_WATCH_HOOK DownstreamHook (replacing a
+  # hook of that name left by an earlier run). The hook passes every line on
+  # unchanged. It is removed when the script dies (persist: false, and the
+  # before_dying block).
+  #
+  # @api private
+  # @return [void]
+  def watch_others_corpse_work
+    @corpses_in_use = {}
+    @corpses_in_use_lock = Mutex.new
+    DownstreamHook.add(CORPSE_WATCH_HOOK, proc { |server_string|
+      note_others_corpse_work(server_string)
+      server_string
+    }, persist: false)
+  end
+
+  # Marks the corpse a server line shows another player arranging or skinning
+  # (OTHERS_CORPSE_WORK) as in use from now, by the exist id in the line's
+  # corpse link (CORPSE_LINK_ID). The legacy stream (lich-5 with
+  # --keep-fe-string) sends no links, so a line there names its corpse only by
+  # noun; with no id to go by, every dead creature in the roster is marked
+  # instead. Each line of a multi-line server string is read on its own.
+  #
+  # @api private
+  # @param server_string [String] raw XML from the game, as a DownstreamHook
+  #   receives it
+  # @return [void]
+  # @note Runs on the thread that reads the game, for every server string, so
+  #   it returns at once unless the string names a corpse.
+  def note_others_corpse_work(server_string)
+    return unless server_string.include?("'s corpse")
+
+    server_string.each_line do |line|
+      next unless line.match?(OTHERS_CORPSE_WORK)
+
+      link = CORPSE_LINK_ID.match(line)
+      mark_corpses_in_use(link ? [link[:id].to_i] : dead_corpses_in_room.map { |c| c.id.to_i })
+    end
+  end
+
+  # Marks corpses as in use from now, and drops marks that have already run
+  # out (CORPSE_IN_USE_SECONDS). Dropping them here, and not only in
+  # {#dispose_body}, keeps the table bounded to the window even when
+  # loot_bodies is off and dispose_body never gets that far.
+  #
+  # @api private
+  # @param ids [Array<Integer>] exist ids of the corpses another player is
+  #   working; may be empty
+  # @return [void]
+  def mark_corpses_in_use(ids)
+    now = Time.now
+    @corpses_in_use_lock.synchronize do
+      drop_expired_corpse_marks(now)
+      ids.each { |id| @corpses_in_use[id] = now }
+    end
+  end
+
+  # Whether another player was seen arranging or skinning this corpse less
+  # than CORPSE_IN_USE_SECONDS ago.
+  #
+  # @api private
+  # @param corpse [#id] a dead roster entry
+  # @return [Boolean]
+  def corpse_in_use?(corpse)
+    seen = @corpses_in_use_lock.synchronize { @corpses_in_use[corpse.id.to_i] }
+    !seen.nil? && Time.now - seen < CORPSE_IN_USE_SECONDS
+  end
+
+  # Drops in-use marks older than CORPSE_IN_USE_SECONDS, so the table only
+  # holds corpses worked in the last few seconds.
+  #
+  # @api private
+  # @return [void]
+  def forget_expired_corpse_use
+    now = Time.now
+    @corpses_in_use_lock.synchronize { drop_expired_corpse_marks(now) }
+  end
+
+  # Deletes the in-use marks CORPSE_IN_USE_SECONDS or more older than now.
+  # The caller must hold @corpses_in_use_lock.
+  #
+  # @api private
+  # @param now [Time] the time to measure the marks against
+  # @return [void]
+  def drop_expired_corpse_marks(now)
+    @corpses_in_use.delete_if { |_id, seen| now - seen >= CORPSE_IN_USE_SECONDS }
   end
 
   # Whether a specific corpse (by its <crtrStatus> id) is still present in the
@@ -8197,7 +8318,7 @@ before_dying do
   fput('close fissure') if DRStats.warrior_mage? && DRRoom.room_objs.any? { |x| /fissure/ =~x }
   # Still unseen after a safety Vanish: leave it out (GameState#hidden_after_vanish?).
   fput("release spell") if XMLData.prepared_spell && !$COMBAT_TRAINER&.hidden_after_vanish?
-  Flags.delete('using-corpse')
+  DownstreamHook.remove(LootProcess::CORPSE_WATCH_HOOK)
   Flags.delete('ct-pouch-full')
   Flags.delete('pouch-needs-tie')
   Flags.delete('container-full')

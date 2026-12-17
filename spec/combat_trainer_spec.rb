@@ -2201,6 +2201,9 @@ RSpec.describe LootProcess do
       )
     end
 
+    # initialize starts the hook that reads other players' corpse lines.
+    after(:each) { DownstreamHook.remove(LootProcess::CORPSE_WATCH_HOOK) }
+
     def loot_process(heal:, necromancer_healing:)
       settings = OpenStruct.new(
         skinning: {}, thanatology: { 'ritual_type' => 'cycle', 'heal' => heal },
@@ -7982,6 +7985,25 @@ RSpec.describe LootProcess do
     ensure
       $COMBAT_TRAINER = nil
     end
+
+    it "removes the hook that reads other players' corpse lines once the script ends" do
+      at_exit_blocks = []
+      allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
+      allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
+      stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
+      allow(XMLData).to receive(:prepared_spell).and_return(nil)
+      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
+      build_loot_process.send(:watch_others_corpse_work)
+      expect(DownstreamHook.list).to include('combat-trainer-corpse-watch')
+
+      run_lic_entry('combat-trainer.lic', 'GameState')
+      at_exit_blocks.each(&:call)
+
+      expect(DownstreamHook.list).not_to include('combat-trainer-corpse-watch')
+    ensure
+      $COMBAT_TRAINER = nil
+      DownstreamHook.remove('combat-trainer-corpse-watch')
+    end
   end
 
   # The box count behind at_box_limit?, which hunting-buddy's over_box_limit?
@@ -11742,6 +11764,7 @@ RSpec.describe LootProcess do
       redeemed: false, cycle_rituals: false, force_rituals: false,
       current_harvest_count: 0, necro_count: 0,
       dissect_and_butcher: true, butcher_count: 2, necro_store: false,
+      corpses_in_use: {}, corpses_in_use_lock: Mutex.new,
       equipment_manager: double('EquipmentManager', stow_weapon: nil, wield_weapon?: nil)
     }
     defaults.merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
@@ -11799,6 +11822,13 @@ RSpec.describe LootProcess do
         .check_rituals?(necro_game_state)
 
       expect(perform_commands).to eq(['perform preserve on #111', 'perform arise on #111'])
+    end
+
+    it 'performs on the other corpse while another player is skinning the first' do
+      build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false, corpses_in_use: { 111 => Time.now })
+        .check_rituals?(necro_game_state)
+
+      expect(perform_commands).to eq(['perform dissect on #222'])
     end
 
     it 'sends nothing when the room holds no corpse' do
@@ -12029,7 +12059,7 @@ RSpec.describe LootProcess do
       { skin: true, dissect: true, dissect_for_thanatology: false, arrange_for_dissect: false, arrange_count: 1,
         arrange_all: false, arrange_types: {}, tie_bundle: false, dissect_cycle_skills: ['Skinning', 'First Aid'],
         skinned_corpse_ids: [], dissected_corpse_ids: [], looted_corpse_ids: [],
-        loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0, last_rites: false, last_rites_timer: Time.now,
+        corpses_in_use: {}, corpses_in_use_lock: Mutex.new, loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0, last_rites: false, last_rites_timer: Time.now,
         custom_loot_type: '', necro_store: true, necro_count: 5, current_harvest_count: 0, necro_container: 'satchel',
         equipment_manager: double('EquipmentManager', stow_weapon: nil, wield_weapon?: nil, is_listed_item?: false) }
         .merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
@@ -12039,52 +12069,6 @@ RSpec.describe LootProcess do
     before(:each) do
       Lich::DragonRealms::Creature._set_room([corpse])
       allow(DRSkill).to receive(:getxp).and_return(0)
-    end
-
-    context 'using-corpse' do
-      before(:each) { register_loot_flag('using-corpse') }
-      after(:each) { Flags.delete('using-corpse') }
-
-      let(:game_lines) do
-        ["Refia begins arranging the moth's corpse to increase the chance of a high quality prize.",
-         "Abselom completes arranging the blademaster's corpse to increase the chance of a high quality prize.",
-         "Qizhan kneels down briefly and draws a knife.  She proceeds to make a long, thin cut across the moradu's corpse.",
-         "Qizhan bends over the moradu's corpse briefly, before plunging her knife cruelly into the body and carving out a chunk of its flesh and blood!",
-         'Qizhan makes additional cuts, purposeful but seemingly at random.']
-      end
-
-      it 'is set by each game line' do
-        game_lines.each do |line|
-          Flags.reset('using-corpse')
-          deliver(line)
-          expect(Flags['using-corpse']).to be_truthy, line
-        end
-      end
-
-      it 'is not set by ESP, say or whisper lines' do
-        ['begins arranging the corpse', 'completes arranging', 'kneels down briefly and draws a knife',
-         'stabbing cruelly into the body and carving out a chunk', 'makes additional cuts, purposeful but seemingly at random']
-          .flat_map { |text| player_shapes_xml(text) }.each { |line| deliver(line) }
-        expect(Flags['using-corpse']).to be_falsey
-      end
-
-      it 'still loots the corpse after another player speaks an arranging line' do
-        DRRoom.dead_npcs = ['rat']
-        player_shapes_xml('Mallory begins arranging the rat').each { |line| deliver(line) }
-        replies('loot' => ['You search the giant rat.'])
-        lp = build_corpse_loot
-        allow(lp).to receive(:check_rituals?).and_return(false)
-        lp.dispose_body(corpse_game_state)
-        expect(sent).to include('loot #111')
-      end
-
-      it 'leaves the corpse alone while the game says someone is arranging it' do
-        DRRoom.dead_npcs = ['rat']
-        deliver("Refia begins arranging the rat's corpse to increase the chance of a high quality prize.")
-        replies({})
-        build_corpse_loot.dispose_body(corpse_game_state)
-        expect(sent).to be_empty
-      end
     end
 
     describe '#arrange_mob' do
@@ -12234,7 +12218,8 @@ RSpec.describe LootProcess do
     defaults = {
       loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0,
       last_rites: true, last_rites_timer: Time.now - 700, custom_loot_type: '',
-      looted_corpse_ids: [], skinned_corpse_ids: [], dissected_corpse_ids: []
+      looted_corpse_ids: [], skinned_corpse_ids: [], dissected_corpse_ids: [],
+      corpses_in_use: {}, corpses_in_use_lock: Mutex.new
     }
     defaults.merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
     lp
@@ -12431,6 +12416,375 @@ RSpec.describe LootProcess do
     end
   end
 
+  # Another player arranging or skinning a corpse keeps us off that corpse
+  # only, and only while their lines keep coming. The game names the corpse by
+  # its exist id in the raw XML; Flags only see the line with its links
+  # removed, so the script reads the id with a DownstreamHook. Real lines:
+  # Evro's log 2026-12-11 09:00:00-04 UTC (Qizhan skinning moradu 44308409)
+  # and Cithrin's 2026-12-15 14:45:40 UTC (Mahe arranging moth 65031491).
+  describe "another player's corpse work" do
+    qizhan_knife_line = '<a exist="-10609750" noun="Qizhan">Qizhan</a> kneels down briefly and draws a knife.  ' \
+                            '<a exist="-10609750" noun="Qizhan">She</a> proceeds to make a long, thin cut across the ' \
+                            '<pushBold/><a exist="44308409" noun="moradu">moradu</a><popBold/>\'s corpse.'
+
+    let(:sent) { [] }
+
+    # A LootProcess built by its own initialize, so whatever it registers to
+    # read other players' lines is the real thing.
+    def started_loot_process(loot_bodies: true)
+      $test_data = OpenStruct.new(spells: OpenStruct.new(rituals: {}), items: OpenStruct.new(gem_nouns: []))
+      settings = OpenStruct.new(skinning: {}, thanatology: { 'ritual_type' => 'cycle' }, zombie: {}, bonebug: {}, necromancer_healing: {},
+                                loot_bodies: loot_bodies, loot_delay: 0)
+      lp = LootProcess.new(settings, double('EquipmentManager', stow_weapon: nil, wield_weapon?: nil, is_listed_item?: false))
+      allow(lp).to receive(:waitrt?)
+      lp
+    end
+
+    # One raw server line, the way lich-5 hands it on: DownstreamHooks get it
+    # as sent, links and all; Flags get it with the links removed
+    # (DRParser.match_line).
+    def game_sends(raw)
+      DownstreamHook.run(raw)
+      stripped = raw.gsub(%r{</?a\b[^>]*>}, '')
+      Flags.matchers.each do |key, regexes|
+        match = regexes.lazy.map { |regex| stripped.match(regex) }.find(&:itself)
+        Flags[key] = match if match
+      end
+    end
+
+    def moradu(id) = OpenStruct.new(id: id, noun: 'moradu', name: 'jeol moradu')
+
+    def loot_game_state
+      gs = double('GameState', necro_casting?: false, blessed_room: false, skinnable?: false, dissectable?: false)
+      allow(gs).to receive(:mob_died=)
+      allow(gs).to receive(:sheath_whirlwind_offhand)
+      allow(gs).to receive(:wield_whirlwind_offhand)
+      gs
+    end
+
+    before(:each) do
+      @flags_before = Flags.matchers.keys
+      @hooks_before = DownstreamHook.list
+      allow(DRC).to receive(:bput) { |command, *_| sent << command and 'You search' }
+    end
+
+    after(:each) do
+      (Flags.matchers.keys - @flags_before).each { |key| Flags.delete(key) }
+      (DownstreamHook.list - @hooks_before).each { |name| DownstreamHook.remove(name) }
+    end
+
+    it "loots the room's other corpse while Qizhan skins hers" do
+      lp = started_loot_process
+      Lich::DragonRealms::Creature._set_room([moradu(44308409), moradu(44308433)])
+
+      game_sends(qizhan_knife_line)
+      lp.dispose_body(loot_game_state)
+
+      expect(sent).to eq(['loot #44308433'])
+    end
+
+    it "loots Qizhan's corpse once 15 seconds pass without another line from her" do
+      lp = started_loot_process
+      Lich::DragonRealms::Creature._set_room([moradu(44308409)])
+      skinned_at = Time.now
+      allow(Time).to receive(:now).and_return(skinned_at)
+      game_sends(qizhan_knife_line)
+
+      allow(Time).to receive(:now).and_return(skinned_at + 14)
+      lp.dispose_body(loot_game_state)
+      expect(sent).to be_empty
+
+      allow(Time).to receive(:now).and_return(skinned_at + 15)
+      lp.dispose_body(loot_game_state)
+      expect(sent).to eq(['loot #44308409'])
+    end
+
+    it 'waits 15 seconds from her latest line, not her first' do
+      lp = started_loot_process
+      Lich::DragonRealms::Creature._set_room([moradu(44308409)])
+      first_line_at = Time.now
+      allow(Time).to receive(:now).and_return(first_line_at)
+      game_sends(qizhan_knife_line)
+      allow(Time).to receive(:now).and_return(first_line_at + 4)
+      game_sends('<a exist="-10609750" noun="Qizhan">Qizhan</a> bends over the <pushBold/><a exist="44308409" noun="moradu">moradu</a>' \
+                 '<popBold/>\'s corpse briefly, before plunging <a exist="-10609750" noun="Qizhan">her</a> knife cruelly into the ' \
+                 'body and carving out a chunk of its flesh and blood!')
+
+      allow(Time).to receive(:now).and_return(first_line_at + 16)
+      lp.dispose_body(loot_game_state)
+
+      expect(sent).to be_empty
+    end
+
+    # The first three are raw lines from the logs. 'completes arranging' and
+    # 'makes additional cuts' are in the plain-text logs only (Evro 2026-10-30,
+    # Gnarta 2026-10-18); here they carry the link the other three show.
+    {
+      'begins arranging (Mahe, raw)' =>
+        ['<a exist="-10314462" noun="Mahe">Mahe</a> begins arranging the <pushBold/><a exist="65031491" noun="moth">moth</a>' \
+         '<popBold/>\'s corpse to increase the chance of a high quality prize.', 65031491],
+      'kneels down briefly and draws a knife (Qizhan, raw)' => [qizhan_knife_line, 44308409],
+      'carving out a chunk (Qizhan, raw)' =>
+        ['<a exist="-10609750" noun="Qizhan">Qizhan</a> bends over the <pushBold/><a exist="44308409" noun="moradu">moradu</a>' \
+         '<popBold/>\'s corpse briefly, before plunging <a exist="-10609750" noun="Qizhan">her</a> knife cruelly into the ' \
+         'body and carving out a chunk of its flesh and blood!', 44308409],
+      'completes arranging' =>
+        ['<a exist="-10314462" noun="Mahe">Mahe</a> completes arranging the <pushBold/><a exist="40000001" noun="blademaster">' \
+         'blademaster</a><popBold/>\'s corpse to increase the chance of a high quality prize.', 40000001],
+      'makes additional cuts' =>
+        ['<a exist="-10000002" noun="Arklohen">Arklohen</a> kneels over the <pushBold/><a exist="40000002" noun="gryphon">gryphon</a>' \
+         '<popBold/>\'s corpse and makes a long, deep incision with his knife.  He makes additional cuts, purposeful but ' \
+         'seemingly at random, before standing back up.', 40000002]
+    }.each do |label, (raw, corpse_id)|
+      it "leaves only corpse ##{corpse_id} alone after: #{label}" do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: corpse_id, noun: 'corpse'), moradu(44308433)])
+
+        game_sends(raw)
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #44308433'])
+      end
+    end
+
+    it 'goes on looting when another player only says, whispers or thinks the words' do
+      lp = started_loot_process
+      Lich::DragonRealms::Creature._set_room([moradu(44308409)])
+      quoted = 'Qizhan begins arranging the <pushBold/><a exist="44308409" noun="moradu">moradu</a><popBold/>\'s corpse'
+
+      [%(<pushStream id="thoughts"/>[General][Mallory] "#{quoted}"<popStream/>),
+       %(<preset id='speech'>Mallory says</preset>, "#{quoted}"),
+       %(<pushStream id="whispers"/><preset id="whisper">Mallory whispers,</preset> "#{quoted}"<popStream/>)]
+        .each { |line| game_sends(line) }
+      lp.dispose_body(loot_game_state)
+
+      expect(sent).to eq(['loot #44308409'])
+    end
+
+    # The legacy stream (lich-5 with --keep-fe-string) sends no <a exist>
+    # links, so a corpse-work line names its corpse only by noun, the way
+    # lich-5's dr_legacy_hunt.xml fixture shows other players' corpse lines:
+    # "Corwin bends over the moradu's corpse briefly." With no id to go by,
+    # every dead creature in the roster is left alone for the same window.
+    context 'when the line names no corpse by id (the legacy stream)' do
+      legacy_knife_line = "Qizhan kneels down briefly and draws a knife.  She proceeds to make a long, thin cut across the moradu's corpse."
+
+      it 'leaves every corpse in the room alone' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(44308409), moradu(44308433)])
+
+        game_sends(legacy_knife_line)
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to be_empty
+      end
+
+      it 'loots again once 15 seconds pass without another line' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(44308409), moradu(44308433)])
+        skinned_at = Time.now
+        allow(Time).to receive(:now).and_return(skinned_at)
+        game_sends(legacy_knife_line)
+
+        allow(Time).to receive(:now).and_return(skinned_at + 14)
+        lp.dispose_body(loot_game_state)
+        expect(sent).to be_empty
+
+        allow(Time).to receive(:now).and_return(skinned_at + 15)
+        lp.dispose_body(loot_game_state)
+        expect(sent).to eq(['loot #44308409'])
+      end
+
+      it 'holds up clean-up while the line is fresh' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(44308409)])
+        skinned_at = Time.now
+        allow(Time).to receive(:now).and_return(skinned_at)
+        game_sends(legacy_knife_line)
+        gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
+                                 finish_spell_casting?: false, stowing?: false)
+        allow(gs).to receive(:mob_died=)
+        allow(gs).to receive(:next_clean_up_step)
+        allow(lp).to receive(:dispose_body)
+        allow(lp).to receive(:stow_lootables)
+        paused = 0
+        allow(lp).to receive(:pause) { allow(Time).to receive(:now).and_return(skinned_at + (paused += 1)) }
+
+        lp.execute(gs)
+
+        expect(paused).to eq(15)
+      end
+
+      it 'goes on looting when another player only says, whispers or thinks the words' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([moradu(44308409)])
+        quoted = "Qizhan begins arranging the moradu's corpse"
+
+        [%(<pushStream id="thoughts"/>[General][Mallory] "#{quoted}"<popStream/>),
+         %(<preset id='speech'>Mallory says</preset>, "#{quoted}"),
+         %(<pushStream id="whispers"/><preset id="whisper">Mallory whispers,</preset> "#{quoted}"<popStream/>)]
+          .each { |line| game_sends(line) }
+        lp.dispose_body(loot_game_state)
+
+        expect(sent).to eq(['loot #44308409'])
+      end
+    end
+
+    it 'does not take the skinner for the corpse' do
+      lp = started_loot_process
+      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 10609750, noun: 'Qizhan'), moradu(44308409)])
+
+      game_sends(qizhan_knife_line)
+      lp.dispose_body(loot_game_state)
+
+      expect(sent).to eq(['loot #10609750'])
+    end
+
+    # The first line names another corpse (a search, which is not corpse
+    # work); only the second line's corpse is Qizhan's.
+    it 'reads each line of a server string that carries several' do
+      lp = started_loot_process
+      Lich::DragonRealms::Creature._set_room([moradu(44308409), moradu(44308433)])
+
+      game_sends('<a exist="-10609868" noun="Jazriel">Jazriel</a> bends over the <pushBold/><a exist="44308433" noun="moradu">' \
+                 "moradu</a><popBold/>'s corpse briefly.\n#{qizhan_knife_line}")
+      lp.dispose_body(loot_game_state)
+
+      expect(sent).to eq(['loot #44308433'])
+    end
+
+    it 'says in debug mode which corpses it leaves to another player' do
+      $debug_mode_ct = true
+      lp = started_loot_process
+      Lich::DragonRealms::Creature._set_room([moradu(44308409)])
+
+      game_sends(qizhan_knife_line)
+      lp.dispose_body(loot_game_state)
+
+      expect(displayed_messages).to include('corpse-track: skip #44308409 (another player is working on it)')
+    ensure
+      $debug_mode_ct = false
+    end
+
+    it 'loots as soon as the mark runs out, without waiting out loot_delay again' do
+      lp = started_loot_process
+      lp.instance_variable_set(:@loot_delay, 20)
+      Lich::DragonRealms::Creature._set_room([moradu(44308409)])
+      skinned_at = Time.now
+      allow(Time).to receive(:now).and_return(skinned_at)
+      game_sends(qizhan_knife_line)
+      lp.instance_variable_set(:@loot_timer, skinned_at - 100)
+
+      allow(Time).to receive(:now).and_return(skinned_at + 1)
+      lp.dispose_body(loot_game_state)
+      allow(Time).to receive(:now).and_return(skinned_at + 15)
+      lp.dispose_body(loot_game_state)
+
+      expect(sent).to eq(['loot #44308409'])
+    end
+
+    it 'forgets a mark once it runs out' do
+      lp = started_loot_process
+      Lich::DragonRealms::Creature._set_room([])
+      skinned_at = Time.now
+      allow(Time).to receive(:now).and_return(skinned_at)
+      game_sends(qizhan_knife_line)
+
+      allow(Time).to receive(:now).and_return(skinned_at + 15)
+      lp.dispose_body(loot_game_state)
+
+      expect(lp.instance_variable_get(:@corpses_in_use)).to eq({})
+    end
+
+    # With loot_bodies off dispose_body never runs, but the hook still reads
+    # every line (the clean-up wait uses the marks), so the hook itself drops
+    # marks that have run out. Otherwise every other player's arrange or skin
+    # line in a session would stay in the table.
+    it 'drops run-out marks as new lines come in, with loot_bodies off' do
+      lp = started_loot_process(loot_bodies: false)
+      Lich::DragonRealms::Creature._set_room([])
+      first_line_at = Time.now
+      allow(Time).to receive(:now).and_return(first_line_at)
+      (1..500).each { |n| game_sends(qizhan_knife_line.sub('44308409', (44_300_000 + n).to_s)) }
+
+      allow(Time).to receive(:now).and_return(first_line_at + 3600)
+      game_sends(qizhan_knife_line)
+
+      expect(lp.instance_variable_get(:@corpses_in_use)).to eq(44308409 => first_line_at + 3600)
+    end
+
+    it 'scopes its hook to the script, so Lich removes it if the script dies' do
+      started_loot_process
+
+      expect(DownstreamHook._hook_persist['combat-trainer-corpse-watch']).to be(false)
+    end
+
+    it 'passes every line on unchanged' do
+      started_loot_process
+
+      expect(DownstreamHook.run(qizhan_knife_line)).to eq(qizhan_knife_line)
+    end
+
+    it "does not hold up clean-up for Qizhan's corpse once it has left the room" do
+      lp = started_loot_process
+      game_sends(qizhan_knife_line)
+      Lich::DragonRealms::Creature._set_room([moradu(44308433)])
+      gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
+                               finish_spell_casting?: false, stowing?: false)
+      allow(gs).to receive(:mob_died=)
+      allow(gs).to receive(:next_clean_up_step)
+      allow(lp).to receive(:dispose_body)
+      allow(lp).to receive(:stow_lootables)
+      allow(lp).to receive(:pause)
+
+      lp.execute(gs)
+
+      expect(lp).not_to have_received(:pause)
+      expect(gs).to have_received(:next_clean_up_step)
+    end
+
+    it 'does not hold up clean-up once 15 seconds pass without another line from Qizhan' do
+      lp = started_loot_process
+      Lich::DragonRealms::Creature._set_room([moradu(44308409)])
+      skinned_at = Time.now
+      allow(Time).to receive(:now).and_return(skinned_at)
+      game_sends(qizhan_knife_line)
+      allow(Time).to receive(:now).and_return(skinned_at + 15)
+      gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
+                               finish_spell_casting?: false, stowing?: false)
+      allow(gs).to receive(:mob_died=)
+      allow(gs).to receive(:next_clean_up_step)
+      allow(lp).to receive(:dispose_body)
+      allow(lp).to receive(:stow_lootables)
+      allow(lp).to receive(:pause)
+
+      lp.execute(gs)
+
+      expect(lp).not_to have_received(:pause)
+    end
+
+    it 'holds up clean-up while Qizhan is still at work on a corpse in the room' do
+      lp = started_loot_process
+      Lich::DragonRealms::Creature._set_room([moradu(44308409)])
+      skinned_at = Time.now
+      allow(Time).to receive(:now).and_return(skinned_at)
+      game_sends(qizhan_knife_line)
+      gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
+                               finish_spell_casting?: false, stowing?: false)
+      allow(gs).to receive(:mob_died=)
+      allow(gs).to receive(:next_clean_up_step)
+      allow(lp).to receive(:dispose_body)
+      allow(lp).to receive(:stow_lootables)
+      paused = 0
+      allow(lp).to receive(:pause) { allow(Time).to receive(:now).and_return(skinned_at + (paused += 1)) }
+
+      lp.execute(gs)
+
+      expect(paused).to eq(15)
+      expect(gs).to have_received(:next_clean_up_step)
+    end
+  end
+
   # DRRoom.dead_npcs (room-objs names) and Creature.in_room(:dead) (the
   # <crtrStatus> roster) can disagree. Corpse presence follows the roster, the
   # same feed the loot target comes from: with no roster corpse there is no id
@@ -12445,10 +12799,7 @@ RSpec.describe LootProcess do
       gs
     end
 
-    after(:each) do
-      Flags.delete('using-corpse')
-      $debug_mode_ct = false
-    end
+    after(:each) { $debug_mode_ct = false }
 
     it 'sends no loot at all when DRRoom.dead_npcs lists a body but the roster has no corpse' do
       DRRoom.dead_npcs = ['moth']
@@ -12465,15 +12816,13 @@ RSpec.describe LootProcess do
       expect(Lich::DragonRealms::Creature._in_room_filters).to eq([[:dead]])
     end
 
-    it 'clears the using-corpse flag and the last ritual when the roster has no corpse, whatever DRRoom.dead_npcs says' do
+    it 'clears the last ritual when the roster has no corpse, whatever DRRoom.dead_npcs says' do
       DRRoom.dead_npcs = ['moth']
       Lich::DragonRealms::Creature._set_room([])
-      Flags['using-corpse'] = true
       lp = build_dispose_loot(last_ritual: 'consume')
 
       lp.dispose_body(presence_game_state)
 
-      expect(Flags['using-corpse']).to be_falsey
       expect(lp.instance_variable_get(:@last_ritual)).to be_nil
     end
 
@@ -12538,15 +12887,15 @@ RSpec.describe LootProcess do
 
     # The clean-up wait in #execute holds off while another player works a
     # corpse; with no roster corpse there is nothing left to wait for.
-    it 'does not wait out the using-corpse flag in clean-up when the roster has no corpse' do
+    it 'does not wait in clean-up for a corpse another player was working when the roster has no corpse' do
       DRRoom.dead_npcs = ['moth']
       Lich::DragonRealms::Creature._set_room([])
-      Flags['using-corpse'] = true
       gs = double('GameState', mob_died: true, npcs: [], finish_killing?: true, need_bundle: false,
                                finish_spell_casting?: false, stowing?: false)
       allow(gs).to receive(:mob_died=)
       allow(gs).to receive(:next_clean_up_step)
-      lp = build_dispose_loot(dump_timer: Time.now, dump_junk: false, dump_item_count: 10, autoloot_container: nil)
+      lp = build_dispose_loot(dump_timer: Time.now, dump_junk: false, dump_item_count: 10, autoloot_container: nil,
+                              corpses_in_use: { 9 => Time.now })
       allow(lp).to receive(:dispose_body)
       allow(lp).to receive(:stow_lootables)
       allow(lp).to receive(:pause)
