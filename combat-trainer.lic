@@ -2632,8 +2632,11 @@ class SpellProcess
       end
       DRCA.release_cyclics(@settings.cyclic_no_release)
 
-      unless checkprep
-        DRC.bput('release spell', 'You let your concentration lapse', "You aren't preparing a spell")
+      # Still unseen after a safety Vanish: release nothing, as the clean-up
+      # leaves out its retreat (GameState#hidden_after_vanish?).
+      unless game_state.hidden_after_vanish?
+        # XMLData.prepared_spell is the String 'None' (truthy) when nothing is prepared.
+        DRC.bput('release spell', 'You let your concentration lapse', "You aren't preparing a spell") if DRCA.spell_preparing?
         DRC.bput('release mana', 'You release all', "You aren't harnessing any mana")
         DRC.bput('release symb', 'You release the', "But you haven't prepared a symbiosis") if @symbiosis
       end
@@ -8699,8 +8702,10 @@ before_dying do
   DRCA.release_cyclics(get_settings.cyclic_no_release)
   DRCA.shatter_regalia?
   fput('close fissure') if DRStats.warrior_mage? && DRRoom.room_objs.any? { |x| /fissure/ =~x }
-  # Still unseen after a safety Vanish: leave it out (GameState#hidden_after_vanish?).
-  fput("release spell") if XMLData.prepared_spell && !$COMBAT_TRAINER&.hidden_after_vanish?
+  # Only with a spell prepared: XMLData.prepared_spell is the String 'None' when
+  # nothing is. Still unseen after a safety Vanish: leave it out
+  # (GameState#hidden_after_vanish?).
+  fput("release spell") if DRCA.spell_preparing? && !$COMBAT_TRAINER&.hidden_after_vanish?
   DownstreamHook.remove(LootProcess::CORPSE_WATCH_HOOK)
   DownstreamHook.remove(SpellProcess::PATTERN_TARGET_HOOK)
   Flags.delete('ct-pouch-full')

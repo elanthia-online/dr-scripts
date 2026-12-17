@@ -816,6 +816,7 @@ module Harness
     @@_room_count = 0
     @@_roundtime_end = 0
     @@_room_description = nil
+    @@_prepared_spell = 'None'
 
     def self._reset
       @@_room_title = nil
@@ -826,6 +827,22 @@ module Harness
       @@_room_count = 0
       @@_roundtime_end = 0
       @@_room_description = nil
+      @@_prepared_spell = 'None'
+    end
+
+    # The spell the game shows as being prepared (lich-5 XMLData.prepared_spell):
+    # the text of the game's <spell> tag, which is 'None' when nothing is
+    # prepared. lich-5 xmlparser.rb starts it at 'None' too, so it is never nil.
+    #
+    # @return [String]
+    def self.prepared_spell
+      @@_prepared_spell
+    end
+
+    # @param val [String] the <spell> tag's text
+    # @return [String]
+    def self.prepared_spell=(val)
+      @@_prepared_spell = val
     end
 
     # The room description text (lich-5 XMLData.room_description). Defaults to nil.
@@ -1160,6 +1177,25 @@ module Harness
     return unless $LICH_DEBUG
 
     block_given? ? yield(*args) : echo(*args)
+  end
+
+  # Lich's global +checkprep+ (lich-5 lib/global_defs.rb, a top-level def, so
+  # a private Object method), same rule: with no argument it answers
+  # XMLData.prepared_spell, which is the String 'None' (truthy) when nothing is
+  # prepared; with a spell name, whether the prepared spell starts with it.
+  #
+  # @param spell [String, nil] a spell name to compare, or nil
+  # @return [String, Integer, nil, false] the prepared spell's text with no
+  #   argument; the match position or nil with a name; false for a non-String
+  private def checkprep(spell = nil)
+    if spell.nil?
+      XMLData.prepared_spell
+    elsif !spell.is_a?(String)
+      echo('Checkprep error, spell # not implemented!  You must use the spell name')
+      false
+    else
+      XMLData.prepared_spell =~ /^#{spell}/i
+    end
   end
 
   def displayed_messages
@@ -1868,6 +1904,24 @@ module Harness
       def release_cyclics(*_args); end
       def stow_cambrinth(*_args); end
       def update_avtalia(*_args); end
+
+      # Same rule as lich-5 DRCA.spell_preparing: the prepared spell's name,
+      # or nil when XMLData.prepared_spell is empty or 'None', so specs drive
+      # it through XMLData.prepared_spell. Keep in sync with lich-5.
+      #
+      # @return [String, nil]
+      def spell_preparing
+        name = XMLData.prepared_spell
+        name = nil if name.empty? || name.eql?('None')
+        name
+      end
+
+      # Same rule as lich-5 DRCA.spell_preparing?. Keep in sync with lich-5.
+      #
+      # @return [Boolean] true while a spell is being prepared
+      def spell_preparing?
+        !spell_preparing.nil?
+      end
 
       # Same rule as lich-5 DRCA.day_night_ok? (#1691), so specs exercise the
       # real skip logic. Keep in sync with lich-5.

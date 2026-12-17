@@ -8809,7 +8809,6 @@ RSpec.describe LootProcess do
       # block to Script.at_exit as the harness's own does.
       allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
       stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
-      allow(XMLData).to receive(:prepared_spell).and_return(nil)
       allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
 
       # The code after GameState: the before_dying block and the entry point.
@@ -8826,7 +8825,6 @@ RSpec.describe LootProcess do
       allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
       allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
       stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
-      allow(XMLData).to receive(:prepared_spell).and_return(nil)
       allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
       build_loot_process.send(:watch_others_corpse_work)
       expect(DownstreamHook.list).to include('combat-trainer-corpse-watch')
@@ -8845,7 +8843,6 @@ RSpec.describe LootProcess do
       allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
       allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
       stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
-      allow(XMLData).to receive(:prepared_spell).and_return(nil)
       allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
       SpellProcess.new(OpenStruct.new(buff_spells: {}, offensive_spells: [], waggle_sets: { 'regalia' => {} }, avtalia_array: []),
                        double('EquipmentManager'))
@@ -15121,6 +15118,166 @@ RSpec.describe GameState, 'analyze combos' do
       it "reads #{name}" do
         expect(GameState.allocate.send(:parse_analyze_reply, reply)).to eq(moves)
       end
+    end
+  end
+end
+
+# ===========================================================================
+# What counts as a prepared spell when combat-trainer lets go of its magic
+#
+# lich-5's XMLData.prepared_spell, which checkprep answers with no argument,
+# is the text of the game's <spell> tag: 'None' when nothing is prepared, the
+# spell's name otherwise. Both are truthy Strings. The clean-up's clear_magic
+# step tested `unless checkprep`, so it never released anything, and the
+# before_dying block tested `if XMLData.prepared_spell`, so it sent 'release
+# spell' at every exit: 713 of 1,009 such exits in the logs got the game's
+# "You aren't preparing a spell." (Alexzander 2026-12-09 10:45:30 UTC).
+# ===========================================================================
+RSpec.describe 'Releasing magic when combat-trainer finishes' do
+  before(:each) { ct_setup }
+
+  # The game's two replies to 'release spell', from the logs.
+  let(:released_reply) { "You let your concentration lapse and feel the spell's energies dissipate." }
+  let(:nothing_prepared_reply) { "You aren't preparing a spell." }
+
+  # Every command combat-trainer sent with DRC.bput, in order. 'release spell'
+  # gets the game's reply for what is prepared.
+  let(:sent) { [] }
+
+  before(:each) do
+    allow(DRC).to receive(:bput) do |command, *_matches|
+      sent << command
+      if command == 'release spell'
+        XMLData.prepared_spell == 'None' ? nothing_prepared_reply : released_reply
+      else
+        'Roundtime'
+      end
+    end
+  end
+
+  describe "SpellProcess's clear_magic clean-up step" do
+    # A real SpellProcess holding only what the clean-up step reads.
+    def spell_process(symbiosis: false)
+      process = SpellProcess.allocate
+      { settings: OpenStruct.new(cyclic_no_release: []), tk_ammo: nil, regalia_array: nil, symbiosis: symbiosis }
+        .each { |name, value| process.instance_variable_set(:"@#{name}", value) }
+      process
+    end
+
+    # A real GameState at the clean-up's clear_magic step.
+    def clear_magic_state
+      state = GameState.allocate
+      state.instance_variable_set(:@clean_up_step, 'clear_magic')
+      state
+    end
+
+    it "sends no 'release spell' when the game shows 'None' prepared, but still releases mana" do
+      XMLData.prepared_spell = 'None'
+      state = clear_magic_state
+
+      expect(spell_process.execute(state)).to be(true)
+
+      expect(sent).to eq(['release mana'])
+      expect(state.clean_up_step).to eq('dismiss_pet')
+    end
+
+    it 'releases the spell and the mana when the game shows a spell prepared' do
+      XMLData.prepared_spell = 'Fire Shards'
+
+      spell_process.execute(clear_magic_state)
+
+      expect(sent).to eq(['release spell', 'release mana'])
+    end
+
+    it 'releases a symbiosis too, after the spell and the mana' do
+      XMLData.prepared_spell = 'Fire Shards'
+
+      spell_process(symbiosis: true).execute(clear_magic_state)
+
+      expect(sent).to eq(['release spell', 'release mana', 'release symb'])
+    end
+
+    it "releases mana and a symbiosis with 'None' prepared, still without 'release spell'" do
+      XMLData.prepared_spell = 'None'
+
+      spell_process(symbiosis: true).execute(clear_magic_state)
+
+      expect(sent).to eq(['release mana', 'release symb'])
+    end
+
+    it 'releases the cyclic spells first, as before' do
+      XMLData.prepared_spell = 'Fire Shards'
+      order = []
+      allow(DRCA).to receive(:release_cyclics) { order << :cyclics }
+      allow(DRC).to receive(:bput) { |command, *_| order << command }
+
+      spell_process.execute(clear_magic_state)
+
+      expect(order).to eq([:cyclics, 'release spell', 'release mana'])
+    end
+
+    it 'sends no release at all while the Thief is still unseen after a safety Vanish' do
+      XMLData.prepared_spell = 'Fire Shards'
+      $invisible = true
+      state = clear_magic_state
+      state.note_vanish_escape
+
+      expect(spell_process(symbiosis: true).execute(state)).to be(true)
+
+      expect(sent).to be_empty
+      expect(state.clean_up_step).to eq('dismiss_pet')
+    end
+
+    it 'releases as usual once the Thief is seen again after the Vanish' do
+      XMLData.prepared_spell = 'Fire Shards'
+      state = clear_magic_state
+      state.note_vanish_escape
+
+      spell_process.execute(state)
+
+      expect(sent).to eq(['release spell', 'release mana'])
+    end
+  end
+
+  describe 'the before_dying block' do
+    # Runs the code after GameState (the before_dying block and the entry
+    # point) with a CombatTrainer double, then the before_dying block, and
+    # returns what it sent with fput.
+    def run_teardown(hidden_after_vanish: false)
+      fputs = []
+      at_exit_blocks = []
+      allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
+      # Another spec redefines the top-level before_dying as a no-op; hand the
+      # block to Script.at_exit as the harness's own does.
+      allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
+      allow(TOPLEVEL_BINDING.receiver).to receive(:fput) { |command| fputs << command }
+      stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
+      allow(CombatTrainer).to receive(:new)
+        .and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: hidden_after_vanish))
+      run_lic_entry('combat-trainer.lic', 'GameState')
+      $COMBAT_TRAINER = CombatTrainer.new
+      at_exit_blocks.each(&:call)
+      fputs
+    ensure
+      $COMBAT_TRAINER = nil
+    end
+
+    it "sends no 'release spell' when the game shows 'None' prepared" do
+      XMLData.prepared_spell = 'None'
+
+      expect(run_teardown).not_to include('release spell')
+    end
+
+    it "sends 'release spell' when the game shows a spell prepared" do
+      XMLData.prepared_spell = 'Fire Shards'
+
+      expect(run_teardown).to include('release spell')
+    end
+
+    it "sends no 'release spell' while still unseen after a safety Vanish, even with a spell prepared" do
+      XMLData.prepared_spell = 'Fire Shards'
+
+      expect(run_teardown(hidden_after_vanish: true)).not_to include('release spell')
     end
   end
 end
