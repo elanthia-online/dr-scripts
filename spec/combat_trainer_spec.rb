@@ -2018,6 +2018,8 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       $server_buffer = []
       Harness::DRSkill._set_xp('Small Blunt', 0)
       allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(true)
+      # The melee attack goes to a live creature by id, so one is in the room.
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
     end
 
     after(:each) { $server_buffer = [] }
@@ -6989,26 +6991,33 @@ RSpec.describe AttackProcess do
       end
 
       it 'marks the weapon unloaded and restarts the firing count before a melee attack' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
         attack = build_attack(firing_check: 2)
         gs = gs_double('loaded=': nil)
         sent = game_answers
 
         attack.execute(gs)
 
-        expect(sent).to eq(['attack'])
+        expect(sent).to eq(['attack #46502818'])
         expect(gs).to have_received(:loaded=).with(false)
         expect(attack.instance_variable_get(:@firing_check)).to eq(0)
       end
     end
 
     describe '#attack_melee' do
+      # The attack goes to a live creature by id, last in the command; this one is the
+      # jeol moradu Gorkus attacked by id (2026-12-12).
+      before(:each) do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
+      end
+
       it 'sends the melee verb and counts the attack as an action' do
         gs = gs_double(melee_attack_verb: 'slice')
         sent = game_answers
 
         build_attack.send(:attack_melee, nil, gs)
 
-        expect(sent).to eq(['slice'])
+        expect(sent).to eq(['slice #46502818'])
         expect(gs).to have_received(:action_taken)
       end
 
@@ -7018,7 +7027,7 @@ RSpec.describe AttackProcess do
 
         build_attack.send(:attack_melee, nil, gs)
 
-        expect(sent).to eq(['jab left'])
+        expect(sent).to eq(['jab left #46502818'])
       end
 
       it 'hides first, then attacks the ambush location once hidden' do
@@ -7031,7 +7040,7 @@ RSpec.describe AttackProcess do
         attack.send(:attack_melee, nil, gs)
 
         expect(DRC).to have_received(:hide?).with('hide')
-        expect(sent).to eq(['attack head'])
+        expect(sent).to eq(['attack head #46502818'])
       end
 
       it 'backstabs, not the ambush location, when both are set and the creature can be stabbed' do
@@ -7042,7 +7051,7 @@ RSpec.describe AttackProcess do
 
         attack.send(:attack_melee, nil, gs)
 
-        expect(sent).to eq(['backstab'])
+        expect(sent).to eq(['backstab #46502818'])
       end
 
       it 'attacks the ambush location instead of backstabbing a creature that cannot be stabbed' do
@@ -7053,7 +7062,7 @@ RSpec.describe AttackProcess do
 
         attack.send(:attack_melee, nil, gs)
 
-        expect(sent).to eq(['attack back'])
+        expect(sent).to eq(['attack back #46502818'])
       end
 
       it "sends 'ambush stun' in place of the verb while training it" do
@@ -7064,7 +7073,7 @@ RSpec.describe AttackProcess do
 
         attack.send(:attack_melee, nil, gs)
 
-        expect(sent).to eq(['ambush stun'])
+        expect(sent).to eq(['ambush stun #46502818'])
       end
 
       it 'sends the plain verb when the hide before a backstab failed' do
@@ -7077,80 +7086,173 @@ RSpec.describe AttackProcess do
         attack.send(:attack_melee, nil, gs)
 
         expect(DRC).to have_received(:hide?).with('hide')
-        expect(sent).to eq(['attack'])
+        expect(sent).to eq(['attack #46502818'])
       end
 
       # 'flying too high for you to attack' is the script's own pattern; no log line is
       # quoted for it. The FACE #id replies are real (Gorkus at the jeol moradus,
-      # 2026-12-12). A creature is flying when its <crtrStatus> says so.
+      # 2026-12-12). A creature is flying when its <crtrStatus> says so; a bat whose
+      # status does not say so (yet) can still draw the reply.
       context 'when the creature flies too high to attack' do
         def flying_bat(id = 801)
           Lich::DragonRealms::CreatureInstance.new(id, 'bat', 'cave bat', statuses: ['flying'])
+        end
+
+        def unflagged_bat(id = 801)
+          Lich::DragonRealms::CreatureInstance.new(id, 'bat', 'cave bat')
         end
 
         def moradu(id)
           Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
         end
 
+        let(:too_high) { 'The bat is flying too high for you to attack.' }
         let(:turned) { 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!' }
 
         it 'turns to a creature that is not flying, by id, and does not wait' do
-          Lich::DragonRealms::Creature._set_room([flying_bat, moradu(46502830)])
+          Lich::DragonRealms::Creature._set_room([unflagged_bat, moradu(46502830)])
           attack, = attack_recording_fput
-          sent = game_answers('attack'         => 'The bat is flying too high for you to attack.',
+          sent = game_answers('attack #801'    => too_high,
                               'face #46502830' => turned)
 
           attack.send(:attack_melee, nil, gs_double)
 
-          expect(sent).to eq(['attack', 'face #46502830'])
+          expect(sent).to eq(['attack #801', 'face #46502830'])
           expect(attack).not_to have_received(:pause)
         end
 
         it 'never turns to a creature the ignored_npcs setting names, or to another flying one' do
           pet = Lich::DragonRealms::CreatureInstance.new(905, 'warrior', 'lean alfar warrior')
-          Lich::DragonRealms::Creature._set_room([pet, flying_bat, flying_bat(802), moradu(46502830)])
+          Lich::DragonRealms::Creature._set_room([pet, unflagged_bat, flying_bat(802), moradu(46502830)])
           attack, = attack_recording_fput
-          sent = game_answers('attack'         => 'The bat is flying too high for you to attack.',
+          sent = game_answers('attack #801'    => too_high,
                               'face #46502830' => turned)
 
           attack.send(:attack_melee, nil, gs_double(ignored_npcs: ['alfar warrior']))
 
-          expect(sent).to eq(['attack', 'face #46502830'])
+          expect(sent).to eq(['attack #801', 'face #46502830'])
         end
 
         it 'sends nothing more and waits 5 seconds when every other creature is flying or ignored' do
           pet = Lich::DragonRealms::CreatureInstance.new(905, 'warrior', 'lean alfar warrior')
           Lich::DragonRealms::Creature._set_room([pet, flying_bat])
           attack, = attack_recording_fput
-          sent = game_answers('attack' => 'The bat is flying too high for you to attack.')
+          sent = game_answers('attack #801' => too_high)
 
           attack.send(:attack_melee, nil, gs_double(ignored_npcs: ['alfar warrior']))
 
-          expect(sent).to eq(['attack'])
+          expect(sent).to eq(['attack #801'])
           expect(attack).to have_received(:pause).with(5)
         end
 
         it 'sends nothing more and waits 5 seconds when the only other creature is hidden' do
           Lich::DragonRealms::Creature._set_room([flying_bat, Lich::DragonRealms::CreatureInstance.new(46502831, 'moradu', 'jeol moradu', statuses: ['hidden'])])
           attack, = attack_recording_fput
-          sent = game_answers('attack' => 'The bat is flying too high for you to attack.')
+          sent = game_answers('attack #801' => too_high)
 
           attack.send(:attack_melee, nil, gs_double)
 
-          expect(sent).to eq(['attack'])
+          expect(sent).to eq(['attack #801'])
           expect(attack).to have_received(:pause).with(5)
         end
 
         it 'waits 5 seconds when the creature it turns to has melted away and none is left' do
-          Lich::DragonRealms::Creature._set_room([flying_bat, moradu(46502894)])
+          Lich::DragonRealms::Creature._set_room([unflagged_bat, moradu(46502894)])
           attack, = attack_recording_fput
-          sent = game_answers('attack'         => 'The bat is flying too high for you to attack.',
+          sent = game_answers('attack #801'    => too_high,
                               'face #46502894' => 'Face what?')
 
           attack.send(:attack_melee, nil, gs_double)
 
-          expect(sent).to eq(['attack', 'face #46502894'])
+          expect(sent).to eq(['attack #801', 'face #46502894'])
           expect(attack).to have_received(:pause).with(5)
+        end
+
+        it 'attacks a creature on the ground before one whose status says it flies' do
+          Lich::DragonRealms::Creature._set_room([flying_bat, moradu(46502830)])
+          attack, = attack_recording_fput
+          sent = game_answers
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack #46502830'])
+        end
+
+        it 'passes over the bat that flew too high on the next attack, while another creature is there' do
+          Lich::DragonRealms::Creature._set_room([unflagged_bat, moradu(46502830)])
+          attack, = attack_recording_fput
+          sent = game_answers('attack #801'    => too_high,
+                              'face #46502830' => turned)
+          attack.send(:attack_melee, nil, gs_double)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack #801', 'face #46502830', 'attack #46502830'])
+        end
+
+        it 'attacks the bat that flew too high again once nothing else is left to attack' do
+          Lich::DragonRealms::Creature._set_room([unflagged_bat, moradu(46502830)])
+          attack, = attack_recording_fput
+          sent = game_answers('attack #801'    => too_high,
+                              'face #46502830' => turned)
+          attack.send(:attack_melee, nil, gs_double)
+          Lich::DragonRealms::Creature._set_room([unflagged_bat])
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack #801', 'face #46502830', 'attack #801'])
+        end
+
+        it 'forgets the bat that flew too high once it leaves, and attacks it first when it comes back' do
+          Lich::DragonRealms::Creature._set_room([unflagged_bat, moradu(46502830)])
+          attack, = attack_recording_fput
+          sent = game_answers('attack #801'    => too_high,
+                              'face #46502830' => turned)
+          attack.send(:attack_melee, nil, gs_double)
+          $server_buffer = []
+          Lich::DragonRealms::Creature._set_room([moradu(46502830)])
+          attack.send(:attack_melee, nil, gs_double)
+          Lich::DragonRealms::Creature._set_room([unflagged_bat, moradu(46502830)])
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack #801', 'face #46502830', 'attack #46502830', 'attack #801', 'face #46502830'])
+        end
+
+        it 'keeps the bat that flew too high once, however often it does' do
+          Lich::DragonRealms::Creature._set_room([unflagged_bat])
+          attack, = attack_recording_fput
+          game_answers('attack #801' => too_high)
+
+          3.times { attack.send(:attack_melee, nil, gs_double) }
+
+          expect(attack.instance_variable_get(:@too_high_ids)).to eq([801])
+        end
+
+        it 'does not pass over a creature when only another player says it flies too high' do
+          Lich::DragonRealms::Creature._set_room([unflagged_bat, moradu(46502830)])
+          attack, = attack_recording_fput
+          sent = game_answers('attack #801' => 'Kalros says, "The bat is flying too high for you to attack."')
+          attack.send(:attack_melee, nil, gs_double)
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack #801', 'attack #801'])
+        end
+
+        it 'does not pass over the creature it attacked when the "flying too high" line came before the attack' do
+          Lich::DragonRealms::Creature._set_room([unflagged_bat, moradu(46502830)])
+          attack, = attack_recording_fput
+          $server_buffer << too_high
+          sent = game_answers('face #801' => turned)
+          attack.send(:attack_melee, nil, gs_double)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack #801', 'face #801', 'attack #801'])
         end
       end
 
@@ -7158,11 +7260,11 @@ RSpec.describe AttackProcess do
         attack = build_attack
         allow(attack).to receive(:hiding?).and_return(true)
         gs = gs_double(backstab?: true, npcs: %w[rat goblin], unstabbable: nil, 'no_stab_current_mob=': nil)
-        sent = game_answers('backstab' => "You can't backstab that.")
+        sent = game_answers('backstab #46502818' => "You can't backstab that.")
 
         attack.send(:attack_melee, nil, gs)
 
-        expect(sent).to eq(['backstab'])
+        expect(sent).to eq(['backstab #46502818'])
         expect(gs).to have_received(:no_stab_current_mob=).with(true)
         expect(gs).not_to have_received(:unstabbable)
       end
@@ -7172,11 +7274,152 @@ RSpec.describe AttackProcess do
         $right_hand = 'wooden torch'
         attack, fputs = attack_recording_fput
         gs = gs_double(weapon_name: 'sword')
-        game_answers('attack' => 'You need two hands to wield this weapon.')
+        game_answers('attack #46502818' => 'You need two hands to wield this weapon.')
 
         attack.send(:attack_melee, nil, gs)
 
         expect(fputs).to eq(['stow right'])
+      end
+    end
+
+    # The melee attack names a live creature by id, last in the command, and picks it
+    # again right before the send. The ids and creature names are Gorkus's jeol moradus
+    # (2026-12-12); 'You cannot figure out how to do that.' is the game's answer to a
+    # command with the id out of place, from the same session.
+    describe '#attack_melee at a creature by id' do
+      def moradu(id, **flags)
+        Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+      end
+
+      it 'passes over a creature the ignored_npcs setting names' do
+        pet = Lich::DragonRealms::CreatureInstance.new(905, 'warrior', 'lean alfar warrior')
+        Lich::DragonRealms::Creature._set_room([pet, moradu(46513978)])
+        sent = game_answers
+
+        build_attack.send(:attack_melee, nil, gs_double(melee_attack_verb: 'jab', ignored_npcs: ['alfar warrior']))
+
+        expect(sent).to eq(['jab #46513978'])
+      end
+
+      it 'passes over a hidden creature' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513970, statuses: ['hidden']), moradu(46513978)])
+        sent = game_answers
+
+        build_attack.send(:attack_melee, nil, gs_double)
+
+        expect(sent).to eq(['attack #46513978'])
+      end
+
+      it 'sends nothing, hides not, chooses no verb and counts no attack when no creature can be attacked' do
+        allow(DRC).to receive(:hide?).and_return(true)
+        Lich::DragonRealms::Creature._set_room([moradu(46513970, statuses: ['hidden'])])
+        gs = gs_double(backstab?: true)
+        sent = game_answers
+
+        build_attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to be_empty
+        expect(DRC).not_to have_received(:hide?)
+        expect(gs).not_to have_received(:melee_attack_verb)
+        expect(gs).not_to have_received(:action_taken)
+      end
+
+      it 'sends nothing while the only creature has no name yet' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46520392, nil, nil)])
+        sent = game_answers
+
+        build_attack.send(:attack_melee, nil, gs_double)
+
+        expect(sent).to be_empty
+      end
+
+      it 'does not act on an older game line when it sends nothing' do
+        Lich::DragonRealms::Creature._set_room([])
+        $server_buffer = ["You aren't close enough to attack.", 'The bat is flying too high for you to attack.']
+        attack, = attack_recording_fput
+        gs = gs_double
+        sent = game_answers
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to be_empty
+        expect(gs).not_to have_received(:engage)
+        expect(attack).not_to have_received(:pause)
+      end
+
+      it 'sends nothing after a failed maneuver when no creature can be attacked' do
+        Lich::DragonRealms::Creature._set_room([])
+        $server_buffer = ["You aren't close enough to attack."]
+        gs = gs_double
+        allow(gs).to receive(:use_charged_maneuver).with('cleave').and_return(false)
+        sent = game_answers
+
+        build_attack.send(:attack_melee, 'cleave', gs)
+
+        expect(sent).to be_empty
+        expect(gs).not_to have_received(:engage)
+      end
+
+      it 'attacks the next live creature when the first dies while the verb is chosen' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513970), moradu(46513978)])
+        gs = gs_double
+        allow(gs).to receive(:melee_attack_verb) do
+          Lich::DragonRealms::Creature._set_room([moradu(46513970, dead: true), moradu(46513978)])
+          'slice'
+        end
+        sent = game_answers
+
+        build_attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['slice #46513978'])
+      end
+
+      it 'sends nothing and counts no attack when the only creature dies during the hide' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513970)])
+        allow(DRC).to receive(:hide?) do
+          Lich::DragonRealms::Creature._set_room([moradu(46513970, dead: true)])
+          true
+        end
+        attack = build_attack
+        allow(attack).to receive(:hiding?).and_return(true)
+        gs = gs_double(backstab?: true)
+        sent = game_answers
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to be_empty
+        expect(gs).not_to have_received(:action_taken)
+      end
+
+      it 'sends once, to no other creature, when the game cannot figure out the command' do
+        Lich::DragonRealms::Creature._set_room([moradu(46518186), moradu(46518190)])
+        sent = game_answers('attack #46518186' => 'You cannot figure out how to do that.')
+
+        build_attack.send(:attack_melee, nil, gs_double)
+
+        expect(sent).to eq(['attack #46518186'])
+      end
+
+      # 'Face what?' is FACE's reply to a departed id; what an attack at one gets is not
+      # known yet, so the attack reads no reply as a departed or dead creature.
+      it "sends once, to no other creature, when the attack draws FACE's \"Face what?\"" do
+        Lich::DragonRealms::Creature._set_room([moradu(46502894), moradu(46502830)])
+        sent = game_answers('attack #46502894' => 'Face what?')
+
+        build_attack.send(:attack_melee, nil, gs_double)
+
+        expect(sent).to eq(['attack #46502894'])
+      end
+
+      it 'drops the space a blank ambush location leaves' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        attack = build_attack(ambush_location: nil)
+        allow(attack).to receive(:hiding?).and_return(true)
+        sent = game_answers
+
+        attack.send(:attack_melee, nil, gs_double(ambush?: true))
+
+        expect(sent).to eq(['attack #46513978'])
       end
     end
 
