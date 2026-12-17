@@ -3713,6 +3713,273 @@ RSpec.describe GameState do
     end
   end
 
+  describe '#stomp replies' do
+    include GameLineFeed
+
+    # A circle 150 barbarian facing a jeol moradu, electing War Stomp to engage, with
+    # the ability ready.
+    def ready_stomper(heitak: false)
+      DRStats.guild = 'Barbarian'
+      DRStats.circle = 150
+      DRRoom.npcs = ['moradu']
+      DRSpells._set_active_spells(heitak ? { 'Heitak' => 30 } : {})
+      Flags['war-stomp-ready'] = true
+      gs = GameState.allocate
+      gs.instance_variable_set(:@stomp_to_engage, true)
+      gs.instance_variable_set(:@stomp_on_cooldown, false)
+      gs.instance_variable_set(:@ignored_npcs, [])
+      gs.instance_variable_set(:@retreating, false)
+      gs
+    end
+
+    # Real War Stomp lines (Gorkus and Jazriel at the jeol moradu, 2026).
+    let(:togpower_leap) do
+      'Bringing your prodigious Togpower to bear on a jeol moradu, you launch yourself into the air.  ' \
+        'You crest the arc of your leap and plummet like a majestic, smooth meteor!'
+    end
+    let(:not_ready) { 'You are not ready to perform another War Stomp on the jeol moradu.' }
+    let(:turned) { 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!' }
+
+    context 'when the game sends no listed reply (DRC.bput times out)' do
+      it 'does not count a stomp, but waits for the ready line before stomping again' do
+        gs = ready_stomper
+        sent = bput_replying
+
+        expect(gs.stomp).to be false
+
+        expect(Flags['war-stomp-ready']).to be false
+        expect(gs.stomp).to be false
+        expect(sent).to eq(['stomp'])
+      end
+
+      it 'sends no Heitak follow-up' do
+        gs = ready_stomper(heitak: true)
+        sent = bput_replying
+
+        gs.stomp
+
+        expect(sent).to eq(['stomp'])
+        expect(sent_messages).to be_empty
+      end
+
+      it 'lets engage go on to advance on the target' do
+        gs = ready_stomper
+        gs.instance_variable_set(:@innocence_mode, false)
+        sent = bput_replying
+
+        gs.engage
+
+        expect(sent).to eq(%w[stomp engage])
+      end
+    end
+
+    context 'when the stomp goes off' do
+      it 'returns true and resets war-stomp-ready until the ready line' do
+        gs = ready_stomper
+        sent = bput_replying(togpower_leap)
+
+        expect(gs.stomp).to be true
+
+        expect(Flags['war-stomp-ready']).to be false
+        expect(sent).to eq(['stomp'])
+      end
+
+      it 'counts every logged flavour of the leap' do
+        [togpower_leap,
+         'You set yourself, poised for the opportunity that will see you vanquish your adversary.  ' \
+         'You dart forward and launch into a sinuous leap toward a jeol moradu, your crooked tail serving as a rudder!',
+         'You begin sprinting forward, feeling as the wind, too fleet to be bound to earth.  ' \
+         'You whip through the air, vaulting over a jeol moradu and hurtling behind it with a double kick!'].each do |leap|
+          gs = ready_stomper
+          bput_replying(leap)
+
+          expect(gs.stomp).to be(true), leap
+        end
+      end
+
+      it 'with Heitak, faces the next target and stomps again, waiting for each reply' do
+        gs = ready_stomper(heitak: true)
+        answered = []
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          reply = game_reply([togpower_leap, turned], patterns)
+          answered << [command, reply]
+          reply
+        end
+
+        expect(gs.stomp).to be true
+
+        expect(answered).to eq([['stomp', 'Bringing your prodigious Togpower to bear on'],
+                                ['face next', 'You turn to face'],
+                                ['stomp', 'Bringing your prodigious Togpower to bear on']])
+        expect(sent_messages).to be_empty
+      end
+
+      it 'with Heitak, the follow-up FACE NEXT also knows there is no other target' do
+        { 'There is nothing else to face!' => 'There is nothing else to face', 'Face what?' => 'Face what' }.each do |face_line, matched|
+          gs = ready_stomper(heitak: true)
+          answered = []
+          allow(DRC).to receive(:bput) do |command, *patterns|
+            reply = game_reply(command == 'face next' ? [face_line] : [togpower_leap], patterns)
+            answered << [command, reply]
+            reply
+          end
+
+          gs.stomp
+
+          expect(answered[1]).to eq(['face next', matched])
+        end
+      end
+    end
+
+    context 'when the game says War Stomp is not ready' do
+      it 'returns false and leaves war-stomp-ready set' do
+        ['You are not ready to perform another War Stomp.', not_ready, 'You are too fatigued to perform a War Stomp.'].each do |line|
+          gs = ready_stomper
+          bput_replying(line)
+
+          expect(gs.stomp).to be(false), line
+          expect(Flags['war-stomp-ready']).to be(true), line
+        end
+      end
+    end
+
+    context 'when the character does not know War Stomp' do
+      it 'turns War Stomp off for the rest of the run and says so' do
+        gs = ready_stomper
+        gs.instance_variable_set(:@stomp_on_cooldown, true)
+        bput_replying('You have not yet been taught the proper techniques to perform a War Stomp.')
+        told = []
+        allow(DRC).to receive(:message) { |text| told << text }
+
+        expect(gs.stomp).to be false
+
+        expect(Flags.flags.key?('war-stomp-ready')).to be false
+        expect(gs.instance_variable_get(:@stomp_to_engage)).to be false
+        expect(gs.instance_variable_get(:@stomp_on_cooldown)).to be false
+        expect(told).to eq(['You have elected to War Stomp, but you do not know the ability. Learn it or remove war_stomp_on_cooldown from your yaml'])
+      end
+    end
+
+    context 'when the target is gone before the stomp lands' do
+      it 'returns false and leaves war-stomp-ready set' do
+        gs = ready_stomper
+        bput_replying('What are you trying to attack?')
+
+        expect(gs.stomp).to be false
+
+        expect(Flags['war-stomp-ready']).to be true
+      end
+    end
+
+    context 'when another player quotes a stomp line' do
+      it 'is not a stomp: the real not-ready reply that follows decides' do
+        quoted = 'You set yourself, poised for the opportunity that will see you vanquish your adversary.'
+        sprinting = 'You begin sprinting forward, feeling as the wind, too fleet to be bound to earth.'
+        ["[General][Mallory] \"#{quoted}\"", "Mallory says, \"#{quoted}\"", "Mallory whispers, \"#{togpower_leap}\"",
+         "Mallory says, \"#{sprinting}\""].each do |spoof|
+          gs = ready_stomper(heitak: true)
+          sent = bput_replying(spoof, not_ready)
+
+          expect(gs.stomp).to be(false), spoof
+          expect(Flags['war-stomp-ready']).to be(true), spoof
+          expect(sent).to eq(['stomp']), spoof
+        end
+      end
+    end
+  end
+
+  describe '#pounce replies' do
+    include GameLineFeed
+
+    # A ranger facing a jeol moradu, electing to pounce to engage, with the ability ready.
+    def ready_pouncer
+      DRStats.guild = 'Ranger'
+      DRRoom.npcs = ['moradu']
+      Flags['pounce-ready'] = true
+      gs = GameState.allocate
+      gs.instance_variable_set(:@pounce_on_cooldown, false)
+      gs.instance_variable_set(:@pounce_to_engage, true)
+      gs.instance_variable_set(:@ignored_npcs, [])
+      gs.instance_variable_set(:@retreating, false)
+      gs
+    end
+
+    # The logged reply to POUNCE from a character who cannot pounce (Mahtra and Refia, 2026).
+    let(:pounce_on_nothing) { 'Doing your best impression of a house cat, you pounce on absolutely nothing at all.' }
+
+    context 'when the game sends no listed reply (DRC.bput times out)' do
+      it 'does not count a pounce, but waits for the ready line before pouncing again' do
+        gs = ready_pouncer
+        sent = bput_replying
+
+        expect(gs.pounce).to be false
+
+        expect(Flags['pounce-ready']).to be false
+        expect(gs.pounce).to be false
+        expect(sent).to eq(['pounce'])
+      end
+    end
+
+    context 'when the pounce lands' do
+      # No pounce success line has been logged; these follow the shapes the script matches.
+      it 'returns true and resets pounce-ready until the ready line' do
+        ['You angle yourself to knock the jeol moradu to the ground.', 'You spring towards a jeol moradu, with the grace of a hunting cat.'].each do |landed|
+          gs = ready_pouncer
+          bput_replying(landed)
+
+          expect(gs.pounce).to be(true), landed
+          expect(Flags['pounce-ready']).to be(false), landed
+        end
+      end
+    end
+
+    context 'when the game says the character cannot pounce' do
+      it 'stops pouncing for the rest of the run' do
+        gs = ready_pouncer
+        bput_replying(pounce_on_nothing)
+
+        expect(gs.pounce).to be false
+
+        expect(Flags.flags.key?('pounce-ready')).to be false
+      end
+    end
+
+    context 'when the ability is still recovering' do
+      # Script literal: no logged line.
+      it 'returns false and leaves pounce-ready set' do
+        gs = ready_pouncer
+        bput_replying("You're too tired from the last time you pounced on some prey.")
+
+        expect(gs.pounce).to be false
+
+        expect(Flags['pounce-ready']).to be true
+      end
+    end
+
+    context 'when another player quotes the cannot-pounce reply' do
+      it 'keeps pouncing' do
+        ["[General][Mallory] \"#{pounce_on_nothing}\"", "Mallory says, \"#{pounce_on_nothing}\""].each do |spoof|
+          gs = ready_pouncer
+          bput_replying(spoof, 'What are you trying to attack?')
+
+          expect(gs.pounce).to be(false), spoof
+          expect(Flags['pounce-ready']).to be(true), spoof
+        end
+      end
+    end
+
+    context 'when another player quotes a pounce landing' do
+      it 'is not a pounce' do
+        gs = ready_pouncer
+        bput_replying('Mallory says, "You angle yourself to knock the jeol moradu to the ground."', 'What are you trying to attack?')
+
+        expect(gs.pounce).to be false
+
+        expect(Flags['pounce-ready']).to be true
+      end
+    end
+  end
+
   # ---- skill_done? ----
 
   describe '#skill_done?' do

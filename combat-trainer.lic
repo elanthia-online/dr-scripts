@@ -7225,6 +7225,49 @@ class GameState
   # alone they can't tell a window that opened after an unused one passed from one that
   # passed.
   WHIRLWIND_WINDOW_FLAG = 'ct-barbarian-whirlwind-window'
+  # The replies to STOMP that mean the War Stomp went off: the opening line of each
+  # flavour of the leap. Patterns that were not anchored are tied to the start of the
+  # game's own line with no quote before the text, so another player's speech or ESP
+  # quoting one does not count as a stomp.
+  STOMP_SUCCESS_REPLIES = [
+    /^As you feel your inner fire/,
+    /^With a heaving flex of masterfully controlled muscles/,
+    /^[^"]*?You leap forward, kicking in a somersault/,
+    /^[^"]*?You begin sprinting forward, feeling as the wind/,
+    /^[^"]*?You spring lightly into the air. For one frozen moment/,
+    /^[^"]*?Like a dust devil sent by Gizzbolf, you hop spinning wildly into the air/,
+    /^[^"]*?Bringing your prodigious Togpower to bear on/,
+    /^[^"]*?Swift and agile, you handspring into an easy/,
+    /^[^"]*?You crouch for but a heartbeat, and then leap with the acrobatic ease/,
+    /^[^"]*?Like an indefatigable avatar of Coshivi, you lope across the distance/,
+    /^[^"]*?You set yourself, poised for the opportunity that will see you vanquish your adversary/,
+    /^You barrel forward with the savage momentum of a charging boar/,
+    /^You rush toward/,
+    /^Dashing forward with increasing speed and length of stride/,
+    /^You advance toward/,
+    /^You surge forward in a storm of destructive fury/
+  ].freeze
+  # The replies to STOMP that mean the War Stomp is not ready yet (cooldown or fatigue).
+  STOMP_NOT_READY_REPLIES = [/^You are not ready to perform another War Stomp/, /^You are too fatigued to perform a War Stomp/].freeze
+  # The replies to STOMP that mean the character does not know War Stomp.
+  STOMP_NOT_KNOWN_REPLIES = [/^You have not yet been taught the proper techniques to perform a War Stomp/, /^Stomp where/].freeze
+  # The game's answer to STOMP or POUNCE when there is nothing to attack.
+  NOTHING_TO_ATTACK_REPLY = /^What are you trying to attack/
+  # Every reply #stomp waits for after STOMP.
+  STOMP_REPLIES = (STOMP_SUCCESS_REPLIES + STOMP_NOT_READY_REPLIES + [NOTHING_TO_ATTACK_REPLY] + STOMP_NOT_KNOWN_REPLIES).freeze
+  # The replies to POUNCE that mean the pounce landed. No pounce success line has been
+  # logged by the fleet; these are the shapes the script has always matched. Anchored
+  # as STOMP_SUCCESS_REPLIES are.
+  POUNCE_SUCCESS_REPLIES = [/^[^"]*?You angle yourself to knock .* to the ground/, /^You spring towards .*, with the/].freeze
+  # The game's answer to POUNCE from a character who cannot pounce.
+  POUNCE_NOT_KNOWN_REPLY = /^[^"]*?Doing your best impression of a house cat, you pounce on absolutely nothing at all/
+  # The game's answer to POUNCE while the ability is still recovering.
+  POUNCE_NOT_READY_REPLY = /^[^"]*?You're too tired from the last time you pounced on some prey/
+  # Every reply #pounce waits for after POUNCE.
+  POUNCE_REPLIES = (POUNCE_SUCCESS_REPLIES + [NOTHING_TO_ATTACK_REPLY, POUNCE_NOT_KNOWN_REPLY, POUNCE_NOT_READY_REPLY]).freeze
+  # The replies to FACE NEXT: turned to a new target, nothing else to turn to, or nothing
+  # to face at all.
+  FACE_NEXT_REPLIES = [/^You turn to face/, /^There is nothing else to face/, /^Face what/].freeze
 
   attr_accessor :action_count, :aim_queue, :analyze_combo_array, :blessed_room, :cast_timer,
                 :casting, :casting_cfb, :casting_cfw, :casting_nr, :casting_consume, :casting_cyclic, :casting_moonblade,
@@ -7991,75 +8034,89 @@ class GameState
     use_charged_maneuver(@charged_maneuvers['Shield Usage'])
   end
 
+  # Starts a War Stomp on the current target (to close to melee, or on cooldown, as the
+  # stomp_to_engage and war_stomp_on_cooldown settings choose) when the ability is ready.
+  # Only a reply in STOMP_SUCCESS_REPLIES counts as a stomp. Then the war-stomp-ready
+  # flag is reset until the game's ready line sets it again, and with Heitak active a
+  # second stomp follows: FACE NEXT, then STOMP whatever FACE NEXT answered (the follow-up
+  # replies are waited for but change nothing).
+  #
+  # When the game sends none of STOMP_REPLIES (DRC.bput timed out, '') the stomp is not
+  # counted and no Heitak follow-up is sent, but the flag is still reset: in the logged
+  # timeouts the stomp had gone off and only its reply was missed, and a set flag would
+  # resend STOMP on every pass while it recovers.
+  #
+  # A reply that says War Stomp is not known turns it off for the rest of the run
+  # (message printed).
+  #
+  # @return [Boolean, nil] true when the stomp went off; false when it did not (not a
+  #   barbarian of circle 100 or more, nothing to attack, not elected, not ready, not
+  #   known, or no reply); nil while retreating
+  # @note Sends game commands (STOMP; with Heitak also FACE NEXT and STOMP) and waits
+  #   for roundtime before the Heitak follow-up.
   def stomp
     return if retreating?
     return false unless DRStats.barbarian? && DRStats.circle >= 100 # basic qualifications for use
     return false unless npcs.any? # We should have an NPC to pounce on
     return false unless (@stomp_to_engage || @stomp_on_cooldown) && Flags['war-stomp-ready'] # ability is off cooldown and we've elected to use it
 
-    case DRC.bput("stomp",
-                  /^As you feel your inner fire/,
-                  /^With a heaving flex of masterfully controlled muscles/,
-                  /You leap forward, kicking in a somersault/,
-                  /You begin sprinting forward, feeling as the wind/,
-                  /You spring lightly into the air. For one frozen moment/,
-                  /Like a dust devil sent by Gizzbolf, you hop spinning wildly into the air/,
-                  /Bringing your prodigious Togpower to bear on/,
-                  /Swift and agile, you handspring into an easy/,
-                  /You crouch for but a heartbeat, and then leap with the acrobatic ease/,
-                  /Like an indefatigable avatar of Coshivi, you lope across the distance/,
-                  /You set yourself, poised for the opportunity that will see you vanquish your adversary/,
-                  /^You barrel forward with the savage momentum of a charging boar/,
-                  /^You rush toward/,
-                  /^Dashing forward with increasing speed and length of stride/,
-                  /^You advance toward/,
-                  /^You surge forward in a storm of destructive fury/,
-                  /^You are not ready to perform another War Stomp/, /^What are you trying to attack/,
-                  /^You have not yet been taught the proper techniques to perform a War Stomp/,
-                  /^Stomp where/,
-                  /^You are too fatigued to perform a War Stomp/)
-    when /You have not yet been taught the proper techniques to perform a War Stomp/, /Stomp where/
+    case DRC.bput('stomp', *STOMP_REPLIES)
+    when *STOMP_NOT_KNOWN_REPLIES
       DRC.message("You have elected to War Stomp, but you do not know the ability. Learn it or remove war_stomp_on_cooldown from your yaml")
       @stomp_to_engage, @stomp_on_cooldown = [false, false]
       Flags.delete('war-stomp-ready')
       false
-    when /You are not ready to perform another War Stomp/, /You are too fatigued to perform a War Stomp/
+    when *STOMP_NOT_READY_REPLIES, NOTHING_TO_ATTACK_REPLY
       false
-    when /^What are you trying to attack/
-      false
-    else
+    when *STOMP_SUCCESS_REPLIES
       Flags.reset('war-stomp-ready')
       if DRSpells.active_spells.include?('Heitak')
         waitrt?
-        fput('face next')
-        fput('stomp')
+        DRC.bput('face next', *FACE_NEXT_REPLIES)
+        DRC.bput('stomp', *STOMP_REPLIES)
       end
       true
+    else
+      Flags.reset('war-stomp-ready')
+      false
     end
   end
 
+  # Pounces on the current target (to close to melee, or on cooldown, as the
+  # pounce_to_engage and pounce_on_cooldown settings choose) when the ability is ready.
+  # Only a reply in POUNCE_SUCCESS_REPLIES counts as a pounce; then the pounce-ready flag
+  # is reset until the game's ready line sets it again.
+  #
+  # When the game sends none of POUNCE_REPLIES (DRC.bput timed out, '') the pounce is not
+  # counted, but the flag is still reset: in the logged timeout the pounce had gone off
+  # and only its reply was missed, and a set flag would resend POUNCE on every pass while
+  # it recovers.
+  #
+  # The game's "pounce on absolutely nothing" reply means the character cannot pounce,
+  # so the flag is deleted and pouncing stops for the rest of the run.
+  #
+  # @return [Boolean, nil] true when the pounce landed; false when it did not (not a
+  #   ranger, nothing to attack, not elected, not ready, cannot pounce, or no reply); nil
+  #   while retreating
+  # @note Sends a game command (POUNCE).
   def pounce
     return if retreating?
     return false unless DRStats.ranger? # Current basic qualifications for use
     return false unless npcs.any? # We should have an NPC to pounce on
     return false unless (@pounce_on_cooldown || @pounce_to_engage) && Flags['pounce-ready'] # ability is off cooldown and we've elected to use
 
-    case DRC.bput("pounce",
-                  /You angle yourself to knock .* to the ground/,
-                  /^You spring towards .*, with the/,
-                  /^What are you trying to attack/,
-                  /Doing your best impression of a house cat, you pounce on absolutely nothing at all/,
-                  /You're too tired from the last time you pounced on some prey/)
-    when /Doing your best impression/ # Not a ranger
+    case DRC.bput('pounce', *POUNCE_REPLIES)
+    when POUNCE_NOT_KNOWN_REPLY
       Flags.delete('pounce-ready')
       false
-    when /You're too tired/ # ability not actually off cooldown
+    when POUNCE_NOT_READY_REPLY, NOTHING_TO_ATTACK_REPLY
       false
-    when /What are you trying to attack/ # nothing to pounce on
-      false
-    else
+    when *POUNCE_SUCCESS_REPLIES
       Flags.reset('pounce-ready')
       true
+    else
+      Flags.reset('pounce-ready')
+      false
     end
   end
 
