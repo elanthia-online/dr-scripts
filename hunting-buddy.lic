@@ -846,6 +846,17 @@ class HuntingBuddy
   # it before on_death runs. A go2 the child started (DRCT.walk_to starts go2
   # as the child of the script walking) is stopped along with it.
   #
+  # Pausing hunting-buddy pauses the child too, and unpausing hunting-buddy
+  # unpauses it (Script#pause and #unpause, Lich 5.26.0), unless the child
+  # set no_pause_all itself. While both are paused the wait below goes on
+  # polling: neither pause nor the child's running? is a pause checkpoint,
+  # and a paused child is still running, so the wait does not end early. If
+  # the child ends meanwhile (;kill), this returns, and hunting-buddy stops
+  # at its next checkpoint (fput, get, Script.running?) until it is
+  # unpaused. DRC.wait_for_script_to_complete (still unparented in Lich
+  # 5.26.0) gets neither the kill nor the pause; combat-trainer's
+  # CTChildScript.run is the same helper.
+  #
   # It waits on the script itself rather than on Script.running, which
   # leaves out hidden scripts: a child of a hidden hunting-buddy is hidden too.
   # It does not use Script.run_child, which starts and joins a child the same

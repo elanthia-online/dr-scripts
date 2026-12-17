@@ -5443,10 +5443,32 @@ end
 # combat-trainer was killed carried on without it. CTChildScript.run starts
 # each with Script.start_child, so it is combat-trainer's child and Lich stops
 # it when combat-trainer dies (lich-5 v5.25.1 script.rb __stop_children,
-# covered by lich-5's own lifecycle specs).
+# covered by lich-5's own lifecycle specs) and, from Lich 5.26.0, pauses it
+# while combat-trainer is paused (Script#pause, covered by lich-5's specs).
 RSpec.describe CTChildScript do
   describe '.run' do
     before(:each) { allow(described_class).to receive(:pause) }
+
+    # Lich passes a pause on only to the children a script started with
+    # Script.start_child (or registered); a script started with Script.start,
+    # Script.run, start_script or DRC.wait_for_script_to_complete (start_script
+    # in Lich 5.26.0) has no parent, so it would keep running while
+    # combat-trainer is paused.
+    it 'starts the script with Script.start_child alone, the start Lich pauses along with combat-trainer' do
+      allow(Script).to receive(:start_child).with('heal-remedy', 'quick "two words"').and_return(double('Script', running?: false))
+      allow(Script).to receive(:start)
+      allow(Script).to receive(:run)
+      allow(DRC).to receive(:wait_for_script_to_complete)
+      started_before = $started_scripts.dup
+
+      described_class.run('heal-remedy', ['quick', 'two words'])
+
+      expect(Script).to have_received(:start_child).with('heal-remedy', 'quick "two words"').once
+      expect(Script).not_to have_received(:start)
+      expect(Script).not_to have_received(:run)
+      expect(DRC).not_to have_received(:wait_for_script_to_complete)
+      expect($started_scripts).to eq(started_before)
+    end
 
     it "starts the script as combat-trainer's child, not with start_script, and returns it once it ended" do
       child = double('Script', running?: false)

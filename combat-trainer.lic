@@ -56,20 +56,35 @@ end
 
 # Scripts combat-trainer runs and waits on mid-hunt (tendme, locksmithing,
 # heal-remedy, yiamura). Each is started as combat-trainer's child, so Lich
-# stops it when combat-trainer dies instead of leaving it running on its own.
+# stops it when combat-trainer dies, and pauses it while combat-trainer is
+# paused, instead of leaving it running on its own.
 module CTChildScript
   # Runs a script and waits for it to end, the way
   # DRC.wait_for_script_to_complete does (two seconds, then half a second at
-  # a time), but starts it with Script.start_child (lich-5 5.20.0+), so it is
+  # a time), but starts it with Script.start_child, so it is
   # combat-trainer's child: when combat-trainer is killed, Lich kills the
   # child's threads and waits up to one second for it to end (script.rb
   # __stop_children, CHILD_JOIN_TIMEOUT), then goes on. The child's own
   # before_dying (each put-back is a game round trip) may therefore still be
   # running alongside combat-trainer's teardown, or after combat-trainer has
   # ended and hunting-buddy has moved on.
-  # DRC.wait_for_script_to_complete starts it with start_script, which leaves
-  # it unparented, so a tendme or heal-remedy carried on after combat-trainer
-  # was killed.
+  #
+  # Pausing combat-trainer (;pause combat-trainer, hunting-buddy's
+  # pause_script) pauses the child too, and unpausing combat-trainer
+  # unpauses it (Script#pause and #unpause, Lich 5.26.0). Lich leaves the
+  # child running when it is the script pausing combat-trainer (tendme's
+  # DRC.safe_pause_list), or when it set no_pause_all itself. While both
+  # are paused the wait below goes on polling: neither pause nor the
+  # child's running? is a pause checkpoint, and a paused child is still
+  # running, so the wait does not end early. If the child ends meanwhile
+  # (;kill), this returns, and combat-trainer stops at its next checkpoint
+  # (fput, get, Script.running?) until it is unpaused.
+  #
+  # DRC.wait_for_script_to_complete (Lich 5.26.0) still starts the script
+  # with start_script, which leaves it unparented: not stopped or paused
+  # with combat-trainer. Hence this helper (hunting-buddy's
+  # run_blocking_script is the same), until DRC.wait_for_script_to_complete
+  # starts the script as a child.
   #
   # It waits on the script itself rather than on Script.running, which leaves
   # out hidden scripts: a child of a hidden combat-trainer is hidden too.
@@ -77,14 +92,10 @@ module CTChildScript
   # way, so the timing stays that of DRC.wait_for_script_to_complete (the
   # two-second settle, then half-second checks through pause) and a script
   # Lich does not start returns nil, as before, rather than raising
-  # Script::StartError. hunting-buddy's run_blocking_script is the same
-  # helper; both go once lich-5 has a DRC.wait_for_script_to_complete that
-  # starts the script as a child.
+  # Script::StartError.
   #
-  # A child is not paused with combat-trainer: Lich does not pass a pause on
-  # to children. A killed child gets no chance to finish: tendme,
-  # heal-remedy and locksmithing put back what they paused or lowered from
-  # before_dying.
+  # A killed child gets no chance to finish: tendme, heal-remedy and
+  # locksmithing put back what they paused or lowered from before_dying.
   #
   # @param script_name [String] the script, e.g. "tendme"
   # @param script_args [Array<#to_s>] its arguments; one holding whitespace is
