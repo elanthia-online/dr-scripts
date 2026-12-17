@@ -7661,11 +7661,13 @@ RSpec.describe 'Spell and ability flags match only the game line' do
 
     # The target-dead line leaves the main spell prepared on the game side, but
     # combat-trainer stops waiting on it and prepares the next spell, so none of
-    # the abandoned spell's state may carry into that next spell either.
+    # the abandoned spell's state may carry into that next spell either. It is
+    # given here the way Flags see it: links removed, the bold kept (Saelia's
+    # log, 2026-12-10 07:39:19).
     {
       'the loss line (with its spell status element)' => ['ct-spelllost', '<spell>None</spell>Your pattern dissipates with the loss of your target.'],
       'the concentration-lapse line'                  => ['ct-spelllost', 'Your concentration lapses and you lose your targeting pattern.'],
-      'the target-dead line'                          => ['ct-spell-target-dead', 'Your secondary spell pattern dissipates because your target is dead, but the main spell remains intact.']
+      'the target-dead line'                          => ['ct-spell-target-dead', 'Your target pattern dissipates because <pushBold/>the void-black moth<popBold/> is dead, but the main spell remains intact.']
     }.each do |name, (flag, game_line)|
       it "clears all of the abandoned spell's casting state on #{name}" do
         instance, game_state = mid_cast
@@ -7699,6 +7701,214 @@ RSpec.describe 'Spell and ability flags match only the game line' do
         expect(instance.instance_variable_get(:@prepared_spell)).to eq('abbrev' => 'ease')
         expect(instance.instance_variable_get(:@should_invoke)).to eq([5])
       end
+    end
+  end
+
+  # A target spell's pattern sits on one creature. The game names it by its
+  # exist id when the pattern starts ("You begin to weave mana lines into a
+  # target pattern around <a exist=...>") and again when it has formed. Flags
+  # only see those lines with the links removed, so the id is read from the raw
+  # line. When that creature has died, a cast only draws "Your target pattern
+  # dissipates because the ... is dead, but the main spell remains intact",
+  # and lich-5's cast? then releases the spell anyway: Saelia and Cithrin sent
+  # 97 such casts in four days (2026-12-08 to 12-11). Real lines: Cithrin's
+  # log 2026-12-11 17:10:42 (target SV 66 at moth 45813252) and the pattern
+  # lines logged for Saelia and Cithrin in the same days.
+  describe 'SpellProcess casting a target spell whose creature has died' do
+    moth_pattern_started = 'You begin to weave mana lines into a target pattern around ' \
+                           '<pushBold/>a <a exist="45813252" noun="moth">void-black umbral moth</a><popBold/>.'
+    moradu_pattern_formed = 'Your formation of a targeting pattern around ' \
+                            '<pushBold/>a <a exist="35473865" noun="moradu">jeol moradu</a><popBold/> has completed.'
+
+    let(:sent) { [] }
+
+    before(:each) do
+      @hooks_before = DownstreamHook.list
+      allow(DRC).to receive(:bput) { |command, *_| sent << command and 'You let your concentration lapse' }
+      allow(DRC).to receive(:message)
+      allow(DRCA).to receive(:cast?) { |command, *_| sent << (command || 'cast') and true }
+      allow(DRSkill).to receive(:getxp).and_return(10)
+      allow(DRStats).to receive(:trader?).and_return(false)
+    end
+
+    after(:each) { (DownstreamHook.list - @hooks_before).each { |name| DownstreamHook.remove(name) } }
+
+    # A real SpellProcess built by its own initialize, so whatever it registers
+    # to read the game is the real thing. magic_gain_check 0 keeps the no-gain
+    # blacklist out of these examples.
+    def necromancer_spell_process
+      settings = OpenStruct.new(buff_spells: {}, offensive_spells: [], waggle_sets: { 'regalia' => {} },
+                                gear_sets: { 'standard' => [] }, avtalia_array: [], combat_trainer_magic_gain_check: 0)
+      SpellProcess.new(settings, double('EquipmentManager'))
+    end
+
+    def hunting_game_state
+      game_state = GameState.allocate
+      game_state.instance_variable_set(:@clean_up_step, nil)
+      game_state.casting = false
+      allow(game_state).to receive(:is_offense_allowed?).and_return(true)
+      game_state
+    end
+
+    # Siphon Vitality as data/base-spells.yaml has it, prepared at 66 mana.
+    def siphon_vitality
+      { 'name' => 'Siphon Vitality', 'abbrev' => 'SV', 'skill' => 'Targeted Magic', 'mana' => 66, 'prep' => 'target', 'cambrinth' => [] }
+    end
+
+    # Prepares the spell through prepare_spell; the game's lines during the prep
+    # pass through the DownstreamHooks as raw XML, the way lich-5 hands them on.
+    def prepare_while_game_sends(process, game_state, spell, *raw_lines)
+      allow(DRCA).to receive(:prepare?) do
+        raw_lines.each { |raw| DownstreamHook.run(raw) }
+        'You begin to weave mana lines into a target pattern around'
+      end
+      process.send(:prepare_spell, spell, game_state)
+    end
+
+    def creatures(*list) = Lich::DragonRealms::Creature._set_room(list)
+
+    def moth(dead:) = Lich::DragonRealms::CreatureInstance.new(45_813_252, 'moth', 'void-black umbral moth', dead: dead)
+
+    it 'releases the spell instead of casting at a pattern whose creature is dead' do
+      process = necromancer_spell_process
+      game_state = hunting_game_state
+      prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+      creatures(moth(dead: true))
+      Flags['ct-spellcast'] = true # the pattern has formed
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['release spell', 'release mana'])
+      expect(game_state.casting).to be false
+      expect(DRC).to have_received(:message).with('Dropping spell SV: the creature its target pattern is on is dead.')
+    end
+
+    it 'does not count the dropped spell for the no-gain check, since it was never cast' do
+      process = necromancer_spell_process
+      game_state = hunting_game_state
+      prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+      process.instance_variable_set(:@magic_last_spell, siphon_vitality)
+      process.instance_variable_set(:@magic_last_exp, 10)
+      creatures(moth(dead: true))
+
+      process.execute(game_state)
+
+      expect(process.instance_variable_get(:@magic_last_spell)).to be_nil
+      expect(process.instance_variable_get(:@magic_last_exp)).to eq(-1)
+    end
+
+    it 'releases a symbiosis prepared with the spell too' do
+      process = necromancer_spell_process
+      game_state = hunting_game_state
+      prepare_while_game_sends(process, game_state, siphon_vitality.merge('symbiosis' => true), moth_pattern_started)
+      creatures(moth(dead: true))
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['release spell', 'release mana', 'release symb'])
+    end
+
+    it 'drops the spell as soon as the creature is dead, without waiting out the prep' do
+      process = necromancer_spell_process
+      game_state = hunting_game_state
+      prepare_while_game_sends(process, game_state, siphon_vitality.merge('prep_time' => 30), moth_pattern_started)
+      creatures(moth(dead: true))
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['release spell', 'release mana'])
+      expect(game_state.casting).to be false
+    end
+
+    it 'casts as before when the pattern creature is alive' do
+      process = necromancer_spell_process
+      game_state = hunting_game_state
+      prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+      creatures(moth(dead: false))
+      Flags['ct-spellcast'] = true
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['cast'])
+    end
+
+    it 'casts as before when the creature registry does not know the pattern creature' do
+      process = necromancer_spell_process
+      game_state = hunting_game_state
+      prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+      creatures
+      Flags['ct-spellcast'] = true
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['cast'])
+    end
+
+    it 'reads the creature from the pattern-formed line as well' do
+      process = necromancer_spell_process
+      game_state = hunting_game_state
+      prepare_while_game_sends(process, game_state, siphon_vitality, moradu_pattern_formed)
+      creatures(Lich::DragonRealms::CreatureInstance.new(35_473_865, 'moradu', 'jeol moradu', dead: true))
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['release spell', 'release mana'])
+    end
+
+    it 'leaves the next spell alone when the creature of the dropped one is still lying dead' do
+      process = necromancer_spell_process
+      game_state = hunting_game_state
+      prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+      creatures(moth(dead: true))
+      process.execute(game_state)
+      sent.clear
+
+      area_spell = siphon_vitality.merge('name' => 'Area Spell', 'abbrev' => 'AREA')
+      prepare_while_game_sends(process, game_state, area_spell, 'Your target pattern has finished forming around the area.')
+      Flags['ct-spellcast'] = true
+      process.execute(game_state)
+
+      expect(sent).to eq(['cast'])
+    end
+
+    it 'does not take a creature named in a quoted line for the pattern creature' do
+      process = necromancer_spell_process
+      game_state = hunting_game_state
+      speech = '<a exist="-10609750" noun="Qizhan">Qizhan</a> says, "Your formation of a targeting pattern around ' \
+               '<a exist="45813252" noun="moth">void-black umbral moth</a> has completed."'
+      prepare_while_game_sends(process, game_state, siphon_vitality, speech)
+      creatures(moth(dead: true))
+      Flags['ct-spellcast'] = true
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['cast'])
+    end
+
+    it 'takes no creature from a pattern line that names it without a link, even when a later sentence links something' do
+      process = necromancer_spell_process
+      game_state = hunting_game_state
+      unlinked = 'You begin to weave mana lines into a target pattern around a void-black umbral moth.  ' \
+                 'You also see <a exist="45813252" noun="moth">void-black umbral moth</a>.'
+      prepare_while_game_sends(process, game_state, siphon_vitality, unlinked)
+      creatures(moth(dead: true))
+      Flags['ct-spellcast'] = true
+
+      process.execute(game_state)
+
+      expect(sent).to eq(['cast'])
+    end
+
+    it 'passes every line on unchanged' do
+      necromancer_spell_process
+
+      expect(DownstreamHook.run(moth_pattern_started)).to eq(moth_pattern_started)
+    end
+
+    it 'scopes its hook to the script, so Lich removes it if the script dies' do
+      necromancer_spell_process
+
+      expect(DownstreamHook._hook_persist['combat-trainer-pattern-target']).to be(false)
     end
   end
 
@@ -7738,10 +7948,30 @@ RSpec.describe 'Spell and ability flags match only the game line' do
       expect_game_line_only('ct-spelllost', 'Your pattern dissipates with the loss of your target.')
     end
 
-    it 'ct-spelllost stays clear on the target-dead line, which leaves the main spell prepared' do
+    # The game's reply to a cast whose target pattern sits on a creature that
+    # has died: 97 of them in four days (Saelia on void-black moths, Cithrin on
+    # jeol moradu, 2026-12-08 to 12-11), the creature's name in bold.
+    {
+      'a void-black moth' => 'Your target pattern dissipates because <pushBold/>the void-black moth<popBold/> is dead, but the main spell remains intact.',
+      'a jeol moradu'     => 'Your target pattern dissipates because <pushBold/>the jeol moradu<popBold/> is dead, but the main spell remains intact.'
+    }.each do |creature, game_line|
+      it "ct-spell-target-dead fires on the real target-dead line for #{creature}, and ct-spelllost stays clear" do
+        registered_spell_process
+
+        expect(fires?('ct-spell-target-dead', game_line)).to be true
+        expect(fires?('ct-spelllost', game_line)).to be false
+      end
+    end
+
+    it 'ct-spell-target-dead fires on the target-dead line only from the game' do
       registered_spell_process
 
-      expect(fires?('ct-spelllost', 'Your secondary spell pattern dissipates because your target is dead, but the main spell remains intact.')).to be false
+      expect_game_line_only('ct-spell-target-dead', 'Your target pattern dissipates because the jeol moradu is dead, but the main spell remains intact.')
+    end
+
+    it 'ct-spell-target-dead still fires on the older wording it has always matched' do
+      registered_spell_process
+
       expect(fires?('ct-spell-target-dead', 'Your secondary spell pattern dissipates because your target is dead, but the main spell remains intact.')).to be true
     end
 
@@ -8393,6 +8623,26 @@ RSpec.describe LootProcess do
     ensure
       $COMBAT_TRAINER = nil
       DownstreamHook.remove('combat-trainer-corpse-watch')
+    end
+
+    it "removes the hook that reads the target pattern's creature once the script ends" do
+      at_exit_blocks = []
+      allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
+      allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
+      stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
+      allow(XMLData).to receive(:prepared_spell).and_return(nil)
+      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
+      SpellProcess.new(OpenStruct.new(buff_spells: {}, offensive_spells: [], waggle_sets: { 'regalia' => {} }, avtalia_array: []),
+                       double('EquipmentManager'))
+      expect(DownstreamHook.list).to include('combat-trainer-pattern-target')
+
+      run_lic_entry('combat-trainer.lic', 'GameState')
+      at_exit_blocks.each(&:call)
+
+      expect(DownstreamHook.list).not_to include('combat-trainer-pattern-target')
+    ensure
+      $COMBAT_TRAINER = nil
+      DownstreamHook.remove('combat-trainer-pattern-target')
     end
   end
 

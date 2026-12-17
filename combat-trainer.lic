@@ -2358,6 +2358,23 @@ end
 class SpellProcess
   $weapon_buffs = ['Ignite', 'Rutilor\'s Edge', 'Resonance']
 
+  # The creature a target spell's pattern sits on, from the raw XML of the line
+  # that starts the pattern ("You begin to weave mana lines into a target
+  # pattern around <pushBold/>a <a exist="45813252" noun="moth">void-black
+  # umbral moth</a><popBold/>.") or the one that says it has formed ("Your
+  # formation of a targeting pattern around <pushBold/>a <a exist="35473865"
+  # noun="moradu">jeol moradu</a><popBold/> has completed."). Flags only see
+  # these lines with their links removed, so the id is read by a
+  # DownstreamHook. The message must start the line, after tags only, so a
+  # player quoting it in speech or ESP is never taken; players' own links
+  # carry negative ids, which never match. The link must come in the same
+  # sentence, after bold tags and plain words only (the article), so a line
+  # that names the creature without a link never takes a later link on it.
+  PATTERN_TARGET_LINK = %r{^(?:<[^>]+>)*(?:You begin to weave mana lines into a target pattern around|Your formation of a targeting pattern around) (?:<pushBold/>)*[^<".]*<a exist="(?<id>\d+)"}
+
+  # The DownstreamHook that reads the target pattern's creature.
+  PATTERN_TARGET_HOOK = 'combat-trainer-pattern-target'
+
   def initialize(settings, equipment_manager)
     @equipment_manager = equipment_manager
     echo('New SpellProcess') if $debug_mode_ct
@@ -2516,8 +2533,17 @@ class SpellProcess
 
     # The loss and concentration-lapse lines end the prepared spell; the
     # target-dead line keeps the main spell prepared, so it has its own flag.
+    # The game sends the target-dead line in reply to a cast at a pattern whose
+    # creature has died, the creature named in bold: 'Your target pattern
+    # dissipates because <pushBold/>the void-black moth<popBold/> is dead, but
+    # the main spell remains intact.' The 'secondary spell pattern' wording is
+    # the one this flag has matched since 2019; it is kept, though recent logs
+    # show only the other.
     Flags.add('ct-spelllost', CTGameLine.matcher('^Your pattern dissipates with the loss of your target'), CTGameLine.matcher('^Your concentration lapses and you lose your targeting pattern'))
-    Flags.add('ct-spell-target-dead', CTGameLine.matcher('^Your secondary spell pattern dissipates because your target is dead, but the main spell remains intact'))
+    Flags.add('ct-spell-target-dead',
+              CTGameLine.matcher('^Your target pattern dissipates because .+ is dead, but the main spell remains intact'),
+              CTGameLine.matcher('^Your secondary spell pattern dissipates because your target is dead, but the main spell remains intact'))
+    watch_pattern_target
     Flags.add('ct-need-bless', CTGameLine.matcher(' passes through the .* with no effect'))
     Flags.add('ct-starlight-depleted', CTGameLine.matcher('enough starlight')) if DRStats.trader?
     Flags.add('ct-regalia-expired', CTGameLine.matcher('^Your .* glimmers? weakly')) if DRStats.trader?
@@ -2622,15 +2648,13 @@ class SpellProcess
 
     # The spell is gone, or (on the target-dead line) still prepared but no
     # longer waited on: combat-trainer abandons it and prepares the next spell
-    # either way. Clear all of its casting state (sub-flags, cast timer,
-    # cambrinth intent) and its no-gain snapshot, so none of it carries into the
-    # next spell. It was never cast, so no-gain must not be counted against it.
-    # The target-dead line keeps its own flag so that a later change can keep
-    # the still-prepared spell instead; that change must then leave casting set.
+    # either way. The target-dead line is the game's reply to a cast, after
+    # which lich-5's cast? has released the spell; check_current drops such a
+    # spell before casting when it can see the creature is dead. The
+    # target-dead line keeps its own flag so that a later change can keep the
+    # still-prepared spell instead; that change must then leave casting set.
     if Flags['ct-spelllost'] || Flags['ct-spell-target-dead']
-      reset_casting_state(game_state)
-      @magic_last_spell = nil
-      @magic_last_exp = -1
+      abandon_spell(game_state)
       Flags.reset('ct-spelllost')
       Flags.reset('ct-spell-target-dead')
     end
@@ -2869,6 +2893,11 @@ class SpellProcess
   def check_current(game_state)
     return unless game_state.casting
 
+    if pattern_target_dead?
+      drop_spell_at_dead_target(game_state)
+      return
+    end
+
     game_state.avtalia_cyclic(@mana) if game_state.casting_cyclic
     if @should_invoke
       return if game_state.check_charging?
@@ -2878,6 +2907,78 @@ class SpellProcess
 
     game_state.check_harness if @should_harness
     cast_spell(game_state)
+  end
+
+  # Abandons the prepared spell without casting it: clears all of its casting
+  # state (sub-flags, cast timer, cambrinth intent) and its no-gain snapshot,
+  # so none of it carries into the next spell. It was never cast, so the
+  # no-gain check must not count it against its skill.
+  #
+  # @param game_state [GameState] the shared combat state; casting is cleared
+  # @return [void]
+  def abandon_spell(game_state)
+    reset_casting_state(game_state)
+    @magic_last_spell = nil
+    @magic_last_exp = -1
+  end
+
+  # Starts reading the creature each target pattern sits on: adds the
+  # PATTERN_TARGET_HOOK DownstreamHook (replacing a hook of that name left by
+  # an earlier run). The hook passes every line on unchanged. It is removed
+  # when the script dies (persist: false, and the before_dying block).
+  #
+  # @return [void]
+  def watch_pattern_target
+    @pattern_target_id = nil
+    DownstreamHook.add(PATTERN_TARGET_HOOK, proc { |server_string|
+      note_pattern_target(server_string)
+      server_string
+    }, persist: false)
+  end
+
+  # Remembers the creature a server line shows the target pattern on
+  # (PATTERN_TARGET_LINK). A line that names none leaves the last one in place;
+  # prepare_spell forgets it before each prep.
+  #
+  # @param server_string [String] raw XML from the game, as a DownstreamHook
+  #   receives it
+  # @return [void]
+  # @note Runs on the thread that reads the game, for every server string, so
+  #   it returns at once unless the string mentions a pattern. The script's
+  #   thread reads the id it sets: one Integer, written whole.
+  def note_pattern_target(server_string)
+    return unless server_string.include?('pattern around')
+    return unless (link = PATTERN_TARGET_LINK.match(server_string))
+
+    @pattern_target_id = link[:id].to_i
+  end
+
+  # Whether the creature the prepared spell's target pattern sits on has died.
+  # A cast at it would only draw the target-dead line. False when no creature
+  # was read for the spell (not a target spell, or an area pattern: a nil id
+  # finds no creature in the registry), and when the creature registry does
+  # not know the creature: the cast then goes ahead as before.
+  #
+  # @return [Boolean]
+  def pattern_target_dead?
+    creature = Lich::DragonRealms::Creature[@pattern_target_id]
+    creature ? creature.crtr_flag?(:dead) : false
+  end
+
+  # Drops a prepared spell whose target pattern sits on a dead creature,
+  # instead of casting it: releases the spell, the harnessed mana and any
+  # symbiosis, as lich-5's cast? does after the target-dead reply, says why,
+  # and abandons the spell so the next one can be prepared.
+  #
+  # @param game_state [GameState] the shared combat state; casting is cleared
+  # @return [void]
+  # @note Sends game commands.
+  def drop_spell_at_dead_target(game_state)
+    DRC.message("Dropping spell #{@abbrev}: the creature its target pattern is on is dead.")
+    DRC.bput('release spell', 'You let your concentration lapse', "You aren't preparing a spell")
+    DRC.bput('release mana', 'You release all', "You aren't harnessing any mana")
+    DRC.bput('release symb', 'You release the', "But you haven't prepared a symbiosis") if @symbiosis
+    abandon_spell(game_state)
   end
 
   def check_invoke(game_state)
@@ -3624,6 +3725,9 @@ class SpellProcess
     Flags.reset('ct-shock-warning')
     Flags.reset('ct-spell-unknown')
     custom_prep = data['custom_prep'] || @settings['custom_spell_prep']
+    # The prep reply names the creature a new target pattern sits on; a
+    # creature from an earlier spell must not carry over to this one.
+    @pattern_target_id = nil
     prepared = DRCA.prepare?(data['abbrev'], data['mana'], data['symbiosis'], command, data['tattoo_tm'], data['runestone_name'], data['runestone_tm'], custom_prep)
 
     # The character does not know this spell (e.g. a scroll-memorized spell lost on
@@ -8540,6 +8644,7 @@ before_dying do
   # Still unseen after a safety Vanish: leave it out (GameState#hidden_after_vanish?).
   fput("release spell") if XMLData.prepared_spell && !$COMBAT_TRAINER&.hidden_after_vanish?
   DownstreamHook.remove(LootProcess::CORPSE_WATCH_HOOK)
+  DownstreamHook.remove(SpellProcess::PATTERN_TARGET_HOOK)
   Flags.delete('ct-pouch-full')
   Flags.delete('pouch-needs-tie')
   Flags.delete('container-full')
