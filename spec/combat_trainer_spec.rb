@@ -9486,6 +9486,86 @@ RSpec.describe LootProcess do
       expect(box_count(instance)).to eq(0)
       expect(instance.at_box_limit?).to be(false)
     end
+
+    # Saelia's log, 2026-12-10 17:29:34 UTC: two crates lay on the ground and
+    # she wears a crate. She put the ironwood crate away, then sent "stow crate"
+    # for the worm-eaten deobar crate. Jazriel picked that crate up before the
+    # game answered, the game matched her worn crate ("But that is already in
+    # your inventory."), and the re-stow by the box's last two words found no
+    # crate on the ground. The script then sent a bare "stow ", which stows
+    # whatever is in hand: the weapon, mid-fight (her hands were empty that
+    # time, so the game said "Stow what?").
+    context 'when another player picks the box up before the re-stow by its last two words' do
+      # The room after "Jazriel picks up a worm-eaten deobar crate." (the
+      # items in her "You also see" line; the moradu are NPCs, not room objs).
+      let(:room_after_jazriel) do
+        ['tiny mint green bloodstone', 'tiny pink sapphire', 'ice-edged sword', 'embroidery needle',
+         'Famous Faces Darkensi card', 'Famous Faces Bembo card', 'Imperial dira', 'Moon Mage Guild Crest card',
+         'medium pewter bar']
+      end
+      let(:replies) do
+        { 'stow crate' => 'But that is already in your inventory.',
+          'stow '      => "Stow what?  Type 'STOW HELP' for details." }
+      end
+
+      it 'sends only "stow crate", never a bare "stow ", and counts no box' do
+        DRRoom.room_objs = room_after_jazriel
+        instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+
+        stow_with_replies(instance, 'crate', replies)
+
+        expect(sent).to eq(['stow crate'])
+        expect(box_count(instance)).to eq(0)
+      end
+
+      # In game, Lich's NilClass patch makes nil.split return [], so the
+      # missing crate became "" and then the bare "stow " (rspec does not load
+      # that patch, so without this stub the old code raised instead).
+      it 'sends only "stow crate" under Lich, where nil.split returns []' do
+        DRRoom.room_objs = room_after_jazriel
+        instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+        lich_nil_split
+
+        stow_with_replies(instance, 'crate', replies)
+
+        expect(sent).to eq(['stow crate'])
+      end
+
+      # nil.split answers [] as under Lich, in this example only (rspec-mocks
+      # resets nil after it).
+      def lich_nil_split
+        config = RSpec::Mocks.configuration
+        previous = config.allow_message_expectations_on_nil
+        config.allow_message_expectations_on_nil = true
+        allow(nil).to receive(:split).and_return([])
+      ensure
+        config.allow_message_expectations_on_nil = previous
+      end
+
+      it 'says, in debug mode, that no crate is left on the ground to stow' do
+        DRRoom.room_objs = room_after_jazriel
+        instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+        allow(instance).to receive(:echo)
+        $debug_mode_ct = true
+
+        stow_with_replies(instance, 'crate', replies)
+
+        expect(instance).to have_received(:echo).with('stow_loot: no crate left on the ground to stow, skipping it')
+      ensure
+        $debug_mode_ct = false
+      end
+
+      it 'says nothing about the missing crate outside debug mode' do
+        DRRoom.room_objs = room_after_jazriel
+        instance = build_loot_process(box_nouns: base_items_box_nouns, box_loot_limit: 30, current_box_count: 0)
+        allow(instance).to receive(:echo)
+        $debug_mode_ct = false
+
+        stow_with_replies(instance, 'crate', replies)
+
+        expect(instance).not_to have_received(:echo)
+      end
+    end
   end
 
   # Regression: a stray blank/nil entry in the lootables list -- e.g. an empty
