@@ -764,7 +764,7 @@ class Enchant
   # Studies the instructions until the game is ready to craft and puts them
   # back unless the game threw them away, with lich-5's DRCC helper
   # (lich-5#2246, with the study-line fix of lich-5#2321 and the quoted-prompt
-  # fix of lich-5#2250; all three are in the minimum Lich, 5.25.1).
+  # fix of lich-5#2250; all three are in Lich 5.25.1 and later).
   #
   # @param name [String] e.g. 'spongestone instructions'
   # @return [Boolean] true when a study completed
