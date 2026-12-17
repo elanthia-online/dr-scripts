@@ -29,8 +29,10 @@ module HuntLoopHarness
   # #pauses (pause calls so far), #ticks (clear calls so far) and #elapsed
   # (fake seconds since the hunt began).
   #
-  # Only Time.now is faked. A wait timed with Process.clock_gettime (or
-  # anything else) would never time out under this harness.
+  # Time.now and buddy.monotonic_seconds (the clock the hunt's duration is
+  # timed with) are faked, both moved by the same pauses. A wait timed with
+  # Process.clock_gettime called directly (or anything else) would never
+  # time out under this harness.
   #
   # @param buddy [HuntingBuddy] the hunting-buddy whose pause and clear are stubbed
   # @param max_pauses [Integer] pause calls allowed before the example fails
@@ -42,6 +44,7 @@ module HuntLoopHarness
       def elapsed = now - start
     end.new(Time.at(1_765_000_000), Time.at(1_765_000_000), 0, 0)
     allow(Time).to receive(:now) { clock.now }
+    allow(buddy).to receive(:monotonic_seconds) { clock.now.to_f }
     allow(buddy).to receive(:pause) do |seconds = 1|
       clock.pauses += 1
       if clock.pauses > max_pauses

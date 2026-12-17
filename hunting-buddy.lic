@@ -1415,6 +1415,17 @@ class HuntingBuddy
   # logging you out. Sets hunt_stop_reason and fires before_hunt,
   # hunt_tick, hunt_status and after_hunt.
   #
+  # The plan's duration is minutes on the clock from the first loop tick
+  # (#minutes_since a #monotonic_seconds reading), and the "minutes of
+  # hunting" status lines count the same minutes. The counter that
+  # hunt_tick, hunt_status and after_hunt get counts loop ticks, as before;
+  # hunt_status and the status lines still come every 60th tick, so with
+  # slow ticks they come less often than once a minute. Time hunting-buddy
+  # spends paused (a manual ;pa, or another script's DRC.pause_all or
+  # DRC.safe_pause_list) counts toward the duration too, so a long pause
+  # shortens the hunting left, and if the duration is used up the hunt
+  # stops on the first tick after the unpause.
+  #
   # When the combat-trainer script is not running (it died mid-hunt, or
   # exited before it was ready) on COMBAT_TRAINER_MISSING_TICKS ticks in a
   # row, the hunt ends with :combat_trainer_stopped and every remaining hunt
@@ -1546,7 +1557,12 @@ class HuntingBuddy
     # per-tick check below ends the hunt if the script exits), but say so.
     DRC.message("***STATUS*** combat-trainer not ready after 30 seconds; hunting on") if !combat_trainer_came_up && Script.running?('combat-trainer')
 
+    # counter counts loop ticks and is what the plugin hooks get; the
+    # duration check and the status lines go by the clock, since a tick lasts
+    # longer than its one-second pause whenever a plugin's hunt_tick, a walk
+    # back after a familiar drag or the status checks take time.
     counter = 0
+    hunt_started_at = monotonic_seconds
     combat_trainer_missing_ticks = 0
     loop do
       clear
@@ -1614,7 +1630,7 @@ class HuntingBuddy
         @hunt_stop_reason = :next_hunt
         break
       end
-      if (plan.duration && (counter / 60) >= plan.duration) && yiamura_all_done?
+      if (plan.duration && minutes_since(hunt_started_at) >= plan.duration) && yiamura_all_done?
         DRC.message("***STATUS*** Stopping because time")
         @hunt_stop_reason = :duration
         break
@@ -1651,17 +1667,18 @@ class HuntingBuddy
         # Skills still short of the stop_on threshold. Empty when they're all
         # done but the hunt goes on (e.g. waiting for a raised yiamura).
         waiting_on = plan.stop_on_high_skills ? get_skills_below_high_threshold(plan.stop_on_high_skills) : []
+        minutes_hunted = minutes_since(hunt_started_at)
         if plan.duration
           if waiting_on.any?
-            DRC.message("***STATUS*** #{plan.duration - (counter / 60)} minutes of hunting remaining or waiting on #{waiting_on.join(', ')}")
+            DRC.message("***STATUS*** #{plan.duration - minutes_hunted} minutes of hunting remaining or waiting on #{waiting_on.join(', ')}")
           else
-            DRC.message("***STATUS*** #{plan.duration - (counter / 60)} minutes of hunting remaining")
+            DRC.message("***STATUS*** #{plan.duration - minutes_hunted} minutes of hunting remaining")
           end
         else
           if waiting_on.any?
-            DRC.message("***STATUS*** #{counter / 60} minutes of hunting, still waiting on #{waiting_on.join(', ')}")
+            DRC.message("***STATUS*** #{minutes_hunted} minutes of hunting, still waiting on #{waiting_on.join(', ')}")
           else
-            DRC.message("***STATUS*** #{counter / 60} minutes of hunting")
+            DRC.message("***STATUS*** #{minutes_hunted} minutes of hunting")
           end
         end
       end
@@ -1690,6 +1707,29 @@ class HuntingBuddy
       DRC.retreat
     end
   end
+
+  # Seconds on a clock that only moves forward (Process::CLOCK_MONOTONIC),
+  # for timing a hunt: unlike Time.now it does not jump when the computer's
+  # clock is set, by hand or by a time sync.
+  #
+  # @return [Float] seconds since an arbitrary fixed point; only differences
+  #   between two readings mean anything
+  def monotonic_seconds
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+  private :monotonic_seconds
+
+  # Whole minutes gone by since a #monotonic_seconds reading, rounded down.
+  #
+  # @param started_at [Float] an earlier #monotonic_seconds reading
+  # @return [Integer] the whole minutes since started_at (0 for the first 59
+  #   seconds)
+  # @example A hunt 61.5 seconds in
+  #   minutes_since(monotonic_seconds - 61.5) # => 1
+  def minutes_since(started_at)
+    ((monotonic_seconds - started_at) / 60).floor
+  end
+  private :minutes_since
 
   # Starts this hunt's combat-trainer with its args. Marks it started first,
   # so a kill that lands while it is starting still has on_death stop it.
