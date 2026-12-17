@@ -12861,6 +12861,105 @@ RSpec.describe TrainerProcess do
 end
 
 # ===================================================================
+# TrainerProcess#select_ability -- the idle tick
+#
+# Most ticks have no training ability due: every ability is on cooldown
+# or its skill is above the training target. select_ability then got nil
+# back from #find, called #first on it (which only worked through the
+# NilClass patch Lich loads in the game, and raised everywhere else), and stamped
+# cooldown_timers[nil] = Time.now on every such tick. Nothing is due, so
+# it now returns nil and leaves cooldown_timers alone.
+# ===================================================================
+RSpec.describe 'TrainerProcess#select_ability' do
+  before(:each) { ct_setup }
+
+  # Hunt trains Perception every 120 s; Perc trains Attunement every 60 s.
+  def build_select_trainer
+    tp = TrainerProcess.allocate
+    {
+      training_abilities: { 'Hunt' => 120, 'Perc' => 60 },
+      skill_map: { 'Hunt' => 'Perception', 'Perc' => 'Attunement' },
+      combat_training_abilities_target: 32,
+      barb_buffs_inner_fire_threshold: 0,
+      always_use_maneuvers: false
+    }.each { |k, v| tp.instance_variable_set(:"@#{k}", v) }
+    tp
+  end
+
+  def build_select_state(timers)
+    instance_double(GameState, casting: false, danger: false, cooldown_timers: timers)
+  end
+
+  context 'when nothing is due' do
+    # Hunt rested 10 s of its 120 s; Attunement is already above the target.
+    let(:hunt_stamp) { Time.now - 10 }
+    let(:timers) { { 'Hunt' => hunt_stamp } }
+
+    before(:each) { DRSkill._set_xp('Attunement', 34) }
+
+    it 'returns nil and records no cooldown' do
+      result = build_select_trainer.send(:select_ability, build_select_state(timers))
+
+      expect(result).to be_nil
+      expect(timers).to eq('Hunt' => hunt_stamp)
+    end
+
+    it 'stays quiet over several idle ticks in a row' do
+      trainer = build_select_trainer
+      state = build_select_state(timers)
+
+      3.times { expect(trainer.send(:select_ability, state)).to be_nil }
+
+      expect(timers).to eq('Hunt' => hunt_stamp)
+    end
+
+    it 'sends no command when #execute runs the idle tick' do
+      trainer = build_select_trainer
+      allow(trainer).to receive(:waitrt?)
+      allow(DRC).to receive(:bput)
+
+      trainer.execute(build_select_state(timers))
+
+      expect(DRC).not_to have_received(:bput)
+      expect(timers).to eq('Hunt' => hunt_stamp)
+    end
+  end
+
+  context 'when an ability is due' do
+    it 'returns the first due ability and stamps only its cooldown' do
+      timers = {}
+      DRSkill._set_xp('Perception', 0)
+      DRSkill._set_xp('Attunement', 0)
+
+      result = build_select_trainer.send(:select_ability, build_select_state(timers))
+
+      expect(result).to eq('Hunt')
+      expect(timers.keys).to eq(['Hunt'])
+      expect(timers['Hunt']).to be_within(2).of(Time.now)
+    end
+
+    it 'goes idle while that cooldown runs, then picks the ability again' do
+      timers = {}
+      DRSkill._set_xp('Perception', 0)
+      DRSkill._set_xp('Attunement', 34)
+      trainer = build_select_trainer
+      state = build_select_state(timers)
+
+      expect(trainer.send(:select_ability, state)).to eq('Hunt')
+      first_stamp = timers['Hunt']
+
+      expect(trainer.send(:select_ability, state)).to be_nil
+      expect(timers).to eq('Hunt' => first_stamp)
+
+      timers['Hunt'] = Time.now - 121
+      expect(trainer.send(:select_ability, state)).to eq('Hunt')
+      expect(timers['Hunt']).to be_within(2).of(Time.now)
+      expect(timers.keys).to eq(['Hunt'])
+    end
+  end
+end
+
+# ===================================================================
 # TrainerProcess -- Recall ability (DRRoom->Creature migration)
 #
 # The Recall ability now targets a LIVE hostile creature by id
