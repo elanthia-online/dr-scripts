@@ -4064,6 +4064,163 @@ RSpec.describe HuntingBuddy do
   end
 
   # ===========================================================================
+  # main: a hunt dropped because no room was found says why
+  # ===========================================================================
+  #
+  # The real #find_hunting_room? runs; only lich-5's DRCT.find_empty_room is
+  # stubbed, returning false as it does once hunting_room_max_searches rounds
+  # found no room.
+
+  describe '#main when the room search finds no room' do
+    let(:buddy) { HuntingBuddy.allocate }
+    let(:events) { [] }
+
+    before do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(
+                                                sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [],
+                                                custom_hunting_zones: {}, hunting_buddies: [], hunting_nemesis: [],
+                                                hunting_room_min_mana: 0, hunting_room_strict_mana: false, hunting_room_max_searches: 30
+                                              ))
+      buddy.instance_variable_set(:@hunting_zones, { 'rats' => [1, 2], 'goblins' => [3, 4] })
+      buddy.instance_variable_set(:@escort_zones, {})
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 851))
+      allow(buddy).to receive(:check_bundling_rope)
+      allow(buddy).to receive(:check_prehunt_buffs)
+      allow(buddy).to receive_messages(need_boxes?: true, encumbered?: false)
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] }
+      allow(buddy).to receive(:run_blocking_script) { |name, args = []| events << [:run, name, args] }
+      allow(buddy).to receive(:start_script) { |name, _args| events << [:start, name] }
+      allow(buddy).to receive(:stop_script) { |name| events << [:stop, name] }
+      allow(Script).to receive(:running?).and_return(false)
+      allow(DRC).to receive(:message) { |message| events << [:message, message] }
+      allow(DRC).to receive(:bput).with('stow feet', any_args).and_return('Stow what?')
+      allow(DRC).to receive_messages(right_hand: nil, left_hand: nil)
+      allow(DRCA).to receive(:release_cyclics)
+      allow(DRCT).to receive(:walk_to)
+      allow(DRCT).to receive(:find_empty_room) do |rooms, *_rest|
+        events << [:search, rooms]
+        rooms != [1, 2] # every rats room is taken; the goblins have one free
+      end
+      allow(EquipmentManager).to receive(:new).and_return(double(wear_equipment_set?: true))
+    end
+
+    def run_main(*infos)
+      buddy.instance_variable_set(:@hunting_info, infos)
+      buddy.main
+    end
+
+    def messages = events.select { |event| event.first == :message }.map(&:last)
+
+    it 'says the hunt was skipped because no hunting room was found, then sets up the next hunt' do
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => ['prep'], 'after' => ['wrapup'] },
+               { :zone => 'goblins', 'args' => ['b'], 'before' => [], 'after' => [] })
+
+      expect(events).to eq([
+                             [:message, '***STATUS*** EXECUTE prep'],
+                             [:run, 'prep', []],
+                             [:search, [1, 2]],
+                             [:message, '***STATUS*** Skipping hunt because no hunting room was found'],
+                             [:search, [3, 4]],
+                             [:hunt, ['b']],
+                             [:message, '***STATUS*** Returning to safe room: 851']
+                           ])
+    end
+
+    it 'says the hunt was skipped because it has no :zone: list when the hunt names no zone' do
+      run_main({ 'args' => ['a'], 'before' => ['prep'], 'after' => ['wrapup'] })
+
+      expect(events).to eq([
+                             [:message, '***STATUS*** EXECUTE prep'],
+                             [:run, 'prep', []],
+                             [:message, '***STATUS*** Skipping hunt because it has no :zone: list'],
+                             [:message, '***STATUS*** Returning to safe room: 851']
+                           ])
+    end
+
+    it 'says the hunt was skipped because it has no :zone: list when the list is empty' do
+      run_main({ :zone => [], 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because it has no :zone: list',
+                              '***STATUS*** Returning to safe room: 851'])
+      expect(buddy).not_to have_received(:hunt)
+    end
+
+    it 'says no hunting room was found when a find_room plugin finds none' do
+      plugin = Object.new
+      plugin.define_singleton_method(:find_room) { |*_args| false }
+      HuntingBuddy.register_plugin(plugin)
+
+      run_main({ :zone => 'goblins', 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because no hunting room was found',
+                              '***STATUS*** Returning to safe room: 851'])
+      expect(events).not_to include([:search, [3, 4]])
+    ensure
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    it 'says no hunting room was found when a find_room plugin takes a hunt with no :zone: list and finds none' do
+      plugin = Object.new
+      plugin.define_singleton_method(:find_room) { |*_args| false }
+      HuntingBuddy.register_plugin(plugin)
+
+      run_main({ 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because no hunting room was found',
+                              '***STATUS*** Returning to safe room: 851'])
+    ensure
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    it 'says the hunt has no :zone: list when a find_room plugin passes on a hunt with no zone' do
+      plugin = Object.new
+      plugin.define_singleton_method(:find_room) { |*_args| nil }
+      HuntingBuddy.register_plugin(plugin)
+
+      run_main({ 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because it has no :zone: list',
+                              '***STATUS*** Returning to safe room: 851'])
+    ensure
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    it 'does not carry a no-zone skip over to the next hunt whose search finds no room' do
+      run_main({ 'args' => ['a'], 'before' => [], 'after' => [] },
+               { :zone => 'rats', 'args' => ['b'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Skipping hunt because it has no :zone: list',
+                              '***STATUS*** Skipping hunt because no hunting room was found',
+                              '***STATUS*** Returning to safe room: 851'])
+    end
+
+    it 'gives only the next_hunt reason when a next_hunt called the search off' do
+      allow(DRCT).to receive(:find_empty_room) do |rooms, *_rest|
+        buddy.next_hunt
+        events << [:search, rooms]
+        false
+      end
+
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq([HuntingBuddy::NEXT_HUNT_SKIP_MESSAGE, '***STATUS*** Returning to safe room: 851'])
+    end
+
+    it 'gives only the stop reason when a stop_hunting called the search off' do
+      allow(DRCT).to receive(:find_empty_room) do |rooms, *_rest|
+        buddy.stop_hunting
+        events << [:search, rooms]
+        false
+      end
+
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(messages).to eq(['***STATUS*** Stopping all hunting because manual intervention',
+                              '***STATUS*** Returning to safe room: 851'])
+    end
+  end
+
+  # ===========================================================================
   # main: staying in the room between hunts in the same zone
   # ===========================================================================
 
