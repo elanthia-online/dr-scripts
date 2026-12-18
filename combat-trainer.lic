@@ -312,7 +312,16 @@ class SetupProcess
   # skill it is training, as a hunt with no ranged weapon in its yaml always
   # has; a skill that has left the hunt's weapon_training since (dropped as
   # unwieldable, or suppressed by gain_check) is replaced from the whole
-  # weapon_training, so no process acts on a skill that has no weapon name.
+  # weapon_training.
+  #
+  # A Moon Mage's moon-blade skills are left out while no moonblade is up, so
+  # there may be no skill to move to. The skill being trained is then kept
+  # while it is still in the hunt's weapon_training (GameState#weapon_training,
+  # not the +weapon_training+ given, which may be the ranged subset); one that
+  # has left it is cleared (the weapon skill becomes nil), so the character
+  # dances until a moonblade is up (#8392). Either way no process acts on a
+  # skill that has no weapon name.
+  #
   # Only when the hunt's weapon_training itself is empty does it give the setup
   # hint for an empty weapon_training (once, and not after #drop_unwieldable_skill
   # has said that no weapon could be wielded); the character then only dances.
@@ -457,8 +466,14 @@ class SetupProcess
     end
 
     # Update weapon skill to train next, if a new one was chosen.
-    # If you're training exactly one weapon then won't change.
-    game_state.update_weapon_info(new_weapon_skill) if new_weapon_skill
+    # If you're training exactly one weapon then won't change. With no new one
+    # (the moon-blade skills wait for a moonblade), a skill that has left the
+    # hunt's weapon_training is not kept: it has no weapon name.
+    if new_weapon_skill
+      game_state.update_weapon_info(new_weapon_skill)
+    elsif game_state.weapon_skill && !game_state.weapon_training.key?(game_state.weapon_skill)
+      game_state.update_weapon_info(nil)
+    end
     game_state.update_target_weapon_skill
   end
 
@@ -522,7 +537,10 @@ class SetupProcess
   end
 
   # On a change of weapon skill, puts the last weapon away and gets out the
-  # weapon for the new one. Whirlwind mode is turned on only when the new skill
+  # weapon for the new one. The last weapon is the one the yaml names for the
+  # last skill (GameState#last_weapon_name), even when that skill has left
+  # weapon_training since, and it is put away only when a hand holds it (see
+  # #stow_last_weapon). Whirlwind mode is turned on only when the new skill
   # is in whirlwind_trainables and its weapon really went into a hand: with
   # empty hands every 'whirlwind' draws "With your fist?  That might hurt."
   # (#8344).
@@ -558,7 +576,7 @@ class SetupProcess
 
     # Clean up the previous weapon
     if !last_summoned
-      @equipment_manager.stow_weapon(game_state.last_weapon_name)
+      stow_last_weapon(game_state.last_weapon_name)
       game_state.sheath_whirlwind_offhand
     elsif !next_summoned && !DRStats.moon_mage?
       DRCS.break_summoned_weapon(game_state.last_weapon_name)
@@ -582,6 +600,31 @@ class SetupProcess
     DRC.bput("invoke #{game_state.weapon_name}", 'You')
     waitrt?
     false
+  end
+
+  # Puts the last skill's weapon away by its name, only when a hand holds it.
+  #
+  # Nothing is put away when there is no name (the first pick, a skill with no
+  # weapon, or after the weapon skill was cleared):
+  # EquipmentManager#stow_weapon(nil) would put away any gear item in either
+  # hand. Nor when the weapon is not in hand, as after both wields of a skill
+  # dropped as unwieldable failed: EquipmentManager#stow_weapon(name) sends its
+  # sheath, tie, put or stow whether or not the weapon is held, and a sheath
+  # of a weapon that is not held can wait out the reply timeout. A name that
+  # is not in the gear list is left alone, as stow_weapon would leave it.
+  #
+  # @param name [String, nil] the weapon the yaml named for the last skill
+  #   (GameState#last_weapon_name)
+  # @return [void]
+  # @note Sends a game command through EquipmentManager when the weapon is
+  #   held.
+  def stow_last_weapon(name)
+    return if name.to_s.empty?
+
+    weapon = @equipment_manager.item_by_desc(name)
+    return unless weapon && DRCI.in_hands?(weapon)
+
+    @equipment_manager.stow_weapon(name)
   end
 
   # Gets the weapon for the weapon skill being trained into hand: summons or
@@ -7217,6 +7260,9 @@ class GameState
 
     # A copy: gain_check deletes suppressed skills from it for this hunt only.
     @weapons_to_train = settings.weapon_training.dup
+    # As configured, for the whole hunt: a skill taken out of @weapons_to_train
+    # still names the weapon to put away (#last_weapon_name).
+    @configured_weapon_training = settings.weapon_training.dup.freeze
     echo("  @weapons_to_train: #{@weapons_to_train}") if $debug_mode_ct
     if is_brawling_ranged?
       echo('  Augmenting ranged groups due to brawling with blowgun') if $debug_mode_ct
@@ -8227,8 +8273,16 @@ class GameState
     weapon_training[weapon_skill]
   end
 
+  # The weapon the yaml's weapon_training names for #last_weapon_skill, the
+  # skill trained before the current one, so it can be put away on a change of
+  # skill. Unlike #weapon_name it reads weapon_training as configured, so a
+  # skill that has left weapon_training since (suppressed by gain_check, or
+  # dropped as unwieldable, #suppress_weapon_skill) still names its weapon.
+  #
+  # @return [String, nil] the weapon name; nil when there was no last skill,
+  #   or the yaml names no weapon for it
   def last_weapon_name
-    weapon_training[@last_weapon_skill]
+    @configured_weapon_training[@last_weapon_skill]
   end
 
   def use_stealth_attack?

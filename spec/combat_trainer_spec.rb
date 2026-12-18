@@ -1114,6 +1114,191 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
     end
   end
 
+  # The hands as the game shows them, for the examples that check what is put
+  # away: each weapon is a gear item matched by its own name, a wield that
+  # works puts it in the right hand, putting it away empties that hand, and
+  # DRCI.in_hands? reads the hands. +wields+ is what every wield answers.
+  def track_hands(wields: true)
+    allow(equipment_manager).to receive(:item_by_desc) do |desc|
+      OpenStruct.new(swappable: false, short_name: desc, container: 'pack', short_regex: /\b#{Regexp.escape(desc.to_s)}/i)
+    end
+    allow(equipment_manager).to receive(:wield_weapon?) do |desc, _skill|
+      $right_hand = "steel #{desc}" if wields
+      wields
+    end
+    allow(equipment_manager).to receive(:stow_weapon) do |desc|
+      $right_hand = nil if desc && $right_hand =~ /\b#{Regexp.escape(desc)}/i
+      true
+    end
+    allow(DRCI).to receive(:in_hands?) do |item|
+      regex = item.is_a?(String) ? /\b#{Regexp.escape(item)}/i : item.short_regex
+      [$left_hand, $right_hand].compact.any? { |held| held =~ regex }
+    end
+  end
+
+  # On a change of weapon skill, check_weapon puts the last skill's weapon
+  # away. EquipmentManager#stow_weapon(nil) stows whatever is in both hands, so
+  # a last skill with no weapon name must put nothing away, and a last skill
+  # that has left weapon_training (gain_check, or a weapon that cannot be
+  # wielded) is put away by the weapon its yaml names. stow_weapon(name) sends
+  # its command whether or not the weapon is held, so a weapon that is not in
+  # hand is not put away.
+  describe 'SetupProcess#check_weapon putting the last weapon away' do
+    def setup_process
+      setup = SetupProcess.allocate
+      setup.instance_variable_set(:@equipment_manager, equipment_manager)
+      setup.instance_variable_set(:@firing_check, 0)
+      setup
+    end
+
+    before(:each) { track_hands }
+
+    it 'puts nothing away on the first pick, when no skill was trained before' do
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Large Blunt' => 'morning star' }))
+      game_state.update_weapon_info('Large Blunt')
+
+      setup_process.send(:check_weapon, game_state)
+
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+      expect(equipment_manager).to have_received(:wield_weapon?).with('morning star', 'Large Blunt')
+    end
+
+    it 'puts the morning star away by name when gain_check suppressed Large Blunt while it was in hand' do
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Large Blunt' => 'morning star', 'Small Edged' => 'sword' }))
+      game_state.update_weapon_info('Large Blunt')
+      setup = setup_process
+      setup.send(:check_weapon, game_state) # the morning star is wielded
+      game_state.send(:suppress_weapon_skill, 'Large Blunt')
+      game_state.update_weapon_info('Small Edged')
+
+      setup.send(:check_weapon, game_state)
+
+      expect(equipment_manager).to have_received(:stow_weapon).with('morning star').once
+      expect(equipment_manager).not_to have_received(:stow_weapon).with(nil)
+    end
+
+    it 'puts nothing away when the last skill has no weapon in weapon_training (nil)' do
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Brawling' => nil, 'Small Edged' => 'sword' }))
+      game_state.update_weapon_info('Brawling')
+      setup = setup_process
+      setup.send(:check_weapon, game_state)
+      game_state.update_weapon_info('Small Edged')
+
+      setup.send(:check_weapon, game_state)
+
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+      expect(equipment_manager).to have_received(:wield_weapon?).with('sword', 'Small Edged')
+    end
+
+    it 'puts nothing away when the last skill has an empty weapon in weapon_training' do
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Brawling' => '', 'Small Edged' => 'sword' }))
+      game_state.update_weapon_info('Brawling')
+      setup = setup_process
+      setup.send(:check_weapon, game_state)
+      game_state.update_weapon_info('Small Edged')
+
+      setup.send(:check_weapon, game_state)
+
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+      expect(equipment_manager).to have_received(:wield_weapon?).with('sword', 'Small Edged')
+    end
+
+    it 'still puts an ordinary last weapon away by name' do
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Large Blunt' => 'morning star', 'Small Edged' => 'sword' }))
+      game_state.update_weapon_info('Large Blunt')
+      setup = setup_process
+      setup.send(:check_weapon, game_state)
+      game_state.update_weapon_info('Small Edged')
+
+      setup.send(:check_weapon, game_state)
+
+      expect(equipment_manager).to have_received(:stow_weapon).with('morning star').once
+    end
+
+    it 'puts nothing away when the longbow of a skill dropped after two failed wields is not in hand' do
+      track_hands(wields: false)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Bow' => 'longbow', 'Small Edged' => 'sword' }))
+      game_state.update_weapon_info('Bow')
+      setup = setup_process
+      2.times { setup.send(:check_weapon, game_state) } # the longbow fails twice: Bow is dropped
+      track_hands
+      game_state.update_weapon_info('Small Edged')
+
+      setup.send(:check_weapon, game_state)
+
+      expect(game_state.weapon_training.keys).to eq(['Small Edged'])
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+      expect(equipment_manager).to have_received(:wield_weapon?).with('sword', 'Small Edged')
+    end
+
+    it 'puts the longbow away by name when its skill was dropped but the longbow is in hand after all' do
+      track_hands(wields: false)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Bow' => 'longbow', 'Small Edged' => 'sword' }))
+      game_state.update_weapon_info('Bow')
+      setup = setup_process
+      2.times { setup.send(:check_weapon, game_state) } # both wields report a failure: Bow is dropped
+      $right_hand = 'yew longbow' # the second wield's reply was missed, but the longbow came out
+      track_hands
+      game_state.update_weapon_info('Small Edged')
+
+      setup.send(:check_weapon, game_state)
+
+      expect(equipment_manager).to have_received(:stow_weapon).with('longbow').once
+      expect(equipment_manager).to have_received(:wield_weapon?).with('sword', 'Small Edged')
+    end
+
+    it 'puts nothing away when the last weapon is not in the gear list' do
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Large Blunt' => 'morning star', 'Small Edged' => 'sword' }))
+      game_state.update_weapon_info('Large Blunt')
+      setup = setup_process
+      setup.send(:check_weapon, game_state) # the morning star is wielded
+      allow(equipment_manager).to receive(:item_by_desc).and_return(nil)
+      game_state.update_weapon_info('Small Edged')
+
+      setup.send(:check_weapon, game_state)
+
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+    end
+
+    it 'puts the morning star away once, then nothing when a summoned weapon comes up after the weapon skill was cleared' do
+      allow(DRStats).to receive(:moon_mage?).and_return(true)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Large Blunt' => 'morning star', 'Small Edged' => 'moonblade' },
+                                                 summoned_weapons: [{ 'name' => 'Small Edged' }]))
+      allow(game_state).to receive(:prepare_summoned_weapon)
+      game_state.update_weapon_info('Large Blunt')
+      setup = setup_process
+      setup.send(:check_weapon, game_state) # the morning star is wielded
+      game_state.send(:suppress_weapon_skill, 'Large Blunt')
+      game_state.update_weapon_info(nil)
+      setup.send(:check_weapon, game_state) # nothing to train: the morning star goes away
+      game_state.update_weapon_info('Small Edged')
+
+      setup.send(:check_weapon, game_state)
+
+      expect(equipment_manager).to have_received(:stow_weapon).once
+      expect(equipment_manager).to have_received(:stow_weapon).with('morning star')
+      expect(game_state).to have_received(:prepare_summoned_weapon).with(nil)
+    end
+
+    it 'breaks a summoned hammer by name when gain_check suppressed its skill while it was out' do
+      allow(DRStats).to receive(:moon_mage?).and_return(false)
+      allow(DRCS).to receive(:break_summoned_weapon)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Large Blunt' => 'hammer', 'Small Edged' => 'sword' },
+                                                 summoned_weapons: [{ 'name' => 'Large Blunt' }]))
+      allow(game_state).to receive(:prepare_summoned_weapon)
+      game_state.update_weapon_info('Large Blunt')
+      setup = setup_process
+      setup.send(:check_weapon, game_state) # the hammer is summoned
+      game_state.send(:suppress_weapon_skill, 'Large Blunt')
+      game_state.update_weapon_info('Small Edged')
+
+      setup.send(:check_weapon, game_state)
+
+      expect(DRCS).to have_received(:break_summoned_weapon).with('hammer')
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+    end
+  end
+
   describe 'AttackProcess' do
     def attack_process(**ivars)
       ap = AttackProcess.allocate
@@ -1295,7 +1480,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       setup.send(:check_weapon, game_state)
 
-      expect(equipment_manager).to have_received(:stow_weapon).once # the first check's, before the morning star
+      expect(equipment_manager).not_to have_received(:stow_weapon) # the first check had no last weapon either
       expect(game_state.weapon_skill).to eq('Large Blunt')
     end
 
@@ -2097,6 +2282,192 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
         expect(game_state.weapon_skill).to be_nil
         expect(DRC).to have_received(:message).with('*** combat-trainer: No weapons configured in weapon_training.').once
       end
+    end
+  end
+
+  # dr-scripts #8392. A Moon Mage whose other skills are all moon-blade skills
+  # skips those until a moonblade is up. When the skill being trained has left
+  # weapon_training (its weapon could not be wielded, or gain_check suppressed
+  # it), nothing replaced it: it stayed selected with no weapon name, so a Bow
+  # sent 'load my ' with no item on every tick. With no replacement the weapon
+  # skill is now cleared and the character dances until a moonblade is up.
+  #
+  # These run whole SetupProcess and AttackProcess ticks on a real GameState
+  # built from base.yaml (suppress and drop included), so they sit with this
+  # describe's equipment_manager, hunt_settings, real_game_state and
+  # track_hands rather than with the gs_double examples of
+  # SetupProcess#determine_next_to_train, which cannot run those paths.
+  describe 'SetupProcess#determine_next_to_train when no skill can replace one that left weapon_training' do
+    # One SetupProcess tick in a room with two goblins (not dancing, not
+    # retreating), stance left alone and no armor to swap.
+    def tick_process
+      setup = SetupProcess.allocate
+      { equipment_manager: equipment_manager, firing_check: 0, ignore_weapon_mindstate: false,
+        offhand_trainables: false, priority_weapons: [], stance_override: nil, override_done: true,
+        cycle_regalia: nil, cycle_armors: {}, armor_hysteresis: false, cycle_armors_time: 0,
+        last_cycle_time: Time.now }.each { |k, v| setup.instance_variable_set(:"@#{k}", v) }
+      allow(setup).to receive(:waitrt?)
+      allow(DRRoom).to receive(:unignored_npcs).and_return(['goblin', 'goblin'])
+      setup
+    end
+
+    def attack_process
+      attack = AttackProcess.allocate
+      { hide_type: 'hide', firing_timer: Time.now + 60, firing_check: 0 }.each { |k, v| attack.instance_variable_set(:"@#{k}", v) }
+      allow(attack).to receive(:waitrt?)
+      attack
+    end
+
+    # A Moon Mage with Small Edged on a summoned moonblade and no moonblade up
+    # yet. What GameState#prepare_summoned_weapon is asked for is kept in
+    # +summons+.
+    def moon_mage_without_moonblade(summons, **settings)
+      allow(DRStats).to receive(:moon_mage?).and_return(true)
+      allow(DRStats).to receive(:fatigue).and_return(100)
+      allow(DRCMM).to receive(:moon_used_to_summon_weapon).and_return(nil)
+      game_state = real_game_state(hunt_settings(summoned_weapons: [{ 'name' => 'Small Edged' }], **settings))
+      allow(game_state).to receive(:prepare_summoned_weapon) { |already_out| summons << already_out }
+      game_state
+    end
+
+    it 'clears a Bow dropped as unwieldable and only dances, sending no unnamed load or stow, until a moonblade is up' do
+      track_hands(wields: false)
+      game_state = moon_mage_without_moonblade([], weapon_training: { 'Bow' => 'longbow', 'Small Edged' => 'moonblade' })
+      setup = tick_process
+      attack = attack_process
+      sent = []
+      allow(DRC).to receive(:bput) { |command, *_patterns| (sent << command) && 'Roundtime' }
+      2.times { setup.execute(game_state) } # picks Bow; the longbow fails twice: Bow is dropped
+      sent.clear # the 'aim stop' before each wield
+
+      2.times do
+        setup.execute(game_state)
+        attack.execute(game_state)
+      end
+
+      expect(sent).not_to include('load my ')
+      expect(game_state.weapon_skill).to be_nil
+      expect(sent.grep(/\A(?:load|attack|aim|shoot|fire)\b/)).to be_empty
+      expect(equipment_manager).to have_received(:wield_weapon?).with('longbow', 'Bow').twice
+      expect(equipment_manager).not_to have_received(:stow_weapon) # the longbow never came out
+    end
+
+    it 'clears the dropped Bow when a retreat starts right after the drop, sending no unnamed load' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(false)
+      game_state = moon_mage_without_moonblade([], weapon_training: { 'Bow' => 'longbow', 'Small Edged' => 'moonblade' },
+                                                   retreat_threshold: 3)
+      setup = tick_process
+      attack = attack_process
+      sent = []
+      allow(DRC).to receive(:bput) { |command, *_patterns| (sent << command) && 'Roundtime' }
+      2.times { setup.execute(game_state) } # picks Bow; the longbow fails twice: Bow is dropped
+      sent.clear # the 'aim stop' before each wield
+      allow(DRRoom).to receive(:unignored_npcs).and_return(['goblin', 'goblin', 'goblin'])
+
+      2.times do
+        setup.execute(game_state)
+        attack.execute(game_state)
+      end
+
+      expect(sent).not_to include('load my ')
+      expect(game_state.weapon_skill).to be_nil
+    end
+
+    it 'trains the moon-blade skill once a moonblade is up after the clear, putting nothing away' do
+      track_hands(wields: false)
+      summons = []
+      game_state = moon_mage_without_moonblade(summons, weapon_training: { 'Bow' => 'longbow', 'Small Edged' => 'moonblade' })
+      setup = tick_process
+      3.times { setup.execute(game_state) } # Bow is dropped, then cleared
+      allow(DRCMM).to receive(:moon_used_to_summon_weapon).and_return('katamba')
+
+      tick_ended = setup.execute(game_state)
+
+      expect(tick_ended).to be false
+      expect(game_state.weapon_skill).to eq('Small Edged')
+      expect(game_state.weapon_name).to eq('moonblade')
+      expect(summons).to eq([nil])
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+    end
+
+    it 'clears Large Blunt when gain_check suppresses it while the moonblade is down, and puts its weapon away' do
+      track_hands
+      allow(DRC).to receive(:message)
+      Harness::DRSkill._set_xp('Large Blunt', 5)
+      Harness::DRSkill._set_xp('Small Edged', 0)
+      game_state = moon_mage_without_moonblade([], weapon_training: { 'Large Blunt' => 'morning star', 'Small Edged' => 'moonblade' },
+                                                   combat_trainer_gain_check: 1)
+      setup = tick_process
+      setup.execute(game_state) # picks Large Blunt and wields the morning star
+
+      3.times do # three passes of one attack each with no mindstate gain
+        game_state.action_taken(1)
+        setup.execute(game_state)
+      end
+
+      expect(DRC).to have_received(:message).with('***STATUS*** Suppressing Large Blunt due to skill not training')
+      expect(game_state.weapon_skill).to be_nil
+      expect(equipment_manager).to have_received(:stow_weapon).with('morning star').once
+    end
+
+    it 'keeps a sole skill that is still in weapon_training when it is done and nothing else can be picked' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+      game_state = moon_mage_without_moonblade([], weapon_training: { 'Large Blunt' => 'morning star', 'Small Edged' => 'moonblade' })
+      setup = tick_process
+      setup.execute(game_state) # picks Large Blunt and wields the morning star
+      game_state.action_taken(10) # Large Blunt is done (combat_trainer_action_count 10)
+
+      setup.execute(game_state)
+
+      expect(game_state.weapon_skill).to eq('Large Blunt')
+      expect(game_state.weapon_name).to eq('morning star')
+      expect(equipment_manager).to have_received(:wield_weapon?).once
+    end
+
+    it 'keeps the moon-blade skill being trained when the moonblade is gone and the only other skill needs one too' do
+      summons = []
+      game_state = moon_mage_without_moonblade(summons, weapon_training: { 'Small Edged' => 'moonblade', 'Large Edged' => 'moonblade' },
+                                                        summoned_weapons: [{ 'name' => 'Small Edged' }, { 'name' => 'Large Edged' }])
+      game_state.update_weapon_info('Small Edged')
+      setup = tick_process
+      setup.execute(game_state) # the moonblade is shaped for Small Edged
+      game_state.action_taken(10) # Small Edged is done; the moonblade has faded
+
+      setup.execute(game_state)
+
+      expect(game_state.weapon_skill).to eq('Small Edged')
+      expect(summons).to eq([nil])
+    end
+
+    it 'retries a Bow whose longbow failed once, rather than clearing it, when it is done and nothing else can be picked' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(false, true)
+      Harness::DRSkill._set_xp('Bow', 34) # Bow is done on every pass
+      Harness::DRSkill._set_xp('Small Edged', 0)
+      game_state = moon_mage_without_moonblade([], weapon_training: { 'Bow' => 'longbow', 'Small Edged' => 'moonblade' })
+      setup = tick_process
+      setup.execute(game_state) # picks Bow: the longbow fails once
+
+      tick_ended = setup.execute(game_state)
+
+      expect(tick_ended).to be false
+      expect(game_state.weapon_skill).to eq('Bow')
+      expect(equipment_manager).to have_received(:wield_weapon?).with('longbow', 'Bow').twice
+      expect(game_state.weapon_training.keys).to eq(['Bow', 'Small Edged'])
+    end
+
+    it 'picks the usable ranged skill while retreating when the skill being trained was suppressed' do
+      allow(equipment_manager).to receive(:wield_weapon?).and_return(true)
+      game_state = moon_mage_without_moonblade([], weapon_training: { 'Large Blunt' => 'morning star', 'Bow' => 'longbow',
+                                                                      'Small Edged' => 'moonblade' }, retreat_threshold: 3)
+      game_state.update_weapon_info('Large Blunt')
+      game_state.send(:suppress_weapon_skill, 'Large Blunt')
+      setup = tick_process
+      allow(DRRoom).to receive(:unignored_npcs).and_return(['goblin', 'goblin', 'goblin'])
+
+      setup.execute(game_state)
+
+      expect(game_state.weapon_skill).to eq('Bow')
+      expect(equipment_manager).to have_received(:wield_weapon?).with('longbow', 'Bow')
     end
   end
 end
