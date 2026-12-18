@@ -7044,13 +7044,23 @@ class TrainerProcess
     DRC.message('*** combat-trainer: analyze: found no creature it could analyze (hidden creatures?); Tactics waits until one shows. This shows once per run.')
   end
 
+  # Appraises the first live creature that is not ignored and has not answered "Perhaps
+  # that" before, by id: `app #<id> <modifier>`. The send waits
+  # CTTargets::ID_REPLY_TIMEOUT seconds for its reply, as every command by id does; "I
+  # could not find what you were referring to." (the id is gone) is one of the replies.
+  # A creature that answers "Perhaps that" is not appraised again this run.
+  #
+  # @param game_state [GameState] nothing is sent while retreating
+  # @param modifier [String] '', 'quick' or 'careful'
+  # @return [void]
+  # @note Sends a game command (APPRAISE #<id>).
   def appraise(game_state, modifier)
     return if game_state.retreating?
 
     target = CTTargets.next_live(@ignored_npcs, @no_app)
     return unless target
     return if DRSkill.getrank('Appraisal') < 76
-    return if DRC.bput("app ##{target.id} #{modifier}", 'Taking stock of', 'It\'s dead', 'You can\'t determine anything about this creature.', 'I could not find', 'You cannot appraise that', 'roundtime', '^Perhaps that', 'Appraise what') != 'Perhaps that'
+    return if DRC.bput("app ##{target.id} #{modifier}", CTTargets.id_reply_options, 'Taking stock of', 'It\'s dead', 'You can\'t determine anything about this creature.', CTTargets::NOT_FOUND_REPLY, 'You cannot appraise that', 'roundtime', '^Perhaps that', 'Appraise what') != 'Perhaps that'
 
     @no_app << target.id
   end
