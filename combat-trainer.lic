@@ -1161,8 +1161,17 @@ class LootProcess
   # its bag, counts once toward box_loot_limit, which {#at_box_limit?} reports
   # to hunting-buddy.
   #
-  # @param item [String] the item as the stow command names it: a box, gem or
-  #   loot noun from the lists, or "<adjective> <noun>" when it re-stows a box
+  # With an id, the stow, the loot_specials get and put, the drop on a full
+  # container and the re-stow after tying the gem pouch name that object
+  # ("stow #<id>", "get #<id>", "drop #<id>"), so the game takes the item
+  # stow_lootables found and not another with the same noun. Without one,
+  # they name the item as before. The full gem pouch swap names the gem by
+  # item either way ("drop my <item>", then "stow gem").
+  #
+  # @param item [String] the lootable as the lists name it: a box, gem or loot
+  #   noun, or "<adjective> <noun>" when it re-stows a box. It names the item
+  #   to GameState#unlootable and picks the loot_specials entry, and it is the
+  #   command's name for the item when no id is given.
   # @param game_state [GameState] told which items cannot be looted
   #   (GameState#unlootable)
   # @param box [Boolean] whether a stow of this item counts toward
@@ -1171,8 +1180,13 @@ class LootProcess
   #   ("ironwood crate"), which is not a box noun, so it passes true. When
   #   those words are the item again (the room lists the box by its noun
   #   alone), there is no other name to try and the box is left on the ground.
+  # @param id [String, nil] the GameObj id of the item on the ground, from
+  #   GameObj.loot; nil to name the item by item. The retries after "already
+  #   in your inventory" answer a stow by name that a same-named item the
+  #   character carries took, so they run for stows by name only.
   # @return [void]
-  def stow_loot(item, game_state, box: @box_nouns.include?(item))
+  # @note Sends game commands and pauses.
+  def stow_loot(item, game_state, box: @box_nouns.include?(item), id: nil)
     Flags.reset('ct-pouch-full')
     Flags.reset('pouch-needs-tie')
     Flags.reset('container-full')
@@ -1181,14 +1195,15 @@ class LootProcess
     # put away that way counts like a stowed one. When the pick-up or the put
     # fails, the ordinary stow below handles the item and its reply is the one
     # that counts, so the box is counted once either way.
+    target = id ? "##{id}" : item
     special = @loot_specials.find { |x| x['name'] == item }
-    if special && DRCI.get_item_unsafe(item) && DRCI.put_away_item?(item, special['bag'])
+    if special && DRCI.get_item_unsafe(target) && DRCI.put_away_item?(target, special['bag'])
       @current_box_count += 1 if @box_loot_limit && box
       return
     end
 
-    reply = DRC.bput("stow #{item}", *STOW_LOOT_REPLIES)
-    if /already in your inventory/.match?(reply)
+    reply = DRC.bput("stow #{target}", *STOW_LOOT_REPLIES)
+    if id.nil? && /already in your inventory/.match?(reply)
       if @gem_nouns.include?(item)
         DRC.bput('stow gem', 'You pick up', 'You get', 'You need a free hand', 'You just can\'t', 'push you over the item limit', 'You stop as you realize the .* is not yours', 'Stow what', 'already in your inventory')
       elsif @box_nouns.include?(item)
@@ -1197,8 +1212,7 @@ class LootProcess
         # (another player picked it up first), there is nothing left to stow:
         # under Lich nil.split is [], which would send a bare "stow " that
         # stows whatever is in hand.
-        item_reg = item.split.join('.*')
-        on_ground = DRRoom.room_objs.grep(/\b#{item_reg}$/)
+        on_ground = DRRoom.room_objs.grep(loot_name_pattern(item))
         if on_ground.empty?
           echo("stow_loot: no #{item} left on the ground to stow, skipping it") if $debug_mode_ct
           return
@@ -1221,15 +1235,19 @@ class LootProcess
     @current_box_count += 1 if @box_loot_limit && box && BOX_STOWED_REPLY.match?(reply)
     pause 0.25
     if Flags['container-full']
-      DRC.bput("drop #{item}", 'You drop')
+      DRC.bput("drop #{target}", 'You drop')
       game_state.unlootable(item)
     end
 
     # Pouch just needs tying -- tie it and re-stow the gem
     if Flags['pouch-needs-tie']
       DRCI.tie_gem_pouch?(@gem_pouch_adjective, @gem_pouch_noun)
-      in_hand = [GameObj.right_hand, GameObj.left_hand].find { |hand| hand&.noun == item.split.last }
-      stow_target = in_hand ? "my #{in_hand.noun}" : item
+      stow_target = if id
+                      target
+                    else
+                      in_hand = [GameObj.right_hand, GameObj.left_hand].find { |hand| hand&.noun == item.split.last }
+                      in_hand ? "my #{in_hand.noun}" : item
+                    end
       DRC.bput("stow #{stow_target}", 'You pick up', 'You put', 'You open', 'You get', 'You need a free hand', "You just can't", 'push you over the item limit', 'Stow what', 'already in your inventory')
       return
     end
@@ -1256,12 +1274,35 @@ class LootProcess
     DRC.bput('stow gem', 'You pick up', 'You get', 'You need a free hand', "You just can't", 'push you over the item limit', 'Stow what', 'already in your inventory')
   end
 
+  # Picks up the lootable items on the ground. Each item is found by name in
+  # GameObj.loot, the linked objects of the room's object list, and stowed by
+  # its id, each object once. A room listing cut short ("and some other
+  # stuff") links only the objects before the cut, while DRRoom.room_objs
+  # also holds the rest, so for each lootable the copies DRRoom.room_objs
+  # lists beyond those GameObj.loot holds are stowed by name. The lootables
+  # are taken in list order; a lootable GameState marks unlootable is left,
+  # and so is a box once box_loot_limit is reached, checked again before
+  # every box. Right before each stow by id, the id must still be in
+  # GameObj.loot: an item another player took in the meantime is skipped.
+  # When it found anything to stow, an item the stows left in a hand is
+  # reported and thrown away.
+  #
+  # @param game_state [GameState] says which items may be looted
+  #   (GameState#lootable?) and sheathes and wields the whirlwind offhand
+  #   around the stows
+  # @return [void]
+  # @note Sends game commands and pauses when something is on the ground.
   def stow_lootables(game_state)
     return unless @loot_bodies
+
+    ground_loot = Array(GameObj.loot)
+    room_objs = DRRoom.room_objs
+    return if ground_loot.empty? && room_objs.empty?
 
     pair = [DRC.left_hand, DRC.right_hand]
     tried_loot = false
     items_to_loot = []
+    claimed_ids = []
     @lootables
       # Drop blank/nil entries first: an empty line in a profile's loot_additions
       # YAML parses to nil, which crashes on item.split below (and lootable?'s
@@ -1271,22 +1312,30 @@ class LootProcess
       .select { |item| game_state.lootable?(item) }
       .reject { |item| @box_nouns.include?(item) && @box_loot_limit && at_box_limit? }
       .each do |item|
-        item_reg = item.split.join('.*')
-        matches = DRRoom.room_objs.grep(/\b#{item_reg}$/)
-        tried_loot ||= !matches.empty?
-        matches.each { |_| items_to_loot.push(item); }
+        pattern = loot_name_pattern(item)
+        linked = ground_loot.select { |obj| pattern.match?(obj.name.to_s) }
+        unlinked = room_objs.grep(pattern).size - linked.size
+        ids = linked.map(&:id) - claimed_ids
+        claimed_ids.concat(ids)
+        tried_loot ||= ids.any? || unlinked.positive?
+        ids.each { |id| items_to_loot.push([item, id]) }
+        unlinked.times { items_to_loot.push([item, nil]) }
       end
     if items_to_loot.any?
       game_state.sheath_whirlwind_offhand
-      items_to_loot.each do |item|
+      items_to_loot.each do |item, id|
         # Each box stowed moves the count, so the limit is checked again before
         # every box: two boxes on the ground with one slot left stow only one.
         if at_box_limit? && @box_nouns.include?(item)
           echo("stow_lootables: box_loot_limit reached, leaving #{item} on the ground") if $debug_mode_ct
           next
         end
+        if id && Array(GameObj.loot).none? { |obj| obj.id == id }
+          echo("stow_lootables: #{item} ##{id} is no longer on the ground, skipping it") if $debug_mode_ct
+          next
+        end
 
-        stow_loot(item, game_state)
+        stow_loot(item, game_state, id: id)
       end
       game_state.wield_whirlwind_offhand
     end
@@ -1312,6 +1361,23 @@ class LootProcess
       DRCI.dispose_trash(DRC.right_hand)
     end
   end
+
+  # The pattern that finds a lootable among item names on the ground: its
+  # words in order, any text between them, from a word start to the end of
+  # the name, so "ivory tooth" finds "yellowed ivory wolf tooth" and "box"
+  # does not find "iron strongbox". Each word is escaped, so it matches as
+  # plain text: a profile entry written as a regular expression
+  # ("(?:senci|tyrium) \w+") finds no item rather than the items it once
+  # matched. Built once per lootable and kept, as stow_lootables runs on
+  # every loop tick.
+  #
+  # @param item [String] a lootable from the lists, not blank, or the
+  #   "<adjective> <noun>" a box is re-stowed by
+  # @return [Regexp] the same Regexp object on every call for that lootable
+  def loot_name_pattern(item)
+    (@loot_name_patterns ||= {})[item] ||= /\b#{item.split.map { |word| Regexp.escape(word) }.join('.*')}$/
+  end
+  private :loot_name_pattern
 
   def at_box_limit?
     return false unless @box_loot_limit
