@@ -5388,7 +5388,7 @@ RSpec.describe GameState do
     let(:pounce_on_nothing) { 'Doing your best impression of a house cat, you pounce on absolutely nothing at all.' }
 
     context 'when the game sends no listed reply (DRC.bput times out)' do
-      it 'does not count a pounce, but waits for the ready line before pouncing again' do
+      it 'does not count a pounce, and holds pounce back until the ready line or the retry time' do
         gs = ready_pouncer
         sent = bput_replying
 
@@ -5396,6 +5396,48 @@ RSpec.describe GameState do
 
         expect(Flags['pounce-ready']).to be false
         expect(gs.pounce).to be false
+        expect(sent).to eq(['pounce #46509316'])
+      end
+
+      # A gone, dead or nothing-to-attack reply that comes after the wait leaves no
+      # pounce and no cooldown, so no ready line ever comes.
+      it 'pounces again once GameState::POUNCE_RETRY_SECONDS have passed with no ready line' do
+        gs = ready_pouncer
+        sent = bput_replying
+        start = Time.now
+        allow(Time).to receive(:now).and_return(start)
+        gs.pounce
+
+        allow(Time).to receive(:now).and_return(start + GameState::POUNCE_RETRY_SECONDS - 1)
+        gs.pounce
+        expect(sent).to eq(['pounce #46509316'])
+
+        allow(Time).to receive(:now).and_return(start + GameState::POUNCE_RETRY_SECONDS)
+        gs.pounce
+        expect(sent).to eq(['pounce #46509316', 'pounce #46509316'])
+      end
+
+      it 'pounces again at the ready line, before the retry time' do
+        gs = ready_pouncer
+        sent = bput_replying
+        gs.pounce
+
+        Flags['pounce-ready'] = true
+        gs.pounce
+
+        expect(sent).to eq(['pounce #46509316', 'pounce #46509316'])
+      end
+    end
+
+    context 'when the game refuses the id form' do
+      it 'ends the wait on the syntax reply and holds pounce back as for no reply' do
+        gs = ready_pouncer
+        sent = bput_replying('You cannot figure out how to do that.')
+
+        expect(gs.pounce).to be false
+
+        expect(Flags['pounce-ready']).to be false
+        expect(gs.instance_variable_get(:@pounce_retry_at)).not_to be_nil
         expect(sent).to eq(['pounce #46509316'])
       end
     end
@@ -5421,18 +5463,23 @@ RSpec.describe GameState do
         expect(gs.pounce).to be false
 
         expect(Flags.flags.key?('pounce-ready')).to be false
+        allow(Time).to receive(:now).and_return(Time.now + (GameState::POUNCE_RETRY_SECONDS * 10))
+        expect(gs.pounce_ready?).to be false
       end
     end
 
     context 'when the ability is still recovering' do
-      # Script literal: no logged line.
-      it 'returns false and leaves pounce-ready set' do
+      # Script literal: no logged line. A set flag would resend POUNCE on every pass
+      # until the ready line.
+      it 'returns false and holds pounce back until the ready line or the retry time' do
         gs = ready_pouncer
-        bput_replying("You're too tired from the last time you pounced on some prey.")
+        sent = bput_replying("You're too tired from the last time you pounced on some prey.")
 
         expect(gs.pounce).to be false
 
-        expect(Flags['pounce-ready']).to be true
+        expect(Flags['pounce-ready']).to be false
+        expect(gs.pounce).to be false
+        expect(sent.size).to eq(1)
       end
     end
 
@@ -5600,6 +5647,7 @@ RSpec.describe GameState do
         sent = bput_replying("You're too tired from the last time you pounced on some prey.")
 
         gs.pounce(prefer: 46509320)
+        Flags['pounce-ready'] = true # the ready line
         gs.pounce(skip_ids: [46509316])
 
         expect(sent).to eq(['pounce #46509320', 'pounce #46509320'])
@@ -10239,6 +10287,19 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
     it 'pounces when pounce is ready for a ranger with pounce_on_cooldown' do
       DRStats.guild = 'Ranger'
       Flags['pounce-ready'] = true
+      state = game_state
+      allow(state).to receive(:pounce)
+
+      ability_from(pounce_on_cooldown: true).execute(state)
+
+      expect(state).to have_received(:pounce)
+    end
+
+    # GameState#pounce decides readiness, from the ready line or its own retry timer;
+    # a gate on the flag here would keep pounce off after a POUNCE that sent no ready line.
+    it 'leaves readiness to GameState#pounce, so a reset pounce-ready flag still asks it' do
+      DRStats.guild = 'Ranger'
+      Flags['pounce-ready'] = false
       state = game_state
       allow(state).to receive(:pounce)
 

@@ -5315,7 +5315,8 @@ class AbilityProcess
     check_battle_cries(game_state)
     use_warhorn_or_egg(game_state) unless @warhorn_or_egg.nil? || @warhorn_or_egg.empty?
     game_state.stomp if @can_stomp && game_state.npcs.any? && Flags['war-stomp-ready']
-    game_state.pounce if @can_pounce && game_state.npcs.any? && Flags['pounce-ready']
+    # GameState#pounce decides readiness: the ready line, or its own retry timer.
+    game_state.pounce if @can_pounce && game_state.npcs.any?
     false
   end
 
@@ -8457,8 +8458,14 @@ class GameState
   POUNCE_NOT_KNOWN_REPLY = /^[^"]*?Doing your best impression of a house cat, you pounce on absolutely nothing at all/
   # The game's answer to POUNCE while the ability is still recovering.
   POUNCE_NOT_READY_REPLY = /^[^"]*?You're too tired from the last time you pounced on some prey/
-  # Every reply #pounce waits for after POUNCE.
-  POUNCE_REPLIES = (POUNCE_SUCCESS_REPLIES + [NOTHING_TO_ATTACK_REPLY, POUNCE_NOT_KNOWN_REPLY, POUNCE_NOT_READY_REPLY]).freeze
+  # Every reply #pounce waits for after POUNCE, CTTargets::SYNTAX_REPLY included: no
+  # `pounce #<id>` has been logged, so a refusal of the id form must end the wait too.
+  POUNCE_REPLIES = (POUNCE_SUCCESS_REPLIES + [NOTHING_TO_ATTACK_REPLY, POUNCE_NOT_KNOWN_REPLY, POUNCE_NOT_READY_REPLY, CTTargets::SYNTAX_REPLY]).freeze
+  # Seconds after a POUNCE that #pounce tries again even when the game's ready line has
+  # not come (a pounce that did not go off sends none). A ranger's ready lines came 154
+  # seconds apart while pouncing on cooldown (2026-10-31); a retry that finds the ability
+  # still recovering gets the not-ready reply and waits again.
+  POUNCE_RETRY_SECONDS = 160
 
   attr_accessor :action_count, :aim_queue, :analyze_combo_array, :blessed_room, :cast_timer,
                 :casting, :casting_cfb, :casting_cfw, :casting_nr, :casting_consume, :casting_cyclic, :casting_moonblade,
@@ -9330,16 +9337,19 @@ class GameState
   # being gone: it is dropped and the pounce goes to the next creature,
   # CTTargets::RETARGET_LIMIT creatures at most.
   #
-  # Only a reply in POUNCE_SUCCESS_REPLIES counts as a pounce; then the pounce-ready flag
-  # is reset until the game's ready line sets it again.
+  # Only a reply in POUNCE_SUCCESS_REPLIES counts as a pounce.
   #
-  # When the game sends none of POUNCE_REPLIES (DRC.bput timed out, '') the pounce is not
-  # counted, but the flag is still reset: in the logged timeout the pounce had gone off
-  # and only its reply was missed, and a set flag would resend POUNCE on every pass while
-  # it recovers.
+  # After any POUNCE that may have gone off or that the game refused for now (it landed,
+  # the ability is still recovering, the id form was refused, a reply it does not know,
+  # or no reply at all: DRC.bput timed out, '') the pounce-ready flag is reset and pounce
+  # is held back until the game's ready line sets the flag again or POUNCE_RETRY_SECONDS
+  # pass, whichever is first (#pounce_ready?). A pounce that did not go off sends no ready
+  # line, so the flag alone would keep pouncing off for the rest of the run; a set flag
+  # would resend POUNCE on every pass while the ability recovers.
   #
   # The game's "pounce on absolutely nothing" reply means the character cannot pounce,
-  # so the flag is deleted and pouncing stops for the rest of the run.
+  # so the flag is deleted and pouncing stops for the rest of the run. "What are you
+  # trying to attack?" leaves the flag and the hold as they were.
   #
   # @param prefer [Integer, nil] the id to pounce on first while it can be picked, e.g.
   #   the creature #engage was asked to close on; nil pounces on the first creature that
@@ -9355,7 +9365,7 @@ class GameState
   def pounce(prefer: nil, skip_ids: [])
     return if retreating?
     return false unless DRStats.ranger? # Current basic qualifications for use
-    return false unless (@pounce_on_cooldown || @pounce_to_engage) && Flags['pounce-ready'] # ability is off cooldown and we've elected to use
+    return false unless (@pounce_on_cooldown || @pounce_to_engage) && pounce_ready? # ability is off cooldown and we've elected to use
 
     target, reply = CTTargets.at_live(@ignored_npcs, 'pounce', skip_ids, prefer: prefer) do |creature|
       DRC.bput(CTTargets.command_at('pounce', creature.id), *POUNCE_REPLIES)
@@ -9368,16 +9378,38 @@ class GameState
     case reply
     when POUNCE_NOT_KNOWN_REPLY
       Flags.delete('pounce-ready')
+      @pounce_retry_at = nil
       false
-    when POUNCE_NOT_READY_REPLY, NOTHING_TO_ATTACK_REPLY
+    when NOTHING_TO_ATTACK_REPLY
       false
     when *POUNCE_SUCCESS_REPLIES
-      Flags.reset('pounce-ready')
+      hold_pounce
       true
     else
-      Flags.reset('pounce-ready')
+      hold_pounce
       false
     end
+  end
+
+  # Whether #pounce may send POUNCE: the game's ready line has set the pounce-ready flag,
+  # or POUNCE_RETRY_SECONDS have passed since #pounce last held pounce back. Reads the
+  # flag and the clock only; sends no game command.
+  #
+  # @return [Boolean]
+  def pounce_ready?
+    return true if Flags['pounce-ready']
+
+    !@pounce_retry_at.nil? && Time.now >= @pounce_retry_at
+  end
+
+  # Resets the pounce-ready flag and holds pounce back for POUNCE_RETRY_SECONDS, or until
+  # the game's ready line sets the flag again.
+  #
+  # @return [void]
+  # @api private
+  def hold_pounce
+    Flags.reset('pounce-ready')
+    @pounce_retry_at = Time.now + POUNCE_RETRY_SECONDS
   end
 
   # Wields a weapon to train the specified skill,
