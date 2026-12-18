@@ -3953,7 +3953,10 @@ class SpellProcess
              ready_spells.find { |spell| spell['skill'] == skill }
            else
              name = @offensive_spell_cycle.find { |spell_name| ready_spells.find { |spell| spell['name'] == spell_name } }
-             @offensive_spell_cycle.rotate!
+             # Move past the chosen spell, so the next tick starts with the one
+             # after it; when nothing in the cycle is ready, leave it alone.
+             chosen_at = @offensive_spell_cycle.index(name)
+             @offensive_spell_cycle.rotate!(chosen_at + 1) if chosen_at
              ready_spells.find { |spell| spell['name'] == name }
            end
     # No offensive spell survived the filter this tick: no-op instead of crashing.
@@ -4891,7 +4894,10 @@ class AbilityProcess
         end
       else
         game_state.cooldown_timers['Battle Cry'] = Time.now
-        @battle_cry_cycle.rotate!
+        # Move past the cry just used, so the next one is the cry after it.
+        # A nameless cry picked with an empty cycle is not in it: nothing to move.
+        used_at = @battle_cry_cycle.index(battle_cry_name)
+        @battle_cry_cycle.rotate!(used_at + 1) if used_at
       end
     else
       echo "No battle cries met criteria" if $debug_mode_ct
