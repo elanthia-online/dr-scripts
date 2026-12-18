@@ -2299,12 +2299,13 @@ module Harness
         #   reading a link noun.
         # @param statuses [Array<String>] statuses <crtrStatus> reports, e.g.
         #   ['hidden'], as lich-5 stores them (lowercase strings).
-        def initialize(id, noun, name, dead: false, hostile: true, noun_from_server: true, statuses: [])
+        def initialize(id, noun, name, dead: false, hostile: true, noun_from_server: true, statuses: [], disengaged: false)
           @id = id
           @noun = noun
           @name = name
           @dead = dead
           @hostile = hostile
+          @disengaged = disengaged
           @noun_from_server = noun_from_server
           @statuses = statuses.map { |status| status.to_s.downcase }.freeze
         end
@@ -2312,11 +2313,14 @@ module Harness
         # Classification flag check, as lich-5 CreatureInstance#crtr_flag?.
         #
         # @param key [String, Symbol] classification key, e.g. :dead.
-        # @return [Boolean] true only for :dead / :hostile when seeded so.
+        # @return [Boolean] true only for :dead / :hostile / :disengaged when
+        #   seeded so (lich-5 sets :disengaged from <crtrStatus disengaged="1">:
+        #   the creature is not engaged with this character).
         def crtr_flag?(key)
           case key.to_sym
           when :dead then @dead == true
           when :hostile then @hostile == true
+          when :disengaged then @disengaged == true
           else false
           end
         end
