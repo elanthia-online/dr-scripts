@@ -691,6 +691,31 @@ module Harness
       end
       sent
     end
+
+    # Stubs DRC.bput as {#bput_replying_to} does, but keeps each command with
+    # everything it was sent with: the options Hash (when given) and the
+    # patterns, as bput received them. Raises once 40 commands have gone out,
+    # so a retry that never stops fails fast.
+    #
+    # @param replies [Hash{String => Array<String>}] command => the lines the
+    #   game sends after it; a command not listed gets no line back ('')
+    # @return [Array<Array(String, Array)>] [command, arguments after it] per
+    #   send, in order; filled as the example runs
+    # @example
+    #   calls = bput_calls('stalk #444' => ['You move into position'])
+    #   # ... run the code ...
+    #   _command, args = calls.first
+    #   args.first # => { 'timeout' => 3 }
+    def bput_calls(replies = {})
+      calls = []
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        calls << [command, patterns]
+        raise "runaway: #{calls.size} commands sent" if calls.size >= 40
+
+        game_reply(replies.fetch(command, []), patterns)
+      end
+      calls
+    end
   end
 
   class Script
