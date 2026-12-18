@@ -25410,6 +25410,26 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         expect(sent).to eq(['bob #901', 'bob #902'])
       end
 
+      # Seen in game on 2026-12-18: any verb at an id that died between the
+      # pick and the send draws 'is already quite dead'.
+      it 'moves on to the next creature when the first is already quite dead' do
+        Lich::DragonRealms::Creature._set_room([goblin(901), goblin(902)])
+        sent = bput_replying_to('bob #901' => ['The goblin is already quite dead.'], 'bob #902' => ['Roundtime: 3 sec.'])
+
+        trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+        expect(sent).to eq(['bob #901', 'bob #902'])
+      end
+
+      it 'does not move on when another player says the creature is already quite dead' do
+        Lich::DragonRealms::Creature._set_room([goblin(901), goblin(902)])
+        sent = bput_replying('Evro says, "The goblin is already quite dead."')
+
+        trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+        expect(sent).to eq(['bob #901'])
+      end
+
       it 'does not move on when another player says "Face what?"' do
         Lich::DragonRealms::Creature._set_room([goblin(901), goblin(902)])
         sent = bput_replying('Evro says, "Face what?"')
