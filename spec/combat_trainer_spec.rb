@@ -5384,7 +5384,7 @@ RSpec.describe GameState do
         gs.stomp
 
         expect(options).to eq([{ 'timeout' => CTTargets::ID_REPLY_TIMEOUT }])
-        expect(CTTargets::ID_REPLY_TIMEOUT).to eq(3)
+        expect(CTTargets::ID_REPLY_TIMEOUT).to eq(5)
       end
 
       it 'does not count a stomp, but waits for the ready line before stomping again' do
