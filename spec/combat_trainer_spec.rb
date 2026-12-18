@@ -935,6 +935,648 @@ RSpec.describe GameState, 'with list settings left unset' do
   end
 end
 
+# Builds real GameStates the way combat-trainer does at start: the settings
+# Lich hands over (profiles/base.yaml with the unset keys filled from
+# base-empty.yaml's empty_values, then the example's overrides), passed
+# through GameState's own initialize. The including group supplies the
+# +equipment_manager+ double.
+module ProfileGameState
+  # @param overrides [Hash{Symbol => Object}] settings to set over the profile
+  # @return [OpenStruct] the settings as Lich hands them to combat-trainer
+  def profile_settings(**overrides)
+    profiles = File.join(__dir__, '..', 'profiles')
+    settings = YAML.unsafe_load_file(File.join(profiles, 'base.yaml'))
+    YAML.unsafe_load_file(File.join(profiles, 'base-empty.yaml'))['empty_values'].each do |key, value|
+      settings[key] = value if settings[key].nil?
+    end
+    OpenStruct.new(settings.merge(overrides.transform_keys(&:to_s)))
+  end
+
+  # @param settings [OpenStruct] from #profile_settings
+  # @return [GameState] built by its own initialize
+  def profile_game_state(settings)
+    game_state = GameState.allocate
+    # initialize reads @aiming_trainables before it assigns it.
+    game_state.instance_variable_set(:@aiming_trainables, [])
+    game_state.send(:initialize, settings, equipment_manager)
+    game_state
+  end
+end
+
+# ===================================================================
+# GameState -- what initialize makes of the settings
+# Each example builds a GameState from the profile settings and checks one
+# setting's effect that no other example reached: the maneuver timers, the
+# doublestrike list, the dual load guard, the old use_barb_combos name, the
+# barbarian analyze flags, the aiming list, the flame-for-Expertise switch
+# and how the clean-up starts while bleeding.
+# ===================================================================
+RSpec.describe GameState, 'settings it reads at start' do
+  include ProfileGameState
+
+  before(:each) do
+    ct_setup
+    Harness::DRSkill._reset
+    allow(DRC).to receive(:message)
+  end
+
+  # Plain, non-swappable gear items.
+  let(:equipment_manager) do
+    double('EquipmentManager', item_by_desc: OpenStruct.new(swappable: false, short_name: 'sword', container: 'pack'),
+                               stow_weapon: true, wield_weapon?: true, wield_weapon_offhand?: true)
+  end
+
+  describe 'charged_maneuvers' do
+    it 'starts a ready time for each maneuver, now or earlier, under its lowercase name' do
+      started = Time.now
+
+      game_state = profile_game_state(profile_settings(charged_maneuvers: { 'Shield Usage' => 'Rush', 'Large Blunt' => 'Crash' }))
+
+      expect(game_state.cooldown_timers.keys).to eq(%w[rush crash])
+      expect(game_state.cooldown_timers.values).to all(be_a(Time))
+      expect(game_state.cooldown_timers.values).to all(be_between(started, Time.now))
+    end
+  end
+
+  describe 'doublestrike_trainables' do
+    it 'keeps only the skills weapon_training lists, so a dance skill outside it never doublestrikes' do
+      settings = profile_settings(weapon_training: { 'Small Edged' => 'sword', 'Light Thrown' => 'dagger' },
+                                  doublestrike_trainables: ['Small Blunt', 'Small Edged'], dance_skill: 'Small Blunt')
+      game_state = profile_game_state(settings)
+
+      game_state.dance
+
+      expect(game_state.weapon_skill).to eq('Small Blunt')
+      expect(game_state.doublestrikable_weapon_skill?).to be false
+    end
+  end
+
+  describe 'dual_load' do
+    it 'turns dual load off, and says why, when Bow has a charged maneuver' do
+      game_state = profile_game_state(profile_settings(dual_load: true, charged_maneuvers: { 'Bow' => 'Snipe' }))
+
+      expect(game_state.dual_load).to be false
+      expect(DRC).to have_received(:message).with(
+        "Dual load is not compatible with using Bows with charged_maneuvers!  Remove Bow from charged_maneuvers if you want to use dual load.\n\nTurning off Dual Load."
+      )
+    end
+
+    it 'keeps dual load, silently, when only other skills have charged maneuvers' do
+      game_state = profile_game_state(profile_settings(dual_load: true, charged_maneuvers: { 'Large Blunt' => 'Crash' }))
+
+      expect(game_state.dual_load).to be true
+      expect(DRC).not_to have_received(:message)
+    end
+  end
+
+  describe 'use_barb_combos (the old name of use_analyze_combos)' do
+    it 'turns analyze combos on by itself' do
+      game_state = profile_game_state(profile_settings(use_barb_combos: true, use_analyze_combos: false))
+
+      expect(game_state.use_analyze_combos).to be true
+    end
+  end
+
+  describe 'analyze combos for a barbarian' do
+    it 'starts with the accuracy, damage and balance analyzes all ready' do
+      DRStats.guild = 'Barbarian'
+
+      profile_game_state(profile_settings(use_analyze_combos: true))
+
+      expect(Flags['ct-accuracy-ready']).to be true
+      expect(Flags['ct-damage-ready']).to be true
+      expect(Flags['ct-balance-ready']).to be true
+    end
+
+    it 'sets none of those analyzes up when analyze combos are off' do
+      DRStats.guild = 'Barbarian'
+
+      profile_game_state(profile_settings(use_analyze_combos: false, use_barb_combos: false))
+
+      expect(Flags['ct-accuracy-ready']).to be_nil
+      expect(Flags['ct-damage-ready']).to be_nil
+      expect(Flags['ct-balance-ready']).to be_nil
+    end
+  end
+
+  describe 'aiming_trainables' do
+    it 'keeps the skills weapon_training lists, in order, and Tactics, which needs no weapon' do
+      settings = profile_settings(weapon_training: { 'Bow' => 'longbow', 'Small Edged' => 'sword' },
+                                  aiming_trainables: ['Heavy Thrown', 'Small Edged', 'Tactics'])
+
+      game_state = profile_game_state(settings)
+
+      expect(game_state.aiming_trainables).to eq(['Small Edged', 'Tactics'])
+    end
+  end
+
+  # A barbarian whirlwinding with analyze combos, whose Expertise is not
+  # learning (below flame_expertise_training_threshold) while his inner fire
+  # is high, in a room of three creatures.
+  describe 'flame for Expertise while whirlwinding' do
+    def whirlwinding_barbarian(**settings)
+      DRStats.guild = 'Barbarian'
+      DRStats.mana = 100
+      DRStats.balance = 100
+      Harness::DRSkill._set_xp('Expertise', 0)
+      DRRoom.npcs = %w[moradu moradu moradu]
+      game_state = profile_game_state(profile_settings(use_analyze_combos: true, **settings))
+      Flags['ct-accuracy-ready'] = false
+      allow(game_state).to receive(:update_analyze_array)
+      game_state
+    end
+
+    # The switch is on only when whirlwind_trainables or charged_maneuvers is
+    # unset, and Lich always hands both over, an empty list or hash when the
+    # profile sets none.
+    it 'whirlwinds rather than analyze flame, with whirlwind_trainables and charged_maneuvers as Lich hands them over' do
+      game_state = whirlwinding_barbarian
+
+      action = game_state.determine_whirlwind_action
+
+      expect(action).to eq('whirlwind')
+      expect(game_state).not_to have_received(:update_analyze_array)
+    end
+
+    it 'analyzes flame for Expertise when whirlwind_trainables reaches it unset' do
+      game_state = whirlwinding_barbarian(whirlwind_trainables: nil)
+
+      action = game_state.determine_whirlwind_action
+
+      expect(game_state).to have_received(:update_analyze_array).with('flame')
+      expect(action).to eq('attack')
+    end
+  end
+
+  describe 'stop_hunting_if_bleeding when the clean-up starts' do
+    it 'skips the last kill and goes to clearing magic while bleeding' do
+      $bleeding = true
+      game_state = profile_game_state(profile_settings(stop_hunting_if_bleeding: true, skip_last_kill: false))
+
+      expect(game_state.next_clean_up_step).to eq('clear_magic')
+    end
+
+    it 'finishes the last kill first when not bleeding' do
+      game_state = profile_game_state(profile_settings(stop_hunting_if_bleeding: true, skip_last_kill: false))
+
+      expect(game_state.next_clean_up_step).to eq('kill')
+    end
+
+    it 'is not cleaning up until the clean-up starts' do
+      game_state = profile_game_state(profile_settings)
+
+      expect(game_state.cleaning_up?).to be false
+      game_state.next_clean_up_step
+      expect(game_state.cleaning_up?).to be true
+    end
+
+    it 'finishes the last kill first while bleeding when the setting is off' do
+      $bleeding = true
+      game_state = profile_game_state(profile_settings(stop_hunting_if_bleeding: false, skip_last_kill: false))
+
+      expect(game_state.next_clean_up_step).to eq('kill')
+    end
+  end
+end
+
+# ===================================================================
+# GameState -- readers, recorders and helpers no other example ran
+# Small public methods combat-trainer's processes and must_be_true
+# expressions call (undead?, construct_mode?, cfb_active?, lootable? and the
+# rest), each run on a GameState built from the profile settings.
+# ===================================================================
+RSpec.describe GameState, 'readers and helpers' do
+  include ProfileGameState
+
+  before(:each) do
+    ct_setup
+    Harness::DRSkill._reset
+    allow(DRC).to receive(:message)
+  end
+
+  # Plain, non-swappable gear items.
+  let(:equipment_manager) do
+    double('EquipmentManager', item_by_desc: OpenStruct.new(swappable: false, short_name: 'sword', container: 'pack'),
+                               stow_weapon: true, wield_weapon?: true, wield_weapon_offhand?: true, turn_to_weapon?: true)
+  end
+
+  def game_state_training(skill, **settings)
+    game_state = profile_game_state(profile_settings(**settings))
+    game_state.update_weapon_info(skill)
+    game_state
+  end
+
+  describe '#melee_weapon_skill?' do
+    it 'is true for an edged, blunt, staff or polearm skill and false for brawling, thrown and aimed ones' do
+      answers = ['Small Edged', 'Twohanded Blunt', 'Staves', 'Polearms', 'Brawling', 'Light Thrown', 'Bow'].to_h do |skill|
+        [skill, game_state_training(skill).melee_weapon_skill?]
+      end
+
+      expect(answers).to eq('Small Edged' => true, 'Twohanded Blunt' => true, 'Staves' => true, 'Polearms' => true,
+                            'Brawling' => false, 'Light Thrown' => false, 'Bow' => false)
+    end
+  end
+
+  describe '#doublestrikable_weapon_skill?' do
+    let(:two_one_handers) { { weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace', 'Twohanded Edged' => 'claymore' } } }
+
+    it 'answers the offhand skill to doublestrike with when the main hand skill is listed and one-handed' do
+      game_state = game_state_training('Small Edged', **two_one_handers, doublestrike_trainables: ['Small Edged', 'Small Blunt'])
+
+      expect(game_state.doublestrikable_weapon_skill?).to eq('Small Blunt')
+    end
+
+    it 'is false for a two-handed main hand skill, even one the list names' do
+      game_state = game_state_training('Twohanded Edged', **two_one_handers,
+                                       doublestrike_trainables: ['Twohanded Edged', 'Small Edged', 'Small Blunt'])
+
+      expect(game_state.doublestrikable_weapon_skill?).to be false
+    end
+
+    it 'is nil when no other listed skill can go in the offhand' do
+      game_state = game_state_training('Small Edged', **two_one_handers, doublestrike_trainables: ['Small Edged'])
+
+      expect(game_state.doublestrikable_weapon_skill?).to be_nil
+    end
+  end
+
+  describe '#weapon_is_summoned?' do
+    it 'is true only for a weapon skill summoned_weapons names' do
+      settings = { weapon_training: { 'Small Edged' => 'moonblade', 'Large Blunt' => 'mace' },
+                   summoned_weapons: [{ 'name' => 'Small Edged' }] }
+
+      expect(game_state_training('Small Edged', **settings).weapon_is_summoned?).to be true
+      expect(game_state_training('Large Blunt', **settings).weapon_is_summoned?).to be false
+    end
+  end
+
+  describe '#prepare_summoned_weapon' do
+    before(:each) do
+      UserVars.moons = { 'visible' => %w[katamba yavash] }
+      %i[summon_weapon shape_summoned_weapon turn_summoned_weapon push_summoned_weapon pull_summoned_weapon].each do |verb|
+        allow(DRCS).to receive(verb)
+      end
+    end
+
+    def summoner(guild, summoned)
+      DRStats.guild = guild
+      game_state_training('Small Edged', weapon_training: { 'Small Edged' => 'moonblade' },
+                                         summoned_weapons: [summoned], summoned_weapons_element: 'electric',
+                                         summoned_weapons_ingot: 'steel', summoned_weapons_adjective: 'heavy')
+    end
+
+    it 'summons a warrior mage a weapon with the first visible moon, element and ingot, and shapes nothing' do
+      summoner('Warrior Mage', { 'name' => 'Small Edged' }).prepare_summoned_weapon(false)
+
+      expect(DRCS).to have_received(:summon_weapon).with('katamba', 'electric', 'steel', 'Small Edged')
+      expect(DRCS).not_to have_received(:shape_summoned_weapon)
+    end
+
+    it 'summons a moon mage a weapon and then shapes it to the skill' do
+      summoner('Moon Mage', { 'name' => 'Small Edged' }).prepare_summoned_weapon(false)
+
+      expect(DRCS).to have_received(:summon_weapon).ordered
+      expect(DRCS).to have_received(:shape_summoned_weapon).with('Small Edged', 'steel', OpenStruct.new(summoned_weapons_adjective: 'heavy')).ordered
+    end
+
+    it 'only shapes a weapon already summoned' do
+      summoner('Warrior Mage', { 'name' => 'Small Edged' }).prepare_summoned_weapon(true)
+
+      expect(DRCS).not_to have_received(:summon_weapon)
+      expect(DRCS).to have_received(:shape_summoned_weapon).with('Small Edged', 'steel', OpenStruct.new(summoned_weapons_adjective: 'heavy'))
+    end
+
+    it 'turns, pushes and pulls the weapon as its summoned_weapons entry says' do
+      summoner('Warrior Mage', { 'name' => 'Small Edged', 'turn' => true, 'push' => true, 'pull' => true }).prepare_summoned_weapon(true)
+
+      expect(DRCS).to have_received(:turn_summoned_weapon)
+      expect(DRCS).to have_received(:push_summoned_weapon)
+      expect(DRCS).to have_received(:pull_summoned_weapon)
+    end
+
+    it 'does not turn, push or pull a weapon whose entry says none of them' do
+      summoner('Warrior Mage', { 'name' => 'Small Edged' }).prepare_summoned_weapon(true)
+
+      expect(DRCS).not_to have_received(:turn_summoned_weapon)
+      expect(DRCS).not_to have_received(:push_summoned_weapon)
+      expect(DRCS).not_to have_received(:pull_summoned_weapon)
+    end
+  end
+
+  describe '#attack_override' do
+    it "answers the override for the skill named to it, or else for the skill in use" do
+      game_state = game_state_training('Small Edged', attack_overrides: { 'Small Edged' => 'slice', 'Bow' => 'snipe' })
+
+      expect(game_state.attack_override('Bow')).to eq('snipe')
+      expect(game_state.attack_override).to eq('slice')
+      expect(game_state.attack_override('Large Blunt')).to be_nil
+    end
+  end
+
+  describe '#strict_weapon_stance' do
+    it 'answers the strict_weapon_stance setting' do
+      expect(profile_game_state(profile_settings(strict_weapon_stance: true)).strict_weapon_stance).to be true
+      expect(profile_game_state(profile_settings(strict_weapon_stance: false)).strict_weapon_stance).to be false
+    end
+  end
+
+  describe '#whirlwind_offhand_skill' do
+    it 'answers the skill last given to update_whirlwind_weapon_info' do
+      game_state = profile_game_state(profile_settings)
+
+      game_state.update_whirlwind_weapon_info('Small Blunt')
+
+      expect(game_state.whirlwind_offhand_skill).to eq('Small Blunt')
+    end
+  end
+
+  describe '#wield_offhand_damaris_weapon' do
+    it 'wields the form the Damaris weapon is in now into the offhand and turns it to the asked-for form' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+      game_state = profile_game_state(profile_settings(damaris_weapon_sets: { 'morning star' => ['steel morning star', 'steel scimitar'] }))
+
+      wielded = game_state.wield_offhand_damaris_weapon('steel scimitar')
+
+      expect(wielded).to eq('steel scimitar')
+      expect(equipment_manager).to have_received(:wield_weapon_offhand?).with('steel morning star')
+      expect(equipment_manager).not_to have_received(:wield_weapon?)
+      expect(equipment_manager).to have_received(:turn_to_weapon?).with('star', 'scimitar')
+    end
+  end
+
+  describe '#construct? and #undead?' do
+    before(:each) { $test_data.mobs = { 'constructs' => ['golem'], 'undeads' => ['zombie'] } }
+
+    it 'checks a creature named to it against the imported lists, whatever is in the room' do
+      DRRoom.npcs = ['rat']
+      game_state = profile_game_state(profile_settings(import_constructs_list: true, import_undeads_list: true))
+
+      expect(game_state.construct?('golem')).to be true
+      expect(game_state.undead?('zombie')).to be true
+      expect(game_state.construct?('rat')).to be false
+      expect(game_state.undead?('rat')).to be false
+    end
+
+    it 'checks the first creature in the room when named nothing' do
+      DRRoom.npcs = %w[golem zombie]
+      game_state = profile_game_state(profile_settings(import_constructs_list: true, import_undeads_list: true))
+
+      expect(game_state.construct?).to be true
+      expect(game_state.undead?).to be false
+    end
+
+    it 'counts a creature added by #construct or #undead' do
+      game_state = profile_game_state(profile_settings)
+
+      game_state.construct('cinder beast')
+      game_state.undead('skeleton')
+
+      expect(game_state.construct?('cinder beast')).to be true
+      expect(game_state.undead?('skeleton')).to be true
+    end
+
+    it 'imports neither list unless told to' do
+      game_state = profile_game_state(profile_settings)
+
+      expect(game_state.construct?('golem')).to be false
+      expect(game_state.undead?('zombie')).to be false
+    end
+  end
+
+  describe '#stabbable? and #unstabbable' do
+    it 'stops counting a creature as stabbable once it is marked' do
+      game_state = profile_game_state(profile_settings)
+
+      expect(game_state.stabbable?('wyvern')).to be true
+      game_state.unstabbable('wyvern')
+      expect(game_state.stabbable?('wyvern')).to be false
+    end
+  end
+
+  describe '#lootable? and #unlootable' do
+    it 'stops looting an item once marked, in any case' do
+      game_state = profile_game_state(profile_settings)
+
+      game_state.unlootable('Bolt')
+
+      expect(game_state.lootable?('bolt')).to be false
+      expect(game_state.lootable?('BOLT')).to be false
+      expect(game_state.lootable?('arrow')).to be true
+    end
+  end
+
+  describe '#use_stealth?' do
+    it 'is true only while Stealth is below combat_training_abilities_target' do
+      game_state = profile_game_state(profile_settings(combat_training_abilities_target: 32))
+
+      Harness::DRSkill._set_xp('Stealth', 31)
+      expect(game_state.use_stealth?).to be true
+      Harness::DRSkill._set_xp('Stealth', 32)
+      expect(game_state.use_stealth?).to be false
+    end
+  end
+
+  describe '#use_stealth_ranged?' do
+    it 'is true only with use_stealth_ranged on and Stealth below the target' do
+      Harness::DRSkill._set_xp('Stealth', 10)
+
+      expect(profile_game_state(profile_settings(use_stealth_ranged: true)).use_stealth_ranged?).to be true
+      expect(profile_game_state(profile_settings(use_stealth_ranged: false)).use_stealth_ranged?).to be false
+      Harness::DRSkill._set_xp('Stealth', 32)
+      expect(profile_game_state(profile_settings(use_stealth_ranged: true)).use_stealth_ranged?).to be false
+    end
+  end
+
+  describe '#balance_low?' do
+    it 'is true only below balance_regen_threshold' do
+      game_state = profile_game_state(profile_settings(balance_regen_threshold: 8))
+
+      DRStats.balance = 7
+      expect(game_state.balance_low?).to be true
+      DRStats.balance = 8
+      expect(game_state.balance_low?).to be false
+    end
+  end
+
+  describe '#can_ambush_stun?' do
+    it 'is true with a creature in the room and a weapon that is not aimed' do
+      DRRoom.npcs = ['rat']
+
+      expect(game_state_training('Small Blunt').can_ambush_stun?).to be true
+      expect(game_state_training('Crossbow').can_ambush_stun?).to be false
+      DRRoom.npcs = []
+      expect(game_state_training('Small Blunt').can_ambush_stun?).to be false
+    end
+  end
+
+  describe '#can_use_barrage_attack?' do
+    it 'needs a warrior mage, a melee weapon and an elemental charge of 5 or more' do
+      allow(DRCA).to receive(:check_elemental_charge).and_return(5)
+      DRStats.guild = 'Warrior Mage'
+
+      expect(game_state_training('Small Edged').can_use_barrage_attack?).to be true
+      expect(game_state_training('Light Thrown').can_use_barrage_attack?).to be false
+      allow(DRCA).to receive(:check_elemental_charge).and_return(4)
+      expect(game_state_training('Small Edged').can_use_barrage_attack?).to be false
+    end
+
+    it 'is false for any other guild without sensing the charge' do
+      allow(DRCA).to receive(:check_elemental_charge).and_return(11)
+      DRStats.guild = 'Barbarian'
+
+      expect(game_state_training('Small Edged').can_use_barrage_attack?).to be false
+      expect(DRCA).not_to have_received(:check_elemental_charge)
+    end
+  end
+
+  describe '#use_weak_attacks? and #stop_weak_attacks' do
+    it 'answers use_weak_attacks until told to stop' do
+      game_state = profile_game_state(profile_settings(use_weak_attacks: true))
+
+      expect(game_state.use_weak_attacks?).to be true
+      game_state.stop_weak_attacks
+      expect(game_state.use_weak_attacks?).to be false
+    end
+  end
+
+  describe '#set_barb_accuracy_flag and #set_barb_damage_flag' do
+    it 'each mark only its own analyze as used, until the game says it wore off' do
+      DRStats.guild = 'Barbarian'
+      game_state = profile_game_state(profile_settings(use_analyze_combos: true))
+
+      game_state.set_barb_accuracy_flag
+      expect([Flags['ct-accuracy-ready'], Flags['ct-damage-ready']]).to eq([false, true])
+      game_state.set_barb_damage_flag
+      expect([Flags['ct-accuracy-ready'], Flags['ct-damage-ready']]).to eq([false, false])
+    end
+  end
+
+  describe '#cfb_active? and #cfw_active?' do
+    it 'reads Call from Beyond and Call from Within from the active spells' do
+      game_state = profile_game_state(profile_settings)
+
+      DRSpells._set_active_spells('Call from Beyond' => 10)
+      expect([game_state.cfb_active?, game_state.cfw_active?]).to eq([true, false])
+      DRSpells._set_active_spells('Call from Within' => 10)
+      expect([game_state.cfb_active?, game_state.cfw_active?]).to eq([false, true])
+    end
+  end
+
+  describe '#construct_mode?' do
+    it 'answers the construct setting, off when unset' do
+      expect(profile_game_state(profile_settings(construct: true)).construct_mode?).to be true
+      expect(profile_game_state(profile_settings(construct: nil)).construct_mode?).to be false
+    end
+  end
+
+  describe '#cambrinth_charges' do
+    it 'queues the charges of a nested list and totals them' do
+      game_state = profile_game_state(profile_settings)
+
+      game_state.cambrinth_charges([[5, 10]])
+
+      expect(game_state.charges).to eq([5, 10])
+      expect(game_state.charges_total).to eq(15)
+    end
+
+    it "leaves the spell's own cambrinth list whole while charging from it" do
+      allow(DRCA).to receive(:charge?).and_return(true)
+      spell_cambrinth = [5, 10]
+      game_state = profile_game_state(profile_settings)
+      game_state.cambrinth_charges(spell_cambrinth)
+
+      game_state.check_charging?
+      game_state.check_charging?
+
+      expect(spell_cambrinth).to eq([5, 10])
+    end
+
+    it 'queues nothing, and keeps the last total, for an empty list' do
+      game_state = profile_game_state(profile_settings)
+      game_state.cambrinth_charges([5, 10])
+
+      game_state.cambrinth_charges([])
+
+      expect(game_state.charges).to be_nil
+      expect(game_state.charges_total).to eq(15)
+      expect(game_state.check_charging?).to be false
+    end
+  end
+
+  # Avtalia cambrinth, as DRCA.choose_avtalia answers it: [name, its UserVars.avtalia data].
+  describe 'avtalia cambrinth for a trader' do
+    let(:avtalia) { ['avtalia ring', { 'mana' => 50, 'cap' => 100 }] }
+
+    before(:each) do
+      DRStats.guild = 'Trader'
+      allow(DRCA).to receive(:choose_avtalia).and_return(avtalia)
+      allow(DRCA).to receive(:invoke_avtalia)
+    end
+
+    def trader(**settings)
+      profile_game_state(profile_settings(avtalia_array: [{ 'name' => 'avtalia ring' }], **settings))
+    end
+
+    it 'chooses avtalia of any fullness up to 60 mana, only avtalia at least 80% full up to 80, and none above' do
+      game_state = trader
+
+      DRStats.mana = 60
+      expect(game_state.find_avtalia(40)).to eq(avtalia)
+      expect(DRCA).to have_received(:choose_avtalia).with(40, 0).once
+      DRStats.mana = 80
+      expect(game_state.find_avtalia(40)).to eq(avtalia)
+      expect(DRCA).to have_received(:choose_avtalia).with(40, 80).once
+      DRStats.mana = 81
+      expect(game_state.find_avtalia(40)).to eq({})
+      expect(DRCA).to have_received(:choose_avtalia).twice
+    end
+
+    it 'invokes the avtalia up to its cap for a cyclic spell with dedicated_camb_use: spell' do
+      DRStats.mana = 30
+      game_state = trader(dedicated_camb_use: 'spell')
+
+      game_state.avtalia_cyclic(5)
+
+      expect(DRCA).to have_received(:choose_avtalia).with(50, 0)
+      expect(DRCA).to have_received(:invoke_avtalia).with('avtalia ring', 'cyclic', 100)
+    end
+
+    it 'invokes nothing for a cyclic spell without dedicated_camb_use: spell' do
+      DRStats.mana = 30
+
+      trader(dedicated_camb_use: nil).avtalia_cyclic(5)
+
+      expect(DRCA).not_to have_received(:invoke_avtalia)
+    end
+
+    it 'pulls the next charges from the avtalia, as much as it holds, and charges only the rest into the cambrinth' do
+      allow(DRCA).to receive(:charge?).and_return(true)
+      DRStats.mana = 30
+      game_state = trader(cambrinth_invoke_exact_amount: true, dedicated_camb_use: 'spell', cambrinth: 'cambrinth armband')
+      game_state.cambrinth_charges([20, 40])
+
+      game_state.check_charging?
+
+      expect(DRCA).to have_received(:choose_avtalia).with(60, 0)
+      expect(DRCA).to have_received(:invoke_avtalia).with('avtalia ring', 'spell', 50)
+      expect(DRCA).to have_received(:charge?).with('cambrinth armband', 10)
+      expect(game_state.charges_total).to eq(10)
+    end
+
+    it 'charges it all into the cambrinth without cambrinth_invoke_exact_amount' do
+      allow(DRCA).to receive(:charge?).and_return(true)
+      DRStats.mana = 30
+      game_state = trader(cambrinth_invoke_exact_amount: false, dedicated_camb_use: 'spell', cambrinth: 'cambrinth armband')
+      game_state.cambrinth_charges([20, 40])
+
+      game_state.check_charging?
+
+      expect(DRCA).not_to have_received(:invoke_avtalia)
+      expect(DRCA).to have_received(:charge?).with('cambrinth armband', 40)
+    end
+  end
+end
+
 # ===================================================================
 # A weapon that cannot be wielded (#8344)
 # The GameState wield helpers dropped EquipmentManager's answer and always
@@ -3268,15 +3910,6 @@ RSpec.describe GameState do
       expect(gs.rush).to be_falsy
     end
 
-    it('blocks when left hand occupied') do
-      $left_hand = 'sword'
-      gs = build_rush_state(shield: 'shield')
-      allow(gs).to receive(:retreating?).and_return(false)
-      expect(gs.rush).to be false
-    end
-
-    it('blocks when no rush_shield') { expect(build_rush_state.rush).to be false }
-
     it 'blocks when no npcs' do
       DRRoom.npcs = []
       gs = build_rush_state(shield: 'shield', rush_to_engage: true)
@@ -3291,6 +3924,76 @@ RSpec.describe GameState do
       allow(gs).to receive(:retreating?).and_return(false)
       allow(gs).to receive(:loaded).and_return(false)
       expect(gs.rush).to be false
+    end
+  end
+
+  # Each gate of #rush closed alone, with every other one open: a ready shield
+  # rush, elected to engage, a shield named, a creature in the room, nothing in
+  # the left hand, nothing loaded, not retreating.
+  describe '#rush with every other gate open' do
+    def ready_rusher
+      DRRoom.npcs = ['moradu']
+      gs = GameState.allocate
+      { is_empath: false, construct_mode: false, undead_mode: false, rush_shield: 'target shield', rush_to_engage: true,
+        ignored_npcs: [], retreating: false, loaded: false, charged_maneuvers: { 'Shield Usage' => 'rush' },
+        cooldown_timers: {} }.each { |k, v| gs.instance_variable_set(:"@#{k}", v) }
+      allow(gs).to receive(:use_charged_maneuver).and_return(true)
+      gs
+    end
+
+    it 'shield rushes when every gate is open' do
+      gs = ready_rusher
+
+      expect(gs.rush).to be true
+      expect(gs).to have_received(:use_charged_maneuver).with('rush')
+    end
+
+    it 'does not rush with something in the left hand, where the shield goes' do
+      $left_hand = 'steel sword'
+      gs = ready_rusher
+
+      expect(gs.rush).to be false
+      expect(gs).not_to have_received(:use_charged_maneuver)
+    end
+
+    it 'does not rush with a ranged weapon loaded' do
+      gs = ready_rusher
+      gs.loaded = true
+
+      expect(gs.rush).to be_nil
+      expect(gs).not_to have_received(:use_charged_maneuver)
+    end
+
+    it 'does not rush with no rush shield set' do
+      gs = ready_rusher
+      gs.instance_variable_set(:@rush_shield, nil)
+
+      expect(gs.rush).to be false
+      expect(gs).not_to have_received(:use_charged_maneuver)
+    end
+
+    it 'does not rush while retreating' do
+      gs = ready_rusher
+      gs.retreating = true
+
+      expect(gs.rush).to be_nil
+      expect(gs).not_to have_received(:use_charged_maneuver)
+    end
+
+    it 'does not rush with no creature in the room' do
+      gs = ready_rusher
+      DRRoom.npcs = []
+
+      expect(gs.rush).to be false
+      expect(gs).not_to have_received(:use_charged_maneuver)
+    end
+
+    it 'does not rush while the shield rush is resting' do
+      gs = ready_rusher
+      gs.cooldown_timers['rush'] = Time.now + 60
+
+      expect(gs.rush).to be false
+      expect(gs).not_to have_received(:use_charged_maneuver)
     end
   end
 
@@ -3802,6 +4505,87 @@ RSpec.describe GameState do
       gs.instance_variable_set(:@retreating, false)
       Flags['pounce-ready'] = true
       expect(gs.pounce).to be false
+    end
+  end
+
+  # War Stomp is open to barbarians from circle 100: a ready stomper, elected to
+  # stomp to engage, facing a jeol moradu, at circle 99 and at 100.
+  describe '#stomp circle gate' do
+    include GameLineFeed
+
+    def ready_stomper_at(circle)
+      DRStats.guild = 'Barbarian'
+      DRStats.circle = circle
+      DRRoom.npcs = ['moradu']
+      Flags['war-stomp-ready'] = true
+      gs = GameState.allocate
+      { stomp_to_engage: true, stomp_on_cooldown: false, ignored_npcs: [], retreating: false }.each do |k, v|
+        gs.instance_variable_set(:"@#{k}", v)
+      end
+      gs
+    end
+
+    # Real War Stomp line (Gorkus at the jeol moradu, 2026).
+    let(:togpower_leap) do
+      'Bringing your prodigious Togpower to bear on a jeol moradu, you launch yourself into the air.  ' \
+        'You crest the arc of your leap and plummet like a majestic, smooth meteor!'
+    end
+
+    it 'sends no stomp at circle 99' do
+      gs = ready_stomper_at(99)
+      sent = bput_replying(togpower_leap)
+
+      expect(gs.stomp).to be false
+      expect(sent).to be_empty
+    end
+
+    it 'stomps at circle 100' do
+      gs = ready_stomper_at(100)
+      sent = bput_replying(togpower_leap)
+
+      expect(gs.stomp).to be true
+      expect(sent).to eq(['stomp'])
+    end
+  end
+
+  describe '#pounce with nothing to attack' do
+    include GameLineFeed
+
+    it 'sends no pounce for a ready ranger when the room has no creature' do
+      DRStats.guild = 'Ranger'
+      DRRoom.npcs = []
+      Flags['pounce-ready'] = true
+      gs = GameState.allocate
+      { pounce_on_cooldown: true, pounce_to_engage: false, ignored_npcs: [], retreating: false }.each do |k, v|
+        gs.instance_variable_set(:"@#{k}", v)
+      end
+      sent = bput_replying
+
+      expect(gs.pounce).to be false
+      expect(sent).to be_empty
+      expect(Flags['pounce-ready']).to be true
+    end
+  end
+
+  # A blowgun trains Brawling as an aimed weapon; any other Brawling weapon
+  # (or none) is hand-to-hand.
+  describe '#is_brawling_ranged?' do
+    def brawler_with(weapon)
+      gs = GameState.allocate
+      gs.instance_variable_set(:@weapons_to_train, { 'Small Edged' => 'sword', 'Brawling' => weapon })
+      gs
+    end
+
+    it 'takes a Brawling weapon named blowgun, in any case, anywhere in the name, as ranged' do
+      expect(brawler_with('blowgun')).to be_is_brawling_ranged
+      expect(brawler_with('bamboo Blowgun')).to be_is_brawling_ranged
+      expect(brawler_with('blowgun of the hunt')).to be_is_brawling_ranged
+    end
+
+    it 'does not take a weapon whose name only contains the word as ranged, nor knuckles or no weapon' do
+      expect(brawler_with("blowgunner's handwraps")).not_to be_is_brawling_ranged
+      expect(brawler_with('brass knuckles')).not_to be_is_brawling_ranged
+      expect(brawler_with(nil)).not_to be_is_brawling_ranged
     end
   end
 
@@ -4510,6 +5294,160 @@ RSpec.describe GameState do
         gs = build_skill_state(last_exp: 10, gain_check: 5, action_count: 25, no_gain_list: no_gain)
         gs.skill_done?
         expect(gs.instance_variable_get(:@no_gain_list)['Bow']).to eq(0)
+      end
+    end
+  end
+
+  # skill_done? on a GameState built from the profile settings, training a
+  # sword (Small Edged) with a mace (Small Blunt) also in weapon_training,
+  # pass by pass as the attack loop calls it.
+  describe '#skill_done? gain check and focus over several passes' do
+    include ProfileGameState
+
+    let(:equipment_manager) { double('EquipmentManager', item_by_desc: OpenStruct.new(swappable: false)) }
+    let(:sword_and_mace) { { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' } }
+
+    # What the passes told the user (DRC.message), in order.
+    let(:told) { [] }
+
+    before(:each) do
+      Harness::DRSkill._reset
+      allow(DRC).to receive(:message) { |text| told << text }
+    end
+
+    def training(skill, **settings)
+      game_state = profile_game_state(profile_settings(weapon_training: sword_and_mace, **settings))
+      game_state.update_weapon_info(skill)
+      game_state
+    end
+
+    # One attack pass: +actions+ attacks at +xp+ learning in the weapon skill,
+    # then the check.
+    def pass(game_state, xp:, actions: 1)
+      Harness::DRSkill._set_xp(game_state.weapon_skill, xp) if game_state.weapon_skill
+      actions.times { game_state.action_taken }
+      game_state.skill_done?
+    end
+
+    context 'with gain_check' do
+      it 'never suppresses a skill that does not learn when gain_check is 0' do
+        game_state = training('Small Edged', combat_trainer_gain_check: 0)
+
+        4.times { pass(game_state, xp: 5) }
+
+        expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Small Blunt'])
+        expect(told.grep(/Suppressing/)).to be_empty
+      end
+
+      it 'counts a pass with no learning only when an attack went out since the last check' do
+        game_state = training('Small Edged', combat_trainer_gain_check: 1)
+        pass(game_state, xp: 5)
+        pass(game_state, xp: 5)
+
+        pass(game_state, xp: 5, actions: 0)
+        pass(game_state, xp: 5, actions: 0)
+
+        expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Small Blunt'])
+        expect(told.grep(/Suppressing/)).to be_empty
+      end
+
+      it 'does not count a mindlocked skill (34) as not learning, and moves on from it every pass' do
+        game_state = training('Small Edged', combat_trainer_gain_check: 1)
+
+        answers = Array.new(4) { pass(game_state, xp: 34) }
+
+        expect(answers).to eq([true, true, true, true])
+        expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Small Blunt'])
+        expect(told.grep(/Suppressing/)).to be_empty
+      end
+
+      it 'never suppresses the only weapon skill' do
+        game_state = profile_game_state(profile_settings(weapon_training: { 'Small Edged' => 'sword' }, combat_trainer_gain_check: 1))
+        game_state.update_weapon_info('Small Edged')
+
+        4.times { pass(game_state, xp: 5) }
+
+        expect(game_state.weapon_training.keys).to eq(['Small Edged'])
+        expect(told.grep(/Suppressing/)).to be_empty
+      end
+
+      it 'suppresses nothing once no weapon skill is left' do
+        game_state = training(nil, combat_trainer_gain_check: 1)
+
+        4.times { pass(game_state, xp: 0) }
+
+        expect(game_state.weapon_training.keys).to eq(['Small Edged', 'Small Blunt'])
+        expect(told.grep(/Suppressing/)).to be_empty
+      end
+
+      it 'keeps training a skill at 33 while its target is 34' do
+        game_state = training('Small Edged', combat_trainer_gain_check: 1)
+        Harness::DRSkill._set_xp('Small Edged', 31)
+        game_state.update_target_weapon_skill
+
+        expect(pass(game_state, xp: 33)).to be false
+      end
+    end
+
+    context 'with neither' do
+      it 'moves on after combat_trainer_action_count attacks, not one sooner, while below the learning target' do
+        game_state = training('Small Edged', combat_trainer_gain_check: 0, combat_trainer_action_count: 10)
+        game_state.update_target_weapon_skill
+
+        answers = [pass(game_state, xp: 0, actions: 9), pass(game_state, xp: 0)]
+
+        expect(answers).to eq([false, true])
+      end
+    end
+
+    context 'with combat_trainer_focus_threshold' do
+      it 'stays off at a threshold of 1' do
+        game_state = training('Small Edged', combat_trainer_focus_threshold: 1)
+        Harness::DRSkill._set_xp('Small Blunt', 5)
+
+        pass(game_state, xp: 5)
+
+        expect(told).not_to include('Focussing on single weapon')
+        expect(game_state.target_action_count).to eq(10)
+      end
+
+      it 'focuses on one weapon once every weapon is learning above the threshold' do
+        game_state = training('Small Edged', combat_trainer_focus_threshold: 20)
+        Harness::DRSkill._set_xp('Small Blunt', 21)
+
+        expect(pass(game_state, xp: 21)).to be true
+
+        expect(told).to eq(['Focussing on single weapon'])
+        expect(game_state.target_action_count).to eq(1000)
+        expect(game_state.target_increment).to eq(34)
+        expect(game_state.focus_threshold_active).to be true
+      end
+
+      it 'does not focus while a weapon is learning at the threshold itself' do
+        game_state = training('Small Edged', combat_trainer_focus_threshold: 20)
+        Harness::DRSkill._set_xp('Small Blunt', 20)
+
+        pass(game_state, xp: 25)
+
+        expect(told).not_to include('Focussing on single weapon')
+        expect(game_state.focus_threshold_active).to be false
+      end
+
+      it 'stays focused at half the threshold, and spreads out again, restoring the settings, below it' do
+        game_state = training('Small Edged', combat_trainer_focus_threshold: 20)
+        Harness::DRSkill._set_xp('Small Blunt', 25)
+        pass(game_state, xp: 25)
+
+        Harness::DRSkill._set_xp('Small Blunt', 10)
+        pass(game_state, xp: 25)
+        expect(told).to eq(['Focussing on single weapon'])
+
+        Harness::DRSkill._set_xp('Small Blunt', 9)
+        expect(pass(game_state, xp: 25)).to be true
+        expect(told).to eq(['Focussing on single weapon', 'Spreading attention to all weapons'])
+        expect(game_state.target_action_count).to eq(10)
+        expect(game_state.target_increment).to eq(3)
+        expect(game_state.focus_threshold_active).to be false
       end
     end
   end
@@ -22610,6 +23548,34 @@ RSpec.describe 'GameState charged maneuvers' do
         cooldown_timers: { 'vault kick' => Time.now + 60, 'shield rush' => Time.now + 60 }
       )
       expect(gs.determine_charged_maneuver).to be_nil
+    end
+  end
+
+  # prioritize_maneuver_doublestrike: with a one-handed main hand weapon that
+  # can doublestrike (another listed skill can go in the offhand), the Dual
+  # Wield maneuver comes before the weapon's own, whirlwinding or not.
+  describe '#determine_charged_maneuver with prioritize_maneuver_doublestrike' do
+    let(:maneuvers) { { 'Dual Wield' => 'Doublestrike', 'Small Edged' => 'Cleave' } }
+
+    it 'picks Dual Wield when the main hand weapon can doublestrike' do
+      gs = build_maneuver_state(prioritize_maneuver_doublestrike: true, charged_maneuvers: maneuvers)
+      allow(gs).to receive(:doublestrikable_weapon_skill?).and_return('Small Blunt')
+
+      expect(gs.determine_charged_maneuver).to eq('Doublestrike')
+    end
+
+    it "picks the weapon's own maneuver when the main hand weapon cannot doublestrike" do
+      gs = build_maneuver_state(prioritize_maneuver_doublestrike: true, charged_maneuvers: maneuvers)
+      allow(gs).to receive(:doublestrikable_weapon_skill?).and_return(false)
+
+      expect(gs.determine_charged_maneuver).to eq('Cleave')
+    end
+
+    it "picks the weapon's own maneuver without the setting" do
+      gs = build_maneuver_state(prioritize_maneuver_doublestrike: false, charged_maneuvers: maneuvers)
+      allow(gs).to receive(:doublestrikable_weapon_skill?).and_return('Small Blunt')
+
+      expect(gs.determine_charged_maneuver).to eq('Cleave')
     end
   end
 end
