@@ -12188,6 +12188,7 @@ RSpec.describe SpellProcess do
           caster.send(:check_training, selection_state)
           now += 45
           caster.send(:check_training, selection_state)
+          expect(prepared).to eq(['Manifest Force'])
           now += 1
           caster.send(:check_training, selection_state)
 
@@ -12204,6 +12205,7 @@ RSpec.describe SpellProcess do
           caster.send(:check_training, selection_state)
           now += 325
           caster.send(:check_training, selection_state)
+          expect(prepared).to eq(['Ghost Shroud'])
           now += 1
           caster.send(:check_training, selection_state)
 
