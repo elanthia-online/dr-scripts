@@ -24703,6 +24703,114 @@ RSpec.describe LootProcess do
         expect(fputs).to be_empty
         expect(result).to be false
       end
+
+      # The retry waits out the fumble's roundtime first, and a corpse can decay
+      # during that wait. Whether it is still there is read after the wait, right
+      # before the retry, so a corpse that went away gets no second dissect, and
+      # the retry never moves on to another corpse in the room (#8387).
+      context 'when the corpse is checked again after the roundtime' do
+        let(:other_corpse) { Lich::DragonRealms::CreatureInstance.new(222, 'rat', 'a giant rat', dead: true) }
+
+        it 'sends no retry when the corpse decays during the roundtime, and leaves the other corpse alone' do
+          Lich::DragonRealms::Creature._set_room([corpse, other_corpse])
+          answer_dissects(fumble, success)
+          lp = fumble_loot(dissect_retry_once: true)
+          allow(lp).to receive(:waitrt?) { Lich::DragonRealms::Creature._set_room([other_corpse]) }
+
+          result = lp.send(:dissected?, corpse, dissect_game_state)
+
+          expect(dissects.map(&:first)).to eq(['dissect #111'])
+          expect(lp).to have_received(:waitrt?).once
+          expect(result).to be false
+          expect(lp.instance_variable_get(:@dissected_corpse_ids)).to be_empty
+        end
+
+        it 'retries the same corpse by id when it is still lying dead after the roundtime, beside another corpse' do
+          Lich::DragonRealms::Creature._set_room([corpse, other_corpse])
+          answer_dissects(fumble, success)
+          lp = fumble_loot(dissect_retry_once: true)
+          rechecked = []
+          allow(lp).to receive(:waitrt?) { rechecked << :waited }
+          allow(lp).to receive(:corpse_present?).and_wrap_original do |original, *args|
+            rechecked << :checked
+            original.call(*args)
+          end
+
+          result = lp.send(:dissected?, corpse, dissect_game_state)
+
+          expect(dissects.map(&:first)).to eq(['dissect #111', 'dissect #111'])
+          expect(rechecked).to eq(%i[waited checked])
+          expect(result).to be true
+          expect(lp.instance_variable_get(:@dissected_corpse_ids)).to eq([111])
+        end
+
+        it 'does not wait out the roundtime when dissect_retry_once is off' do
+          Lich::DragonRealms::Creature._set_room([corpse])
+          answer_dissects(fumble, success)
+          lp = fumble_loot(dissect_retry_once: false)
+
+          lp.send(:dissected?, corpse, dissect_game_state)
+
+          expect(dissects.map(&:first)).to eq(['dissect #111'])
+          expect(lp).not_to have_received(:waitrt?)
+        end
+
+        it 'waits out the roundtime once, not again after the retry is fumbled too' do
+          Lich::DragonRealms::Creature._set_room([corpse])
+          answer_dissects(fumble, fumble, success)
+          lp = fumble_loot(dissect_retry_once: true)
+
+          result = lp.send(:dissected?, corpse, dissect_game_state)
+
+          expect(dissects.map(&:first)).to eq(['dissect #111', 'dissect #111'])
+          expect(lp).to have_received(:waitrt?).once
+          expect(result).to be false
+        end
+      end
+
+      # skinning.dissect_retry_once is read by the constructor. Only true (or
+      # the string 'true') turns the retry on; the string 'false', a blank value
+      # or a missing key leave it off.
+      context 'with skinning.dissect_retry_once read by the constructor' do
+        after(:each) { DownstreamHook.remove(LootProcess::CORPSE_WATCH_HOOK) }
+
+        def loot_with_retry_setting(skinning)
+          $test_data = OpenStruct.new(spells: OpenStruct.new(rituals: {}), items: OpenStruct.new(gem_nouns: []))
+          settings = OpenStruct.new(skinning: skinning, thanatology: { 'ritual_type' => 'cycle' }, zombie: {}, bonebug: {},
+                                    necromancer_healing: {}, loot_bodies: true, loot_delay: 0)
+          lp = LootProcess.new(settings, double('EquipmentManager', stow_weapon: nil, wield_weapon?: nil, is_listed_item?: false))
+          allow(lp).to receive(:waitrt?)
+          lp
+        end
+
+        {
+          'true'               => [true, ['dissect #111', 'dissect #111']],
+          "the string 'true'"  => ['true', ['dissect #111', 'dissect #111']],
+          'false'              => [false, ['dissect #111']],
+          "the string 'false'" => ['false', ['dissect #111']],
+          'blank'              => [nil, ['dissect #111']]
+        }.each do |label, (value, expected)|
+          it "sends #{expected.size} dissect(s) after a fumble when the setting is #{label}" do
+            Lich::DragonRealms::Creature._set_room([corpse])
+            answer_dissects(fumble, success)
+            lp = loot_with_retry_setting('dissect' => true, 'dissect_retry_once' => value)
+
+            lp.send(:dissected?, corpse, dissect_game_state)
+
+            expect(dissects.map(&:first)).to eq(expected)
+          end
+        end
+
+        it 'does not retry after a fumble when the setting is missing' do
+          Lich::DragonRealms::Creature._set_room([corpse])
+          answer_dissects(fumble, success)
+          lp = loot_with_retry_setting('dissect' => true)
+
+          lp.send(:dissected?, corpse, dissect_game_state)
+
+          expect(dissects.map(&:first)).to eq(['dissect #111'])
+        end
+      end
     end
   end
 

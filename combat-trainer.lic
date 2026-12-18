@@ -882,7 +882,9 @@ class LootProcess
     @dissect_for_thanatology = skinning['dissect_for_thanatology'] || false
     echo("  @dissect_for_thanatology: #{@dissect_for_thanatology}") if $debug_mode_ct
 
-    @dissect_retry_once = skinning['dissect_retry_once'] || false
+    # Only true (or the string 'true') turns the retry on; the string 'false'
+    # is truthy in Ruby and must not.
+    @dissect_retry_once = [true, 'true'].include?(skinning['dissect_retry_once'])
     echo("  @dissect_retry_once: #{@dissect_retry_once}") if $debug_mode_ct
 
     @dissect_cycle_skills = []
@@ -2005,7 +2007,9 @@ class LootProcess
   # A success records the corpse id so it is never dissected twice. A fumble
   # ("You'll gain no insights from this attempt") does not always ruin the
   # corpse, so with skinning.dissect_retry_once set the same corpse is tried
-  # once more by id, after roundtime, while it is still lying dead in the room.
+  # once more by id after roundtime, if it is still lying dead in the room once
+  # the roundtime is over. A corpse that decayed during the wait gets no retry,
+  # and the retry never moves on to another corpse.
   # Without a corpse nothing is sent: a bare `dissect` would act on whichever
   # corpse the game picks. A refusal ("would probably object", "should be left
   # alone") is not retried either. A corpse with nothing left to dissect ("You'll
@@ -2025,8 +2029,9 @@ class LootProcess
   #   or the game says it has nothing left to dissect or is gone; false when it
   #   was not dissected (no corpse, skills locked, fumbled, refused, or no
   #   reply); nil when the noun is not dissectable
-  # @note Sends `dissect` and waits for roundtime before a retry. May turn
-  #   dissection off for the rest of the run (below Circle 10).
+  # @note Sends `dissect`. After a fumble with dissect_retry_once on, waits for
+  #   roundtime and checks the corpse is still in the room before the retry.
+  #   May turn dissection off for the rest of the run (below Circle 10).
   def dissected?(corpse, game_state, retry_fumble: true)
     return false unless corpse
 
@@ -2080,9 +2085,13 @@ class LootProcess
       echo("corpse-track: mark ##{corpse.id} done (nothing left to dissect)") if $debug_mode_ct
       return true
     when /You'll gain no insights from this attempt/
-      return false unless retry_fumble && @dissect_retry_once && corpse_present?(corpse)
+      return false unless retry_fumble && @dissect_retry_once
 
+      # The corpse can decay during the fumble's roundtime, so whether it is
+      # still there is read after the wait, right before the retry.
       waitrt?
+      return false unless corpse_present?(corpse)
+
       return dissected?(corpse, game_state, retry_fumble: false)
     when /This ritual may only be performed on a corpse/, /A failed or completed ritual has rendered/, /You realize after a few seconds/, /prevents a meaningful dissection/
       return false

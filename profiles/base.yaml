@@ -131,7 +131,7 @@ skinning:
   tie_bundle: false              # Whether to tie bundles or not
   dissect: false                 # Whether to dissect or not
   dissect_priority:              # Skinning | First Aid | Thanatology - Breaks ties when mindstate is equal
-  dissect_retry_once: false      # Whether to retry dissecting once on failure
+  dissect_retry_once: false      # Whether to dissect the same corpse once more after a fumble ('no insights'), if it is still there after roundtime
   dissect_for_thanatology: false # Redeemed necros can turn off rituals entirely and use this instead
   arrange_types:                 # Hash of creature noun to the type of arranging to do. Defaults to skin.
     adder: part
