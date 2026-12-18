@@ -9204,7 +9204,7 @@ class GameState
   #   reach; nil picks the first live creature that is not ignored, hidden or
   #   nameless
   # @param skip_ids [Array<Integer>] ids not to stomp, pounce, rush or
-  #   advance on, e.g. the flying creatures a melee attack passes over
+  #   advance on, e.g. the creatures that flew too high, which a melee attack passes over
   # @return [Object, nil] nil when engaging is not allowed or an engage
   #   ability went off; else what the pause after an advancing reply
   #   returned, or nil when the reply was not an advance or no creature
@@ -9282,8 +9282,8 @@ class GameState
   # @param prefer [Integer, nil] the id to stomp first while it can be picked, e.g. the
   #   creature #engage was asked to close on; nil stomps the first creature that can be
   #   picked
-  # @param skip_ids [Array<Integer>] ids not to stomp, e.g. the flying creatures a melee
-  #   attack passes over; not changed
+  # @param skip_ids [Array<Integer>] ids not to stomp, e.g. the creatures that flew too
+  #   high, which a melee attack passes over; not changed
   # @return [Boolean, nil] true when the stomp went off; false when it did not (not a
   #   barbarian of circle 100 or more, not elected, not ready, no creature to stomp,
   #   every creature named was gone, not known, or no reply); nil while retreating
@@ -9344,8 +9344,8 @@ class GameState
   # @param prefer [Integer, nil] the id to pounce on first while it can be picked, e.g.
   #   the creature #engage was asked to close on; nil pounces on the first creature that
   #   can be picked
-  # @param skip_ids [Array<Integer>] ids not to pounce on, e.g. the flying creatures a
-  #   melee attack passes over; not changed
+  # @param skip_ids [Array<Integer>] ids not to pounce on, e.g. the creatures that flew
+  #   too high, which a melee attack passes over; not changed
   # @return [Boolean, nil] true when the pounce landed; false when it did not (not a
   #   ranger, not elected, not ready, no creature to pounce on, every creature named was
   #   gone, cannot pounce, or no reply); nil while retreating
