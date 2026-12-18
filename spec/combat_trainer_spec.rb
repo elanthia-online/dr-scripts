@@ -35863,3 +35863,120 @@ RSpec.describe 'CTTargets waiting for the new room before a pick' do
     end
   end
 end
+
+# The script's own wiring of that wait: CombatTrainer#setup starts the room
+# watch, the before_dying block stops it, and both analyze paths (which pick
+# their creature with CTTargets.pickable, not at_live) wait for the new room's
+# roster before the pick. Without the #setup line the roster always reads
+# ready and no pick in the script ever waits.
+RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
+  include GameLineFeed
+
+  let(:arrival) { "<nav rm='4217400'/>" }
+  let(:prompt) { '<prompt time="1797536898">&gt;</prompt>' }
+
+  def moradu(id)
+    Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
+  end
+
+  before(:each) do
+    ct_setup
+    CTTargets.stop_watching_room_refresh
+    allow(CTTargets).to receive(:pause)
+  end
+
+  after(:each) { CTTargets.stop_watching_room_refresh }
+
+  # The room left behind holds #77250379; the first pause in the room wait
+  # is when the new room's roster (#77246657) and its closing prompt arrive.
+  def move_rooms_before_the_pick
+    Lich::DragonRealms::Creature._set_room([moradu(77250379)])
+    deliver(arrival)
+    allow(CTTargets).to receive(:pause) do
+      Lich::DragonRealms::Creature._set_room([moradu(77246657)])
+      deliver(prompt)
+    end
+  end
+
+  describe 'CombatTrainer#setup' do
+    it 'starts the room watch, so a room arrival makes the roster stale' do
+      trainer = CombatTrainer.allocate
+      allow(DRC).to receive(:bput)
+      allow(GameState).to receive(:new)
+      allow(SafetyProcess).to receive(:new)
+      allow(trainer).to receive(:make_processes)
+
+      trainer.setup(OpenStruct.new(default_stance: 'custom'))
+      deliver(arrival)
+
+      expect(DownstreamHook.list).to include(CTTargets::ROOM_REFRESH_HOOK)
+      expect(CTTargets.room_roster_ready?).to be(false)
+    end
+  end
+
+  describe 'the before_dying block' do
+    it 'stops the room watch and forgets an arrival still waiting for its prompt' do
+      at_exit_blocks = []
+      allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
+      # Another spec redefines the top-level before_dying as a no-op; hand the
+      # block to Script.at_exit as the harness's own does.
+      allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
+      allow(TOPLEVEL_BINDING.receiver).to receive(:fput)
+      stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
+      allow(CombatTrainer).to receive(:new)
+        .and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
+      CTTargets.watch_room_refresh
+      deliver(arrival)
+
+      begin
+        run_lic_entry('combat-trainer.lic', 'GameState')
+        $COMBAT_TRAINER = CombatTrainer.new
+        at_exit_blocks.each(&:call)
+      ensure
+        $COMBAT_TRAINER = nil
+      end
+
+      expect(DownstreamHook.list).not_to include(CTTargets::ROOM_REFRESH_HOOK)
+      expect(CTTargets.room_roster_ready?).to be(true)
+    end
+  end
+
+  describe TrainerProcess, '#analyze' do
+    it "waits for the new room's roster after a move and analyzes a creature there" do
+      trainer = TrainerProcess.allocate
+      trainer.instance_variable_set(:@analyze_retry_count, 0)
+      trainer.instance_variable_set(:@combat_training_abilities_target, 32)
+      trainer.instance_variable_set(:@ignored_npcs, [])
+      allow(trainer).to receive(:waitrt?)
+      allow(DRSkill).to receive(:getxp).with('Tactics').and_return(0)
+      allow(DRC).to receive(:message)
+      sent = []
+      allow(DRC).to receive(:bput) { |command, *| sent << command; 'roundtime' }
+      CTTargets.watch_room_refresh
+      move_rooms_before_the_pick
+
+      trainer.send(:analyze, instance_double(GameState, can_engage?: true, engage: nil), 0)
+
+      expect(sent).to eq(['analyze #77246657'])
+    end
+  end
+
+  describe GameState, '#analyze_once' do
+    it "waits for the new room's roster after a move and analyzes a creature there" do
+      gs = GameState.allocate
+      gs.instance_variable_set(:@ignored_npcs, [])
+      gs.instance_variable_set(:@analyze_combo_array, [])
+      allow(gs).to receive(:can_engage?).and_return(true)
+      allow(gs).to receive(:waitrt?)
+      allow(gs).to receive(:engage)
+      sent = []
+      allow(DRC).to receive(:bput) { |command, *| sent << command; 'Analyze what?' }
+      CTTargets.watch_room_refresh
+      move_rooms_before_the_pick
+
+      gs.send(:analyze_once, '')
+
+      expect(sent).to eq(['analyze #77246657'])
+    end
+  end
+end
