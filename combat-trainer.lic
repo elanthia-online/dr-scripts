@@ -381,8 +381,8 @@ module CTTargets
   # @param prefer [Integer, nil] the id to advance on first while it can be
   #   picked (see {.pickable}), e.g. the creature that answered out of
   #   reach; nil advances on the first creature {.pickable} gives
-  # @param skip_ids [Array<Integer>] ids not to advance on, e.g. the flying
-  #   creatures a melee attack passes over; not changed
+  # @param skip_ids [Array<Integer>] ids not to advance on, e.g. the creatures
+  #   that flew too high, which a melee attack passes over; not changed
   # @return [String, nil] what DRC.bput matched for the last ENGAGE #<id>
   #   sent, '' when no reply came in time; nil when no creature could be
   #   picked, so nothing was sent
@@ -9847,8 +9847,8 @@ class GameState
   #   nothing
   # @param attempts [Integer] attempts at +maneuver+ already made (the retries pass it up
   #   by one); counted against CHARGED_MANEUVER_ATTEMPTS
-  # @param skip_ids [Array<Integer>] creature ids not to send it to, e.g. the flying ones
-  #   the melee attack passes over; kept for the retries, with the ids the game called
+  # @param skip_ids [Array<Integer>] creature ids not to send it to, e.g. those that flew
+  #   too high, which the melee attack passes over; kept for the retries, with the ids the game called
   #   gone added; not changed
   # @param prefer [Integer, nil] the id to send it to first while it can be picked; the
   #   retries prefer the creature the last send went to
