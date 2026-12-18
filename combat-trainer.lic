@@ -395,6 +395,36 @@ module CTTargets
     end
   end
 
+  # Sends a Tactics-type action (bob, weave, circle, analyze and the like) at
+  # a creature by id through {.action_at_live}, and when the game refuses it
+  # as out of reach ("You must be closer to use tactical abilities on your
+  # opponent") at a creature engaged with this character, turns to that
+  # creature (FACE #<id>) and sends the action once more. Tactics land far
+  # more often at the creature you face (W3 canary: 96% faced vs about 80%
+  # engaged but behind or flanking). Only a FACE that turns you is followed by
+  # the resend: "You are already facing" means facing was not the problem.
+  # At most one FACE and one resend per call.
+  #
+  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
+  # @param action [String] the action as configured, e.g. 'bob'
+  # @yieldparam command [String] the command to send, e.g. "bob #902"
+  # @yieldparam verb [String, nil] its {TARGET_REPLIES} verb (see {.action_verb})
+  # @yieldreturn [String] the reply (what DRC.bput matched)
+  # @return [Array(Lich::DragonRealms::CreatureInstance, String), Array(nil, String), nil]
+  #   as {.action_at_live}, with the resend's reply when there was one
+  # @note Sends game commands (the action, FACE #<id>).
+  def self.tactics_at_live(ignored_npcs, action, &send)
+    sent = action_at_live(ignored_npcs, action, &send)
+    target, reply = sent
+    return sent unless target && reply.to_s.include?('You must be closer') && engaged?(target)
+
+    face_reply = DRC.bput(command_at('face', target.id), { 'timeout' => FACE_REPLY_TIMEOUT }, FACE_TURNED_REPLY, FACE_ALREADY_REPLY, FACE_TOO_CLOSE_REPLY, FACE_GONE_REPLY, FACE_DEAD_REPLY, NOT_FOUND_REPLY)
+    Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(face_reply.to_s)
+    return sent unless FACE_TURNED_REPLY.match?(face_reply.to_s)
+
+    [target, yield(command_at(action, target.id), action_verb(action))]
+  end
+
   # Whether the creature's <crtrStatus> says it is hidden. The game will not
   # turn to a hidden creature (FACE NEXT answers 'Face what?' when only
   # hidden ones are left), so it is not picked to act on.
@@ -7467,22 +7497,39 @@ class AttackProcess
     Flags.reset('ct-face-what')
   end
 
+  # Seconds the fatigue_regen_action is held back after the game refused it as out of
+  # reach and turning to the creature did not help (#regen_fatigue). Fatigue comes back
+  # on its own meanwhile; without the hold the action went out again on every tick.
+  FATIGUE_REGEN_REFUSAL_HOLD = 10
+
   # Sends the fatigue_regen_action setting while fatigue is low. An action that acts on a
   # creature (CTTargets::ACTION_VERBS, e.g. bob, analyze or circle) goes to a live creature
-  # by id, `<action> #<id>`, through CTTargets.action_at_live: the first creature that is not
-  # ignored, hidden or nameless, picked right before the send, and the next one when the
-  # first line fput returns says the id is gone or dead. With no creature to pick nothing is
-  # sent. Any other action goes out as written.
+  # by id, `<action> #<id>`, through CTTargets.tactics_at_live: a creature engaged with this
+  # character first (CTTargets.pickable), picked right before the send, and the next one
+  # when the reply says the id is gone or dead. The reply is read: "You must be closer" at
+  # a creature engaged with this character turns to it and sends once more; if the action
+  # is still refused, it is held back for FATIGUE_REGEN_REFUSAL_HOLD seconds. With no
+  # creature to pick nothing is sent. Any other action goes out as written, through fput.
   #
   # @param game_state [GameState] the shared combat state (ignored_npcs)
   # @return [void]
-  # @note Sends game commands (the fatigue regen action) through fput.
+  # @note Sends game commands (the fatigue regen action, FACE #<id>).
   def regen_fatigue(game_state)
-    sent = CTTargets.action_at_live(game_state.ignored_npcs, @fatigue_regen_action) do |command, _verb|
-      reply = fput(command)
-      reply.is_a?(String) ? reply : ''
+    return if @fatigue_regen_held_until && Time.now < @fatigue_regen_held_until
+
+    sent = CTTargets.tactics_at_live(game_state.ignored_npcs, @fatigue_regen_action) do |command, verb|
+      if verb
+        DRC.bput(command, CTTargets.id_reply_options, 'roundtime', 'There is nothing else', *CTTargets.drop_replies(verb), 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack')
+      else
+        reply = fput(command)
+        reply.is_a?(String) ? reply : ''
+      end
     end
     echo('fatigue: no creature to aim the fatigue regen action at') if sent.nil? && $debug_mode_ct
+    return unless sent && sent[1].to_s.include?('You must be closer')
+
+    @fatigue_regen_held_until = Time.now + FATIGUE_REGEN_REFUSAL_HOLD
+    echo("fatigue: '#{@fatigue_regen_action}' refused as out of reach, holding it back #{FATIGUE_REGEN_REFUSAL_HOLD} s") if $debug_mode_ct
   end
 
   # The ids of the creatures an attack this run drew 'flying too high for you to attack'
