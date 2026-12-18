@@ -6823,15 +6823,16 @@ class TrainerProcess
   # Trains Tactics with one of $tactics_actions (bob, weave or circle, at random) at a live
   # creature by id, `<action> #<id>`, through CTTargets.action_at_live: the first creature
   # that is not ignored, hidden or nameless, picked right before the send. "Face what?" to an
-  # id is read as the id being gone, and the action goes to the next creature,
+  # id is read as the id being gone, and "is already quite dead" as the creature having died
+  # (CTTargets.drop_replies); either way the action goes to the next creature,
   # CTTargets::RETARGET_LIMIT creatures at most. With no creature to pick nothing is sent.
   # No other reply is acted on, an out-of-reach one included.
   #
   # @return [void]
   # @note Sends game commands (bob, weave or circle #<id>).
   def tactics
-    sent = CTTargets.action_at_live(@ignored_npcs, $tactics_actions.sample) do |command, _verb|
-      DRC.bput(command, 'roundtime', 'There is nothing else', CTTargets::FACE_GONE_REPLY, 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack')
+    sent = CTTargets.action_at_live(@ignored_npcs, $tactics_actions.sample) do |command, verb|
+      DRC.bput(command, 'roundtime', 'There is nothing else', *CTTargets.drop_replies(verb), 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack')
     end
     echo('tactics: no creature to aim the tactics action at') if sent.nil? && $debug_mode_ct
   end
