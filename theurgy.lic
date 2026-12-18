@@ -136,7 +136,10 @@ class TheurgyActions
       method: :embarass_myself,
       items: [
         {
+          # The parser takes one adjective, so commands use "golden parchment";
+          # the count matches the full "pale golden prayer parchment" description.
           name: 'golden parchment',
+          count_name: 'golden prayer parchment',
           shop: @data['parchment_shop']
         }
       ]
@@ -235,7 +238,7 @@ class TheurgyActions
     elsif item[:any_container]
       DRCI.count_items(item[:name])
     else
-      DRCI.count_items_in_container(item[:name], @theurgy_supply_container)
+      DRCI.count_items_in_container(item[:count_name] || item[:name], @theurgy_supply_container)
     end
   end
 
