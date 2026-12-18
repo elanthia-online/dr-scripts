@@ -57,6 +57,49 @@ RSpec.describe Craft do
 
     before { allow(craft).to receive(:check_alchemy_herbs).and_call_original }
 
+    # The inventory feed lists these stacks, each directly in an open
+    # duffel bag.
+    #
+    # @param stacks [Hash{String => String}] id => full name
+    # @return [void]
+    def feed_lists(stacks)
+      bag = double('feed duffel bag', id: '77343474', noun: 'bag', container?: true, closed?: false, in_selector: nil)
+      items = stacks.map { |id, long| double("feed item #{long}", id: id, long: long, name: long, relation: 'in', parent_item: bag) }
+      allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: items))
+    end
+
+    context 'when the inventory feed lists the herbs' do
+      before { $test_data[:ingredients] = OpenStruct.new(ingredients: YAML.unsafe_load_file(File.expand_path('../data/base-ingredients.yaml', __dir__))['ingredients']) }
+
+      # 2026-12-18 Nelis log, 18:44: 25 dried red flowers bought from the
+      # shop and stowed in the duffel bag; `get my dried flower` answered
+      # "What were you referring to?", so craft bought more and skipped
+      # Alchemy ("Missing alchemy ingredients: red flower").
+      it 'counts the shop dried red flowers by id, never by name' do
+        feed_lists('79829034' => 'some dried red flowers')
+        game_replies('count #79829034' => 'You count out 25 pieces of material there.')
+
+        expect(craft.check_alchemy_herbs('red flower' => 25)).to eq({})
+        expect(sent).to eq(['count #79829034'])
+      end
+
+      it 'sums every stack of the prepared form and leaves the fresh ones out' do
+        feed_lists('11' => 'some red flowers', '12' => 'some dried red flowers', '13' => 'some dried red flowers')
+        game_replies('count #12' => 'You count out 10 pieces of material there.', 'count #13' => 'There is only one part left of the dried red flowers.')
+
+        expect(craft.check_alchemy_herbs('red flower' => 25)).to eq('red flower' => 25)
+        expect(sent).to eq(['count #12', 'count #13'])
+      end
+
+      it 'counts a herb named by the start of its name by its prepared full name (dioica: dried dioica)' do
+        feed_lists('79829081' => 'some dried dioica')
+        game_replies('count #79829081' => 'You count out 6 pieces of material there.')
+
+        expect(craft.check_alchemy_herbs('dioica' => 5)).to eq({})
+        expect(sent).to eq(['count #79829081'])
+      end
+    end
+
     it 'counts the crushed blue flowers, never asking for the fresh ones' do
       game_replies('get my blue flower' => 'You get', 'get my crushed flower' => 'You get',
                    'count my crushed flower' => 'You count out 30 pieces of material there.')

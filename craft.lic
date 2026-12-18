@@ -802,36 +802,135 @@ class Craft
   # name the game reaches only the fresh flowers as "blue flower" or "red
   # flower", and a fresh flower can't go in a remedy ("The flowers must
   # first be prepared before it can be combined with anything else.",
-  # 2026-12-17 player log), so only the prepared name is checked.
+  # 2026-12-17 player log), so only the prepared name is checked. Used only
+  # when the herbs can't be counted by id ({#prepared_herb_count}).
   PREPARED_FLOWER_NAMES = { 'red flower' => 'dried flower', 'blue flower' => 'crushed flower' }.freeze
 
-  # Herbs is a hash of Key/Value pairs (HerbName => Count). A flower is
-  # checked by its prepared name alone ({PREPARED_FLOWER_NAMES}): the fresh
-  # one, checked first before, was counted as the herb on hand, so a stack
-  # of a few fresh flowers sent craft foraging on every run (2026-12-17
-  # player report: two dozen fresh stacks in the pack).
+  # A leading article on an item's full name.
+  HERB_ARTICLE = /\A(?:an?|some|the)\s+/i
+
+  # The reply to `count #<id>` of a herb stack.
+  HERB_COUNT_PATTERN = /You count out (\d+) pieces/
+
+  # The reply to `count #<id>` of a stack of one piece.
+  HERB_ONE_PART = 'There is only one part'
+
+  # Replies to `count #<id>`: the count, one part, or nothing by that id.
+  HERB_COUNT_REPLIES = [HERB_COUNT_PATTERN, /^#{HERB_ONE_PART}/, /^I could not find/, /^What were you/].freeze
+
+  # Herbs is a hash of Key/Value pairs (HerbName => Count). Each herb is
+  # counted by id ({#prepared_herb_count}), as remedy.lic gathers it; by
+  # name ({#named_herb_count}) only when the inventory feed doesn't answer
+  # or base-ingredients.yaml names no single prepared form for the herb.
+  #
+  # @param herbs [Hash{String => Integer}] herb => pieces needed
+  # @return [Hash{String => Integer}] the herbs short, with the pieces needed
   def check_alchemy_herbs(herbs)
     echo("Craft: check_alchemy_herbs herbs=#{herbs}") if @debug
     short = {}
     herbs.each do |herb, required|
-      name = PREPARED_FLOWER_NAMES.fetch(herb, herb)
-
-      count = 0
-      held = nil
-      case DRC.bput("get my #{name}", 'You get', 'You are already', 'What were you')
-      when 'You get', 'You are already'
-        count = DRC.bput("count my #{name}", 'You count out \d+ pieces').scan(/\d+/).first.to_i
-        held = name
-        echo("Craft: check_alchemy_herbs found name=#{name} count=#{count} required=#{required}") if @debug
-      end
-      echo("Craft: check_alchemy_herbs missing herb=#{herb} required=#{required}") if @debug && held.nil?
-
+      count = prepared_herb_count(herb) || named_herb_count(herb, required)
+      echo("Craft: check_alchemy_herbs herb=#{herb} count=#{count} required=#{required}") if @debug
       short[herb] = required if count < required
-      DRCC.stow_crafting_item(held, @bag, @belt) if held
     end
     # Return all herbs where count is less than the required value.
     echo("Craft: check_alchemy_herbs short=#{short}") if @debug
     short
+  end
+
+  # The pieces of a recipe herb's prepared form carried, counted by id: the
+  # stacks the inventory feed lists by the prepared full name ("dried red
+  # flowers") directly in an open container, the stacks remedy.lic then
+  # gathers (its HerbStacks.find). By name the shop's dried red flowers
+  # can't be reached at all: `get my dried flower` answered "What were you
+  # referring to?" with 25 of them just bought and stowed, so craft bought
+  # more and skipped Alchemy (2026-12-18 Nelis log, 18:44).
+  #
+  # @param herb [String] the recipe herb, e.g. "red flower"
+  # @return [Integer, nil] the pieces; nil when the feed doesn't answer or
+  #   base-ingredients.yaml names no single prepared form for the herb
+  # @todo Use the lich-5 helper once released; tracked with the other
+  #   copies of this lookup in remedy, workorders and alchemy.
+  def prepared_herb_count(herb)
+    ingredient = herb_ingredient(herb)
+    return nil unless ingredient
+
+    snapshot = Lich::Common::Inventory.refresh
+    return nil unless snapshot
+
+    full_name = (ingredient['output_full_name'] || ingredient['output']).to_s.strip.downcase
+    ids = snapshot.all.select { |item| herb_reachable?(item) && herb_full_name(item) == full_name }.map(&:id)
+    echo("Craft: prepared_herb_count herb=#{herb} full_name=#{full_name} ids=#{ids}") if @debug
+    ids.sum { |id| count_herb_stack(id) }
+  end
+
+  # The base-ingredients.yaml entry a recipe herb names: the one ingredient
+  # whose name or output it is, or the start of one of their words
+  # ("dioica" names dioica sap). The rule of remedy.lic's
+  # HerbStacks.ingredient.
+  #
+  # @param herb [String]
+  # @return [Hash, nil] nil when no single ingredient matches
+  def herb_ingredient(herb)
+    word = herb.to_s.strip.downcase
+    ingredients = get_data('ingredients')&.ingredients || []
+    found = ingredients.select { |each| each['name'] == word || each['output'].to_s.strip == word }
+    if found.empty? && !word.include?(' ')
+      found = ingredients.select { |each| "#{each['name']} #{each['output']}".split.any? { |part| part.start_with?(word) } }
+    end
+    found.first if found.size == 1
+  end
+
+  # Whether a feed item sits directly in an open container a get by id
+  # reaches: the rule of remedy.lic's HerbStacks.reachable?.
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @return [Boolean]
+  def herb_reachable?(item)
+    bag = item.parent_item
+    return false unless item.relation == 'in' && !bag.nil? && bag.container? && !bag.closed? && bag.in_selector.nil?
+
+    !DRCI::TRASH_STORAGE.include?(bag.noun.to_s.downcase) && !DRCI.thrown_away?(item.id)
+  end
+
+  # @param item [Lich::Common::Inventory::Item]
+  # @return [String] its full name, without its article, lowercased
+  def herb_full_name(item)
+    (item.long || item.name).to_s.sub(HERB_ARTICLE, '').strip.downcase
+  end
+
+  # The pieces in one stack, by its id; 0 when it can't be counted.
+  #
+  # @param id [String]
+  # @return [Integer]
+  def count_herb_stack(id)
+    reply = DRC.bput("count ##{id}", *HERB_COUNT_REPLIES)
+    return 1 if reply.start_with?(HERB_ONE_PART)
+
+    reply[HERB_COUNT_PATTERN, 1].to_i
+  end
+
+  # The old count by name, for when the herbs can't be counted by id: a
+  # flower by its prepared name alone ({PREPARED_FLOWER_NAMES}), since the
+  # fresh one, checked first before, was counted as the herb on hand, and a
+  # stack of a few fresh flowers sent craft foraging on every run
+  # (2026-12-17 player report: two dozen fresh stacks in the pack).
+  #
+  # @param herb [String]
+  # @param required [Integer] the pieces needed, for the debug line
+  # @return [Integer] the pieces counted; 0 when none was got
+  def named_herb_count(herb, required)
+    name = PREPARED_FLOWER_NAMES.fetch(herb, herb)
+    case DRC.bput("get my #{name}", 'You get', 'You are already', 'What were you')
+    when 'You get', 'You are already'
+      count = DRC.bput("count my #{name}", 'You count out \d+ pieces').scan(/\d+/).first.to_i
+      echo("Craft: check_alchemy_herbs found name=#{name} count=#{count} required=#{required}") if @debug
+      DRCC.stow_crafting_item(name, @bag, @belt)
+      count
+    else
+      echo("Craft: check_alchemy_herbs missing herb=#{herb} required=#{required}") if @debug
+      0
+    end
   end
 
   def check_teaching
