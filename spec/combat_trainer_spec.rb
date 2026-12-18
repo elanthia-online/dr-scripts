@@ -5536,6 +5536,745 @@ RSpec.describe AbilityProcess do
 end
 
 # ===================================================================
+# AbilityProcess built by initialize from the settings
+#
+# The blocks above build their processes with allocate and set the ivars by
+# hand, so initialize, and every path that depends on what it derives from
+# the settings, never ran. These build the process the way combat-trainer
+# does, from a settings object, then run its ticks.
+# ===================================================================
+RSpec.describe AbilityProcess, 'built by initialize from the settings' do
+  include GameLineFeed
+
+  # The barbarian abilities as data/base-spells.yaml defines them.
+  let(:barb_abilities) { YAML.load_file(File.expand_path('../data/base-spells.yaml', __dir__))['barb_abilities'] }
+
+  before(:each) do
+    ct_setup
+    $test_data = OpenStruct.new(spells: OpenStruct.new(barb_abilities: barb_abilities))
+    DRSpells._set_active_spells({})
+    allow(DRC).to receive(:message)
+  end
+
+  # The values combat-trainer gets when the profile sets none of them:
+  # profiles/base.yaml's defaults, with the empty lists and hashes that
+  # profiles/base-empty.yaml puts in place of unset ones. khri_adaptation is
+  # unset in both, so it is nil in game, where Lich's nil.split is []; the
+  # suite loads no NilClass extension, so '' stands in for it here.
+  # ignored_npcs is left empty (base.yaml lists pets and townsfolk), as no
+  # example here picks a creature to target.
+  def profile_settings(**overrides)
+    OpenStruct.new({
+      ignored_npcs: [], buff_nonspells: {}, kneel_khri: false, khri_adaptation: '',
+      battle_cries: [], battle_cry_cycle: [], battle_cry_cooldown: 90, roar_helm_noun: nil,
+      barb_buffs_inner_fire_threshold: 15, meditation_pause_timer: 20,
+      paladin_use_badge: false, paladin_use_mana_glyph: false,
+      warhorn: nil, warhorn_cooldown: 1200, egg: nil,
+      war_stomp_on_cooldown: false, pounce_on_cooldown: false,
+      combat_trainer_use_yiamura: false
+    }.merge(overrides))
+  end
+
+  # The commands the process sent with fput, in order.
+  let(:fput_sent) { [] }
+
+  # A process built by AbilityProcess.new, as combat-trainer builds it, with
+  # its fput commands recorded in fput_sent.
+  def ability_from(**overrides)
+    ability = AbilityProcess.new(profile_settings(**overrides))
+    allow(ability).to receive(:waitrt?)
+    allow(ability).to receive(:fput) { |command| fput_sent << command }
+    ability
+  end
+
+  def game_state(**attrs)
+    defaults = { cooldown_timers: {}, danger: false, can_face?: true, npcs: ['goblin'], melee_weapon_skill?: true }
+    instance_double(GameState, defaults.merge(attrs))
+  end
+
+  # Moves the clock +seconds+ on from +start+.
+  def at(start, seconds)
+    allow(Time).to receive(:now).and_return(start + seconds)
+  end
+
+  describe 'buff_nonspells' do
+    # The script's top-level ct_safe_eval evaluates a buff's condition; the
+    # class loader does not load top-level defs, so this gives the process
+    # the script's own copy.
+    def with_script_conditionals(ability)
+      ability.extend(load_lic_methods('combat-trainer.lic', 'ct_safe_eval'))
+    end
+
+    it "takes khri and barb_buffs out of the settings' own buff_nonspells hash" do
+      settings = profile_settings(buff_nonspells: { 'khri' => ['Prowess'], 'barb_buffs' => ['Python'], 'pathway focus damage' => 300 })
+
+      AbilityProcess.new(settings)
+
+      expect(settings.buff_nonspells).to eq('pathway focus damage' => 300)
+    end
+
+    it 'sends a cooldown-only action at once, and again only once more than its cooldown has passed' do
+      start = Time.now
+      at(start, 0)
+      ability = ability_from(buff_nonspells: { 'pathway focus damage' => 300 })
+      state = game_state
+
+      ability.send(:check_nonspell_buffs, state)
+      at(start, 300)
+      ability.send(:check_nonspell_buffs, state)
+      expect(fput_sent).to eq(['pathway focus damage'])
+
+      at(start, 301)
+      ability.send(:check_nonspell_buffs, state)
+      expect(fput_sent).to eq(['pathway focus damage', 'pathway focus damage'])
+    end
+
+    context 'with a condition after the cooldown' do
+      it 'sends the action when the condition holds' do
+        DRStats.mana = 60
+        ability = with_script_conditionals(ability_from(buff_nonspells: { 'pathway focus damage' => '300 && "DRStats.mana > 50"' }))
+
+        ability.send(:check_nonspell_buffs, game_state)
+
+        expect(fput_sent).to eq(['pathway focus damage'])
+      end
+
+      it 'does not send the action when the condition is false' do
+        DRStats.mana = 40
+        ability = with_script_conditionals(ability_from(buff_nonspells: { 'pathway focus damage' => '300 && "DRStats.mana > 50"' }))
+
+        ability.send(:check_nonspell_buffs, game_state)
+
+        expect(fput_sent).to be_empty
+      end
+
+      # Today's behaviour: the cooldown starts when the condition is checked,
+      # not when the action is sent, so a false condition still costs a
+      # whole cooldown.
+      it 'waits out the whole cooldown after a false condition, even once the condition holds' do
+        start = Time.now
+        at(start, 0)
+        DRStats.mana = 40
+        ability = with_script_conditionals(ability_from(buff_nonspells: { 'pathway focus damage' => '300 && "DRStats.mana > 50"' }))
+        state = game_state
+        ability.send(:check_nonspell_buffs, state)
+
+        DRStats.mana = 60
+        at(start, 300)
+        ability.send(:check_nonspell_buffs, state)
+        expect(fput_sent).to be_empty
+
+        at(start, 301)
+        ability.send(:check_nonspell_buffs, state)
+        expect(fput_sent).to eq(['pathway focus damage'])
+      end
+
+      it 'keeps a condition that has its own " && " in one piece' do
+        DRStats.mana = 95
+        ability = with_script_conditionals(ability_from(buff_nonspells: { 'pathway focus damage' => '300 && "DRStats.mana > 50 && DRStats.mana < 90"' }))
+
+        ability.send(:check_nonspell_buffs, game_state)
+
+        expect(fput_sent).to be_empty
+      end
+    end
+
+    context 'with khri' do
+      it 'activates each khri by its full name, kneeling as kneel_khri says' do
+        allow(DRCA).to receive(:activate_khri?).and_return(true)
+        ability = ability_from(buff_nonspells: { 'khri' => %w[Prowess Darken] }, kneel_khri: ['darken'])
+
+        ability.send(:check_nonspell_buffs, game_state)
+
+        expect(DRCA).to have_received(:activate_khri?).with(['darken'], 'Khri Prowess').ordered
+        expect(DRCA).to have_received(:activate_khri?).with(['darken'], 'Khri Darken').ordered
+      end
+
+      it 'activates a khri again only once more than 30 seconds have passed' do
+        start = Time.now
+        at(start, 0)
+        allow(DRCA).to receive(:activate_khri?).and_return(true)
+        ability = ability_from(buff_nonspells: { 'khri' => ['Prowess'] })
+        state = game_state
+
+        ability.send(:check_nonspell_buffs, state)
+        at(start, 30)
+        ability.send(:check_nonspell_buffs, state)
+        expect(DRCA).to have_received(:activate_khri?).once
+
+        at(start, 31)
+        ability.send(:check_nonspell_buffs, state)
+        expect(DRCA).to have_received(:activate_khri?).twice
+      end
+
+      it 'tries a khri that did not activate again on the next tick' do
+        allow(DRCA).to receive(:activate_khri?).and_return(false)
+        ability = ability_from(buff_nonspells: { 'khri' => ['Prowess'] })
+        state = game_state
+
+        2.times { ability.send(:check_nonspell_buffs, state) }
+
+        expect(DRCA).to have_received(:activate_khri?).with(false, 'Khri Prowess').twice
+      end
+
+      it 'skips, while in danger, only the khri it would have to kneel for' do
+        allow(DRCA).to receive(:activate_khri?).and_return(true)
+        ability = ability_from(buff_nonspells: { 'khri' => %w[Prowess Darken] }, kneel_khri: ['darken'])
+
+        ability.send(:check_nonspell_buffs, game_state(danger: true))
+
+        expect(DRCA).to have_received(:activate_khri?).with(['darken'], 'Khri Prowess')
+        expect(DRCA).not_to have_received(:activate_khri?).with(['darken'], 'Khri Darken')
+      end
+    end
+
+    context 'with khri_adaptation' do
+      before { allow(DRCA).to receive(:activate_khri?).and_return(true) }
+
+      it 'activates Khri Adaptation with the configured type' do
+        ability_from(khri_adaptation: 'slice').send(:check_nonspell_buffs, game_state)
+
+        expect(DRCA).to have_received(:activate_khri?).with(false, 'khri Adaptation Slice')
+      end
+
+      it 'puts Delay first for a delayed adaptation' do
+        ability_from(khri_adaptation: 'delay slice').send(:check_nonspell_buffs, game_state)
+
+        expect(DRCA).to have_received(:activate_khri?).with(false, 'khri Delay Adaptation Slice')
+      end
+
+      it 'activates nothing when no type is set' do
+        ability_from.send(:check_nonspell_buffs, game_state)
+
+        expect(DRCA).not_to have_received(:activate_khri?)
+      end
+
+      it 'activates nothing while Khri Adaptation is already up' do
+        DRSpells._set_active_spells('Khri Adaptation' => 300)
+
+        ability_from(khri_adaptation: 'slice').send(:check_nonspell_buffs, game_state)
+
+        expect(DRCA).not_to have_received(:activate_khri?)
+      end
+
+      it 'activates it again only once more than 20 seconds have passed' do
+        start = Time.now
+        at(start, 0)
+        ability = ability_from(khri_adaptation: 'slice')
+        state = game_state
+
+        ability.send(:check_nonspell_buffs, state)
+        at(start, 20)
+        ability.send(:check_nonspell_buffs, state)
+        expect(DRCA).to have_received(:activate_khri?).once
+
+        at(start, 21)
+        ability.send(:check_nonspell_buffs, state)
+        expect(DRCA).to have_received(:activate_khri?).twice
+      end
+
+      it 'tries again on the next tick when it did not activate' do
+        allow(DRCA).to receive(:activate_khri?).and_return(false)
+        ability = ability_from(khri_adaptation: 'slice')
+        state = game_state
+
+        2.times { ability.send(:check_nonspell_buffs, state) }
+
+        expect(DRCA).to have_received(:activate_khri?).twice
+      end
+
+      it 'does not activate it in danger when kneel_khri says to kneel' do
+        ability_from(khri_adaptation: 'slice', kneel_khri: true).send(:check_nonspell_buffs, game_state(danger: true))
+
+        expect(DRCA).not_to have_received(:activate_khri?)
+      end
+    end
+
+    context 'with barb_buffs' do
+      before { DRStats.mana = 50 }
+
+      it 'starts each buff that is not up as expired, and leaves one that is up alone' do
+        DRSpells._set_active_spells('Tsunami' => 300)
+
+        ability_from(buff_nonspells: { 'barb_buffs' => %w[Python Tsunami] })
+
+        expect(Flags['ap-Python-expired']).to be(true)
+        expect(Flags['ap-Tsunami-expired']).to be_falsey
+      end
+
+      it 'activates an expired buff once, and again only after the game says it expired' do
+        start = Time.now
+        at(start, 0)
+        allow(DRCA).to receive(:activate_barb_buff?).and_return(true)
+        ability = ability_from(buff_nonspells: { 'barb_buffs' => ['Python'] })
+        state = game_state
+
+        ability.send(:check_nonspell_buffs, state)
+        at(start, 31)
+        ability.send(:check_nonspell_buffs, state)
+        expect(DRCA).to have_received(:activate_barb_buff?).with('Python', 20).once
+
+        deliver('You feel your inner fire cool as you finish practicing the Form of the Python.')
+        ability.send(:check_nonspell_buffs, state)
+        expect(DRCA).to have_received(:activate_barb_buff?).with('Python', 20).twice
+      end
+
+      it 'waits more than 30 seconds after an activation, even when the buff expires sooner' do
+        start = Time.now
+        at(start, 0)
+        allow(DRCA).to receive(:activate_barb_buff?).and_return(true)
+        ability = ability_from(buff_nonspells: { 'barb_buffs' => ['Python'] })
+        state = game_state
+        ability.send(:check_nonspell_buffs, state)
+
+        deliver('You feel your inner fire cool as you finish practicing the Form of the Python.')
+        at(start, 30)
+        ability.send(:check_nonspell_buffs, state)
+        expect(DRCA).to have_received(:activate_barb_buff?).once
+
+        at(start, 31)
+        ability.send(:check_nonspell_buffs, state)
+        expect(DRCA).to have_received(:activate_barb_buff?).twice
+      end
+
+      it 'tries a buff that did not activate again on the next tick' do
+        allow(DRCA).to receive(:activate_barb_buff?).and_return(false)
+        ability = ability_from(buff_nonspells: { 'barb_buffs' => ['Python'] })
+        state = game_state
+
+        2.times { ability.send(:check_nonspell_buffs, state) }
+
+        expect(DRCA).to have_received(:activate_barb_buff?).twice
+        expect(Flags['ap-Python-expired']).to be(true)
+      end
+
+      it 'does not activate a buff the spell list shows as up, whatever the flag says' do
+        allow(DRCA).to receive(:activate_barb_buff?).and_return(true)
+        ability = ability_from(buff_nonspells: { 'barb_buffs' => ['Python'] })
+        DRSpells._set_active_spells('Python' => 300)
+
+        ability.send(:check_nonspell_buffs, game_state)
+
+        expect(DRCA).not_to have_received(:activate_barb_buff?)
+      end
+
+      it 'activates at exactly barb_buffs_inner_fire_threshold inner fire, and not one point below it' do
+        allow(DRCA).to receive(:activate_barb_buff?).and_return(true)
+        ability = ability_from(buff_nonspells: { 'barb_buffs' => ['Python'] })
+        state = game_state
+
+        DRStats.mana = 14
+        ability.send(:check_nonspell_buffs, state)
+        expect(DRCA).not_to have_received(:activate_barb_buff?)
+
+        DRStats.mana = 15
+        ability.send(:check_nonspell_buffs, state)
+        expect(DRCA).to have_received(:activate_barb_buff?).with('Python', 20)
+      end
+
+      context 'with Tsunami' do
+        before { allow(DRCA).to receive(:activate_barb_buff?).and_return(true) }
+
+        it 'activates it with a melee weapon in the right hand while training a melee skill' do
+          $right_hand = 'scimitar'
+
+          ability_from(buff_nonspells: { 'barb_buffs' => ['Tsunami'] }).send(:check_nonspell_buffs, game_state(melee_weapon_skill?: true))
+
+          expect(DRCA).to have_received(:activate_barb_buff?).with('Tsunami', 20)
+        end
+
+        it 'does not activate it while training a non-melee skill' do
+          $right_hand = 'scimitar'
+
+          ability_from(buff_nonspells: { 'barb_buffs' => ['Tsunami'] }).send(:check_nonspell_buffs, game_state(melee_weapon_skill?: false))
+
+          expect(DRCA).not_to have_received(:activate_barb_buff?)
+        end
+
+        it 'does not activate it with an empty right hand' do
+          $right_hand = nil
+
+          ability_from(buff_nonspells: { 'barb_buffs' => ['Tsunami'] }).send(:check_nonspell_buffs, game_state(melee_weapon_skill?: true))
+
+          expect(DRCA).not_to have_received(:activate_barb_buff?)
+        end
+      end
+    end
+  end
+
+  describe 'paladin skills' do
+    before { DRStats.guild = 'Paladin' }
+
+    describe 'pilgrim badge' do
+      # Each bput command, and the retreat, in the order they happen.
+      def record_badge_steps(replies)
+        steps = []
+        allow(DRC).to receive(:retreat) { steps << :retreat }
+        allow(DRC).to receive(:bput) do |command, *_patterns|
+          steps << command
+          replies.fetch(command, '')
+        end
+        steps
+      end
+
+      it 'gets the badge, retreats, prays, then stows it, when the badge is not worn' do
+        UserVars.paladin_last_badge_use = Time.now - 3600
+        allow(DRCI).to receive(:wearing?).with('pilgrim badge').and_return(false)
+        ability = ability_from(paladin_use_badge: true)
+        steps = record_badge_steps('get my pilgrim badge' => 'You get', 'pray my pilgrim badge' => 'You think upon the immortals')
+
+        ability.send(:check_paladin_skills)
+
+        expect(steps).to eq(['get my pilgrim badge', :retreat, 'pray my pilgrim badge', 'stow my pilgrim badge'])
+      end
+
+      it 'removes the badge and wears it again when it starts out worn' do
+        UserVars.paladin_last_badge_use = Time.now - 3600
+        allow(DRCI).to receive(:wearing?).with('pilgrim badge').and_return(true)
+        ability = ability_from(paladin_use_badge: true)
+        steps = record_badge_steps('remove my pilgrim badge' => 'You take off')
+
+        ability.send(:check_paladin_skills)
+
+        expect(steps).to eq(['remove my pilgrim badge', :retreat, 'pray my pilgrim badge', 'wear my pilgrim badge'])
+      end
+
+      it 'waits 31 minutes after a start with no saved badge use before praying' do
+        start = Time.now
+        at(start, 0)
+        ability = ability_from(paladin_use_badge: true)
+        steps = record_badge_steps('get my pilgrim badge' => 'You get')
+
+        ability.send(:check_paladin_skills)
+        at(start, 1860)
+        ability.send(:check_paladin_skills)
+        expect(steps).to be_empty
+
+        at(start, 1861)
+        ability.send(:check_paladin_skills)
+        expect(steps).to include('pray my pilgrim badge')
+      end
+
+      it 'prays at once when the saved badge use is more than 31 minutes old' do
+        UserVars.paladin_last_badge_use = Time.now - 1861
+        ability = ability_from(paladin_use_badge: true)
+        steps = record_badge_steps('get my pilgrim badge' => 'You get')
+
+        ability.send(:check_paladin_skills)
+
+        expect(steps).to include('pray my pilgrim badge')
+      end
+
+      it 'does not pray again for 31 minutes after a prayer' do
+        start = Time.now
+        at(start, 0)
+        UserVars.paladin_last_badge_use = start - 3600
+        ability = ability_from(paladin_use_badge: true)
+        steps = record_badge_steps('get my pilgrim badge' => 'You get')
+        ability.send(:check_paladin_skills)
+
+        at(start, 1860)
+        ability.send(:check_paladin_skills)
+
+        expect(steps.count('pray my pilgrim badge')).to eq(1)
+      end
+
+      it 'puts nothing away and tries again next tick when the hands are full' do
+        UserVars.paladin_last_badge_use = Time.now - 3600
+        ability = ability_from(paladin_use_badge: true)
+        steps = record_badge_steps('get my pilgrim badge' => 'You need a free hand')
+
+        2.times { ability.send(:check_paladin_skills) }
+
+        expect(steps).to eq(['get my pilgrim badge', 'get my pilgrim badge'])
+      end
+
+      it 'does not look for a badge, or save a badge use, when paladin_use_badge is off' do
+        allow(DRCI).to receive(:wearing?)
+        ability = ability_from(paladin_use_badge: false)
+        steps = record_badge_steps({})
+
+        ability.send(:check_paladin_skills)
+
+        expect(DRCI).not_to have_received(:wearing?)
+        expect(UserVars.paladin_last_badge_use).to be_nil
+        expect(steps).to be_empty
+      end
+
+      it 'does not pray for a character who is not a paladin' do
+        DRStats.guild = 'Cleric'
+        UserVars.paladin_last_badge_use = Time.now - 3600
+        ability = ability_from(paladin_use_badge: true)
+        steps = record_badge_steps('get my pilgrim badge' => 'You get')
+
+        ability.send(:check_paladin_skills)
+
+        expect(steps).to be_empty
+      end
+    end
+
+    describe 'glyph of mana' do
+      it 'traces the glyph on the first tick, then again only after the game says it ran out' do
+        sent = bput_replying('You trace a glyph')
+        ability = ability_from(paladin_use_mana_glyph: true)
+
+        2.times { ability.send(:check_paladin_skills) }
+        expect(sent).to eq(['glyph mana'])
+
+        deliver('You sense the holy power return to normal.')
+        ability.send(:check_paladin_skills)
+        expect(sent).to eq(['glyph mana', 'glyph mana'])
+      end
+
+      it 'traces no glyph when paladin_use_mana_glyph is off' do
+        sent = bput_replying('You trace a glyph')
+
+        ability_from(paladin_use_mana_glyph: false).send(:check_paladin_skills)
+
+        expect(sent).to be_empty
+      end
+    end
+  end
+
+  describe 'yiamura' do
+    before { allow(Script).to receive(:start_child).and_return(nil) }
+
+    it 'raises it on the first tick when it was never raised' do
+      UserVars.yiamura = {}
+      allow(DRCI).to receive(:exists?).with('yiamura').and_return(true)
+
+      ability_from(combat_trainer_use_yiamura: true).execute(game_state)
+
+      expect(Script).to have_received(:start_child).with('yiamura', 'raise')
+    end
+
+    it 'raises it again only once more than two hours have passed since the last raise' do
+      start = Time.now
+      at(start, 0)
+      UserVars.yiamura = { 'last_raised' => start.to_i }
+      allow(DRCI).to receive(:exists?).with('yiamura').and_return(true)
+      ability = ability_from(combat_trainer_use_yiamura: true)
+
+      at(start, 7200)
+      ability.execute(game_state)
+      expect(Script).not_to have_received(:start_child)
+
+      at(start, 7201)
+      ability.execute(game_state)
+      expect(Script).to have_received(:start_child).with('yiamura', 'raise')
+    end
+
+    it 'stops looking for a yiamura that is not there' do
+      UserVars.yiamura = {}
+      allow(DRCI).to receive(:exists?).with('yiamura').and_return(false)
+      ability = ability_from(combat_trainer_use_yiamura: true)
+
+      2.times { ability.execute(game_state) }
+
+      expect(DRCI).to have_received(:exists?).with('yiamura').once
+      expect(Script).not_to have_received(:start_child)
+    end
+
+    it 'never looks for one when combat_trainer_use_yiamura is off' do
+      allow(DRCI).to receive(:exists?)
+
+      ability_from(combat_trainer_use_yiamura: false).execute(game_state)
+
+      expect(DRCI).not_to have_received(:exists?)
+    end
+  end
+
+  describe 'battle cries' do
+    before { allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([]) }
+
+    let(:roars) do
+      [{ 'name' => 'Roar A', 'command' => 'roar a' }, { 'name' => 'Roar B', 'command' => 'roar b' }]
+    end
+
+    def cries_sent
+      fput_sent.select { |command| command.start_with?('roar', 'scream') }
+    end
+
+    it 'cycles through battle_cries in their own order when battle_cry_cycle is nil' do
+      ability = ability_from(battle_cries: roars, battle_cry_cycle: nil)
+
+      3.times { ability.send(:check_battle_cries, game_state) }
+
+      expect(cries_sent).to eq(['roar a', 'roar b', 'roar a'])
+    end
+
+    # Today's behaviour: profiles/base-empty.yaml makes an unset
+    # battle_cry_cycle an empty list, not nil, so the fallback to the
+    # battle_cries order never runs and no named cry is ever picked.
+    it 'uses no named cry with the empty battle_cry_cycle an unset profile gets' do
+      ability = ability_from(battle_cries: roars, battle_cry_cycle: [])
+
+      ability.send(:check_battle_cries, game_state)
+
+      expect(cries_sent).to be_empty
+    end
+
+    it 'cries again only once more than battle_cry_cooldown seconds have passed' do
+      start = Time.now
+      at(start, 0)
+      ability = ability_from(battle_cries: roars, battle_cry_cycle: nil, battle_cry_cooldown: 90)
+      state = game_state
+
+      ability.send(:check_battle_cries, state)
+      at(start, 90)
+      ability.send(:check_battle_cries, state)
+      expect(cries_sent).to eq(['roar a'])
+
+      at(start, 91)
+      ability.send(:check_battle_cries, state)
+      expect(cries_sent).to eq(['roar a', 'roar b'])
+    end
+
+    it 'sends nothing while the character cannot face anything' do
+      ability = ability_from(battle_cries: roars, battle_cry_cycle: nil)
+
+      ability.send(:check_battle_cries, game_state(can_face?: false))
+
+      expect(fput_sent).to be_empty
+    end
+
+    it 'uses a min_threshold cry once that many creatures are in the room, not before' do
+      ability = ability_from(battle_cries: [{ 'name' => 'Roar', 'command' => 'roar', 'min_threshold' => 2 }], battle_cry_cycle: nil)
+
+      ability.send(:check_battle_cries, game_state(npcs: ['goblin']))
+      expect(cries_sent).to be_empty
+
+      ability.send(:check_battle_cries, game_state(npcs: %w[goblin goblin]))
+      expect(cries_sent).to eq(['roar'])
+    end
+
+    it 'uses a max_threshold cry with that many creatures in the room, and not with one more' do
+      ability = ability_from(battle_cries: [{ 'name' => 'Roar', 'command' => 'roar', 'max_threshold' => 3 }], battle_cry_cycle: nil)
+
+      ability.send(:check_battle_cries, game_state(npcs: %w[goblin goblin goblin goblin]))
+      expect(cries_sent).to be_empty
+
+      ability.send(:check_battle_cries, game_state(npcs: %w[goblin goblin goblin]))
+      expect(cries_sent).to eq(['roar'])
+    end
+
+    it 'screams into the roar helm before the cry when roar_helm_noun is set' do
+      ability = ability_from(battle_cries: roars, battle_cry_cycle: nil, roar_helm_noun: 'helm')
+
+      ability.send(:check_battle_cries, game_state)
+
+      expect(cries_sent).to eq(['scream helm', 'roar a'])
+    end
+
+    context 'when the game says the cry had no enemy to face' do
+      let(:turned) { 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!' }
+
+      # Every cry gets "You are not facing an enemy!" back.
+      def never_facing(ability)
+        allow(ability).to receive(:fput) do |command|
+          fput_sent << command
+          deliver('You are not facing an enemy!') if command.start_with?('roar')
+        end
+        ability
+      end
+
+      it 'faces the next enemy and cries again, at most five more times, while every face turns to one' do
+        ability = never_facing(ability_from(battle_cries: roars, battle_cry_cycle: nil))
+        faced = bput_replying(turned)
+        state = game_state
+
+        ability.send(:check_battle_cries, state)
+
+        expect(cries_sent).to eq(['roar a'] * 6)
+        expect(faced).to eq(['face next'] * 6)
+        expect(state.cooldown_timers).not_to have_key('Battle Cry')
+      end
+
+      it 'gives up until the next tick when the game answers "Face what?"' do
+        ability = never_facing(ability_from(battle_cries: roars, battle_cry_cycle: nil))
+        faced = bput_replying('Face what?')
+        state = game_state
+
+        ability.send(:check_battle_cries, state)
+
+        expect(cries_sent).to eq(['roar a'])
+        expect(faced).to eq(['face next'])
+        expect(state.cooldown_timers).not_to have_key('Battle Cry')
+      end
+    end
+
+    # The flag is reset before each cry, so a "not facing" line from before
+    # the cry does not make a cry that landed look like a miss.
+    it 'counts a cry as landed when the only "not facing" line came before it' do
+      ability = ability_from(battle_cries: roars, battle_cry_cycle: nil)
+      deliver('You are not facing an enemy!')
+      faced = bput_replying('There is nothing else to face!')
+      state = game_state
+
+      ability.send(:check_battle_cries, state)
+
+      expect(faced).to be_empty
+      expect(state.cooldown_timers).to have_key('Battle Cry')
+    end
+  end
+
+  describe '#execute' do
+    it 'stomps when war stomp is ready for a barbarian with war_stomp_on_cooldown' do
+      DRStats.guild = 'Barbarian'
+      Flags['war-stomp-ready'] = true
+      state = game_state
+      allow(state).to receive(:stomp)
+
+      ability_from(war_stomp_on_cooldown: true).execute(state)
+
+      expect(state).to have_received(:stomp)
+    end
+
+    it 'does not stomp for a character who is not a barbarian, whatever war_stomp_on_cooldown says' do
+      DRStats.guild = 'Ranger'
+      Flags['war-stomp-ready'] = true
+      state = game_state
+      allow(state).to receive(:stomp)
+
+      ability_from(war_stomp_on_cooldown: true).execute(state)
+
+      expect(state).not_to have_received(:stomp)
+    end
+
+    it 'pounces when pounce is ready for a ranger with pounce_on_cooldown' do
+      DRStats.guild = 'Ranger'
+      Flags['pounce-ready'] = true
+      state = game_state
+      allow(state).to receive(:pounce)
+
+      ability_from(pounce_on_cooldown: true).execute(state)
+
+      expect(state).to have_received(:pounce)
+    end
+
+    it 'does not pounce for a character who is not a ranger, whatever pounce_on_cooldown says' do
+      DRStats.guild = 'Barbarian'
+      Flags['pounce-ready'] = true
+      state = game_state
+      allow(state).to receive(:pounce)
+
+      ability_from(pounce_on_cooldown: true).execute(state)
+
+      expect(state).not_to have_received(:pounce)
+    end
+
+    it 'runs the paladin skills on each tick' do
+      DRStats.guild = 'Paladin'
+      sent = bput_replying('You trace a glyph')
+
+      ability_from(paladin_use_mana_glyph: true).execute(game_state)
+
+      expect(sent).to eq(['glyph mana'])
+    end
+  end
+end
+
+# ===================================================================
 # LootProcess -- bundle tying logic
 # ===================================================================
 RSpec.describe LootProcess do
@@ -8948,6 +9687,10 @@ RSpec.describe AbilityProcess do
   describe '#use_warhorn?' do
     let(:game_state) { build_game_state }
 
+    # What set_warhorn_or_egg leaves in UserVars.warhorn at startup, before
+    # any horn is used.
+    before(:each) { UserVars.warhorn = { 'last_warhorn_or_egg' => Time.now - 600 } }
+
     it 'returns true on successful exhale' do
       instance = build_ability_process(
         warhorn_items: [{ id: '20', worn: false }],
@@ -9351,6 +10094,42 @@ RSpec.describe AbilityProcess do
   end
 
   # ===========================================================================
+  # #use_warhorn? after UserVars.warhorn was cleared
+  #
+  # Startup discovery writes UserVars.warhorn, but it is a saved user
+  # variable that can be cleared while combat-trainer runs. The lungs timer
+  # must then read as rested and be written to a fresh entry.
+  # ===========================================================================
+  describe '#use_warhorn? with no UserVars.warhorn entry' do
+    let(:game_state) { build_game_state }
+
+    def stub_horn_20(exhale_reply)
+      allow(DRC).to receive(:bput).with('get #20', any_args).and_return('You get')
+      allow(DRC).to receive(:bput).with('exhale #20 lure', any_args).and_return(exhale_reply)
+      allow(DRC).to receive(:bput).with('stow #20', any_args).and_return('You put')
+    end
+
+    before(:each) { UserVars.warhorn = nil }
+
+    it 'sounds the horn and rests the lungs for warhorn_cooldown seconds' do
+      instance = build_ability_process(warhorn_items: [{ id: '20', worn: false }], warhorn_cooldown: 1200)
+      allow(instance).to receive(:waitrt?)
+      stub_horn_20('You sound a series of bursts from the warhorn, attempting to lure anything within earshot to your location.')
+
+      expect(instance.send(:use_warhorn?, game_state)).to be true
+      expect(UserVars.warhorn['lungs_tired_until']).to be_within(2).of(Time.now + 1200)
+    end
+
+    it 'saves the 60 s retry after a tired reply' do
+      instance = build_ability_process(warhorn_items: [{ id: '20', worn: false }])
+      stub_horn_20('Your lungs are tired from having sounded a warhorn so recently.')
+
+      expect(instance.send(:use_warhorn?, game_state)).to be false
+      expect(UserVars.warhorn['lungs_tired_until']).to be_within(2).of(Time.now + 60)
+    end
+  end
+
+  # ===========================================================================
   # #stow_warhorn_item
   # ===========================================================================
   describe '#stow_warhorn_item' do
@@ -9374,80 +10153,71 @@ RSpec.describe AbilityProcess do
   end
 
   # ===========================================================================
-  # Bad YAML config parsing -- tests the case expressions in initialize
-  # that produce @warhorn_nouns and @egg_count from raw settings values.
-  #
-  # We can't call initialize (needs full game I/O), so we replicate the
-  # case expressions inline and verify the derived values fed to downstream
-  # methods behave correctly.
+  # Bad YAML config parsing -- initialize turns the raw warhorn and egg
+  # settings into the warhorn nouns and egg count it looks for at startup,
+  # and only looks at all when one of them asks for something. These build
+  # the process with AbilityProcess.new and watch what discovery fetches.
   # ===========================================================================
   describe 'bad YAML config edge cases' do
-    # Replicate the warhorn case expression from initialize
-    def warhorn_nouns_from(raw)
-      case raw
-      when Array then raw
-      when String then [raw]
-      when true then ['warhorn']
-      else []
-      end
+    # A real AbilityProcess built from the warhorn/egg +settings+, with the
+    # other settings as an unset profile leaves them. DRCI finds nothing
+    # unless the example hands an item over.
+    def ability_with(**settings)
+      AbilityProcess.new(OpenStruct.new({ buff_nonspells: {}, battle_cries: [], battle_cry_cycle: [], khri_adaptation: '' }.merge(settings)))
     end
 
-    # Replicate the egg case expression from initialize
-    def egg_count_from(raw)
-      case raw
-      when Integer then raw
-      when true, String then 1
-      else 0
-      end
-    end
-
-    # Replicate the guard that decides whether to call set_warhorn_or_egg
-    def should_setup?(nouns, count)
-      !(nouns.empty? && count < 1)
+    # No warhorn or egg is in the inventory: every get and remove fails.
+    def find_nothing
+      stub_hands
+      allow(DRCI).to receive(:remove_item?).and_return(false)
+      allow(DRCI).to receive(:get_item?).and_return(false)
     end
 
     # =========================================================================
     # warhorn config parsing
     # =========================================================================
     describe 'warhorn config parsing' do
-      it 'treats integer 42 as no warhorns' do
-        nouns = warhorn_nouns_from(42)
-        expect(nouns).to eq([])
+      before(:each) { find_nothing }
+
+      [42, false, nil, []].each do |raw|
+        it "looks for no warhorn when warhorn is #{raw.inspect}" do
+          ability_with(warhorn: raw)
+
+          expect(DRCI).not_to have_received(:remove_item?)
+          expect(DRCI).not_to have_received(:get_item?)
+        end
       end
 
-      it 'treats false as no warhorns' do
-        nouns = warhorn_nouns_from(false)
-        expect(nouns).to eq([])
+      it 'looks for a single string as one warhorn, worn first, then stowed' do
+        ability_with(warhorn: 'silver warhorn')
+
+        expect(DRCI).to have_received(:remove_item?).with('silver warhorn').ordered
+        expect(DRCI).to have_received(:get_item?).with('silver warhorn').ordered
       end
 
-      it 'treats nil as no warhorns' do
-        nouns = warhorn_nouns_from(nil)
-        expect(nouns).to eq([])
+      it 'looks for each warhorn in a list, in order' do
+        ability_with(warhorn: %w[warhorn horn])
+
+        expect(DRCI).to have_received(:remove_item?).with('warhorn').ordered
+        expect(DRCI).to have_received(:remove_item?).with('horn').ordered
       end
 
-      it 'wraps a single string in an array' do
-        nouns = warhorn_nouns_from('silver warhorn')
-        expect(nouns).to eq(['silver warhorn'])
+      it "looks for a 'warhorn' when warhorn is true" do
+        ability_with(warhorn: true)
+
+        expect(DRCI).to have_received(:remove_item?).with('warhorn')
       end
 
-      it 'passes an array through unchanged' do
-        nouns = warhorn_nouns_from(%w[warhorn horn])
-        expect(nouns).to eq(%w[warhorn horn])
-      end
+      it 'passes non-string list entries to discovery unfiltered, and counts them as wanted' do
+        hands = stub_hands
+        allow(DRCI).to receive(:remove_item?).with('warhorn') { take_into_hand(hands, '10', 'mammoth-tusk warhorn') }
 
-      it 'treats true as default warhorn noun' do
-        nouns = warhorn_nouns_from(true)
-        expect(nouns).to eq(['warhorn'])
-      end
+        ability = ability_with(warhorn: [true, 42, 'warhorn'])
 
-      it 'passes an empty array through (no warhorns)' do
-        nouns = warhorn_nouns_from([])
-        expect(nouns).to eq([])
-      end
-
-      it 'passes an array with non-string elements through without filtering' do
-        nouns = warhorn_nouns_from([true, 42, 'warhorn'])
-        expect(nouns).to eq([true, 42, 'warhorn'])
+        expect(DRCI).to have_received(:remove_item?).with(true)
+        expect(DRCI).to have_received(:remove_item?).with(42)
+        expect(ability.instance_variable_get(:@warhorn_items)).to eq([{ id: '10', worn: true }])
+        expect(DRC).to have_received(:message).with('WARNING: wanted 3 warhorn(s) but only found 1!')
       end
     end
 
@@ -9455,73 +10225,143 @@ RSpec.describe AbilityProcess do
     # egg config parsing
     # =========================================================================
     describe 'egg config parsing' do
-      it 'treats integer 0 as zero eggs' do
-        expect(egg_count_from(0)).to eq(0)
+      before(:each) { find_nothing }
+
+      [0, -1, false, nil, [1, 2], { count: 2 }, 1.5].each do |raw|
+        it "looks for no egg when egg is #{raw.inspect}" do
+          ability_with(egg: raw)
+
+          expect(DRCI).not_to have_received(:get_item?)
+        end
       end
 
-      it 'treats negative integer as negative count' do
-        expect(egg_count_from(-1)).to eq(-1)
+      [1, true, 'yes'].each do |raw|
+        it "looks for one egg when egg is #{raw.inspect}" do
+          ability_with(egg: raw)
+
+          expect(DRCI).to have_received(:get_item?).with('egg')
+          expect(DRCI).not_to have_received(:get_item?).with('second egg')
+        end
       end
 
-      it 'treats integer 2 as two eggs' do
-        expect(egg_count_from(2)).to eq(2)
+      it 'looks for the egg and the second egg when egg is 2' do
+        ability_with(egg: 2)
+
+        expect(DRCI).to have_received(:get_item?).with('egg').ordered
+        expect(DRCI).to have_received(:get_item?).with('second egg').ordered
       end
 
-      it 'treats integer 3 as three (even though only 2 ordinals supported)' do
-        expect(egg_count_from(3)).to eq(3)
-      end
+      it 'looks for only two eggs when egg is 3, and warns that it found too few' do
+        hands = stub_hands
+        allow(DRCI).to receive(:get_item?).with('egg') { take_into_hand(hands, '11', 'egg') }
+        allow(DRCI).to receive(:get_item?).with('second egg') { take_into_hand(hands, '12', 'egg') }
 
-      it 'treats true as 1 egg' do
-        expect(egg_count_from(true)).to eq(1)
-      end
+        ability = ability_with(egg: 3)
 
-      it 'treats a string as 1 egg' do
-        expect(egg_count_from('yes')).to eq(1)
-      end
-
-      it 'treats false as 0 eggs' do
-        expect(egg_count_from(false)).to eq(0)
-      end
-
-      it 'treats nil as 0 eggs' do
-        expect(egg_count_from(nil)).to eq(0)
-      end
-
-      it 'treats an array as 0 eggs' do
-        expect(egg_count_from([1, 2])).to eq(0)
-      end
-
-      it 'treats a hash as 0 eggs' do
-        expect(egg_count_from({ count: 2 })).to eq(0)
-      end
-
-      it 'treats float 1.5 as 0 eggs (not Integer)' do
-        expect(egg_count_from(1.5)).to eq(0)
+        expect(ability.instance_variable_get(:@egg_ids)).to eq(%w[11 12])
+        expect(DRC).to have_received(:message).with('WARNING: wanted 3 egg(s) but only found 2!')
       end
     end
 
     # =========================================================================
-    # setup guard -- should set_warhorn_or_egg be called?
+    # setup guard -- discovery runs only when the settings ask for something
     # =========================================================================
     describe 'setup guard' do
-      it 'skips setup when both empty/zero' do
-        expect(should_setup?([], 0)).to be false
+      before(:each) { find_nothing }
+
+      it 'skips discovery, and says nothing, with no warhorn and no egg' do
+        ability_with(warhorn: nil, egg: nil)
+
+        expect(DRC).not_to have_received(:message)
+        expect(UserVars.warhorn).to be_nil
       end
 
-      it 'runs setup when warhorn nouns present but egg_count is 0' do
-        expect(should_setup?(['warhorn'], 0)).to be true
+      it 'looks for the warhorn and no egg when egg is 0' do
+        ability_with(warhorn: 'warhorn', egg: 0)
+
+        expect(DRCI).to have_received(:remove_item?).with('warhorn')
+        expect(DRCI).not_to have_received(:get_item?).with('egg')
       end
 
-      it 'runs setup when egg_count is 1 but no warhorn nouns' do
-        expect(should_setup?([], 1)).to be true
+      it 'looks for the warhorn and no egg when egg is negative' do
+        ability_with(warhorn: 'warhorn', egg: -1)
+
+        expect(DRCI).to have_received(:remove_item?).with('warhorn')
+        expect(DRCI).not_to have_received(:get_item?).with('egg')
       end
 
-      it 'runs setup when both present' do
-        expect(should_setup?(['warhorn'], 2)).to be true
+      it 'says nothing was found when the settings asked for items that are not there' do
+        ability_with(warhorn: 'warhorn', egg: 1)
+
+        expect(DRC).to have_received(:message).with('No eggs or warhorns found in inventory!')
+      end
+    end
+
+    # =========================================================================
+    # warhorn_cooldown as initialize reads it, through to the lungs rest
+    # =========================================================================
+    describe 'warhorn_cooldown setting' do
+      before(:each) { find_nothing }
+
+      let(:game_state) { build_game_state }
+
+      # Finds a worn warhorn #20 at startup, then sounds it.
+      def sound_horn_found_at_startup(**settings)
+        hands = stub_hands
+        allow(DRCI).to receive(:remove_item?).with('warhorn') { take_into_hand(hands, '20', 'mammoth-tusk warhorn') }
+        ability = ability_with(warhorn: 'warhorn', **settings)
+        allow(ability).to receive(:waitrt?)
+        allow(DRC).to receive(:bput).with('remove #20', any_args).and_return('You remove')
+        allow(DRC).to receive(:bput).with('exhale #20 lure', any_args).and_return('You sound a series of bursts from the')
+        allow(DRC).to receive(:bput).with('wear #20', any_args).and_return('You attach')
+        ability.send(:use_warhorn?, game_state)
       end
 
-      it 'runs setup when egg_count is negative (will discover 0 eggs)' do
-        expect(should_setup?([], -1)).to be false
+      it 'rests the lungs 1200 s after a sound when warhorn_cooldown is unset' do
+        sound_horn_found_at_startup(warhorn_cooldown: nil)
+
+        expect(UserVars.warhorn['lungs_tired_until']).to be_within(2).of(Time.now + 1200)
+      end
+
+      it 'reads a quoted warhorn_cooldown as a number of seconds' do
+        sound_horn_found_at_startup(warhorn_cooldown: '900')
+
+        expect(UserVars.warhorn['lungs_tired_until']).to be_within(2).of(Time.now + 900)
+      end
+    end
+
+    # =========================================================================
+    # execute with what initialize found
+    # =========================================================================
+    describe 'execute after startup discovery' do
+      include GameLineFeed
+
+      before(:each) { find_nothing }
+
+      let(:game_state) { build_game_state(cooldown_timers: {}, can_face?: true, npcs: []) }
+
+      it 'sounds the warhorn found at startup on the first tick' do
+        started = Time.now
+        allow(Time).to receive(:now).and_return(started)
+        hands = stub_hands
+        allow(DRCI).to receive(:remove_item?).with('warhorn') { take_into_hand(hands, '20', 'mammoth-tusk warhorn') }
+        ability = ability_with(warhorn: true)
+        allow(ability).to receive(:waitrt?)
+        allow(Time).to receive(:now).and_return(started + 1)
+        sent = bput_replying('You remove', 'You sound a series of bursts from the', 'You attach')
+
+        ability.execute(game_state)
+
+        expect(sent).to eq(['remove #20', 'exhale #20 lure', 'wear #20'])
+      end
+
+      it 'leaves the room effect alone when nothing configured was found' do
+        ability = ability_with(warhorn: true, egg: 1)
+        allow(ability).to receive(:waitrt?)
+        sent = bput_replying('Roundtime')
+
+        expect { ability.execute(game_state) }.not_to raise_error
+        expect(sent).to be_empty
       end
     end
 
@@ -9584,6 +10424,10 @@ RSpec.describe AbilityProcess do
     # =========================================================================
     describe 'warhorn_cooldown edge cases' do
       let(:game_state) { build_game_state }
+
+      # What set_warhorn_or_egg leaves in UserVars.warhorn at startup, before
+      # any horn is used.
+      before(:each) { UserVars.warhorn = { 'last_warhorn_or_egg' => Time.now - 600 } }
 
       it 'warhorn_cooldown 0 means cooldown expires immediately' do
         instance = build_ability_process(
@@ -9663,6 +10507,10 @@ RSpec.describe AbilityProcess do
     describe 'all items vanish during use' do
       let(:game_state) { build_game_state }
 
+      # What set_warhorn_or_egg leaves in UserVars.warhorn at startup, before
+      # any horn is used.
+      before(:each) { UserVars.warhorn = { 'last_warhorn_or_egg' => Time.now - 600 } }
+
       it 'handles all eggs disappearing one by one' do
         instance = build_ability_process(
           egg_ids: %w[10 20 30],
@@ -9697,6 +10545,10 @@ RSpec.describe AbilityProcess do
     # Mixed success/failure across multiple items
     # =========================================================================
     describe 'mixed item states' do
+      # What set_warhorn_or_egg leaves in UserVars.warhorn at startup, before
+      # any horn is used.
+      before(:each) { UserVars.warhorn = { 'last_warhorn_or_egg' => Time.now - 600 } }
+
       it 'first egg cooldown, second egg missing, third egg succeeds' do
         instance = build_ability_process(
           egg_ids: %w[10 20 30],
