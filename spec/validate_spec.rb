@@ -813,6 +813,19 @@ RSpec.describe DRYamlValidator do
       expect($warn_msgs.join).to include("'(?:senci|tyrium) \\w+'").and include("!ruby/regexp '/(?:senci|tyrium) \\w+/i'")
     end
 
+    # The suggested line is copied into a profile, so it must load as the Regexp it
+    # names, apostrophes and backslashes included.
+    it 'suggests a line that loads as the Regexp it names, even with an apostrophe in the entry' do
+      instance.assert_that_loot_additions_strings_are_not_regexps(OpenStruct.new(loot_additions: ["ju'ladan oil|tooth", '(?:senci|tyrium) \\w+']))
+
+      lines = $warn_msgs.map { |message| message[%r{- !ruby/regexp '/.*/i'}] }
+      loaded = lines.map { |line| YAML.unsafe_load("loot_additions:\n  #{line}\n")['loot_additions'].first }
+
+      expect(loaded).to all(be_a(Regexp))
+      expect(loaded.first).to match("ju'ladan oil").and match('tooth')
+      expect(loaded.last).to match('senci shard')
+    end
+
     it 'warns about an alternation alone: "senci|tyrium"' do
       instance.assert_that_loot_additions_strings_are_not_regexps(OpenStruct.new(loot_additions: ['senci|tyrium']))
 
