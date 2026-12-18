@@ -4070,12 +4070,14 @@ end
 RSpec.describe ManipulateProcess do
   before(:each) { ct_setup }
 
-  def build_manipulate(threshold: 2, manip_to_train: false, last_manip: Time.now - 200, ignored_npcs: [])
-    mp = ManipulateProcess.allocate
-    mp.instance_variable_set(:@threshold, threshold)
-    mp.instance_variable_set(:@manip_to_train, manip_to_train)
-    mp.instance_variable_set(:@last_manip, last_manip)
-    mp.instance_variable_set(:@ignored_npcs, ignored_npcs)
+  # A process built by ManipulateProcess.new from the three settings it
+  # reads. No setting says when the last pass ran, so an example that starts
+  # part-way through the 120 second spacing sets that time here.
+  def build_manipulate(threshold: 2, manip_to_train: false, last_manip: nil, ignored_npcs: [])
+    settings = OpenStruct.new(manipulate_threshold: threshold, manipulate_only_to_train: manip_to_train,
+                              ignored_npcs: ignored_npcs)
+    mp = ManipulateProcess.new(settings)
+    mp.instance_variable_set(:@last_manip, last_manip) if last_manip
     mp
   end
 
@@ -4094,33 +4096,46 @@ RSpec.describe ManipulateProcess do
   end
 
   describe '#execute' do
-    it 'skips on danger and does not call manipulate' do
-      mp = build_manipulate(last_manip: Time.now - 200)
-      before_manip = mp.instance_variable_get(:@last_manip)
-      mp.execute(gs_double(danger: true))
-      expect(mp.instance_variable_get(:@last_manip)).to eq(before_manip)
+    # Each gate example seeds enough live targets to meet the threshold, so
+    # only the gate itself stands between the tick and a manipulate pass.
+    it 'sends nothing while in danger, even with the threshold of targets present' do
+      allow(DRSkill).to receive(:getxp).and_return(10)
+      allow(DRC).to receive(:bput).and_return('You attempt to empathically manipulate')
+      seed_targets(creature(id: 1), creature(id: 2, noun: 'kobold', name: 'a kobold'))
+
+      build_manipulate(threshold: 2).execute(gs_double(danger: true, construct?: false))
+
+      expect(DRC).not_to have_received(:bput)
     end
 
-    it 'skips on nil threshold and does not call manipulate' do
-      mp = build_manipulate(threshold: nil, last_manip: Time.now - 200)
-      before_manip = mp.instance_variable_get(:@last_manip)
-      mp.execute(gs_double)
-      expect(mp.instance_variable_get(:@last_manip)).to eq(before_manip)
+    it 'sends nothing, and does not raise, when manipulate_threshold is unset' do
+      allow(DRSkill).to receive(:getxp).and_return(10)
+      allow(DRC).to receive(:bput).and_return('You attempt to empathically manipulate')
+      seed_targets(creature(id: 1), creature(id: 2, noun: 'kobold', name: 'a kobold'))
+
+      build_manipulate(threshold: nil).execute(gs_double(construct?: false))
+
+      expect(DRC).not_to have_received(:bput)
     end
 
-    it 'skips on construct mode and does not call manipulate' do
-      mp = build_manipulate(last_manip: Time.now - 200)
-      before_manip = mp.instance_variable_get(:@last_manip)
-      mp.execute(gs_double(construct_mode?: true))
-      expect(mp.instance_variable_get(:@last_manip)).to eq(before_manip)
+    it 'sends nothing in construct mode, even with the threshold of targets present' do
+      allow(DRSkill).to receive(:getxp).and_return(10)
+      allow(DRC).to receive(:bput).and_return('You attempt to empathically manipulate')
+      seed_targets(creature(id: 1), creature(id: 2, noun: 'kobold', name: 'a kobold'))
+
+      build_manipulate(threshold: 2).execute(gs_double(construct_mode?: true, construct?: false))
+
+      expect(DRC).not_to have_received(:bput)
     end
 
-    it 'skips when empathy XP > 30 and manip_to_train set' do
+    it 'sends nothing when Empathy is past 30/34 and manipulate_only_to_train is on' do
       allow(DRSkill).to receive(:getxp).with('Empathy').and_return(31)
+      allow(DRC).to receive(:bput).and_return('You attempt to empathically manipulate')
       seed_targets(creature(id: 1))
-      mp = build_manipulate(manip_to_train: true)
-      mp.execute(gs_double)
-      expect(mp.instance_variable_get(:@threshold)).not_to be_nil
+
+      build_manipulate(threshold: 1, manip_to_train: true).execute(gs_double(construct?: false))
+
+      expect(DRC).not_to have_received(:bput)
     end
 
     it 'manipulates live targets by id when threshold met and cooldown elapsed' do
@@ -4388,6 +4403,243 @@ RSpec.describe ManipulateProcess do
       mp.execute(live_gs)
 
       expect(sent.count('manipulate friendship #1')).to eq(2)
+    end
+  end
+end
+
+# ===================================================================
+# ManipulateProcess built by initialize from the settings
+#
+# Each example builds the process with ManipulateProcess.new, as
+# combat-trainer does when manipulate_threshold is set, and runs its ticks on
+# a stopped clock: what the constructor makes of each setting, the Empathy
+# and target-count boundaries, the 120 second spacing between passes, and a
+# shock turning manipulation off for good.
+# ===================================================================
+RSpec.describe ManipulateProcess, 'built by initialize from the settings' do
+  include GameLineFeed
+
+  # The reply that counts as taking a creature, from Nelis's jeol moradu hunts
+  # (2026-12-09 to 12-11 UTC).
+  let(:took_hold) { "You attempt to empathically manipulate a jeol moradu's feelings towards you to be those of a friend." }
+  # The release reply, as the script's 'manipulate stop all' pattern reads it.
+  let(:nothing_held) { "But you aren't manipulating anything!" }
+  let(:start) { Time.at(1_765_000_000) }
+
+  before(:each) do
+    ct_setup
+    allow(DRC).to receive(:message)
+    allow(DRSkill).to receive(:getxp).with('Empathy').and_return(10)
+    allow(Time).to receive(:now).and_return(start)
+  end
+
+  # Settings as combat-trainer passes them: the three this process reads.
+  def manipulate_settings(threshold:, only_to_train: false, ignored_npcs: [])
+    OpenStruct.new(manipulate_threshold: threshold, manipulate_only_to_train: only_to_train, ignored_npcs: ignored_npcs)
+  end
+
+  def game_state(**attrs)
+    instance_double(GameState, { danger: false, construct_mode?: false, construct?: false }.merge(attrs))
+  end
+
+  def seed_targets(*creatures)
+    Lich::DragonRealms::Creature._set_room(creatures)
+  end
+
+  def creature(id, noun = 'moradu', name = 'a jeol moradu')
+    Lich::DragonRealms::CreatureInstance.new(id, noun, name)
+  end
+
+  # Moves the stopped clock +seconds+ on from +start+.
+  def at(seconds)
+    allow(Time).to receive(:now).and_return(start + seconds)
+  end
+
+  describe 'manipulate_threshold' do
+    it 'manipulates both of two targets when the threshold is 2' do
+      seed_targets(creature('101'), creature('102'))
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: 2)).execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #101', 'manipulate friendship #102'])
+    end
+
+    it 'sends nothing with one target fewer than the threshold' do
+      seed_targets(creature('101'))
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: 2)).execute(game_state)
+
+      expect(sent).to be_empty
+    end
+
+    it "reads a quoted threshold ('3' in the YAML) as the number 3" do
+      seed_targets(creature('101'), creature('102'), creature('103'), creature('104'))
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: '3')).execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #101', 'manipulate friendship #102',
+                          'manipulate friendship #103'])
+    end
+
+    it "sends nothing with two targets under a quoted threshold of '3'" do
+      seed_targets(creature('101'), creature('102'))
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: '3')).execute(game_state)
+
+      expect(sent).to be_empty
+    end
+
+    # combat-trainer only builds the process when the setting is set; built
+    # anyway, an unset threshold must not read as 0, which every room meets.
+    it 'sends nothing, even with no targets, when the threshold is unset' do
+      seed_targets
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: nil)).execute(game_state)
+
+      expect(sent).to be_empty
+    end
+
+    # Pinned as it is today: a word reads as 0, which an empty room meets, so
+    # every 120 seconds the process releases everything and takes nobody.
+    it 'reads a threshold that is not a number as 0: releases every pass and takes nobody' do
+      seed_targets(creature('101'))
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: 'yes')).execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all'])
+    end
+  end
+
+  describe 'the first tick' do
+    it 'manipulates on the first tick of a new process, with no 120 second wait' do
+      seed_targets(creature('101'))
+      sent = bput_replying(took_hold, nothing_held)
+      manipulator = ManipulateProcess.new(manipulate_settings(threshold: 1))
+
+      manipulator.execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #101'])
+    end
+  end
+
+  describe 'ignored_npcs' do
+    it 'leaves out a creature the ignored_npcs setting names' do
+      seed_targets(creature('101', 'kobold', 'a kobold'), creature('102'))
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: 1, ignored_npcs: ['kobold'])).execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #102'])
+    end
+
+    it 'manipulates every live target when ignored_npcs is unset' do
+      seed_targets(creature('101', 'kobold', 'a kobold'), creature('102'))
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: 2, ignored_npcs: nil)).execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #101', 'manipulate friendship #102'])
+    end
+  end
+
+  describe 'manipulate_only_to_train' do
+    it 'still manipulates at exactly 30/34 Empathy' do
+      allow(DRSkill).to receive(:getxp).with('Empathy').and_return(30)
+      seed_targets(creature('101'))
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: 1, only_to_train: true)).execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #101'])
+    end
+
+    it 'sends nothing at 31/34 Empathy' do
+      allow(DRSkill).to receive(:getxp).with('Empathy').and_return(31)
+      seed_targets(creature('101'))
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: 1, only_to_train: true)).execute(game_state)
+
+      expect(sent).to be_empty
+    end
+
+    it 'manipulates at 34/34 Empathy when the setting is off' do
+      allow(DRSkill).to receive(:getxp).with('Empathy').and_return(34)
+      seed_targets(creature('101'))
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: 1, only_to_train: false)).execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #101'])
+    end
+  end
+
+  describe 'the 120 second spacing between passes' do
+    it 'sends nothing exactly 120 seconds after the last pass' do
+      seed_targets(creature('101'))
+      sent = bput_replying(took_hold, nothing_held)
+      manipulator = ManipulateProcess.new(manipulate_settings(threshold: 1))
+      manipulator.execute(game_state)
+      sent.clear
+
+      at(120)
+      manipulator.execute(game_state)
+
+      expect(sent).to be_empty
+    end
+
+    it 'manipulates again 121 seconds after the last pass' do
+      seed_targets(creature('101'))
+      sent = bput_replying(took_hold, nothing_held)
+      manipulator = ManipulateProcess.new(manipulate_settings(threshold: 1))
+      manipulator.execute(game_state)
+      sent.clear
+
+      at(121)
+      manipulator.execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #101'])
+    end
+
+    it 'counts the 120 seconds from when a slow pass ended, not when it began' do
+      seed_targets(creature('101'), creature('102'))
+      sent = []
+      # Each manipulate takes 10 seconds to answer, so the pass ends at +20.
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        at(sent.count { |c| c.start_with?('manipulate friendship') } * 10)
+        game_reply([took_hold, nothing_held], patterns)
+      end
+      manipulator = ManipulateProcess.new(manipulate_settings(threshold: 2))
+      manipulator.execute(game_state)
+      sent.clear
+
+      at(135)
+      manipulator.execute(game_state)
+
+      expect(sent).to be_empty
+    end
+  end
+
+  describe 'after a shock' do
+    # 'deep sense of loss' is the script's own pattern; no log has the full line.
+    it 'warns, stops the pass at the shocked target, and manipulates nothing on later ticks' do
+      seed_targets(creature('101'), creature('102'))
+      sent = bput_replying('deep sense of loss', nothing_held)
+      manipulator = ManipulateProcess.new(manipulate_settings(threshold: 2))
+
+      manipulator.execute(game_state)
+      at(600)
+      manipulator.execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #101'])
+      expect(DRC).to have_received(:message).with('***WARNING*** Too shocked to manipulate -- disabling manipulation for this hunt')
     end
   end
 end
@@ -7114,11 +7366,7 @@ RSpec.describe 'Multi-tick simulation' do
     allow(DRSkill).to receive(:getxp).and_return(10)
     allow(DRC).to receive(:bput).and_return('You attempt to empathically manipulate')
 
-    mp = ManipulateProcess.allocate
-    mp.instance_variable_set(:@threshold, 1)
-    mp.instance_variable_set(:@manip_to_train, false)
-    mp.instance_variable_set(:@last_manip, Time.now - 200)
-    mp.instance_variable_set(:@ignored_npcs, [])
+    mp = ManipulateProcess.new(OpenStruct.new(manipulate_threshold: 1, manipulate_only_to_train: false, ignored_npcs: []))
     Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(1, 'rat', 'a giant rat')])
 
     gs = instance_double(GameState, danger: false, construct_mode?: false)
@@ -7237,16 +7485,13 @@ RSpec.describe 'Nil and type-confused settings' do
   end
 
   # FIXED: ManipulateProcess coerces threshold to integer at init.
-  # String "2" from YAML now works via &.to_i in the constructor.
+  # A quoted "2" in the YAML reaches the constructor as a String; &.to_i
+  # makes it a count the target list can be compared with.
   it 'string threshold for ManipulateProcess is coerced to integer' do
     allow(DRSkill).to receive(:getxp).and_return(10)
     allow(DRC).to receive(:bput).and_return('You attempt to empathically manipulate')
 
-    mp = ManipulateProcess.allocate
-    mp.instance_variable_set(:@threshold, "2".to_i)
-    mp.instance_variable_set(:@manip_to_train, false)
-    mp.instance_variable_set(:@last_manip, Time.now - 200)
-    mp.instance_variable_set(:@ignored_npcs, [])
+    mp = ManipulateProcess.new(OpenStruct.new(manipulate_threshold: '2', manipulate_only_to_train: false, ignored_npcs: []))
     Lich::DragonRealms::Creature._set_room([
                                              Lich::DragonRealms::CreatureInstance.new(1, 'rat', 'a giant rat'),
                                              Lich::DragonRealms::CreatureInstance.new(2, 'kobold', 'a kobold')
@@ -7254,8 +7499,10 @@ RSpec.describe 'Nil and type-confused settings' do
 
     gs = instance_double(GameState, danger: false, construct_mode?: false)
     allow(gs).to receive(:construct?).and_return(false)
+    mp.execute(gs)
 
-    expect { mp.execute(gs) }.not_to raise_error
+    expect(DRC).to have_received(:bput).with('manipulate friendship #1', any_args)
+    expect(DRC).to have_received(:bput).with('manipulate friendship #2', any_args)
   end
 end
 
