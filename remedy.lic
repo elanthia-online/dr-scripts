@@ -1026,7 +1026,11 @@ class Remedy
     # "Crush what?" with the stack in the held mortar (2026-12-18 player
     # log: `put #79587073 in my suirite mortar`, "You put your flowers in
     # your suirite mortar.", then `crush my dried flower with my suirite
-    # pestle`, "Crush what?"), and remedy stopped. Either one is named as
+    # pestle`, "Crush what?"), and remedy stopped. The shop's dried red
+    # flowers answer to "flower" and "red flower" but not to "dried flower"
+    # (2026-12-18 player log: `order 13`, "(25 pieces) dried red flowers";
+    # `tap my red flower` taps them, `tap my dried flower` gets "I could not
+    # find what you were referring to."). Either one is named as
     # before when its id is unknown. The mix of any other vessel names no
     # herb and is sent as before.
     #
