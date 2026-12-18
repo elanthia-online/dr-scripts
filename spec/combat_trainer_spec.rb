@@ -8102,19 +8102,37 @@ RSpec.describe AttackProcess do
         Lich::DragonRealms::CreatureInstance.new(id, 'bat', 'cave bat', statuses: ['flying'])
       end
 
-      it 'passes over a flying creature for the maneuver while another can be picked, as for the attack' do
+      # An attack that drew 'flying too high' marked the bat (#too_high_ids).
+      def attack_after_too_high(id)
+        attack = build_attack
+        attack.instance_variable_set(:@too_high_ids, [id])
+        attack
+      end
+
+      it 'passes over a creature that flew too high for the maneuver while another can be picked, as for the attack' do
         Lich::DragonRealms::Creature._set_room([flying_bat(801), moradu(46518186)])
         gs = gs_double
         allow(gs).to receive(:use_charged_maneuver).and_return(true)
         game_answers
 
-        build_attack.send(:attack_melee, 'cleave', gs)
+        attack_after_too_high(801).send(:attack_melee, 'cleave', gs)
 
         expect(gs).to have_received(:use_charged_maneuver).with('cleave', skip_ids: [801])
       end
 
-      it 'passes over no creature for the maneuver when every one flies' do
+      it 'passes over no creature for the maneuver when the only one flew too high' do
         Lich::DragonRealms::Creature._set_room([flying_bat(801)])
+        gs = gs_double
+        allow(gs).to receive(:use_charged_maneuver).and_return(true)
+        game_answers
+
+        attack_after_too_high(801).send(:attack_melee, 'cleave', gs)
+
+        expect(gs).to have_received(:use_charged_maneuver).with('cleave', skip_ids: [])
+      end
+
+      it 'does not pass over a creature for the maneuver only because its status says it flies' do
+        Lich::DragonRealms::Creature._set_room([flying_bat(801), moradu(46518186)])
         gs = gs_double
         allow(gs).to receive(:use_charged_maneuver).and_return(true)
         game_answers
