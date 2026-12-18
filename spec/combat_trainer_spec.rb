@@ -11203,6 +11203,25 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
           expect(ability.instance_variable_get(:@paladin_use_badge)).to be(true)
         end
 
+        # Seen in game (2026-12-03): 'remove #<id>' at an id the character no longer
+        # wears answers 'Remove what?'.
+        it 'forgets the id of a worn badge when a remove by id answers "Remove what?", and removes it by name on the next tick' do
+          start = Time.now
+          at(start, 0)
+          UserVars.paladin_last_badge_use = start - 3600
+          allow(DRCI).to receive(:wearing?).with('pilgrim badge').and_return(true)
+          ability = ability_from(paladin_use_badge: true)
+          steps = record_badge_steps_in_hand({ 'remove my pilgrim badge' => 'You take off', 'remove #41237700' => 'Remove what' })
+          ability.send(:check_paladin_skills)
+          at(start, 1861)
+
+          ability.send(:check_paladin_skills)
+          ability.send(:check_paladin_skills)
+
+          expect(steps.last(5)).to eq(['remove #41237700', 'remove my pilgrim badge', :retreat, 'pray #41237700', 'wear #41237700'])
+          expect(ability.instance_variable_get(:@paladin_use_badge)).to be(true)
+        end
+
         it 'removes the badge from the hunt when the take by name then finds nothing too' do
           start = Time.now
           at(start, 0)
