@@ -182,6 +182,29 @@ RSpec.describe Alchemy do
       expect(stack_sizes['20']).to eq(42)
     end
 
+    # Damiza's log (her fix): belradi moss #78882261 went into the grinder
+    # and came back as crushed belradi #78882261; the id stayed the same
+    # through a glance and two swaps. Before, only an id not held before
+    # the put counted as the prepared stack, so alchemy said "nothing came
+    # out of the grinder" and stopped.
+    it 'takes the prepared stack when the grinder hands it back under the fresh stack id' do
+      pack_holds('11' => 'some belradi moss')
+      stack_sizes['11'] = 6
+      allow_any_instance_of(Alchemy).to receive(:fput) do |_instance, command|
+        sent << command
+        next unless command == 'put #11 in grinder'
+
+        $right_hand = 'crushed belradi'
+        $hand_item_ids = { right: ['crushed belradi', '11'], left: [nil, nil] }
+      end
+      allow_any_instance_of(Alchemy).to receive(:waitrt?)
+
+      alchemy.prepare_ingredient(belradi)
+
+      expect(DRC).not_to have_received(:message).with(/nothing came out/)
+      expect(sent).to eq(['get #11 from mining pack', 'put #11 in grinder', 'count #11', 'put #11 in mining pack'])
+    end
+
     it 'counts no fresh stack as prepared, so a pack of fresh flowers alone is still ground' do
       pack_holds('11' => 'some blue flowers')
       stack_sizes['11'] = 6

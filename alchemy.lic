@@ -173,6 +173,7 @@ class Alchemy
       waitrt?
       true
     end
+    made ||= DRCI.held_id(prepared_name(ingredient))
     unless made
       DRC.message("Alchemy: nothing came out of the #{machine} for #{fresh_name(ingredient)} ##{id}.")
       return
