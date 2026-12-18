@@ -91,6 +91,59 @@ module CTItemNames
   end
 end
 
+# What combat-trainer's hands hold, told apart by GameObj id. An item keeps
+# its id from the ground to the hand, and two items of one name have ids of
+# their own, so the hands read before and after a step say which item the
+# step put there, where a name would also match an item that was already in
+# hand, or one another script put there meanwhile.
+module CTHands
+  # An item in hand: its GameObj id (no "#"), and its name and noun as
+  # DRC.left_hand/DRC.right_hand and DRC.left_hand_noun/DRC.right_hand_noun
+  # give them (the name shortened to its first and last words).
+  HeldItem = Data.define(:id, :name, :noun)
+
+  # The GameObj ids of what the hands hold, left hand first. Reads the
+  # GameObj hands only, so it sends no game command and is safe in
+  # roundtime.
+  #
+  # @return [Array(String, String)] the left and the right hand's ids; nil
+  #   for an empty hand, which GameObj shows as "Empty" with no id
+  # @example
+  #   CTHands.ids # => ["38900536", nil] with a sapphire in the left hand only
+  def self.ids
+    [id_of(GameObj.left_hand), id_of(GameObj.right_hand)]
+  end
+
+  # The items in hand now whose ids are none of +ids_before+, left hand
+  # first. An item that only moved from one hand to the other is not new.
+  # Reads the hands only; sends no game command.
+  #
+  # @param ids_before [Array<String, nil>] {ids} as read before the step
+  # @return [Array<HeldItem>] empty when the hands hold nothing new
+  # @example
+  #   before = CTHands.ids
+  #   DRC.bput("skin ##{corpse.id}", 'Roundtime')
+  #   CTHands.new_since(before).map(&:name) # => ["marble hide"]
+  def self.new_since(ids_before)
+    [
+      [id_of(GameObj.left_hand), DRC.left_hand, DRC.left_hand_noun],
+      [id_of(GameObj.right_hand), DRC.right_hand, DRC.right_hand_noun]
+    ].filter_map do |id, name, noun|
+      HeldItem.new(id: id, name: name, noun: noun) if id && !ids_before.include?(id)
+    end
+  end
+
+  # @param hand [GameObj, nil] GameObj.left_hand or GameObj.right_hand
+  # @return [String, nil] the hand's id as a String; nil for an empty hand
+  #   (no id, or an empty one)
+  # @api private
+  def self.id_of(hand)
+    id = hand&.id.to_s
+    id.empty? ? nil : id
+  end
+  private_class_method :id_of
+end
+
 # Scripts combat-trainer runs and waits on mid-hunt (tendme, locksmithing,
 # heal-remedy, yiamura). Each is started as combat-trainer's child, so Lich
 # stops it when combat-trainer dies, and pauses it while combat-trainer is
@@ -1309,7 +1362,10 @@ class LootProcess
   # every box. Right before each stow by id, the id must still be in
   # GameObj.loot: an item another player took in the meantime is skipped.
   # When it found anything to stow, an item the stows left in a hand is
-  # reported and thrown away.
+  # reported ("Out of room, failed to store: <item>"), marked unlootable by
+  # its noun and thrown away by id. Only an item whose id neither hand held
+  # before the stows counts (CTHands.new_since), so an item that was already
+  # in hand, or moved to the other hand, is kept, and so is listed gear.
   #
   # @param game_state [GameState] says which items may be looted
   #   (GameState#lootable?) and sheathes and wields the whirlwind offhand
@@ -1323,7 +1379,7 @@ class LootProcess
     room_objs = DRRoom.room_objs
     return if ground_loot.empty? && room_objs.empty?
 
-    pair = [DRC.left_hand, DRC.right_hand]
+    held_before = CTHands.ids
     tried_loot = false
     items_to_loot = []
     claimed_ids = []
@@ -1366,7 +1422,7 @@ class LootProcess
     return unless tried_loot
 
     pause 1
-    if DRC.left_hand != pair.first || DRC.right_hand != pair.last
+    if CTHands.ids != held_before
       # Mitigating a race condition when wand-watcher or another script pauses
       # combat-trainer while it's looting, then resumes in the middle of this function.
       # Occassionally, the thread hasn't updated the left_hand/right_hand variables
@@ -1374,15 +1430,29 @@ class LootProcess
       # Do a glance to force the variables to be refreshed before we take action.
       DRC.bput('glance', 'You glance .*')
     end
-    if DRC.left_hand != pair.first && !@equipment_manager.is_listed_item?(DRC.left_hand)
-      DRC.message("Out of room, failed to store: #{DRC.left_hand}")
-      game_state.unlootable(DRC.left_hand_noun.downcase)
-      DRCI.dispose_trash(DRC.left_hand)
+    dispose_new_hand_items(held_before) do |held|
+      DRC.message("Out of room, failed to store: #{held.name}")
+      game_state.unlootable(held.noun.downcase)
     end
-    if DRC.right_hand != pair.last && !@equipment_manager.is_listed_item?(DRC.right_hand)
-      DRC.message("Out of room, failed to store: #{DRC.right_hand}")
-      game_state.unlootable(DRC.right_hand_noun.downcase)
-      DRCI.dispose_trash(DRC.right_hand)
+  end
+
+  # Throws away each item in hand that is new since +held_before+ (its id
+  # was in neither hand then, see CTHands.new_since), naming it by id
+  # ("#<id>") so DRCI.dispose_trash takes that item and no other of its
+  # name. An item the equipment manager lists (the character's gear, by
+  # name) is kept.
+  #
+  # @param held_before [Array<String, nil>] CTHands.ids read before the step
+  #   that may have put an item in hand
+  # @yieldparam held [CTHands::HeldItem] the item, right before it is thrown away
+  # @return [void]
+  # @note Sends game commands (DRCI.dispose_trash) for each item thrown away.
+  def dispose_new_hand_items(held_before)
+    CTHands.new_since(held_before).each do |held|
+      next if @equipment_manager.is_listed_item?(held.name)
+
+      yield held if block_given?
+      DRCI.dispose_trash("##{held.id}")
     end
   end
 
@@ -1649,7 +1719,10 @@ class LootProcess
         break
       end
 
-      DRC.bput("drop my #{DRC.right_hand}", 'You drop', 'You discard', 'Please rephrase', 'What were you referring to') if DRC.right_hand
+      # The part the butcher cut lands in the right hand; drop it by id so
+      # the game drops that item, not another of its name.
+      part_id = CTHands.ids.last
+      DRC.bput("drop ##{part_id}", 'You drop', 'You discard', 'Please rephrase', 'What were you referring to') if part_id
       butchers_done += 1
       break if single_butcher
       break if @butcher_count && butchers_done >= @butcher_count
@@ -2347,7 +2420,7 @@ class LootProcess
       end
     end
 
-    snap = [DRC.left_hand, DRC.right_hand]
+    held_before = CTHands.ids
     case DRC.bput("skin ##{corpse.id}", /^[^"]*?roundtime/i, /^[^"]*?skin what/i, /^[^"]*?cannot be skinned/i, /^[^"]*?already been skinned/i, /^[^"]*?carrying far too many items/i, /^[^"]*?need a more appropriate weapon/i, /^[^"]*?need to have a bladed instrument to skin/i, /^[^"]*?You must have one hand free to skin/i)
     when /roundtime/i
       # Skin started -> this corpse is done; don't re-arrange/re-skin it while it
@@ -2376,7 +2449,7 @@ class LootProcess
     end
     pause 1
     waitrt?
-    if game_state.need_bundle && snap != [DRC.left_hand, DRC.right_hand]
+    if game_state.need_bundle && CTHands.ids != held_before
       stored_moon = false
       if DRStats.moon_mage? && DRCMM.wear_moon_weapon?
         stored_moon = true
@@ -2386,12 +2459,11 @@ class LootProcess
         @equipment_manager.stow_weapon(game_state.weapon_name)
       end
 
-      if DRCI.get_item_if_not_held?('bundling rope')
-        make_bundle
-      else
-        DRCI.dispose_trash(DRC.left_hand) if snap.first != DRC.left_hand && !@equipment_manager.is_listed_item?(DRC.left_hand)
-        DRCI.dispose_trash(DRC.right_hand) if snap.last != DRC.right_hand && !@equipment_manager.is_listed_item?(DRC.right_hand)
-      end
+      make_bundle if DRCI.get_item_if_not_held?('bundling rope')
+      # The skin when there was no rope, or a bundle that could be neither
+      # worn nor stowed, goes before the weapon comes back: a weapon summoned
+      # again has a new id, and would count as new in hand.
+      dispose_new_hand_items(held_before)
       game_state.need_bundle = false
       unless stored_moon && DRCMM.hold_moon_weapon?
         if summoned
@@ -2400,9 +2472,9 @@ class LootProcess
           @equipment_manager.wield_weapon?(game_state.weapon_name, game_state.weapon_skill)
         end
       end
+      return
     end
-    DRCI.dispose_trash(DRC.left_hand) if snap.first != DRC.left_hand && !@equipment_manager.is_listed_item?(DRC.left_hand)
-    DRCI.dispose_trash(DRC.right_hand) if snap.last != DRC.right_hand && !@equipment_manager.is_listed_item?(DRC.right_hand)
+    dispose_new_hand_items(held_before)
   end
 
   # Ties off the worn lumpy bundle and adjusts it to take more skins (the

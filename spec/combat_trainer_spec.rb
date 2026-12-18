@@ -81,6 +81,7 @@ $weapon_buffs ||= ['Ignite', "Rutilor's Edge", 'Resonance']
 # CTGameLine first, as in the script: LootProcess's class body reads CTGameLine::LINE_START.
 load_lic_module('combat-trainer.lic', 'CTGameLine')
 load_lic_module('combat-trainer.lic', 'CTItemNames')
+load_lic_module('combat-trainer.lic', 'CTHands')
 load_lic_class('combat-trainer.lic', 'LootProcess')
 load_lic_class('combat-trainer.lic', 'GameState')
 load_lic_class('combat-trainer.lic', 'SetupProcess')
@@ -9890,6 +9891,65 @@ end
 # MERGED FROM spec/combat_trainer_safety_spec.rb
 # ###################################################################
 
+# The hands by GameObj id. GameObj shows an empty hand as "Empty" with no id,
+# never nil; the ids are fixtures in the shape lich-5 gives them.
+RSpec.describe CTHands do
+  before(:each) do
+    $left_hand = nil
+    $right_hand = nil
+  end
+
+  describe '.ids' do
+    it 'gives nil for each empty hand' do
+      expect(CTHands.ids).to eq([nil, nil])
+    end
+
+    it 'gives the left hand id first, as a String' do
+      $left_hand = 'target shield'
+      $right_hand = 'steel broadsword'
+      $hand_ids = { 'target shield' => 41_000_010, 'steel broadsword' => '41000011' }
+
+      expect(CTHands.ids).to eq(%w[41000010 41000011])
+    end
+
+    it 'gives nil for a hand whose id is empty' do
+      $right_hand = 'steel broadsword'
+      $hand_ids = { 'steel broadsword' => '' }
+
+      expect(CTHands.ids).to eq([nil, nil])
+    end
+  end
+
+  describe '.new_since' do
+    it 'gives each item whose id neither hand held before, left hand first, with its id, name and noun' do
+      $left_hand = 'marble hide'
+      $right_hand = 'bundling rope'
+      $hand_ids = { 'marble hide' => '41000003', 'bundling rope' => '41000002' }
+
+      expect(CTHands.new_since([nil, nil])).to eq([CTHands::HeldItem.new(id: '41000003', name: 'marble hide', noun: 'hide'),
+                                                   CTHands::HeldItem.new(id: '41000002', name: 'bundling rope', noun: 'rope')])
+    end
+
+    it 'does not count an item that only moved to the other hand' do
+      $left_hand = 'steel broadsword'
+      $hand_ids = { 'steel broadsword' => '41000011' }
+
+      expect(CTHands.new_since([nil, '41000011'])).to eq([])
+    end
+
+    it 'counts an item of the same name as the one held before when its id is another' do
+      $left_hand = 'marble hide'
+      $hand_ids = { 'marble hide' => '41000003' }
+
+      expect(CTHands.new_since(['41000020', nil]).map(&:id)).to eq(['41000003'])
+    end
+
+    it 'gives nothing for empty hands' do
+      expect(CTHands.new_since(%w[41000010 41000011])).to eq([])
+    end
+  end
+end
+
 # ===================================================================
 # CTChildScript -- scripts combat-trainer runs and waits on
 # ===================================================================
@@ -19062,6 +19122,154 @@ RSpec.describe LootProcess do
     end
   end
 
+  # What stow_lootables does with an item its stows left in a hand. It reads
+  # the hands' GameObj ids before the stows and after them, and throws away
+  # only an item whose id neither hand held before, by that id
+  # ("#<id>"), after "Out of room, failed to store: <item>" (a fleet
+  # manager's health check counts that line, so its text is kept). The ids
+  # and names below are fixtures in the shape lich-5 gives them; a stow that
+  # gets no reply ('') is how an item is left in hand here.
+  describe '#stow_lootables throwing away what the stows left in hand, by id' do
+    include GameLineFeed
+
+    let(:sent) { [] }
+    let(:sapphire) { OpenStruct.new(id: '38900536', noun: 'sapphire', name: 'tiny pink sapphire') }
+
+    # Stows the sapphire on the ground. The stow gets no reply; the block
+    # runs on each command before its reply.
+    def loot_sapphire(instance, game_state, &on_send)
+      $room_loot = [sapphire]
+      DRRoom.room_objs = [sapphire.name]
+      allow(instance).to receive(:pause)
+      allow(game_state).to receive(:sheath_whirlwind_offhand)
+      allow(game_state).to receive(:wield_whirlwind_offhand)
+      allow(game_state).to receive(:unlootable)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        on_send&.call(command)
+        game_reply([''], patterns)
+      end
+      instance.send(:stow_lootables, game_state)
+    end
+
+    # The stow picks the sapphire up and leaves it in the right hand.
+    def sapphire_stuck_in_right_hand(command)
+      return unless command == 'stow #38900536'
+
+      $right_hand = 'tiny pink sapphire'
+      $hand_item_ids = { right: ['tiny pink sapphire', '38900536'] }
+    end
+
+    before(:each) do
+      %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      allow(DRCI).to receive(:get_item_unsafe).and_return(false)
+      allow(DRCI).to receive(:dispose_trash)
+      allow(DRC).to receive(:message)
+      $left_hand = nil
+      $right_hand = nil
+    end
+
+    after(:each) do
+      DRRoom.room_objs = []
+      $room_loot = []
+    end
+
+    it 'reports the item, marks its noun unlootable and throws it away by its id' do
+      game_state = build_game_state
+
+      loot_sapphire(build_loot_process(lootables: ['sapphire']), game_state) { |command| sapphire_stuck_in_right_hand(command) }
+
+      expect(DRC).to have_received(:message).with('Out of room, failed to store: tiny pink sapphire')
+      expect(game_state).to have_received(:unlootable).with('sapphire')
+      expect(DRCI).to have_received(:dispose_trash).with('#38900536').once
+    end
+
+    it 'glances to bring the hands up to date before it throws anything away' do
+      loot_sapphire(build_loot_process(lootables: ['sapphire']), build_game_state) { |command| sapphire_stuck_in_right_hand(command) }
+
+      expect(sent).to eq(['stow #38900536', 'glance'])
+    end
+
+    it 'neither glances nor throws anything away when the hands hold the same items as before' do
+      $left_hand = 'target shield'
+      $hand_ids = { 'target shield' => '41000010' }
+
+      loot_sapphire(build_loot_process(lootables: ['sapphire']), build_game_state)
+
+      expect(sent).to eq(['stow #38900536'])
+      expect(DRCI).not_to have_received(:dispose_trash)
+    end
+
+    # Under the name rule a broadsword that moved from the right hand to the
+    # left was a "new" left-hand item, and was thrown away.
+    it 'keeps a weapon that only moved from one hand to the other during the stows' do
+      $right_hand = 'steel broadsword'
+      $hand_ids = { 'steel broadsword' => '41000011' }
+
+      loot_sapphire(build_loot_process(lootables: ['sapphire']), build_game_state) do |command|
+        next unless command == 'stow #38900536'
+
+        $left_hand = 'steel broadsword'
+        $right_hand = nil
+      end
+
+      expect(DRCI).not_to have_received(:dispose_trash)
+      expect(DRC).not_to have_received(:message).with(/Out of room/)
+    end
+
+    # Under the name rule a sapphire in hand after the stows looked like the
+    # one held before them, so the one the stows left was kept in hand.
+    it 'throws away a sapphire the stows left in the hand that held another sapphire before' do
+      $right_hand = 'tiny pink sapphire'
+      $hand_item_ids = { right: ['tiny pink sapphire', '38800001'] }
+
+      loot_sapphire(build_loot_process(lootables: ['sapphire']), build_game_state) do |command|
+        $hand_item_ids = { right: ['tiny pink sapphire', '38900536'] } if command == 'stow #38900536'
+      end
+
+      expect(DRCI).to have_received(:dispose_trash).with('#38900536').once
+    end
+
+    it 'keeps an item the equipment manager lists, and says nothing about it' do
+      equipment = double('EquipmentManager', stow_weapon: nil, wield_weapon?: nil)
+      allow(equipment).to receive(:is_listed_item?) { |name| name == 'tiny pink sapphire' }
+      game_state = build_game_state
+
+      loot_sapphire(build_loot_process(lootables: ['sapphire'], equipment_manager: equipment), game_state) do |command|
+        sapphire_stuck_in_right_hand(command)
+      end
+
+      expect(DRCI).not_to have_received(:dispose_trash)
+      expect(DRC).not_to have_received(:message).with(/Out of room/)
+      expect(game_state).not_to have_received(:unlootable)
+    end
+
+    it 'glances and throws nothing away when a hand was emptied during the stows' do
+      $left_hand = 'tiny pink sapphire'
+      $hand_item_ids = { left: ['tiny pink sapphire', '38800001'] }
+
+      loot_sapphire(build_loot_process(lootables: ['sapphire']), build_game_state) do |command|
+        $left_hand = nil if command == 'stow #38900536'
+      end
+
+      expect(sent).to eq(['stow #38900536', 'glance'])
+      expect(DRCI).not_to have_received(:dispose_trash)
+    end
+
+    it 'throws away the left hand item before the right when the stows left one in each' do
+      loot_sapphire(build_loot_process(lootables: ['sapphire']), build_game_state) do |command|
+        next unless command == 'stow #38900536'
+
+        $left_hand = 'tiny pink sapphire'
+        $right_hand = 'bundling rope'
+        $hand_ids = { 'tiny pink sapphire' => '38900536', 'bundling rope' => '41000012' }
+      end
+
+      expect(DRCI).to have_received(:dispose_trash).with('#38900536').ordered
+      expect(DRCI).to have_received(:dispose_trash).with('#41000012').ordered
+    end
+  end
+
   # What stow_loot sends for an item it is given by id: every command names
   # the object by "#<id>", and the item's name still picks the loot_specials
   # entry and is what GameState is told cannot be looted.
@@ -25222,7 +25430,8 @@ RSpec.describe LootProcess do
       end
 
       it 'stops butchering, skips the dissect and drops nothing when the butcher gets no reply' do
-        allow(DRC).to receive(:right_hand).and_return('heart')
+        $right_hand = 'heart'
+        $hand_ids = { 'heart' => '52000001' }
         game_answers(butcher: [])
 
         build_necro_loot(butcher_count: nil).butcher_corpse(selected_corpse, 'butcher', necro_game_state)
@@ -25240,14 +25449,20 @@ RSpec.describe LootProcess do
         expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
       end
 
-      it 'drops what the butcher left in the right hand after each butcher' do
-        allow(DRC).to receive(:right_hand).and_return('heart')
+      # Each butcher cuts a new part, with an id of its own, into the right
+      # hand, and the drop empties the hand again.
+      it 'drops what each butcher left in the right hand by its id' do
+        allow(GameObj).to receive(:right_hand) do
+          butchers = sent_commands.count('perform butcher on #111')
+          drops = sent_commands.count { |command| command.start_with?('drop ') }
+          butchers > drops ? hand_object("5200000#{butchers}", 'heart') : hand_object
+        end
         game_answers(butcher: [butcher_line, butcher_line])
 
         build_necro_loot(butcher_count: 2).butcher_corpse(selected_corpse, 'butcher', necro_game_state)
 
-        expect(sent_commands).to eq(['perform preserve on #111', 'perform butcher on #111', 'drop my heart',
-                                     'perform butcher on #111', 'drop my heart', 'perform dissect on #111'])
+        expect(sent_commands).to eq(['perform preserve on #111', 'perform butcher on #111', 'drop #52000001',
+                                     'perform butcher on #111', 'drop #52000002', 'perform dissect on #111'])
       end
 
       it 'drops nothing when the right hand is empty after the butcher' do
@@ -27828,6 +28043,10 @@ RSpec.describe LootProcess do
       DRRoom.dead_npcs = ['rat']
       $left_hand = nil
       $right_hand = 'steel iltesh'
+      # Every item has a GameObj id, as in the game: the skin and the bundle
+      # are new items, the weapon and the rope are carried ones.
+      $hand_ids = { 'steel iltesh' => '41000001', 'bundling rope' => '41000002', 'marble hide' => '41000003',
+                    'lumpy bundle' => '41000004', 'tight bundle' => '41000004' }
       allow(self).to receive(:pause)
       allow(self).to receive(:waitrt?)
     end
@@ -27927,7 +28146,7 @@ RSpec.describe LootProcess do
           allow(DRCI).to receive(:get_item_if_not_held?).with('bundling rope').and_return(false)
           allow(DRCI).to receive(:dispose_trash) do |item|
             events << [:dispose, item]
-            $left_hand = nil if item && $left_hand == item
+            $left_hand = nil if item && "##{$hand_ids[$left_hand]}" == item
           end
         end
 
@@ -27951,10 +28170,159 @@ RSpec.describe LootProcess do
 
           loot.send(:check_skinning, 'rat', bundle_game_state, corpse)
 
-          expect(events.count([:dispose, 'marble hide'])).to eq(1)
-          expect(events.index([:dispose, 'marble hide'])).to be < events.index(:wield)
+          expect(events.count([:dispose, '#41000003'])).to eq(1)
+          expect(events.index([:dispose, '#41000003'])).to be < events.index(:wield)
         end
       end
+    end
+  end
+
+  # What check_skinning does with what the skin left in hand. It reads the
+  # hands' GameObj ids before the skin and after it, throws away only an item
+  # whose id neither hand held before, by that id ("#<id>"), and does so once.
+  # With a bundle wanted, that happens before the weapon comes back, and not
+  # again after it. The ids and names are fixtures in the shape lich-5 gives
+  # them; 'Roundtime' is the part of the skin reply the script matches.
+  describe '#check_skinning throwing away what the skin left in hand, by id' do
+    let(:events) { [] }
+
+    def skin_game_state(need_bundle: false, summoned: nil)
+      wanted = need_bundle
+      game_state = instance_double(GameState, skinnable?: true, weapon_skill: 'Small Edged', weapon_name: 'steel iltesh')
+      allow(game_state).to receive(:need_bundle) { wanted }
+      allow(game_state).to receive(:need_bundle=) { |value| wanted = value }
+      allow(game_state).to receive(:summoned_info).and_return(summoned)
+      allow(game_state).to receive(:prepare_summoned_weapon) do
+        events << :summon
+        $right_hand = 'steel iltesh'
+        $hand_ids['steel iltesh'] = '41000099'
+      end
+      game_state
+    end
+
+    def skin_loot
+      lp = LootProcess.allocate
+      equipment = double('EquipmentManager', is_listed_item?: false)
+      allow(equipment).to receive(:stow_weapon) { $right_hand = nil }
+      allow(equipment).to receive(:wield_weapon?) do
+        events << :wield
+        $right_hand = 'steel iltesh'
+      end
+      { skin: true, tie_bundle: false, skinned_corpse_ids: [], loot_bodies: false, equipment_manager: equipment }
+        .each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
+      lp
+    end
+
+    # The skin puts a new marble hide (#41000003) in the left hand; there is
+    # no bundle to tap. The block runs on each command before its reply.
+    def skin_replies(&on_send)
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        events << command
+        on_send&.call(command)
+        case command
+        when /\Askin #/
+          $left_hand = 'marble hide'
+          $hand_item_ids = { left: ['marble hide', '41000003'] }
+          'Roundtime'
+        when 'tap my bundle' then 'I could not find what you were referring to'
+        when 'bundle'
+          $left_hand = 'lumpy bundle'
+          $right_hand = nil
+          $hand_item_ids = { left: ['lumpy bundle', '41000004'] }
+          'You bundle'
+        else ''
+        end
+      end
+    end
+
+    before(:each) do
+      Lich::DragonRealms::Creature._set_room([corpse])
+      DRRoom.dead_npcs = ['rat']
+      $left_hand = nil
+      $right_hand = 'steel iltesh'
+      $hand_ids = { 'steel iltesh' => '41000001', 'bundling rope' => '41000002' }
+      allow(self).to receive(:pause)
+      allow(self).to receive(:waitrt?)
+      allow(DRC).to receive(:message)
+      allow(DRCI).to receive(:dispose_trash) { |item| events << [:dispose, item] }
+    end
+
+    it 'throws the skin away by its id and keeps the weapon it held before' do
+      skin_replies
+
+      skin_loot.send(:check_skinning, 'rat', skin_game_state, corpse)
+
+      expect(events.select { |event| event.is_a?(Array) }).to eq([[:dispose, '#41000003']])
+    end
+
+    # The hand cleanup ran twice when a bundle was wanted: once where the rope
+    # was missing, and again at the end, so a skin the first try could not
+    # throw away was tried again after the weapon was back in hand.
+    it 'tries to throw the skin away once when a bundle is wanted and no rope is at hand, even if it stays in hand' do
+      skin_replies
+      allow(DRCI).to receive(:get_item_if_not_held?).with('bundling rope').and_return(false)
+
+      skin_loot.send(:check_skinning, 'rat', skin_game_state(need_bundle: true), corpse)
+
+      expect(events.count([:dispose, '#41000003'])).to eq(1)
+      expect(events.index([:dispose, '#41000003'])).to be < events.index(:wield)
+    end
+
+    it 'throws away a bundle that could be neither worn nor stowed by its id, once, before wielding the weapon again' do
+      skin_replies
+      allow(DRCI).to receive(:get_item_if_not_held?).with('bundling rope') do
+        $right_hand = 'bundling rope'
+        true
+      end
+      allow(DRCI).to receive(:wear_item?).with('bundle').and_return(false)
+      allow(DRCI).to receive(:put_away_item?).with('bundle').and_return(false)
+
+      skin_loot.send(:check_skinning, 'rat', skin_game_state(need_bundle: true), corpse)
+
+      expect(events.select { |event| event.is_a?(Array) }).to eq([[:dispose, '#41000004']])
+      expect(events.index([:dispose, '#41000004'])).to be < events.index(:wield)
+    end
+
+    # A summoned weapon is broken for the bundle and summoned again with a new
+    # id; the cleanup at the end of check_skinning would have taken it for
+    # something the skin left in hand.
+    it 'does not throw away the weapon summoned again after the bundle' do
+      skin_replies
+      allow(DRCI).to receive(:get_item_if_not_held?).with('bundling rope').and_return(false)
+      allow(DRCS).to receive(:break_summoned_weapon) { $right_hand = nil }
+
+      skin_loot.send(:check_skinning, 'rat', skin_game_state(need_bundle: true, summoned: { 'name' => 'iltesh' }), corpse)
+
+      expect(events).to include(:summon)
+      expect(events.select { |event| event.is_a?(Array) }).to eq([[:dispose, '#41000003']])
+    end
+
+    # Under the name rule a hide in the hand that held another marble hide
+    # looked unchanged: no bundle was made and the new hide stayed in hand.
+    it 'counts a hide the skin put in the hand that held another marble hide as new' do
+      $left_hand = 'marble hide'
+      $hand_item_ids = { left: ['marble hide', '41000020'] }
+      skin_replies
+      allow(DRCI).to receive(:get_item_if_not_held?).with('bundling rope').and_return(false)
+      game_state = skin_game_state(need_bundle: true)
+
+      skin_loot.send(:check_skinning, 'rat', game_state, corpse)
+
+      expect(game_state.need_bundle).to be false
+      expect(events).to include([:dispose, '#41000003'])
+    end
+
+    it 'leaves the weapon alone and throws nothing away when the skin put nothing in hand' do
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        events << command
+        command.start_with?('skin #') ? 'Roundtime' : 'I could not find what you were referring to'
+      end
+      loot = skin_loot
+
+      loot.send(:check_skinning, 'rat', skin_game_state(need_bundle: true), corpse)
+
+      expect(loot.instance_variable_get(:@equipment_manager)).not_to have_received(:stow_weapon)
+      expect(DRCI).not_to have_received(:dispose_trash)
     end
   end
 

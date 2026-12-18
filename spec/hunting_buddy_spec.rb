@@ -18,6 +18,7 @@ load_lic_class('hunting-buddy.lic', 'HuntingBuddy')
 # body reads CTGameLine::LINE_START, so CTGameLine loads first, as in the script.
 load_lic_module('combat-trainer.lic', 'CTGameLine')
 load_lic_module('combat-trainer.lic', 'CTItemNames')
+load_lic_module('combat-trainer.lic', 'CTHands')
 load_lic_class('combat-trainer.lic', 'LootProcess')
 
 RSpec.describe HuntingBuddy do
