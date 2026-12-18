@@ -3587,6 +3587,57 @@ class Remedy
   # The product stays in hand.
   #
   # @api private
+  # Catches the finished remedy's id from the game's line for the last
+  # step. The remedy gets a new id when it is done, named only in that
+  # line's link ("Applying the final touches, you complete working on <a
+  # exist="79995829" noun="poultices">some vigor poultices</a>.", 2026-12-18
+  # player log; the unfinished one was #79962879). bput and Flags read the
+  # line with its links removed (lich-5 DRParser.match_line), so a
+  # DownstreamHook reads the raw line instead. It passes every line through
+  # unchanged and sends nothing.
+  #
+  # Defined without a superclass, so a second run in the same session
+  # reopens it cleanly (see {Tools}).
+  #
+  # @api private
+  class FinishedId
+    # The DownstreamHook's name.
+    HOOK = 'remedy-finished-id'
+
+    # The raw final-touches line, the finished remedy's id captured.
+    LINE = /Applying the final touches, you complete working on <a exist="(\d+)"/
+
+    # @return [String, nil] the finished remedy's id, once the line came
+    attr_reader :id
+
+    # Forgets any id caught before and starts reading the game's lines.
+    #
+    # @return [void]
+    def watch
+      @id = nil
+      DownstreamHook.add(HOOK, proc { |line| catch_id(line) })
+    end
+
+    # Stops reading the game's lines.
+    #
+    # @return [void]
+    def stop
+      DownstreamHook.remove(HOOK)
+    end
+
+    private
+
+    # Keeps the id from the final-touches line; passes every line through.
+    #
+    # @param line [String] a raw server string
+    # @return [String] the line, unchanged
+    def catch_id(line)
+      match = LINE.match(line.to_s)
+      @id = match[1] if match
+      line
+    end
+  end
+
   class Finisher
     # The tool that marks the product.
     STAMP = 'stamp'
@@ -3599,10 +3650,15 @@ class Remedy
     # @param repair [StampRepair, nil] repairs a stamp too badly damaged to
     #   mark, when remedy_repair_stamp is set; nil (the default) leaves the
     #   product unmarked and says why
-    def initialize(inventory:, tools:, noun:, mark:, repair: nil, ids: CraftIds.none)
+    # @param ids [CraftIds] the vessel, named by id when known
+    # @param finished_id [FinishedId, nil] the finished remedy's id, caught
+    #   from the final-touches line; the product is taken out by it, else by
+    #   its noun
+    def initialize(inventory:, tools:, noun:, mark:, repair: nil, ids: CraftIds.none, finished_id: nil)
       @inventory = inventory
       @tools = tools
       @ids = ids
+      @finished_id = finished_id
       @noun = noun
       @mark = mark
       @repair = repair
@@ -3647,7 +3703,7 @@ class Remedy
     def finish
       waitrt?
       @inventory.stow_beside(@tools.container)
-      reply = fput("get my #{@noun} from #{@ids.vessel_ref(@tools.container)}")
+      reply = fput("get #{CraftIds.ref(@finished_id&.id, @noun)} from #{@ids.vessel_ref(@tools.container)}")
       Remedy.stop("the #{@noun} is not in hand after taking it out of the #{@tools.container}.") unless taken?(reply)
       @inventory.stow_vessel(@tools.container)
       stamp if @mark
@@ -4141,6 +4197,7 @@ class Remedy
     @stamp_repair = nil
     @recipe = nil
     @finished = false
+    @finished_id = FinishedId.new
   end
 
   # Crafts the remedy, from preparing the supplies through to the product in
@@ -4226,6 +4283,7 @@ class Remedy
     end
     @magic.release_on_exit
   ensure
+    @finished_id&.stop
     Remedy.delete_flags
   end
 
@@ -4333,6 +4391,7 @@ class Remedy
   #   when a commons helper stops the script
   def craft(command, studied: false, product_id: nil)
     ids = craft_ids(product_id)
+    @finished_id.watch
     handlers = Handlers.new(order: @order, tools: @tools, inventory: @inventory, water: @water, alcohol: @alcohol, brine: @brine, ids: ids)
     @craft_loop = CraftLoop.new(tools: @tools, noun: @order.noun, handlers: handlers, magic: @magic, ids: ids)
     case @craft_loop.run(command, studied: studied)
@@ -4352,7 +4411,8 @@ class Remedy
     end
 
     @stamp_repair = StampRepair.new(settings: @settings, inventory: @inventory, blacksmithing: @blacksmithing) if @settings.remedy_repair_stamp
-    Finisher.new(inventory: @inventory, tools: @tools, noun: @order.noun, mark: @settings.mark_crafted_goods, repair: @stamp_repair, ids: ids).finish
+    Finisher.new(inventory: @inventory, tools: @tools, noun: @order.noun, mark: @settings.mark_crafted_goods, repair: @stamp_repair, ids: ids, finished_id: @finished_id).finish
+    @finished_id.stop
     @finished = true
     @magic.release
     exit

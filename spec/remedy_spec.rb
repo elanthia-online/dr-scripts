@@ -3979,9 +3979,12 @@ RSpec.describe Remedy do
       # Every item has an id (made up, code-derived), so every command
       # names its items by id: the mortar, the pestle, the sieve, the
       # pewter ingot, the stamp and the unguent, unfinished (the nemoih's
-      # id, which it keeps) and done (its own new id, read from the hand).
-      # Only the product taken out is named by its noun: its new id shows
-      # only once it is in hand. The log run named them all (26:10747-11396).
+      # id, which it keeps) and done (its own new id, #995). The done one is
+      # taken out by the id the final-touches line links (FinishedId): the
+      # Genie log's line has no link, so it is given the link a Saga-era
+      # log gives (2026-12-18 player log: "Applying the final touches, you
+      # complete working on <a exist="79995829" noun="poultices">some vigor
+      # poultices</a>."). The log run named them all (26:10747-11396).
       context 'C02 with ids on every item (26:10747-11396)' do
         subject(:outcome) { run_remedy(typed('remedies 3 "some head unguent" nemoih na "pewter ingot" mortar unguent')) }
 
@@ -4000,7 +4003,7 @@ RSpec.describe Remedy do
             'push #41782305 with #970'  => 'push my unguent with my turtle-shaped sieve',
             'smell #41782305'           => 'smell my unguent',
             'put #980 in #950'          => 'put my pewter ingot in my large mortar',
-            'get my unguent from #950'  => 'get my unguent from my large mortar',
+            'get #995 from #950'        => 'get my unguent from my large mortar',
             'mark #995 with #990'       => 'mark my unguent with my applewood stamp',
             'count #995'                => 'count my unguent'
           }
@@ -4010,20 +4013,31 @@ RSpec.describe Remedy do
           ['count my nemoih', 'put #41782305 in #950', crush, 'put water in #950', crush, crush, 'push #41782305 with #970',
            crush, crush, 'smell #41782305', crush, 'put #980 in #950', 'push #41782305 with #970', crush, crush, crush, crush, crush, crush]
         end
-        let(:finishing_commands) { ['get my unguent from #950', 'mark #995 with #990', 'count #995'] }
+        let(:finishing_commands) { ['get #995 from #950', 'mark #995 with #990', 'count #995'] }
+        let(:linked_final_touches) do
+          code('Applying the final touches, you complete working on <a exist="995" noun="unguent">some nemoih unguent</a>.',
+               from: '26:11333 with the link a Saga-era log gives (2026-12-18 player log)')
+        end
         let(:expected_moves) { head_unguent_moves }
 
         before do
-          script_head_unguent
+          game.run_downstream_hooks
+          last_crush = transcript('2026-10-26_10483').step(11327).lines
+          script_head_unguent(replace: { 11327 => [*last_crush.first(2), linked_final_touches] })
           game.script('put #41782305 in #950', log('26:10749'), after: ->(_game) { commons.release('nemoih') })
           by_id.each { |sent, logged| Array(logged).each { |wording| game.alias_command(sent, as: wording) } }
         end
 
         it_behaves_like 'a success run replayed from the log'
 
-        it 'names no item by name but the nemoih counted and the unguent taken out' do
+        it 'names no item by name but the nemoih counted on the gather by name' do
           outcome
-          expect(game.sent.grep(/\bmy /)).to eq(['count my nemoih', 'get my unguent from #950'])
+          expect(game.sent.grep(/\bmy /)).to eq(['count my nemoih'])
+        end
+
+        it 'stops reading the game lines once the unguent is taken out' do
+          outcome
+          expect(DownstreamHook.list).not_to include(Remedy::FinishedId::HOOK)
         end
       end
     end
@@ -6262,6 +6276,37 @@ RSpec.describe 'Remedy order, tools and inventory' do
           expect(resolved(tools, order_for(word)).container).to eq(tools.find { |tool| old_rule =~ tool })
         end
       end
+    end
+  end
+
+  describe Remedy::FinishedId do
+    subject(:finished) { described_class.new }
+
+    after { finished.stop }
+
+    let(:linked) { 'Applying the final touches, you complete working on <a exist="79995829" noun="poultices">some vigor poultices</a>.' }
+
+    it 'catches the id the final-touches line links, and passes the line through unchanged (2026-12-18 player log)' do
+      finished.watch
+      expect(DownstreamHook.run(linked)).to eq(linked)
+      expect(finished.id).to eq('79995829')
+    end
+
+    it 'catches nothing from a line without the link, or another line' do
+      finished.watch
+      DownstreamHook.run('Applying the final touches, you complete working on some vigor poultices.')
+      DownstreamHook.run('You need another splash of water to continue crafting <a exist="79962879" noun="poultices">some unfinished vigor poultices</a>.')
+      expect(finished.id).to be_nil
+    end
+
+    it 'forgets an id caught before when it watches again, and stops reading lines when stopped' do
+      finished.watch
+      DownstreamHook.run(linked)
+      finished.watch
+      expect(finished.id).to be_nil
+      finished.stop
+      DownstreamHook.run(linked)
+      expect(finished.id).to be_nil
     end
   end
 

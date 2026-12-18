@@ -315,6 +315,16 @@ class ReplayGame
     self
   end
 
+  # Passes every line that arrives, raw, through the DownstreamHooks a
+  # script added, as Lich does before Flags see it. Off by default, so a
+  # hook another spec left behind can't touch an unrelated replay.
+  #
+  # @return [ReplayGame] self
+  def run_downstream_hooks
+    @downstream_hooks = true
+    self
+  end
+
   # Lets a command the script words differently use the replies scripted for
   # the logged wording (e.g. remedy's `put alcohol in my heavy cauldron` for
   # the log's `pour part alcohol in my heavy cauldron`).
@@ -647,6 +657,7 @@ class ReplayGame
   # @return [void]
   def arrive(line)
     @trace << Event.new(:line, line.text, line.label)
+    DownstreamHook.run(line.text) if @downstream_hooks
     deliver_to_flags(line)
     @queue << line
   end
