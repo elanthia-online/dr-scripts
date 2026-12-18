@@ -17097,6 +17097,471 @@ RSpec.describe LootProcess do
       expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
     end
   end
+
+  # Which ritual a necromancer performs on a corpse, how the butcher loop ends,
+  # and what check_rituals? tells dispose_body afterwards. Replies use the
+  # ritual lines as data/base-spells.yaml ships them, picked against the
+  # patterns each command is sent with, as DRC.bput picks them. The butcher,
+  # exhausted and ruined lines are the script's own matcher text, not captured
+  # game lines.
+  describe 'necromancer ritual edges' do
+    include GameLineFeed
+
+    def self.shipped_rituals
+      @shipped_rituals ||= YAML.load_file(File.expand_path('../data/base-spells.yaml', __dir__))['rituals'].freeze
+    end
+
+    let(:rituals) { self.class.shipped_rituals }
+
+    # Answers each command with its line from +replies+ when listed (nil: no
+    # line, as a bput timeout); "perform butcher" with the next of +butcher+
+    # (none left: no line); any other "perform <ritual>" with that ritual's
+    # shipped line. Stops a loop that never ends.
+    def game_answers(replies: {}, butcher: [])
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent_commands << command
+        raise "still sending after #{sent_commands.size} commands: #{sent_commands.inspect}" if sent_commands.size > 15
+
+        reply = if replies.key?(command) then replies[command]
+                elsif command.start_with?('perform butcher') then butcher.shift
+                elsif (ritual = command[/\Aperform (\w+)/, 1]) then rituals[ritual]
+                end
+        game_reply(Array(reply), patterns)
+      end
+    end
+
+    # A necro_game_state whose construct? answers from what construct has
+    # been told, as GameState's own list does.
+    def construct_learning_game_state
+      constructs = []
+      state = necro_game_state
+      allow(state).to receive(:construct) { |noun| constructs << noun }
+      allow(state).to receive(:construct?) { |noun| constructs.include?(noun) }
+      state
+    end
+
+    describe 'which ritual check_rituals? performs' do
+      it 'performs no ritual while a necromancer spell is being cast' do
+        game_answers
+        game_state = necro_game_state
+        allow(game_state).to receive(:necro_casting?).and_return(true)
+
+        result = build_necro_loot(ritual_type: 'butcher').check_rituals?(game_state)
+
+        expect(perform_commands).to be_empty
+        expect(result).to be true
+      end
+
+      it 'still performs the ritual with every skill locked when necro_force_rituals is set' do
+        %w[Thanatology Skinning First\ Aid].each { |skill| DRSkill._set_xp(skill, 34) }
+        game_answers
+
+        build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false, force_rituals: true)
+          .check_rituals?(necro_game_state)
+
+        expect(perform_commands).to eq(['perform dissect on #111'])
+      end
+
+      it 'butchers while Thanatology is at 31' do
+        DRSkill._set_xp('Thanatology', 31)
+        game_answers(butcher: ['Making several deep cuts with your knife'])
+
+        build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: false, butcher_count: 1)
+          .check_rituals?(necro_game_state)
+
+        expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
+      end
+
+      it 'performs no butcher once Thanatology reaches 32' do
+        DRSkill._set_xp('Thanatology', 32)
+        game_answers
+
+        build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: false, butcher_count: 1)
+          .check_rituals?(necro_game_state)
+
+        expect(perform_commands).to be_empty
+      end
+
+      it 'still dissects with First Aid locked while Thanatology is below 32' do
+        DRSkill._set_xp('First Aid', 34)
+        DRSkill._set_xp('Thanatology', 31)
+        game_answers
+
+        build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false).check_rituals?(necro_game_state)
+
+        expect(perform_commands).to eq(['perform dissect on #111'])
+      end
+
+      it 'performs no dissect with First Aid locked and Thanatology at 32' do
+        DRSkill._set_xp('First Aid', 34)
+        DRSkill._set_xp('Thanatology', 32)
+        game_answers
+
+        build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false).check_rituals?(necro_game_state)
+
+        expect(perform_commands).to be_empty
+      end
+
+      context 'with ritual_type cycle' do
+        it 'harvests when Skinning is behind First Aid' do
+          DRSkill._set_xp('Skinning', 10)
+          DRSkill._set_xp('First Aid', 20)
+          game_answers
+
+          build_necro_loot(ritual_type: 'cycle', cycle_rituals: true, dissect_and_butcher: false)
+            .check_rituals?(necro_game_state)
+
+          expect(perform_commands).to eq(['perform preserve on #111', 'perform harvest on #111'])
+        end
+
+        it 'dissects when First Aid is behind Skinning' do
+          DRSkill._set_xp('Skinning', 20)
+          DRSkill._set_xp('First Aid', 10)
+          game_answers
+
+          build_necro_loot(ritual_type: 'cycle', cycle_rituals: true, dissect_and_butcher: false)
+            .check_rituals?(necro_game_state)
+
+          expect(perform_commands).to eq(['perform dissect on #111'])
+        end
+
+        it 'still butchers with every skill locked when dissect_and_butcher is set' do
+          %w[Thanatology Skinning First\ Aid].each { |skill| DRSkill._set_xp(skill, 34) }
+          game_answers(butcher: ['Making several deep cuts with your knife'])
+
+          build_necro_loot(ritual_type: 'cycle', cycle_rituals: true, dissect_and_butcher: true, butcher_count: 1)
+            .check_rituals?(necro_game_state)
+
+          expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111', 'perform dissect on #111'])
+        end
+
+        it 'still dissects with every skill locked when dissect_and_butcher is off' do
+          %w[Thanatology Skinning First\ Aid].each { |skill| DRSkill._set_xp(skill, 34) }
+          game_answers
+
+          build_necro_loot(ritual_type: 'cycle', cycle_rituals: true, dissect_and_butcher: false)
+            .check_rituals?(necro_game_state)
+
+          expect(perform_commands).to eq(['perform dissect on #111'])
+        end
+
+        it 'dissects when Skinning and First Aid are level' do
+          DRSkill._set_xp('Skinning', 20)
+          DRSkill._set_xp('First Aid', 20)
+          game_answers
+
+          build_necro_loot(ritual_type: 'cycle', cycle_rituals: true, dissect_and_butcher: false)
+            .check_rituals?(necro_game_state)
+
+          expect(perform_commands).to eq(['perform dissect on #111'])
+        end
+      end
+
+      it 'asks for no health check on a corpse the game state knows is a construct' do
+        allow(DRCH).to receive(:check_health).and_return('wounds' => {})
+        game_answers
+        game_state = necro_game_state(construct: true)
+        allow(game_state).to receive(:wounds=)
+        allow(game_state).to receive(:wounds).and_return({})
+
+        build_necro_loot(necro_heal: true, wound_level_threshold: 1).check_rituals?(game_state)
+
+        expect(DRCH).not_to have_received(:check_health)
+      end
+
+      it 'tries no further ritual on a corpse once its preserve said it is a construct' do
+        game_answers(replies: { 'perform preserve on #111' => 'Rituals do not work upon constructs.' })
+        game_state = construct_learning_game_state
+
+        build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false, make_zombie: true)
+          .check_rituals?(game_state)
+
+        expect(game_state).to have_received(:construct).with('rat')
+        expect(perform_commands).not_to include('perform dissect on #111')
+      end
+
+      context 'with a zombie or bone bug to raise' do
+        # Every ritual skill locked, so only the healing and pet rituals run.
+        before(:each) { %w[Thanatology Skinning First\ Aid].each { |skill| DRSkill._set_xp(skill, 34) } }
+
+        def wounded_game_state
+          game_state = necro_game_state
+          wounds = nil
+          allow(game_state).to receive(:wounds=) { |value| wounds = value }
+          allow(game_state).to receive(:wounds) { wounds }
+          allow(DRCH).to receive(:check_health).and_return('wounds' => { 3 => ['left arm'] })
+          game_state
+        end
+
+        it 'heals first and then raises the zombie when necro_corpse_priority is unset' do
+          game_answers
+
+          build_necro_loot(ritual_type: 'dissect', necro_corpse_priority: nil, necro_heal: true,
+                           wound_level_threshold: 1, make_zombie: true)
+            .check_rituals?(wounded_game_state)
+
+          expect(perform_commands).to eq(['perform preserve on #111', 'perform consume on #111',
+                                          'perform preserve on #111', 'perform arise on #111'])
+        end
+
+        it 'raises the zombie first and then heals when necro_corpse_priority is pet' do
+          game_answers
+
+          build_necro_loot(ritual_type: 'dissect', necro_corpse_priority: 'pet', necro_heal: true,
+                           wound_level_threshold: 1, make_zombie: true)
+            .check_rituals?(wounded_game_state)
+
+          expect(perform_commands).to eq(['perform preserve on #111', 'perform arise on #111',
+                                          'perform preserve on #111', 'perform consume on #111'])
+        end
+
+        it 'performs no consume while Devour is active' do
+          DRSpells._set_active_spells('Devour' => 300)
+          game_answers
+
+          build_necro_loot(ritual_type: 'dissect', necro_heal: true, wound_level_threshold: 1)
+            .check_rituals?(wounded_game_state)
+
+          expect(perform_commands).to be_empty
+        end
+
+        it 'raises no zombie while Call from Beyond is already active' do
+          game_answers
+          game_state = necro_game_state
+          allow(game_state).to receive(:cfb_active?).and_return(true)
+
+          build_necro_loot(ritual_type: 'dissect', make_zombie: true).check_rituals?(game_state)
+
+          expect(perform_commands).to be_empty
+        end
+
+        it 'asks for the zombie spells once the arise lands' do
+          game_answers
+          game_state = necro_game_state
+
+          build_necro_loot(ritual_type: 'dissect', make_zombie: true).check_rituals?(game_state)
+
+          expect(game_state).to have_received(:prepare_nr=).with(true)
+          expect(game_state).to have_received(:prepare_cfb=).with(true)
+          expect(game_state).not_to have_received(:prepare_cfw=)
+        end
+
+        it 'asks for the bone bug spell once the arise lands' do
+          game_answers
+          game_state = necro_game_state
+
+          build_necro_loot(ritual_type: 'dissect', make_bonebug: true).check_rituals?(game_state)
+
+          expect(game_state).to have_received(:prepare_cfw=).with(true)
+          expect(game_state).not_to have_received(:prepare_nr=)
+        end
+      end
+    end
+
+    # dispose_body skins and dissects the corpse only when check_rituals?
+    # returns true: a corpse a ritual dissected, harvested or consumed is
+    # spent.
+    describe 'what check_rituals? returns after the ritual' do
+      it 'returns false after a dissect ritual' do
+        game_answers
+
+        result = build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false).check_rituals?(necro_game_state)
+
+        expect(perform_commands).to eq(['perform dissect on #111'])
+        expect(result).to be false
+      end
+
+      it 'returns false after a butcher that ends in the dissect' do
+        game_answers(butcher: ['Making several deep cuts with your knife'])
+
+        result = build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: true, butcher_count: 1)
+                 .check_rituals?(necro_game_state)
+
+        expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111', 'perform dissect on #111'])
+        expect(result).to be false
+      end
+
+      it 'returns true after a butcher with no dissect' do
+        game_answers(butcher: ['Making several deep cuts with your knife'])
+
+        result = build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: false, butcher_count: 1)
+                 .check_rituals?(necro_game_state)
+
+        expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
+        expect(result).to be true
+      end
+
+      it 'returns false after a harvest, and drops the material when it is not stored' do
+        game_answers
+
+        result = build_necro_loot(ritual_type: 'dissect', current_harvest_count: 0, necro_count: 1, necro_store: false)
+                 .check_rituals?(necro_game_state)
+
+        expect(sent_commands).to eq(['perform preserve on #111', 'perform harvest on #111', 'drop material'])
+        expect(result).to be false
+      end
+
+      it 'performs nothing more on a later check once a butcher landed, even when the preserve got no reply' do
+        game_answers(replies: { 'perform preserve on #111' => nil }, butcher: ['Making several deep cuts with your knife'])
+        loot = build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: false, butcher_count: 1)
+
+        loot.check_rituals?(necro_game_state)
+        loot.check_rituals?(necro_game_state)
+
+        expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
+      end
+    end
+
+    describe '#butcher_corpse loop exits' do
+      let(:butcher_line) { 'Making several deep cuts with your knife' }
+
+      it 'butchers until the corpse is too battered, then dissects it' do
+        game_answers(butcher: [butcher_line, butcher_line, 'much too battered and beat up to extract any body parts from'])
+
+        build_necro_loot(butcher_count: nil).butcher_corpse(selected_corpse, 'butcher', necro_game_state)
+
+        expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111', 'perform butcher on #111',
+                                        'perform butcher on #111', 'perform dissect on #111'])
+      end
+
+      it "stops butchering on 'renders it useless for butchering' and still dissects" do
+        game_answers(butcher: ['renders it useless for butchering'])
+
+        build_necro_loot(butcher_count: nil).butcher_corpse(selected_corpse, 'butcher', necro_game_state)
+
+        expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111', 'perform dissect on #111'])
+      end
+
+      ['You realize the unfortunate butchery ruins the body for any further attempts at rituals',
+       'A failed or completed ritual has rendered this corpse unusable for your purpose',
+       'prevents a meaningful dissection'].each do |line|
+        it "stops butchering and skips the dissect on '#{line}'" do
+          game_answers(butcher: [line])
+
+          build_necro_loot(butcher_count: nil).butcher_corpse(selected_corpse, 'butcher', necro_game_state)
+
+          expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
+        end
+      end
+
+      it 'stops butchering and skips the dissect on a ritual failure' do
+        game_answers(butcher: ['You do not have the knowledge required to perform this ritual'])
+
+        build_necro_loot(butcher_count: nil).butcher_corpse(selected_corpse, 'butcher', necro_game_state)
+
+        expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
+      end
+
+      it 'stops butchering, skips the dissect and drops nothing when the butcher gets no reply' do
+        allow(DRC).to receive(:right_hand).and_return('heart')
+        game_answers(butcher: [])
+
+        build_necro_loot(butcher_count: nil).butcher_corpse(selected_corpse, 'butcher', necro_game_state)
+
+        expect(sent_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
+      end
+
+      it 'records the noun and skips the dissect when the game says the corpse is a construct' do
+        game_answers(butcher: ['Rituals do not work upon constructs.'])
+        game_state = necro_game_state
+
+        build_necro_loot(butcher_count: nil).butcher_corpse(selected_corpse, 'butcher', game_state)
+
+        expect(game_state).to have_received(:construct).with('rat')
+        expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
+      end
+
+      it 'drops what the butcher left in the right hand after each butcher' do
+        allow(DRC).to receive(:right_hand).and_return('heart')
+        game_answers(butcher: [butcher_line, butcher_line])
+
+        build_necro_loot(butcher_count: 2).butcher_corpse(selected_corpse, 'butcher', necro_game_state)
+
+        expect(sent_commands).to eq(['perform preserve on #111', 'perform butcher on #111', 'drop my heart',
+                                     'perform butcher on #111', 'drop my heart', 'perform dissect on #111'])
+      end
+
+      it 'drops nothing when the right hand is empty after the butcher' do
+        game_answers(butcher: [butcher_line])
+
+        build_necro_loot(butcher_count: 1).butcher_corpse(selected_corpse, 'butcher', necro_game_state)
+
+        expect(sent_commands.grep(/\Adrop/)).to be_empty
+      end
+
+      it 'butchers butcher_count times when ritual_type is dissect and dissect_and_butcher is set' do
+        game_answers(butcher: [butcher_line, butcher_line, butcher_line])
+
+        build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: true, butcher_count: 2)
+          .check_rituals?(necro_game_state)
+
+        expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111',
+                                        'perform butcher on #111', 'perform dissect on #111'])
+      end
+
+      it 'butchers once with butcher_count 1' do
+        game_answers(butcher: [butcher_line, butcher_line])
+
+        build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: true, butcher_count: 1)
+          .butcher_corpse(selected_corpse, 'butcher', necro_game_state)
+
+        expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111', 'perform dissect on #111'])
+      end
+
+      context 'with the weapon in hand' do
+        def recording_equipment
+          equipment = double('EquipmentManager')
+          allow(equipment).to receive(:stow_weapon) { |name| sent_commands << "(stow #{name})" }
+          allow(equipment).to receive(:wield_weapon?) { |name, skill| sent_commands << "(wield #{name} for #{skill})" }
+          equipment
+        end
+
+        it 'puts the weapon away before the preserve and wields it again after the dissect' do
+          game_answers(butcher: [butcher_line])
+
+          build_necro_loot(butcher_count: 1, equipment_manager: recording_equipment)
+            .butcher_corpse(selected_corpse, 'butcher', necro_game_state)
+
+          expect(sent_commands).to eq(['(stow javelin)', 'perform preserve on #111', 'perform butcher on #111',
+                                       'perform dissect on #111', '(wield javelin for Polearms)'])
+        end
+
+        it 'wields the weapon again when the butcher loop ends without the dissect' do
+          game_answers(butcher: ['You do not have the knowledge required to perform this ritual'])
+
+          build_necro_loot(butcher_count: nil, equipment_manager: recording_equipment)
+            .butcher_corpse(selected_corpse, 'butcher', necro_game_state)
+
+          expect(sent_commands).to eq(['(stow javelin)', 'perform preserve on #111', 'perform butcher on #111',
+                                       '(wield javelin for Polearms)'])
+        end
+      end
+    end
+
+    describe '#necro_harvest_check with a material count' do
+      let(:flawless_glance) { 'You glance down to see some flawless material in your right hand and nothing in your left hand.' }
+
+      it 'drops good material once the container holds harvest_count pieces' do
+        game_answers(replies: { 'glance' => flawless_glance, 'put material in my satchel' => 'You put your material in your satchel.' })
+        loot = build_necro_loot(necro_store: true, necro_container: 'satchel', necro_count: 3, current_harvest_count: 3)
+
+        loot.necro_harvest_check
+
+        expect(sent_commands).to eq(['glance', 'drop material'])
+        expect(loot.instance_variable_get(:@current_harvest_count)).to eq(3)
+      end
+
+      it 'stores good material while the container holds one piece fewer than harvest_count' do
+        game_answers(replies: { 'glance' => flawless_glance, 'put material in my satchel' => 'You put your material in your satchel.' })
+        loot = build_necro_loot(necro_store: true, necro_container: 'satchel', necro_count: 3, current_harvest_count: 2)
+
+        loot.necro_harvest_check
+
+        expect(sent_commands).to eq(['glance', 'put material in my satchel'])
+        expect(loot.instance_variable_get(:@current_harvest_count)).to eq(3)
+      end
+    end
+  end
 end
 
 # ===================================================================
@@ -19310,6 +19775,214 @@ RSpec.describe LootProcess do
         build_bundle_loot.send(:check_skinning, 'rat', bundle_game_state, corpse)
         expect(events).to include(:tie)
         expect(DRC).not_to have_received(:message).with(/in a container/)
+      end
+    end
+
+    context 'once the first skin is in hand' do
+      it 'stops wanting a bundle after the bundle is made and worn' do
+        game_state = bundle_game_state
+        play_first_skin(wear_reply_ok: true)
+
+        build_bundle_loot.send(:check_skinning, 'rat', game_state, corpse)
+
+        expect(game_state.need_bundle).to be false
+      end
+
+      context 'with no bundling rope at hand' do
+        # As play_first_skin, but the rope cannot be found, and throwing an
+        # item away empties the hand that held it.
+        def play_ropeless_skin
+          play_first_skin
+          allow(DRCI).to receive(:get_item_if_not_held?).with('bundling rope').and_return(false)
+          allow(DRCI).to receive(:dispose_trash) do |item|
+            events << [:dispose, item]
+            $left_hand = nil if item && $left_hand == item
+          end
+        end
+
+        it 'stops wanting a bundle' do
+          game_state = bundle_game_state
+          play_ropeless_skin
+
+          build_bundle_loot.send(:check_skinning, 'rat', game_state, corpse)
+
+          expect(game_state.need_bundle).to be false
+          expect(DRC).not_to have_received(:bput).with('bundle', any_args)
+        end
+
+        it 'throws the skin away once, before wielding the weapon again' do
+          play_ropeless_skin
+          loot = build_bundle_loot
+          allow(loot.instance_variable_get(:@equipment_manager)).to receive(:wield_weapon?) do
+            events << :wield
+            $right_hand = 'steel iltesh'
+          end
+
+          loot.send(:check_skinning, 'rat', bundle_game_state, corpse)
+
+          expect(events.count([:dispose, 'marble hide'])).to eq(1)
+          expect(events.index([:dispose, 'marble hide'])).to be < events.index(:wield)
+        end
+      end
+    end
+  end
+
+  # Replies that end arranging or dissecting a corpse, and the settings that
+  # keep either from starting. 'Arrange what', the other arrange replies and
+  # 'With less concern than you'd give a fresh corpse' are the script's own
+  # matcher text, not captured game lines. The moth arrange line is Mahe's
+  # (2026-12-10, void-black umbral moth 33946259).
+  describe 'arrange and dissect edge replies' do
+    include GameLineFeed
+
+    let(:sent) { [] }
+    let(:moth_corpse) { Lich::DragonRealms::CreatureInstance.new(33_946_259, 'moth', 'void-black umbral moth', dead: true) }
+
+    def edge_loot(**overrides)
+      lp = LootProcess.allocate
+      { skin: true, dissect: true, dissect_for_thanatology: false, arrange_for_dissect: true, arrange_count: 1,
+        arrange_all: false, arrange_types: {}, dissect_cycle_skills: ['First Aid'], dissect_retry_once: false,
+        skinned_corpse_ids: [], dissected_corpse_ids: [], untyped_arrange_nouns: [] }
+        .merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
+      lp
+    end
+
+    def edge_game_state(necro_casting: false)
+      game_state = instance_double(GameState, skinnable?: true, dissectable?: true, necro_casting?: necro_casting)
+      allow(game_state).to receive(:construct)
+      allow(game_state).to receive(:undissectable)
+      allow(game_state).to receive(:unskinnable)
+      game_state
+    end
+
+    # Answers every command with +line+, picked against the patterns it is
+    # sent with as DRC.bput picks it. Stops a loop that never ends.
+    def every_command_answered_with(line)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        raise "still sending after #{sent.size} commands: #{sent.inspect}" if sent.size > 8
+
+        game_reply([line], patterns)
+      end
+    end
+
+    before(:each) do
+      Lich::DragonRealms::Creature._set_room([corpse, moth_corpse])
+      allow(DRSkill).to receive(:getxp).and_return(0)
+    end
+
+    describe '#arrange_mob' do
+      it 'sends no arrange with arrange_count 0, the profile default' do
+        every_command_answered_with('You complete arranging')
+
+        edge_loot(arrange_count: 0).arrange_mob('rat', edge_game_state, corpse)
+
+        expect(sent).to be_empty
+      end
+
+      it 'sends no arrange while a necromancer spell is being cast' do
+        every_command_answered_with('You complete arranging')
+
+        edge_loot.arrange_mob('rat', edge_game_state(necro_casting: true), corpse)
+
+        expect(sent).to be_empty
+      end
+
+      it "arranges for the type arrange_types gives the creature's noun" do
+        every_command_answered_with('You complete arranging')
+
+        edge_loot(arrange_types: { 'rat' => 'part' }).arrange_mob('rat', edge_game_state, corpse)
+
+        expect(sent).to eq(['arrange #111 for part'])
+      end
+
+      it 'arranges again up to arrange_count while the game says it has begun' do
+        every_command_answered_with("You begin to arrange the moth's corpse in a manner that, while making the process " \
+                                    'of obtaining a part more difficult, guarantees a greater reward.')
+
+        edge_loot(arrange_count: 3).arrange_mob('moth', edge_game_state, moth_corpse)
+
+        expect(sent).to eq(['arrange #33946259 for skin', 'arrange #33946259 for skin', 'arrange #33946259 for skin'])
+      end
+
+      ['Arrange what?',
+       'You complete arranging',
+       'That has already been arranged',
+       'You make a serious mistake in the arranging process'].each do |line|
+        it "stops arranging after '#{line}' with arrange_count 3" do
+          every_command_answered_with(line)
+
+          edge_loot(arrange_count: 3).arrange_mob('rat', edge_game_state, corpse)
+
+          expect(sent).to eq(['arrange #111 for skin'])
+        end
+      end
+    end
+
+    describe '#dissected? and the locked skills' do
+      it 'sends no dissect and returns false once First Aid is locked' do
+        allow(DRSkill).to receive(:getxp).with('First Aid').and_return(34)
+        every_command_answered_with('You succeed in dissecting the corpse')
+
+        result = edge_loot.dissected?(corpse, edge_game_state)
+
+        expect(sent).to be_empty
+        expect(result).to be false
+      end
+
+      it 'still dissects with First Aid at 33' do
+        allow(DRSkill).to receive(:getxp).with('First Aid').and_return(33)
+        every_command_answered_with('You succeed in dissecting the corpse')
+
+        result = edge_loot.dissected?(corpse, edge_game_state)
+
+        expect(sent).to eq(['dissect #111'])
+        expect(result).to be true
+      end
+
+      context 'with dissect_for_thanatology set' do
+        it 'sends no dissect once First Aid and Thanatology are both locked' do
+          allow(DRSkill).to receive(:getxp).with('First Aid').and_return(34)
+          allow(DRSkill).to receive(:getxp).with('Thanatology').and_return(34)
+          every_command_answered_with('You succeed in dissecting the corpse')
+
+          result = edge_loot(dissect_for_thanatology: true).dissected?(corpse, edge_game_state)
+
+          expect(sent).to be_empty
+          expect(result).to be false
+        end
+
+        it 'still dissects with First Aid locked while Thanatology is not' do
+          allow(DRSkill).to receive(:getxp).with('First Aid').and_return(34)
+          allow(DRSkill).to receive(:getxp).with('Thanatology').and_return(33)
+          every_command_answered_with('You succeed in dissecting the corpse')
+
+          edge_loot(dissect_for_thanatology: true).dissected?(corpse, edge_game_state)
+
+          expect(sent).to eq(['dissect #111'])
+        end
+
+        it 'still dissects with Thanatology locked while First Aid is not' do
+          allow(DRSkill).to receive(:getxp).with('First Aid').and_return(33)
+          allow(DRSkill).to receive(:getxp).with('Thanatology').and_return(34)
+          every_command_answered_with('You succeed in dissecting the corpse')
+
+          edge_loot(dissect_for_thanatology: true).dissected?(corpse, edge_game_state)
+
+          expect(sent).to eq(['dissect #111'])
+        end
+      end
+    end
+
+    describe '#dissected? on the necromancer dissect reply' do
+      it "records the corpse as dissected on 'With less concern than you'd give a fresh corpse'" do
+        every_command_answered_with("With less concern than you'd give a fresh corpse")
+        loot = edge_loot
+
+        result = loot.dissected?(corpse, edge_game_state)
+
+        expect(result).to be true
+        expect(loot.instance_variable_get(:@dissected_corpse_ids)).to eq([111])
       end
     end
   end
