@@ -5834,7 +5834,8 @@ class AbilityProcess
   # named by its id ("#<id>") for the prayer and the put-away, and for every
   # later take, so no other item of that name is prayed with or put away.
   # When no such item shows in hand, the name is used throughout, as before.
-  # When a take by id finds nothing, the id is forgotten and the next tick
+  # When a take by id finds nothing ("What were you referring to", or
+  # "Remove what" for a worn badge), the id is forgotten and the next tick
   # takes the badge by name again; only a take by name that finds nothing
   # removes the badge from the hunt.
   #
@@ -5864,6 +5865,10 @@ class AbilityProcess
       DRC.message '***PILGRIM BADGE NOT FOUND! REMOVING FROM HUNT.***'
       @paladin_use_badge = false
       return
+    when 'Remove what'
+      # REMOVE #<id> at an id no longer worn answers this: forget the id, so the next tick
+      # removes the badge by name. By name it changes nothing, as before.
+      @paladin_badge_id = nil
     end
   end
 
