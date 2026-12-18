@@ -118,8 +118,10 @@ module CTTargets
   # resends after a '...wait'), but some get no reply: an attack at a creature
   # that dies as it lands, a STOMP at a dead one, and some empty-handed
   # attacks. With DRC.bput's 15 second default, each of those
-  # held the combat tick, SafetyProcess included.
-  ID_REPLY_TIMEOUT = 3
+  # held the combat tick, SafetyProcess included. Not 3: in a server lag spike
+  # on 2026-12-18 three replies came 3.15 to 3.61 seconds after the send, and
+  # a reply that comes after the wait can be read as the next command's.
+  ID_REPLY_TIMEOUT = 5
 
   # ENGAGE #<id> at an id the game does not know: 'What do you want to advance
   # towards?', the game's answer to ENGAGE with nothing to advance on. Its
