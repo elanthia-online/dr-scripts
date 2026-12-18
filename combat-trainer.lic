@@ -5798,6 +5798,41 @@ class AttackProcess
   # so a pick-up reply that never empties the ground can't hold it forever.
   STOW_BLADE_SEND_LIMIT = 20
 
+  # Replies to a dance action that mean nothing is in reach to dance against, so #dance
+  # engages. At pole range analyze, and bob, weave and circle aimed at a creature, get
+  # "You must be closer to use tactical abilities on your opponent."
+  DANCE_ENGAGE_REPLIES = ['You must be closer', 'There is nothing else', 'What are you trying'].freeze
+
+  # The other replies that end #dance's wait. dance_actions can name any verb, so an
+  # action the game performed is recognised by its Roundtime line; "Analyze what?" is
+  # analyze's reply when nothing is faced. The rest are the replies with no Roundtime
+  # line of the other verbs the sample profiles dance with, as the script and lich-5
+  # already match them for those verbs: stalk ('You move into position', 'Stalk what',
+  # 'Try being out of sight', 'already stalking'), engage ('You begin to advance' and
+  # the rest of ENGAGE's replies) and hide (DRC.hide?'s two refusals). Each is anchored
+  # so another player saying it does not end the wait. A creature or player line that
+  # arrives first matches neither list and is read past. A verb whose reply is in
+  # neither list and has no roundtime waits DANCE_REPLY_TIMEOUT seconds.
+  DANCE_DONE_REPLIES = [
+    'Roundtime', 'Analyze what',
+    /^[^"]*?You move into position/, /^[^"]*?Stalk what/, /^[^"]*?Try being out of sight/,
+    /^[^"]*?already stalking/,
+    /^[^"]*?You begin to (?:stealthily )?advance/, /^[^"]*?You are already advancing/,
+    /^[^"]*?What do you want to advance towards/,
+    /^[^"]*?can't see any place to hide yourself/, /^[^"]*?You search but find no place to hide/
+  ].freeze
+
+  # Seconds #dance waits for a reply in DANCE_ENGAGE_REPLIES or DANCE_DONE_REPLIES
+  # before it moves on, quietly. A dance action's reply comes at once; this only
+  # bounds a verb whose reply no list knows, which would otherwise hold the whole
+  # combat tick (SafetyProcess included) for DRC.bput's 15 seconds and print its
+  # no-match dump on every dance.
+  DANCE_REPLY_TIMEOUT = 5
+
+  # The DRC.bput options #dance sends with each dance action: DANCE_REPLY_TIMEOUT,
+  # and no no-match dump when it runs out.
+  DANCE_BPUT_OPTIONS = { 'timeout' => DANCE_REPLY_TIMEOUT, 'suppress_no_match' => true }.freeze
+
   def initialize(settings)
     echo('New AttackProcess') if $debug_mode_ct
 
@@ -6483,12 +6518,25 @@ class AttackProcess
     end
   end
 
+  # Sends the next dance action, and engages when the reply says nothing is in reach
+  # (DANCE_ENGAGE_REPLIES). Lines that answer neither list, such as creature actions
+  # arriving before the reply, are read past. With no dance actions configured nothing
+  # is sent. When nothing can be engaged, waits a second instead (unless retreating).
+  #
+  # @param game_state [GameState]
+  # @return [void]
   def dance(game_state)
     if game_state.can_engage?
       waitrt?
       game_state.set_dance_queue
-      case DRC.bput(game_state.next_dance_action, 'You must be closer', 'There is nothing else', 'What are you trying', /.*/)
-      when 'You must be closer', 'There is nothing else', 'What are you trying'
+      action = game_state.next_dance_action
+      if action.nil?
+        echo('dance: no dance actions configured, nothing to send') if $debug_mode_ct
+        return
+      end
+
+      case DRC.bput(action, DANCE_BPUT_OPTIONS.dup, *DANCE_ENGAGE_REPLIES, *DANCE_DONE_REPLIES)
+      when *DANCE_ENGAGE_REPLIES
         game_state.engage
       end
     elsif !game_state.retreating?
@@ -8751,14 +8799,25 @@ class GameState
     @aim_queue.shift
   end
 
+  # Refills the dance queue once it is used up: from dance_actions_stealth while Stealth
+  # is being trained and that list is not empty, otherwise from dance_actions. A queue
+  # with actions left is kept, so the rotation goes on from where it was. A missing
+  # (nil) list fills an empty queue, and a single action written as a scalar fills a
+  # one-action queue; the setting itself is never changed.
+  #
+  # @return [void]
   def set_dance_queue
     return unless @dance_queue.empty?
 
     echo("set_dance_queue #{@dance_actions}:#{@dance_actions_stealth}") if $debug_mode_ct
 
-    @dance_queue = dance_stealth? ? @dance_actions_stealth.dup : @dance_actions.dup
+    @dance_queue = Array(dance_stealth? ? @dance_actions_stealth : @dance_actions).dup
   end
 
+  # Takes the next dance action off the queue {#set_dance_queue} filled.
+  #
+  # @return [String, nil] the action, or nil when the queue is empty (no dance actions
+  #   are configured)
   def next_dance_action
     @dance_queue.shift
   end
