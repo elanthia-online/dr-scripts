@@ -408,8 +408,9 @@ RSpec.describe TheurgyActions do
   end
 
   # lich-5 DRCI.count_items_in_container rummages for the last word and then
-  # counts " <item name>" followed by a non-word character, so the name must
-  # match the item's in-game description word for word.
+  # counts " <item name>" followed by a non-word character, so the count name
+  # must match the item's in-game description word for word. GET and PUT take
+  # only one adjective, so they keep the short "golden parchment".
   describe 'counting the golden parchment' do
     let(:rummage_line) do
       'You rummage through a vruna oilcloth rugursora looking for something similar to "parchment" ' \
@@ -442,6 +443,23 @@ RSpec.describe TheurgyActions do
     it 'does not restock a parchment that is already on hand' do
       info = actions.collect_item_info([{ items: [parchment] }])
       expect(info[parchment[:name]]).to include(count: 1, restock: false)
+    end
+
+    it 'keeps one adjective in the name used for commands and supply settings' do
+      expect(parchment[:name]).to eq('golden parchment')
+    end
+
+    it 'gets and puts away the parchment by its one-adjective name' do
+      allow(DRCI).to receive(:inside?).and_return(true)
+      allow(DRCI).to receive(:get_item_safe)
+      allow(DRCI).to receive(:put_away_item?)
+      allow(actions).to receive(:safe_walk_to)
+      allow(actions).to receive(:fput)
+      allow(actions).to receive(:waitfor_game_line)
+      actions.instance_variable_set(:@safe_room, 1)
+      actions.embarass_myself
+      expect(DRCI).to have_received(:get_item_safe).with('golden parchment', 'vruna rugursora')
+      expect(DRCI).to have_received(:put_away_item?).with('golden parchment', 'vruna rugursora')
     end
   end
 end

@@ -136,7 +136,10 @@ class TheurgyActions
       method: :embarass_myself,
       items: [
         {
-          name: 'golden prayer parchment',
+          # The parser takes one adjective, so commands use "golden parchment";
+          # the count matches the full "pale golden prayer parchment" description.
+          name: 'golden parchment',
+          count_name: 'golden prayer parchment',
           shop: @data['parchment_shop']
         }
       ]
@@ -235,7 +238,7 @@ class TheurgyActions
     elsif item[:any_container]
       DRCI.count_items(item[:name])
     else
-      DRCI.count_items_in_container(item[:name], @theurgy_supply_container)
+      DRCI.count_items_in_container(item[:count_name] || item[:name], @theurgy_supply_container)
     end
   end
 
@@ -849,10 +852,10 @@ class TheurgyActions
     return unless DRCI.inside?('parchment', @theurgy_supply_container)
 
     safe_walk_to @safe_room
-    DRCI.get_item_safe('golden prayer parchment', @theurgy_supply_container)
+    DRCI.get_item_safe('golden parchment', @theurgy_supply_container)
     fput 'invoke my parchment'
     waitfor_game_line 'You conclude'
-    DRCI.put_away_item?('golden prayer parchment', @theurgy_supply_container)
+    DRCI.put_away_item?('golden parchment', @theurgy_supply_container)
   end
 
   ### RESEARCH ###
