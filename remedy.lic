@@ -1875,11 +1875,9 @@ class Remedy
 
     # Sends the add.
     #
-    # @param container [String] the crafting vessel
-    # @return [String] bput's matched reply, '' on a timeout
     # @param target [String] the vessel as the command names it: "#<id>"
     #   or "my <container>"
-    # @return [String] bput's reply
+    # @return [String] bput's matched reply, '' on a timeout
     def add_to(target)
       DRC.bput("#{verb} #{source} in #{target}", *Patterns::LIQUID_ADD_REPLIES)
     end
@@ -1894,7 +1892,8 @@ class Remedy
 
     # Refills the empty vessel poured from and pours once more.
     #
-    # @param container [String] the crafting vessel
+    # @param target [String] the crafting vessel as the command names it
+    #   ({#add_to})
     # @param inventory [Inventory] names the crafting container
     # @return [String] the reply to the second pour
     # @raise [SystemExit] when the refill finds no liquid, or the second
@@ -3582,11 +3581,6 @@ class Remedy
     end
   end
 
-  # Takes the finished remedy out of the vessel, checks it is in hand, puts
-  # the tools away, marks the product and reports how many uses it holds.
-  # The product stays in hand.
-  #
-  # @api private
   # Catches the finished remedy's id from the game's line for the last
   # step. The remedy gets a new id when it is done, named only in that
   # line's link ("Applying the final touches, you complete working on <a
@@ -3638,6 +3632,11 @@ class Remedy
     end
   end
 
+  # Takes the finished remedy out of the vessel, checks it is in hand, puts
+  # the tools away, marks the product and reports how many uses it holds.
+  # The product stays in hand.
+  #
+  # @api private
   class Finisher
     # The tool that marks the product.
     STAMP = 'stamp'
@@ -3775,10 +3774,6 @@ class Remedy
       Patterns::STAMP_DAMAGED.match?(reply) ? :damaged : :sent
     end
 
-    # Says the stamp needs repair and the product is left unmarked, and how
-    # to have remedy repair it (remedy_repair_stamp).
-    #
-    # @return [void]
     # How a command names the finished remedy in hand: by the id the hand
     # shows, a new one, not the unfinished remedy's ({CraftIds}); "my
     # <noun>" when the hand shows none.
@@ -3788,6 +3783,10 @@ class Remedy
       CraftIds.ref(@inventory.held_id(@noun), @noun)
     end
 
+    # Says the stamp needs repair and the product is left unmarked, and how
+    # to have remedy repair it (remedy_repair_stamp).
+    #
+    # @return [void]
     def report_damaged
       DRC.message("Remedy: the stamp is too badly damaged to mark the #{@noun}; the #{@noun} is left unmarked. Repair the stamp, or set remedy_repair_stamp: true for remedy to repair it and mark again.")
     end
