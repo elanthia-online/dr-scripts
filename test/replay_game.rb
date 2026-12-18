@@ -315,15 +315,31 @@ class ReplayGame
     self
   end
 
+  # Passes every line that arrives, raw, through the DownstreamHooks a
+  # script added, as Lich does before Flags see it. Off by default, so a
+  # hook another spec left behind can't touch an unrelated replay.
+  #
+  # @return [ReplayGame] self
+  def run_downstream_hooks
+    @downstream_hooks = true
+    self
+  end
+
   # Lets a command the script words differently use the replies scripted for
   # the logged wording (e.g. remedy's `put alcohol in my heavy cauldron` for
   # the log's `pour part alcohol in my heavy cauldron`).
   #
+  # A command may take several logged wordings, each added by its own call:
+  # one command by id can stand for commands the log worded apart (remedy's
+  # `crush #<id> with ...` is the log's first `crush my <herb> ...` and every
+  # later `crush my <product> ...`). The replies come from the first rule
+  # still available for any of them, in the order the rules were scripted.
+  #
   # @param command [String] the command as the script sends it
-  # @param as [String] the command as the log has it
+  # @param as [String] a command as the log has it
   # @return [ReplayGame] self
   def alias_command(command, as:)
-    @aliases[command] = as
+    (@aliases[command] ||= []) << as unless @aliases[command]&.include?(as)
     self
   end
 
@@ -623,7 +639,7 @@ class ReplayGame
   # @param command [String]
   # @return [Array(Rule, Symbol)] the rule (nil for silence) and its source
   def resolve(command)
-    keys = [command, @aliases[command]].compact
+    keys = [command, *@aliases[command]]
     [[@overrides, :override], [@scripts, :script], [@fallbacks, :fallback]].each do |rules, source|
       rule = rules.find { |candidate| candidate.available? && keys.any? { |key| candidate.matches?(key) } }
       next unless rule
@@ -641,6 +657,7 @@ class ReplayGame
   # @return [void]
   def arrive(line)
     @trace << Event.new(:line, line.text, line.label)
+    DownstreamHook.run(line.text) if @downstream_hooks
     deliver_to_flags(line)
     @queue << line
   end

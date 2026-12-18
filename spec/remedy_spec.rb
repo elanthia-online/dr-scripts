@@ -196,6 +196,20 @@ RSpec.describe Remedy do
     id ? "put ##{id} in my #{vessel}" : "put #{herb} in my #{vessel}"
   end
 
+  # The unfinished remedy as remedy's crafting commands name it: by the id
+  # of the herb stack put in by id ({#herb_put_command}), which the remedy
+  # keeps until it is done (2026-12-18 player log: #79829034 put in as
+  # dried red flowers, then "some unfinished vigor poultices" #79829034);
+  # "my <noun>", as the logs have it, when the stack has no id.
+  #
+  # @param herb [String] herb1 as remedy has it
+  # @param noun [String] the product noun
+  # @return [String]
+  def product_ref(herb, noun)
+    id = ReplayCommons.id_in(item_ids, herb)
+    id ? "##{id}" : "my #{noun}"
+  end
+
   # The first crush of a mortar run, as remedy sends it: the herb by the id
   # it was put in by ({#herb_put_command}), so "crush #<id> with my
   # <pestle>"; by name, as the logs have it, when the stack has no id. The
@@ -360,11 +374,14 @@ RSpec.describe Remedy do
   # - remedy pushes with "my sieve" (remedy.lic:375) and marks with "my
   #   stamp" (remedy.lic:423); the log named the tool;
   # - the first crush names the alchemy_tools pestle (remedy.lic:63, :261);
-  #   the log said "my pestle".
+  #   the log said "my pestle";
+  # - with an id on the herb stack, every command that names the unfinished
+  #   remedy names it by that id ({#product_ref}); the log named its noun.
   #
   # @param vessel [String] the alchemy_tools vessel
   # @param noun [String] the product noun
-  # @param herb [String, nil] herb1, for the first crush of a mortar run
+  # @param herb [String, nil] herb1: for the first crush of a mortar run,
+  #   and the product's id
   # @return [void]
   def alias_remedy_wording(vessel:, noun:, herb: nil)
     game.alias_command("put water in my #{vessel}", as: "pour part water in my #{vessel}")
@@ -375,6 +392,12 @@ RSpec.describe Remedy do
 
     game.alias_command("crush my #{herb} with my rounded pestle", as: "crush my #{herb} with my pestle")
     game.alias_command(first_crush_command(herb, 'rounded pestle'), as: "crush my #{herb} with my pestle")
+    product = product_ref(herb, noun)
+    return if product.start_with?('my ')
+
+    game.alias_command("crush #{product} with my rounded pestle", as: "crush my #{noun} with my rounded pestle")
+    game.alias_command("push #{product} with my sieve", as: "push my #{noun} with my turtle-shaped sieve")
+    game.alias_command("smell #{product}", as: "smell my #{noun}")
   end
 
   # C01 (run 26_5598): a general elixir, belradi, in the heavy cauldron,
@@ -388,7 +411,7 @@ RSpec.describe Remedy do
   def script_general_elixir(inject: {}, replace: {})
     script_one_stack('belradi', vessel: 'heavy cauldron', put_lines: [log('26:5898')])
     transcript('2026-10-26_5598').script(game, commands: cauldron_craft_commands, skip: self.class.general_elixir_skips, inject: inject, replace: replace)
-    alias_remedy_wording(vessel: 'heavy cauldron', noun: 'elixir')
+    alias_remedy_wording(vessel: 'heavy cauldron', noun: 'elixir', herb: 'belradi')
     script_product('get my elixir from my heavy cauldron', log('26:6794'), 'belradi elixir')
   end
 
@@ -426,10 +449,10 @@ RSpec.describe Remedy do
      'put my pewter ingot in my heavy cauldron',      # 26:6367
      mix, mix, mix,                                   # 26:6427, 26:6462, 26:6495
      mix,                                             # particulate cue 26:6528
-     'push my elixir with my sieve',                  # 26:6574
-     mix,                                             # particulate cue 26:6649
-     'push my elixir with my sieve',                  # 26:6695
-     mix]                                             # Roundtime 26:6740, then final touches 26:6742
+     "push #{product_ref('belradi', 'elixir')} with my sieve", # 26:6574
+     mix, # particulate cue 26:6649
+     "push #{product_ref('belradi', 'elixir')} with my sieve", # 26:6695
+     mix] # Roundtime 26:6740, then final touches 26:6742
   end
 
   # C01's last commands: the product taken out (26:6794), marked (26:6799)
@@ -469,20 +492,21 @@ RSpec.describe Remedy do
   #
   # @return [Array<String>]
   def head_unguent_crafting
-    crush = 'crush my unguent with my rounded pestle'
+    product = product_ref('nemoih', 'unguent')
+    crush = "crush #{product} with my rounded pestle"
     ['count my nemoih',                               # 25:33679 (analog)
      herb_put_command('nemoih', 'large mortar'),      # 26:10749
      first_crush_command('nemoih', 'rounded pestle'), # water cue 26:10769
      'put water in my large mortar',                  # 26:10830
      crush,                                           # 26:10870
      crush,                                           # particulate cue 26:10895
-     'push my unguent with my sieve',                 # 26:10933
+     "push #{product} with my sieve",                 # 26:10933
      crush,                                           # 26:10984
      crush,                                           # colour cue 26:11011
-     'smell my unguent',                              # 26:11034
+     "smell #{product}",                              # 26:11034
      crush,                                           # particulate 26:11060 and catalyst 26:11065 cues
      'put my pewter ingot in my large mortar',        # 26:11117 (the need before the step)
-     'push my unguent with my sieve',                 # 26:11175
+     "push #{product} with my sieve",                 # 26:11175
      crush, crush, crush, crush, crush,               # 26:11210 ... 26:11308
      crush]                                           # Roundtime 26:11331, then final touches 26:11333
   end
@@ -1161,7 +1185,8 @@ RSpec.describe Remedy do
 
             it 'puts back only the herb, not the vessel in hand' do
               game.script('count #201', merged_count(50))
-              game.script('put #201 in my large mortar', can_only_hold, after: lambda { |_game|
+              # The herb goes in by the vessel's id too.
+              game.script("put #201 in ##{vessel_id}", can_only_hold, after: lambda { |_game|
                 commons.release('#201')
                 commons.hold('crushed blue flowers', id: '203')
               })
@@ -3923,33 +3948,96 @@ RSpec.describe Remedy do
       end
 
       # The pestle's id is made up (code-derived). Every crush names it by
-      # id: the first as `crush #<herb> with #<pestle>`, every later one as
-      # `crush my unguent with #<pestle>`; the log run named it (26:10769,
-      # 26:10870).
+      # id, and the unguent by the nemoih's id, which it keeps: the first
+      # crush and every later one are `crush #41782305 with #960`; the log
+      # run named them (26:10769, 26:10870).
       context 'C02 with ids on the dried nemoih and the pestle (26:10747-11396)' do
         subject(:outcome) { run_remedy(typed('remedies 3 "some head unguent" nemoih na "pewter ingot" mortar unguent')) }
 
         let(:item_ids) { super().merge('rounded pestle' => '960') }
         let(:settings) { logged_settings }
         let(:product) { 'nemoih unguent' }
-        let(:by_id) { { 'crush #41782305 with my rounded pestle' => 'crush #41782305 with #960', 'crush my unguent with my rounded pestle' => 'crush my unguent with #960' } }
-        let(:crafting_commands) { head_unguent_crafting.map { |sent| by_id.fetch(sent, sent) } }
+        let(:crush) { 'crush #41782305 with #960' }
+        let(:crafting_commands) { head_unguent_crafting.map { |sent| sent.start_with?('crush ') ? crush : sent } }
         let(:finishing_commands) { head_unguent_finishing }
         let(:expected_moves) { head_unguent_moves }
 
         before do
           script_head_unguent
-          game.alias_command('crush #41782305 with #960', as: 'crush my nemoih with my pestle')
-          game.alias_command('crush my unguent with #960', as: 'crush my unguent with my rounded pestle')
+          game.alias_command(crush, as: 'crush my nemoih with my pestle')
+          game.alias_command(crush, as: 'crush my unguent with my rounded pestle')
         end
 
         it_behaves_like 'a success run replayed from the log'
 
-        it 'names the pestle by id in every crush' do
+        it 'names the unguent and the pestle by id in every crush' do
           outcome
-          crushes = game.sent.grep(/\Acrush /)
-          expect(crushes.first).to eq('crush #41782305 with #960')
-          expect(crushes.drop(1)).to all(eq('crush my unguent with #960'))
+          expect(game.sent.grep(/\Acrush /)).to all(eq(crush))
+        end
+      end
+
+      # Every item has an id (made up, code-derived), so every command
+      # names its items by id: the mortar, the pestle, the sieve, the
+      # pewter ingot, the stamp and the unguent, unfinished (the nemoih's
+      # id, which it keeps) and done (its own new id, #995). The done one is
+      # taken out by the id the final-touches line links (FinishedId): the
+      # Genie log's line has no link, so it is given the link a Saga-era
+      # log gives (2026-12-18 player log: "Applying the final touches, you
+      # complete working on <a exist="79995829" noun="poultices">some vigor
+      # poultices</a>."). The log run named them all (26:10747-11396).
+      context 'C02 with ids on every item (26:10747-11396)' do
+        subject(:outcome) { run_remedy(typed('remedies 3 "some head unguent" nemoih na "pewter ingot" mortar unguent')) }
+
+        let(:item_ids) do
+          super().merge('diamondique large mortar' => '950', 'rounded pestle' => '960', 'turtle-shaped sieve' => '970',
+                        'pewter ingot' => '980', 'Siksrajan applewood-handled stamp' => '990', 'nemoih unguent' => '995')
+        end
+        let(:settings) { logged_settings }
+        let(:product) { 'nemoih unguent' }
+        # remedy's command => the logged command whose replies it takes.
+        let(:by_id) do
+          {
+            'put #41782305 in #950'     => 'put #41782305 in my large mortar',
+            'crush #41782305 with #960' => ['crush my nemoih with my pestle', 'crush my unguent with my rounded pestle'],
+            'put water in #950'         => 'pour part water in my large mortar',
+            'push #41782305 with #970'  => 'push my unguent with my turtle-shaped sieve',
+            'smell #41782305'           => 'smell my unguent',
+            'put #980 in #950'          => 'put my pewter ingot in my large mortar',
+            'get #995 from #950'        => 'get my unguent from my large mortar',
+            'mark #995 with #990'       => 'mark my unguent with my applewood stamp',
+            'count #995'                => 'count my unguent'
+          }
+        end
+        let(:crafting_commands) do
+          crush = 'crush #41782305 with #960'
+          ['count my nemoih', 'put #41782305 in #950', crush, 'put water in #950', crush, crush, 'push #41782305 with #970',
+           crush, crush, 'smell #41782305', crush, 'put #980 in #950', 'push #41782305 with #970', crush, crush, crush, crush, crush, crush]
+        end
+        let(:finishing_commands) { ['get #995 from #950', 'mark #995 with #990', 'count #995'] }
+        let(:linked_final_touches) do
+          code('Applying the final touches, you complete working on <a exist="995" noun="unguent">some nemoih unguent</a>.',
+               from: '26:11333 with the link a Saga-era log gives (2026-12-18 player log)')
+        end
+        let(:expected_moves) { head_unguent_moves }
+
+        before do
+          game.run_downstream_hooks
+          last_crush = transcript('2026-10-26_10483').step(11327).lines
+          script_head_unguent(replace: { 11327 => [*last_crush.first(2), linked_final_touches] })
+          game.script('put #41782305 in #950', log('26:10749'), after: ->(_game) { commons.release('nemoih') })
+          by_id.each { |sent, logged| Array(logged).each { |wording| game.alias_command(sent, as: wording) } }
+        end
+
+        it_behaves_like 'a success run replayed from the log'
+
+        it 'names no item by name but the nemoih counted on the gather by name' do
+          outcome
+          expect(game.sent.grep(/\bmy /)).to eq(['count my nemoih'])
+        end
+
+        it 'stops reading the game lines once the unguent is taken out' do
+          outcome
+          expect(DownstreamHook.list).not_to include(Remedy::FinishedId::HOOK)
         end
       end
     end
@@ -3973,7 +4061,9 @@ RSpec.describe Remedy do
     let(:blacksmithing_data) { YAML.load_file(File.expand_path('../data/base-crafting.yaml', __dir__), aliases: true)['blacksmithing'] }
     let(:damaged) { code('Your stamp is too badly damaged to be used.', from: 'R:423 /too badly damaged/') }
     let(:take_out) { 'get my unguent from my large mortar' }
-    let(:mark) { 'mark my unguent with my stamp' }
+    # The product in hand is marked and counted by its id.
+    let(:mark) { "mark ##{product_id} with my stamp" }
+    let(:count) { "count ##{product_id}" }
     let(:repairing) { "Remedy: the stamp is too badly damaged to mark the unguent; repairing it, with the unguent in your #{toolbag} meanwhile." }
 
     # Runs the short head unguent with the real base-crafting.yaml
@@ -3982,6 +4072,7 @@ RSpec.describe Remedy do
     # @return [Symbol] as #run_remedy
     def run_with_repair
       script_short_unguent
+      game.alias_command(count, as: 'count my unguent')
       run_remedy(short_unguent) { $test_data.crafting['blacksmithing'] = blacksmithing_data }
     end
 
@@ -4003,7 +4094,7 @@ RSpec.describe Remedy do
 
       it 'marks once more after the repair, then counts, and ends with the unguent in hand' do
         expect(run_with_repair).to eq(:exited)
-        expect(game.sent.last(4)).to eq([take_out, mark, mark, 'count my unguent'])
+        expect(game.sent.last(4)).to eq([take_out, mark, mark, count])
         expect(commons.location_of('nemoih unguent')).to eq('left').or eq('right')
         expect(remedy_messages).to eq([repairing, yield_line('nemoih unguent')])
       end
@@ -4056,7 +4147,7 @@ RSpec.describe Remedy do
       game.script(mark, damaged)
       game.script(mark, damaged)
       expect(run_with_repair).to eq(:exited)
-      expect(game.sent.last(4)).to eq([take_out, mark, mark, 'count my unguent'])
+      expect(game.sent.last(4)).to eq([take_out, mark, mark, count])
       expect(call_names.count('DRCC.repair_own_tools')).to eq(1)
       expect(remedy_messages).to eq([repairing, 'Remedy: the stamp is still too badly damaged after its repair; the unguent is left unmarked.',
                                      yield_line('nemoih unguent')])
@@ -4065,7 +4156,7 @@ RSpec.describe Remedy do
     it 'repairs nothing on a mark that is not "too badly damaged" (25:11294)' do
       game.script(mark, log('25:11294'))
       expect(run_with_repair).to eq(:exited)
-      expect(game.sent.last(3)).to eq([take_out, mark, 'count my unguent'])
+      expect(game.sent.last(3)).to eq([take_out, mark, count])
       expect(call_names).not_to include('DRCC.repair_own_tools', 'DRCI.put_away_item?', 'DRCM.ensure_copper_on_hand')
       expect(remedy_messages).to eq([yield_line('nemoih unguent')])
     end
@@ -4081,22 +4172,24 @@ RSpec.describe Remedy do
       settings[:hometown] = "Hara'jaal"
       game.script(mark, damaged)
       expect(run_with_repair).to eq(:exited)
-      expect(game.sent.last(3)).to eq([take_out, mark, 'count my unguent'])
+      expect(game.sent.last(3)).to eq([take_out, mark, count])
       expect(call_names).not_to include('DRCC.repair_own_tools', 'DRCI.put_away_item?')
       expect(remedy_messages).to eq([%(Remedy: the stamp is too badly damaged to mark the unguent, and base-crafting.yaml has no blacksmithing data for "Hara'jaal" to repair it with; the unguent is left unmarked.),
                                      yield_line('nemoih unguent')])
       expect(commons.location_of('nemoih unguent')).to eq('left').or eq('right')
     end
 
+    # With no id in hand, the product is marked and counted by name.
     it 'says so, and puts nothing away, when the unguent in hand shows no id' do
-      game.script(mark, damaged)
+      by_name = 'mark my unguent with my stamp'
+      game.script(by_name, damaged)
       script_short_unguent
       outcome = run_remedy(short_unguent) do
         $test_data.crafting['blacksmithing'] = blacksmithing_data
         $hand_ids = {} # no hand tag id, as GameObj gives when the tag has none
       end
       expect(outcome).to eq(:exited)
-      expect(game.sent.last(3)).to eq([take_out, mark, 'count my unguent'])
+      expect(game.sent.last(3)).to eq([take_out, by_name, 'count my unguent'])
       expect(call_names).not_to include('DRCC.repair_own_tools', 'DRCI.put_away_item?')
       expect(remedy_messages).to eq(['Remedy: the stamp is too badly damaged to mark the unguent, and the unguent in hand shows no id to put it away by during the repair; the unguent is left unmarked.',
                                      yield_line('nemoih unguent')])
@@ -4106,6 +4199,7 @@ RSpec.describe Remedy do
     it 'says so, and repairs nothing, when the unguent does not leave the hand for the crafting container' do
       game.script(mark, damaged)
       script_short_unguent
+      game.alias_command(count, as: 'count my unguent')
       outcome = run_remedy(short_unguent) do
         $test_data.crafting['blacksmithing'] = blacksmithing_data
         allow(DRCI).to receive(:put_away_item?).and_return(false)
@@ -4130,7 +4224,7 @@ RSpec.describe Remedy do
       exit_hooks.each(&:call)
       expect(call_names.count('DRCI.get_item?')).to eq(1)
       expect(remedy_messages).to eq([repairing, "Remedy: the unguent is in your #{toolbag} (##{product_id}): it could not be got back after the stamp repair. Stopping."])
-      expect(game.sent).not_to include('count my unguent')
+      expect(game.sent).not_to include(count)
       expect(commons.location_of('nemoih unguent')).to eq(toolbag)
     end
 
@@ -4821,6 +4915,33 @@ RSpec.describe Remedy do
       run.steps.select { |step| !step.user && own.match?(step.command) && !without.include?(step.line) }.map(&:command)
     end
 
+    # Logged commands as remedy sends them: with an id on the herb stack,
+    # each crush, smell and sieve push names the unfinished remedy by that
+    # id ({#product_ref}), where the log named its noun.
+    #
+    # @param sends [Array<String>] logged commands
+    # @param herb [String] herb1
+    # @param noun [String] the product noun
+    # @return [Array<String>]
+    def by_product_id(sends, herb, noun)
+      product = product_ref(herb, noun)
+      sends.map { |sent| sent.sub(/\A(crush|smell|push) my #{noun}(?= |\z)/) { "#{Regexp.last_match(1)} #{product}" } }
+    end
+
+    # Lets each command {#by_product_id} rewords use the replies scripted
+    # for the logged wording.
+    #
+    # @param run [ReplayTranscript]
+    # @param herb [String] herb1
+    # @param noun [String] the product noun
+    # @return [void]
+    def alias_by_product_id(run, herb, noun)
+      run.steps.filter_map(&:command).uniq.each do |logged|
+        sent = by_product_id([logged], herb, noun).first
+        game.alias_command(sent, as: logged) unless sent == logged
+      end
+    end
+
     context 'a gill glop crushed in the rustic mortar (6106:626-1090)' do
       let(:glop) { transcript('nezhiri_6106_626') }
       let(:inventory) { nezhiri_tools.merge(nezhiri_supplies, 'gill glop instructions' => haversack, 'dried georin' => haversack) }
@@ -4830,10 +4951,13 @@ RSpec.describe Remedy do
       let(:crush) { 'crush my glop with my rustic pestle' }
       # The first crush, by the herb's id; the log's 6106:703 named it.
       let(:first_crush) { first_crush_command('georin', 'rustic pestle') }
+      # Every later crush, by the georin's id, which the glop keeps.
+      let(:later_crush) { by_product_id([crush], 'georin', 'glop').first }
       # What remedy sends for the logged craft: the log's own commands, the
       # brine put added and the first crush by id.
       let(:glop_sends) do
-        logged_sends(glop, own, without: [685, 731]).insert(5, brine_put).map { |sent| sent == 'crush my georin with my rustic pestle' ? first_crush : sent }
+        sends = logged_sends(glop, own, without: [685, 731]).insert(5, brine_put).map { |sent| sent == 'crush my georin with my rustic pestle' ? first_crush : sent }
+        by_product_id(sends, 'georin', 'glop')
       end
       let(:brine_put) { 'put brine in my rustic mortar' }
       # remedy's own commands in the window, as the log has them.
@@ -4860,6 +4984,7 @@ RSpec.describe Remedy do
         [654, 659, 682].each { |line| script_step(glop, line) }
         script_step(glop, 688, after: ->(_game) { commons.release('georin') })
         game.alias_command(first_crush_command('georin', 'rustic pestle'), as: 'crush my georin with my rustic pestle')
+        alias_by_product_id(glop, 'georin', 'glop')
         script_step(glop, 703, lines: first_crush)
         game.fallback(crush, *glop.step(731).lines)
         game.alias_command(brine_put, as: 'put my brine in my mortar')
@@ -4873,7 +4998,7 @@ RSpec.describe Remedy do
         script_glop
         expect(run_remedy(glop_line)).to eq(:exited)
         expect(game.sent).to eq(glop_sends), game.report
-        expect(game.sent[4, 3]).to eq([first_crush, brine_put, crush])
+        expect(game.sent[4, 3]).to eq([first_crush, brine_put, later_crush])
         expect(game.sent).not_to include('combine my georin')
         expect(commons.calls.select { |name, item, *| name == 'DRCC.stow_crafting_item' && item == 'georin' }).to be_empty
         expect(remedy_messages).to eq(['Remedy: 12 uses left on the glop instructions.', 'Remedy: made 6 uses of gill glop.']) # 6106:669, 6106:1076
@@ -4905,7 +5030,9 @@ RSpec.describe Remedy do
             outcome = run_remedy(glop_line) { allow(DRC).to receive(:beep) }
             expect(outcome).to eq(:exited)
             expect(game.sent.last).to eq(first_crush)
-            expect(game.sent).not_to include(brine_put, crush)
+            # By id the first crush and a later one are the same command.
+            expect(game.sent).not_to include(brine_put)
+            expect(game.sent.count(first_crush)).to eq(1)
             expect(remedy_messages.last).to eq("Remedy: the game asks for brewer's brine, and none could be got. remedy does not buy brine; keep some in your #{haversack}. Stopping.")
             expect(commons.messages.first).to eq('DRCC: You seem to be missing: brine')
             expect(commons.calls.map(&:first)).not_to include('DRCT.order_item', 'DRCT.walk_to', 'DRCM.get_money_from_bank')
@@ -4930,7 +5057,7 @@ RSpec.describe Remedy do
         spoken = code(%(<preset id='speech'>Mallory says</preset>, "#{log('6106:708').text}"), from: '6106:708 as player speech (Remedy::NO_QUOTE)')
         script_glop(first_crush: [*glop.step(703).lines.first(2), spoken])
         expect(run_remedy(glop_line)).to eq(:exited)
-        expect(game.sent[4, 3]).to eq([first_crush, crush, brine_put])
+        expect(game.sent[4, 3]).to eq([first_crush, later_crush, brine_put])
         expect(game.flag_sets.select { |flag, _cite| flag == 'remedy-brine' }).to eq([%w[remedy-brine 6106:734]])
         expect(remedy_messages.last).to eq('Remedy: made 6 uses of gill glop.')
         expect(game.diagnostics).to be_empty
@@ -5061,6 +5188,7 @@ RSpec.describe Remedy do
         game.fallback(mix, *draught.step(227).lines)
         game.alias_command(brine_put, as: 'put brine in my bowl')
         game.alias_command(mix, as: 'mix my bowl with my mix stick')
+        alias_by_product_id(draught, 'junliar', 'draught')
         script_step(draught, 249, after: lambda { |replay|
           draught.script(replay, commands: /\A(?:mix my|smell my draught|turn my mixing bowl|push my draught|put my coal nugget in my mixing bowl|count my draught)/, from: 255)
         })
@@ -5070,7 +5198,7 @@ RSpec.describe Remedy do
       it 'adds the brine when the game asks, crafts on to the final touches (6102:426) and makes 6 uses, as the logged craft did (6102:458)' do
         script_draught
         expect(run_remedy(draught_line)).to eq(:exited)
-        expected = logged_sends(draught, own, without: [201, 227]).insert(5, brine_put, mix)
+        expected = by_product_id(logged_sends(draught, own, without: [201, 227]).insert(5, brine_put, mix), 'junliar', 'draught')
         expect(game.sent).to eq(expected), game.report
         expect(remedy_messages).to eq(['Remedy: 14 uses left on the draught instructions.', 'Remedy: made 6 uses of deep-sea draught.']) # 6102:185, 6102:458
         expect(game.diagnostics).to be_empty
@@ -6151,6 +6279,37 @@ RSpec.describe 'Remedy order, tools and inventory' do
     end
   end
 
+  describe Remedy::FinishedId do
+    subject(:finished) { described_class.new }
+
+    after { finished.stop }
+
+    let(:linked) { 'Applying the final touches, you complete working on <a exist="79995829" noun="poultices">some vigor poultices</a>.' }
+
+    it 'catches the id the final-touches line links, and passes the line through unchanged (2026-12-18 player log)' do
+      finished.watch
+      expect(DownstreamHook.run(linked)).to eq(linked)
+      expect(finished.id).to eq('79995829')
+    end
+
+    it 'catches nothing from a line without the link, or another line' do
+      finished.watch
+      DownstreamHook.run('Applying the final touches, you complete working on some vigor poultices.')
+      DownstreamHook.run('You need another splash of water to continue crafting <a exist="79962879" noun="poultices">some unfinished vigor poultices</a>.')
+      expect(finished.id).to be_nil
+    end
+
+    it 'forgets an id caught before when it watches again, and stops reading lines when stopped' do
+      finished.watch
+      DownstreamHook.run(linked)
+      finished.watch
+      expect(finished.id).to be_nil
+      finished.stop
+      DownstreamHook.run(linked)
+      expect(finished.id).to be_nil
+    end
+  end
+
   describe 'Remedy::Tools crafting commands' do
     let(:mortar) { Remedy::Tools.new(container: 'large mortar', stirrer: 'rounded pestle', verb: 'crush') }
     let(:cauldron) { Remedy::Tools.new(container: 'heavy cauldron', stirrer: 'mixing stick', verb: 'mix') }
@@ -6161,18 +6320,24 @@ RSpec.describe 'Remedy order, tools and inventory' do
     end
 
     it 'names the herb and the pestle of the first crush by id when their ids are known' do
-      expect(mortar.first_command('dried flower', herb_id: '79587073', stirrer_id: '79478172')).to eq('crush #79587073 with #79478172')
+      ids = Remedy::CraftIds.new(vessel: '77343324', stirrer: '79478172', product: nil)
+      expect(mortar.first_command('dried flower', herb_id: '79587073', ids: ids)).to eq('crush #79587073 with #79478172')
       expect(mortar.first_command('dried flower', herb_id: '79587073')).to eq('crush #79587073 with my rounded pestle')
-      expect(mortar.first_command('dried flower', stirrer_id: '79478172')).to eq('crush my dried flower with #79478172')
+      expect(mortar.first_command('dried flower', ids: ids)).to eq('crush my dried flower with #79478172')
     end
 
-    it 'names the pestle of every later crush by id when its id is known' do
-      expect(mortar.next_command('poultices', stirrer_id: '79478172')).to eq('crush my poultices with #79478172')
+    # 2026-12-18 player log: the unfinished vigor poultices kept the herb
+    # stack's id, #79829034, through the craft.
+    it 'names the product and the pestle of every later crush by id when their ids are known' do
+      ids = Remedy::CraftIds.new(vessel: '77343324', stirrer: '77343323', product: '79829034')
+      expect(mortar.next_command('poultices', ids: ids)).to eq('crush #79829034 with #77343323')
+      expect(mortar.next_command('poultices', ids: ids.with(product: nil))).to eq('crush my poultices with #77343323')
     end
 
-    it 'mixes a cauldron by name whatever ids are known' do
-      expect(cauldron.first_command('belradi', herb_id: '1', stirrer_id: '2')).to eq('mix my heavy cauldron with my mixing stick')
-      expect(cauldron.next_command('elixir', stirrer_id: '2')).to eq('mix my heavy cauldron with my mixing stick')
+    it 'mixes a cauldron with the vessel and the mixing stick by id when their ids are known' do
+      ids = Remedy::CraftIds.new(vessel: '41', stirrer: '42', product: '43')
+      expect(cauldron.first_command('belradi', herb_id: '1', ids: ids)).to eq('mix #41 with #42')
+      expect(cauldron.next_command('elixir', ids: ids)).to eq('mix #41 with #42')
     end
 
     it 'mixes the vessel itself, first and after, in a cauldron (the C01 run, 26:5896-6801)' do
