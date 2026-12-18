@@ -173,6 +173,30 @@ RSpec.describe Craft do
         expect(displayed_messages).not_to include(a_string_matching(/did not leave/))
       end
 
+      # 2026-12-18 Nelis log: craft threw the vigor poultices away by name,
+      # `put my poultices in my bucket`.
+      it 'throws the product away by the id the hand shows' do
+        allow(DRC).to receive(:wait_for_script_to_complete) do |name, _args|
+          next unless name == 'remedy'
+
+          $left_hand, $right_hand = remedy_hands
+          $hand_item_ids = { left: ['plovik unguent', '80105472'] }
+        end
+        expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error
+        expect(DRCI).to have_received(:dispose_trash).with('#80105472', nil, nil)
+      end
+
+      it 'looks for the catalyst in one feed listing, with no TAP' do
+        bag = double('feed duffel bag', id: '77343474', noun: 'bag', container?: true, closed?: false, in_selector: nil)
+        nugget = double('feed nugget', id: '79862047', long: 'a massive coal nugget', name: 'a massive coal nugget', noun: 'nugget',
+                                       relation: 'in', parent_item: bag, held?: false)
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: [nugget]))
+        allow(DRCI).to receive(:exists?)
+        expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error
+        expect(DRCI).not_to have_received(:exists?).with('coal nugget')
+        expect(craft).not_to have_received(:money_for_training?)
+      end
+
       it 'finds it in the right hand too' do
         remedy_hands.reverse!
         expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error

@@ -174,10 +174,10 @@ RSpec.describe Alchemy do
 
       expect(sent).to eq([
                            'count #20',
-                           'get #11 from mining pack', 'put #11 in grinder', 'get #20 from mining pack',
-                           'combine #41 with #20', 'count #20', 'put #20 in mining pack',
-                           'get #12 from mining pack', 'put #12 in grinder', 'get #20 from mining pack',
-                           'combine #42 with #20', 'count #20', 'put #20 in mining pack'
+                           'get #11 from #72628683', 'put #11 in grinder', 'get #20 from #72628683',
+                           'combine #41 with #20', 'count #20', 'put #20 in #72628683',
+                           'get #12 from #72628683', 'put #12 in grinder', 'get #20 from #72628683',
+                           'combine #42 with #20', 'count #20', 'put #20 in #72628683'
                          ])
       expect(stack_sizes['20']).to eq(42)
     end
@@ -202,7 +202,7 @@ RSpec.describe Alchemy do
       alchemy.prepare_ingredient(belradi)
 
       expect(DRC).not_to have_received(:message).with(/nothing came out/)
-      expect(sent).to eq(['get #11 from mining pack', 'put #11 in grinder', 'count #11', 'put #11 in mining pack'])
+      expect(sent).to eq(['get #11 from #72628683', 'put #11 in grinder', 'count #11', 'put #11 in #72628683'])
     end
 
     # 2026-12-18 Shard log: the room lists '<a exist="107066"
@@ -225,7 +225,7 @@ RSpec.describe Alchemy do
 
         alchemy.prepare_ingredient(blue_flower)
 
-        expect(sent.first(2)).to eq(['get #11 from mining pack', 'put #11 in #107066'])
+        expect(sent.first(2)).to eq(['get #11 from #72628683', 'put #11 in #107066'])
       end
 
       it 'names the grinder when the room lists two' do
@@ -246,7 +246,7 @@ RSpec.describe Alchemy do
 
       alchemy.prepare_ingredient(blue_flower)
 
-      expect(sent).to eq(['get #11 from mining pack', 'put #11 in grinder', 'count #41', 'put #41 in mining pack'])
+      expect(sent).to eq(['get #11 from #72628683', 'put #11 in grinder', 'count #41', 'put #41 in #72628683'])
     end
 
     it 'stops before the grinder when the prepared stacks already reach alchemy_prep_quantity' do
@@ -265,9 +265,9 @@ RSpec.describe Alchemy do
 
       alchemy.prepare_ingredient(blue_flower)
 
-      expect(sent).to eq(['count #20', 'get #11 from mining pack', 'put #11 in grinder', 'get #20 from mining pack',
-                          'combine #41 with #20', 'put #20 in mining pack', 'count #20',
-                          'count #41', 'put #41 in mining pack'])
+      expect(sent).to eq(['count #20', 'get #11 from #72628683', 'put #11 in grinder', 'get #20 from #72628683',
+                          'combine #41 with #20', 'put #20 in #72628683', 'count #20',
+                          'count #41', 'put #41 in #72628683'])
     end
 
     it 'matches a herb whose prepared name is its output, such as crushed belradi' do
@@ -277,7 +277,7 @@ RSpec.describe Alchemy do
 
       alchemy.prepare_ingredient(belradi)
 
-      expect(sent.first(3)).to eq(['count #20', 'get #11 from mining pack', 'put #11 in grinder'])
+      expect(sent.first(3)).to eq(['count #20', 'get #11 from #72628683', 'put #11 in grinder'])
     end
 
     # Review of #8404 (item 3): a forage and a prepare in one run. The
@@ -293,7 +293,7 @@ RSpec.describe Alchemy do
 
       instance.prepare_ingredient(blue_flower)
 
-      expect(sent.first(3)).to eq(['count #20', 'get #51 from mining pack', 'put #51 in grinder'])
+      expect(sent.first(3)).to eq(['count #20', 'get #51 from #72628683', 'put #51 in grinder'])
     end
 
     # Review of #8404 (item 4): the game lists fresh jadice as "some jadice
@@ -439,7 +439,7 @@ RSpec.describe Alchemy do
 
       instance.forage_ingredient(blue_flower)
 
-      expect(sent).to eq(['put #51 in mining pack', 'put #52 in mining pack'])
+      expect(sent).to eq(['put #51 in #72628683', 'put #52 in #72628683'])
     end
   end
 

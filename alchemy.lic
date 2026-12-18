@@ -106,7 +106,7 @@ class Alchemy
       # prepared stack of the same noun instead; its id is kept for a
       # prepare in the same run, which the snapshot taken before the forage
       # doesn't list.
-      put = DRCI.put_away_item?(id ? "##{id}" : ingredient['name'], @alchemy_herb_storage)
+      put = DRCI.put_away_item?(id ? "##{id}" : ingredient['name'], bag_ref(@alchemy_herb_storage))
       (@foraged ||= []) << id if put && id
       # Track the count down to make sure it stops when enough foraged.
       echo("quantity_needed = #{quantity_needed}") if @debug
@@ -165,7 +165,7 @@ class Alchemy
   #   herb_container by id, with their counts; kept up to date
   # @return [void]
   def prepare_stack(ingredient, id, counts)
-    return unless DRCI.get_item?("##{id}", @alchemy_herb_storage)
+    return unless DRCI.get_item?("##{id}", bag_ref(@alchemy_herb_storage))
 
     machine = ingredient['output'].include?('dried') ? 'press' : 'grinder'
     made = DRCI.id_into_hand(except: id, timeout: 2) do
@@ -182,10 +182,10 @@ class Alchemy
     stack = merge_into_partial(made, counts)
     size = count_stack(stack)
     if size >= FULL_STACK
-      DRCI.put_away_item?("##{stack}", @herb_container)
+      DRCI.put_away_item?("##{stack}", bag_ref(@herb_container))
       counts[stack] = size
     else
-      DRCI.put_away_item?("##{stack}", @alchemy_herb_storage)
+      DRCI.put_away_item?("##{stack}", bag_ref(@alchemy_herb_storage))
       counts[stack] = size if same_container?
     end
   end
@@ -212,7 +212,7 @@ class Alchemy
   # @return [String] the id of the stack in hand afterwards
   def merge_into_partial(made, counts)
     partial = counts.keys.find { |id| counts[id] < FULL_STACK }
-    return made unless partial && DRCI.get_item?("##{partial}", @herb_container)
+    return made unless partial && DRCI.get_item?("##{partial}", bag_ref(@herb_container))
 
     counts.delete(partial)
     reply = DRC.bput("combine ##{made} with ##{partial}", *COMBINE_REPLIES)
@@ -220,7 +220,7 @@ class Alchemy
     return held.first if reply.start_with?('You combine') && held.size == 1
 
     # Too large to add to, or not combined: the stack taken out goes back.
-    DRCI.put_away_item?("##{partial}", @herb_container)
+    DRCI.put_away_item?("##{partial}", bag_ref(@herb_container))
     counts[partial] = count_stack(partial)
     made
   end
@@ -269,6 +269,22 @@ class Alchemy
     ref = DRCI.worn_ref(container)
     bag = ref&.start_with?('#') && @snapshot[ref.delete_prefix('#')]
     bag ? bag.contents(:in) : nil
+  end
+
+  # How a put or get by id names a container setting: by the id of the one
+  # worn container it names (DRCI.worn_ref), so another container of that
+  # name can't take its place. Before, the stack went by id and the
+  # container by name ("put #80098672 in my duffel bag", 2026-12-18 Nelis
+  # log). An unset setting, or one that names no single worn container, is
+  # given as it is.
+  #
+  # @param container [String, nil] a container setting
+  # @return [String, nil] "#<id>", or the setting
+  def bag_ref(container)
+    return container if unset?(container)
+
+    ref = DRCI.worn_ref(container)
+    ref&.start_with?('#') ? ref : container
   end
 
   # @param container [String, nil] a container setting
