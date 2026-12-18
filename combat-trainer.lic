@@ -97,10 +97,12 @@ end
 # step put there, where a name would also match an item that was already in
 # hand, or one another script put there meanwhile.
 module CTHands
-  # An item in hand: its GameObj id (no "#"), and its name and noun as
+  # An item in hand: its GameObj id (no "#"), its name and noun as
   # DRC.left_hand/DRC.right_hand and DRC.left_hand_noun/DRC.right_hand_noun
-  # give them (the name shortened to its first and last words).
-  HeldItem = Data.define(:id, :name, :noun)
+  # give them (the name shortened to its first and last words), and its full
+  # name as the hand's GameObj gives it ("bronze throwing hammer", where
+  # +name+ is "bronze hammer").
+  HeldItem = Data.define(:id, :name, :noun, :full_name)
 
   # The GameObj ids of what the hands hold, left hand first. Reads the
   # GameObj hands only, so it sends no game command and is safe in
@@ -136,11 +138,13 @@ module CTHands
   # @example
   #   CTHands.held.map(&:noun) # => ["shield", "broadsword"]
   def self.held
+    left = GameObj.left_hand
+    right = GameObj.right_hand
     [
-      [id_of(GameObj.left_hand), DRC.left_hand, DRC.left_hand_noun],
-      [id_of(GameObj.right_hand), DRC.right_hand, DRC.right_hand_noun]
-    ].filter_map do |id, name, noun|
-      HeldItem.new(id: id, name: name, noun: noun) if id
+      [id_of(left), DRC.left_hand, DRC.left_hand_noun, left&.name],
+      [id_of(right), DRC.right_hand, DRC.right_hand_noun, right&.name]
+    ].filter_map do |id, name, noun, full_name|
+      HeldItem.new(id: id, name: name, noun: noun, full_name: full_name) if id
     end
   end
 
@@ -2903,13 +2907,15 @@ class SafetyProcess
   # The GameObj id of the item a drop or snatch line names: of the items the hands
   # held when #check_item_recovery last looked, the one that no hand holds now and
   # whose name agrees with +name+. A line can name the item in full ("Your war hammer
-  # falls to your feet.") or by its noun alone ("shield"): +name+ shortened as
-  # DRC.left_hand shortens a held item's name (DRC.fix_dr_bullshit: its first and last
-  # words) must equal that item's name, or +name+ must equal its noun. A noun shared by
-  # another item is not enough: after a switch from a throwing hammer to a war hammer
-  # that falls before this check runs again, the stored throwing hammer is the only
-  # item gone from the hands, and its noun matches. Reads the hands only; sends no
-  # game command.
+  # falls to your feet.") or by its noun alone ("shield"): +name+ must equal the
+  # item's full name as its hand's GameObj gave it, ignoring case, or its noun. A noun
+  # shared by another item is not enough: after a switch from a throwing hammer to a
+  # war hammer that falls before this check runs again, the stored throwing hammer is
+  # the only item gone from the hands, and its noun matches. Nor is the shortened name
+  # DRC.left_hand shows (DRC.fix_dr_bullshit: the first and last words): a bronze war
+  # hammer and a bronze throwing hammer both show "bronze hammer". A line that names
+  # the item with fewer words than its full name goes by +name+. Reads the hands only;
+  # sends no game command.
   #
   # @param name [String] the item as the game line names it ("steel broadsword", or
   #   the one word "shield")
@@ -2920,11 +2926,10 @@ class SafetyProcess
   #   dropped_item_id('steel broadsword') # => "41000011"
   def dropped_item_id(name)
     in_hand = CTHands.ids
-    shown = DRC.fix_dr_bullshit(name.to_s)
     gone = @held_at_last_check.select do |held|
       noun = held.noun.to_s
       !in_hand.include?(held.id) && !noun.empty? &&
-        (name.casecmp?(noun) || shown.casecmp?(held.name.to_s))
+        (name.casecmp?(noun) || name.casecmp?(held.full_name.to_s))
     end
     gone.one? ? gone.first.id : nil
   end

@@ -9926,8 +9926,8 @@ RSpec.describe CTHands do
       $right_hand = 'bundling rope'
       $hand_ids = { 'marble hide' => '41000003', 'bundling rope' => '41000002' }
 
-      expect(CTHands.new_since([nil, nil])).to eq([CTHands::HeldItem.new(id: '41000003', name: 'marble hide', noun: 'hide'),
-                                                   CTHands::HeldItem.new(id: '41000002', name: 'bundling rope', noun: 'rope')])
+      expect(CTHands.new_since([nil, nil])).to eq([CTHands::HeldItem.new(id: '41000003', name: 'marble hide', noun: 'hide', full_name: 'marble hide'),
+                                                   CTHands::HeldItem.new(id: '41000002', name: 'bundling rope', noun: 'rope', full_name: 'bundling rope')])
     end
 
     it 'does not count an item that only moved to the other hand' do
@@ -9955,8 +9955,8 @@ RSpec.describe CTHands do
       $right_hand = 'steel broadsword'
       $hand_ids = { 'target shield' => '41000010', 'steel broadsword' => '41000011' }
 
-      expect(CTHands.held).to eq([CTHands::HeldItem.new(id: '41000010', name: 'target shield', noun: 'shield'),
-                                  CTHands::HeldItem.new(id: '41000011', name: 'steel broadsword', noun: 'broadsword')])
+      expect(CTHands.held).to eq([CTHands::HeldItem.new(id: '41000010', name: 'target shield', noun: 'shield', full_name: 'target shield'),
+                                  CTHands::HeldItem.new(id: '41000011', name: 'steel broadsword', noun: 'broadsword', full_name: 'steel broadsword')])
     end
 
     it 'leaves out an empty hand and a held item with no id' do
@@ -11793,16 +11793,34 @@ RSpec.describe SafetyProcess do
         expect(DRCI).not_to have_received(:get_item_unsafe).with('#41000111')
       end
 
-      # DRC.right_hand shows a long name by its first and last words; the line gives it
-      # in full.
-      it 'takes the item by id when the line names it in full and the hand showed it shortened' do
-        safety = safety_after_tick(right: ['polished broadsword', '41000012'])
+      # DRC.right_hand shows a long name by its first and last words; the hand's GameObj
+      # and the line give it in full.
+      it 'takes the item by id when the line names it as the hand holds it in full' do
+        allow(DRC).to receive(:right_hand) { $right_hand && DRC.fix_dr_bullshit($right_hand) }
+        safety = safety_after_tick(right: ['polished steel broadsword', '41000012'])
         $right_hand = nil
         deliver('Your polished steel broadsword falls to your feet.')
 
         safety.execute(game_state)
 
         expect(DRCI).to have_received(:get_item_unsafe).with('#41000012').once
+      end
+
+      # A bronze war hammer and a bronze throwing hammer share their first and last
+      # words, so DRC.right_hand shows both as "bronze hammer". Setup stowed the war
+      # hammer and wielded the throwing hammer after the last check, and the throwing
+      # hammer fell before this one: the stored war hammer is the only item gone from
+      # the hands, but its full name is not the one the line gives.
+      it 'uses the name when the item gone from the hands only shares the first and last words of the one that fell' do
+        allow(DRC).to receive(:right_hand) { $right_hand && DRC.fix_dr_bullshit($right_hand) }
+        safety = safety_after_tick(right: ['bronze war hammer', '41000111'])
+        $right_hand = nil
+        deliver('Your bronze throwing hammer falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('bronze throwing hammer').once
+        expect(DRCI).not_to have_received(:get_item_unsafe).with('#41000111')
       end
 
       # An empty noun would match between any two characters that are not part
