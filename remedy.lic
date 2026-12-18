@@ -1048,12 +1048,17 @@ class Remedy
     end
 
     # Every later crafting command: a mortar crushes the product, any other
-    # vessel is mixed.
+    # vessel is mixed. A mortar's crush names the pestle by id when its id
+    # is known, as {#first_command} does, so no adjective and noun pair of
+    # the pestle's name can miss it.
     #
     # @param noun [String] the product noun
+    # @param stirrer_id [String, nil] the pestle's id; nil names it
     # @return [String]
-    def next_command(noun)
-      mortar? ? "#{verb} my #{noun} with my #{stirrer}" : "#{verb} my #{container} with my #{stirrer}"
+    def next_command(noun, stirrer_id: nil)
+      return "#{verb} my #{container} with my #{stirrer}" unless mortar?
+
+      "#{verb} my #{noun} with #{stirrer_id ? "##{stirrer_id}" : "my #{stirrer}"}"
     end
   end
 
@@ -3345,9 +3350,12 @@ class Remedy
     # @param noun [String] the product noun
     # @param handlers [Handlers] answers the Flags
     # @param magic [Magic] runs the crafting magic routine
-    def initialize(tools:, noun:, handlers:, magic:)
+    # @param stirrer_id [String, nil] the pestle's id, for a mortar's crush
+    #   ({Tools#next_command}); nil names it
+    def initialize(tools:, noun:, handlers:, magic:, stirrer_id: nil)
       @tools = tools
       @noun = noun
+      @stirrer_id = stirrer_id
       @handlers = handlers
       @magic = magic
       @command = nil
@@ -3440,7 +3448,7 @@ class Remedy
           return reply
         when :progress
           waitrt?
-          @command = @tools.next_command(@noun)
+          @command = @tools.next_command(@noun, stirrer_id: @stirrer_id)
           silent = 0
           @begun = true
         when :silent
@@ -4225,7 +4233,9 @@ class Remedy
   #   when a commons helper stops the script
   def craft(command, studied: false)
     handlers = Handlers.new(order: @order, tools: @tools, inventory: @inventory, water: @water, alcohol: @alcohol, brine: @brine)
-    @craft_loop = CraftLoop.new(tools: @tools, noun: @order.noun, handlers: handlers, magic: @magic)
+    # The stirrer is in hand here (create_item and the continue form fetch
+    # it first); a handler that stows it gets the same one back, same id.
+    @craft_loop = CraftLoop.new(tools: @tools, noun: @order.noun, handlers: handlers, magic: @magic, stirrer_id: @inventory.held_id(@tools.stirrer))
     case @craft_loop.run(command, studied: studied)
     when :unsuitable_herb
       stop("the game wants a more suitable type of herb than #{herb_in_vessel}: it refused #{@craft_loop.command.inspect}.")
