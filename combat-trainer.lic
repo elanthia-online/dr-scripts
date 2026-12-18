@@ -7012,13 +7012,14 @@ class TrainerProcess
   # "I could not find what you were referring to" to an id is read as the id being gone, and
   # "is already quite dead" as the creature having died (CTTargets.drop_replies); either way
   # the action goes to the next creature, CTTargets::RETARGET_LIMIT creatures at most. Each
-  # send waits CTTargets::ID_REPLY_TIMEOUT seconds for its reply. With no creature to pick
-  # nothing is sent. No other reply is acted on, an out-of-reach one included.
+  # send waits CTTargets::ID_REPLY_TIMEOUT seconds for its reply. "You must be closer" at a
+  # creature engaged with this character turns to it and sends once more
+  # (CTTargets.tactics_at_live). With no creature to pick nothing is sent.
   #
   # @return [void]
   # @note Sends game commands (bob, weave or circle #<id>).
   def tactics
-    sent = CTTargets.action_at_live(@ignored_npcs, $tactics_actions.sample) do |command, verb|
+    sent = CTTargets.tactics_at_live(@ignored_npcs, $tactics_actions.sample) do |command, verb|
       DRC.bput(command, CTTargets.id_reply_options, 'roundtime', 'There is nothing else', *CTTargets.drop_replies(verb), 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack')
     end
     echo('tactics: no creature to aim the tactics action at') if sent.nil? && $debug_mode_ct
@@ -8294,9 +8295,10 @@ class AttackProcess
   #
   # An action that acts on a creature (CTTargets::ACTION_VERBS: bob, weave, circle,
   # analyze, feint and the like) goes to a live creature by id, `<action> #<id>`, through
-  # CTTargets.action_at_live: the first creature that is not ignored, hidden or nameless,
-  # picked right before the send, and the next one when the reply says the id is gone or
-  # dead (CTTargets.drop_replies). With no creature to pick nothing is sent, and that
+  # CTTargets.tactics_at_live: a creature engaged with this character first, picked right
+  # before the send, and the next one when the reply says the id is gone or dead
+  # (CTTargets.drop_replies). "You must be closer" at a creature engaged with this
+  # character turns to it and sends once more before anything is engaged. With no creature to pick nothing is sent, and that
   # action is used up from the queue. Any other action (hide, stalk, perc mana) goes out
   # as written.
   #
@@ -8314,7 +8316,7 @@ class AttackProcess
         return
       end
 
-      sent = CTTargets.action_at_live(game_state.ignored_npcs, action) do |command, verb|
+      sent = CTTargets.tactics_at_live(game_state.ignored_npcs, action) do |command, verb|
         DRC.bput(command, DANCE_BPUT_OPTIONS.dup, *CTTargets.drop_replies(verb), *DANCE_ENGAGE_REPLIES, *DANCE_DONE_REPLIES)
       end
       unless sent
@@ -8323,7 +8325,12 @@ class AttackProcess
       end
 
       target, reply = sent
-      game_state.engage(prefer: target&.id) if DANCE_ENGAGE_REPLIES.include?(reply)
+      return unless DANCE_ENGAGE_REPLIES.include?(reply)
+
+      # Close on the creature the action went to only while it is engaged with this
+      # character; one fighting someone else is left to them, and the engage picks as
+      # CTTargets.pickable does.
+      game_state.engage(prefer: target && CTTargets.engaged?(target) ? target.id : nil)
     elsif !game_state.retreating?
       pause 1
     end
