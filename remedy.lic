@@ -1020,10 +1020,27 @@ class Remedy
     # The first crafting command: a mortar crushes the herb, any other
     # vessel is mixed.
     #
+    # A mortar's crush names the herb and the pestle by id when their ids
+    # are known: the stack just put in the mortar and the pestle just got.
+    # By name, "dried flower" (herb1 for dried red flowers) was answered
+    # "Crush what?" with the stack in the held mortar (2026-12-18 player
+    # log: `put #79587073 in my suirite mortar`, "You put your flowers in
+    # your suirite mortar.", then `crush my dried flower with my suirite
+    # pestle`, "Crush what?"), and remedy stopped. Either one is named as
+    # before when its id is unknown. The mix of any other vessel names no
+    # herb and is sent as before.
+    #
     # @param herb [String] herb1, now in the vessel
+    # @param herb_id [String, nil] the id of the stack put in the vessel
+    #   ({HerbGatherer#herb_id}); nil names the herb
+    # @param stirrer_id [String, nil] the pestle's id; nil names it
     # @return [String]
-    def first_command(herb)
-      mortar? ? "#{verb} my #{herb} with my #{stirrer}" : "#{verb} my #{container} with my #{stirrer}"
+    def first_command(herb, herb_id: nil, stirrer_id: nil)
+      return "#{verb} my #{container} with my #{stirrer}" unless mortar?
+
+      target = herb_id ? "##{herb_id}" : "my #{herb}"
+      tool = stirrer_id ? "##{stirrer_id}" : "my #{stirrer}"
+      "#{verb} #{target} with #{tool}"
     end
 
     # Every later crafting command: a mortar crushes the product, any other
@@ -2268,6 +2285,14 @@ class Remedy
     # to add more to." (25:30006).
     TOO_LARGE = 'too large to add'
 
+    # The id of the herb stack the last put sent whole into the vessel: a
+    # `put #<id>` answered "You put". Nil after a put by name, a refused id,
+    # or a put the vessel took only part of ("can only hold"): the stack in
+    # the vessel then has no id remedy has seen.
+    #
+    # @return [String, nil]
+    attr_reader :herb_id
+
     # @param inventory [Inventory] routes herb1 as a herb
     # @param minimum [Integer, nil] the herb quantity ({Order#herb_quantity}):
     #   the fewest pieces to put in, stopping short of them; nil gathers
@@ -2946,11 +2971,18 @@ class Remedy
     # ({Inventory#forget_id}, which keeps it while a hand still shows it),
     # so the next craft's get of the herb does not ask for the stack now in
     # the vessel by its id.
+    #
+    # That id is kept as {#herb_id}, for the first crush to name the stack
+    # in the mortar by it ({Tools#first_command}).
     def put_herb(herb, vessel, replies, id: nil)
+      @herb_id = nil
       id ||= @inventory.held_id(herb)
       if id
         reply = DRC.bput("put ##{id} in my #{vessel}", *replies, *Patterns::NOT_FOUND)
-        @inventory.forget_id(id) if reply == 'You put'
+        if reply == 'You put'
+          @inventory.forget_id(id)
+          @herb_id = id
+        end
         return reply unless reply.start_with?(Patterns::NOT_FOUND_REPLY)
       end
       DRC.bput("put #{herb} in my #{vessel}", *replies)
@@ -4173,7 +4205,7 @@ class Remedy
     end
     @inventory.fetch!(@tools.stirrer)
 
-    craft(@tools.first_command(@order.herb1), studied: true)
+    craft(@tools.first_command(@order.herb1, herb_id: gatherer.herb_id, stirrer_id: @inventory.held_id(@tools.stirrer)), studied: true)
   end
 
   # Runs the crafting loop from the first command; when the remedy is done,
