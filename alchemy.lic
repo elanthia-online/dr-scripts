@@ -169,7 +169,7 @@ class Alchemy
 
     machine = ingredient['output'].include?('dried') ? 'press' : 'grinder'
     made = DRCI.id_into_hand(except: id, timeout: 2) do
-      fput("put ##{id} in #{machine}")
+      fput("put ##{id} in #{machine_ref(machine)}")
       waitrt?
       true
     end
@@ -188,6 +188,19 @@ class Alchemy
       DRCI.put_away_item?("##{stack}", @alchemy_herb_storage)
       counts[stack] = size if same_container?
     end
+  end
+
+  # The press or grinder in the room, by its id when the room lists exactly
+  # one object with that noun (GameObj.loot), else by its noun. The room
+  # gives both their ids ('<a exist="107064" noun="press">dry press</a>'
+  # and '<a exist="107066" noun="grinder">plant grinder</a>', 2026-12-18
+  # Shard log), so the put can't reach another item of that noun.
+  #
+  # @param noun [String] "press" or "grinder"
+  # @return [String] "#<id>", or the noun
+  def machine_ref(noun)
+    found = Array(GameObj.loot).select { |obj| obj.noun == noun }
+    found.size == 1 && found.first.id ? "##{found.first.id}" : noun
   end
 
   # Combines the prepared stack in hand with a prepared stack from

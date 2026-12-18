@@ -205,6 +205,40 @@ RSpec.describe Alchemy do
       expect(sent).to eq(['get #11 from mining pack', 'put #11 in grinder', 'count #11', 'put #11 in mining pack'])
     end
 
+    # 2026-12-18 Shard log: the room lists '<a exist="107066"
+    # noun="grinder">plant grinder</a>' and '<a exist="107064"
+    # noun="press">dry press</a>'.
+    context 'with the grinder listed in the room' do
+      it 'puts the fresh stack in the grinder by its id' do
+        $room_loot = [OpenStruct.new(id: '107066', noun: 'grinder', name: 'plant grinder'), OpenStruct.new(id: '107064', noun: 'press', name: 'dry press')]
+        pack_holds('11' => 'some blue flowers')
+        stack_sizes['11'] = 6
+        allow_any_instance_of(Alchemy).to receive(:fput) do |_instance, command|
+          sent << command
+          next unless command == 'put #11 in #107066'
+
+          release('11')
+          stack_sizes['41'] = stack_sizes.delete('11')
+          hold('41')
+        end
+        allow_any_instance_of(Alchemy).to receive(:waitrt?)
+
+        alchemy.prepare_ingredient(blue_flower)
+
+        expect(sent.first(2)).to eq(['get #11 from mining pack', 'put #11 in #107066'])
+      end
+
+      it 'names the grinder when the room lists two' do
+        $room_loot = [OpenStruct.new(id: '107066', noun: 'grinder'), OpenStruct.new(id: '107067', noun: 'grinder')]
+        expect(alchemy.machine_ref('grinder')).to eq('grinder')
+      end
+
+      it 'names the press when the room lists none' do
+        $room_loot = [OpenStruct.new(id: '107066', noun: 'grinder')]
+        expect(alchemy.machine_ref('press')).to eq('press')
+      end
+    end
+
     it 'counts no fresh stack as prepared, so a pack of fresh flowers alone is still ground' do
       pack_holds('11' => 'some blue flowers')
       stack_sizes['11'] = 6
