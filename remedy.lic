@@ -1875,11 +1875,9 @@ class Remedy
 
     # Sends the add.
     #
-    # @param container [String] the crafting vessel
-    # @return [String] bput's matched reply, '' on a timeout
     # @param target [String] the vessel as the command names it: "#<id>"
     #   or "my <container>"
-    # @return [String] bput's reply
+    # @return [String] bput's matched reply, '' on a timeout
     def add_to(target)
       DRC.bput("#{verb} #{source} in #{target}", *Patterns::LIQUID_ADD_REPLIES)
     end
@@ -1894,7 +1892,8 @@ class Remedy
 
     # Refills the empty vessel poured from and pours once more.
     #
-    # @param container [String] the crafting vessel
+    # @param target [String] the crafting vessel as the command names it
+    #   ({#add_to})
     # @param inventory [Inventory] names the crafting container
     # @return [String] the reply to the second pour
     # @raise [SystemExit] when the refill finds no liquid, or the second
