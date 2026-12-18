@@ -67,6 +67,30 @@ module CTTargets
   end
 end
 
+# How combat-trainer finds an item by name among the objects in the room, the
+# one rule LootProcess's loot stows and AttackProcess's thrown-weapon pick-up
+# share.
+module CTItemNames
+  # The pattern that finds +name+ among item names: its words in order, any
+  # text between them, from the start of a word to the end of the name, so
+  # "ivory tooth" finds "yellowed ivory wolf tooth" and "throwing club" finds
+  # "steel throwing club", while "box" does not find "iron strongbox". A
+  # hyphen does not start a word here: "dart" does not find "iron blow-dart"
+  # and "spear" does not find "boar-spear", whose noun is the whole
+  # hyphenated word. Each word is escaped, so it matches as plain text: a
+  # name written as a regular expression ("(?:senci|tyrium) \w+") finds no
+  # item rather than the items it once matched.
+  #
+  # @param name [String] the item's name, not blank
+  # @return [Regexp] a new pattern on every call; a caller on a hot path keeps it
+  # @example
+  #   CTItemNames.pattern('throwing club').match?('steel throwing club') # => true
+  #   CTItemNames.pattern('dart').match?('iron blow-dart')              # => false
+  def self.pattern(name)
+    /(?<!-)\b#{name.split.map { |word| Regexp.escape(word) }.join('.*')}$/
+  end
+end
+
 # Scripts combat-trainer runs and waits on mid-hunt (tendme, locksmithing,
 # heal-remedy, yiamura). Each is started as combat-trainer's child, so Lich
 # stops it when combat-trainer dies, and pauses it while combat-trainer is
@@ -1362,20 +1386,17 @@ class LootProcess
     end
   end
 
-  # The pattern that finds a lootable among item names on the ground: its
-  # words in order, any text between them, from a word start to the end of
-  # the name, so "ivory tooth" finds "yellowed ivory wolf tooth" and "box"
-  # does not find "iron strongbox". Each word is escaped, so it matches as
-  # plain text: a profile entry written as a regular expression
-  # ("(?:senci|tyrium) \w+") finds no item rather than the items it once
-  # matched. Built once per lootable and kept, as stow_lootables runs on
-  # every loop tick.
+  # The pattern that finds a lootable among item names on the ground
+  # (CTItemNames.pattern: its words in order, from a word start to the end of
+  # the name, as plain text), so "ivory tooth" finds "yellowed ivory wolf
+  # tooth" and "box" does not find "iron strongbox". Built once per lootable
+  # and kept, as stow_lootables runs on every loop tick.
   #
   # @param item [String] a lootable from the lists, not blank, or the
   #   "<adjective> <noun>" a box is re-stowed by
   # @return [Regexp] the same Regexp object on every call for that lootable
   def loot_name_pattern(item)
-    (@loot_name_patterns ||= {})[item] ||= /\b#{item.split.map { |word| Regexp.escape(word) }.join('.*')}$/
+    (@loot_name_patterns ||= {})[item] ||= CTItemNames.pattern(item)
   end
   private :loot_name_pattern
 
@@ -6275,12 +6296,33 @@ class AttackProcess
     when 'What were you'
       # Workaround for a game bug when you lob an unblessed weapon at a noncorporeal mob
       # The weapon lands on the ground, not in the 'at feet' slot, and 'my' will not work
-      DRC.bput("get #{game_state.weapon_name}", 'You pick up', 'You get', 'spins back towards you, returning safely to your outstretched hand')
+      DRC.bput("get #{ground_pickup_target(game_state.weapon_name)}", 'You pick up', 'You get', 'spins back towards you, returning safely to your outstretched hand')
     when *bonded_invoke_success
       DRC.bput('swap', 'You move', 'You have nothing') if game_state.offhand?
     end
 
     game_state.action_taken
+  end
+
+  # How a pick-up from the ground names the weapon: by the id of the first object on the
+  # ground whose name holds +name+'s words in order, from a word start to the end of the
+  # name (CTItemNames.pattern, the rule stow_lootables finds loot by), so "throwing club"
+  # finds a "steel throwing club" and "dart" leaves an "iron blow-dart"; by +name+ itself
+  # when no such object is there. The ground is GameObj.loot, the linked
+  # objects of the room's object list, read when called, so call it right before the
+  # send. An item lying at your feet is not in the room's object list, and a room listing
+  # cut short ("and some other stuff") links only the objects before the cut; in both
+  # cases the name is used, as before.
+  #
+  # @api private
+  # @param name [String, nil] the weapon as the settings name it (GameState#weapon_name)
+  # @return [String, nil] "#<id>" for an object on the ground, else +name+ unchanged
+  def ground_pickup_target(name)
+    return name if name.to_s.strip.empty?
+
+    pattern = CTItemNames.pattern(name)
+    item = Array(GameObj.loot).find { |obj| pattern.match?(obj.name.to_s) }
+    item ? "##{item.id}" : name
   end
 
   # Gathers a thrown 'blades' weapon before the retrieve: sends 'stow blade', which picks
@@ -6485,7 +6527,7 @@ class AttackProcess
         when 'What were you'
           # Workaround for a game bug when you lob an unblessed weapon at a noncorporeal mob
           # The weapon lands on the ground, not in the 'at feet' slot, and 'my' will not work
-          DRC.bput("get #{weapon_name}", 'You pick up', 'You get', 'What were')
+          DRC.bput("get #{ground_pickup_target(weapon_name)}", 'You pick up', 'You get', 'What were')
         end
       end
 

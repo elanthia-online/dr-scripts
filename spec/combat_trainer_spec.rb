@@ -80,6 +80,7 @@ $weapon_buffs ||= ['Ignite', "Rutilor's Edge", 'Resonance']
 
 # CTGameLine first, as in the script: LootProcess's class body reads CTGameLine::LINE_START.
 load_lic_module('combat-trainer.lic', 'CTGameLine')
+load_lic_module('combat-trainer.lic', 'CTItemNames')
 load_lic_class('combat-trainer.lic', 'LootProcess')
 load_lic_class('combat-trainer.lic', 'GameState')
 load_lic_class('combat-trainer.lic', 'SetupProcess')
@@ -3572,6 +3573,36 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
         expect(sent).to eq(['jab left'])
         expect(game_state).not_to have_received(:engage)
+      end
+
+      # When 'get my dart' finds nothing, the dart is on the ground, where the room's
+      # object list links it (GameObj.loot), and the pick-up names it by id. The ids and
+      # names are fixtures in the shape lich-5 gives them.
+      context 'when the offhand dart lies on the ground' do
+        def dart_trainer
+          loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'dart' },
+                              aiming_trainables: ['Light Thrown'])
+        end
+
+        it "picks the dart up by its id when 'get my dart' finds nothing" do
+          game_state = dart_trainer
+          $room_loot = [OpenStruct.new(id: '38901225', noun: 'dart', name: 'iron-tipped dart')]
+          sent = answer_commands('get my dart' => 'What were you referring to?', 'get #38901225' => 'You pick up an iron-tipped dart.')
+
+          attack_before_the_shot.send(:attack_aimed, nil, game_state)
+
+          expect(sent).to eq(['lob left', 'get my dart', 'get #38901225'] * 3)
+        end
+
+        it 'picks the dart up by name, as before, when the ground holds no dart' do
+          game_state = dart_trainer
+          $room_loot = [OpenStruct.new(id: '38900001', noun: 'dartboard', name: 'cork dartboard')]
+          sent = answer_commands('get my dart' => 'What were you referring to?', 'get dart' => 'You pick up a dart.')
+
+          attack_before_the_shot.send(:attack_aimed, nil, game_state)
+
+          expect(sent).to eq(['lob left', 'get my dart', 'get dart'] * 3)
+        end
       end
     end
   end
@@ -7129,6 +7160,166 @@ RSpec.describe AttackProcess do
         build_attack.send(:attack_thrown, gs)
 
         expect(sent).to eq(['hurl', 'invoke'])
+      end
+    end
+
+    # When 'get my <weapon>' finds nothing, the weapon is on the ground, where the room's
+    # object list links it (GameObj.loot), and the pick-up names it by id. A thrown weapon
+    # that lands at your feet is not in that list (a hunt log's room object updates never
+    # held the throwing club lying at the thrower's feet), so the name stays the fallback.
+    # The ids and names are fixtures in the shape lich-5 gives them.
+    describe '#attack_thrown picking the weapon up from the ground by id' do
+      # One object on the ground, as GameObj.loot lists it.
+      def ground_object(id, noun, name)
+        OpenStruct.new(id: id, noun: noun, name: name)
+      end
+
+      def lobbed_dart
+        gs_double(thrown_attack_verb: 'lob', thrown_retrieve_verb: 'get my dart', weapon_name: 'dart')
+      end
+
+      it "picks the dart up by its id when 'get my dart' finds nothing and the dart is on the ground" do
+        $room_loot = [ground_object('38901225', 'dart', 'iron-tipped dart')]
+        sent = game_answers('get my dart' => 'What were you referring to?', 'get #38901225' => 'You pick up an iron-tipped dart.')
+
+        build_attack.send(:attack_thrown, lobbed_dart)
+
+        expect(sent).to eq(['lob', 'get my dart', 'get #38901225'])
+      end
+
+      it 'finds a weapon of several words by its whole name, words between: "throwing club" picks up the steel throwing club' do
+        $room_loot = [ground_object('38684527', 'club', 'steel throwing club')]
+        gs = gs_double(thrown_attack_verb: 'lob', thrown_retrieve_verb: 'get my throwing club', weapon_name: 'throwing club')
+        sent = game_answers('get my throwing club' => 'What were you referring to?')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent).to eq(['lob', 'get my throwing club', 'get #38684527'])
+      end
+
+      it 'finds the weapon with other words between its own: "light spear" picks up the light steel-tipped spear' do
+        $room_loot = [ground_object('38900536', 'spear', 'light steel-tipped spear')]
+        gs = gs_double(thrown_attack_verb: 'throw', thrown_retrieve_verb: 'get my light spear', weapon_name: 'light spear')
+        sent = game_answers('get my light spear' => 'What were you referring to?')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent.last).to eq('get #38900536')
+      end
+
+      it 'does not take an object whose name only ends with the weapon word: "spear" leaves a boarspear' do
+        $room_loot = [ground_object('38900536', 'boarspear', 'iron boarspear')]
+        gs = gs_double(thrown_attack_verb: 'throw', thrown_retrieve_verb: 'get my spear', weapon_name: 'spear')
+        sent = game_answers('get my spear' => 'What were you referring to?')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent.last).to eq('get spear')
+      end
+
+      # A hyphenated word is one noun: "get dart" names no blow-dart, so the id path must
+      # not hand one over either.
+      it 'does not take an object whose hyphenated noun ends with the weapon word: "dart" leaves an iron blow-dart' do
+        $room_loot = [ground_object('38900536', 'blow-dart', 'iron blow-dart')]
+        sent = game_answers('get my dart' => 'What were you referring to?')
+
+        build_attack.send(:attack_thrown, lobbed_dart)
+
+        expect(sent.last).to eq('get dart')
+      end
+
+      # No thrown weapon configured: the retrieve and the pick-up name nothing, as before,
+      # and the ground is not searched with an empty name, which every object would match.
+      it 'picks up nothing by id when no weapon name is set' do
+        $room_loot = [ground_object('38900001', 'rock', 'large rock')]
+        gs = gs_double(thrown_attack_verb: 'throw', thrown_retrieve_verb: 'get my ', weapon_name: nil)
+        sent = game_answers('get my ' => 'What were you referring to?')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent.last).to eq('get ')
+      end
+
+      it 'picks up the first dart the room lists when two lie on the ground, and leaves other objects alone' do
+        $room_loot = [ground_object('38900001', 'rock', 'large rock'),
+                      ground_object('38900536', 'dart', 'barbed dart'),
+                      ground_object('38901225', 'dart', 'iron-tipped dart')]
+        sent = game_answers('get my dart' => 'What were you referring to?')
+
+        build_attack.send(:attack_thrown, lobbed_dart)
+
+        expect(sent.last).to eq('get #38900536')
+      end
+
+      it 'does not take an object whose name only contains the weapon word: "dart" leaves a dartboard' do
+        $room_loot = [ground_object('38900001', 'dartboard', 'cork dartboard')]
+        sent = game_answers('get my dart' => 'What were you referring to?')
+
+        build_attack.send(:attack_thrown, lobbed_dart)
+
+        expect(sent).to eq(['lob', 'get my dart', 'get dart'])
+      end
+
+      it 'picks the object whose words match, not another of the same noun: "diamondique hhr\'ata" leaves a plain hhr\'ata' do
+        $room_loot = [ground_object('38900001', "hhr'ata", "plain hhr'ata"),
+                      ground_object('38900002', "hhr'ata", "diamondique hhr'ata")]
+        gs = gs_double(thrown_attack_verb: 'throw', thrown_retrieve_verb: "get my diamondique hhr'ata", weapon_name: "diamondique hhr'ata")
+        sent = game_answers("get my diamondique hhr'ata" => 'What were you referring to?')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent.last).to eq('get #38900002')
+      end
+
+      # A weapon name is plain text from the settings; one with parentheses must not
+      # turn into a pattern that finds other names.
+      it 'matches the weapon name as plain text: "dart (blunt)" does not find a "dart tipped blunt"' do
+        $room_loot = [ground_object('38900536', 'dart', 'dart tipped blunt')]
+        gs = gs_double(thrown_attack_verb: 'lob', thrown_retrieve_verb: 'get my dart (blunt)', weapon_name: 'dart (blunt)')
+        sent = game_answers('get my dart (blunt)' => 'What were you referring to?')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent.last).to eq('get dart (blunt)')
+      end
+
+      it 'picks the dart up by name, as before, when the ground holds no dart' do
+        $room_loot = [ground_object('38900001', 'rock', 'large rock')]
+        sent = game_answers('get my dart' => 'What were you referring to?', 'get dart' => 'You pick up a dart.')
+
+        build_attack.send(:attack_thrown, lobbed_dart)
+
+        expect(sent).to eq(['lob', 'get my dart', 'get dart'])
+      end
+
+      it 'picks the dart up by name when GameObj.loot is nil, before any room object list arrived' do
+        $room_loot = nil
+        sent = game_answers('get my dart' => 'What were you referring to?')
+
+        build_attack.send(:attack_thrown, lobbed_dart)
+
+        expect(sent).to eq(['lob', 'get my dart', 'get dart'])
+      end
+
+      it 'reads the ground again on every throw: the next throw picks up the dart lying there now' do
+        attack = build_attack
+        sent = game_answers('get my dart' => 'What were you referring to?')
+        $room_loot = [ground_object('38901225', 'dart', 'iron-tipped dart')]
+        attack.send(:attack_thrown, lobbed_dart)
+        $room_loot = [ground_object('38902000', 'dart', 'barbed dart')]
+
+        attack.send(:attack_thrown, lobbed_dart)
+
+        expect(sent).to eq(['lob', 'get my dart', 'get #38901225', 'lob', 'get my dart', 'get #38902000'])
+      end
+
+      it "leaves the ground alone when 'get my dart' picks the dart up from your feet" do
+        $room_loot = [ground_object('38901225', 'dart', 'iron-tipped dart')]
+        sent = game_answers('get my dart' => 'You pick up the dart lying at your feet.')
+
+        build_attack.send(:attack_thrown, lobbed_dart)
+
+        expect(sent).to eq(['lob', 'get my dart'])
       end
     end
 
@@ -18583,6 +18774,17 @@ RSpec.describe LootProcess do
 
       expect(sent).to eq(['stow strongbox'])
     end
+
+    # "stone" is a fixture entry, as a profile's loot_additions might add one;
+    # star-stone is from gem_nouns.
+    it 'does not start a word at a hyphen: a "blue star-stone" is stowed as "star-stone", never also as "stone"' do
+      DRRoom.room_objs = ['blue star-stone']
+      instance = build_loot_process(lootables: %w[stone star-stone])
+
+      loot(instance)
+
+      expect(sent).to eq(['stow star-stone'])
+    end
   end
 
   # Picking up ground loot by its GameObj id. GameObj.loot holds the linked
@@ -21497,6 +21699,36 @@ RSpec.describe 'GameState summoned-weapon store/restore' do
 
         expect(DRC).to have_received(:bput).with('app #901 quick', any_args)
       end
+    end
+  end
+end
+
+# CTItemNames: the one name rule LootProcess's loot stows and AttackProcess's
+# thrown-weapon pick-up share. The names are fixtures.
+RSpec.describe CTItemNames do
+  describe '.pattern' do
+    it 'finds the words in order with other words between them, up to the end of the name' do
+      expect(described_class.pattern('throwing club')).to match('steel throwing club')
+      expect(described_class.pattern('light spear')).to match('light steel-tipped spear')
+      expect(described_class.pattern('dart')).not_to match('dart tipped blunt')
+    end
+
+    it 'starts only at a word start, and a hyphen does not start one' do
+      expect(described_class.pattern('box')).not_to match('iron strongbox')
+      expect(described_class.pattern('dart')).not_to match('iron blow-dart')
+      expect(described_class.pattern('spear')).not_to match('boar-spear')
+      expect(described_class.pattern('star-stone')).to match('blue star-stone')
+    end
+
+    it 'matches each word as plain text' do
+      expect(described_class.pattern('st.ne')).not_to match('stone')
+      expect(described_class.pattern('dart (blunt)')).to match('iron dart (blunt)')
+    end
+
+    it 'is the pattern the loot stows use' do
+      instance = LootProcess.allocate
+
+      expect(instance.send(:loot_name_pattern, 'iron dart')).to eq(described_class.pattern('iron dart'))
     end
   end
 end
