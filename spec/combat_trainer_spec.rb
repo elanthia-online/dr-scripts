@@ -974,6 +974,36 @@ module RoomCreatures
     DRRoom.npcs = ['goblin', noun].sort
     Lich::DragonRealms::Creature._set_room([room_creature(1, 'goblin', 'a goblin'), room_creature(2, noun, name, **flags)])
   end
+
+  # A shadowling the game does not report hostile (a moon mage's pet) and one
+  # hostile creature per noun, ids 301 up, the shadowling 399. DRRoom.npcs,
+  # the room's noun list, lists all of them, as it lists every bolded
+  # creature in a live room.
+  #
+  # @param hostile_nouns [Array<String>] the hostile creatures beside it
+  # @return [Array<Lich::DragonRealms::CreatureInstance>] the seeded roster
+  def seed_beside_shadowling(*hostile_nouns)
+    hostile = hostile_nouns.each_with_index.map { |noun, index| room_creature(301 + index, noun) }
+    DRRoom.npcs = (hostile_nouns + ['shadowling']).sort
+    Lich::DragonRealms::Creature._set_room(hostile + [room_creature(399, 'shadowling', 'a shadowling', hostile: false)])
+  end
+
+  # A real GameState over the seeded roster: npcs, can_face?,
+  # is_offense_allowed? and construct? run their own code. It is not casting,
+  # dancing or in danger, no cooldown has started, it is no empath (so
+  # offense is allowed), and sort_by_rate_then_rank keeps the order it is
+  # given rather than ranking skills.
+  #
+  # @param ignored_npcs [Array<String>] the ignored_npcs setting
+  # @return [GameState]
+  def roster_game_state(ignored_npcs: [])
+    game_state = GameState.allocate
+    { ignored_npcs: ignored_npcs, is_empath: false, innocence_mode: false, construct_mode: false,
+      constructs: [], casting: false, dancing: false, danger: false, cooldown_timers: {} }
+      .each { |name, value| game_state.instance_variable_set(:"@#{name}", value) }
+    allow(game_state).to receive(:sort_by_rate_then_rank) { |skills| skills }
+    game_state
+  end
 end
 
 # Builds real GameStates the way combat-trainer does at start: the settings
@@ -7100,6 +7130,41 @@ RSpec.describe ManipulateProcess, 'built by initialize from the settings' do
     end
   end
 
+  # The targets are the Creature roster's hostile creatures (CTTargets.unignored):
+  # a bolded creature the game does not report hostile is in DRRoom.npcs but is
+  # neither counted towards manipulate_threshold nor manipulated.
+  describe 'targets from the Creature roster' do
+    include RoomCreatures
+
+    it 'does not count a shadowling the game does not report hostile towards a threshold of 2' do
+      seed_beside_shadowling('moradu')
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: 2)).execute(game_state)
+
+      expect(sent).to eq([])
+    end
+
+    it 'manipulates the moradu and not the shadowling beside it' do
+      seed_beside_shadowling('moradu')
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: 1)).execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #301'])
+    end
+
+    it 'leaves out the leopard ignored_npcs names by its full name, and manipulates the other' do
+      DRRoom.npcs = %w[leopard leopard]
+      seed_targets(room_creature(401, 'leopard', 'a spectral white leopard'), room_creature(402, 'leopard', 'a wild leopard'))
+      sent = bput_replying(took_hold, nothing_held)
+
+      ManipulateProcess.new(manipulate_settings(threshold: 1, ignored_npcs: ['spectral white leopard'])).execute(game_state)
+
+      expect(sent).to eq(['manipulate stop all', 'manipulate friendship #402'])
+    end
+  end
+
   describe 'manipulate_only_to_train' do
     it 'still manipulates at exactly 30/34 Empathy' do
       allow(DRSkill).to receive(:getxp).with('Empathy').and_return(30)
@@ -9906,6 +9971,132 @@ RSpec.describe AbilityProcess do
       allow(gs).to receive(:npcs).and_return(['rat'])
       build_ability(pounce_on_cooldown: true).execute(gs)
       expect(gs).not_to have_received(:pounce)
+    end
+  end
+
+  # Stomp, pounce and the battle-cry thresholds count the creatures
+  # game_state.npcs reads from the Creature roster: a bolded creature the
+  # game does not report hostile is in DRRoom.npcs but is not counted.
+  describe '#execute and #check_battle_cries counting the Creature roster' do
+    include RoomCreatures
+
+    # A barbarian AbilityProcess with stomp off cooldown (war-stomp-ready set).
+    #
+    # @return [AbilityProcess]
+    def stomp_ready_barbarian
+      DRStats.guild = 'Barbarian'
+      Flags.add('war-stomp-ready', 'ready')
+      Flags['war-stomp-ready'] = true
+      build_ability(stomp_on_cooldown: true)
+    end
+
+    # A ranger AbilityProcess with pounce off cooldown (pounce-ready set).
+    #
+    # @return [AbilityProcess]
+    def pounce_ready_ranger
+      DRStats.guild = 'Ranger'
+      Flags.add('pounce-ready', 'ready')
+      Flags['pounce-ready'] = true
+      build_ability(pounce_on_cooldown: true)
+    end
+
+    # An AbilityProcess whose one battle cry, Roar, has no target_enemy, so it
+    # goes to the first creature it can pick; fput and waitrt? are stubbed.
+    #
+    # @param ignored_npcs [Array<String>] the ignored_npcs setting
+    # @param thresholds [Hash{Symbol => Integer}] min_threshold: and max_threshold:
+    # @return [AbilityProcess]
+    def roar_ability(ignored_npcs: [], **thresholds)
+      ability = build_ability(battle_cries: [{ 'name' => 'Roar', 'command' => 'roar' }.merge(thresholds.transform_keys(&:to_s))],
+                              battle_cry_cycle: ['Roar'], ignored_npcs: ignored_npcs)
+      allow(ability).to receive(:waitrt?)
+      allow(ability).to receive(:fput)
+      ability
+    end
+
+    # A roster_game_state whose stomp and pounce are stubbed, so they can be
+    # checked for without sending anything.
+    #
+    # @return [GameState]
+    def stomping_game_state
+      game_state = roster_game_state
+      allow(game_state).to receive(:stomp)
+      allow(game_state).to receive(:pounce)
+      game_state
+    end
+
+    it 'does not stomp with only a shadowling the game does not report hostile in the room' do
+      seed_beside_shadowling
+      game_state = stomping_game_state
+
+      stomp_ready_barbarian.execute(game_state)
+
+      expect(game_state).not_to have_received(:stomp)
+    end
+
+    it 'stomps with a goblin beside the shadowling' do
+      seed_beside_shadowling('goblin')
+      game_state = stomping_game_state
+
+      stomp_ready_barbarian.execute(game_state)
+
+      expect(game_state).to have_received(:stomp)
+    end
+
+    it 'does not pounce with only a shadowling the game does not report hostile in the room' do
+      seed_beside_shadowling
+      game_state = stomping_game_state
+
+      pounce_ready_ranger.execute(game_state)
+
+      expect(game_state).not_to have_received(:pounce)
+    end
+
+    it 'pounces with a goblin beside the shadowling' do
+      seed_beside_shadowling('goblin')
+      game_state = stomping_game_state
+
+      pounce_ready_ranger.execute(game_state)
+
+      expect(game_state).to have_received(:pounce)
+    end
+
+    it 'uses a max_threshold 1 battle cry on the one goblin beside the shadowling' do
+      seed_beside_shadowling('goblin')
+      ability = roar_ability(max_threshold: 1)
+
+      ability.send(:check_battle_cries, roster_game_state)
+
+      expect(ability).to have_received(:fput).with('roar at #301')
+    end
+
+    it 'holds a max_threshold 1 battle cry back with two hostile goblins' do
+      seed_room_creatures('goblin', 'goblin')
+      ability = roar_ability(max_threshold: 1)
+
+      ability.send(:check_battle_cries, roster_game_state)
+
+      expect(ability).not_to have_received(:fput)
+    end
+
+    it 'holds a min_threshold 2 battle cry back with one goblin beside the shadowling' do
+      seed_beside_shadowling('goblin')
+      ability = roar_ability(min_threshold: 2)
+
+      ability.send(:check_battle_cries, roster_game_state)
+
+      expect(ability).not_to have_received(:fput)
+    end
+
+    it 'uses a max_threshold 1 battle cry when ignored_npcs names the other leopard by its full name' do
+      DRRoom.npcs = %w[leopard leopard]
+      Lich::DragonRealms::Creature._set_room([room_creature(401, 'leopard', 'a spectral white leopard'),
+                                              room_creature(402, 'leopard', 'a wild leopard')])
+      ability = roar_ability(max_threshold: 1, ignored_npcs: ['spectral white leopard'])
+
+      ability.send(:check_battle_cries, roster_game_state(ignored_npcs: ['spectral white leopard']))
+
+      expect(ability).to have_received(:fput).with('roar at #402')
     end
   end
 
@@ -18049,6 +18240,183 @@ RSpec.describe SpellProcess do
 
       expect(instance).not_to receive(:prepare_spell)
       instance.send(:check_offensive, gs)
+    end
+  end
+
+  # check_training and check_offensive count the creatures game_state.npcs
+  # reads from the Creature roster: live, hostile, named, not hidden, and not
+  # named by an ignored_npcs entry, by noun or by full name. A bolded
+  # creature the game does not report hostile is in DRRoom.npcs but is not
+  # counted, and is not a creature to cast at.
+  describe '#check_training and #check_offensive counting the Creature roster' do
+    let(:ward) { { 'abbrev' => 'ward', 'name' => 'Manifest Force', 'harmless' => true } }
+    let(:strike) { { 'abbrev' => 'strike', 'name' => 'Fire Shards', 'skill' => 'Targeted Magic' } }
+
+    # A SpellProcess with one training spell, due now, mana to spare and the
+    # skill below magic_exp_training_max_threshold.
+    #
+    # @param skill [String] the magic skill the spell trains
+    # @param spell [Hash] the spell data
+    # @param max_threshold [Integer, nil] training_spells_max_threshold
+    # @return [SpellProcess]
+    def training_caster(skill, spell, max_threshold: nil)
+      build_spell_process(training_spells: { skill => spell }, training_spells_max_threshold: max_threshold,
+                          release_cyclic_on_low_mana: nil, training_spell_mana_threshold: 0,
+                          magic_exp_training_max_threshold: 100, training_spells_wait: 45,
+                          training_cast_timer: Time.now - 1, training_cyclic_timer: Time.now - 1,
+                          disabled_spells: Set.new)
+    end
+
+    # A SpellProcess with one offensive spell and no offensive_spell_cycle.
+    #
+    # @param spell [Hash] the spell data
+    # @param ignored_npcs [Array<String>] the ignored_npcs setting
+    # @return [SpellProcess]
+    def offensive_caster(spell, ignored_npcs: [])
+      build_spell_process(offensive_spells: [spell], offensive_spell_cycle: [], offensive_spell_mana_threshold: 0,
+                          magic_exp_training_max_threshold: 100, disabled_spells: Set.new, ignored_npcs: ignored_npcs)
+    end
+
+    # Records the abbrev of every spell handed to prepare_spell, which is
+    # stubbed.
+    #
+    # @param caster [SpellProcess]
+    # @return [Array<String>] filled as the example runs
+    def record_preparations(caster)
+      prepared = []
+      allow(caster).to receive(:prepare_spell) { |data, *_rest| prepared << data['abbrev'] }
+      prepared
+    end
+
+    before(:each) do
+      DRStats.mana = 100
+      DRSpells._set_active_spells({})
+    end
+
+    it 'trains under training_spells_max_threshold 1 with one goblin beside a shadowling the game does not report hostile' do
+      seed_beside_shadowling('goblin')
+      caster = training_caster('Warding', ward, max_threshold: 1)
+      prepared = record_preparations(caster)
+
+      caster.send(:check_training, roster_game_state)
+
+      expect(prepared).to eq(['ward'])
+    end
+
+    it 'does not train under training_spells_max_threshold 1 with two hostile goblins' do
+      seed_room_creatures('goblin', 'goblin')
+      caster = training_caster('Warding', ward, max_threshold: 1)
+      prepared = record_preparations(caster)
+
+      caster.send(:check_training, roster_game_state)
+
+      expect(prepared).to eq([])
+    end
+
+    it 'trains under training_spells_max_threshold 1 when ignored_npcs names the other leopard by its full name' do
+      DRRoom.npcs = %w[leopard leopard]
+      Lich::DragonRealms::Creature._set_room([room_creature(401, 'leopard', 'a spectral white leopard'),
+                                              room_creature(402, 'leopard', 'a wild leopard')])
+      caster = training_caster('Warding', ward, max_threshold: 1)
+      prepared = record_preparations(caster)
+
+      caster.send(:check_training, roster_game_state(ignored_npcs: ['spectral white leopard']))
+
+      expect(prepared).to eq(['ward'])
+    end
+
+    it 'does not train Targeted Magic with only a shadowling the game does not report hostile in the room' do
+      seed_beside_shadowling
+      caster = training_caster('Targeted Magic', strike)
+      prepared = record_preparations(caster)
+
+      caster.send(:check_training, roster_game_state)
+
+      expect(prepared).to eq([])
+    end
+
+    it 'trains Targeted Magic with a goblin beside the shadowling' do
+      seed_beside_shadowling('goblin')
+      caster = training_caster('Targeted Magic', strike)
+      prepared = record_preparations(caster)
+
+      caster.send(:check_training, roster_game_state)
+
+      expect(prepared).to eq(['strike'])
+    end
+
+    it 'casts no offensive spell with only a shadowling the game does not report hostile in the room' do
+      seed_beside_shadowling
+      caster = offensive_caster(strike)
+      prepared = record_preparations(caster)
+
+      caster.send(:check_offensive, roster_game_state)
+
+      expect(prepared).to eq([])
+    end
+
+    it 'casts the offensive spell with a goblin beside the shadowling' do
+      seed_beside_shadowling('goblin')
+      caster = offensive_caster(strike)
+      prepared = record_preparations(caster)
+
+      caster.send(:check_offensive, roster_game_state)
+
+      expect(prepared).to eq(['strike'])
+    end
+
+    it 'holds a min_threshold 2 spell back with one goblin beside the shadowling' do
+      seed_beside_shadowling('goblin')
+      caster = offensive_caster(strike.merge('min_threshold' => 2))
+      prepared = record_preparations(caster)
+
+      caster.send(:check_offensive, roster_game_state)
+
+      expect(prepared).to eq([])
+    end
+
+    it 'casts a max_threshold 1 spell with one goblin beside the shadowling' do
+      seed_beside_shadowling('goblin')
+      caster = offensive_caster(strike.merge('max_threshold' => 1))
+      prepared = record_preparations(caster)
+
+      caster.send(:check_offensive, roster_game_state)
+
+      expect(prepared).to eq(['strike'])
+    end
+
+    it 'holds a max_threshold 1 spell back with two hostile goblins' do
+      seed_room_creatures('goblin', 'goblin')
+      caster = offensive_caster(strike.merge('max_threshold' => 1))
+      prepared = record_preparations(caster)
+
+      caster.send(:check_offensive, roster_game_state)
+
+      expect(prepared).to eq([])
+    end
+
+    it 'casts a max_threshold 1 spell when ignored_npcs names the other leopard by its full name' do
+      DRRoom.npcs = %w[leopard leopard]
+      Lich::DragonRealms::Creature._set_room([room_creature(401, 'leopard', 'a spectral white leopard'),
+                                              room_creature(402, 'leopard', 'a wild leopard')])
+      caster = offensive_caster(strike.merge('max_threshold' => 1), ignored_npcs: ['spectral white leopard'])
+      prepared = record_preparations(caster)
+
+      caster.send(:check_offensive, roster_game_state(ignored_npcs: ['spectral white leopard']))
+
+      expect(prepared).to eq(['strike'])
+    end
+
+    # must_be_true conditions read game_state.npcs as noun Strings.
+    it 'hands a must_be_true condition the roster nouns, without the shadowling' do
+      seed_beside_shadowling('goblin')
+      caster = offensive_caster(strike.merge('must_be_true' => "game_state.npcs == ['goblin']"))
+      caster.extend(load_lic_methods('combat-trainer.lic', 'ct_safe_eval'))
+      prepared = record_preparations(caster)
+
+      caster.send(:check_offensive, roster_game_state)
+
+      expect(prepared).to eq(['strike'])
     end
   end
 
