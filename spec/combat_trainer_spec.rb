@@ -7091,8 +7091,8 @@ RSpec.describe AttackProcess do
 
       # 'flying too high for you to attack' is the script's own pattern; no log line is
       # quoted for it. The FACE #id replies are real (Gorkus at the jeol moradus,
-      # 2026-12-12). A creature is flying when its <crtrStatus> says so; a bat whose
-      # status does not say so (yet) can still draw the reply.
+      # 2026-12-12). Only that reply marks a creature: the game flags flying wyverns and
+      # blight bats flying="1" in <crtrStatus>, and those are attacked like any other.
       context 'when the creature flies too high to attack' do
         def flying_bat(id = 801)
           Lich::DragonRealms::CreatureInstance.new(id, 'bat', 'cave bat', statuses: ['flying'])
@@ -7109,7 +7109,7 @@ RSpec.describe AttackProcess do
         let(:too_high) { 'The bat is flying too high for you to attack.' }
         let(:turned) { 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!' }
 
-        it 'turns to a creature that is not flying, by id, and does not wait' do
+        it 'turns to another creature by id, and does not wait' do
           Lich::DragonRealms::Creature._set_room([unflagged_bat, moradu(46502830)])
           attack, = attack_recording_fput
           sent = game_answers('attack #801'    => too_high,
@@ -7121,19 +7121,35 @@ RSpec.describe AttackProcess do
           expect(attack).not_to have_received(:pause)
         end
 
-        it 'never turns to a creature the ignored_npcs setting names, or to another flying one' do
+        it 'never turns to a creature the ignored_npcs setting names, but turns to one whose status says it flies' do
           pet = Lich::DragonRealms::CreatureInstance.new(905, 'warrior', 'lean alfar warrior')
           Lich::DragonRealms::Creature._set_room([pet, unflagged_bat, flying_bat(802), moradu(46502830)])
           attack, = attack_recording_fput
-          sent = game_answers('attack #801'    => too_high,
-                              'face #46502830' => turned)
+          sent = game_answers('attack #801' => too_high,
+                              'face #802'   => 'You turn to face a cave bat.')
 
           attack.send(:attack_melee, nil, gs_double(ignored_npcs: ['alfar warrior']))
 
-          expect(sent).to eq(['attack #801', 'face #46502830'])
+          expect(sent).to eq(['attack #801', 'face #802'])
         end
 
-        it 'sends nothing more and waits 5 seconds when every other creature is flying or ignored' do
+        # mrhoribu's two-flyer case on #8460: with both bats flagged flying, the second
+        # was never tried, and the first was attacked again after a 5 second wait.
+        it 'turns to and attacks the second of two flying creatures once the first flew too high' do
+          Lich::DragonRealms::Creature._set_room([flying_bat(801), flying_bat(802)])
+          attack, = attack_recording_fput
+          sent = game_answers('attack #801' => too_high,
+                              'face #802'   => 'You turn to face a cave bat.')
+          attack.send(:attack_melee, nil, gs_double)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack #801', 'face #802', 'attack #802'])
+          expect(attack).not_to have_received(:pause)
+        end
+
+        it 'sends nothing more and waits 5 seconds when every other creature is ignored' do
           pet = Lich::DragonRealms::CreatureInstance.new(905, 'warrior', 'lean alfar warrior')
           Lich::DragonRealms::Creature._set_room([pet, flying_bat])
           attack, = attack_recording_fput
@@ -7168,14 +7184,14 @@ RSpec.describe AttackProcess do
           expect(attack).to have_received(:pause).with(5)
         end
 
-        it 'attacks a creature on the ground before one whose status says it flies' do
+        it 'attacks a creature whose status says it flies like any other: the first in the roster' do
           Lich::DragonRealms::Creature._set_room([flying_bat, moradu(46502830)])
           attack, = attack_recording_fput
           sent = game_answers
 
           attack.send(:attack_melee, nil, gs_double)
 
-          expect(sent).to eq(['attack #46502830'])
+          expect(sent).to eq(['attack #801'])
         end
 
         it 'passes over the bat that flew too high on the next attack, while another creature is there' do
