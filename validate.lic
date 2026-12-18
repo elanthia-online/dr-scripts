@@ -1022,14 +1022,16 @@ class DRYamlValidator
   # for a string entry in item names as plain text, so such an entry matches
   # nothing and no item is looted for it. Written with the !ruby/regexp tag,
   # the entry is a Regexp and matches as a pattern. Regexp entries are not
-  # checked (Regexp#=== is false for anything but a String or Symbol).
+  # checked (Regexp#=== is false for anything but a String or Symbol). The
+  # suggested line doubles each apostrophe, as a single-quoted YAML scalar needs,
+  # so it can be copied into a profile as it is.
   #
   # @param settings [OpenStruct] the character's composed settings
   # @return [void]
   def assert_that_loot_additions_strings_are_not_regexps(settings)
     Array(settings.loot_additions).grep(REGEXP_SYNTAX).each do |entry|
       warn("loot_additions entry '#{entry}' is written as a regular expression, but a text entry is matched as plain text, " \
-           "so it matches no item. To match it as a pattern, write it as: - !ruby/regexp '/#{entry}/i'")
+           "so it matches no item. To match it as a pattern, write it as: - !ruby/regexp '/#{entry.gsub("'", "''")}/i'")
     end
   end
 
