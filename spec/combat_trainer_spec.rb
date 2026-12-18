@@ -5568,7 +5568,7 @@ RSpec.describe AttackProcess do
 
         line = replies.fetch(command, 'Roundtime: 3 sec.')
         deliver(line)
-        text = line.gsub(/<[^>]+>/, '').gsub('&lt;', '<').gsub('&gt;', '>')
+        text = line.gsub(/<[^>]+>|&lt;|&gt;/, '&lt;' => '<', '&gt;' => '>')
         $server_buffer << text
         game_reply([text], patterns)
       end
