@@ -9441,6 +9441,27 @@ RSpec.describe 'Remedy craft loop, liquids, herbs and finishing' do
 
   # Layer 13: the shop town and the purchase, as units, against
   # base-crafting.yaml's real remedies data.
+  describe 'Remedy.supply_named?' do
+    # @param long [String] a feed item's full name
+    def item(long)
+      double("feed item #{long}", long: long, name: long, noun: long.split.last)
+    end
+
+    it 'takes a name\'s last word as the noun and each other word as a word of the full name' do
+      expect(Remedy.supply_named?(item('a massive coal nugget'), 'coal nugget')).to be(true)
+      expect(Remedy.supply_named?(item('a massive coal nugget'), 'nugget')).to be(true)
+      expect(Remedy.supply_named?(item('some grain alcohol'), 'alcohol')).to be(true)
+      expect(Remedy.supply_named?(item('some water'), 'water')).to be(true)
+    end
+
+    it 'refuses an item of another noun, or one missing a word of the name' do
+      expect(Remedy.supply_named?(item('some coal dust'), 'coal nugget')).to be(false)
+      expect(Remedy.supply_named?(item('a large iron nugget'), 'coal nugget')).to be(false)
+      expect(Remedy.supply_named?(item('a waterskin'), 'water')).to be(false) # a TAP would take it
+      expect(Remedy.supply_named?(item('some water'), '')).to be(false)
+    end
+  end
+
   describe 'Remedy::Supplies' do
     let(:remedies) { YAML.load_file(File.expand_path('../data/base-crafting.yaml', __dir__), aliases: true)['remedies'] }
 
@@ -9491,6 +9512,37 @@ RSpec.describe 'Remedy craft loop, liquids, herbs and finishing' do
         supplies.buy_missing(water: plain_water, alcohol: plain_alcohol, catalyst: 'coal nugget')
         expect(calls).to be_empty
         expect(game.sent).to be_empty
+      end
+
+      # The inventory feed lists these items, each in an open duffel bag, or
+      # in hand for a "righthand" relation.
+      #
+      # @param items [Hash{String => String}] full name => relation ("in" or "righthand")
+      # @return [void]
+      def feed_lists(items)
+        bag = double('feed duffel bag', id: '77343474', noun: 'bag', container?: true, closed?: false, in_selector: nil)
+        listed = items.map do |long, relation|
+          double("feed item #{long}", id: long.hash.abs.to_s, long: long, name: long, noun: long.split.last, relation: relation,
+                                      parent_item: relation == 'in' ? bag : nil, held?: relation == 'righthand')
+        end
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: listed))
+      end
+
+      # 2026-12-18 Nelis log: craft tapped the coal nugget (19:49:22), then
+      # remedy tapped water, alcohol and the nugget again (19:49:50).
+      it 'looks for all three in one feed listing, with no TAP, and buys nothing when they are carried' do
+        feed_lists('some water' => 'in', 'some grain alcohol' => 'in', 'a massive coal nugget' => 'righthand')
+        allow(DRCI).to receive(:exists?)
+        supplies.buy_missing(water: plain_water, alcohol: plain_alcohol, catalyst: 'coal nugget')
+        expect(DRCI).not_to have_received(:exists?)
+        expect(calls).to be_empty
+      end
+
+      it 'buys the coal nugget the feed listing lacks' do
+        feed_lists('some water' => 'in', 'some grain alcohol' => 'in', 'some coal dust' => 'in')
+        allow(DRCI).to receive(:exists?).and_return(true)
+        supplies.buy_missing(water: plain_water, alcohol: plain_alcohol, catalyst: 'coal nugget')
+        expect(calls.first(2)).to eq([[:bank, '5 silver', 'Riverhaven'], [:order, 8785, 2]])
       end
 
       it 'never buys for a liquid poured from a vessel, nor for a catalyst other than coal' do

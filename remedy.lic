@@ -2027,10 +2027,17 @@ class Remedy
     #   follow-up): remedy is not told the recipe's liquid.
     #   A stocked order ({Order#stocked?}) does not call it: its caller
     #   has checked all three.
+    #
+    # All three are looked for in one inventory feed listing
+    # ({Remedy.supply_carried?}), not by a TAP each: craft.lic had just
+    # tapped the coal nugget itself, and remedy tapped water, alcohol and
+    # the nugget again 28 s later (2026-12-18 Nelis log, 19:49:22 and
+    # 19:49:50). With no listing, each is tapped as before.
     def buy_missing(water:, alcohol:, catalyst:)
-      buy('water') if water.plain? && !DRCI.exists?(water.source)
-      buy('alcohol') if alcohol.plain? && !DRCI.exists?(alcohol.source)
-      buy('coal') if COAL.include?(catalyst) && !DRCI.exists?(catalyst)
+      snapshot = Lich::Common::Inventory.refresh
+      buy('water') if water.plain? && !Remedy.supply_carried?(snapshot, water.source)
+      buy('alcohol') if alcohol.plain? && !Remedy.supply_carried?(snapshot, alcohol.source)
+      buy('coal') if COAL.include?(catalyst) && !Remedy.supply_carried?(snapshot, catalyst)
     end
 
     private
@@ -4176,6 +4183,38 @@ class Remedy
   # @return [Integer, nil] the number, or nil when the reply holds none (no
   #   reply within bput's timeout, or "I could not find what you were
   #   referring to.", 25:13762)
+  # Whether a supply is carried: in hand, or directly in an open container
+  # a get reaches ({HerbStacks.reachable?}), in an inventory feed listing,
+  # by its name ({.supply_named?}). With no listing it
+  # is tapped (DRCI.exists?), as before.
+  #
+  # @param snapshot [Lich::Common::Inventory::Snapshot, nil] the listing
+  # @param name [String] e.g. "water", "alcohol", "coal nugget"
+  # @return [Boolean]
+  # @todo Use the lich-5 helper once released (lich-5#2688, issue #8495).
+  def self.supply_carried?(snapshot, name)
+    return DRCI.exists?(name) unless snapshot
+
+    snapshot.all.any? { |item| supply_named?(item, name) && (item.held? || HerbStacks.reachable?(item)) }
+  end
+
+  # Whether a feed item is the supply a name means: the name's last word is
+  # the item's noun (a trailing "s" aside), and each other word is a word of
+  # the item's full name. "coal nugget" names "a massive coal nugget",
+  # "alcohol" names "some grain alcohol". Stricter than the game's TAP,
+  # which takes the last word as the start of a noun, so "water" would
+  # also name a waterskin.
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @param name [String]
+  # @return [Boolean]
+  def self.supply_named?(item, name)
+    words = name.to_s.downcase.split
+    return false if words.empty?
+
+    item.noun.to_s.downcase.delete_suffix('s') == words.last.delete_suffix('s') && (words[0..-2] - HerbStacks.full_name(item).split).empty?
+  end
+
   def self.counted(command, patterns)
     DRC.bput(command, *patterns)[/\d+/]&.to_i
   end

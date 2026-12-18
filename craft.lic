@@ -651,7 +651,7 @@ class Craft
       stock = herb_stock_number(recipe, herb)
       stock && !stock.to_s.empty?
     end
-    catalyst_on_hand = DRCI.exists?(catalyst)
+    catalyst_on_hand = supply_carried?(catalyst)
     needs_funds = buyable.any? || !catalyst_on_hand
     echo("Craft: brew buyable=#{buyable} catalyst_on_hand=#{catalyst_on_hand} needs_funds=#{needs_funds}") if @debug
 
@@ -698,7 +698,9 @@ class Craft
       echo("Craft: remedy did not leave #{recipe['name']} (#{recipe['noun']}) in hand. Stopping.")
       exit
     end
-    DRCI.dispose_trash(recipe['noun'], @worn_trashcan, @worn_trashcan_verb)
+    # By the id the hand shows, so no other item of the noun is thrown away.
+    product = DRCI.held_id(recipe['noun'])
+    DRCI.dispose_trash(product ? "##{product}" : recipe['noun'], @worn_trashcan, @worn_trashcan_verb)
     echo('Craft: brew complete') if @debug
   end
 
@@ -862,6 +864,31 @@ class Craft
     ids = snapshot.all.select { |item| herb_reachable?(item) && herb_full_name(item) == full_name }.map(&:id)
     echo("Craft: prepared_herb_count herb=#{herb} full_name=#{full_name} ids=#{ids}") if @debug
     ids.sum { |id| count_herb_stack(id) }
+  end
+
+  # Whether a supply (the catalyst) is carried: in hand, or directly in an
+  # open container a get reaches ({#herb_reachable?}), in one inventory
+  # feed listing, by its name: the name's last word is the item's noun (a
+  # trailing "s" aside) and each other word is a word of its full name
+  # ("coal nugget" names "a massive coal nugget", and "water" no
+  # waterskin, as the game's TAP would). With no listing it is
+  # tapped (DRCI.exists?), as before. remedy.lic then looks for its supplies
+  # the same way (Remedy.supply_carried?).
+  #
+  # @param name [String] e.g. "coal nugget"
+  # @return [Boolean]
+  # @todo Use the lich-5 helper once released (lich-5#2688, issue #8498).
+  def supply_carried?(name)
+    snapshot = Lich::Common::Inventory.refresh
+    return DRCI.exists?(name) unless snapshot
+
+    words = name.to_s.downcase.split
+    return false if words.empty?
+
+    snapshot.all.any? do |item|
+      item.noun.to_s.downcase.delete_suffix('s') == words.last.delete_suffix('s') && (words[0..-2] - herb_full_name(item).split).empty? &&
+        (item.held? || herb_reachable?(item))
+    end
   end
 
   # The base-ingredients.yaml entry a recipe herb names: the one ingredient
