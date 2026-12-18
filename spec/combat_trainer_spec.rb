@@ -80,6 +80,7 @@ $weapon_buffs ||= ['Ignite', "Rutilor's Edge", 'Resonance']
 
 # CTGameLine first, as in the script: LootProcess's class body reads CTGameLine::LINE_START.
 load_lic_module('combat-trainer.lic', 'CTGameLine')
+load_lic_module('combat-trainer.lic', 'CTTargets')
 load_lic_module('combat-trainer.lic', 'CTItemNames')
 load_lic_module('combat-trainer.lic', 'CTHands')
 load_lic_class('combat-trainer.lic', 'LootProcess')
@@ -93,7 +94,6 @@ load_lic_class('combat-trainer.lic', 'SpellProcess')
 load_lic_class('combat-trainer.lic', 'PetProcess')
 load_lic_class('combat-trainer.lic', 'TrainerProcess')
 load_lic_class('combat-trainer.lic', 'CombatTrainer')
-load_lic_module('combat-trainer.lic', 'CTTargets')
 load_lic_module('combat-trainer.lic', 'CTChildScript')
 
 # Shared setup for combat-trainer tests that need game state stubs.
@@ -22354,6 +22354,117 @@ RSpec.describe CTTargets do
   end
 end
 
+# CTTargets as the one place that picks the creature to act on and sends
+# FACE and ENGAGE. The creatures are seeded into the harness roster, so the
+# hostile and dead filters of Creature.targets apply as in lich-5.
+RSpec.describe 'CTTargets creature picks and FACE/ENGAGE sends' do
+  include GameLineFeed
+
+  let(:spawn) { Lich::DragonRealms::CreatureInstance.new(901, 'spawn', 'plague spawn') }
+  let(:moradu) { Lich::DragonRealms::CreatureInstance.new(902, 'moradu', 'jeol moradu') }
+  let(:other_moradu) { Lich::DragonRealms::CreatureInstance.new(903, 'moradu', 'jeol moradu') }
+  let(:dead_kobold) { Lich::DragonRealms::CreatureInstance.new(904, 'kobold', 'kobold', dead: true) }
+
+  before(:each) { Lich::DragonRealms::Creature._set_room([spawn, moradu, other_moradu, dead_kobold]) }
+
+  describe '.next_live' do
+    it 'is the first selectable creature when nothing is skipped' do
+      expect(CTTargets.next_live([])).to eq(spawn)
+      expect(CTTargets.next_live(['plague spawn'])).to eq(moradu)
+    end
+
+    it 'passes over the skipped ids, in roster order' do
+      expect(CTTargets.next_live([], [901])).to eq(moradu)
+      expect(CTTargets.next_live([], [901, 902])).to eq(other_moradu)
+    end
+
+    it 'is nil when every selectable creature is skipped, and never a dead one' do
+      expect(CTTargets.next_live([], [901, 902, 903])).to be_nil
+    end
+  end
+
+  describe '.with_noun' do
+    it 'is the first selectable creature with exactly that noun' do
+      expect(CTTargets.with_noun([], 'moradu')).to eq(moradu)
+      expect(CTTargets.with_noun([], 'moradus')).to be_nil
+    end
+
+    it 'is nil for an ignored or dead creature' do
+      expect(CTTargets.with_noun(['jeol moradu'], 'moradu')).to be_nil
+      expect(CTTargets.with_noun([], 'kobold')).to be_nil
+    end
+  end
+
+  describe '.dead?' do
+    it 'is true only for a creature the registry knows and flags dead' do
+      expect(CTTargets.dead?(904)).to be(true)
+      expect(CTTargets.dead?(902)).to be(false)
+    end
+
+    it 'is false for an id the registry does not know, and for nil' do
+      expect(CTTargets.dead?(999)).to be(false)
+      expect(CTTargets.dead?(nil)).to be(false)
+    end
+  end
+
+  describe '.face_command' do
+    it 'faces the first selectable creature with the noun by id' do
+      expect(CTTargets.face_command([], 'moradu')).to eq('face #902')
+    end
+
+    it 'faces by noun when no selectable creature has it' do
+      expect(CTTargets.face_command([], 'kobold')).to eq('face kobold')
+      expect(CTTargets.face_command(['jeol moradu'], 'moradu')).to eq('face moradu')
+    end
+  end
+
+  describe '.face_next' do
+    it "sends 'face next' with the caller's replies and returns what bput matched" do
+      allow(DRC).to receive(:bput).and_return('You turn')
+
+      expect(CTTargets.face_next('You turn', 'Face what')).to eq('You turn')
+      expect(DRC).to have_received(:bput).with('face next', 'You turn', 'Face what')
+    end
+  end
+
+  describe '.engage and .advancing?' do
+    # What CTTargets.engage returns when the game answers with +line+. The
+    # lines are real (Gorkus at the jeol moradu, 2026-12-12), save the one
+    # another player says.
+    def engage_with(line)
+      allow(DRC).to receive(:bput) { |_command, *patterns| game_reply([line], patterns) }
+      CTTargets.engage
+    end
+
+    it "sends 'engage' with every engage reply" do
+      allow(DRC).to receive(:bput).and_return('')
+
+      CTTargets.engage
+
+      expect(DRC).to have_received(:bput).with(
+        'engage',
+        /^You (are already|begin to) (stealthily )?(advanc(e|ing)|at melee)/,
+        /^There is nothing else/,
+        /is already quite dead/,
+        /^What do you want to advance towards/
+      )
+    end
+
+    it 'reads an advance, a quoted advance and a dead target apart' do
+      expect(CTTargets.advancing?(engage_with('You begin to advance on a jeol moradu.'))).to be(true)
+      expect(CTTargets.advancing?(engage_with('You are already advancing on a jeol moradu.'))).to be(true)
+      expect(CTTargets.advancing?(engage_with('Mallory says, "You begin to advance on a jeol moradu."'))).to be(false)
+      expect(CTTargets.advancing?(engage_with('The jeol moradu is already quite dead.'))).to be(false)
+    end
+
+    it 'counts a stealthy advance, but not standing at melee already or no reply' do
+      expect(CTTargets.advancing?('You begin to stealthily advance')).to be(true)
+      expect(CTTargets.advancing?('You are already at melee')).to be(false)
+      expect(CTTargets.advancing?('')).to be(false)
+    end
+  end
+end
+
 # CTTargets and creatures whose name has not arrived yet. <crtrStatus>
 # registers a creature by id first, with no noun and no name; the name comes
 # later from the room objects or assess. Until then no ignored_npcs entry can
@@ -28911,6 +29022,38 @@ RSpec.describe TrainerProcess, '#observe' do
     allow(DRCMM).to receive(:store_telescope?)
     trainer.send(:observe)
     expect(DRCMM).to have_received(:store_telescope?).with('telescope', {})
+  end
+end
+
+# TrainerProcess#analyze turns to the next creature after "Analyze what?" and
+# reads FACE NEXT's reply from the game line, so the patterns it waits for
+# decide whether the turn counts.
+RSpec.describe TrainerProcess, '#analyze FACE NEXT reply' do
+  include GameLineFeed
+
+  before(:each) { ct_setup }
+
+  it 'analyzes again when the game line says it turned to a new creature' do
+    trainer = TrainerProcess.allocate
+    trainer.instance_variable_set(:@analyze_retry_count, 0)
+    trainer.instance_variable_set(:@combat_training_abilities_target, 32)
+    allow(trainer).to receive(:waitrt?)
+    allow(DRSkill).to receive(:getxp).with('Tactics').and_return(0)
+    game_state = instance_double(GameState, can_engage?: true, engage: nil)
+    lines = {
+      'analyze'   => ['Analyze what?', 'Roundtime: 1 sec.'],
+      'face next' => ['You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!']
+    }
+    sent = []
+    allow(DRC).to receive(:bput) do |command, *patterns|
+      sent << command
+      game_reply([lines[command].size > 1 ? lines[command].shift : lines[command].first], patterns)
+    end
+
+    trainer.send(:analyze, game_state, 0)
+
+    expect(sent).to eq(['analyze', 'face next', 'analyze'])
+    expect(game_state).not_to have_received(:engage)
   end
 end
 
