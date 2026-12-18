@@ -447,8 +447,11 @@ module CTTargets
   end
 
   # The creature {.at_live} would send to next: a creature engaged with this
-  # character comes first (the first such in {.unignored} order), as the game
-  # picks for a bare command. With none, the first creature that nothing ties
+  # character comes first, as the game picks for a bare command, and among
+  # those one at melee ({.range_of}), then one whose range is not known, then
+  # one farther away, each in {.unignored} order. A single-target attack at an
+  # engaged creature not at melee drew "You aren't close enough to attack"
+  # 50-62% of the time in the canary logs, against 8-15% at melee. With none, the first creature that nothing ties
   # to another player ({.engaged_with_another?}), and no creature at all when
   # every one is fighting someone else: this character waits for one to
   # engage it instead of taking another player's (the game's own fallback,
@@ -480,7 +483,8 @@ module CTTargets
     preferred = candidates.find { |creature| creature.id == prefer }
     return preferred if preferred && (engaged?(preferred) || (engaged.empty? && !engaged_with_another?(preferred)))
 
-    engaged.first || candidates.find { |creature| !engaged_with_another?(creature) }
+    engaged.each_with_index.min_by { |creature, index| [range_rank(creature), index] }&.first ||
+      candidates.find { |creature| !engaged_with_another?(creature) }
   end
 
   # Sends a command at a live creature by id, picking the creature right
@@ -772,6 +776,111 @@ module CTTargets
   def self.engaged_with_another?(creature)
     at = @engaged_with_others&.[](creature.id.to_i)
     !at.nil? && Time.now - at <= OTHER_ENGAGEMENT_WINDOW
+  end
+
+  # The DownstreamHook that notes how far each creature is from this
+  # character ({.watch_ranges}).
+  RANGE_HOOK = 'combat-trainer-range'
+
+  # Above this many range marks, those older than {RANGE_KEEP} seconds are
+  # dropped, so the marks cannot grow past the creatures recently seen.
+  RANGE_PRUNE_AT = 64
+
+  # Seconds a range mark is kept once more than {RANGE_PRUNE_AT} are held.
+  RANGE_KEEP = 120
+
+  # Range lines, read from a line with its tags removed. A quote before the
+  # match (speech, ESP) means another player is talking, so it is not read.
+  # The creature is the first creature link in the line, except for
+  # "You close to ... range on <creature>", where it is the last.
+  RANGE_LINES = [
+    [/^[^"]*?closes to (melee|pole weapon) range on you\b/, :first],
+    [/^[^"]*?begins to (?:stealthily )?advance on you\b/, :first, 'advancing'],
+    [/^[^"]*?You close to (melee|pole weapon) range on\b/, :last],
+    [/^[^"]*?(?:is|are) (?:facing|behind|flanking|moving to flank|advancing on) you at (melee|pole weapon|missile) range\b/, :first],
+    [/^[^"]*?You \([^)]*\) are (?:facing|behind|flanking|advancing on) .+ at (melee|pole weapon|missile) range\b/, :first]
+  ].freeze
+
+  # This character has left combat with every creature (lich-5 DRC.retreat's
+  # RETREAT_ESCAPE_MESSAGES), so no range mark holds any more.
+  OUT_OF_COMBAT_LINE = /^[^"]*?(?:You retreat from combat|You sneak back out of combat|You are already as far away as you can get)/
+
+  # Starts noting each creature's range from this character (replacing a hook
+  # of that name left by an earlier run). Removed when the script dies
+  # (persist: false, and the before_dying block).
+  #
+  # @return [void]
+  def self.watch_ranges
+    @ranges = {}
+    DownstreamHook.add(RANGE_HOOK, proc { |server_string|
+      note_ranges(server_string)
+      server_string
+    }, persist: false)
+  end
+
+  # Stops noting ranges and forgets them.
+  #
+  # @return [void]
+  def self.stop_watching_ranges
+    DownstreamHook.remove(RANGE_HOOK)
+    @ranges = nil
+  end
+
+  # Notes a creature's range from each line that gives it ({RANGE_LINES}), and
+  # forgets every range when this character leaves combat ({OUT_OF_COMBAT_LINE}).
+  #
+  # @param server_string [String] raw XML from the game, as a DownstreamHook
+  #   receives it
+  # @return [void]
+  # @note Runs on the thread that reads the game, for every server string.
+  def self.note_ranges(server_string)
+    # A local reference: the watch can be stopped (the marks set to nil) on the
+    # script's thread while this runs on the thread that reads the game.
+    ranges = @ranges
+    return unless ranges && (server_string.include?(' range') || server_string.include?('advance on you') ||
+                             server_string.include?(' combat') || server_string.include?('as far away'))
+
+    now = Time.now
+    server_string.each_line do |line|
+      text = line.gsub(/<[^>]+>/, '')
+      if OUT_OF_COMBAT_LINE.match?(text)
+        ranges.clear
+        next
+      end
+      RANGE_LINES.each do |pattern, which, fixed|
+        m = pattern.match(text)
+        next unless m
+
+        ids = line.scan(CREATURE_LINK).flatten
+        id = which == :first ? ids.first : ids.last
+        ranges[id.to_i] = [fixed || m[1], now] if id
+        break
+      end
+    end
+    ranges.delete_if { |_id, (_range, at)| now - at > RANGE_KEEP } if ranges.size > RANGE_PRUNE_AT
+  end
+
+  # The creature's last known range from this character: 'melee',
+  # 'pole weapon', 'missile' or 'advancing'; nil when no line has given it or
+  # the watch is not running.
+  #
+  # @param creature [Lich::DragonRealms::CreatureInstance]
+  # @return [String, nil]
+  def self.range_of(creature)
+    @ranges&.[](creature.id.to_i)&.first
+  end
+
+  # Sort key that puts creatures at melee first, then those whose range is
+  # not known, then those known to be farther away.
+  #
+  # @param creature [Lich::DragonRealms::CreatureInstance]
+  # @return [Integer]
+  def self.range_rank(creature)
+    case range_of(creature)
+    when 'melee' then 0
+    when nil then 1
+    else 2
+    end
   end
 end
 
@@ -8871,8 +8980,8 @@ class CombatTrainer
   end
 
   # Builds the rest of the run from the settings: starts the room watch creature picks wait
-  # on (CTTargets.watch_room_refresh) and the watch for creatures fighting another player
-  # (CTTargets.watch_other_engagement), adds the ct-spellcast and last-stance
+  # on (CTTargets.watch_room_refresh), the watch for creatures fighting another player
+  # (CTTargets.watch_other_engagement) and the range watch (CTTargets.watch_ranges), adds the ct-spellcast and last-stance
   # flags, sets the default stance, reads the loop tick and debug mode, and builds the
   # GameState, the SafetyProcess and the combat processes (#make_processes). It leaves
   # #running and the stop flags alone: #initialize owns them, so a stop sent while this
@@ -8884,6 +8993,7 @@ class CombatTrainer
   def setup(settings)
     CTTargets.watch_room_refresh
     CTTargets.watch_other_engagement
+    CTTargets.watch_ranges
     Flags.add('ct-spellcast', '^Your formation of a targeting pattern around .+ has completed\.', CTGameLine.matcher('^Your target pattern has finished forming around the area'), '^You feel fully prepared to cast your spell\.', '^Your spell pattern snaps into shape with little preparation!')
 
     Flags.add('last-stance', /^Setting your Evasion stance to (?<evasion>\d+)%,.*your Parry stance to (?<parry>\d+)%,.*your Shield stance to (?<shield>\d+)%.*?You have (?<spare>\d+) stance points left/)
@@ -11894,6 +12004,7 @@ before_dying do
   DownstreamHook.remove(SpellProcess::PATTERN_TARGET_HOOK)
   CTTargets.stop_watching_room_refresh
   CTTargets.stop_watching_other_engagement
+  CTTargets.stop_watching_ranges
   Flags.delete('ct-pouch-full')
   Flags.delete('pouch-needs-tie')
   Flags.delete('container-full')
