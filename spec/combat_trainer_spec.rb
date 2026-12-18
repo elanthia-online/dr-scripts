@@ -12985,6 +12985,339 @@ RSpec.describe LootProcess do
       expect(DRC).to have_received(:bput).with('stow sapphire', any_args)
     end
   end
+
+  # What stow_lootables picks up from the ground: each lootable item the room
+  # holds, one stow per copy, in the order of the lootables list. It skips what
+  # GameState has marked unlootable, and boxes once box_loot_limit is reached.
+  # These hold however the items on the ground come to be found.
+  describe '#stow_lootables: what it picks up from the ground' do
+    include GameLineFeed
+
+    let(:sent) { [] }
+    let(:events) { [] }
+
+    # DRC.bput answers each command from replies (an Array gives one line per
+    # send of that command, in order), or puts the item away when the command
+    # is not listed, as GameLineFeed#game_reply picks the line. Every command
+    # and whirlwind step goes into events, in order.
+    def loot_with_replies(instance, game_state, replies = {})
+      allow(game_state).to receive(:sheath_whirlwind_offhand) { events << :sheath_offhand }
+      allow(game_state).to receive(:wield_whirlwind_offhand) { events << :wield_offhand }
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        events << command
+        reply = replies[command]
+        line = reply.is_a?(Array) ? reply.shift : reply
+        game_reply([line || "You put your #{command.delete_prefix('stow ')} in your traveler's pack."], patterns)
+      end
+      instance.send(:stow_lootables, game_state)
+    end
+
+    before(:each) do
+      %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      allow(DRCI).to receive(:get_item_unsafe).and_return(false)
+      $left_hand = nil
+      $right_hand = nil
+    end
+
+    after(:each) { DRRoom.room_objs = [] }
+
+    it 'stows each lootable item on the ground in the order of the lootables list, not the room' do
+      DRRoom.room_objs = ['tiny mint green bloodstone', 'tiny pink sapphire']
+      instance = build_loot_process(lootables: %w[sapphire bloodstone])
+      allow(instance).to receive(:pause)
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(sent).to eq(['stow sapphire', 'stow bloodstone'])
+    end
+
+    it 'sends one stow for each copy on the ground: two sapphires, two "stow sapphire"' do
+      DRRoom.room_objs = ['tiny pink sapphire', 'pale seahorse sapphire']
+      instance = build_loot_process(lootables: ['sapphire'])
+      allow(instance).to receive(:pause)
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(sent).to eq(['stow sapphire', 'stow sapphire'])
+    end
+
+    it 'leaves an item GameState marked unlootable on the ground and still stows the rest' do
+      DRRoom.room_objs = ['tiny pink sapphire', 'tiny mint green bloodstone']
+      instance = build_loot_process(lootables: %w[sapphire bloodstone])
+      allow(instance).to receive(:pause)
+      game_state = build_game_state
+      allow(game_state).to receive(:lootable?) { |item| item != 'sapphire' }
+
+      loot_with_replies(instance, game_state)
+
+      expect(sent).to eq(['stow bloodstone'])
+    end
+
+    it 'does nothing when loot_bodies is off: no stow, no whirlwind sheath, no pause' do
+      DRRoom.room_objs = ['tiny pink sapphire']
+      instance = build_loot_process(loot_bodies: false, lootables: ['sapphire'])
+      allow(instance).to receive(:pause)
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(events).to eq([])
+      expect(instance).not_to have_received(:pause)
+    end
+
+    it 'sends nothing, does not pause and does not glance when no lootable item is on the ground' do
+      DRRoom.room_objs = ['ice-edged sword', 'embroidery needle']
+      instance = build_loot_process(lootables: %w[sapphire bloodstone])
+      allow(instance).to receive(:pause)
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(events).to eq([])
+      expect(instance).not_to have_received(:pause)
+    end
+
+    it 'pauses a second after the stows before it checks the hands' do
+      DRRoom.room_objs = ['tiny pink sapphire']
+      instance = build_loot_process(lootables: ['sapphire'])
+      allow(instance).to receive(:pause)
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(instance).to have_received(:pause).with(1).once
+    end
+
+    it 'sheathes the whirlwind offhand once before the first stow and wields it once after the last' do
+      DRRoom.room_objs = ['tiny pink sapphire', 'tiny mint green bloodstone']
+      instance = build_loot_process(lootables: %w[sapphire bloodstone])
+      allow(instance).to receive(:pause)
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(events).to eq([:sheath_offhand, 'stow sapphire', 'stow bloodstone', :wield_offhand])
+    end
+
+    # Another player picks the second sapphire up between the room listing and
+    # the stow. "Stow what?" is one of the stow replies the script lists.
+    it 'carries on to the next item when a copy is gone before its stow ("Stow what?"), and marks nothing unlootable' do
+      DRRoom.room_objs = ['tiny pink sapphire', 'pale seahorse sapphire', 'tiny mint green bloodstone']
+      instance = build_loot_process(lootables: %w[sapphire bloodstone])
+      allow(instance).to receive(:pause)
+      game_state = build_game_state
+
+      loot_with_replies(instance, game_state,
+                        'stow sapphire' => ['You put your sapphire in your black pouch.',
+                                            "Stow what?  Type 'STOW HELP' for details."])
+
+      expect(events).to eq([:sheath_offhand, 'stow sapphire', 'stow sapphire', 'stow bloodstone', :wield_offhand])
+      expect(game_state).not_to have_received(:unlootable)
+    end
+
+    context 'with a box_loot_limit of 30' do
+      it 'leaves a box on the ground once 30 of 30 boxes are stowed, and still stows the gem beside it' do
+        DRRoom.room_objs = ['iron strongbox', 'tiny pink sapphire']
+        instance = build_loot_process(lootables: %w[strongbox sapphire], box_nouns: ['strongbox'],
+                                      box_loot_limit: 30, current_box_count: 30)
+        allow(instance).to receive(:pause)
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow sapphire'])
+      end
+
+      it 'stows the box that makes 30 of 30 when 29 are stowed' do
+        DRRoom.room_objs = ['iron strongbox', 'tiny pink sapphire']
+        instance = build_loot_process(lootables: %w[strongbox sapphire], box_nouns: ['strongbox'],
+                                      box_loot_limit: 30, current_box_count: 29)
+        allow(instance).to receive(:pause)
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow strongbox', 'stow sapphire'])
+        expect(instance.at_box_limit?).to be(true)
+      end
+    end
+
+    it 'stows a box however many are stowed when no box_loot_limit is set, as in base.yaml' do
+      DRRoom.room_objs = ['iron strongbox']
+      instance = build_loot_process(lootables: ['strongbox'], box_nouns: ['strongbox'],
+                                    box_loot_limit: nil, current_box_count: 500)
+      allow(instance).to receive(:pause)
+
+      loot_with_replies(instance, build_game_state)
+
+      expect(sent).to eq(['stow strongbox'])
+    end
+  end
+
+  # How stow_lootables finds a lootable item among DRRoom.room_objs, the item
+  # names from the room listing: the item's words in order, from a word start,
+  # ending the name. A room listing cut short ("and some other stuff") still
+  # relies on this name match. The room object names below are fixtures, not
+  # quoted game lines; the lootables are entries from data/base-items.yaml.
+  describe '#stow_lootables matching item names in DRRoom.room_objs' do
+    include GameLineFeed
+
+    let(:sent) { [] }
+
+    def loot(instance)
+      allow(instance).to receive(:pause)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        game_reply(["You put your #{command.delete_prefix('stow ')} in your traveler's pack."], patterns)
+      end
+      instance.send(:stow_lootables, build_game_state(sheath_whirlwind_offhand: nil, wield_whirlwind_offhand: nil))
+    end
+
+    def base_items(key)
+      YAML.unsafe_load_file(File.join(__dir__, '..', 'data', 'base-items.yaml'))[key]
+    end
+
+    before(:each) do
+      %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      allow(DRCI).to receive(:get_item_unsafe).and_return(false)
+      $left_hand = nil
+      $right_hand = nil
+    end
+
+    after(:each) { DRRoom.room_objs = [] }
+
+    it 'matches a two-word lootable with other words between its two words: "ivory tooth" in "yellowed ivory wolf tooth"' do
+      DRRoom.room_objs = ['yellowed ivory wolf tooth']
+      instance = build_loot_process(lootables: ['ivory tooth'])
+
+      loot(instance)
+
+      expect(sent).to eq(['stow ivory tooth'])
+    end
+
+    it 'matches only where the name ends: "gold coins" on the ground is stowed as "gold coins", never also as "gold coin"' do
+      DRRoom.room_objs = ['gold coins']
+      instance = build_loot_process(lootables: base_items('lootables'))
+
+      loot(instance)
+
+      expect(sent).to eq(['stow gold coins'])
+    end
+
+    it 'matches only from a word start: an "iron strongbox" is stowed as "strongbox", never also as "box"' do
+      DRRoom.room_objs = ['iron strongbox']
+      instance = build_loot_process(lootables: base_items('box_nouns'), box_nouns: base_items('box_nouns'))
+
+      loot(instance)
+
+      expect(sent).to eq(['stow strongbox'])
+    end
+  end
+
+  describe '#stow_loot with a loot_specials entry' do
+    include GameLineFeed
+
+    let(:game_state) { build_game_state }
+    let(:specials) { [{ 'name' => 'bloodstone', 'bag' => 'gem jar' }] }
+
+    before(:each) do
+      %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      allow(DRCI).to receive(:put_away_item?).and_return(true)
+      allow_any_instance_of(LootProcess).to receive(:pause)
+    end
+
+    it 'picks the item up and puts it in the bag the entry names, with no "stow" sent' do
+      allow(DRCI).to receive(:get_item_unsafe).with('bloodstone').and_return(true)
+      sent = bput_replying("You put your bloodstone in your traveler's pack.")
+      instance = build_loot_process(loot_specials: specials)
+
+      instance.send(:stow_loot, 'bloodstone', game_state)
+
+      expect(DRCI).to have_received(:put_away_item?).with('bloodstone', 'gem jar')
+      expect(sent).to eq([])
+    end
+
+    it 'stows an item no entry names the usual way, without picking it up for a bag' do
+      allow(DRCI).to receive(:get_item_unsafe).and_return(true)
+      sent = bput_replying('You put your sapphire in your black pouch.')
+      instance = build_loot_process(loot_specials: specials)
+
+      instance.send(:stow_loot, 'sapphire', game_state)
+
+      expect(DRCI).not_to have_received(:get_item_unsafe)
+      expect(DRCI).not_to have_received(:put_away_item?)
+      expect(sent).to eq(['stow sapphire'])
+    end
+
+    it 'does not put anything in the bag when the pick-up fails, and sends the usual stow' do
+      allow(DRCI).to receive(:get_item_unsafe).with('bloodstone').and_return(false)
+      sent = bput_replying("Stow what?  Type 'STOW HELP' for details.")
+      instance = build_loot_process(loot_specials: specials)
+
+      instance.send(:stow_loot, 'bloodstone', game_state)
+
+      expect(DRCI).not_to have_received(:put_away_item?)
+      expect(sent).to eq(['stow bloodstone'])
+    end
+
+    it 'stows the item it picked up the usual way when the bag will not take it' do
+      allow(DRCI).to receive(:get_item_unsafe).with('bloodstone').and_return(true)
+      allow(DRCI).to receive(:put_away_item?).with('bloodstone', 'gem jar').and_return(false)
+      sent = bput_replying('You put your bloodstone in your black pouch.')
+      instance = build_loot_process(loot_specials: specials)
+
+      instance.send(:stow_loot, 'bloodstone', game_state)
+
+      expect(sent).to eq(['stow bloodstone'])
+    end
+  end
+
+  # Each stow starts from clear flags, so a container-full, pouch-needs-tie or
+  # pouch-full line from an earlier stow never acts on this one.
+  describe '#stow_loot with a flag left set by an earlier stow' do
+    include GameLineFeed
+
+    let(:game_state) { build_game_state }
+
+    before(:each) do
+      %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
+      allow(DRCI).to receive(:get_item_unsafe).and_return(false)
+      allow(DRCI).to receive(:swap_out_full_gempouch?).and_return(true)
+      allow(DRCI).to receive(:tie_gem_pouch?).and_return(true)
+      allow_any_instance_of(LootProcess).to receive(:pause)
+    end
+
+    after(:each) { %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil } }
+
+    it 'ignores a stale pouch-full flag: no drop, no pouch swap, the gem stays lootable' do
+      Flags['ct-pouch-full'] = true
+      sent = bput_replying('You put your diamond in your black pouch.')
+      instance = build_loot_process
+
+      instance.send(:stow_loot, 'diamond', game_state)
+
+      expect(sent).to eq(['stow diamond'])
+      expect(DRCI).not_to have_received(:swap_out_full_gempouch?)
+      expect(game_state).not_to have_received(:unlootable)
+    end
+
+    it 'ignores a stale container-full flag: no drop, the item stays lootable' do
+      Flags['container-full'] = true
+      sent = bput_replying('You put your diamond in your black pouch.')
+      instance = build_loot_process
+
+      instance.send(:stow_loot, 'diamond', game_state)
+
+      expect(sent).to eq(['stow diamond'])
+      expect(game_state).not_to have_received(:unlootable)
+    end
+
+    it 'ignores a stale pouch-needs-tie flag: no tie, no second stow' do
+      Flags['pouch-needs-tie'] = true
+      sent = bput_replying('You put your diamond in your black pouch.')
+      instance = build_loot_process
+
+      instance.send(:stow_loot, 'diamond', game_state)
+
+      expect(sent).to eq(['stow diamond'])
+      expect(DRCI).not_to have_received(:tie_gem_pouch?)
+    end
+  end
 end
 
 # ###################################################################
