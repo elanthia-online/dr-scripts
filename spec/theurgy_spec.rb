@@ -406,4 +406,42 @@ RSpec.describe TheurgyActions do
       expect(DRC).to have_received(:bput).with('unroll my parchment', 'You reverently unroll', 'I could not find', 'What were you referring to')
     end
   end
+
+  # lich-5 DRCI.count_items_in_container rummages for the last word and then
+  # counts " <item name>" followed by a non-word character, so the name must
+  # match the item's in-game description word for word.
+  describe 'counting the golden parchment' do
+    let(:rummage_line) do
+      'You rummage through a vruna oilcloth rugursora looking for something similar to "parchment" ' \
+        'and see a pale golden prayer parchment.'
+    end
+
+    let(:actions) do
+      described_class.allocate.tap do |a|
+        a.instance_variable_set(:@settings, OpenStruct.new(tithe: false, theurgy_supply_levels: {}))
+        a.instance_variable_set(:@hometown, 'Shard')
+        a.instance_variable_set(:@data, { 'parchment_shop' => { 'id' => 1, 'method' => 'buy_parchment' } })
+        a.instance_variable_set(:@theurgy_supply_container, 'vruna rugursora')
+      end
+    end
+
+    let(:parchment) do
+      actions.all_rituals.find { |r| r[:method] == :embarass_myself }[:items].first
+    end
+
+    before do
+      allow(DRCI).to receive(:count_items_in_container) do |item, _container|
+        rummage_line.scan(/ #{item}\W/).size
+      end
+    end
+
+    it 'counts the pale golden prayer parchment already in the supply container' do
+      expect(actions.count(parchment)).to eq(1)
+    end
+
+    it 'does not restock a parchment that is already on hand' do
+      info = actions.collect_item_info([{ items: [parchment] }])
+      expect(info[parchment[:name]]).to include(count: 1, restock: false)
+    end
+  end
 end

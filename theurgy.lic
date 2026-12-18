@@ -136,7 +136,7 @@ class TheurgyActions
       method: :embarass_myself,
       items: [
         {
-          name: 'golden parchment',
+          name: 'golden prayer parchment',
           shop: @data['parchment_shop']
         }
       ]
@@ -849,10 +849,10 @@ class TheurgyActions
     return unless DRCI.inside?('parchment', @theurgy_supply_container)
 
     safe_walk_to @safe_room
-    DRCI.get_item_safe('golden parchment', @theurgy_supply_container)
+    DRCI.get_item_safe('golden prayer parchment', @theurgy_supply_container)
     fput 'invoke my parchment'
     waitfor_game_line 'You conclude'
-    DRCI.put_away_item?('golden parchment', @theurgy_supply_container)
+    DRCI.put_away_item?('golden prayer parchment', @theurgy_supply_container)
   end
 
   ### RESEARCH ###
