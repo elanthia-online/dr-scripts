@@ -8377,7 +8377,7 @@ class GameState
 
     # focus_threshold code: if all the weapons being trained are above focus_threshold,
     # @target_increment is set to 34 and @target_action_count to 1000.
-    # If at any time any weapon is at or below focus_threshold/2, parameters
+    # If at any time any weapon is below focus_threshold/2, parameters
     # are restored to yaml values.  The divide by 2 is hysterisis to prevent this
     # code from bouncing between the two states.  Focus_threshold has a min value of 10 to ensure
     # a decent minimum hysterisis band.
