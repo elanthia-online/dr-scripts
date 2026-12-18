@@ -2035,6 +2035,23 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       ap
     end
 
+    # Seen in game: an empty-handed ATTACK #<id> sometimes gets no reply at all, and
+    # with DRC.bput's 15 second default each one held the combat tick.
+    it 'waits ID_REPLY_TIMEOUT seconds for the reply to a melee attack by id, and both drop replies' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(77698936, 'moradu', 'jeol moradu')])
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Brawling' => '' }))
+      game_state.update_weapon_info('Brawling')
+      calls = []
+      allow(DRC).to receive(:bput) { |command, *patterns| calls << [command, patterns]; '' }
+
+      attack_process.send(:attack_melee, nil, game_state)
+
+      command, patterns = calls.find { |sent, _| sent.start_with?('attack') }
+      expect(command).to eq('attack #77698936')
+      expect(patterns.first).to eq({ 'timeout' => CTTargets::ID_REPLY_TIMEOUT })
+      expect(patterns).to include(CTTargets::DEAD_REPLY, CTTargets::NOT_FOUND_REPLY)
+    end
+
     it 'puts nothing away after a doublestrike when the offhand weapon could not be wielded' do
       Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'goblin', 'goblin')])
       allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
@@ -5358,6 +5375,18 @@ RSpec.describe GameState do
     let(:turned) { 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!' }
 
     context 'when the game sends no listed reply (DRC.bput times out)' do
+      # Seen in game: STOMP at a creature that dies as the stomp lands gets no reply at all.
+      it 'waits ID_REPLY_TIMEOUT seconds for the reply, not the bput default of 15' do
+        gs = ready_stomper
+        options = []
+        allow(DRC).to receive(:bput) { |_command, *patterns| options << patterns.first; '' }
+
+        gs.stomp
+
+        expect(options).to eq([{ 'timeout' => CTTargets::ID_REPLY_TIMEOUT }])
+        expect(CTTargets::ID_REPLY_TIMEOUT).to eq(3)
+      end
+
       it 'does not count a stomp, but waits for the ready line before stomping again' do
         gs = ready_stomper
         sent = bput_replying
@@ -5388,6 +5417,21 @@ RSpec.describe GameState do
         gs.engage
 
         expect(sent).to eq(['stomp #46509316', 'engage #46509316'])
+      end
+    end
+
+    # Seen in game: the stomped creature had melted away a few milliseconds before.
+    context 'when the game cannot find the stomped creature' do
+      it 'stomps the next creature' do
+        gs = ready_stomper
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(77645833, 'moradu', 'jeol moradu'),
+                                                Lich::DragonRealms::CreatureInstance.new(77645834, 'moradu', 'jeol moradu')])
+        replies = { 'stomp #77645833' => 'I could not find what you were referring to.', 'stomp #77645834' => togpower_leap }
+        sent = []
+        allow(DRC).to receive(:bput) { |command, *patterns| sent << command; game_reply([replies.fetch(command, '')], patterns) }
+
+        expect(gs.stomp).to be true
+        expect(sent).to eq(['stomp #77645833', 'stomp #77645834'])
       end
     end
 
@@ -27377,12 +27421,14 @@ RSpec.describe 'CTTargets creature picks and FACE/ENGAGE sends' do
 
       expect(DRC).to have_received(:bput).with(
         'engage #901',
+        { 'timeout' => CTTargets::ID_REPLY_TIMEOUT },
         CTTargets::ENGAGE_ADVANCE_REPLY,
         CTTargets::ENGAGE_NOTHING_REPLY,
         CTTargets::ENGAGE_DEAD_REPLY,
         CTTargets::ENGAGE_GONE_REPLY,
         CTTargets::ENGAGE_FACED_REPLY,
-        CTTargets::ENGAGE_IN_MELEE_REPLY
+        CTTargets::ENGAGE_IN_MELEE_REPLY,
+        CTTargets::NOT_FOUND_REPLY
       )
     end
 
@@ -27470,6 +27516,14 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
 
       expect(verbs.map { |verb| CTTargets.target_reply(verb, 'The void-black moth is already quite dead.') }).to all(eq(:dead))
       expect(CTTargets.target_reply('jab', 'Mallory says, "The moth is already quite dead."')).to be_nil
+    end
+
+    # Seen in game: STOMP, WEAVE and THRUST #<id> at a creature that had just melted away.
+    it 'reads "I could not find what you were referring to" as gone for any verb, but not when another player quotes it' do
+      verbs = %w[stomp weave thrust attack aim analyze]
+
+      expect(verbs.map { |verb| CTTargets.target_reply(verb, 'I could not find what you were referring to.') }).to all(eq(:gone))
+      expect(CTTargets.target_reply('stomp', 'Mallory says, "I could not find what you were referring to."')).to be_nil
     end
 
     it 'reads the out-of-reach reply for each tactical ability' do
@@ -27680,7 +27734,22 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
 
       expect(CTTargets::FACE_REPLY_TIMEOUT).to eq(3)
       expect(DRC).to have_received(:bput).with('face #901', { 'timeout' => 3 }, CTTargets::FACE_TURNED_REPLY,
-                                               CTTargets::FACE_GONE_REPLY, CTTargets::FACE_DEAD_REPLY)
+                                               CTTargets::FACE_ALREADY_REPLY, CTTargets::FACE_TOO_CLOSE_REPLY,
+                                               CTTargets::FACE_GONE_REPLY, CTTargets::FACE_DEAD_REPLY,
+                                               CTTargets::NOT_FOUND_REPLY)
+    end
+
+    # Seen in game: FACE #<id> drew these at once, and each waited out FACE_REPLY_TIMEOUT
+    # while neither was listed.
+    it 'takes "You are already facing" as faced, and "too closely engaged" as no turn, without trying another creature' do
+      Lich::DragonRealms::Creature._set_room([moradu(77552720), moradu(77552721)])
+      already = face_replies('face #77552720' => ['You are already facing the jeol moradu.'])
+      expect(CTTargets.face_live([])).to eq([:faced, 77552720])
+      expect(already).to eq(['face #77552720'])
+
+      too_close = face_replies('face #77552720' => ['You are too closely engaged and will have to retreat first.'])
+      expect(CTTargets.face_live([])).to eq([:none, nil])
+      expect(too_close).to eq(['face #77552720'])
     end
 
     it 'turns to the next creature when the first has melted away or died' do
@@ -27884,14 +27953,14 @@ RSpec.describe 'CTTargets dance, Tactics and fatigue actions' do
 
   describe '.drop_replies' do
     it 'lists the gone and dead replies of a verb, then the dead reply every verb can draw, not its out-of-reach reply' do
-      expect(CTTargets.drop_replies('bob')).to eq([CTTargets::FACE_GONE_REPLY, CTTargets::DEAD_REPLY])
-      expect(CTTargets.drop_replies('analyze')).to eq([CTTargets::ANALYZE_GONE_REPLY, CTTargets::DEAD_REPLY])
-      expect(CTTargets.drop_replies('engage')).to eq([CTTargets::ENGAGE_GONE_REPLY, CTTargets::DEAD_REPLY])
+      expect(CTTargets.drop_replies('bob')).to eq([CTTargets::FACE_GONE_REPLY, CTTargets::DEAD_REPLY, CTTargets::NOT_FOUND_REPLY])
+      expect(CTTargets.drop_replies('analyze')).to eq([CTTargets::ANALYZE_GONE_REPLY, CTTargets::DEAD_REPLY, CTTargets::NOT_FOUND_REPLY])
+      expect(CTTargets.drop_replies('engage')).to eq([CTTargets::ENGAGE_GONE_REPLY, CTTargets::DEAD_REPLY, CTTargets::NOT_FOUND_REPLY])
     end
 
-    it 'is the dead reply alone for nil and a verb with no gone or dead reply of its own' do
-      expect(CTTargets.drop_replies(nil)).to eq([CTTargets::DEAD_REPLY])
-      expect(CTTargets.drop_replies('feint')).to eq([CTTargets::DEAD_REPLY])
+    it 'is the dead and not-found replies alone for nil and a verb with no gone or dead reply of its own' do
+      expect(CTTargets.drop_replies(nil)).to eq(CTTargets::ID_DROP_REPLIES)
+      expect(CTTargets.drop_replies('feint')).to eq(CTTargets::ID_DROP_REPLIES)
     end
   end
 
