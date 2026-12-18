@@ -138,14 +138,18 @@ module CTTargets
   # too far away). Only replies seen in game are listed; {SYNTAX_REPLY}
   # applies to every verb and is not repeated here.
   TARGET_REPLIES = {
-    'face'    => { FACE_GONE_REPLY => :gone, FACE_DEAD_REPLY => :dead }.freeze,
-    'engage'  => { ENGAGE_GONE_REPLY => :gone, ENGAGE_DEAD_REPLY => :dead }.freeze,
-    'analyze' => { ANALYZE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
-    'smite'   => { SMITE_GONE_REPLY => :gone }.freeze,
-    'stalk'   => { STALK_GONE_REPLY => :gone }.freeze,
-    'bob'     => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
-    'weave'   => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
-    'circle'  => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze
+    'face'     => { FACE_GONE_REPLY => :gone, FACE_DEAD_REPLY => :dead }.freeze,
+    'engage'   => { ENGAGE_GONE_REPLY => :gone, ENGAGE_DEAD_REPLY => :dead }.freeze,
+    'analyze'  => { ANALYZE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'smite'    => { SMITE_GONE_REPLY => :gone }.freeze,
+    # The game's answers to a bare MANEUVER with nothing faced. Its answer to
+    # MANEUVER <name> #<id> at an id that is gone has not been seen yet;
+    # until it has, both are read as the id being gone.
+    'maneuver' => { SMITE_GONE_REPLY => :gone, FACE_GONE_REPLY => :gone }.freeze,
+    'stalk'    => { STALK_GONE_REPLY => :gone }.freeze,
+    'bob'      => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'weave'    => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'circle'   => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze
   }.freeze
 
   # The {.target_reply} answers that mean the id is no use any more, so
@@ -377,6 +381,8 @@ module CTTargets
   # @param prefer [Integer, nil] the id to advance on first while it can be
   #   picked (see {.pickable}), e.g. the creature that answered out of
   #   reach; nil advances on the first creature {.pickable} gives
+  # @param skip_ids [Array<Integer>] ids not to advance on, e.g. the creatures
+  #   that flew too high, which a melee attack passes over; not changed
   # @return [String, nil] what DRC.bput matched for the last ENGAGE #<id>
   #   sent, '' when no reply came in time; nil when no creature could be
   #   picked, so nothing was sent
@@ -384,8 +390,8 @@ module CTTargets
   # @example
   #   CTTargets.engage(@ignored_npcs)                        # sends "engage #46509316"
   #   CTTargets.engage(@ignored_npcs, prefer: @aim_target_id) # that creature first
-  def self.engage(ignored_npcs, prefer: nil)
-    _target, reply = at_live(ignored_npcs, 'engage', prefer: prefer) do |creature|
+  def self.engage(ignored_npcs, prefer: nil, skip_ids: [])
+    _target, reply = at_live(ignored_npcs, 'engage', skip_ids, prefer: prefer) do |creature|
       DRC.bput(command_at('engage', creature.id), *ENGAGE_REPLIES)
     end
     reply
@@ -7029,10 +7035,13 @@ class AttackProcess
 
     maneuver_success = false
     if charged_maneuver
+      # The maneuver passes over the same creatures the attack below does.
+      maneuver_skip_ids = melee_skip_ids(game_state)
       # If you're prioritizing doublestrike but only wielding one melee weapon
-      # then temporarily wield a second weapon offhand to perform the maneuver.
+      # then temporarily wield a second weapon offhand to perform the maneuver,
+      # as long as there is a creature to send it to.
       offhand_weapon_name = nil
-      if charged_maneuver.casecmp?('doublestrike') && DRC.left_hand.nil?
+      if charged_maneuver.casecmp?('doublestrike') && DRC.left_hand.nil? && CTTargets.pickable(game_state.ignored_npcs, maneuver_skip_ids)
         skill = game_state.determine_doublestrike_skill
         if skill
           echo "attack_melee::maneuver_doublestrike:skill: #{skill}" if $debug_mode_ct
@@ -7040,7 +7049,7 @@ class AttackProcess
         end
       end
 
-      maneuver_success = game_state.use_charged_maneuver(charged_maneuver)
+      maneuver_success = game_state.use_charged_maneuver(charged_maneuver, skip_ids: maneuver_skip_ids)
 
       if offhand_weapon_name
         game_state.sheath_offhand_weapon(skill)
@@ -8361,11 +8370,14 @@ class GameState
   # weapon, no target, no holes, timeout) would be the same for any combo, so it stops
   # there, as it did before these outcomes were told apart.
   ANALYZE_TRY_NEXT_COMBO = %i[unavailable cannot_repeat].freeze
-  # How many times one #use_charged_maneuver call may send each maneuver, its own retries
-  # (out of range, or a rush that met "already engaged") included. The out-of-range retry
-  # engages first, and #engage may start a shield rush through #use_charged_maneuver, so
-  # the count is kept per maneuver for the whole call, nested rushes included: a rush
-  # that keeps drawing "You aren't close enough to attack" stops at this many.
+  # How many attempts one #use_charged_maneuver call may make at each maneuver, its own
+  # retries (out of range, or a rush that met "already engaged") included. One attempt
+  # can name up to CTTargets::RETARGET_LIMIT creatures in turn when each answers gone, so
+  # one call sends a maneuver at most this many times that limit; an id the game called
+  # gone is not named again in the same call. The out-of-range retry engages first, and
+  # #engage may start a shield rush through #use_charged_maneuver, so the count is kept
+  # per maneuver for the whole call, nested rushes included: a rush that keeps drawing
+  # "You aren't close enough to attack" stops at this many.
   CHARGED_MANEUVER_ATTEMPTS = 3
   # Seconds a charged maneuver is held back after a reply that will not change on the
   # next pass (wrong or missing weapon or shield, left hand busy, not grappled): one
@@ -9178,25 +9190,28 @@ class GameState
 
   # Closes to melee when engaging is allowed: War Stomp, pounce or a shield
   # rush first when one is elected and goes off, else ENGAGE #<id> at a live
-  # creature, pausing 2 seconds while the advance runs. The creature is
-  # picked right before the ENGAGE, after any stomp, pounce or rush (see
-  # {#advance}).
+  # creature, pausing 2 seconds while the advance runs. The shield rush goes
+  # to +prefer+ while it can be picked (see {#rush}); the ENGAGE creature is
+  # picked the same way right before the ENGAGE, after any stomp, pounce or
+  # rush (see {#advance}). Stomp and pounce name no creature.
   #
-  # @param prefer [Integer, nil] the id to advance on first while it can be
-  #   picked, e.g. the creature that answered out of reach; nil advances on
+  # @param prefer [Integer, nil] the id to rush or advance on first while it
+  #   can be picked, e.g. the creature that answered out of reach; nil picks
   #   the first live creature that is not ignored, hidden or nameless
+  # @param skip_ids [Array<Integer>] ids not to rush or advance on, e.g. the
+  #   flying creatures a melee attack passes over
   # @return [Object, nil] nil when engaging is not allowed or an engage
   #   ability went off; else what the pause after an advancing reply
   #   returned, or nil when the reply was not an advance or no creature
   #   could be picked
   # @note Sends game commands (STOMP, POUNCE, MANEUVER or ENGAGE #<id>).
-  def engage(prefer: nil)
+  def engage(prefer: nil, skip_ids: [])
     return unless can_engage?
     return if stomp
     return if pounce
-    return if rush
+    return if rush(prefer: prefer, skip_ids: skip_ids)
 
-    advance(prefer)
+    advance(prefer, skip_ids)
   end
 
   # ENGAGE #<id> at a live creature without trying War Stomp, pounce or a
@@ -9215,7 +9230,17 @@ class GameState
     advance(prefer)
   end
 
-  def rush
+  # Sends the shield rush (the Shield Usage charged maneuver) through
+  # #use_charged_maneuver when offense is allowed, the left hand is free, a
+  # rush shield is set, rush_to_engage is on and the rush is off cooldown.
+  #
+  # @param prefer [Integer, nil] the id to rush first while it can be picked,
+  #   e.g. the creature a maneuver found out of reach
+  # @param skip_ids [Array<Integer>] ids not to rush
+  # @return [Boolean, nil] what #use_charged_maneuver returned; false when a
+  #   gate is shut; nil while retreating or loaded
+  # @note Sends game commands through #use_charged_maneuver.
+  def rush(prefer: nil, skip_ids: [])
     return false unless is_offense_allowed?
     return if retreating?
     return false if DRC.left_hand # Need your offhand to equip a shield
@@ -9224,7 +9249,7 @@ class GameState
     return false unless npcs.any? # We should have an NPC to rush
     return false unless @rush_to_engage && charged_maneuver_off_cooldown?(@charged_maneuvers['Shield Usage']) # ability is off cooldown and we've elected to use it
 
-    use_charged_maneuver(@charged_maneuvers['Shield Usage'])
+    use_charged_maneuver(@charged_maneuvers['Shield Usage'], skip_ids: skip_ids, prefer: prefer)
   end
 
   # Starts a War Stomp on the current target (to close to melee, or on cooldown, as the
@@ -9781,43 +9806,66 @@ class GameState
     maneuver
   end
 
-  # Sends MANEUVER <maneuver> and records its cooldown when it lands.
+  # Sends MANEUVER <maneuver> #<id> at a live creature, the id last, and records the
+  # maneuver's cooldown when it lands.
   #
-  # Out of range (the ct-attack-out-of-range flag) engages and tries again; a shield rush
-  # told the creature is already engaged retreats and tries again, or with
-  # rush_retreat_skip waits 10 seconds instead. Each maneuver is sent at most
-  # CHARGED_MANEUVER_ATTEMPTS times per outermost call, counting the shield rushes that
-  # #engage starts from inside the out-of-range retry (and their own retries), so the
-  # engage -> #rush -> #use_charged_maneuver loop cannot start the count again at zero.
-  # The count is cleared when the outermost call returns or raises. Using up the attempts
-  # is echoed once per outermost call, and only when $debug_mode_ct is on (it gives up
-  # silently otherwise, as it always did).
+  # The creature is picked with CTTargets.pickable (live, hostile, not ignored, hidden,
+  # nameless or in +skip_ids+; +prefer+ first while it can be picked) before the rush
+  # shield is wielded, and picked again right before the send through CTTargets.at_live.
+  # With no creature to pick nothing is sent (no shield wielded) and it returns false,
+  # leaving the ready time alone. "What are you trying to attack?" or "Face what?" drops
+  # that id and the maneuver goes to the next creature, CTTargets::RETARGET_LIMIT
+  # creatures at most; those sends together count as one attempt below, and an id
+  # dropped this way is not named again by the retries. A "Face what?" reply also clears
+  # the ct-face-what flag, which here only means the id was gone.
+  #
+  # Out of range (the ct-attack-out-of-range flag) engages that creature by id (a shield
+  # rush #engage starts goes to it too, passing over +skip_ids+) and tries the maneuver
+  # at it again; a shield rush told the creature is already engaged retreats and tries
+  # that creature again, or with rush_retreat_skip waits 10 seconds instead.
+  # Each maneuver gets at most CHARGED_MANEUVER_ATTEMPTS attempts per outermost call,
+  # counting the shield rushes that #engage starts from inside the out-of-range retry
+  # (and their own retries), so the engage -> #rush -> #use_charged_maneuver loop cannot
+  # start the count again at zero. The count is cleared when the outermost call returns
+  # or raises. Using up the attempts is echoed once per outermost call, and only when
+  # $debug_mode_ct is on (it gives up silently otherwise, as it always did).
   #
   # A reply that will not change on the next pass (no suitable weapon, empty hands, no
-  # shield, left hand busy, not grappled) holds the maneuver back for
+  # shield, left hand busy, not grappled, or "You cannot figure out how to do that", the
+  # game not making out the maneuver with an id) holds the maneuver back for
   # CHARGED_MANEUVER_FAILURE_BACKOFF seconds and tells the user once (see
   # #report_charged_maneuver_failure). No listed reply at all (a bput timeout) holds it
   # back for CHARGED_MANEUVER_NO_REPLY_BACKOFF seconds. "You must rest a bit longer"
   # moves the ready time CHARGED_MANEUVER_REST_LONGER seconds past the later of the
-  # stored ready time and now. No target to face, an unloaded ranged weapon and aiming
-  # return false and leave the ready time alone. When the rush
+  # stored ready time and now. Nothing to face or attack, an unloaded ranged weapon and
+  # aiming return false and leave the ready time alone. When the rush
   # #engage sends is this maneuver and returns true (landed, or deferred by
   # rush_retreat_skip), the out-of-range retry stops there and returns true; when that
   # rush fails (for example "rest a bit longer"), the retry goes on.
   #
   # @param maneuver [String, nil] the maneuver name ('rush', 'cleave', ...); nil sends
   #   nothing
-  # @param attempts [Integer] sends of +maneuver+ already made (the retries pass it up by
-  #   one); counted against CHARGED_MANEUVER_ATTEMPTS
-  # @return [Boolean] true when the maneuver landed, or when a rush met "already engaged"
-  #   with rush_retreat_skip on (retried in 10 seconds), on this send or on the nested
-  #   rush #engage sent for the out-of-range retry; false when the game refused it (for
-  #   example "rest a bit longer") or it used up its attempts; nil when the reply matched
-  #   nothing (a bput timeout)
-  # @note Sends game commands (maneuver, engage, retreat), wields and stows the rush
-  #   shield, waits for roundtime, moves this maneuver's entry in #cooldown_timers on
-  #   success and on the failures above, and may print one DRC.message.
-  def use_charged_maneuver(maneuver, attempts = 0)
+  # @param attempts [Integer] attempts at +maneuver+ already made (the retries pass it up
+  #   by one); counted against CHARGED_MANEUVER_ATTEMPTS
+  # @param skip_ids [Array<Integer>] creature ids not to send it to, e.g. those that flew
+  #   too high, which the melee attack passes over; kept for the retries, with the ids the game called
+  #   gone added; not changed
+  # @param prefer [Integer, nil] the id to send it to first while it can be picked; the
+  #   retries prefer the creature the last send went to
+  # @return [Boolean, nil] true when the maneuver landed, or when a rush met "already
+  #   engaged" with rush_retreat_skip on (retried in 10 seconds), on this send or on the
+  #   nested rush #engage sent for the out-of-range retry; false when no creature could
+  #   be picked, every creature named was gone, the game refused it (for example "rest a
+  #   bit longer") or it used up its attempts; nil when the reply matched nothing (a bput
+  #   timeout)
+  # @note Sends game commands (MANEUVER <maneuver> #<id>, ENGAGE #<id>, retreat), wields
+  #   and stows the rush shield, waits for roundtime, moves this maneuver's entry in
+  #   #cooldown_timers on success and on the failures above, and may print one
+  #   DRC.message.
+  # @example
+  #   game_state.use_charged_maneuver('cleave')                        # sends "maneuver cleave #46518186"
+  #   game_state.use_charged_maneuver('doublestrike', skip_ids: [801]) # passes over creature 801
+  def use_charged_maneuver(maneuver, attempts = 0, skip_ids: [], prefer: nil)
     return false unless maneuver
 
     outermost_call = @charged_maneuver_sends.nil?
@@ -9832,6 +9880,11 @@ class GameState
         echo("maneuver #{maneuver}: giving up after #{sends} attempts") if $debug_mode_ct
         @charged_maneuver_sends[maneuver.downcase] = sends + 1
       end
+      return false
+    end
+
+    unless CTTargets.pickable(@ignored_npcs, skip_ids, prefer: prefer)
+      echo("maneuver #{maneuver}: no creature to send it to by id") if $debug_mode_ct
       return false
     end
 
@@ -9856,8 +9909,9 @@ class GameState
     maneuver_failure_messages = [
       # You are not engaged with any enemies
       /^There is nothing else to face/,
-      /^What are you trying to attack/,
-      /^Face what/,
+      # Nothing to attack or face: the id is passed over for the next creature
+      CTTargets::SMITE_GONE_REPLY,
+      CTTargets::FACE_GONE_REPLY,
       # Your ranged weapon is unloaded
       /^You prepare the shot, but stop when you realize/,
       # Maneuver is still on cooldown
@@ -9879,7 +9933,10 @@ class GameState
       # Maneuver requires a weapon but you're not wielding any.
       EMPTY_HANDED_REPLY,
       # Trying to rush without holding a shield
-      /^You must be holding a shield in your left hand to accomplish this maneuver/
+      /^You must be holding a shield in your left hand to accomplish this maneuver/,
+      # The game cannot make out the maneuver with the id after it. Only cleave has been
+      # seen taking the id; a maneuver that does not would draw this on every send.
+      CTTargets::SYNTAX_REPLY
     ]
 
     # Shield Rush cannot be used while engaged
@@ -9894,21 +9951,42 @@ class GameState
     wield_specific_weapon(@rush_shield, 'Shield Usage', false) if is_shield_rush
 
     @charged_maneuver_sends[maneuver.downcase] = sends + 1
-    attempt = DRC.bput("maneuver #{maneuver}", *maneuver_success_messages, *maneuver_failure_messages, *maneuver_backoff_messages, *maneuver_retreat_retry_messages)
+    # The creature is picked again right before the send, with the id last: it may have
+    # died while the shield was wielded. A 'Face what?' here only means the id was gone,
+    # so the flag AttackProcess engages on is cleared. The ids the game called gone are
+    # kept, so the retries below (and the rush they may start) do not name them again
+    # while the roster still lists them.
+    gone_ids = []
+    target, attempt = CTTargets.at_live(@ignored_npcs, 'maneuver', skip_ids, prefer: prefer) do |creature|
+      reply = DRC.bput(CTTargets.command_at("maneuver #{maneuver}", creature.id), *maneuver_success_messages, *maneuver_failure_messages, *maneuver_backoff_messages, *maneuver_retreat_retry_messages)
+      Flags.reset('ct-face-what') if CTTargets::FACE_GONE_REPLY.match?(reply)
+      gone_ids << creature.id if CTTargets::DROP_TARGET.include?(CTTargets.target_reply('maneuver', reply))
+      reply
+    end
+    retry_skip_ids = skip_ids | gone_ids
 
     waitrt?
 
     @equipment_manager.stow_weapon(@rush_shield) if is_shield_rush
 
+    unless target
+      echo("maneuver #{maneuver}: the creature to send it to is gone") if $debug_mode_ct
+      return false
+    end
+
     if Flags['ct-attack-out-of-range']
-      engage
+      # The shield rush engage may start goes to this creature too, passing over the same
+      # ones. Engaging and then sending again (rather than leaving the send to the next
+      # pass) is kept on purpose: in the fleet's logs about one in five of these sends
+      # lands, as the creature closes while the character advances.
+      engage(prefer: target.id, skip_ids: retry_skip_ids)
       # The rush engage sends can be this maneuver. Once that rush has returned true
       # (landed, or deferred by rush_retreat_skip), sending it again only draws "rest a
       # bit longer" or undoes the deferral. Read from what the nested call recorded, not
       # from the cooldown: "rest a bit longer" also moves the cooldown, and lands nothing.
       return true if @charged_maneuver_settled[maneuver.downcase]
 
-      return use_charged_maneuver(maneuver, attempts + 1)
+      return use_charged_maneuver(maneuver, attempts + 1, skip_ids: retry_skip_ids, prefer: target.id)
     end
 
     case attempt
@@ -9937,7 +10015,7 @@ class GameState
           return true
         else
           DRC.retreat
-          return use_charged_maneuver(maneuver, attempts + 1)
+          return use_charged_maneuver(maneuver, attempts + 1, skip_ids: retry_skip_ids, prefer: target.id)
         end
       else
         return false
@@ -10553,13 +10631,14 @@ class GameState
   #
   # @param prefer [Integer, nil] the id to advance on first while it can be
   #   picked; nil advances on the first creature CTTargets.pickable gives
+  # @param skip_ids [Array<Integer>] ids not to advance on
   # @return [Object, nil] what the pause returned, or nil when the reply was
   #   not an advance (nothing to advance on, a dead target, no reply) or no
   #   creature could be picked
   # @note Sends game commands (ENGAGE #<id>).
   # @api private
-  def advance(prefer = nil)
-    pause 2 if CTTargets.advancing?(CTTargets.engage(@ignored_npcs, prefer: prefer))
+  def advance(prefer = nil, skip_ids = [])
+    pause 2 if CTTargets.advancing?(CTTargets.engage(@ignored_npcs, prefer: prefer, skip_ids: skip_ids))
   end
 
   # The skills from an offhand picker's list it may still train this hunt:
