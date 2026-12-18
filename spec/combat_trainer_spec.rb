@@ -1321,6 +1321,21 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       expect(equipment_manager).not_to have_received(:stow_weapon)
     end
 
+    # wield_weapon_offhand? also fails after a GET that worked, when the swap to the
+    # left hand fails: the mace is then in a hand and must not stay there.
+    it 'puts the mace away after a doublestrike when its wield failed but a hand holds it' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      allow(DRCI).to receive(:in_hands?).and_return(true)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' },
+                                                 doublestrike_trainables: ['Small Edged', 'Small Blunt']))
+      game_state.update_weapon_info('Small Edged')
+      allow(game_state).to receive(:use_charged_maneuver).with('doublestrike').and_return(true)
+
+      attack_process.send(:attack_melee, 'doublestrike', game_state)
+
+      expect(equipment_manager).to have_received(:stow_weapon).with('mace').once
+    end
+
     it 'neither throws nor tries to pick up a thrown aiming trainable that could not be wielded' do
       Flags.add('ct-aim-failed', 'stop aiming')
       Flags.add('ct-ranged-ready', 'best shot')
@@ -2535,6 +2550,21 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       expect(equipment_manager).not_to have_received(:stow_weapon)
       expect(game_state.determine_aiming_skill).to eq('Small Edged')
       expect(DRC).not_to have_received(:message)
+    end
+
+    # A GET that worked can still fail the wield (the swap to the left hand failed):
+    # the knife is then in a hand, and it goes away instead of staying there.
+    it 'puts the knife away when its wield failed but a hand holds it, and still sends no left-hand jab' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      allow(DRCI).to receive(:in_hands?).and_return(true)
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                   aiming_trainables: ['Small Edged'])
+      sent = record_commands
+
+      aiming_attack.send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq([])
+      expect(equipment_manager).to have_received(:stow_weapon).with('knife').once
     end
 
     it 'stops trying the knife after the second failure in a row and says so once' do

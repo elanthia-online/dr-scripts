@@ -5909,7 +5909,11 @@ class AttackProcess
 
       maneuver_success = game_state.use_charged_maneuver(charged_maneuver)
 
-      game_state.sheath_offhand_weapon(skill) if offhand_weapon_name
+      if offhand_weapon_name
+        game_state.sheath_offhand_weapon(skill)
+      elsif skill
+        game_state.put_away_offhand_weapon_if_held(skill)
+      end
     end
 
     # If we didn't try a maneuver, or we did but it wasn't successful, then fallback to normal attack.
@@ -6164,11 +6168,14 @@ class AttackProcess
 
       weapon_name = game_state.wield_offhand_weapon(skill)
       if weapon_name.nil? && game_state.wields_training_weapon?(skill)
-        # Nothing reached the left hand: send no left-hand action, put nothing
-        # away, and record no offhand training, so the next offhand gain check
-        # judges nothing rather than this skill or the one before it again.
-        # The second failure in a row keeps the offhand off this skill, and the
-        # next pass picks another.
+        # The weapon did not reach the left hand: send no left-hand action and
+        # record no offhand training, so the next offhand gain check judges
+        # nothing rather than this skill or the one before it again. A GET that
+        # worked can still fail here (the swap to the left hand failed), so the
+        # weapon is put away if a hand holds it, and only then. The second
+        # failure in a row keeps the offhand off this skill, and the next pass
+        # picks another.
+        game_state.put_away_offhand_weapon_if_held(skill)
         game_state.drop_unwieldable_offhand_skill(skill)
         game_state.offhand_last_exp = -1
         game_state.last_offhand_skill = String.new
@@ -7847,6 +7854,26 @@ class GameState
     return unless weapon
 
     @equipment_manager.stow_weapon(weapon)
+  end
+
+  # Puts away the offhand weapon for +skill+ after a failed offhand wield, but
+  # only if a hand holds it. EquipmentManager#wield_weapon_offhand? also fails
+  # after a GET that worked (the swap to the left hand failed, or neither the id
+  # nor the name finds the weapon in a hand), and that weapon must not stay in
+  # hand; a weapon that never left its container is left alone.
+  #
+  # @param skill [String] the offhand weapon skill, e.g. "Small Edged"
+  # @return [Boolean, nil] what #sheath_offhand_weapon returned, or nil when
+  #   nothing was put away
+  # @note Sends game commands through EquipmentManager only when the weapon is in hand.
+  def put_away_offhand_weapon_if_held(skill)
+    name = weapon_training[skill]
+    return if name.to_s.empty?
+
+    weapon = @equipment_manager.item_by_desc(name)
+    return unless weapon && DRCI.in_hands?(weapon)
+
+    sheath_offhand_weapon(skill)
   end
 
   def engage
