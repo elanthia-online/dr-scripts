@@ -4172,16 +4172,6 @@ class Remedy
     exit
   end
 
-  # Sends a count and reads the number its reply starts with: "You count
-  # out 75 pieces of material there." (25:8678, a herb) or "You count out
-  # 12 uses remaining." (25:11333, a remedy). The herb gatherer and the
-  # finisher count through it.
-  #
-  # @param command [String] the count, e.g. `count my nemoih`
-  # @param patterns [Array<Regexp>] its replies, for DRC.bput
-  # @return [Integer, nil] the number, or nil when the reply holds none (no
-  #   reply within bput's timeout, or "I could not find what you were
-  #   referring to.", 25:13762)
   # Whether a supply is carried: in hand, or directly in an open container
   # a get reaches ({HerbStacks.reachable?}), in an inventory feed listing,
   # by its name ({.supply_named?}). With no listing it
@@ -4214,6 +4204,16 @@ class Remedy
     item.noun.to_s.downcase.delete_suffix('s') == words.last.delete_suffix('s') && (words[0..-2] - HerbStacks.full_name(item).split).empty?
   end
 
+  # Sends a count and reads the number its reply starts with: "You count
+  # out 75 pieces of material there." (25:8678, a herb) or "You count out
+  # 12 uses remaining." (25:11333, a remedy). The herb gatherer and the
+  # finisher count through it.
+  #
+  # @param command [String] the count, e.g. `count my nemoih`
+  # @param patterns [Array<Regexp>] its replies, for DRC.bput
+  # @return [Integer, nil] the number, or nil when the reply holds none (no
+  #   reply within bput's timeout, or "I could not find what you were
+  #   referring to.", 25:13762)
   def self.counted(command, patterns)
     DRC.bput(command, *patterns)[/\d+/]&.to_i
   end
