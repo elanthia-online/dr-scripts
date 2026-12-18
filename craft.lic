@@ -811,8 +811,9 @@ class Craft
   # A leading article on an item's full name.
   HERB_ARTICLE = /\A(?:an?|some|the)\s+/i
 
-  # The reply to `count #<id>` of a herb stack.
-  HERB_COUNT_PATTERN = /You count out (\d+) pieces/
+  # The reply to `count #<id>` of a herb stack, at the start of the line so
+  # someone's speech holding the words can't be taken for it.
+  HERB_COUNT_PATTERN = /^You count out (\d+) pieces/
 
   # The reply to `count #<id>` of a stack of one piece.
   HERB_ONE_PART = 'There is only one part'
@@ -842,11 +843,15 @@ class Craft
 
   # The pieces of a recipe herb's prepared form carried, counted by id: the
   # stacks the inventory feed lists by the prepared full name ("dried red
-  # flowers") directly in an open container, the stacks remedy.lic then
-  # gathers (its HerbStacks.find). By name the shop's dried red flowers
-  # can't be reached at all: `get my dried flower` answered "What were you
-  # referring to?" with 25 of them just bought and stowed, so craft bought
-  # more and skipped Alchemy (2026-12-18 Nelis log, 18:44).
+  # flowers") in a hand or directly in an open container. Those in an open
+  # container are the stacks remedy.lic then gathers (its HerbStacks.find);
+  # a held one counts too, as the old check by name counted it ("You are
+  # already holding"), and {#brew} stows both hands before it starts
+  # remedy, so remedy finds that stack in the crafting bag. By name the
+  # shop's dried red flowers can't be reached at all: `get my dried flower`
+  # answered "What were you referring to?" with 25 of them just bought and
+  # stowed, so craft bought more and skipped Alchemy (2026-12-18 Nelis log,
+  # 18:44).
   #
   # @param herb [String] the recipe herb, e.g. "red flower"
   # @return [Integer, nil] the pieces; nil when the feed doesn't answer or
@@ -861,7 +866,7 @@ class Craft
     return nil unless snapshot
 
     full_name = (ingredient['output_full_name'] || ingredient['output']).to_s.strip.downcase
-    ids = snapshot.all.select { |item| herb_reachable?(item) && herb_full_name(item) == full_name }.map(&:id)
+    ids = snapshot.all.select { |item| (item.held? || herb_reachable?(item)) && herb_full_name(item) == full_name }.map(&:id)
     echo("Craft: prepared_herb_count herb=#{herb} full_name=#{full_name} ids=#{ids}") if @debug
     ids.sum { |id| count_herb_stack(id) }
   end

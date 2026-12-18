@@ -61,10 +61,13 @@ RSpec.describe Craft do
     # duffel bag.
     #
     # @param stacks [Hash{String => String}] id => full name
+    # @param held [Hash{String => String}] id => full name, of stacks in a
+    #   hand
     # @return [void]
-    def feed_lists(stacks)
+    def feed_lists(stacks, held = {})
       bag = double('feed duffel bag', id: '77343474', noun: 'bag', container?: true, closed?: false, in_selector: nil)
-      items = stacks.map { |id, long| double("feed item #{long}", id: id, long: long, name: long, relation: 'in', parent_item: bag) }
+      items = stacks.map { |id, long| double("feed item #{long}", id: id, long: long, name: long, relation: 'in', parent_item: bag, held?: false) }
+      items += held.map { |id, long| double("held item #{long}", id: id, long: long, name: long, relation: 'righthand', parent_item: nil, held?: true) }
       allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: items))
     end
 
@@ -98,6 +101,26 @@ RSpec.describe Craft do
         expect(craft.check_alchemy_herbs('dioica' => 5)).to eq({})
         expect(sent).to eq(['count #79829081'])
       end
+
+      # Review on #8493: a held stack was left out, so the count came to 0
+      # and craft bought 25 more. The old check by name counted it ("You are
+      # already holding"); brew stows both hands before remedy starts.
+      it 'counts a prepared stack held in a hand, and still leaves out a held fresh one' do
+        feed_lists({ '12' => 'some dried red flowers' }, { '21' => 'some dried red flowers', '22' => 'some red flowers' })
+        game_replies('count #12' => 'You count out 10 pieces of material there.', 'count #21' => 'You count out 15 pieces of material there.')
+
+        expect(craft.check_alchemy_herbs('red flower' => 25)).to eq({})
+        expect(sent).to eq(['count #12', 'count #21'])
+      end
+    end
+
+    # Review on #8493: the count reply was unanchored, so speech holding the
+    # words during the count was taken as the stack's count.
+    it 'takes no count from speech that holds the count reply' do
+      speech = 'Tysong says, "You count out 25 pieces of material there."'
+
+      expect(described_class::HERB_COUNT_REPLIES.none? { |pattern| pattern.match?(speech) }).to be(true)
+      expect(described_class::HERB_COUNT_REPLIES.first.match?('You count out 25 pieces of material there.')).to be(true)
     end
 
     it 'counts the crushed blue flowers, never asking for the fresh ones' do
