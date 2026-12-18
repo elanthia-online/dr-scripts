@@ -2734,6 +2734,114 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
     end
   end
 
+  # The pick-up after each aiming action is skipped only when the action sent
+  # was a whip. Before, the skip read the attack
+  # override, which is set only with use_overrides_for_aiming_trainables, so
+  # every other branch called include? on nil and worked only under Lich's
+  # NilClass patch (the suite does not load it).
+  describe 'AttackProcess#attack_aimed picking the offhand weapon back up' do
+    # An AttackProcess aiming a loaded light crossbow, a minute before the
+    # shot, so each call is one offhand pass.
+    def attack_before_the_shot(**ivars)
+      attack = AttackProcess.allocate
+      { hide_type: 'hide', firing_timer: Time.now + 60, firing_check: 0, use_overrides_for_aiming_trainables: false }
+        .merge(ivars).each { |k, v| attack.instance_variable_set(:"@#{k}", v) }
+      allow(attack).to receive(:waitrt?)
+      attack
+    end
+
+    # A real GameState holding a loaded light crossbow, its offhand wield
+    # working, with +settings+ on top.
+    def loaded_with_offhand(**settings)
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(true)
+      game_state = real_game_state(hunt_settings(using_light_crossbow: true, **settings))
+      game_state.update_weapon_info('Crossbow')
+      game_state.loaded = true
+      game_state
+    end
+
+    # Records every command sent; a get is answered 'You pick up', anything
+    # else 'Roundtime'.
+    def record_commands
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        command.start_with?('get ') ? 'You pick up' : 'Roundtime'
+      end
+      sent
+    end
+
+    it 'lobs the dart and picks it up after each lob without an attack override' do
+      game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'dart' },
+                                       aiming_trainables: ['Light Thrown'])
+      sent = record_commands
+
+      attack_before_the_shot.send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq(['lob left', 'get my dart'] * 3)
+      expect(equipment_manager).to have_received(:stow_weapon).with('dart')
+    end
+
+    it 'jabs with the knife and picks nothing up without an attack override' do
+      game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                       aiming_trainables: ['Small Edged'])
+      sent = record_commands
+
+      attack_before_the_shot.send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq(['jab left'] * 3)
+    end
+
+    it 'gouges with an empty left hand and picks nothing up for Brawling' do
+      game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Brawling' => '' },
+                                       aiming_trainables: ['Brawling'])
+      sent = record_commands
+
+      attack_before_the_shot.send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq(['gouge left'] * 3)
+    end
+
+    it 'runs the Tactics actions and picks nothing up' do
+      game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow' }, aiming_trainables: ['Tactics'])
+      sent = record_commands
+
+      attack_before_the_shot.send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq($tactics_actions)
+    end
+
+    it 'still picks up a whip after lobbing it, as it always has' do
+      game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'leather whip' },
+                                       aiming_trainables: ['Light Thrown'])
+      sent = record_commands
+
+      attack_before_the_shot.send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq(['lob left', 'get my leather whip'] * 3)
+    end
+
+    it 'picks nothing up after whipping with a whip attack override' do
+      game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'leather whip' },
+                                       aiming_trainables: ['Light Thrown'], attack_overrides: { 'Light Thrown' => 'whip' })
+      sent = record_commands
+
+      attack_before_the_shot(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq(['whip left'] * 3)
+    end
+
+    it 'picks up after each throw with a thrown attack override that is not a whip' do
+      game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'dart' },
+                                       aiming_trainables: ['Light Thrown'], attack_overrides: { 'Light Thrown' => 'throw' })
+      sent = record_commands
+
+      attack_before_the_shot(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq(['throw left', 'get my dart'] * 3)
+    end
+  end
+
   describe 'GameState#drop_unwieldable_offhand_skill' do
     it 'never counts or drops Tactics or empty-handed Brawling, which hold no weapon' do
       game_state = real_game_state(hunt_settings(weapon_training: { 'Crossbow' => 'latchbow', 'Brawling' => '' }))

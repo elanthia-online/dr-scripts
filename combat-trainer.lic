@@ -6202,7 +6202,10 @@ class AttackProcess
 
       actions.each do |action|
         break unless execute_aiming_action?(action, game_state)
-        next if atk.include?('whip')
+        # Whipping leaves nothing to pick up. Judge it from the action sent,
+        # as attack_thrown and execute_aiming_action? do, so every branch
+        # answers it and a whip sent with another verb is picked up as before.
+        next if action.include?('whip')
         next unless skill.include?('Thrown')
         # A thrown skill with no weapon configured threw nothing to pick up.
         next unless weapon_name
