@@ -4050,7 +4050,9 @@ class SpellProcess
   # cast at (dead, or one ignored_npcs leaves alone) onto another with
   # TARGET #<id>, so the spell is not dropped while there is another
   # creature to cast it at. The creature is picked with CTTargets.at_live, so
-  # it is live (never a dead pattern creature), not ignored and not hidden.
+  # it is live (never a dead pattern creature), not ignored and not hidden,
+  # and for a spell with a target_enemy setting it has that noun, as
+  # #prepare_spell requires; with none of that kind left the spell is dropped.
   # The pattern creature is read again from the game's own pattern line (see
   # PATTERN_TARGET_LINK); while the line names none, the pattern still reads
   # as before on the next tick, which tries again. At most
@@ -4076,7 +4078,7 @@ class SpellProcess
     return false if @pattern_retargets.to_i >= PATTERN_RETARGET_LIMIT
     return false unless game_state.is_offense_allowed? || @prepared_spell&.[]('harmless')
 
-    target, reply = CTTargets.at_live(@ignored_npcs, 'target') do |creature|
+    target, reply = CTTargets.at_live(@ignored_npcs, 'target', noun: @prepared_spell&.[]('target_enemy')) do |creature|
       Flags.reset('ct-spellcast')
       @pattern_moved_at = Time.now
       DRC.bput(CTTargets.command_at('target', creature.id), { 'timeout' => RETARGET_REPLY_TIMEOUT }, *RETARGET_REPLIES)

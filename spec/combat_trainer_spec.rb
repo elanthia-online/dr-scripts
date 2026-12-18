@@ -18753,6 +18753,66 @@ RSpec.describe 'Spell and ability flags match only the game line' do
         expect(sent).to eq(['target #46502830', 'cast #46502830'])
       end
 
+      # A target_enemy spell is for one kind of creature only: prepare_spell
+      # faces a creature with that noun, and the move keeps to that noun too.
+      # The roster here lists a creature of another kind first.
+      context 'for a target_enemy spell' do
+        second_moth_raw = 'You begin to weave mana lines into a target pattern around ' \
+                          '<pushBold/>a <a exist="45813999" noun="moth">void-black umbral moth</a><popBold/>.'
+        second_moth_text = 'You begin to weave mana lines into a target pattern around a void-black umbral moth.'
+
+        def moth_spell = siphon_vitality.merge('target_enemy' => 'moth')
+
+        # Prepares the moth spell at the live moth (#45813252), whose FACE
+        # answers that you turn to it, with +pattern_line+ as the game's line
+        # during the prep, then hands TARGET #<id> +raw_lines+ as
+        # target_replies does.
+        def prepare_moth_spell(process, game_state, pattern_line, raw_lines: [], text: [])
+          creatures(moth(dead: false))
+          allow(DRC).to receive(:bput) do |command, *patterns|
+            sent << command
+            if command.start_with?('face ')
+              game_reply(['You turn to face a void-black umbral moth.'], patterns)
+            elsif command.start_with?('target ')
+              raw_lines.each { |raw| deliver(raw) }
+              game_reply(text, patterns)
+            else
+              'You let your concentration lapse'
+            end
+          end
+          prepare_while_game_sends(process, game_state, moth_spell, pattern_line)
+          sent.clear
+        end
+
+        it 'moves the pattern to a live creature with the noun, passing over one of another kind listed first' do
+          process = necromancer_spell_process
+          game_state = hunting_game_state
+          prepare_moth_spell(process, game_state, moth_pattern_started, raw_lines: [second_moth_raw], text: [second_moth_text])
+          creatures(moth(dead: true), live_moradu,
+                    Lich::DragonRealms::CreatureInstance.new(45_813_999, 'moth', 'void-black umbral moth'))
+
+          process.execute(game_state)
+
+          expect(sent).to eq(['target #45813999'])
+          expect(game_state.casting).to be true
+          expect(DRC).to have_received(:message)
+            .with('Re-targeting spell SV at void-black umbral moth (#45813999): the creature its target pattern was on is dead.')
+        end
+
+        it 'drops the spell, sending no TARGET, when only creatures of another kind are left' do
+          process = necromancer_spell_process
+          game_state = hunting_game_state
+          prepare_moth_spell(process, game_state, moth_pattern_started)
+          creatures(moth(dead: true), live_moradu)
+
+          process.execute(game_state)
+
+          expect(sent).not_to include(a_string_starting_with('target '))
+          expect(sent).to include('release spell')
+          expect(DRC).to have_received(:message).with('Dropping spell SV: the creature its target pattern is on is dead.')
+        end
+      end
+
       # A creature's <crtrStatus> can come before the room names it. With no
       # name it is not known to be one ignored_npcs leaves alone, so the cast
       # goes out bare to the pattern as before.
