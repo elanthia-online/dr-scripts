@@ -8528,8 +8528,8 @@ RSpec.describe LootProcess do
       build_loot(
         loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0,
         last_rites: false, last_rites_timer: Time.now, custom_loot_type: '',
-        looted_corpse_ids: [], skinned_corpse_ids: [], dissected_corpse_ids: [],
-        corpses_in_use: {}, corpses_searched_by_others: {}, corpses_in_use_lock: Mutex.new,
+        looted_corpse_ids: [], skinned_corpse_ids: [], dissected_corpse_ids: [], gone_corpse_ids: [],
+        corpses_in_use: {}, corpses_searched_by_others: {}, corpses_searched_by_us: {}, corpses_in_use_lock: Mutex.new,
         lootables: [], box_nouns: [], **overrides
       )
     end
@@ -23786,7 +23786,7 @@ RSpec.describe LootProcess do
       redeemed: false, cycle_rituals: false, force_rituals: false,
       current_harvest_count: 0, necro_count: 0,
       dissect_and_butcher: true, butcher_count: 2, necro_store: false,
-      corpses_in_use: {}, corpses_searched_by_others: {}, corpses_in_use_lock: Mutex.new,
+      corpses_in_use: {}, corpses_searched_by_others: {}, corpses_searched_by_us: {}, corpses_in_use_lock: Mutex.new,
       equipment_manager: double('EquipmentManager', stow_weapon: nil, wield_weapon?: nil)
     }
     defaults.merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
@@ -23869,7 +23869,7 @@ RSpec.describe LootProcess do
     def build_dispose_necro_loot(**overrides)
       build_necro_loot(loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0,
                        last_rites: false, last_rites_timer: Time.now, custom_loot_type: '',
-                       looted_corpse_ids: [], skinned_corpse_ids: [], dissected_corpse_ids: [],
+                       looted_corpse_ids: [], skinned_corpse_ids: [], dissected_corpse_ids: [], gone_corpse_ids: [],
                        **overrides)
     end
 
@@ -24478,7 +24478,7 @@ RSpec.describe LootProcess do
 
   def build_dissect_loot(**overrides)
     lp = LootProcess.allocate
-    defaults = { dissect: true, skin: false, dissect_for_thanatology: false, dissect_cycle_skills: [], dissected_corpse_ids: [] }
+    defaults = { dissect: true, skin: false, dissect_for_thanatology: false, dissect_cycle_skills: [], dissected_corpse_ids: [], gone_corpse_ids: [] }
     defaults.merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
     lp
   end
@@ -24877,8 +24877,8 @@ RSpec.describe LootProcess do
       lp = LootProcess.allocate
       { skin: true, dissect: true, dissect_for_thanatology: false, arrange_for_dissect: false, arrange_count: 1,
         arrange_all: false, arrange_types: {}, tie_bundle: false, dissect_cycle_skills: ['Skinning', 'First Aid'],
-        skinned_corpse_ids: [], dissected_corpse_ids: [], looted_corpse_ids: [], untyped_arrange_nouns: [],
-        corpses_in_use: {}, corpses_searched_by_others: {}, corpses_in_use_lock: Mutex.new, loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0, last_rites: false, last_rites_timer: Time.now,
+        skinned_corpse_ids: [], dissected_corpse_ids: [], gone_corpse_ids: [], looted_corpse_ids: [], untyped_arrange_nouns: [],
+        corpses_in_use: {}, corpses_searched_by_others: {}, corpses_searched_by_us: {}, corpses_in_use_lock: Mutex.new, loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0, last_rites: false, last_rites_timer: Time.now,
         custom_loot_type: '', necro_store: true, necro_count: 5, current_harvest_count: 0, necro_container: 'satchel',
         equipment_manager: double('EquipmentManager', stow_weapon: nil, wield_weapon?: nil, is_listed_item?: false) }
         .merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
@@ -25060,7 +25060,7 @@ RSpec.describe LootProcess do
       lp = LootProcess.allocate
       { skin: true, dissect: false, dissect_for_thanatology: false, dissect_priority: [], arrange_for_dissect: false,
         arrange_count: 1, arrange_all: false, arrange_types: {}, tie_bundle: false, dissect_cycle_skills: ['Skinning'],
-        skinned_corpse_ids: [], dissected_corpse_ids: [], untyped_arrange_nouns: [],
+        skinned_corpse_ids: [], dissected_corpse_ids: [], gone_corpse_ids: [], untyped_arrange_nouns: [],
         equipment_manager: double('EquipmentManager', stow_weapon: nil, is_listed_item?: false) }
         .merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
       lp
@@ -25198,7 +25198,7 @@ RSpec.describe LootProcess do
       lp = LootProcess.allocate
       { skin: true, dissect: true, dissect_for_thanatology: false, dissect_priority: nil, dissect_retry_once: false,
         arrange_for_dissect: false, arrange_count: 1, arrange_all: false, arrange_types: {}, untyped_arrange_nouns: [],
-        dissect_cycle_skills: ['First Aid'], skinned_corpse_ids: [], dissected_corpse_ids: [] }
+        dissect_cycle_skills: ['First Aid'], skinned_corpse_ids: [], dissected_corpse_ids: [], gone_corpse_ids: [] }
         .merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
       allow(lp).to receive(:pause)
       allow(lp).to receive(:waitrt?)
@@ -25318,8 +25318,8 @@ RSpec.describe LootProcess do
     defaults = {
       loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0,
       last_rites: true, last_rites_timer: Time.now - 700, custom_loot_type: '',
-      looted_corpse_ids: [], skinned_corpse_ids: [], dissected_corpse_ids: [],
-      corpses_in_use: {}, corpses_searched_by_others: {}, corpses_in_use_lock: Mutex.new
+      looted_corpse_ids: [], skinned_corpse_ids: [], dissected_corpse_ids: [], gone_corpse_ids: [],
+      corpses_in_use: {}, corpses_searched_by_others: {}, corpses_searched_by_us: {}, corpses_in_use_lock: Mutex.new
     }
     defaults.merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
     lp
@@ -25513,6 +25513,111 @@ RSpec.describe LootProcess do
       expect(lp.instance_variable_get(:@looted_corpse_ids)).to eq([corpse.id])
       expect(lp.instance_variable_get(:@skinned_corpse_ids)).to eq([corpse.id])
       expect(lp.instance_variable_get(:@dissected_corpse_ids)).to eq([])
+    end
+  end
+
+  # "What exactly are you trying to dissect?" means the corpse decayed before
+  # the dissect, and the loot sent after it drew "I could not find what you
+  # were referring to." (a hunter's log, 2026-12-10 02:33:47 UTC, moth
+  # 37586953). "You'll learn nothing further" means the corpse is still there
+  # with nothing left to dissect, so it is still looted.
+  describe '#dispose_body after the dissect reply says the corpse is gone' do
+    include GameLineFeed
+
+    let(:sent) { [] }
+    let(:moth) { Lich::DragonRealms::CreatureInstance.new(37_586_953, 'moth', 'void-black umbral moth', dead: true) }
+    let(:blademaster) { Lich::DragonRealms::CreatureInstance.new(37_080_371, 'blademaster', "elder Adan'f blademaster", dead: true) }
+    let(:what_exactly) { 'What exactly are you trying to dissect?' }
+    let(:learn_nothing) { "You'll learn nothing further of value from the Adan'f blademaster's mutilated remains." }
+
+    def dissecting_game_state
+      gs = instance_double(GameState, blessed_room: false, necro_casting?: false, dissectable?: true, skinnable?: false)
+      allow(gs).to receive(:mob_died=)
+      allow(gs).to receive(:sheath_whirlwind_offhand)
+      allow(gs).to receive(:wield_whirlwind_offhand)
+      gs
+    end
+
+    def dissecting_loot(**overrides)
+      lp = build_dispose_loot(dissect: true, skin: false, dissect_for_thanatology: false, dissect_retry_once: false,
+                              arrange_for_dissect: false, dissect_cycle_skills: ['First Aid'], **overrides)
+      allow(lp).to receive(:check_rituals?).and_return(true)
+      allow(lp).to receive(:waitrt?)
+      lp
+    end
+
+    # The dissect gets +dissect_reply+; the loot gets a search.
+    def game_answers(dissect_reply)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        game_reply(command.start_with?('dissect') ? [dissect_reply] : ['You search the void-black moth.'], patterns)
+      end
+    end
+
+    before(:each) { allow(DRSkill).to receive(:getxp).and_return(10) }
+
+    it "sends no loot after 'What exactly are you trying to dissect?' and counts the corpse as looted" do
+      Lich::DragonRealms::Creature._set_room([moth])
+      game_answers(what_exactly)
+      lp = dissecting_loot
+
+      lp.dispose_body(dissecting_game_state)
+
+      expect(sent).to eq(['dissect #37586953'])
+      expect(lp.instance_variable_get(:@looted_corpse_ids)).to eq([37586953])
+    end
+
+    it "sends no typed loot after 'What exactly' either" do
+      Lich::DragonRealms::Creature._set_room([moth])
+      game_answers(what_exactly)
+
+      dissecting_loot(custom_loot_type: 'treasure').dispose_body(dissecting_game_state)
+
+      expect(sent).to eq(['dissect #37586953'])
+    end
+
+    it "still loots a corpse after 'You'll learn nothing further'" do
+      Lich::DragonRealms::Creature._set_room([blademaster])
+      game_answers(learn_nothing)
+
+      dissecting_loot.dispose_body(dissecting_game_state)
+
+      expect(sent).to eq(['dissect #37080371', 'loot #37080371'])
+    end
+
+    it "sends nothing more to a gone corpse that lingers on the roster" do
+      Lich::DragonRealms::Creature._set_room([moth])
+      game_answers(what_exactly)
+      lp = dissecting_loot
+      gs = dissecting_game_state
+
+      lp.dispose_body(gs)
+      lp.dispose_body(gs)
+
+      expect(sent).to eq(['dissect #37586953'])
+    end
+
+    it 'forgets gone corpses that have left the roster' do
+      Lich::DragonRealms::Creature._set_room([blademaster])
+      game_answers(learn_nothing)
+      lp = dissecting_loot(gone_corpse_ids: [37586953])
+
+      lp.dispose_body(dissecting_game_state)
+
+      expect(lp.instance_variable_get(:@gone_corpse_ids)).to eq([])
+    end
+
+    it 'says in debug mode that the corpse is gone and its loot skipped' do
+      $debug_mode_ct = true
+      Lich::DragonRealms::Creature._set_room([moth])
+      game_answers(what_exactly)
+
+      dissecting_loot.dispose_body(dissecting_game_state)
+
+      expect(displayed_messages).to include('corpse-track: mark #37586953 gone',
+                                            'corpse-track: skip loot #37586953 (gone when we tried to dissect it)')
+    ensure
+      $debug_mode_ct = false
     end
   end
 
@@ -26220,6 +26325,155 @@ RSpec.describe LootProcess do
       ensure
         $debug_mode_ct = false
       end
+
+      # A corpse the game keeps moving us over to without ever searching it is
+      # looted three times, then left with one message.
+      context 'when the game keeps saying get ready and never searches the corpse' do
+        give_up_message = "*** combat-trainer: 'loot #37702776' still got 'get ready to search it' and no search " \
+                          'after 3 tries; leaving the corpse unsearched.'
+
+        it 'sends the loot three times, then says once that it left the corpse unsearched' do
+          lp = started_loot_process
+          Lich::DragonRealms::Creature._set_room([moradu(37702776)])
+          game_replies(*Array.new(5) { [get_ready_line, roundtime_line] })
+          game_while_waiting(lp, during_roundtime: [feint_line])
+
+          lp.dispose_body(loot_game_state)
+
+          expect(sent).to eq(['loot #37702776', 'loot #37702776', 'loot #37702776'])
+          expect(DRC).to have_received(:message).with(give_up_message).once
+          expect(lp.instance_variable_get(:@looted_corpse_ids)).to eq([37702776])
+        end
+
+        it 'gives no message when the game searches the corpse after the third get ready' do
+          lp = started_loot_process
+          Lich::DragonRealms::Creature._set_room([moradu(37702776)])
+          game_replies(*Array.new(3) { [get_ready_line, roundtime_line] })
+          game_while_waiting(lp, after_roundtime: Array.new(8) { [] } + [[search_line, trunk_line]])
+
+          lp.dispose_body(loot_game_state)
+
+          expect(sent).to eq(['loot #37702776', 'loot #37702776', 'loot #37702776'])
+          expect(DRC).not_to have_received(:message).with(give_up_message)
+        end
+
+        it 'gives no message when the third loot gets the search' do
+          lp = started_loot_process
+          Lich::DragonRealms::Creature._set_room([moradu(37702776)])
+          game_replies([get_ready_line, roundtime_line], [get_ready_line, roundtime_line], [search_line, trunk_line])
+          game_while_waiting(lp)
+
+          lp.dispose_body(loot_game_state)
+
+          expect(sent).to eq(['loot #37702776', 'loot #37702776', 'loot #37702776'])
+          expect(DRC).not_to have_received(:message).with(give_up_message)
+        end
+      end
+    end
+
+    # A loot of a corpse that decayed a moment before is answered with a
+    # search of another corpse in the room. Mahe, 2026-12-10 21:52:46 UTC:
+    # 'loot #41560335', as that moradu decayed, drew a search of moradu
+    # 41560419, and her 'loot #41560419' four seconds later went out for a
+    # corpse the game had already searched. The line's raw form (bold and
+    # link noun) is the one in Cithrin's raw log of the same day: "You search
+    # the <pushBold/><a exist="38991351" noun="moradu">jeol moradu</a><popBold/>."
+    context 'when the game searches another corpse than the one looted' do
+      searched_other_line = 'You search the <pushBold/><a exist="41560419" noun="moradu">jeol moradu</a><popBold/>.'
+
+      # The loot of 41560335 gets +lines+; every other command gets a search.
+      def loot_searches_other(*lines)
+        allow(DRC).to receive(:bput) do |command, *_|
+          sent << command
+          lines.each { |line| deliver(line) } if command.start_with?('loot #41560335')
+          'You search'
+        end
+      end
+
+      def loot_both(lp)
+        Lich::DragonRealms::Creature._set_room([moradu(41560335), moradu(41560419)])
+        lp.dispose_body(loot_game_state)
+        Lich::DragonRealms::Creature._set_room([moradu(41560419)])
+        lp.dispose_body(loot_game_state)
+      end
+
+      it 'does not loot the corpse the game searched when it comes up next, and counts it as looted' do
+        lp = started_loot_process
+        loot_searches_other(searched_other_line)
+
+        loot_both(lp)
+
+        expect(sent).to eq(['loot #41560335'])
+        expect(lp.instance_variable_get(:@looted_corpse_ids)).to eq([41560419])
+      end
+
+      it 'still skins or dissects the corpse the game searched' do
+        lp = started_loot_process
+        allow(lp).to receive(:check_rituals?).and_return(true)
+        allow(lp).to receive(:skin_or_dissect)
+        loot_searches_other(searched_other_line)
+
+        loot_both(lp)
+
+        expect(lp).to have_received(:skin_or_dissect).with(having_attributes(id: 41560419), anything)
+      end
+
+      it 'loots the other corpse as before on the legacy stream, where the search line has no link' do
+        lp = started_loot_process
+        loot_searches_other('You search the jeol moradu.')
+
+        loot_both(lp)
+
+        expect(sent).to eq(['loot #41560335', 'loot #41560419'])
+      end
+
+      it 'does not take speech or ESP quoting the line for the game searching the other corpse' do
+        lp = started_loot_process
+        loot_searches_other(%(<preset id='speech'>Mailicyian says</preset>, "#{searched_other_line}"),
+                            %(<pushStream id="thoughts"/>[General][Mallory] "#{searched_other_line}"<popStream/>))
+
+        loot_both(lp)
+
+        expect(sent).to eq(['loot #41560335', 'loot #41560419'])
+      end
+
+      it 'still sends the typed loot to the other corpse with custom_loot_type set' do
+        lp = started_loot_process
+        lp.instance_variable_set(:@custom_loot_type, 'treasure')
+        loot_searches_other(searched_other_line)
+
+        loot_both(lp)
+
+        expect(sent).to eq(['loot #41560335 treasure', 'loot #41560419 treasure'])
+      end
+
+      it 'forgets the search two minutes after it was seen' do
+        lp = started_loot_process
+        Lich::DragonRealms::Creature._set_room([])
+        searched_at = Time.now
+        allow(Time).to receive(:now).and_return(searched_at)
+        deliver(searched_other_line)
+
+        allow(Time).to receive(:now).and_return(searched_at + 119)
+        lp.dispose_body(loot_game_state)
+        expect(lp.instance_variable_get(:@corpses_searched_by_us).keys).to eq([41560419])
+
+        allow(Time).to receive(:now).and_return(searched_at + 120)
+        lp.dispose_body(loot_game_state)
+        expect(lp.instance_variable_get(:@corpses_searched_by_us)).to eq({})
+      end
+
+      it 'says in debug mode that it skips the loot of the corpse the game searched' do
+        $debug_mode_ct = true
+        lp = started_loot_process
+        loot_searches_other(searched_other_line)
+
+        loot_both(lp)
+
+        expect(displayed_messages).to include('corpse-track: skip loot #41560419 (the game searched it when we looted another corpse)')
+      ensure
+        $debug_mode_ct = false
+      end
     end
   end
 
@@ -26837,7 +27091,7 @@ RSpec.describe LootProcess do
       lp = LootProcess.allocate
       { skin: true, dissect: true, dissect_for_thanatology: false, arrange_for_dissect: true, arrange_count: 1,
         arrange_all: false, arrange_types: {}, dissect_cycle_skills: ['First Aid'], dissect_retry_once: false,
-        skinned_corpse_ids: [], dissected_corpse_ids: [], untyped_arrange_nouns: [] }
+        skinned_corpse_ids: [], dissected_corpse_ids: [], gone_corpse_ids: [], untyped_arrange_nouns: [] }
         .merge(overrides).each { |k, v| lp.instance_variable_set(:"@#{k}", v) }
       lp
     end
