@@ -320,9 +320,9 @@ RSpec.describe Droughtmans do
       allow(bot).to receive(:wave)
       DRRoom.npcs = %w[healer healer warrior].freeze
       Lich::DragonRealms::Creature._set_room([
-                                               OpenStruct.new(id: 21, noun: 'healer', name: 'a healer'),
-                                               OpenStruct.new(id: 22, noun: 'healer', name: 'a healer'),
-                                               OpenStruct.new(id: 23, noun: 'warrior', name: 'a warrior')
+                                               Lich::DragonRealms::CreatureInstance.new(21, 'healer', 'a healer'),
+                                               Lich::DragonRealms::CreatureInstance.new(22, 'healer', 'a healer'),
+                                               Lich::DragonRealms::CreatureInstance.new(23, 'warrior', 'a warrior')
                                              ])
       bot.instance_variable_set(:@known_frozen, { [[0, 0], '#21'] => Time.now, [[0, 0], '#23'] => Time.now })
       stub_flags('dm-npc-unfrozen' => { npc: ' healer' })
@@ -339,7 +339,7 @@ RSpec.describe Droughtmans do
     it 'puts a thawed mob the wand had dropped back into the hard pre-move sweep' do
       allow(bot).to receive(:in_maze?).and_return(true)
       DRRoom.npcs = %w[healer].freeze
-      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 21, noun: 'healer', name: 'a healer')])
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(21, 'healer', 'a healer')])
       flags = {}
       stub_flags(flags)
       replies = ['The healer is already frozen.', 'You wave an icy blue wand at the healer.', 'You wave an icy blue wand at the healer.']
@@ -820,7 +820,7 @@ RSpec.describe Droughtmans do
     end
 
     it 're-waves by noun when the game cannot find a creature by id' do
-      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 12, noun: 'warrior', name: 'a warrior')])
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(12, 'warrior', 'a warrior')])
       replies = ['Wave at what?', 'You wave an icy blue wand at the warrior.']
       allow(DRC).to receive(:bput) { replies.shift }
       bot.wave('#12')
@@ -907,8 +907,8 @@ RSpec.describe Droughtmans do
       stub_flags({})
       DRRoom.npcs = %w[warrior warrior].freeze
       Lich::DragonRealms::Creature._set_room([
-                                               OpenStruct.new(id: 11, noun: 'warrior', name: 'a warrior'),
-                                               OpenStruct.new(id: 12, noun: 'warrior', name: 'a warrior')
+                                               Lich::DragonRealms::CreatureInstance.new(11, 'warrior', 'a warrior'),
+                                               Lich::DragonRealms::CreatureInstance.new(12, 'warrior', 'a warrior')
                                              ])
     end
 
@@ -927,8 +927,8 @@ RSpec.describe Droughtmans do
     end
 
     it 'stays true for an unnamed twin after the named one is dropped' do
-      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 11, noun: 'warrior', name: 'a warrior'),
-                                              OpenStruct.new(id: 12, noun: nil, name: nil)])
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(11, 'warrior', 'a warrior'),
+                                              Lich::DragonRealms::CreatureInstance.new(12, nil, nil)])
       allow(DRC).to receive(:bput) { |cmd, *_| cmd.end_with?('at warrior') ? 'The warrior is already frozen.' : 'You wave an icy blue wand at the warrior.' }
       bot.freeze_npcs
       expect(DRC).to have_received(:bput).with('wave my wand at second warrior', any_args)
@@ -957,7 +957,7 @@ RSpec.describe Droughtmans do
     end
 
     def creature(id, noun)
-      OpenStruct.new(id: id, noun: noun, name: "a #{noun}")
+      Lich::DragonRealms::CreatureInstance.new(id, noun, "a #{noun}")
     end
 
     # Lich lists duplicates as repeated plain nouns, sorted, and freezes the
@@ -1022,7 +1022,7 @@ RSpec.describe Droughtmans do
     it 'waves a noun by the game numbering when the roster names fewer than the room lists' do
       DRRoom.npcs = %w[healer warrior warrior].freeze
       Lich::DragonRealms::Creature._set_room([creature(10, 'healer'), creature(11, 'warrior'),
-                                              OpenStruct.new(id: 12, noun: nil, name: nil)])
+                                              Lich::DragonRealms::CreatureInstance.new(12, nil, nil)])
       allow(bot).to receive(:wave)
       bot.freeze_npcs
       expect(bot).to have_received(:wave).with('#10').once
@@ -1041,7 +1041,7 @@ RSpec.describe Droughtmans do
 
     it 'falls back to the plain noun while the roster creature has no name (nil noun) yet' do
       DRRoom.npcs = %w[healer].freeze
-      Lich::DragonRealms::Creature._set_room([OpenStruct.new(id: 31, noun: nil, name: nil)])
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(31, nil, nil)])
       allow(bot).to receive(:wave)
       bot.freeze_npcs
       expect(bot).to have_received(:wave).with('healer').once
