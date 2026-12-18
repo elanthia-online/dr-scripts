@@ -211,4 +211,30 @@ RSpec.describe 'test harness DownstreamHook' do
       expect(original).to eq('line')
     end
   end
+
+  describe '._reset' do
+    it 'removes every hook with its persist flag and priority' do
+      DownstreamHook.add('harness-a', proc { |line| line }, persist: false, priority: -100)
+
+      DownstreamHook._reset
+
+      expect([DownstreamHook.list, DownstreamHook._hook_persist, DownstreamHook._hook_priorities]).to eq([[], {}, {}])
+    end
+  end
+
+  # reset_data runs before every example, so a hook one example registers and
+  # never removes does not see the next example's lines. The two examples run
+  # in the order written, the first leaving its hook behind on purpose.
+  describe 'between examples', order: :defined do
+    it 'leaves a hook registered at the end of one example' do
+      DownstreamHook.add('harness-left-behind', proc { |line| "#{line}|left-behind" })
+
+      expect(DownstreamHook.list).to include('harness-left-behind')
+    end
+
+    it 'starts the next example with no hook, so the line passes through untouched' do
+      expect(DownstreamHook.run('line')).to eq('line')
+      expect(DownstreamHook.list).to be_empty
+    end
+  end
 end

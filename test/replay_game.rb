@@ -166,6 +166,36 @@ class ReplayGame
   XML_ENTITIES = { '&gt;' => '>', '&lt;' => '<', '&quot;' => '"', '&apos;' => "'", '&amp;' => '&' }.freeze
 
   class << self
+    # Model of DRParser.match_line (drparser.rb:135-139): the line Flags are
+    # matched against, with object links removed (their text kept) and
+    # doubled bold collapsed. Every other tag stays, so a Flag can still match
+    # a single <pushBold/>. A line with neither comes back as the same object.
+    #
+    # @param text [String] the line as the game sends it
+    # @return [String] the line in the shape Flags see
+    def match_line(text)
+      return text unless text.include?('</a>') || text.include?('<pushBold/><pushBold/>')
+
+      text.gsub(LINK_TAG, '').gsub(PUSH_BOLD_RUN, '<pushBold/>').gsub(POP_BOLD_RUN, '<popBold/>')
+    end
+
+    # Model of DRParser.check_events (drparser.rb:145-155) as DRParser.parse
+    # calls it (:582-584): for each Flag, the first of its patterns that
+    # matches the line sets the Flag to the MatchData; later patterns of that
+    # Flag are not tried.
+    #
+    # @param text [String] the line in {.match_line} shape
+    # @return [Array<String>] the keys of the Flags it set, in Flags order
+    def check_events(text)
+      Flags.matchers.each_with_object([]) do |(key, regexes), set|
+        match = regexes.lazy.map { |regex| text.match(regex) }.find(&:itself)
+        next unless match
+
+        Flags[key] = match
+        set << key
+      end
+    end
+
     # A real game line, by cite.
     #
     # @param cite [String] "<log>:<line>", e.g. "26:6742"
@@ -363,7 +393,7 @@ class ReplayGame
   #
   # bput reads each line with its XML tags stripped (lich-5 games.rb:1139
   # strips the line before scripts read it); Flags saw the line, tags kept
-  # but links removed ({#match_line}), when it arrived.
+  # but links removed ({.match_line}), when it arrived.
   #
   # @note Not modelled: the other resend cases (frozen world, type-ahead,
   #   asleep, performing, hidden, stunned, webbed, not standing; DRC:213-271).
@@ -650,7 +680,7 @@ class ReplayGame
     [nil, :silence]
   end
 
-  # A line arrives: Flags see it first (in {#match_line} shape, tags kept),
+  # A line arrives: Flags see it first (in {.match_line} shape, tags kept),
   # then it waits to be read.
   #
   # @param line [Line]
@@ -662,38 +692,15 @@ class ReplayGame
     @queue << line
   end
 
-  # Model of DRParser.check_events (drparser.rb:145-155) as DRParser.parse
-  # calls it (:582-584): for each Flag, the first of its patterns that
-  # matches the line in {#match_line} shape sets the Flag to the MatchData;
-  # later patterns of that Flag are not tried.
+  # Hands the line to the Flags in {.match_line} shape ({.check_events}) and
+  # traces each Flag it sets.
   #
   # @param line [Line]
   # @return [void]
   def deliver_to_flags(line)
-    text = match_line(line.text)
-    Flags.matchers.each do |key, regexes|
-      regexes.each do |regex|
-        match = text.match(regex)
-        next unless match
-
-        Flags[key] = match
-        @trace << Event.new(:flag, key, line.label)
-        break
-      end
+    ReplayGame.check_events(ReplayGame.match_line(line.text)).each do |key|
+      @trace << Event.new(:flag, key, line.label)
     end
-  end
-
-  # Model of DRParser.match_line (drparser.rb:135-139): the line Flags are
-  # matched against, with object links removed (their text kept) and doubled
-  # bold collapsed. Every other tag stays, so a Flag can still match a
-  # single <pushBold/>.
-  #
-  # @param text [String] the line as the game sends it
-  # @return [String] the line in the shape Flags see
-  def match_line(text)
-    return text unless text.include?('</a>') || text.include?('<pushBold/><pushBold/>')
-
-    text.gsub(LINK_TAG, '').gsub(PUSH_BOLD_RUN, '<pushBold/>').gsub(POP_BOLD_RUN, '<popBold/>')
   end
 
   # The line as a script reads it: tags removed, the common XML entities
