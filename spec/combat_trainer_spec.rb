@@ -8013,6 +8013,46 @@ RSpec.describe AttackProcess do
     end
   end
 
+  # With every creature fighting another player and none engaged with this character,
+  # CTTargets.pickable gives none. The attack sends nothing until one engages it; before,
+  # a ranged weapon was loaded and unloaded every other tick (review of 284, 2026-12-19).
+  describe '#execute while every creature is fighting another player' do
+    include GameLineFeed
+
+    before(:each) { CTTargets.watch_other_engagement }
+    after(:each) { CTTargets.stop_watching_other_engagement }
+
+    it 'sends nothing, loads nothing and does not reach the ranged attack' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'moradu', 'jeol moradu', disengaged: true)])
+      deliver("<pushBold/>The <a exist=\"901\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on <a exist=\"-10592168\" noun=\"Tenuk\">Tenuk</a>.\n")
+      attack = build_attack
+      fputs = []
+      allow(attack).to receive(:fput) { |command| fputs << command }
+      allow(attack).to receive(:attack_aimed)
+      allow(attack).to receive(:attack_melee)
+      allow(attack).to receive(:attack_thrown)
+      sent = bput_replying('Roundtime: 3 sec.')
+      gs = gs_double(weapon_skill: 'Bow', fatigue_low?: false)
+
+      results = Array.new(5) { attack.execute(gs) }
+
+      expect(results).to all(be(false))
+      expect(sent).to be_empty
+      expect(fputs).to be_empty
+      expect(attack).not_to have_received(:attack_aimed)
+      expect(attack).not_to have_received(:attack_melee)
+    end
+
+    it 'attacks again once a creature is engaged with this character' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'moradu', 'jeol moradu', disengaged: true),
+                                              Lich::DragonRealms::CreatureInstance.new(902, 'moradu', 'jeol moradu')])
+      deliver("<pushBold/>The <a exist=\"901\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on <a exist=\"-10592168\" noun=\"Tenuk\">Tenuk</a>.\n")
+      attack = build_attack
+
+      expect(attack.send(:waiting_for_own_creature?, gs_double)).to be(false)
+    end
+  end
+
   describe '#execute' do
     it('dances when offense not allowed') do
       gs = gs_double(is_offense_allowed?: false, can_engage?: true)
@@ -22308,6 +22348,12 @@ RSpec.describe 'Spell and ability flags match only the game line' do
   end
 
   describe 'CombatTrainer ct-spellcast' do
+    # #setup starts the room and other-engagement watches; stop them so no hook outlives this example.
+    after(:each) do
+      CTTargets.stop_watching_room_refresh
+      CTTargets.stop_watching_other_engagement
+    end
+
     it 'fires on the game lines only' do
       trainer = CombatTrainer.allocate
       allow(DRC).to receive(:bput)
@@ -28486,6 +28532,120 @@ RSpec.describe 'CTTargets picking a creature engaged with this character first' 
       expect(sent_commands { CTTargets.action_at_live([], 'bob') { |command, _verb| DRC.bput(command, 'Roundtime') } })
         .to eq(['bob #902'])
     end
+  end
+end
+
+# With nothing engaged with this character, the game's own fallback (the
+# first creature there) took a creature fighting another fleet character 78%
+# of the time (2026-12-19 logs). combat-trainer instead takes a creature that
+# nothing ties to another player, or none and waits for one to engage it.
+# The lines are the game's shapes (fleet logs, 12-17/18): a creature closing
+# on a player, a player's hit, an assess line, and the room components.
+RSpec.describe 'CTTargets fallback when nothing is engaged with this character' do
+  include GameLineFeed
+
+  def moradu(id, **flags)
+    Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+  end
+
+  def closes_on_player(id, player = 'Tenuk')
+    "<pushBold/>The <a exist=\"#{id}\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on <a exist=\"-10592168\" noun=\"#{player}\">#{player}</a>.\n"
+  end
+
+  before(:each) { CTTargets.watch_other_engagement }
+  after(:each) { CTTargets.stop_watching_other_engagement }
+
+  it 'passes over a creature seen closing on another player, for one engaged with nobody' do
+    Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true)])
+    deliver(closes_on_player(901))
+
+    expect(CTTargets.pickable([]).id).to eq(902)
+  end
+
+  it 'picks nothing when every creature is fighting another player, so nothing is sent' do
+    Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true)])
+    deliver(closes_on_player(901))
+    deliver('<a exist="-10599999" noun="Mahe">Mahe</a>\'s <a exist="71086722" noun="greatsword">greatsword</a> lands a solid hit to <pushBold/>a <a exist="902" noun="moradu">jeol moradu</a><popBold/>\'s right arm!' + "\n")
+    sent = []
+    allow(DRC).to receive(:bput) { |command, *_| sent << command; 'Roundtime' }
+
+    expect(CTTargets.pickable([])).to be_nil
+    expect(CTTargets.engage([])).to be_nil
+    expect(sent).to be_empty
+  end
+
+  it 'still picks a creature engaged with this character first, whoever else it fights' do
+    Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902)])
+    deliver(closes_on_player(902))
+
+    expect(CTTargets.pickable([]).id).to eq(902)
+  end
+
+  it 'takes the creature again once OTHER_ENGAGEMENT_WINDOW seconds pass with no line tying it to another player' do
+    now = Time.now
+    allow(Time).to receive(:now) { now }
+    Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true)])
+    deliver(closes_on_player(901))
+    expect(CTTargets.pickable([])).to be_nil
+
+    now += CTTargets::OTHER_ENGAGEMENT_WINDOW + 1
+
+    expect(CTTargets.pickable([]).id).to eq(901)
+  end
+
+  it 'reads an assess line that has a creature facing another player' do
+    Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true)])
+    deliver('<pushStream id="assess"/><d cmd=\'look #901\'><pushBold/>A <a exist="901" noun="moradu">jeol moradu</a><popBold/></d> (1: slightly off balance) is facing <d cmd=\'look #-10592168\'><a exist="-10592168" noun="Tenuk">Tenuk</a></d> at melee range.' + "\n")
+
+    expect(CTTargets.pickable([]).id).to eq(902)
+  end
+
+  it 'does not read the room components, which list players and creatures together' do
+    Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true)])
+    deliver("<component id='room objs'>You also see <pushBold/>a <a exist=\"901\" noun=\"moradu\">jeol moradu</a><popBold/>.</component>\n" \
+            "<component id='room players'>Also here: <a exist=\"-10592168\" noun=\"Tenuk\">Tenuk</a>.</component>\n")
+    deliver("<component id='room players'>Also here: <a exist=\"-10592168\" noun=\"Tenuk\">Tenuk</a>, <a exist=\"901\" noun=\"moradu\">x</a>.</component>\n")
+
+    expect(CTTargets.pickable([]).id).to eq(901)
+  end
+
+  # A Saga-handshake client gets the room as one line (lich-5 fixture
+  # dr_saga_hunt.xml line 944, trimmed): creature links in <exists>, player
+  # links in <players>, and the <crtrStatus> batch, all together.
+  it 'does not read the one-line <room> block, which lists players and creatures together' do
+    Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true)])
+    deliver('<resource picture="0"/><room><name>[Jeol\'gelvmoraen, Ice Grottos] (4217403)</name><exists>You also see <pushBold/><pushBold/>a ' \
+            '<a exist="901" noun="moradu">jeol moradu</a><popBold/><popBold/>.</exists><crtrStatus exist="901" hostile="1" disengaged="1"/>' \
+            '<players>Also here: <a exist="-10599990" noun="Corwin">Corwin</a> and <a exist="-10599991" noun="Brenna">Brenna</a>.</players></room>' + "\n")
+
+    expect(CTTargets.pickable([]).id).to eq(901)
+  end
+
+  it 'keeps a preferred creature only while nothing ties it to another player' do
+    Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true)])
+    deliver(closes_on_player(902))
+
+    expect(CTTargets.pickable([], prefer: 902).id).to eq(901)
+  end
+
+  it 'reads nothing once the watch is stopped, and keeps no marks' do
+    Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true)])
+    deliver(closes_on_player(901))
+    CTTargets.stop_watching_other_engagement
+
+    expect(DownstreamHook.list).not_to include(CTTargets::OTHER_ENGAGEMENT_HOOK)
+    expect(CTTargets.pickable([]).id).to eq(901)
+  end
+
+  it 'drops marks older than the window once more than OTHER_ENGAGEMENT_PRUNE_AT are held' do
+    now = Time.now
+    allow(Time).to receive(:now) { now }
+    deliver(closes_on_player(1))
+    now += CTTargets::OTHER_ENGAGEMENT_WINDOW + 1
+    (2..(CTTargets::OTHER_ENGAGEMENT_PRUNE_AT + 2)).each { |id| deliver(closes_on_player(id)) }
+
+    expect(CTTargets.instance_variable_get(:@engaged_with_others).keys).not_to include(1)
+    expect(CTTargets.instance_variable_get(:@engaged_with_others).size).to be <= CTTargets::OTHER_ENGAGEMENT_PRUNE_AT + 1
   end
 end
 
@@ -36338,7 +36498,10 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
     allow(CTTargets).to receive(:pause)
   end
 
-  after(:each) { CTTargets.stop_watching_room_refresh }
+  after(:each) do
+    CTTargets.stop_watching_room_refresh
+    CTTargets.stop_watching_other_engagement
+  end
 
   # The room left behind holds #77250379; the first pause in the room wait
   # is when the new room's roster (#77246657) and its closing prompt arrive.
@@ -36362,7 +36525,7 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
       trainer.setup(OpenStruct.new(default_stance: 'custom'))
       deliver(arrival)
 
-      expect(DownstreamHook.list).to include(CTTargets::ROOM_REFRESH_HOOK)
+      expect(DownstreamHook.list).to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK)
       expect(CTTargets.room_roster_ready?).to be(false)
     end
   end
@@ -36389,7 +36552,7 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
         $COMBAT_TRAINER = nil
       end
 
-      expect(DownstreamHook.list).not_to include(CTTargets::ROOM_REFRESH_HOOK)
+      expect(DownstreamHook.list).not_to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK)
       expect(CTTargets.room_roster_ready?).to be(true)
     end
   end
