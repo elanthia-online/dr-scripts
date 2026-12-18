@@ -223,7 +223,7 @@ always_use_maneuvers: false
 # A battle cry will be chosen from this list in sequential order unless overridden by `battle_cry_cycle`.
 # You can refine criteria for when and what to roar/scream, similar to configuring `offensive_spells`.
 # == Options
-#   target_enemy: optional name of critter to roar/scream at, default is who you're facing/engaged
+#   target_enemy: optional noun of the critter to roar/scream at; default is the first critter combat-trainer can pick (not ignored, hidden or nameless), named by its id
 #   min_threshold: optional, number of critters that must be in room before use this ability, default 1
 #   max_threshold: optional, number of critters that above which you won't use this ability, default infinity
 #   command: optional, customize the exact phrase to perform the scream/roar
