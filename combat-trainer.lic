@@ -2902,21 +2902,29 @@ class SafetyProcess
 
   # The GameObj id of the item a drop or snatch line names: of the items the hands
   # held when #check_item_recovery last looked, the one that no hand holds now and
-  # whose noun is a word of +name+. Reads the hands only; sends no game command.
+  # whose name agrees with +name+. A line can name the item in full ("Your war hammer
+  # falls to your feet.") or by its noun alone ("shield"): +name+ shortened as
+  # DRC.left_hand shortens a held item's name (DRC.fix_dr_bullshit: its first and last
+  # words) must equal that item's name, or +name+ must equal its noun. A noun shared by
+  # another item is not enough: after a switch from a throwing hammer to a war hammer
+  # that falls before this check runs again, the stored throwing hammer is the only
+  # item gone from the hands, and its noun matches. Reads the hands only; sends no
+  # game command.
   #
   # @param name [String] the item as the game line names it ("steel broadsword", or
   #   the one word "shield")
   # @return [String, nil] the id, without "#"; nil when no item, or more than one,
-  #   fits
+  #   fits (the recovery then goes by +name+)
   # @example
   #   # last tick: a steel broadsword (id 41000011) in the right hand; now: empty
   #   dropped_item_id('steel broadsword') # => "41000011"
   def dropped_item_id(name)
     in_hand = CTHands.ids
+    shown = DRC.fix_dr_bullshit(name.to_s)
     gone = @held_at_last_check.select do |held|
       noun = held.noun.to_s
       !in_hand.include?(held.id) && !noun.empty? &&
-        name.match?(/(?<![\w-])#{Regexp.escape(noun)}(?![\w-])/i)
+        (name.casecmp?(noun) || shown.casecmp?(held.name.to_s))
     end
     gone.one? ? gone.first.id : nil
   end

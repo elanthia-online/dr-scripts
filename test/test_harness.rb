@@ -1678,6 +1678,20 @@ module Harness
       def left_hand_noun; Harness._noun($left_hand); end
       def right_hand_noun; Harness._noun($right_hand); end
       def get_noun(long_name); Harness._noun(long_name); end
+
+      # Keep in sync with lich-5 DRC.fix_dr_bullshit: a name of three or more words
+      # shortened to its first and last words ("ball and chain" loses " and chain"),
+      # as DRC.left_hand/DRC.right_hand show a held item.
+      def fix_dr_bullshit(string)
+        return string if string.split.length <= 2
+
+        string = string.sub(' and chain', '') if string =~ /ball and chain/
+        match = string.match(/(?<first>\S+) .* (?<last>\S+)/)
+        return string unless match
+
+        "#{match[:first]} #{match[:last]}"
+      end
+
       # Simplified: the real DRC.remove_flavor_text (lich-5 common.rb) also applies
       # CustomSubstitutions patterns and does not strip. Don't write specs that depend
       # on either difference.

@@ -11757,7 +11757,7 @@ RSpec.describe SafetyProcess do
         expect(DRCI).to have_received(:get_item_unsafe).with('iron blow-dart').once
       end
 
-      it 'uses the name when two items with the noun left the hands' do
+      it 'takes the steel dagger by id when a bronze dagger left the hands too, as only its name agrees' do
         safety = safety_after_tick(left: ['bronze dagger', '41000020'], right: ['steel dagger', '41000021'])
         $left_hand = nil
         $right_hand = nil
@@ -11765,7 +11765,44 @@ RSpec.describe SafetyProcess do
 
         safety.execute(game_state)
 
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000021').once
+      end
+
+      it 'uses the name when two items of that name left the hands' do
+        safety = safety_after_tick(left: ['steel dagger', '41000020'], right: ['steel dagger', '41000021'])
+        $left_hand = nil
+        $right_hand = nil
+        deliver('Your steel dagger falls to your feet.')
+
+        safety.execute(game_state)
+
         expect(DRCI).to have_received(:get_item_unsafe).with('steel dagger').once
+      end
+
+      # Setup switched from the throwing hammer to the war hammer after the last check,
+      # and the war hammer fell before this one: the stored throwing hammer is the only
+      # item gone from the hands, and its noun matches, but its name does not.
+      it 'uses the name, not the stored throwing hammer, when a war hammer wielded since the last check falls' do
+        safety = safety_after_tick(right: ['throwing hammer', '41000111'])
+        $right_hand = nil
+        deliver('Your war hammer falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('war hammer').once
+        expect(DRCI).not_to have_received(:get_item_unsafe).with('#41000111')
+      end
+
+      # DRC.right_hand shows a long name by its first and last words; the line gives it
+      # in full.
+      it 'takes the item by id when the line names it in full and the hand showed it shortened' do
+        safety = safety_after_tick(right: ['polished broadsword', '41000012'])
+        $right_hand = nil
+        deliver('Your polished steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000012').once
       end
 
       # An empty noun would match between any two characters that are not part
