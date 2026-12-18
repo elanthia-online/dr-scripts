@@ -13550,6 +13550,85 @@ RSpec.describe 'CTTargets.unignored with a name-less creature' do
   end
 end
 
+# The ignored_npcs list profiles/base.yaml ships, against an Empath's
+# Guardian Spirit. The spirit is an 'alfar warrior' whose <crtrStatus> carries
+# hostile="1", like an ordinary creature's, so only an ignored_npcs entry
+# keeps a character that uses the shipped default from attacking or
+# manipulating its own (or another player's) spirit. The entry is the phrase
+# 'alfar warrior', never the bare noun: an Adan'f blood warrior is a real
+# hunting creature with the same noun.
+RSpec.describe "profiles/base.yaml's ignored_npcs and the Guardian Spirit" do
+  before(:each) { ct_setup }
+
+  # Guardian Spirit looks seen in room descriptions, e.g. Nelis 2026-10-01:
+  # "You also see an adult wyvern, an adult wyvern, a lean alfar warrior and
+  # an adult wyvern."
+  let(:guardian) { Lich::DragonRealms::CreatureInstance.new(41_853_452, 'warrior', 'lean alfar warrior') }
+  let(:other_guardian) { Lich::DragonRealms::CreatureInstance.new(90_304_631, 'warrior', 'tranquil alfar warrior') }
+  let(:wyvern) { Lich::DragonRealms::CreatureInstance.new(41_853_460, 'wyvern', 'adult wyvern') }
+  # Emeshest 2026-09-30: "You also see ..., an Adan'f blood warrior, ..."
+  let(:blood_warrior) { Lich::DragonRealms::CreatureInstance.new(77_120_031, 'warrior', "Adan'f blood warrior") }
+
+  # The settings Lich hands combat-trainer for a character whose yaml does
+  # not set ignored_npcs: profiles/base.yaml with the unset keys filled from
+  # base-empty.yaml's empty_values.
+  def default_profile_settings
+    profiles = File.join(__dir__, '..', 'profiles')
+    settings = YAML.unsafe_load_file(File.join(profiles, 'base.yaml'))
+    YAML.unsafe_load_file(File.join(profiles, 'base-empty.yaml'))['empty_values'].each do |key, value|
+      settings[key] = value if settings[key].nil?
+    end
+    OpenStruct.new(settings)
+  end
+
+  it 'leaves the Guardian Spirit out of the targets' do
+    Lich::DragonRealms::Creature._set_room([wyvern, guardian, other_guardian])
+
+    expect(CTTargets.unignored(default_profile_settings.ignored_npcs)).to eq([wyvern])
+  end
+
+  it "still targets an Adan'f blood warrior, which shares the noun warrior" do
+    Lich::DragonRealms::Creature._set_room([blood_warrior, guardian])
+
+    expect(CTTargets.unignored(default_profile_settings.ignored_npcs)).to eq([blood_warrior])
+  end
+
+  it 'keeps the Guardian Spirit out of ManipulateProcess targets' do
+    Lich::DragonRealms::Creature._set_room([guardian, wyvern])
+    process = ManipulateProcess.new(default_profile_settings)
+
+    expect(process.send(:manipulable_targets)).to eq([wyvern])
+  end
+end
+
+# data/base-help.yaml feeds the settings help. Its ignored_npcs entry must
+# name every script that reads the setting, and only those, so the help
+# stays true when a script starts or stops reading it.
+RSpec.describe "data/base-help.yaml's ignored_npcs entry" do
+  let(:repo_root) { File.join(__dir__, '..') }
+  let(:help_entry) { YAML.unsafe_load_file(File.join(repo_root, 'data', 'base-help.yaml'))['ignored_npcs'] }
+
+  # Script names whose source reads the ignored_npcs setting.
+  def scripts_reading_ignored_npcs
+    Dir.glob(File.join(repo_root, '*.lic'))
+       .select { |path| File.read(path).match?(/\bsettings\.ignored_npcs\b/) }
+       .map { |path| File.basename(path, '.lic') }
+       .sort
+  end
+
+  it 'lists exactly the scripts that read the setting' do
+    expect(help_entry['referenced_by'].sort).to eq(scripts_reading_ignored_npcs)
+  end
+
+  it 'describes the use for each script it lists' do
+    expect(help_entry['specific_descriptions'].keys.sort).to eq(help_entry['referenced_by'].sort)
+  end
+
+  it 'gives the Guardian Spirit phrase as an example' do
+    expect(help_entry['example']).to include('alfar warrior')
+  end
+end
+
 # ===================================================================
 # TrainerProcess#check_heavens (Issue 1 -- astrology)
 #
