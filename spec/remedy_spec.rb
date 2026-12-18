@@ -3921,6 +3921,37 @@ RSpec.describe Remedy do
           expect(game.sent[1]).to eq('put #41782305 in my large mortar')
         end
       end
+
+      # The pestle's id is made up (code-derived). Every crush names it by
+      # id: the first as `crush #<herb> with #<pestle>`, every later one as
+      # `crush my unguent with #<pestle>`; the log run named it (26:10769,
+      # 26:10870).
+      context 'C02 with ids on the dried nemoih and the pestle (26:10747-11396)' do
+        subject(:outcome) { run_remedy(typed('remedies 3 "some head unguent" nemoih na "pewter ingot" mortar unguent')) }
+
+        let(:item_ids) { super().merge('rounded pestle' => '960') }
+        let(:settings) { logged_settings }
+        let(:product) { 'nemoih unguent' }
+        let(:by_id) { { 'crush #41782305 with my rounded pestle' => 'crush #41782305 with #960', 'crush my unguent with my rounded pestle' => 'crush my unguent with #960' } }
+        let(:crafting_commands) { head_unguent_crafting.map { |sent| by_id.fetch(sent, sent) } }
+        let(:finishing_commands) { head_unguent_finishing }
+        let(:expected_moves) { head_unguent_moves }
+
+        before do
+          script_head_unguent
+          game.alias_command('crush #41782305 with #960', as: 'crush my nemoih with my pestle')
+          game.alias_command('crush my unguent with #960', as: 'crush my unguent with my rounded pestle')
+        end
+
+        it_behaves_like 'a success run replayed from the log'
+
+        it 'names the pestle by id in every crush' do
+          outcome
+          crushes = game.sent.grep(/\Acrush /)
+          expect(crushes.first).to eq('crush #41782305 with #960')
+          expect(crushes.drop(1)).to all(eq('crush my unguent with #960'))
+        end
+      end
     end
   end
 
@@ -6135,8 +6166,13 @@ RSpec.describe 'Remedy order, tools and inventory' do
       expect(mortar.first_command('dried flower', stirrer_id: '79478172')).to eq('crush my dried flower with #79478172')
     end
 
+    it 'names the pestle of every later crush by id when its id is known' do
+      expect(mortar.next_command('poultices', stirrer_id: '79478172')).to eq('crush my poultices with #79478172')
+    end
+
     it 'mixes a cauldron by name whatever ids are known' do
       expect(cauldron.first_command('belradi', herb_id: '1', stirrer_id: '2')).to eq('mix my heavy cauldron with my mixing stick')
+      expect(cauldron.next_command('elixir', stirrer_id: '2')).to eq('mix my heavy cauldron with my mixing stick')
     end
 
     it 'mixes the vessel itself, first and after, in a cauldron (the C01 run, 26:5896-6801)' do
