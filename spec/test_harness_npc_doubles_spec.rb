@@ -182,6 +182,13 @@ RSpec.describe 'test harness NPC doubles' do
         expect(described_class.in_room(:not_prone)).to eq([live_rat, dead_rat, guardian, dead_guardian])
       end
 
+      # lich-5 builds its flag vocabulary from STATUS_DURATIONS too, which has had
+      # 'enraged' since v5.26.0, the minimum Lich.
+      it 'knows the enraged status, so :not_enraged keeps every creature that is not enraged' do
+        expect(described_class.in_room(:enraged)).to eq([])
+        expect(described_class.in_room(:not_enraged)).to eq([live_rat, dead_rat, guardian, dead_guardian])
+      end
+
       it 'returns [] for an unknown filter, negated or not, whatever the other filters' do
         expect(described_class.in_room(:corpse)).to eq([])
         expect(described_class.in_room(:not_prnoe)).to eq([])
@@ -236,7 +243,7 @@ RSpec.describe 'test harness NPC doubles' do
     it 'knows the same filter names as lich-5' do
       expect(described_class::KNOWN_FLAG_NAMES).to match_array(
         %w[immobilized webbed sleeping disoriented stunned rooted calm kneeling prone sitting flying hovering
-           hidden breeze bind web entangle hypnotism mass_calm sleep roundtime dazed silenced slowed crippled
+           hidden breeze bind web entangle hypnotism mass_calm sleep enraged roundtime dazed silenced slowed crippled
            limb_favored amputated blind sunburst poisoned hostile disengaged dead sympathetic ascended inferior
            ascension_boss mini_boss challenging rider mount]
       )

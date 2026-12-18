@@ -2289,7 +2289,7 @@ module Harness
         KNOWN_FLAG_NAMES = %w[
           immobilized webbed sleeping disoriented stunned rooted calm kneeling
           prone sitting flying hovering hidden
-          breeze bind web entangle hypnotism mass_calm sleep roundtime dazed
+          breeze bind web entangle hypnotism mass_calm sleep enraged roundtime dazed
           silenced slowed crippled limb_favored amputated blind sunburst
           poisoned
           hostile disengaged dead sympathetic ascended inferior ascension_boss
