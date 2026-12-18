@@ -5805,10 +5805,33 @@ class AttackProcess
 
   # The other replies that end #dance's wait. dance_actions can name any verb, so an
   # action the game performed is recognised by its Roundtime line; "Analyze what?" is
-  # analyze's reply when nothing is faced. A creature or player line that arrives first
-  # matches neither list and is read past. A verb whose reply is in neither list and has
-  # no roundtime waits out DRC.bput's timeout.
-  DANCE_DONE_REPLIES = ['Roundtime', 'Analyze what'].freeze
+  # analyze's reply when nothing is faced. The rest are the replies with no Roundtime
+  # line of the other verbs the sample profiles dance with, as the script and lich-5
+  # already match them for those verbs: stalk ('You move into position', 'Stalk what',
+  # 'Try being out of sight', 'already stalking'), engage ('You begin to advance' and
+  # the rest of ENGAGE's replies) and hide (DRC.hide?'s two refusals). Each is anchored
+  # so another player saying it does not end the wait. A creature or player line that
+  # arrives first matches neither list and is read past. A verb whose reply is in
+  # neither list and has no roundtime waits DANCE_REPLY_TIMEOUT seconds.
+  DANCE_DONE_REPLIES = [
+    'Roundtime', 'Analyze what',
+    /^[^"]*?You move into position/, /^[^"]*?Stalk what/, /^[^"]*?Try being out of sight/,
+    /^[^"]*?already stalking/,
+    /^[^"]*?You begin to (?:stealthily )?advance/, /^[^"]*?You are already advancing/,
+    /^[^"]*?What do you want to advance towards/,
+    /^[^"]*?can't see any place to hide yourself/, /^[^"]*?You search but find no place to hide/
+  ].freeze
+
+  # Seconds #dance waits for a reply in DANCE_ENGAGE_REPLIES or DANCE_DONE_REPLIES
+  # before it moves on, quietly. A dance action's reply comes at once; this only
+  # bounds a verb whose reply no list knows, which would otherwise hold the whole
+  # combat tick (SafetyProcess included) for DRC.bput's 15 seconds and print its
+  # no-match dump on every dance.
+  DANCE_REPLY_TIMEOUT = 5
+
+  # The DRC.bput options #dance sends with each dance action: DANCE_REPLY_TIMEOUT,
+  # and no no-match dump when it runs out.
+  DANCE_BPUT_OPTIONS = { 'timeout' => DANCE_REPLY_TIMEOUT, 'suppress_no_match' => true }.freeze
 
   def initialize(settings)
     echo('New AttackProcess') if $debug_mode_ct
@@ -6512,7 +6535,7 @@ class AttackProcess
         return
       end
 
-      case DRC.bput(action, *DANCE_ENGAGE_REPLIES, *DANCE_DONE_REPLIES)
+      case DRC.bput(action, DANCE_BPUT_OPTIONS.dup, *DANCE_ENGAGE_REPLIES, *DANCE_DONE_REPLIES)
       when *DANCE_ENGAGE_REPLIES
         game_state.engage
       end

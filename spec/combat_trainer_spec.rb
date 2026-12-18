@@ -4240,6 +4240,41 @@ RSpec.describe AttackProcess do
       answers
     end
 
+    # The sample profiles dance with stalk and eng, whose replies carry no Roundtime
+    # line; their known replies end the wait instead of DRC.bput's timeout.
+    it "ends the wait on a stalk dance's 'You move into position' and on an eng dance's 'You begin to advance', engaging for neither" do
+      gs = gs_double(next_dance_action: 'stalk')
+      answers = bput_answering(feint_at_other, 'You move into position to stalk a jeol moradu when it moves.')
+      build_attack.send(:dance, gs)
+      gs2 = gs_double(next_dance_action: 'eng')
+      answers2 = bput_answering(melts_away, 'You begin to advance on a jeol moradu.')
+      build_attack.send(:dance, gs2)
+
+      expect(answers).to eq(['You move into position'])
+      expect(answers2).to eq(['You begin to advance'])
+      expect(gs).not_to have_received(:engage)
+      expect(gs2).not_to have_received(:engage)
+    end
+
+    it 'does not end the wait on another player saying a stalk reply' do
+      gs = gs_double(next_dance_action: 'stalk')
+      answers = bput_answering('Mallory says, "Stalk what?"')
+
+      build_attack.send(:dance, gs)
+
+      expect(answers).to eq([''])
+    end
+
+    it 'gives every dance action a short quiet timeout, so a verb no list knows does not hold the tick for 15 seconds' do
+      gs = gs_double(next_dance_action: 'perc mana')
+      options = nil
+      allow(DRC).to receive(:bput) { |_command, *patterns| (options = patterns.first) && '' }
+
+      build_attack.send(:dance, gs)
+
+      expect(options).to eq('timeout' => 5, 'suppress_no_match' => true)
+    end
+
     it 'engages when a creature line arrives before "You must be closer"' do
       gs = gs_double(next_dance_action: 'bob')
       sent = bput_replying(feint_at_other, out_of_range)
