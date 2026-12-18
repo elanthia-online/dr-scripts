@@ -920,6 +920,69 @@ class Remedy
   # @api private
   Tools = Data.define(:container, :stirrer, :verb)
 
+  # The game ids of what the crafting commands name, read once crafting
+  # begins: the vessel and the stirrer in hand, and the remedy in the
+  # vessel, which keeps the id of the herb stack put in until it is done
+  # (2026-12-18 player log: `put #79829034 in my mortar`, then "You need
+  # another splash of water to continue crafting <a exist="79829034"
+  # noun="poultices">some unfinished vigor poultices</a>"). The finished
+  # remedy gets a new id ("Applying the final touches, you complete working
+  # on <a exist="79867365" noun="poultices">some vigor poultices</a>."), so
+  # it is taken out by its noun and named by the id the hand shows.
+  #
+  # Names by id leave no adjective and noun pair for the game to miss: the
+  # shop's dried red flowers answer to "red flower" but not to "dried
+  # flower" (2026-12-18 player log). Each one unknown is named as before,
+  # "my <name>".
+  #
+  # Defined in the block form of Data.define, so no `class CraftIds`
+  # reopens it (see {Tools}).
+  #
+  # @!attribute [r] vessel
+  #   @return [String, nil] the vessel's id
+  # @!attribute [r] stirrer
+  #   @return [String, nil] the pestle's or the mixing stick's id
+  # @!attribute [r] product
+  #   @return [String, nil] the unfinished remedy's id: the herb stack's
+  #
+  # @api private
+  CraftIds = Data.define(:vessel, :stirrer, :product) do
+    # The ids of nothing: every command names its items as before.
+    #
+    # @return [CraftIds]
+    def self.none
+      new(vessel: nil, stirrer: nil, product: nil)
+    end
+
+    # How a command names an item: "#<id>" when the id is known, otherwise
+    # "my <name>".
+    #
+    # @param id [String, nil]
+    # @param name [String]
+    # @return [String]
+    def self.ref(id, name)
+      id ? "##{id}" : "my #{name}"
+    end
+
+    # @param container [String] the vessel, as alchemy_tools names it
+    # @return [String] "#<id>" or "my <container>"
+    def vessel_ref(container)
+      self.class.ref(vessel, container)
+    end
+
+    # @param name [String] the stirrer, as {Tools} names it
+    # @return [String] "#<id>" or "my <name>"
+    def stirrer_ref(name)
+      self.class.ref(stirrer, name)
+    end
+
+    # @param noun [String] the product noun
+    # @return [String] "#<id>" or "my <noun>"
+    def product_ref(noun)
+      self.class.ref(product, noun)
+    end
+  end
+
   class Tools
     # A vessel whose name matches is a mortar.
     MORTAR = /mort/
@@ -1030,35 +1093,33 @@ class Remedy
     # flowers answer to "flower" and "red flower" but not to "dried flower"
     # (2026-12-18 player log: `order 13`, "(25 pieces) dried red flowers";
     # `tap my red flower` taps them, `tap my dried flower` gets "I could not
-    # find what you were referring to."). Either one is named as
-    # before when its id is unknown. The mix of any other vessel names no
-    # herb and is sent as before.
+    # find what you were referring to."). A mix names the vessel and the
+    # mixing stick by id. Each one is named as before when its id is
+    # unknown.
     #
     # @param herb [String] herb1, now in the vessel
     # @param herb_id [String, nil] the id of the stack put in the vessel
     #   ({HerbGatherer#herb_id}); nil names the herb
-    # @param stirrer_id [String, nil] the pestle's id; nil names it
+    # @param ids [CraftIds] the vessel's and the stirrer's ids
     # @return [String]
-    def first_command(herb, herb_id: nil, stirrer_id: nil)
-      return "#{verb} my #{container} with my #{stirrer}" unless mortar?
+    def first_command(herb, herb_id: nil, ids: CraftIds.none)
+      return "#{verb} #{ids.vessel_ref(container)} with #{ids.stirrer_ref(stirrer)}" unless mortar?
 
-      target = herb_id ? "##{herb_id}" : "my #{herb}"
-      tool = stirrer_id ? "##{stirrer_id}" : "my #{stirrer}"
-      "#{verb} #{target} with #{tool}"
+      "#{verb} #{CraftIds.ref(herb_id, herb)} with #{ids.stirrer_ref(stirrer)}"
     end
 
     # Every later crafting command: a mortar crushes the product, any other
-    # vessel is mixed. A mortar's crush names the pestle by id when its id
-    # is known, as {#first_command} does, so no adjective and noun pair of
-    # the pestle's name can miss it.
+    # vessel is mixed. Each item is named by its id when it is known
+    # ({CraftIds}): the unfinished remedy keeps the herb stack's id, so
+    # `crush #<id> with #<pestle>`.
     #
     # @param noun [String] the product noun
-    # @param stirrer_id [String, nil] the pestle's id; nil names it
+    # @param ids [CraftIds] the vessel's, the stirrer's and the product's ids
     # @return [String]
-    def next_command(noun, stirrer_id: nil)
-      return "#{verb} my #{container} with my #{stirrer}" unless mortar?
+    def next_command(noun, ids: CraftIds.none)
+      return "#{verb} #{ids.vessel_ref(container)} with #{ids.stirrer_ref(stirrer)}" unless mortar?
 
-      "#{verb} my #{noun} with #{stirrer_id ? "##{stirrer_id}" : "my #{stirrer}"}"
+      "#{verb} #{ids.product_ref(noun)} with #{ids.stirrer_ref(stirrer)}"
     end
   end
 
@@ -1803,9 +1864,10 @@ class Remedy
     # @return [void]
     # @raise [SystemExit] when the vessel poured from stays empty, or when
     #   DRCC.get_crafting_item stops the script
-    def add(container, inventory)
-      reply = add_to(container)
-      reply = refill_and_add(container, inventory) if empty_vessel?(reply)
+    def add(container, inventory, vessel: nil)
+      target = vessel || "my #{container}"
+      reply = add_to(target)
+      reply = refill_and_add(target, inventory) if empty_vessel?(reply)
       recover(container, inventory) if reply.end_with?(REFUSED)
     end
 
@@ -1815,8 +1877,11 @@ class Remedy
     #
     # @param container [String] the crafting vessel
     # @return [String] bput's matched reply, '' on a timeout
-    def add_to(container)
-      DRC.bput("#{verb} #{source} in my #{container}", *Patterns::LIQUID_ADD_REPLIES)
+    # @param target [String] the vessel as the command names it: "#<id>"
+    #   or "my <container>"
+    # @return [String] bput's reply
+    def add_to(target)
+      DRC.bput("#{verb} #{source} in #{target}", *Patterns::LIQUID_ADD_REPLIES)
     end
 
     # Whether the reply says the vessel poured from had nothing to pour.
@@ -1837,9 +1902,9 @@ class Remedy
     # @note code-derived (unverified): no log shows a refill while
     #   crafting; with both hands full the get from the crafting container
     #   may find no free hand, which leaves the rub to make the liquid.
-    def refill_and_add(container, inventory)
+    def refill_and_add(target, inventory)
       stop_empty(inventory) unless refill?(inventory)
-      reply = add_to(container)
+      reply = add_to(target)
       stop_empty(inventory) if empty_vessel?(reply)
       reply
     end
@@ -2328,6 +2393,7 @@ class Remedy
     #   stops the script
     def gather(herb, vessel)
       @inventory.fetch!(vessel)
+      @vessel_id = @inventory.held_id(vessel)
       @inventory.lower(vessel)
       counted = collect(herb, vessel)
       stop_short(herb, vessel, counted) if @minimum && !enough?(counted)
@@ -2352,7 +2418,7 @@ class Remedy
     #   gathered, or the herb left after the put cannot be put away
     def gather_stacks(herb, stacks, vessel)
       @inventory.fetch!(vessel)
-      vessel_id = @inventory.held_id(vessel)
+      vessel_id = @vessel_id = @inventory.held_id(vessel)
       @inventory.lower(vessel)
       held, container, counted = collect_stacks(stacks)
       unless held
@@ -2363,8 +2429,8 @@ class Remedy
       report_short(stacks.name, counted)
       reply = put_herb(herb, vessel, Patterns::HERB_PUT_REPLIES, id: held)
       if reply.match?(/already has something\z/) || reply == 'You realize the'
-        DRC.bput("tilt my #{vessel}", *Patterns::TILT_REPLIES)
-        DRC.bput("tilt my #{vessel}", *Patterns::TILT_AGAIN_REPLIES)
+        DRC.bput("tilt #{vessel_ref(vessel)}", *Patterns::TILT_REPLIES)
+        DRC.bput("tilt #{vessel_ref(vessel)}", *Patterns::TILT_AGAIN_REPLIES)
         put_herb(herb, vessel, Patterns::HERB_PUT_AGAIN_REPLIES, id: held)
       end
       put_back_leftover(stacks.name, vessel, container, vessel_id)
@@ -2928,8 +2994,8 @@ class Remedy
       when 'You put', /can only hold\z/, /You vigorously rub\z/
         put_away_leftover(herb, vessel)
       when /already has something\z/, 'You realize the'
-        DRC.bput("tilt my #{vessel}", *Patterns::TILT_REPLIES)
-        DRC.bput("tilt my #{vessel}", *Patterns::TILT_AGAIN_REPLIES)
+        DRC.bput("tilt #{vessel_ref(vessel)}", *Patterns::TILT_REPLIES)
+        DRC.bput("tilt #{vessel_ref(vessel)}", *Patterns::TILT_AGAIN_REPLIES)
         put_herb(herb, vessel, Patterns::HERB_PUT_AGAIN_REPLIES)
         put_away_leftover(herb, vessel)
       end
@@ -2987,14 +3053,24 @@ class Remedy
       @herb_id = nil
       id ||= @inventory.held_id(herb)
       if id
-        reply = DRC.bput("put ##{id} in my #{vessel}", *replies, *Patterns::NOT_FOUND)
+        reply = DRC.bput("put ##{id} in #{vessel_ref(vessel)}", *replies, *Patterns::NOT_FOUND)
         if reply == 'You put'
           @inventory.forget_id(id)
           @herb_id = id
         end
         return reply unless reply.start_with?(Patterns::NOT_FOUND_REPLY)
       end
-      DRC.bput("put #{herb} in my #{vessel}", *replies)
+      DRC.bput("put #{herb} in #{vessel_ref(vessel)}", *replies)
+    end
+
+    # How the herb put and the tilt name the vessel: by the id its hand
+    # showed when it was got ({#gather}, {#gather_stacks}), else "my
+    # <vessel>".
+    #
+    # @param vessel [String] the alchemy_tools entry
+    # @return [String]
+    def vessel_ref(vessel)
+      CraftIds.ref(@vessel_id, vessel)
     end
 
     # Puts away the herb left in hand after the put ({Inventory#stow_leftover}),
@@ -3049,9 +3125,12 @@ class Remedy
     # @param alcohol [Liquid] where alcohol comes from
     # @param brine [Liquid, nil] where brewer's brine comes from; nil for the
     #   plain brine ({Liquid.plain}), the only kind there is
-    def initialize(order:, tools:, inventory:, water:, alcohol:, brine: nil)
+    # @param ids [CraftIds] the vessel and the product, named by id when
+    #   known
+    def initialize(order:, tools:, inventory:, water:, alcohol:, brine: nil, ids: CraftIds.none)
       @order = order
       @tools = tools
+      @ids = ids
       @inventory = inventory
       @water = water
       @alcohol = alcohol
@@ -3119,7 +3198,7 @@ class Remedy
     #   (6106:761).
     def add_brine
       missing = "the game asks for brewer's brine, and none could be got. remedy does not buy brine; keep some in your #{@inventory.bag}."
-      with_item(@brine.source, @brine.flag, missing: missing) { @brine.add(@tools.container, @inventory) }
+      with_item(@brine.source, @brine.flag, missing: missing) { @brine.add(@tools.container, @inventory, vessel: @ids.vessel_ref(@tools.container)) }
     end
 
     # Adds the catalyst ({Patterns::NEED_CATALYST}): "You vigorously rub the
@@ -3156,7 +3235,7 @@ class Remedy
     # @return [void]
     def sieve
       with_item(SIEVE, 'remedy-sieve') do
-        DRC.bput("push my #{@order.noun} with my sieve", *Patterns::STEP_REPLIES)
+        DRC.bput("push #{@ids.product_ref(@order.noun)} with #{held_ref(SIEVE)}", *Patterns::STEP_REPLIES)
       end
     end
 
@@ -3164,14 +3243,14 @@ class Remedy
     #
     # @return [void]
     def turn
-      step('remedy-turn') { DRC.bput("turn my #{@tools.container}", *Patterns::STEP_REPLIES) }
+      step('remedy-turn') { DRC.bput("turn #{@ids.vessel_ref(@tools.container)}", *Patterns::STEP_REPLIES) }
     end
 
     # Smells the product ({Patterns::NEED_SMELL}).
     #
     # @return [void]
     def smell
-      step('remedy-smell') { DRC.bput("smell my #{@order.noun}", *Patterns::STEP_REPLIES) }
+      step('remedy-smell') { DRC.bput("smell #{@ids.product_ref(@order.noun)}", *Patterns::STEP_REPLIES) }
     end
 
     # Gets water's or alcohol's source and adds it ({Liquid#add}). The
@@ -3182,7 +3261,18 @@ class Remedy
     # @param liquid [Liquid]
     # @return [void]
     def add_liquid(liquid)
-      with_item(liquid.source, liquid.flag, guarded: false) { liquid.add(@tools.container, @inventory) }
+      with_item(liquid.source, liquid.flag, guarded: false) { liquid.add(@tools.container, @inventory, vessel: @ids.vessel_ref(@tools.container)) }
+    end
+
+    # How a command names an item just got into a hand: "#<id>" when the
+    # hand shows its id ({Inventory#held_id}), otherwise "my <item>". The
+    # catalyst, herb2 and the sieve are got by id already ("get #79862047",
+    # 2026-12-18 player log), and were then put in or pushed by name.
+    #
+    # @param item [String] the item's name, as it was got
+    # @return [String]
+    def held_ref(item)
+      CraftIds.ref(@inventory.held_id(item), item)
     end
 
     # Puts the catalyst or the second herb, in hand, into the vessel.
@@ -3192,7 +3282,7 @@ class Remedy
     # @raise [SystemExit] when the game answers {Patterns::NOT_FOUND}
     #   (26:39194)
     def put_ingredient(item)
-      reply = DRC.bput("put my #{item} in my #{@tools.container}", *Patterns::INGREDIENT_PUT_REPLIES)
+      reply = DRC.bput("put #{held_ref(item)} in #{@ids.vessel_ref(@tools.container)}", *Patterns::INGREDIENT_PUT_REPLIES)
       return unless reply.start_with?(Patterns::NOT_FOUND_REPLY)
 
       Remedy.stop("the game found no #{item} to put in the #{@tools.container}.")
@@ -3350,12 +3440,12 @@ class Remedy
     # @param noun [String] the product noun
     # @param handlers [Handlers] answers the Flags
     # @param magic [Magic] runs the crafting magic routine
-    # @param stirrer_id [String, nil] the pestle's id, for a mortar's crush
-    #   ({Tools#next_command}); nil names it
-    def initialize(tools:, noun:, handlers:, magic:, stirrer_id: nil)
+    # @param ids [CraftIds] what the next crafting command names by id
+    #   ({Tools#next_command})
+    def initialize(tools:, noun:, handlers:, magic:, ids: CraftIds.none)
       @tools = tools
       @noun = noun
-      @stirrer_id = stirrer_id
+      @ids = ids
       @handlers = handlers
       @magic = magic
       @command = nil
@@ -3448,7 +3538,7 @@ class Remedy
           return reply
         when :progress
           waitrt?
-          @command = @tools.next_command(@noun, stirrer_id: @stirrer_id)
+          @command = @tools.next_command(@noun, ids: @ids)
           silent = 0
           @begun = true
         when :silent
@@ -3509,9 +3599,10 @@ class Remedy
     # @param repair [StampRepair, nil] repairs a stamp too badly damaged to
     #   mark, when remedy_repair_stamp is set; nil (the default) leaves the
     #   product unmarked and says why
-    def initialize(inventory:, tools:, noun:, mark:, repair: nil)
+    def initialize(inventory:, tools:, noun:, mark:, repair: nil, ids: CraftIds.none)
       @inventory = inventory
       @tools = tools
+      @ids = ids
       @noun = noun
       @mark = mark
       @repair = repair
@@ -3556,7 +3647,7 @@ class Remedy
     def finish
       waitrt?
       @inventory.stow_beside(@tools.container)
-      reply = fput("get my #{@noun} from my #{@tools.container}")
+      reply = fput("get my #{@noun} from #{@ids.vessel_ref(@tools.container)}")
       Remedy.stop("the #{@noun} is not in hand after taking it out of the #{@tools.container}.") unless taken?(reply)
       @inventory.stow_vessel(@tools.container)
       stamp if @mark
@@ -3623,7 +3714,7 @@ class Remedy
         return :no_stamp
       end
 
-      reply = DRC.bput("mark my #{@noun} with my stamp", *Patterns::MARK_REPLIES)
+      reply = DRC.bput("mark #{product_ref} with #{CraftIds.ref(@inventory.held_id(STAMP), STAMP)}", *Patterns::MARK_REPLIES)
       @inventory.stow_tool(STAMP)
       Patterns::STAMP_DAMAGED.match?(reply) ? :damaged : :sent
     end
@@ -3632,6 +3723,15 @@ class Remedy
     # to have remedy repair it (remedy_repair_stamp).
     #
     # @return [void]
+    # How a command names the finished remedy in hand: by the id the hand
+    # shows, a new one, not the unfinished remedy's ({CraftIds}); "my
+    # <noun>" when the hand shows none.
+    #
+    # @return [String]
+    def product_ref
+      CraftIds.ref(@inventory.held_id(@noun), @noun)
+    end
+
     def report_damaged
       DRC.message("Remedy: the stamp is too badly damaged to mark the #{@noun}; the #{@noun} is left unmarked. Repair the stamp, or set remedy_repair_stamp: true for remedy to repair it and mark again.")
     end
@@ -3653,7 +3753,7 @@ class Remedy
     # @return [void]
     def report_yield
       waitrt?
-      uses = Remedy.counted("count my #{@noun}", Patterns::PRODUCT_COUNT_REPLIES)
+      uses = Remedy.counted("count #{product_ref}", Patterns::PRODUCT_COUNT_REPLIES)
       product = @inventory.held_name(@noun) || @noun
       DRC.message(uses ? "Remedy: made #{uses} uses of #{product}." : "Remedy: made #{product}; its uses could not be counted.")
     end
@@ -4217,7 +4317,7 @@ class Remedy
     end
     @inventory.fetch!(@tools.stirrer)
 
-    craft(@tools.first_command(@order.herb1, herb_id: gatherer.herb_id, stirrer_id: @inventory.held_id(@tools.stirrer)), studied: true)
+    craft(@tools.first_command(@order.herb1, herb_id: gatherer.herb_id, ids: craft_ids(gatherer.herb_id)), studied: true, product_id: gatherer.herb_id)
   end
 
   # Runs the crafting loop from the first command; when the remedy is done,
@@ -4231,11 +4331,10 @@ class Remedy
   # @return [void] never returns
   # @raise [SystemExit] when the remedy is finished, when remedy stops, or
   #   when a commons helper stops the script
-  def craft(command, studied: false)
-    handlers = Handlers.new(order: @order, tools: @tools, inventory: @inventory, water: @water, alcohol: @alcohol, brine: @brine)
-    # The stirrer is in hand here (create_item and the continue form fetch
-    # it first); a handler that stows it gets the same one back, same id.
-    @craft_loop = CraftLoop.new(tools: @tools, noun: @order.noun, handlers: handlers, magic: @magic, stirrer_id: @inventory.held_id(@tools.stirrer))
+  def craft(command, studied: false, product_id: nil)
+    ids = craft_ids(product_id)
+    handlers = Handlers.new(order: @order, tools: @tools, inventory: @inventory, water: @water, alcohol: @alcohol, brine: @brine, ids: ids)
+    @craft_loop = CraftLoop.new(tools: @tools, noun: @order.noun, handlers: handlers, magic: @magic, ids: ids)
     case @craft_loop.run(command, studied: studied)
     when :unsuitable_herb
       stop("the game wants a more suitable type of herb than #{herb_in_vessel}: it refused #{@craft_loop.command.inspect}.")
@@ -4253,10 +4352,22 @@ class Remedy
     end
 
     @stamp_repair = StampRepair.new(settings: @settings, inventory: @inventory, blacksmithing: @blacksmithing) if @settings.remedy_repair_stamp
-    Finisher.new(inventory: @inventory, tools: @tools, noun: @order.noun, mark: @settings.mark_crafted_goods, repair: @stamp_repair).finish
+    Finisher.new(inventory: @inventory, tools: @tools, noun: @order.noun, mark: @settings.mark_crafted_goods, repair: @stamp_repair, ids: ids).finish
     @finished = true
     @magic.release
     exit
+  end
+
+  # The ids the crafting commands name ({CraftIds}). The vessel and the
+  # stirrer are in hand here (create_item and the continue form fetch them
+  # first); a handler that stows the stirrer gets the same one back, same
+  # id.
+  #
+  # @param product_id [String, nil] the herb stack put in the vessel, now
+  #   the unfinished remedy; nil in the continue form
+  # @return [CraftIds]
+  def craft_ids(product_id)
+    CraftIds.new(vessel: @inventory.held_id(@tools.container), stirrer: @inventory.held_id(@tools.stirrer), product: product_id)
   end
 
   # The herb a refusal names: herb1, or in the continue form, which is not

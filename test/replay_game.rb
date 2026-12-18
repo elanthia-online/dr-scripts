@@ -319,11 +319,17 @@ class ReplayGame
   # the logged wording (e.g. remedy's `put alcohol in my heavy cauldron` for
   # the log's `pour part alcohol in my heavy cauldron`).
   #
+  # A command may take several logged wordings, each added by its own call:
+  # one command by id can stand for commands the log worded apart (remedy's
+  # `crush #<id> with ...` is the log's first `crush my <herb> ...` and every
+  # later `crush my <product> ...`). The replies come from the first rule
+  # still available for any of them, in the order the rules were scripted.
+  #
   # @param command [String] the command as the script sends it
-  # @param as [String] the command as the log has it
+  # @param as [String] a command as the log has it
   # @return [ReplayGame] self
   def alias_command(command, as:)
-    @aliases[command] = as
+    (@aliases[command] ||= []) << as unless @aliases[command]&.include?(as)
     self
   end
 
@@ -623,7 +629,7 @@ class ReplayGame
   # @param command [String]
   # @return [Array(Rule, Symbol)] the rule (nil for silence) and its source
   def resolve(command)
-    keys = [command, @aliases[command]].compact
+    keys = [command, *@aliases[command]]
     [[@overrides, :override], [@scripts, :script], [@fallbacks, :fallback]].each do |rules, source|
       rule = rules.find { |candidate| candidate.available? && keys.any? { |key| candidate.matches?(key) } }
       next unless rule
