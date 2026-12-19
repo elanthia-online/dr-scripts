@@ -9926,8 +9926,8 @@ RSpec.describe CTHands do
       $right_hand = 'bundling rope'
       $hand_ids = { 'marble hide' => '41000003', 'bundling rope' => '41000002' }
 
-      expect(CTHands.new_since([nil, nil])).to eq([CTHands::HeldItem.new(id: '41000003', name: 'marble hide', noun: 'hide'),
-                                                   CTHands::HeldItem.new(id: '41000002', name: 'bundling rope', noun: 'rope')])
+      expect(CTHands.new_since([nil, nil])).to eq([CTHands::HeldItem.new(id: '41000003', name: 'marble hide', noun: 'hide', full_name: 'marble hide'),
+                                                   CTHands::HeldItem.new(id: '41000002', name: 'bundling rope', noun: 'rope', full_name: 'bundling rope')])
     end
 
     it 'does not count an item that only moved to the other hand' do
@@ -9946,6 +9946,25 @@ RSpec.describe CTHands do
 
     it 'gives nothing for empty hands' do
       expect(CTHands.new_since(%w[41000010 41000011])).to eq([])
+    end
+  end
+
+  describe '.held' do
+    it 'gives each item in hand, left hand first, with its id, name and noun' do
+      $left_hand = 'target shield'
+      $right_hand = 'steel broadsword'
+      $hand_ids = { 'target shield' => '41000010', 'steel broadsword' => '41000011' }
+
+      expect(CTHands.held).to eq([CTHands::HeldItem.new(id: '41000010', name: 'target shield', noun: 'shield', full_name: 'target shield'),
+                                  CTHands::HeldItem.new(id: '41000011', name: 'steel broadsword', noun: 'broadsword', full_name: 'steel broadsword')])
+    end
+
+    it 'leaves out an empty hand and a held item with no id' do
+      $left_hand = 'target shield'
+      $right_hand = 'steel broadsword'
+      $hand_ids = { 'steel broadsword' => '41000011' }
+
+      expect(CTHands.held.map(&:id)).to eq(['41000011'])
     end
   end
 end
@@ -11477,6 +11496,355 @@ RSpec.describe SafetyProcess do
         safety.execute(game_state)
 
         expect(safety).to have_received(:fput).with('swap').once
+      end
+    end
+  end
+
+  # A drop or snatch line names the lost item, and a name can also mean another
+  # item of that name. SafetyProcess notes the hands every tick, so on the next
+  # tick the item that has left the hand since, with the noun the line names, is
+  # got back by id. These run whole SafetyProcess ticks; the ids are fixtures in
+  # the shape lich-5 gives them, and the lines are the wordings the matchers expect
+  # (no log has one of these lines).
+  describe 'recovering a lost item by id' do
+    include GameLineFeed
+
+    let(:game_state) do
+      build_game_state.tap do |gs|
+        allow(gs).to receive(:sheath_whirlwind_offhand)
+        allow(gs).to receive(:wield_whirlwind_offhand)
+      end
+    end
+
+    let(:equipment_manager) do
+      double('EquipmentManager').tap do |manager|
+        allow(manager).to receive(:stow_weapon).and_return(true)
+        allow(manager).to receive(:wield_weapon?).and_return(true)
+      end
+    end
+
+    before(:each) do
+      DRStats.health = 100
+      allow(DRCI).to receive(:get_item_unsafe).and_return(true)
+      allow(DRCI).to receive(:wear_item?).and_return(true)
+      allow(DRC).to receive(:beep)
+    end
+
+    # A SafetyProcess that has run one tick with +left+ and +right+ in hand, each
+    # [name, id] or nil.
+    def safety_after_tick(left: nil, right: nil)
+      $left_hand = left&.first
+      $right_hand = right&.first
+      $hand_item_ids = { left: left, right: right }.compact
+      safety = registered_safety_process(equipment_manager: equipment_manager)
+      allow(safety).to receive(:fput)
+      safety.execute(game_state)
+      safety
+    end
+
+    describe 'after the hand-loss line' do
+      it 'picks up the item that left the hand by its id, and raises no alarm' do
+        safety = safety_after_tick(right: ['steel broadsword', '41000011'])
+        $right_hand = nil
+        deliver('Your steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000011').once
+        expect(DRC).not_to have_received(:message).with(/UNABLE TO RECOVER/)
+        expect(Flags['ct-itemdropped']).to be_falsey
+      end
+
+      it 'names the item in the recovery message, not its id' do
+        safety = safety_after_tick(right: ['steel broadsword', '41000011'])
+        allow(safety).to receive(:echo)
+        $right_hand = nil
+        deliver('Your steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(safety).to have_received(:echo).with('*** Recovering steel broadsword')
+      end
+
+      it 'raises the loss alarm with the item name when the pick-up by id fails' do
+        allow(DRCI).to receive(:get_item_unsafe).and_return(false)
+        safety = safety_after_tick(right: ['steel broadsword', '41000011'])
+        $right_hand = nil
+        deliver('Your steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000011').once
+        expect(DRC).to have_received(:message).with('UNABLE TO RECOVER FROM steel broadsword LOSS!').exactly(5).times
+      end
+
+      # The other hand is emptied for the pick-up; what it held leaves the hand
+      # too, and must not count as the item the line named.
+      it 'takes the id before the other hand is emptied, so an item of the same noun there is not taken' do
+        safety = safety_after_tick(left: ['bronze dagger', '41000020'], right: ['steel dagger', '41000021'])
+        allow(equipment_manager).to receive(:stow_weapon) { $left_hand = nil; true }
+        $right_hand = nil
+        deliver('Your steel dagger falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(equipment_manager).to have_received(:stow_weapon).with('bronze dagger')
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000021').once
+      end
+
+      it 'takes the item by id again for a second drop after it was picked up' do
+        safety = safety_after_tick(right: ['steel broadsword', '41000011'])
+        $right_hand = nil
+        deliver('Your steel broadsword falls to your feet.')
+        safety.execute(game_state)
+        $right_hand = 'steel broadsword'
+        safety.execute(game_state)
+
+        $right_hand = nil
+        deliver('Your steel broadsword falls to your feet.')
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000011').twice
+      end
+
+      it 'takes by id an item first seen in hand on a later tick' do
+        safety = safety_after_tick
+        $right_hand = 'steel broadsword'
+        $hand_item_ids = { right: ['steel broadsword', '41000011'] }
+        safety.execute(game_state)
+
+        $right_hand = nil
+        deliver('Your steel broadsword falls to your feet.')
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000011').once
+      end
+
+      it 'matches the noun whatever its case' do
+        safety = safety_after_tick(right: ['steel broadsword', '41000011'])
+        $right_hand = nil
+        deliver('Your Steel Broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000011')
+      end
+    end
+
+    describe 'after the lost-grip line' do
+      it 'picks up the item that left the hand by its id' do
+        safety = safety_after_tick(left: ['steel broadsword', '41000011'])
+        $left_hand = nil
+        deliver('You cannot maintain your grip on the steel broadsword, and it falls to the ground!')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000011').once
+      end
+    end
+
+    describe 'after the shield is jerked away' do
+      it 'picks up and wears the shield that left the hand, both by its id' do
+        safety = safety_after_tick(left: ['target shield', '41000010'])
+        $left_hand = nil
+        deliver('It jerks the target shield out of your hands!')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000010').once
+        expect(DRCI).to have_received(:wear_item?).with('#41000010').once
+        expect(DRC).not_to have_received(:message).with(/UNABLE TO RECOVER/)
+        expect(Flags['ct-germshieldlost']).to be_falsey
+      end
+    end
+
+    # No flag asks for the stow today; the action is part of #recover_item's API.
+    describe 'the stow action with an id' do
+      it 'stows by the name through the equipment manager first' do
+        safety = registered_safety_process(equipment_manager: equipment_manager)
+        allow(DRCI).to receive(:put_away_item?)
+
+        safety.send(:recover_item, game_state, 'steel broadsword', 'stow', id: '41000011')
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000011')
+        expect(equipment_manager).to have_received(:stow_weapon).with('steel broadsword')
+        expect(DRCI).not_to have_received(:put_away_item?)
+      end
+
+      it 'puts the item away by its id when the equipment manager does not stow it' do
+        allow(equipment_manager).to receive(:stow_weapon).and_return(false)
+        allow(DRCI).to receive(:put_away_item?).and_return(true)
+        safety = registered_safety_process(equipment_manager: equipment_manager)
+
+        safety.send(:recover_item, game_state, 'steel broadsword', 'stow', id: '41000011')
+
+        expect(DRCI).to have_received(:put_away_item?).with('#41000011')
+        expect(DRC).not_to have_received(:message).with(/UNABLE TO RECOVER/)
+      end
+    end
+
+    describe 'falling back to the name the line gives' do
+      # The hands are first noted at the end of a tick, not when SafetyProcess is
+      # built: combat-trainer empties the hands between the two.
+      it 'uses the name on the first tick, before the hands were ever noted' do
+        $right_hand = 'steel broadsword'
+        $hand_item_ids = { right: ['steel broadsword', '41000011'] }
+        safety = registered_safety_process(equipment_manager: equipment_manager)
+        $right_hand = nil
+        deliver('Your steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('steel broadsword').once
+      end
+
+      it 'uses the name while the hand still shows the item' do
+        safety = safety_after_tick(right: ['steel broadsword', '41000011'])
+        deliver('Your steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('steel broadsword').once
+      end
+
+      it 'uses the name when the item that left the hand has another noun' do
+        safety = safety_after_tick(right: ["hhr'ata", '41000030'])
+        $right_hand = nil
+        deliver('Your steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('steel broadsword').once
+      end
+
+      it 'uses the name when the noun is only part of a hyphenated word in the line' do
+        safety = safety_after_tick(right: ['steel dart', '41000031'])
+        $right_hand = nil
+        deliver('Your iron blow-dart falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('iron blow-dart').once
+      end
+
+      it 'uses the name when the noun is only the end of a longer word in the line' do
+        safety = safety_after_tick(right: ['steel sword', '41000032'])
+        $right_hand = nil
+        deliver('Your steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('steel broadsword').once
+      end
+
+      it 'uses the name when the noun is only the start of a longer word in the line' do
+        safety = safety_after_tick(right: ['blow', '41000033'])
+        $right_hand = nil
+        deliver('Your iron blowgun falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('iron blowgun').once
+      end
+
+      it 'uses the name when the noun is only the first part of a hyphenated word in the line' do
+        safety = safety_after_tick(right: ['blow', '41000034'])
+        $right_hand = nil
+        deliver('Your iron blow-dart falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('iron blow-dart').once
+      end
+
+      it 'takes the steel dagger by id when a bronze dagger left the hands too, as only its name agrees' do
+        safety = safety_after_tick(left: ['bronze dagger', '41000020'], right: ['steel dagger', '41000021'])
+        $left_hand = nil
+        $right_hand = nil
+        deliver('Your steel dagger falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000021').once
+      end
+
+      it 'uses the name when two items of that name left the hands' do
+        safety = safety_after_tick(left: ['steel dagger', '41000020'], right: ['steel dagger', '41000021'])
+        $left_hand = nil
+        $right_hand = nil
+        deliver('Your steel dagger falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('steel dagger').once
+      end
+
+      # Setup switched from the throwing hammer to the war hammer after the last check,
+      # and the war hammer fell before this one: the stored throwing hammer is the only
+      # item gone from the hands, and its noun matches, but its name does not.
+      it 'uses the name, not the stored throwing hammer, when a war hammer wielded since the last check falls' do
+        safety = safety_after_tick(right: ['throwing hammer', '41000111'])
+        $right_hand = nil
+        deliver('Your war hammer falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('war hammer').once
+        expect(DRCI).not_to have_received(:get_item_unsafe).with('#41000111')
+      end
+
+      # DRC.right_hand shows a long name by its first and last words; the hand's GameObj
+      # and the line give it in full.
+      it 'takes the item by id when the line names it as the hand holds it in full' do
+        allow(DRC).to receive(:right_hand) { $right_hand && DRC.fix_dr_bullshit($right_hand) }
+        safety = safety_after_tick(right: ['polished steel broadsword', '41000012'])
+        $right_hand = nil
+        deliver('Your polished steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('#41000012').once
+      end
+
+      # A bronze war hammer and a bronze throwing hammer share their first and last
+      # words, so DRC.right_hand shows both as "bronze hammer". Setup stowed the war
+      # hammer and wielded the throwing hammer after the last check, and the throwing
+      # hammer fell before this one: the stored war hammer is the only item gone from
+      # the hands, but its full name is not the one the line gives.
+      it 'uses the name when the item gone from the hands only shares the first and last words of the one that fell' do
+        allow(DRC).to receive(:right_hand) { $right_hand && DRC.fix_dr_bullshit($right_hand) }
+        safety = safety_after_tick(right: ['bronze war hammer', '41000111'])
+        $right_hand = nil
+        deliver('Your bronze throwing hammer falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('bronze throwing hammer').once
+        expect(DRCI).not_to have_received(:get_item_unsafe).with('#41000111')
+      end
+
+      # An empty noun would match between any two characters that are not part
+      # of a word, as the comma and space here.
+      it 'uses the name when the item that left the hand had no noun' do
+        allow(DRC).to receive(:right_hand_noun).and_return('')
+        safety = safety_after_tick(right: ['ornate broadsword', '41000011'])
+        $right_hand = nil
+        deliver('Your ornate, steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('ornate, steel broadsword').once
+      end
+
+      it 'wears the shield by the name when no shield left the hand' do
+        safety = safety_after_tick(left: ['steel broadsword', '41000011'])
+        $left_hand = nil
+        deliver('It jerks the target shield out of your hands!')
+
+        safety.execute(game_state)
+
+        expect(DRCI).to have_received(:get_item_unsafe).with('shield').once
+        expect(DRCI).to have_received(:wear_item?).with('shield').once
       end
     end
   end
