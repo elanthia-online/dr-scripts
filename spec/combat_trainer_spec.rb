@@ -36689,8 +36689,9 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
         .and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
       CTTargets.watch_room_refresh
       CTTargets.watch_other_engagement
+      CTTargets.watch_ranges
       deliver(arrival)
-      expect(DownstreamHook.list).to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK)
+      expect(DownstreamHook.list).to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK, CTTargets::RANGE_HOOK)
 
       begin
         run_lic_entry('combat-trainer.lic', 'GameState')
