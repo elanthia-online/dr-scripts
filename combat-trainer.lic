@@ -707,11 +707,15 @@ module CTTargets
   CREATURE_LINK = /exist="(\d+)"/
 
   # A room display carries player and creature links together without either
-  # fighting the other, so its lines are not read: the room components, and
-  # the one-line <room> block a Saga-handshake client gets (<exists> creature
+  # fighting the other, so its lines are not read: the room components, the
+  # one-line <room> block a Saga-handshake client gets (<exists> creature
   # links, <players> player links, and the <crtrStatus> batch in one line, as
-  # DownstreamHooks see it before lich-5 rewrites it).
-  ROOM_COMPONENT = /<component id=['"]room (?:objs|players)|<room>|<exists>|<players>|<crtrStatus /
+  # DownstreamHooks see it before lich-5 rewrites it), and the copy of the
+  # room listing the server also sends in the main stream on arrival and on
+  # LOOK ("You also see ...", "Also here: ..."). That listing links room
+  # fixtures with negative ids too (<a exist="-37" noun="pond">), the same
+  # shape as a player link.
+  ROOM_COMPONENT = /<component id=['"]room (?:objs|players)|<room>|<exists>|<players>|<crtrStatus |You also see |Also here: /
 
   # Starts noting creatures seen fighting another player: a line that names
   # another player and a creature, such as "The jeol moradu closes to melee
