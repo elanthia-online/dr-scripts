@@ -1321,7 +1321,22 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       expect(equipment_manager).not_to have_received(:stow_weapon)
     end
 
-    it 'does not try to pick up a thrown aiming trainable that could not be wielded' do
+    # wield_weapon_offhand? also fails after a GET that worked, when the swap to the
+    # left hand fails: the mace is then in a hand and must not stay there.
+    it 'puts the mace away after a doublestrike when its wield failed but a hand holds it' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      allow(DRCI).to receive(:in_hands?).and_return(true)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' },
+                                                 doublestrike_trainables: ['Small Edged', 'Small Blunt']))
+      game_state.update_weapon_info('Small Edged')
+      allow(game_state).to receive(:use_charged_maneuver).with('doublestrike').and_return(true)
+
+      attack_process.send(:attack_melee, 'doublestrike', game_state)
+
+      expect(equipment_manager).to have_received(:stow_weapon).with('mace').once
+    end
+
+    it 'neither throws nor tries to pick up a thrown aiming trainable that could not be wielded' do
       Flags.add('ct-aim-failed', 'stop aiming')
       Flags.add('ct-ranged-ready', 'best shot')
       allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
@@ -1335,7 +1350,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       attack_process(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
 
-      expect(sent).to eq(['throw left', 'throw left', 'throw left'])
+      expect(sent).to eq([])
     end
   end
 
@@ -1618,6 +1633,18 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
     before(:each) do
       allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(true)
+    end
+
+    # GameState#initialize adds Brawling to $aim_skills and $ranged_skills for a
+    # blowgun (each combat-trainer start sets them afresh); put them back, so a
+    # later example does not take Brawling for an aimed skill.
+    around(:each) do |example|
+      aim_skills = $aim_skills.dup
+      ranged_skills = $ranged_skills.dup
+      example.run
+    ensure
+      $aim_skills = aim_skills
+      $ranged_skills = ranged_skills
     end
 
     def setup_process
@@ -2468,6 +2495,285 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       expect(game_state.weapon_skill).to eq('Bow')
       expect(equipment_manager).to have_received(:wield_weapon?).with('longbow', 'Bow')
+    end
+  end
+
+  # dr-scripts #8391: while a light crossbow was aimed, the offhand skill's
+  # weapon was wielded with no look at the answer. A knife left at home stayed
+  # the first offhand choice on every pass: the left-hand jabs went out with
+  # nothing in hand, the knife was put away, and the skill was never dropped.
+  describe 'AttackProcess#attack_aimed when the aiming offhand weapon cannot be wielded' do
+    let(:knife_lost_message) do
+      '*** combat-trainer: Could not wield knife in the offhand for Small Edged. ' \
+        'Not training Small Edged in the offhand for the rest of this hunt.'
+    end
+
+    # An AttackProcess aiming a loaded crossbow, a minute before the shot, so
+    # each call is one offhand pass.
+    def aiming_attack(**ivars)
+      attack = AttackProcess.allocate
+      { hide_type: 'hide', firing_timer: Time.now + 60, firing_check: 0, use_overrides_for_aiming_trainables: false }
+        .merge(ivars).each { |k, v| attack.instance_variable_set(:"@#{k}", v) }
+      allow(attack).to receive(:waitrt?)
+      attack
+    end
+
+    # A real GameState holding a loaded light crossbow, with +settings+ on top.
+    def crossbow_loaded(**settings)
+      game_state = real_game_state(hunt_settings(using_light_crossbow: true, **settings))
+      game_state.update_weapon_info('Crossbow')
+      game_state.loaded = true
+      game_state
+    end
+
+    # Records every command sent and answers each with Roundtime.
+    def record_commands
+      sent = []
+      allow(DRC).to receive(:bput) { |command, *_patterns| (sent << command) && 'Roundtime' }
+      sent
+    end
+
+    before(:each) do
+      Harness::DRSkill._set_xp('Small Edged', 0)
+      Harness::DRSkill._set_xp('Small Blunt', 10)
+    end
+
+    it 'sends no left-hand jab and puts nothing away when the knife cannot be wielded' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                   aiming_trainables: ['Small Edged'])
+      sent = record_commands
+
+      aiming_attack.send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq([])
+      expect(equipment_manager).not_to have_received(:stow_weapon)
+      expect(game_state.determine_aiming_skill).to eq('Small Edged')
+      expect(DRC).not_to have_received(:message)
+    end
+
+    # A GET that worked can still fail the wield (the swap to the left hand failed):
+    # the knife is then in a hand, and it goes away instead of staying there.
+    it 'puts the knife away when its wield failed but a hand holds it, and still sends no left-hand jab' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      allow(DRCI).to receive(:in_hands?).and_return(true)
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                   aiming_trainables: ['Small Edged'])
+      sent = record_commands
+
+      aiming_attack.send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq([])
+      expect(equipment_manager).to have_received(:stow_weapon).with('knife').once
+    end
+
+    it 'stops trying the knife after the second failure in a row and says so once' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                   aiming_trainables: ['Small Edged'])
+      attack = aiming_attack
+      sent = record_commands
+
+      3.times { attack.send(:attack_aimed, nil, game_state) }
+
+      expect(equipment_manager).to have_received(:wield_weapon_offhand?).with('knife', 'Small Edged').twice
+      expect(DRC).to have_received(:message).with(knife_lost_message).once
+      expect(sent).to eq([])
+      expect(game_state.determine_aiming_skill).to be_nil
+    end
+
+    it 'keeps Small Edged after one failure and jabs with the knife when the retry works' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false, true)
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                   aiming_trainables: ['Small Edged'], attack_overrides: { 'Small Edged' => 'jab' })
+      attack = aiming_attack(use_overrides_for_aiming_trainables: true)
+      sent = record_commands
+      attack.send(:attack_aimed, nil, game_state) # the knife fails once
+
+      attack.send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq(['jab left', 'jab left', 'jab left'])
+      expect(equipment_manager).to have_received(:stow_weapon).with('knife').once
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'counts again from one after a wield that works, so two failures with a success between keep Small Edged' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false, true, false)
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                   aiming_trainables: ['Small Edged'], attack_overrides: { 'Small Edged' => 'jab' })
+      attack = aiming_attack(use_overrides_for_aiming_trainables: true)
+      record_commands
+
+      3.times { attack.send(:attack_aimed, nil, game_state) }
+
+      expect(DRC).not_to have_received(:message)
+      expect(game_state.determine_aiming_skill).to eq('Small Edged')
+    end
+
+    it 'jabs with the mace for Small Blunt once the knife is dropped' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?) { |weapon, _skill| weapon == 'mace' }
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife', 'Small Blunt' => 'mace' },
+                                   aiming_trainables: ['Small Edged', 'Small Blunt'],
+                                   attack_overrides: { 'Small Edged' => 'jab', 'Small Blunt' => 'jab' })
+      attack = aiming_attack(use_overrides_for_aiming_trainables: true)
+      sent = record_commands
+      2.times { attack.send(:attack_aimed, nil, game_state) } # Small Edged has the lower rate; the knife fails twice
+
+      attack.send(:attack_aimed, nil, game_state)
+
+      expect(equipment_manager).to have_received(:wield_weapon_offhand?).with('mace', 'Small Blunt').once
+      expect(sent).to eq(['jab left', 'jab left', 'jab left'])
+      expect(equipment_manager).to have_received(:stow_weapon).with('mace').once
+    end
+
+    it 'keeps Small Edged in weapon_training for the main hand after dropping it from the offhand' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                   aiming_trainables: ['Small Edged'])
+      attack = aiming_attack
+      record_commands
+
+      2.times { attack.send(:attack_aimed, nil, game_state) }
+
+      expect(game_state.weapon_training).to eq({ 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' })
+      expect(game_state.dropped_as_unwieldable?('Small Edged')).to be false
+    end
+
+    it 'does not count an offhand failure towards dropping Small Edged from the main hand' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                   aiming_trainables: ['Small Edged'])
+      record_commands
+      aiming_attack.send(:attack_aimed, nil, game_state) # one offhand failure
+
+      dropped = game_state.drop_unwieldable_skill('Small Edged') # its first main-hand failure
+
+      expect(dropped).to be false
+      expect(game_state.weapon_training.keys).to include('Small Edged')
+    end
+
+    it 'tries the knife in the offhand again on a new hunt' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      settings = hunt_settings(using_light_crossbow: true, weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                               aiming_trainables: ['Small Edged'])
+      first_hunt = real_game_state(settings)
+      first_hunt.update_weapon_info('Crossbow')
+      first_hunt.loaded = true
+      record_commands
+      2.times { aiming_attack.send(:attack_aimed, nil, first_hunt) }
+
+      next_hunt = real_game_state(settings)
+      next_hunt.update_weapon_info('Crossbow')
+
+      expect(first_hunt.determine_aiming_skill).to be_nil
+      expect(next_hunt.determine_aiming_skill).to eq('Small Edged')
+      expect(settings.weapon_training).to eq({ 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' })
+    end
+
+    it 'still gouges with an empty left hand for Brawling, which holds no weapon' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Brawling' => '' },
+                                   aiming_trainables: ['Brawling'], attack_overrides: { 'Brawling' => 'gouge' })
+      attack = aiming_attack(use_overrides_for_aiming_trainables: true)
+      sent = record_commands
+
+      2.times { attack.send(:attack_aimed, nil, game_state) }
+
+      expect(sent).to eq(['gouge left'] * 6)
+      expect(equipment_manager).not_to have_received(:wield_weapon_offhand?)
+      expect(game_state.determine_aiming_skill).to eq('Brawling')
+    end
+
+    it 'records no offhand training for a failed wield, so the offhand gain check does not judge the skill before it twice' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?) { |weapon, _skill| weapon == 'mace' }
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife', 'Small Blunt' => 'mace' },
+                                   aiming_trainables: ['Small Edged', 'Small Blunt'], combat_trainer_offhand_gain_check: 1,
+                                   attack_overrides: { 'Small Edged' => 'jab', 'Small Blunt' => 'jab' })
+      Harness::DRSkill._set_xp('Small Blunt', 5)
+      game_state.offhand_last_exp = 5 # Small Blunt trained last pass and gained nothing
+      game_state.last_offhand_skill = 'Small Blunt'
+      attack = aiming_attack(use_overrides_for_aiming_trainables: true)
+      sent = record_commands
+      2.times { attack.send(:attack_aimed, nil, game_state) } # the knife fails twice
+
+      attack.send(:attack_aimed, nil, game_state)
+
+      expect(DRC).not_to have_received(:message).with(/Suppressing/)
+      expect(sent).to eq(['jab left', 'jab left', 'jab left'])
+      expect(game_state.last_offhand_skill).to eq('Small Blunt')
+    end
+
+    it 'still suppresses Small Blunt in the offhand on its second pass without gain when knife failures come between' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?) { |weapon, _skill| weapon == 'mace' }
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife', 'Small Blunt' => 'mace' },
+                                   aiming_trainables: ['Small Edged', 'Small Blunt'], combat_trainer_offhand_gain_check: 1,
+                                   attack_overrides: { 'Small Edged' => 'jab', 'Small Blunt' => 'jab' })
+      Harness::DRSkill._set_xp('Small Blunt', 5)
+      game_state.offhand_last_exp = 5 # Small Blunt trained last pass and gained nothing
+      game_state.last_offhand_skill = 'Small Blunt'
+      attack = aiming_attack(use_overrides_for_aiming_trainables: true)
+      record_commands
+      2.times { attack.send(:attack_aimed, nil, game_state) } # the knife fails twice
+      attack.send(:attack_aimed, nil, game_state) # Small Blunt trains again and still gains nothing
+
+      pick = game_state.determine_aiming_skill
+
+      expect(DRC).to have_received(:message).with('***STATUS*** Suppressing Small Blunt in offhand due to skill not training')
+      expect(pick).to be_nil
+    end
+
+    it 'picks nothing up for a thrown skill with no weapon named in weapon_training' do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => '' },
+                                   aiming_trainables: ['Light Thrown'], attack_overrides: { 'Light Thrown' => 'throw' })
+      sent = record_commands
+
+      aiming_attack(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq(['throw left', 'throw left', 'throw left'])
+    end
+  end
+
+  describe 'GameState#drop_unwieldable_offhand_skill' do
+    it 'never counts or drops Tactics or empty-handed Brawling, which hold no weapon' do
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Crossbow' => 'latchbow', 'Brawling' => '' }))
+
+      dropped = Array.new(3) { [game_state.drop_unwieldable_offhand_skill('Tactics'), game_state.drop_unwieldable_offhand_skill('Brawling')] }
+
+      expect(dropped.flatten).to all(be false)
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'keeps the skill on the first failure and drops it on the second in a row' do
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' }))
+
+      results = Array.new(2) { game_state.drop_unwieldable_offhand_skill('Small Edged') }
+
+      expect(results).to eq([false, true])
+    end
+
+    it "leaves the main hand's count alone, so a main weapon that failed once is still dropped on its next failure" do
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Large Blunt' => 'morning star', 'Small Blunt' => 'mace',
+                                                                    'Small Edged' => 'knife' }))
+      game_state.update_weapon_info('Large Blunt')
+      game_state.drop_unwieldable_skill('Large Blunt') # the morning star fails once
+      game_state.clear_failed_offhand_wields('Small Edged') # the knife reaches the offhand
+      game_state.update_weapon_info('Small Blunt')
+      game_state.update_weapon_info('Large Blunt')
+
+      dropped = game_state.drop_unwieldable_skill('Large Blunt')
+
+      expect(dropped).to be true
+    end
+
+    it 'does not drop or report again a skill the offhand already skips' do
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' }))
+      2.times { game_state.drop_unwieldable_offhand_skill('Small Edged') }
+
+      dropped_again = game_state.drop_unwieldable_offhand_skill('Small Edged')
+
+      expect(dropped_again).to be false
+      expect(DRC).to have_received(:message).with(/Could not wield knife in the offhand/).once
     end
   end
 end
