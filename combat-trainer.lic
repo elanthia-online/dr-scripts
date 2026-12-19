@@ -2190,9 +2190,14 @@ class LootProcess
   #   GameObj.loot; nil to name the item by item. The retries after "already
   #   in your inventory" answer a stow by name that a same-named item the
   #   character carries took, so they run for stows by name only.
+  # @param queued_as [String] the lootable stow_lootables queued the item under. The
+  #   box re-stow after "already in your inventory" names the box by its longer name
+  #   ("ironwood crate"); when that stow finds the container full, the queued name
+  #   ("crate") is marked unlootable too, so stow_lootables leaves the other queued
+  #   copies, this pass and the next.
   # @return [void]
   # @note Sends game commands and pauses.
-  def stow_loot(item, game_state, box: @box_nouns.include?(item), id: nil)
+  def stow_loot(item, game_state, box: @box_nouns.include?(item), id: nil, queued_as: item)
     Flags.reset('ct-pouch-full')
     Flags.reset('pouch-needs-tie')
     Flags.reset('container-full')
@@ -2233,7 +2238,7 @@ class LootProcess
           echo("stow_loot: #{item} on the ground has no other name to stow it by, skipping it") if $debug_mode_ct
           return
         end
-        return stow_loot(retry_name, game_state, box: true)
+        return stow_loot(retry_name, game_state, box: true, queued_as: queued_as)
       else
         reply = DRC.bput("stow other #{item}", *STOW_LOOT_REPLIES)
       end
@@ -2243,6 +2248,7 @@ class LootProcess
     if Flags['container-full']
       DRC.bput("drop #{target}", 'You drop')
       game_state.unlootable(item)
+      game_state.unlootable(queued_as) unless queued_as == item
     end
 
     # Pouch just needs tying -- tie it and re-stow the gem
