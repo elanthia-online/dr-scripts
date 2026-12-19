@@ -669,6 +669,28 @@ module Harness
       end
       sent
     end
+
+    # Stubs DRC.bput so each command gets the lines +replies+ lists for that
+    # exact command, picked as {#game_reply} picks them. A command not listed
+    # gets no line back, so bput returns '' as it does on a timeout. The
+    # lines are not delivered to Flags.
+    #
+    # @param replies [Hash{String => Array<String>}] command => the lines the
+    #   game sends after it
+    # @return [Array<String>] the commands sent, in order; filled as the
+    #   example runs
+    # @example
+    #   sent = bput_replying_to('tap Hodierna orb' => ['I could not find what you were referring to.'])
+    #   # ... run the code ...
+    #   expect(sent).to eq(['tap Hodierna orb'])
+    def bput_replying_to(replies)
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        game_reply(replies.fetch(command, []), patterns)
+      end
+      sent
+    end
   end
 
   class Script
@@ -1315,6 +1337,14 @@ module Harness
 
   def hidden?
     $hidden || false
+  end
+
+  # Lich's bare form of hidden? (lib/global_defs.rb aliases hiding?, hidden?
+  # and hidden to checkhidden), so it follows $hidden too.
+  #
+  # @return [Boolean] whether the character is hidden
+  def hidden
+    hidden?
   end
 
   def invisible?

@@ -17748,6 +17748,1333 @@ RSpec.describe 'TrainerProcess#select_ability' do
 end
 
 # ===================================================================
+# TrainerProcess built by initialize and run through #execute
+#
+# The other TrainerProcess examples build the process with allocate and
+# pick the ability by stubbing select_ability, so neither initialize nor
+# the real pick ran: the favor orb and Summon Domain checks at startup,
+# the ranger's two Hunt skills, the cooldown and mind-state limits, the
+# hash form of a training_abilities entry, and most of execute's branches
+# were untested. These examples build the process with TrainerProcess.new
+# from profile-default settings, let execute pick the ability itself, and
+# pin the command each branch sends, one literal per command.
+#
+# Replies use the wording the script matches unless a comment says the
+# line is from a game log.
+# ===================================================================
+RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
+  include GameLineFeed
+
+  before(:each) do
+    ct_setup
+    allow(DRC).to receive(:message)
+  end
+
+  # profiles/base.yaml's defaults for every key initialize reads, with the
+  # empty lists profiles/base-empty.yaml gives unset ones. training_abilities
+  # holds only what an example passes, and ignored_npcs is empty (base.yaml
+  # lists pets and townsfolk, which no example here needs).
+  def profile_settings(**overrides)
+    OpenStruct.new({
+      training_abilities: {}, combat_training_abilities_target: 32, stun_skill: 'Debilitation',
+      favor_god: 'Hodierna', favor_goal: nil, favor_orb_rub_frequency: 300, ignored_npcs: [],
+      dont_stalk: false, hide_type: 'hide', force_unhide: false, stun_weapon: nil, stun_weapon_skill: nil,
+      theurgy_supply_container: 'backpack', water_holder: nil, flint_lighter: nil,
+      prayer_mat: nil, prayer_mat_container: nil, dirt_stacker: nil, kneel_khri: false, forage_item: 'rock',
+      combat_analyze_retry_count: 3, combat_teaching_skill: 'evasion',
+      combat_trainer_herbs_allowhands: false, combat_trainer_use_remedies: false,
+      telescope_storage: {}, have_telescope: false, telescope_name: 'telescope',
+      astrology_prediction_skills: { 'survival' => 'survival' },
+      gem_pouch_adjective: nil, gem_pouch_noun: 'pouch',
+      almanac_skills: [], almanac_priority_skills: nil, almanac_noun: 'almanac',
+      barb_buffs_inner_fire_threshold: 15, always_use_maneuvers: false, tessera_mindstates: 3
+    }.merge(overrides))
+  end
+
+  # What the weapon moves the process makes, in order, as [verb, weapon].
+  let(:equipment_moves) { [] }
+
+  let(:equipment_manager) do
+    manager = double('EquipmentManager')
+    allow(manager).to receive(:stow_weapon) { |weapon| equipment_moves << [:stow, weapon] }
+    allow(manager).to receive(:wield_weapon?) { |weapon, _skill| (equipment_moves << [:wield, weapon]) && true }
+    manager
+  end
+
+  # A process built by TrainerProcess.new, as combat-trainer builds it.
+  def trainer_from(**overrides)
+    trainer = TrainerProcess.new(profile_settings(**overrides), equipment_manager)
+    allow(trainer).to receive(:waitrt?)
+    trainer
+  end
+
+  # Not in danger, not casting, not retreating, nothing on cooldown and one
+  # goblin in the room.
+  def game_state(**attrs)
+    defaults = { danger: false, casting: false, cooldown_timers: {}, retreating?: false, npcs: ['goblin'] }
+    instance_double(GameState, defaults.merge(attrs))
+  end
+
+  # Records DRC.retreat and DRC.fix_standing in +log+, between the commands.
+  def log_retreat_and_stand(log)
+    allow(DRC).to receive(:retreat) { log << :retreat }
+    allow(DRC).to receive(:fix_standing) { log << :fix_standing }
+  end
+
+  # Moves the clock to +time+.
+  def clock_at(time)
+    allow(Time).to receive(:now).and_return(time)
+  end
+
+  describe 'startup' do
+    context 'with a favor goal and a favor orb to tap' do
+      it 'taps the orb at startup, then rubs it as a training ability' do
+        sent = bput_replying_to('tap Hodierna orb' => ['The orb is delicate'])
+        trainer = trainer_from(favor_goal: 25)
+
+        trainer.execute(game_state)
+
+        expect(sent).to eq(['tap Hodierna orb', 'rub my Hodierna orb'])
+      end
+
+      it 'rubs it again only once favor_orb_rub_frequency seconds have passed' do
+        start = Time.now
+        clock_at(start)
+        sent = bput_replying_to('tap Hodierna orb' => ['The orb is delicate'])
+        state = game_state(cooldown_timers: {})
+        trainer = trainer_from(favor_goal: 25, favor_orb_rub_frequency: 240)
+
+        trainer.execute(state)
+        clock_at(start + 239)
+        trainer.execute(state)
+        expect(sent).to eq(['tap Hodierna orb', 'rub my Hodierna orb'])
+
+        clock_at(start + 240)
+        trainer.execute(state)
+        expect(sent).to eq(['tap Hodierna orb', 'rub my Hodierna orb', 'rub my Hodierna orb'])
+      end
+    end
+
+    it 'does not rub an orb the tap could not find' do
+      sent = bput_replying_to('tap Hodierna orb' => ['I could not find what you were referring to.'])
+      trainer = trainer_from(favor_goal: 25)
+
+      trainer.execute(game_state)
+
+      expect(sent).to eq(['tap Hodierna orb'])
+    end
+
+    it 'taps no orb without a favor goal' do
+      sent = bput_replying_to('tap Hodierna orb' => ['The orb is delicate'])
+      trainer = trainer_from(favor_goal: nil)
+
+      trainer.execute(game_state)
+
+      expect(sent).to be_empty
+    end
+
+    it 'taps no orb without a favor god' do
+      sent = bput_replying
+      trainer = trainer_from(favor_goal: 25, favor_god: nil)
+
+      trainer.execute(game_state)
+
+      expect(sent).to be_empty
+    end
+
+    context 'with a Summon Domain ability' do
+      it 'removes it, saying why, below 200 Summoning ranks' do
+        DRSkill._set_rank('Summoning', 199)
+        sent = bput_replying
+        trainer = trainer_from(training_abilities: { 'Summon Fire Domain' => 600 })
+
+        trainer.execute(game_state)
+
+        expect(DRC).to have_received(:message)
+          .with("Removing training ability 'Summon Fire Domain' because you need at least 200 ranks of Summoning, and you only have 199")
+        expect(sent).to be_empty
+      end
+
+      it 'removes it whatever the case of its name' do
+        DRSkill._set_rank('Summoning', 150)
+        sent = bput_replying
+        trainer = trainer_from(training_abilities: { 'summon water domain' => 600 })
+
+        trainer.execute(game_state)
+
+        expect(sent).to be_empty
+      end
+
+      it 'keeps it at 200 ranks, and summons the domain from out of melee' do
+        DRSkill._set_rank('Summoning', 200)
+        sent = bput_replying
+        log_retreat_and_stand(sent)
+        trainer = trainer_from(training_abilities: { 'Summon Fire Domain' => 600 })
+
+        trainer.execute(game_state)
+
+        expect(sent).to eq([:retreat, 'summon Fire domain', :fix_standing])
+      end
+    end
+
+    context 'for a ranger' do
+      before(:each) { DRStats.guild = 'Ranger' }
+
+      it 'hunts while Instinct is below the target, though Perception is not' do
+        DRSkill._set_xp('Perception', 34)
+        DRSkill._set_xp('Instinct', 10)
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Hunt' => 80 }).execute(game_state)
+
+        expect(sent).to eq(['hunt'])
+      end
+
+      it 'does not hunt once both Perception and Instinct are at the target' do
+        DRSkill._set_xp('Perception', 32)
+        DRSkill._set_xp('Instinct', 32)
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Hunt' => 80 }).execute(game_state)
+
+        expect(sent).to be_empty
+      end
+    end
+
+    it 'does not hunt for any other guild once Perception is at the target, whatever Instinct' do
+      DRStats.guild = 'Thief'
+      DRSkill._set_xp('Perception', 34)
+      DRSkill._set_xp('Instinct', 10)
+      sent = bput_replying
+
+      trainer_from(training_abilities: { 'Hunt' => 80 }).execute(game_state)
+
+      expect(sent).to be_empty
+    end
+
+    it 'trains Ambush Stun while stun_skill, not Debilitation, is below the target' do
+      DRSkill._set_xp('Debilitation', 34)
+      DRSkill._set_xp('Small Blunt', 5)
+      timers = {}
+
+      trainer_from(stun_skill: 'Small Blunt', training_abilities: { 'Ambush Stun' => 60 })
+        .execute(game_state(cooldown_timers: timers, can_ambush_stun?: false))
+
+      expect(timers.keys).to eq(['Ambush Stun'])
+    end
+
+    it 'does not train Ambush Stun once stun_skill is at the target' do
+      DRSkill._set_xp('Debilitation', 34)
+      timers = {}
+
+      trainer_from(training_abilities: { 'Ambush Stun' => 60 })
+        .execute(game_state(cooldown_timers: timers, can_ambush_stun?: false))
+
+      expect(timers).to be_empty
+    end
+  end
+
+  describe 'choosing the ability' do
+    it 'waits out exactly the cooldown training_abilities gives' do
+      start = Time.now
+      clock_at(start)
+      sent = bput_replying
+      trainer = trainer_from(training_abilities: { 'Hunt' => 80 })
+
+      trainer.execute(game_state(cooldown_timers: { 'Hunt' => start - 79 }))
+      expect(sent).to be_empty
+
+      trainer.execute(game_state(cooldown_timers: { 'Hunt' => start - 80 }))
+      expect(sent).to eq(['hunt'])
+    end
+
+    it 'does not train a skill at the target even once its cooldown has run' do
+      start = Time.now
+      clock_at(start)
+      DRSkill._set_xp('Perception', 32)
+      sent = bput_replying
+
+      trainer_from(training_abilities: { 'Hunt' => 80 }).execute(game_state(cooldown_timers: { 'Hunt' => start - 500 }))
+
+      expect(sent).to be_empty
+    end
+
+    it 'trains a skill whose mind state is one below combat_training_abilities_target' do
+      DRSkill._set_xp('Perception', 31)
+      sent = bput_replying
+
+      trainer_from(training_abilities: { 'Hunt' => 80 }).execute(game_state)
+
+      expect(sent).to eq(['hunt'])
+    end
+
+    it 'does not train a skill whose mind state is at combat_training_abilities_target' do
+      DRSkill._set_xp('Perception', 32)
+      sent = bput_replying
+
+      trainer_from(training_abilities: { 'Hunt' => 80 }).execute(game_state)
+
+      expect(sent).to be_empty
+    end
+
+    it 'runs an ability with no skill to check whenever it is off cooldown, at any mind state' do
+      DRSkill._set_xp('Stealth', 34)
+      sent = []
+      log_retreat_and_stand(sent)
+
+      trainer_from(training_abilities: { 'Ret Stealth' => 60 }).execute(game_state)
+
+      expect(sent).to eq([:retreat])
+    end
+
+    # A profile can give an entry as a hash; profiles write it as
+    # `:check: Perception` and `:cooldown: 120`, which Lich loads with Symbol keys.
+    context 'with an entry given as a hash' do
+      it 'checks the skill the entry names instead of the usual one' do
+        DRSkill._set_xp('Perception', 0)
+        DRSkill._set_xp('Instinct', 34)
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Hunt' => { check: 'Instinct', cooldown: 80 } }).execute(game_state)
+
+        expect(sent).to be_empty
+      end
+
+      it 'trains while the skill the entry names is below the target, though the usual one is not' do
+        DRSkill._set_xp('Perception', 34)
+        DRSkill._set_xp('Instinct', 0)
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Hunt' => { check: 'Instinct', cooldown: 80 } }).execute(game_state)
+
+        expect(sent).to eq(['hunt'])
+      end
+
+      it 'trains while any skill of a list is below the target' do
+        DRSkill._set_xp('Perception', 34)
+        DRSkill._set_xp('Instinct', 0)
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Hunt' => { check: %w[Perception Instinct], cooldown: 80 } }).execute(game_state)
+
+        expect(sent).to eq(['hunt'])
+      end
+
+      it 'waits out exactly the cooldown the entry gives' do
+        start = Time.now
+        clock_at(start)
+        sent = bput_replying
+        trainer = trainer_from(training_abilities: { 'Hunt' => { check: 'Perception', cooldown: 120 } })
+
+        trainer.execute(game_state(cooldown_timers: { 'Hunt' => start - 119 }))
+        expect(sent).to be_empty
+
+        trainer.execute(game_state(cooldown_timers: { 'Hunt' => start - 120 }))
+        expect(sent).to eq(['hunt'])
+      end
+
+      # 'Always' names no skill, and lich-5 DRSkill.getxp answers 0 for a
+      # name it does not know, as the test double does.
+      it 'trains on every cooldown with check: Always, whatever the mind states' do
+        DRSkill._set_xp('Perception', 34)
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Hunt' => { check: 'Always', cooldown: 80 } }).execute(game_state)
+
+        expect(sent).to eq(['hunt'])
+      end
+    end
+
+    context 'while a spell is being cast' do
+      it 'skips PercMana and App Careful and takes the next ability' do
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'PercMana' => 60, 'App Careful' => 60, 'Hunt' => 80 })
+          .execute(game_state(casting: true))
+
+        expect(sent).to eq(['hunt'])
+      end
+
+      it 'still perceives with Perc' do
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Perc' => 60 }).execute(game_state(casting: true))
+
+        expect(sent).to eq(['perc'])
+      end
+    end
+
+    context 'with a Berserk ability' do
+      before(:each) { allow(DRCA).to receive(:activate_barb_buff?).and_return(true) }
+
+      it 'waits while inner fire is below barb_buffs_inner_fire_threshold' do
+        DRStats.mana = 14
+
+        trainer_from(training_abilities: { 'Berserk Landslide' => 60 }).execute(game_state)
+
+        expect(DRCA).not_to have_received(:activate_barb_buff?)
+      end
+
+      it 'goes once inner fire reaches barb_buffs_inner_fire_threshold' do
+        DRStats.mana = 15
+
+        trainer_from(training_abilities: { 'Berserk Landslide' => 60 }).execute(game_state)
+
+        expect(DRCA).to have_received(:activate_barb_buff?).with('Landslide')
+      end
+    end
+
+    context 'with Charged Maneuver' do
+      def maneuver_state
+        state = game_state
+        allow(state).to receive(:use_charged_maneuvers=)
+        state
+      end
+
+      it 'tells the attack to use a maneuver while Expertise is below the target' do
+        DRSkill._set_xp('Expertise', 10)
+        state = maneuver_state
+
+        trainer_from(training_abilities: { 'Charged Maneuver' => 60 }).execute(state)
+
+        expect(state).to have_received(:use_charged_maneuvers=).with(true)
+      end
+
+      it 'does not once Expertise is at the target' do
+        DRSkill._set_xp('Expertise', 32)
+        state = maneuver_state
+
+        trainer_from(training_abilities: { 'Charged Maneuver' => 60 }).execute(state)
+
+        expect(state).not_to have_received(:use_charged_maneuvers=)
+      end
+
+      it 'leaves the other abilities to their skills with always_use_maneuvers' do
+        DRSkill._set_xp('Perception', 34)
+        sent = bput_replying
+
+        trainer_from(always_use_maneuvers: true, training_abilities: { 'Hunt' => 80 }).execute(game_state)
+
+        expect(sent).to be_empty
+      end
+
+      it 'does at any Expertise with always_use_maneuvers' do
+        DRSkill._set_xp('Expertise', 34)
+        state = maneuver_state
+
+        trainer_from(always_use_maneuvers: true, training_abilities: { 'Charged Maneuver' => 60 }).execute(state)
+
+        expect(state).to have_received(:use_charged_maneuvers=).with(true)
+      end
+    end
+  end
+
+  describe 'the tick' do
+    it 'sends nothing in danger, and starts no cooldown' do
+      sent = bput_replying
+      timers = {}
+
+      result = trainer_from(training_abilities: { 'Hunt' => 80 }).execute(game_state(danger: true, cooldown_timers: timers))
+
+      expect(result).to be_nil
+      expect(sent).to be_empty
+      expect(timers).to be_empty
+    end
+
+    it 'returns false after an ability, so the attack still runs this tick' do
+      bput_replying
+
+      result = trainer_from(training_abilities: { 'Hunt' => 80 }).execute(game_state)
+
+      expect(result).to be(false)
+    end
+  end
+
+  describe 'the command each ability sends' do
+    describe 'Perc' do
+      it "sends 'perc'" do
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Perc' => 60 }).execute(game_state)
+
+        expect(sent).to eq(['perc'])
+      end
+
+      it 'sends nothing while retreating' do
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Perc' => 60 }).execute(game_state(retreating?: true))
+
+        expect(sent).to be_empty
+      end
+    end
+
+    it "Perc Health sends 'perc heal'" do
+      sent = bput_replying
+
+      trainer_from(training_abilities: { 'Perc Health' => 60 }).execute(game_state)
+
+      expect(sent).to eq(['perc heal'])
+    end
+
+    describe 'Flee' do
+      it "sends 'flee bluff' and waits for the room's exits once the bluff starts" do
+        sent = bput_replying('You begin')
+        trainer = trainer_from(training_abilities: { 'Flee' => 60 })
+        allow(trainer).to receive(:waitfor)
+
+        trainer.execute(game_state)
+
+        expect(sent).to eq(['flee bluff'])
+        expect(trainer).to have_received(:waitfor).with('Obvious')
+      end
+
+      it 'does not wait when nothing is engaged with you' do
+        bput_replying('see anything engaged with you')
+        trainer = trainer_from(training_abilities: { 'Flee' => 60 })
+        allow(trainer).to receive(:waitfor)
+
+        trainer.execute(game_state)
+
+        expect(trainer).not_to have_received(:waitfor)
+      end
+    end
+
+    describe 'App' do
+      before(:each) do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(444, 'troll', 'a mountain troll')])
+      end
+
+      # App passes an empty modifier, so its command ends in a space today.
+      { 'App' => 'app #444 ', 'App Quick' => 'app #444 quick', 'App Careful' => 'app #444 careful' }.each do |ability, command|
+        it "#{ability} sends '#{command}' at the live creature" do
+          sent = bput_replying
+
+          trainer_from(training_abilities: { ability => 60 }).execute(game_state)
+
+          expect(sent).to eq([command])
+        end
+      end
+
+      it 'does not appraise the same creature again after it cannot be appraised' do
+        sent = bput_replying('Perhaps that')
+        trainer = trainer_from(training_abilities: { 'App Quick' => 60 })
+
+        trainer.execute(game_state(cooldown_timers: {}))
+        trainer.execute(game_state(cooldown_timers: {}))
+
+        expect(sent).to eq(['app #444 quick'])
+      end
+
+      it 'sends nothing when the only creature has died' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(444, 'troll', 'a mountain troll', dead: true)])
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'App Quick' => 60 }).execute(game_state)
+
+        expect(sent).to be_empty
+      end
+
+      it 'appraises at exactly 76 Appraisal ranks' do
+        DRSkill._set_rank('Appraisal', 76)
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'App Quick' => 60 }).execute(game_state)
+
+        expect(sent).to eq(['app #444 quick'])
+      end
+    end
+
+    describe 'App Pouch' do
+      it 'appraises the gem pouch from out of melee' do
+        sent = bput_replying
+        log_retreat_and_stand(sent)
+
+        trainer_from(gem_pouch_adjective: 'black', training_abilities: { 'App Pouch' => 60 }).execute(game_state)
+
+        expect(sent).to eq([:retreat, 'app my black pouch quick'])
+      end
+
+      it 'leaves two spaces where an unset gem_pouch_adjective goes' do
+        sent = bput_replying
+
+        trainer_from(gem_pouch_adjective: nil, training_abilities: { 'App Pouch' => 60 }).execute(game_state)
+
+        expect(sent).to eq(['app my  pouch quick'])
+      end
+    end
+
+    it 'App Bundle appraises the bundle from out of melee' do
+      sent = bput_replying
+      log_retreat_and_stand(sent)
+
+      trainer_from(training_abilities: { 'App Bundle' => 60 }).execute(game_state)
+
+      expect(sent).to eq([:retreat, 'app my bundle quick'])
+    end
+
+    describe 'Tactics' do
+      it 'sends one of the tactics actions when it can engage' do
+        allow($tactics_actions).to receive(:sample).and_return('circle')
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+        expect(sent).to eq(['circle'])
+      end
+
+      it 'sends nothing when it cannot engage' do
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: false))
+
+        expect(sent).to be_empty
+      end
+    end
+
+    describe 'Hunt' do
+      it "sends 'hunt'" do
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Hunt' => 80 }).execute(game_state)
+
+        expect(sent).to eq(['hunt'])
+      end
+
+      it 'sends nothing while retreating' do
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Hunt' => 80 }).execute(game_state(retreating?: true))
+
+        expect(sent).to be_empty
+      end
+    end
+
+    describe 'Teach' do
+      it 'teaches combat_teaching_skill to each friend in the room, in friends order' do
+        UserVars.friends = %w[Kythkani Nelis Saelia]
+        DRRoom.pcs = %w[Saelia Gorkus Nelis]
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Teach' => 60 }).execute(game_state)
+
+        expect(sent).to eq(['teach evasion to Nelis', 'teach evasion to Saelia'])
+      end
+
+      it 'teaches nobody when no friend is in the room' do
+        UserVars.friends = %w[Kythkani]
+        DRRoom.pcs = %w[Gorkus]
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Teach' => 60 }).execute(game_state)
+
+        expect(sent).to be_empty
+      end
+    end
+
+    it 'Pray prays to favor_god' do
+      sent = bput_replying
+
+      trainer_from(training_abilities: { 'Pray' => 60 }).execute(game_state)
+
+      expect(sent).to eq(['pray Hodierna'])
+    end
+
+    describe 'Scream' do
+      it "sends 'Scream conc' with a creature in the room" do
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Scream' => 60 }).execute(game_state)
+
+        expect(sent).to eq(['Scream conc'])
+      end
+
+      it 'sends nothing in an empty room' do
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Scream' => 60 }).execute(game_state(npcs: []))
+
+        expect(sent).to be_empty
+      end
+    end
+
+    describe 'Khri Prowess' do
+      def khri_trainer(kneel_khri, log)
+        trainer = trainer_from(kneel_khri: kneel_khri, training_abilities: { 'Khri Prowess' => 60 })
+        allow(trainer).to receive(:fput) { |command| log << command }
+        trainer
+      end
+
+      it 'kneels out of melee for it with kneel_khri, then stands' do
+        sent = bput_replying
+        log_retreat_and_stand(sent)
+
+        khri_trainer(true, sent).execute(game_state)
+
+        expect(sent).to eq([:retreat, 'kneel', 'khri prowess', :fix_standing])
+      end
+
+      it 'kneels for it when a kneel_khri list names Prowess' do
+        sent = bput_replying
+        log_retreat_and_stand(sent)
+
+        khri_trainer(['Prowess'], sent).execute(game_state)
+
+        expect(sent).to eq([:retreat, 'kneel', 'khri prowess', :fix_standing])
+      end
+
+      it 'stays standing when kneel_khri is off' do
+        sent = bput_replying
+        log_retreat_and_stand(sent)
+
+        khri_trainer(false, sent).execute(game_state)
+
+        expect(sent).to eq(['khri prowess'])
+      end
+
+      it 'sends nothing in an empty room' do
+        sent = bput_replying
+        log_retreat_and_stand(sent)
+
+        khri_trainer(true, sent).execute(game_state(npcs: []))
+
+        expect(sent).to be_empty
+      end
+    end
+
+    describe 'Stealth' do
+      def stealth_trainer(**overrides)
+        trainer_from(training_abilities: { 'Stealth' => 60 }, **overrides)
+      end
+
+      context 'once hidden with a creature in the room' do
+        before(:each) { allow(DRC).to receive(:hide?).and_return(true) }
+
+        it "stalks it, then stops stalking" do
+          sent = bput_replying('You move into position')
+
+          stealth_trainer.execute(game_state)
+
+          expect(sent).to eq(['stalk', 'stop stalk'])
+        end
+
+        it 'stops a stalk that was already going' do
+          sent = bput_replying('already stalking')
+
+          stealth_trainer.execute(game_state)
+
+          expect(sent).to eq(['stalk', 'stop stalk'])
+        end
+
+        it "does not stop a stalk that never started ('Stalk what')" do
+          sent = bput_replying('Stalk what')
+
+          stealth_trainer.execute(game_state)
+
+          expect(sent).to eq(['stalk'])
+        end
+
+        it 'does not stalk with dont_stalk' do
+          sent = bput_replying('You move into position')
+
+          stealth_trainer(dont_stalk: true).execute(game_state)
+
+          expect(sent).to be_empty
+        end
+
+        it "does not stalk when hide_type is not 'hide'" do
+          sent = bput_replying('You move into position')
+
+          stealth_trainer(hide_type: 'stalk').execute(game_state)
+
+          expect(DRC).to have_received(:hide?).with('stalk')
+          expect(sent).to be_empty
+        end
+
+        it 'stalks, stops and comes out of hiding with force_unhide' do
+          $hidden = true
+          sent = bput_replying('You move into position')
+
+          stealth_trainer(force_unhide: true).execute(game_state)
+
+          expect(sent).to eq(['stalk', 'stop stalk', 'unhide'])
+        end
+
+        it 'stays hidden without force_unhide' do
+          $hidden = true
+          sent = bput_replying('You move into position')
+
+          stealth_trainer.execute(game_state)
+
+          expect(sent).not_to include('unhide')
+        end
+      end
+
+      it 'does not stalk when the hide failed' do
+        allow(DRC).to receive(:hide?).and_return(false)
+        sent = bput_replying('You move into position')
+
+        stealth_trainer.execute(game_state)
+
+        expect(sent).to be_empty
+      end
+
+      it 'hides, then comes out of hiding in an empty room' do
+        allow(DRC).to receive(:hide?).and_return(true)
+        $hidden = true
+        sent = bput_replying
+
+        stealth_trainer.execute(game_state(npcs: []))
+
+        expect(DRC).to have_received(:hide?).with('hide')
+        expect(sent).to eq(['unhide'])
+      end
+
+      it 'sends no unhide in an empty room when not hidden' do
+        allow(DRC).to receive(:hide?).and_return(false)
+        $hidden = false
+        sent = bput_replying
+
+        stealth_trainer.execute(game_state(npcs: []))
+
+        expect(sent).to be_empty
+      end
+    end
+
+    describe 'Confidence' do
+      it 'hides for a thief' do
+        DRStats.guild = 'Thief'
+        allow(DRC).to receive(:hide?).and_return(false)
+
+        trainer_from(training_abilities: { 'Confidence' => 60 }).execute(game_state)
+
+        expect(DRC).to have_received(:hide?).with('hide')
+      end
+
+      it 'is removed for anyone else, with one message, and never hides' do
+        DRStats.guild = 'Barbarian'
+        allow(DRC).to receive(:hide?)
+        trainer = trainer_from(training_abilities: { 'Confidence' => 60 })
+
+        trainer.execute(game_state(cooldown_timers: {}))
+        trainer.execute(game_state(cooldown_timers: {}))
+
+        expect(DRC).to have_received(:message).with('Confidence is only for thieves, removing from training_abilities.').once
+        expect(DRC).not_to have_received(:hide?)
+      end
+    end
+
+    %w[Ret Retreat].each do |prefix|
+      it "#{prefix} Stealth retreats, then hides" do
+        sent = []
+        log_retreat_and_stand(sent)
+        allow(DRC).to receive(:hide?) { |_hide_type| (sent << :hide) && false }
+
+        trainer_from(training_abilities: { "#{prefix} Stealth" => 60 }).execute(game_state)
+
+        expect(sent).to eq(%i[retreat hide])
+      end
+    end
+
+    describe 'Ambush Stun' do
+      # Whatever happens, each step lands in +log+: the weapon moves, the
+      # hide and the commands.
+      def stun_state(log, weapon_name: 'club', offhand: false, can_ambush_stun: true)
+        state = game_state(can_ambush_stun?: can_ambush_stun, weapon_name: weapon_name, offhand?: offhand)
+        allow(state).to receive(:wield_specific_weapon) { |weapon, skill| log << [:wield, weapon, skill] }
+        allow(state).to receive(:wield_weapon) { log << :wield_training_weapon }
+        state
+      end
+
+      def stun_trainer
+        trainer_from(stun_weapon: 'club', stun_weapon_skill: 'Small Blunt', training_abilities: { 'Ambush Stun' => 60 })
+      end
+
+      # The stun lands and the goblin falls: DRRoom lists one more dead creature.
+      def stun_drops_the_goblin(log)
+        allow(DRC).to receive(:bput) do |command, *_patterns|
+          log << command
+          DRRoom.dead_npcs = ['goblin']
+          'Roundtime'
+        end
+      end
+
+      before(:each) do
+        DRRoom.dead_npcs = []
+      end
+
+      it "sends 'ambush stun' once hidden, and returns true when a creature falls, so the attack skips this tick" do
+        log = []
+        allow(DRC).to receive(:hide?).and_return(true)
+        stun_drops_the_goblin(log)
+
+        result = stun_trainer.execute(stun_state(log))
+
+        expect(log).to eq(['ambush stun'])
+        expect(result).to be(true)
+      end
+
+      it 'returns false when no creature falls' do
+        log = []
+        allow(DRC).to receive(:hide?).and_return(true)
+        sent = bput_replying('Roundtime')
+
+        result = stun_trainer.execute(stun_state(log))
+
+        expect(sent).to eq(['ambush stun'])
+        expect(result).to be(false)
+      end
+
+      it 'returns false when the only dead creature was already lying there' do
+        DRRoom.dead_npcs = ['rat']
+        log = []
+        allow(DRC).to receive(:hide?).and_return(true)
+        sent = bput_replying('Roundtime')
+
+        result = stun_trainer.execute(stun_state(log))
+
+        expect(sent).to eq(['ambush stun'])
+        expect(result).to be(false)
+      end
+
+      # Success is judged by DRRoom's dead count alone, so a creature someone
+      # else kills while the weapons are swapped counts as a stun today.
+      it 'returns true without stunning when a creature dies during the swap' do
+        log = []
+        allow(DRC).to receive(:hide?).and_return(false)
+        allow(equipment_manager).to receive(:stow_weapon) do |weapon|
+          log << [:stow, weapon]
+          DRRoom.dead_npcs = ['goblin']
+        end
+        sent = bput_replying('Roundtime')
+
+        result = stun_trainer.execute(stun_state(log, weapon_name: 'scimitar'))
+
+        expect(sent).to be_empty
+        expect(result).to be(true)
+      end
+
+      it 'swaps to the stun weapon for the stun and back to the training weapon after' do
+        log = []
+        allow(DRC).to receive(:hide?).and_return(true)
+        stun_drops_the_goblin(log)
+        allow(equipment_manager).to receive(:stow_weapon) { |weapon| log << [:stow, weapon] }
+
+        stun_trainer.execute(stun_state(log, weapon_name: 'scimitar'))
+
+        expect(log).to eq([[:stow, 'scimitar'], [:wield, 'club', 'Small Blunt'], 'ambush stun', [:stow, 'club'], :wield_training_weapon])
+      end
+
+      it 'swaps when the stun weapon is held in the off hand' do
+        log = []
+        allow(DRC).to receive(:hide?).and_return(true)
+        stun_drops_the_goblin(log)
+        allow(equipment_manager).to receive(:stow_weapon) { |weapon| log << [:stow, weapon] }
+
+        stun_trainer.execute(stun_state(log, weapon_name: 'club', offhand: true))
+
+        expect(log).to eq([[:stow, 'club'], [:wield, 'club', 'Small Blunt'], 'ambush stun', [:stow, 'club'], :wield_training_weapon])
+      end
+
+      it 'swaps back without stunning when the hide fails' do
+        log = []
+        allow(DRC).to receive(:hide?).and_return(false)
+        stun_drops_the_goblin(log)
+        allow(equipment_manager).to receive(:stow_weapon) { |weapon| log << [:stow, weapon] }
+
+        result = stun_trainer.execute(stun_state(log, weapon_name: 'scimitar'))
+
+        expect(log).to eq([[:stow, 'scimitar'], [:wield, 'club', 'Small Blunt'], [:stow, 'club'], :wield_training_weapon])
+        expect(result).to be(false)
+      end
+
+      it 'does nothing and returns false when it cannot ambush stun' do
+        log = []
+        allow(DRC).to receive(:hide?).and_return(true)
+        stun_drops_the_goblin(log)
+
+        result = stun_trainer.execute(stun_state(log, weapon_name: 'scimitar', can_ambush_stun: false))
+
+        expect(log).to be_empty
+        expect(equipment_moves).to be_empty
+        expect(DRC).not_to have_received(:hide?)
+        expect(result).to be(false)
+      end
+    end
+
+    describe 'Ambush Choke' do
+      def choke_trainer(dirt_stacker: 'sack')
+        trainer_from(dirt_stacker: dirt_stacker, training_abilities: { 'Ambush Choke' => 60 })
+      end
+
+      def choke_state(can_ambush_stun: true)
+        game_state(can_ambush_stun?: can_ambush_stun, cooldown_timers: {})
+      end
+
+      it "pushes out dirt and chokes once hidden, keeping nothing to put back after 'Roundtime'" do
+        allow(DRC).to receive(:hide?).and_return(true)
+        sent = bput_replying_to('push my sack' => ['You push'], 'ambush choke' => ['Roundtime: 3 sec.'])
+
+        choke_trainer.execute(choke_state)
+
+        expect(sent).to eq(['push my sack', 'ambush choke'])
+      end
+
+      it 'puts the dirt back when the choke misses' do
+        allow(DRC).to receive(:hide?).and_return(true)
+        sent = bput_replying_to('push my sack' => ['You push'], 'ambush choke' => ["You aren't close enough to attack."])
+
+        choke_trainer.execute(choke_state)
+
+        expect(sent).to eq(['push my sack', 'ambush choke', 'put my dirt in my sack'])
+      end
+
+      it 'puts the dirt back without choking when the hide fails' do
+        allow(DRC).to receive(:hide?).and_return(false)
+        sent = bput_replying_to('push my sack' => ['You push'])
+
+        choke_trainer.execute(choke_state)
+
+        expect(sent).to eq(['push my sack', 'put my dirt in my sack'])
+      end
+
+      it 'stops pushing for the run once the stacker has no dirt' do
+        allow(DRC).to receive(:hide?).and_return(true)
+        sent = bput_replying_to('push my sack' => ['have any dirt'])
+        trainer = choke_trainer
+
+        trainer.execute(choke_state)
+        trainer.execute(choke_state)
+
+        expect(sent).to eq(['push my sack'])
+        expect(DRC).not_to have_received(:hide?)
+      end
+
+      it "stops pushing for the run when the stacker cannot be pushed" do
+        allow(DRC).to receive(:hide?).and_return(true)
+        sent = bput_replying_to('push my sack' => ["I don't think pushing"])
+        trainer = choke_trainer
+
+        trainer.execute(choke_state)
+        trainer.execute(choke_state)
+
+        expect(sent).to eq(['push my sack'])
+      end
+
+      it 'sends nothing when it cannot ambush' do
+        sent = bput_replying_to('push my sack' => ['You push'])
+
+        choke_trainer.execute(choke_state(can_ambush_stun: false))
+
+        expect(sent).to be_empty
+      end
+
+      it 'sends nothing without a dirt_stacker' do
+        sent = bput_replying_to('push my sack' => ['You push'])
+
+        choke_trainer(dirt_stacker: nil).execute(choke_state)
+
+        expect(sent).to be_empty
+      end
+    end
+
+    describe 'PrayerMat' do
+      def mat_trainer(**overrides)
+        trainer_from(prayer_mat: 'mat', training_abilities: { 'PrayerMat' => 60 }, **overrides)
+      end
+
+      def mat_state
+        game_state(weapon_name: 'mace', weapon_skill: 'Small Blunt')
+      end
+
+      before(:each) do
+        allow(DRCI).to receive(:exists?).and_return(true)
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRCI).to receive(:put_away_item?) { |item, container| (equipment_moves << [:put_away, item, container]) && true }
+      end
+
+      it 'kneels, kisses and pours wine on the mat out of melee, then rolls it up and wields again' do
+        sent = bput_replying
+        log_retreat_and_stand(sent)
+
+        mat_trainer.execute(mat_state)
+
+        expect(sent).to eq([:retreat, :fix_standing, 'unroll mat', 'kneel mat', 'kiss mat', 'pour wine on mat', :fix_standing, 'roll mat'])
+        expect(equipment_moves).to eq([[:stow, 'mace'], [:put_away, 'mat', 'backpack'], [:wield, 'mace']])
+      end
+
+      it 'looks for the mat in theurgy_supply_container when prayer_mat_container is unset' do
+        bput_replying
+
+        mat_trainer(prayer_mat_container: nil).execute(mat_state)
+
+        expect(DRCI).to have_received(:exists?).with('mat', 'backpack')
+        expect(DRCI).to have_received(:get_item?).with('mat', 'backpack')
+      end
+
+      it 'looks for the mat in prayer_mat_container when set' do
+        bput_replying
+
+        mat_trainer(prayer_mat_container: 'satchel').execute(mat_state)
+
+        expect(DRCI).to have_received(:exists?).with('mat', 'satchel')
+        expect(DRCI).to have_received(:get_item?).with('mat', 'satchel')
+        expect(equipment_moves).to include([:put_away, 'mat', 'satchel'])
+      end
+
+      it 'is removed for the run, saying why, when there is no mat' do
+        allow(DRCI).to receive(:exists?).and_return(false)
+        sent = bput_replying
+        trainer = mat_trainer
+
+        trainer.execute(game_state(cooldown_timers: {}))
+        trainer.execute(game_state(cooldown_timers: {}))
+
+        expect(DRC).to have_received(:message)
+          .with('*** Cannot run PrayerMat; need prayer mat in prayer_mat_container or in theurgy_supply_container').once
+        expect(sent).to be_empty
+      end
+
+      it 'is removed for the run, saying why, when the mat cannot be fetched' do
+        allow(DRCI).to receive(:get_item?).with('mat', 'backpack').and_return(false)
+        sent = bput_replying
+        trainer = mat_trainer
+
+        trainer.execute(mat_state)
+        trainer.execute(mat_state)
+
+        expect(DRC).to have_received(:message)
+          .with('*** Cannot run PrayerMat; Cannot get prayer mat from prayer_mat_container, or from theurgy_supply_container.').once
+        expect(sent).to be_empty
+        expect(equipment_moves).to eq([[:stow, 'mace']])
+      end
+
+      it 'finishes early without wine, but still rolls the mat up and wields again' do
+        allow(DRCI).to receive(:get_item?).with('wine', 'backpack').and_return(false)
+        sent = bput_replying
+
+        mat_trainer.execute(mat_state)
+
+        expect(DRC).to have_received(:message).with('*** Finishing PrayerMat early; Cannot get wine from theurgy_supply_container')
+        expect(sent).to eq(['unroll mat', 'kneel mat', 'kiss mat', 'roll mat'])
+        expect(equipment_moves).to eq([[:stow, 'mace'], [:put_away, 'mat', 'backpack'], [:wield, 'mace']])
+      end
+
+      it 'is removed for the run once there is no wine' do
+        allow(DRCI).to receive(:get_item?).with('wine', 'backpack').and_return(false)
+        sent = bput_replying
+        trainer = mat_trainer
+
+        trainer.execute(mat_state)
+        trainer.execute(mat_state)
+
+        expect(sent).to eq(['unroll mat', 'kneel mat', 'kiss mat', 'roll mat'])
+      end
+    end
+
+    {
+      'Barb Research Augmentation' => 'meditate research monkey',
+      'Barb Research Warding'      => 'meditate research turtle',
+      'Barb Research Utility'      => 'meditate research prediction'
+    }.each do |ability, command|
+      it "#{ability} sends '#{command}'" do
+        sent = bput_replying
+
+        trainer_from(training_abilities: { ability => 60 }).execute(game_state)
+
+        expect(sent).to eq([command])
+      end
+    end
+
+    { 'Berserk Landslide' => 'Landslide', 'Berserk Avalanche' => 'Avalanche' }.each do |ability, buff|
+      it "#{ability} activates the #{buff} berserk" do
+        DRStats.mana = 50
+        allow(DRCA).to receive(:activate_barb_buff?).and_return(true)
+
+        trainer_from(training_abilities: { ability => 60 }).execute(game_state)
+
+        expect(DRCA).to have_received(:activate_barb_buff?).with(buff)
+      end
+    end
+
+    describe 'Collect' do
+      def collect_state(log, loaded:)
+        state = game_state(loaded: loaded)
+        allow(state).to receive(:sheath_whirlwind_offhand) { log << :sheath_offhand }
+        allow(state).to receive(:engage_slow) { log << :engage_slow }
+        allow(state).to receive(:wield_whirlwind_offhand) { log << :wield_offhand }
+        state
+      end
+
+      before(:each) do
+        allow(DRC).to receive(:collect) { |item| log << [:collect, item] }
+        allow(DRC).to receive(:kick_pile?) { (log << :kick_pile) && true }
+      end
+
+      let(:log) { [] }
+
+      it 'collects forage_item from out of melee, then kicks the pile' do
+        log_retreat_and_stand(log)
+
+        trainer_from(training_abilities: { 'Collect' => 60 }).execute(collect_state(log, loaded: false))
+
+        expect(log).to eq([:sheath_offhand, :retreat, :engage_slow, [:collect, 'rock'], :wield_offhand, :kick_pile])
+      end
+
+      it 'does nothing while a ranged weapon is loaded' do
+        log_retreat_and_stand(log)
+
+        result = trainer_from(training_abilities: { 'Collect' => 60 }).execute(collect_state(log, loaded: true))
+
+        expect(log).to be_empty
+        expect(result).to be_nil
+      end
+    end
+
+    describe 'Smite' do
+      def smite_state(**attrs)
+        game_state(**{ brawling?: false, offhand?: false, aimed_skill?: false }.merge(attrs))
+      end
+
+      it "sends 'smite' with a weapon in the right hand and a creature in the room" do
+        $right_hand = 'heavy mace'
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Smite' => 60 }).execute(smite_state)
+
+        expect(sent).to eq(['smite'])
+      end
+
+      {
+        'in an empty room'               => { npcs: [] },
+        'while training Brawling'        => { brawling?: true },
+        'while training Offhand Weapon'  => { offhand?: true },
+        'while training an aimed weapon' => { aimed_skill?: true }
+      }.each do |condition, attrs|
+        it "sends nothing #{condition}" do
+          $right_hand = 'heavy mace'
+          sent = bput_replying
+
+          trainer_from(training_abilities: { 'Smite' => 60 }).execute(smite_state(**attrs))
+
+          expect(sent).to be_empty
+        end
+      end
+
+      it 'sends nothing with an empty right hand' do
+        $right_hand = nil
+        sent = bput_replying
+
+        trainer_from(training_abilities: { 'Smite' => 60 }).execute(smite_state)
+
+        expect(sent).to be_empty
+      end
+    end
+
+    describe 'Tessera' do
+      # Both hands hold something, as the suite loads no NilClass extension
+      # and the closing hand checks call include? on each hand.
+      before(:each) do
+        DRStats.guild = 'Trader'
+        DRSkill._set_xp('Trading', 3)
+        $right_hand = 'steel scimitar'
+        $left_hand = 'target shield'
+        allow(DRCI).to receive(:stow_hand)
+      end
+
+      let(:starlight) { { 'level' => 40 } }
+
+      def tessera_state(**attrs)
+        game_state(**{ loaded: false, offhand?: false, starlight_values: starlight }.merge(attrs))
+      end
+
+      def tessera_trainer
+        trainer_from(training_abilities: { 'Tessera' => 60 })
+      end
+
+      # The get line follows the script's own pattern for it.
+      let(:tessera_replies) do
+        {
+          'get my tessera'              => ['You get a bone tessera from inside your leather pouch.'],
+          'ask my tessera about invest' => ['You send your'],
+          'put my tessera in my pouch'  => ['You put']
+        }
+      end
+
+      it 'invests from out of melee at tessera_mindstates, puts the tessera back and empties the starlight' do
+        sent = bput_replying_to(tessera_replies)
+        log_retreat_and_stand(sent)
+
+        tessera_trainer.execute(tessera_state)
+
+        expect(sent).to eq([:retreat, 'get my tessera', 'ask my tessera about invest', 'put my tessera in my pouch'])
+        expect(starlight['level']).to eq(0)
+      end
+
+      it 'sends nothing once Trading is above tessera_mindstates' do
+        DRSkill._set_xp('Trading', 4)
+        sent = bput_replying_to(tessera_replies)
+
+        tessera_trainer.execute(tessera_state)
+
+        expect(sent).to be_empty
+      end
+
+      it 'sends nothing for anyone but a Trader' do
+        DRStats.guild = 'Bard'
+        sent = bput_replying_to(tessera_replies)
+
+        tessera_trainer.execute(tessera_state)
+
+        expect(sent).to be_empty
+      end
+
+      {
+        'while retreating'                => { retreating?: true },
+        'while a ranged weapon is loaded' => { loaded: true },
+        'while training Offhand Weapon'   => { offhand?: true }
+      }.each do |condition, attrs|
+        it "sends nothing #{condition}" do
+          sent = bput_replying_to(tessera_replies)
+
+          tessera_trainer.execute(tessera_state(**attrs))
+
+          expect(sent).to be_empty
+        end
+      end
+
+      it 'stops when no tessera can be fetched' do
+        sent = bput_replying_to('get my tessera' => ['What were you referring to?'])
+
+        tessera_trainer.execute(tessera_state)
+
+        expect(sent).to eq(['get my tessera'])
+        expect(starlight['level']).to eq(40)
+      end
+
+      it 'leaves the starlight alone when the invest gets no reply' do
+        sent = bput_replying_to(tessera_replies.except('ask my tessera about invest'))
+
+        tessera_trainer.execute(tessera_state)
+
+        expect(sent).to eq(['get my tessera', 'ask my tessera about invest', 'put my tessera in my pouch'])
+        expect(starlight['level']).to eq(40)
+      end
+
+      it 'stows a tessera still in a hand after putting it back' do
+        $left_hand = 'bone tessera'
+        bput_replying_to(tessera_replies)
+
+        tessera_trainer.execute(tessera_state)
+
+        expect(DRCI).to have_received(:stow_hand).with('left')
+        expect(DRCI).not_to have_received(:stow_hand).with('right')
+      end
+    end
+  end
+end
+
+# ===================================================================
 # TrainerProcess -- Recall ability (DRRoom->Creature migration)
 #
 # The Recall ability now targets a LIVE hostile creature by id
