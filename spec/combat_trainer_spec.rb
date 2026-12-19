@@ -7547,7 +7547,7 @@ RSpec.describe AttackProcess do
 
       # The turn is tried first (CTTargets.tactics_at_live); FACE answered nothing it reads.
       expect(sent).to eq(['bob #46513978', 'face #46513978'])
-      expect(gs).to have_received(:engage).with(prefer: 46513978)
+      expect(gs).to have_received(:engage).with(prefer: 46513978, skip_ids: [])
     end
 
     it 'engages when a creature melts away before "There is nothing else to face!"' do
@@ -7758,7 +7758,7 @@ RSpec.describe AttackProcess do
         build_attack.send(:dance, gs)
 
         expect(sent).to eq(['bob #46513978', 'face #46513978', 'bob #46513978'])
-        expect(gs).to have_received(:engage).with(prefer: 46513978)
+        expect(gs).to have_received(:engage).with(prefer: 46513978, skip_ids: [])
       end
 
       it 'does not turn to, or engage by name, a creature not engaged with this character' do
@@ -7769,7 +7769,98 @@ RSpec.describe AttackProcess do
         build_attack.send(:dance, gs)
 
         expect(sent).to eq(['bob #46513978'])
-        expect(gs).to have_received(:engage).with(prefer: nil)
+        expect(gs).to have_received(:engage).with(prefer: nil, skip_ids: [])
+      end
+    end
+
+    # The engage a refused dance verb leads to drew "You will have to retreat from your
+    # current melee first." again and again at a creature out of reach while the character
+    # was at melee with another (logs, 2026-12-18..20; mrhoribu's open question on #8507).
+    # The creature the engage went to is held back like #attack_melee holds one.
+    context 'when the engage answers that the character is at melee with another creature' do
+      let(:refused) { ['You must be closer to use tactical abilities on your opponent.'] }
+      let(:no_turn) { ['You are too closely engaged and will have to retreat first.'] }
+      let(:melee_lock) { ['You will have to retreat from your current melee first.'] }
+
+      # A GameState whose engage sends ENGAGE #<id> as GameState#advance does.
+      def engaging_state(action)
+        gs = gs_double(next_dance_action: action)
+        allow(gs).to receive(:engage) { |prefer: nil, skip_ids: []| CTTargets.engage(nil, prefer: prefer, skip_ids: skip_ids) }
+        gs
+      end
+
+      before(:each) { CTTargets.forget_last_engage }
+      after(:each) { CTTargets.forget_last_engage }
+
+      it 'holds the creature the engage went to, and sends it nothing on the next dance' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        attack = build_attack
+        sent = bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [no_turn], 'engage #46513978' => [melee_lock])
+
+        2.times { attack.send(:dance, engaging_state('bob')) }
+
+        expect(sent).to eq(['bob #46513978', 'face #46513978', 'engage #46513978'])
+        expect(attack.send(:melee_locked_ids)).to eq([46513978])
+      end
+
+      it 'dances at another creature meanwhile' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513990)])
+        attack = build_attack
+        sent = bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [no_turn], 'engage #46513978' => [melee_lock],
+                            'bob #46513990' => [['Roundtime: 3 sec.']])
+
+        2.times { attack.send(:dance, engaging_state('bob')) }
+
+        expect(sent).to eq(['bob #46513978', 'face #46513978', 'engage #46513978', 'bob #46513990'])
+      end
+
+      it 'holds nothing when the engage advances' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        attack = build_attack
+        sent = bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [no_turn],
+                            'engage #46513978' => [['You begin to advance on a jeol moradu.']])
+
+        2.times { attack.send(:dance, engaging_state('bob')) }
+
+        expect(sent.count('bob #46513978')).to eq(2)
+        expect(attack.send(:melee_locked_ids)).to eq([])
+      end
+
+      it 'dances at the creature again once the hold is over' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        attack = build_attack
+        sent = bput_in_turn('bob #46513978' => [refused, ['Roundtime: 3 sec.']], 'face #46513978' => [no_turn],
+                            'engage #46513978' => [melee_lock])
+        attack.send(:dance, engaging_state('bob'))
+        attack.instance_variable_get(:@melee_locked)[46513978] = Time.now - AttackProcess::MELEE_LOCK_HOLD
+
+        attack.send(:dance, engaging_state('bob'))
+
+        expect(sent).to eq(['bob #46513978', 'face #46513978', 'engage #46513978', 'bob #46513978'])
+      end
+
+      it 'holds nothing on an earlier engage\'s answer when this one sends no ENGAGE (a stomp went instead)' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        attack = build_attack
+        gs = gs_double(next_dance_action: 'bob')
+        CTTargets.instance_variable_set(:@last_engage, [46513978, 'You will have to retreat from your current melee first'])
+        bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [no_turn])
+
+        attack.send(:dance, gs)
+
+        expect(gs).to have_received(:engage)
+        expect(attack.send(:melee_locked_ids)).to eq([])
+      end
+
+      it 'passes a held creature over for the engage too' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978, disengaged: true), moradu(46513990, disengaged: true)])
+        attack = build_attack
+        attack.instance_variable_set(:@melee_locked, { 46513978 => Time.now })
+        sent = bput_in_turn('bob #46513990' => [refused], 'engage #46513990' => [['You begin to advance on a jeol moradu.']])
+
+        attack.send(:dance, engaging_state('bob'))
+
+        expect(sent).to eq(['bob #46513990', 'engage #46513990'])
       end
     end
 
@@ -7880,7 +7971,7 @@ RSpec.describe AttackProcess do
 
       # The turn is tried first (CTTargets.tactics_at_live); FACE answered nothing it reads.
       expect(sent).to eq(['circle #46513970', 'face #46513970'])
-      expect(gs).to have_received(:engage).with(prefer: 46513970)
+      expect(gs).to have_received(:engage).with(prefer: 46513970, skip_ids: [])
     end
 
     it 'engages with no creature preferred when an action that names none is out of reach' do
@@ -7890,7 +7981,7 @@ RSpec.describe AttackProcess do
 
       build_attack.send(:dance, gs)
 
-      expect(gs).to have_received(:engage).with(prefer: nil)
+      expect(gs).to have_received(:engage).with(prefer: nil, skip_ids: [])
     end
   end
 
@@ -29295,6 +29386,18 @@ RSpec.describe 'CTTargets.faced_id' do
     answers('engage #901' => 'You spin around to face a jeol moradu.')
     CTTargets.engage(nil)
     expect(CTTargets.faced_id).to eq(901)
+  end
+
+  it 'forgets the last engage when the room watch starts and when it stops' do
+    answers('engage #901' => 'You begin to advance on a jeol moradu.')
+    CTTargets.engage(nil)
+    expect(CTTargets.last_engage).to eq([901, 'You begin to advance'])
+    CTTargets.watch_room_refresh
+    expect(CTTargets.last_engage).to be_nil
+
+    CTTargets.engage(nil)
+    CTTargets.stop_watching_room_refresh
+    expect(CTTargets.last_engage).to be_nil
   end
 
   it 'is forgotten when the room watch starts and when it stops' do

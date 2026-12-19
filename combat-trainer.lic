@@ -379,16 +379,18 @@ module CTTargets
   #   action that names no creature; nil when the action acts on a creature
   #   and none could be picked, or every creature tried after a gone or dead
   #   reply left none, so nothing more was sent
+  # @param skip_ids [Array<Integer>] ids not to send to (see {.at_live}), e.g. the
+  #   creatures AttackProcess holds back after the lock line; not changed
   # @example
   #   CTTargets.action_at_live(@ignored_npcs, 'bob') { |command, _verb| DRC.bput(command, 'Roundtime') }
   #   # sends "bob #46513978"
   #   CTTargets.action_at_live(@ignored_npcs, 'hide') { |command, _verb| DRC.bput(command, 'Roundtime') }
   #   # sends "hide"
-  def self.action_at_live(ignored_npcs, action)
+  def self.action_at_live(ignored_npcs, action, skip_ids: [])
     verb = action_verb(action)
     return [nil, yield(action, nil)] unless verb
 
-    at_live(ignored_npcs, verb) do |creature|
+    at_live(ignored_npcs, verb, skip_ids) do |creature|
       reply = yield(command_at(action, creature.id), verb)
       Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(reply.to_s)
       reply
@@ -409,14 +411,15 @@ module CTTargets
   #
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
   # @param action [String] the action as configured, e.g. 'bob'
+  # @param skip_ids [Array<Integer>] ids not to send to (see {.action_at_live})
   # @yieldparam command [String] the command to send, e.g. "bob #902"
   # @yieldparam verb [String, nil] its {TARGET_REPLIES} verb (see {.action_verb})
   # @yieldreturn [String] the reply (what DRC.bput matched)
   # @return [Array(Lich::DragonRealms::CreatureInstance, String), Array(nil, String), nil]
   #   as {.action_at_live}, with the resend's reply when there was one
   # @note Sends game commands (the action, FACE #<id>).
-  def self.tactics_at_live(ignored_npcs, action, &send)
-    sent = action_at_live(ignored_npcs, action, &send)
+  def self.tactics_at_live(ignored_npcs, action, skip_ids: [], &send)
+    sent = action_at_live(ignored_npcs, action, skip_ids: skip_ids, &send)
     target, reply = sent
     return sent unless target && reply.to_s.include?('You must be closer') && engaged?(target)
 
@@ -631,9 +634,28 @@ module CTTargets
     _target, reply = at_live(ignored_npcs, 'engage', skip_ids, prefer: prefer) do |creature|
       engage_reply = DRC.bput(command_at('engage', creature.id), id_reply_options, *ENGAGE_REPLIES)
       note_face_reply(creature.id, engage_reply)
+      @last_engage = [creature.id, engage_reply]
       engage_reply
     end
     reply
+  end
+
+  # The creature the last ENGAGE #<id> {.engage} sent went to and the game's
+  # answer, for a caller that needs to know which creature an engage chose
+  # (AttackProcess#dance). Forgotten with {.forget_last_engage}, and when the
+  # room watch starts or stops.
+  #
+  # @return [Array(Integer, String), nil] [id, reply]; nil when no ENGAGE was
+  #   sent since it was last forgotten
+  def self.last_engage
+    @last_engage
+  end
+
+  # Forgets {.last_engage}.
+  #
+  # @return [void]
+  def self.forget_last_engage
+    @last_engage = nil
   end
 
   # Whether an {.engage} reply means the advance is under way.
@@ -670,6 +692,7 @@ module CTTargets
   def self.watch_room_refresh
     @room_roster_ready = true
     forget_faced
+    forget_last_engage
     DownstreamHook.add(ROOM_REFRESH_HOOK, proc { |server_string|
       note_room_refresh(server_string)
       server_string
@@ -685,6 +708,7 @@ module CTTargets
     DownstreamHook.remove(ROOM_REFRESH_HOOK)
     @room_roster_ready = nil
     forget_faced
+    forget_last_engage
   end
 
   # Reads a server string for a room arrival (`<nav`) and a prompt. A new
@@ -8827,6 +8851,11 @@ class AttackProcess
   # action is used up from the queue. Any other action (hide, stalk, perc mana) goes out
   # as written.
   #
+  # When the engage draws "You will have to retreat from your current melee first" (at
+  # melee with another creature), the creature it went to is held back
+  # (#hold_melee_locked): the action and the engage pass over held creatures until the
+  # hold ends (#melee_locked_ids).
+  #
   # @param game_state [GameState] the shared combat state (can_engage?, set_dance_queue,
   #   next_dance_action, ignored_npcs, engage, retreating?)
   # @return [void]
@@ -8841,7 +8870,10 @@ class AttackProcess
         return
       end
 
-      sent = CTTargets.tactics_at_live(game_state.ignored_npcs, action) do |command, verb|
+      # A creature held back after the lock line (#melee_locked_ids) is left out of the
+      # action and the engage: at melee with another creature, neither can reach it.
+      held = melee_locked_ids
+      sent = CTTargets.tactics_at_live(game_state.ignored_npcs, action, skip_ids: held) do |command, verb|
         DRC.bput(command, DANCE_BPUT_OPTIONS.dup, *CTTargets.drop_replies(verb), *DANCE_ENGAGE_REPLIES, *DANCE_DONE_REPLIES)
       end
       unless sent
@@ -8855,7 +8887,13 @@ class AttackProcess
       # Close on the creature the action went to only while it is engaged with this
       # character; one fighting someone else is left to them, and the engage picks as
       # CTTargets.pickable does.
-      game_state.engage(prefer: target && CTTargets.engaged?(target) ? target.id : nil)
+      CTTargets.forget_last_engage
+      game_state.engage(prefer: target && CTTargets.engaged?(target) ? target.id : nil, skip_ids: held)
+      # The engage's answer "You will have to retreat from your current melee first": at
+      # melee with another creature, so the creature it went to is held back, as
+      # #attack_melee holds one, instead of being acted on and engaged again next dance.
+      engaged_id, engage_reply = CTTargets.last_engage
+      hold_melee_locked(engaged_id) if engaged_id && CTTargets::ENGAGE_IN_MELEE_REPLY.match?(engage_reply.to_s)
     elsif !game_state.retreating?
       pause 1
     end
