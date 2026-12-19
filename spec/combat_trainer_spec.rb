@@ -3917,14 +3917,19 @@ RSpec.describe ManipulateProcess do
       expect(DRC).to have_received(:bput).with('manipulate friendship #3', any_args)
     end
 
-    it 'keeps a target with no noun or name instead of crashing on the ignore check' do
+    # A target with no noun or name yet (registered by id before its name
+    # arrived) cannot be judged by the ignore list, so it is skipped rather
+    # than manipulated; the ignore check must not crash on it either.
+    it 'skips a target with no noun or name without crashing on the ignore check' do
       allow(DRSkill).to receive(:getxp).and_return(10)
       allow(DRC).to receive(:bput).and_return('You attempt to empathically manipulate')
-      seed_targets(creature(id: 7, noun: nil, name: nil))
+      seed_targets(creature(id: 7, noun: nil, name: nil, noun_from_server: false),
+                   creature(id: 8, noun: 'goblin', name: 'a goblin'))
       gs = gs_double
       allow(gs).to receive(:construct?).and_return(false)
       build_manipulate(threshold: 1, ignored_npcs: ['kobold', 'spectral white leopard']).execute(gs)
-      expect(DRC).to have_received(:bput).with('manipulate friendship #7', any_args)
+      expect(DRC).not_to have_received(:bput).with('manipulate friendship #7', any_args)
+      expect(DRC).to have_received(:bput).with('manipulate friendship #8', any_args)
     end
 
     # BUG-FINDING: shock disables manipulation permanently for this hunt
@@ -13477,6 +13482,69 @@ RSpec.describe CTTargets do
   it 'backs ManipulateProcess#manipulable_targets' do
     mp = ManipulateProcess.allocate
     mp.instance_variable_set(:@ignored_npcs, ['plague spawn'])
+
+    expect(mp.send(:manipulable_targets)).to eq([mob])
+  end
+end
+
+# CTTargets and creatures whose name has not arrived yet. <crtrStatus>
+# registers a creature by id first, with no noun and no name; the name comes
+# later from the room objects or assess. Until then no ignored_npcs entry can
+# match it, so an ignored summon (an Empath's Guardian Spirit 'alfar warrior'
+# carries hostile="1", like an ordinary creature) would pass the filter.
+RSpec.describe 'CTTargets.unignored with a name-less creature' do
+  let(:warrior) { Lich::DragonRealms::CreatureInstance.new(41_853_452, nil, nil, noun_from_server: false) }
+  let(:mob) { Lich::DragonRealms::CreatureInstance.new(902, 'moradu', 'jeol moradu') }
+
+  before(:each) { ct_setup }
+
+  # The linked room-objs name landing on the id, as lich-5's
+  # CreatureInstance#apply_room_name does with a server noun.
+  def name_arrives(creature, noun, name)
+    creature.instance_variable_set(:@noun, noun)
+    creature.instance_variable_set(:@name, name)
+    creature.instance_variable_set(:@noun_from_server, true)
+  end
+
+  it 'never returns a creature registered by id before its name arrived' do
+    Lich::DragonRealms::Creature._set_room([warrior, mob])
+
+    expect(CTTargets.unignored([])).to eq([mob])
+    expect(CTTargets.unignored(['alfar warrior'])).to eq([mob])
+  end
+
+  it 'never returns a creature whose name is blank, even with a server noun' do
+    blank = Lich::DragonRealms::CreatureInstance.new(905, 'warrior', '')
+    spaces = Lich::DragonRealms::CreatureInstance.new(906, 'warrior', '   ')
+    Lich::DragonRealms::Creature._set_room([blank, spaces, mob])
+
+    expect(CTTargets.unignored(['alfar warrior'])).to eq([mob])
+  end
+
+  it 'returns nothing when every target is still name-less' do
+    Lich::DragonRealms::Creature._set_room([warrior])
+
+    expect(CTTargets.unignored(nil)).to eq([])
+  end
+
+  it 'keeps the Guardian Spirit out once its name arrives and it is ignored' do
+    Lich::DragonRealms::Creature._set_room([warrior, mob])
+    name_arrives(warrior, 'warrior', 'trim alfar warrior')
+
+    expect(CTTargets.unignored(['alfar warrior'])).to eq([mob])
+  end
+
+  it 'returns the creature once its name arrives and nothing ignores it' do
+    Lich::DragonRealms::Creature._set_room([warrior, mob])
+    name_arrives(warrior, 'warrior', 'trim alfar warrior')
+
+    expect(CTTargets.unignored([])).to eq([warrior, mob])
+  end
+
+  it 'keeps a name-less creature out of ManipulateProcess#manipulable_targets' do
+    Lich::DragonRealms::Creature._set_room([warrior, mob])
+    mp = ManipulateProcess.allocate
+    mp.instance_variable_set(:@ignored_npcs, ['alfar warrior'])
 
     expect(mp.send(:manipulable_targets)).to eq([mob])
   end
