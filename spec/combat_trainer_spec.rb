@@ -4210,6 +4210,182 @@ RSpec.describe AttackProcess do
     end
   end
 
+  # dance sends the next dance action and engages when the reply says nothing is in
+  # reach. Creature lines arrive between the command and its reply (on 2026-12-10,
+  # 13 of the first lines after a combat-trainer analyze were "A jeol moradu melts
+  # away..."), so only a line that answers the action may end the wait.
+  # The game lines are real: Gorkus at pole range (2026-12-12), Emeshest and Tenuk on
+  # jeol moradu hunts (2026-12-10/11), Jazriel's "What are you trying to attack?".
+  describe '#dance replies' do
+    include GameLineFeed
+
+    let(:out_of_range) { 'You must be closer to use tactical abilities on your opponent.' }
+    let(:feint_at_other) { 'A jeol moradu feints to the side at Emeshest.' }
+    let(:melts_away) { 'A jeol moradu melts away, its remains soaked up by the ground.' }
+    let(:bob_performed) do
+      ['You bob suddenly, lowering yourself into a smaller target.',
+       "[You're fatigued (62%), mighty (100%), incredibly balanced and overwhelming opponent.]",
+       'Roundtime: 3 sec.']
+    end
+    let(:weave_performed) do
+      ["You weave back and forth in a dance-like motion, drawing your opponent's attention away from the fight.",
+       "[You're winded (97%), mighty (100%), incredibly balanced and overwhelming opponent.]",
+       'Roundtime: 3 sec.']
+    end
+
+    # Stubs DRC.bput with +lines+ and records what bput returns for each command.
+    def bput_answering(*lines)
+      answers = []
+      allow(DRC).to receive(:bput) { |_command, *patterns| (answers << game_reply(lines, patterns)).last }
+      answers
+    end
+
+    # The sample profiles dance with stalk and eng, whose replies carry no Roundtime
+    # line; their known replies end the wait instead of DRC.bput's timeout.
+    it "ends the wait on a stalk dance's 'You move into position' and on an eng dance's 'You begin to advance', engaging for neither" do
+      gs = gs_double(next_dance_action: 'stalk')
+      answers = bput_answering(feint_at_other, 'You move into position to stalk a jeol moradu when it moves.')
+      build_attack.send(:dance, gs)
+      gs2 = gs_double(next_dance_action: 'eng')
+      answers2 = bput_answering(melts_away, 'You begin to advance on a jeol moradu.')
+      build_attack.send(:dance, gs2)
+
+      expect(answers).to eq(['You move into position'])
+      expect(answers2).to eq(['You begin to advance'])
+      expect(gs).not_to have_received(:engage)
+      expect(gs2).not_to have_received(:engage)
+    end
+
+    it 'does not end the wait on another player saying a stalk reply' do
+      gs = gs_double(next_dance_action: 'stalk')
+      answers = bput_answering('Mallory says, "Stalk what?"')
+
+      build_attack.send(:dance, gs)
+
+      expect(answers).to eq([''])
+    end
+
+    it 'gives every dance action a short quiet timeout, so a verb no list knows does not hold the tick for 15 seconds' do
+      gs = gs_double(next_dance_action: 'perc mana')
+      options = nil
+      allow(DRC).to receive(:bput) { |_command, *patterns| (options = patterns.first) && '' }
+
+      build_attack.send(:dance, gs)
+
+      expect(options).to eq('timeout' => 5, 'suppress_no_match' => true)
+    end
+
+    it 'engages when a creature line arrives before "You must be closer"' do
+      gs = gs_double(next_dance_action: 'bob')
+      sent = bput_replying(feint_at_other, out_of_range)
+
+      build_attack.send(:dance, gs)
+
+      expect(sent).to eq(['bob'])
+      expect(gs).to have_received(:engage)
+    end
+
+    it 'engages when a creature melts away before "There is nothing else to face!"' do
+      gs = gs_double(next_dance_action: 'circle')
+      bput_replying(melts_away, 'There is nothing else to face!')
+
+      build_attack.send(:dance, gs)
+
+      expect(gs).to have_received(:engage)
+    end
+
+    it 'engages when a creature line arrives before "What are you trying to attack?"' do
+      gs = gs_double(next_dance_action: 'weave')
+      bput_replying(feint_at_other, 'What are you trying to attack?')
+
+      build_attack.send(:dance, gs)
+
+      expect(gs).to have_received(:engage)
+    end
+
+    it 'engages on "You must be closer" with nothing before it' do
+      gs = gs_double(next_dance_action: 'analyze')
+      bput_replying(out_of_range)
+
+      build_attack.send(:dance, gs)
+
+      expect(gs).to have_received(:engage)
+    end
+
+    it 'does not engage on a performed bob, whose Roundtime line ends the wait' do
+      gs = gs_double(next_dance_action: 'bob')
+      answers = bput_answering(feint_at_other, *bob_performed)
+
+      build_attack.send(:dance, gs)
+
+      expect(answers).to eq(['Roundtime'])
+      expect(gs).not_to have_received(:engage)
+    end
+
+    it 'does not engage on a performed weave, whose Roundtime line ends the wait' do
+      gs = gs_double(next_dance_action: 'weave')
+      answers = bput_answering(melts_away, *weave_performed)
+
+      build_attack.send(:dance, gs)
+
+      expect(answers).to eq(['Roundtime'])
+      expect(gs).not_to have_received(:engage)
+    end
+
+    it 'does not engage on "Analyze what?", which ends the wait' do
+      gs = gs_double(next_dance_action: 'analyze')
+      answers = bput_answering(melts_away, 'Analyze what?')
+
+      build_attack.send(:dance, gs)
+
+      expect(answers).to eq(['Analyze what'])
+      expect(gs).not_to have_received(:engage)
+    end
+
+    it 'does not engage when only creature lines arrive (a bput timeout)' do
+      gs = gs_double(next_dance_action: 'bob')
+      answers = bput_answering(feint_at_other, melts_away)
+
+      build_attack.send(:dance, gs)
+
+      expect(answers).to eq([''])
+      expect(gs).not_to have_received(:engage)
+    end
+
+    it 'sends nothing when no dance action is configured' do
+      gs = gs_double(next_dance_action: nil)
+      sent = bput_replying(out_of_range)
+
+      build_attack.send(:dance, gs)
+
+      expect(sent).to be_empty
+      expect(gs).not_to have_received(:engage)
+    end
+
+    it 'says why nothing was sent, only in debug mode' do
+      $debug_mode_ct = true
+      bput_replying(out_of_range)
+
+      build_attack.send(:dance, gs_double(next_dance_action: nil))
+
+      expect(displayed_messages).to include('dance: no dance actions configured, nothing to send')
+    ensure
+      $debug_mode_ct = false
+    end
+
+    it 'sends nothing and pauses when nothing can be engaged' do
+      ap = build_attack
+      allow(ap).to receive(:pause)
+      gs = gs_double(can_engage?: false)
+      sent = bput_replying(out_of_range)
+
+      ap.send(:dance, gs)
+
+      expect(sent).to be_empty
+      expect(ap).to have_received(:pause).with(1)
+    end
+  end
+
   describe '#execute' do
     it('dances when offense not allowed') do
       gs = gs_double(is_offense_allowed?: false, can_engage?: true)
@@ -16123,6 +16299,59 @@ RSpec.describe 'GameState aim and dance queues' do
 
     it 'returns nil from next_dance_action when the queue is empty' do
       expect(build_queue_state.next_dance_action).to be_nil
+    end
+  end
+
+  # A profile that sets dance_actions blank gives nil (the code has no fallback list).
+  describe '#set_dance_queue with no dance actions or an odd setting' do
+    it 'leaves an empty queue when dance_actions is nil, so next_dance_action is nil' do
+      gs = build_queue_state(dance_actions: nil)
+
+      gs.set_dance_queue
+
+      expect(gs.instance_variable_get(:@dance_queue)).to eq([])
+      expect(gs.next_dance_action).to be_nil
+    end
+
+    it 'can be called again after a nil dance_actions without raising' do
+      gs = build_queue_state(dance_actions: nil)
+      gs.set_dance_queue
+
+      expect { gs.set_dance_queue }.not_to raise_error
+      expect(gs.next_dance_action).to be_nil
+    end
+
+    it 'leaves an empty queue when dance_actions is empty' do
+      gs = build_queue_state(dance_actions: [])
+
+      gs.set_dance_queue
+
+      expect(gs.next_dance_action).to be_nil
+    end
+
+    it 'leaves an empty queue when both the stealth and the normal lists are empty' do
+      gs = build_queue_state(dance_actions: [], dance_actions_stealth: [], combat_training_abilities_target: 34)
+
+      gs.set_dance_queue
+
+      expect(gs.next_dance_action).to be_nil
+    end
+
+    it 'queues a single dance action written as a scalar' do
+      gs = build_queue_state(dance_actions: 'bob')
+
+      gs.set_dance_queue
+
+      expect(gs.next_dance_action).to eq('bob')
+      expect(gs.next_dance_action).to be_nil
+    end
+
+    it 'queues a single stealth dance action written as a scalar' do
+      gs = build_queue_state(dance_actions_stealth: 'hide', combat_training_abilities_target: 34)
+
+      gs.set_dance_queue
+
+      expect(gs.next_dance_action).to eq('hide')
     end
   end
 end
