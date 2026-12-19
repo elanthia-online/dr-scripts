@@ -9061,13 +9061,14 @@ RSpec.describe AttackProcess do
 
         it 'still engages when the attack is only out of reach' do
           gs = gs_double
+          attack = build_attack
           sent = game_lines('attack #87062820' => out_of_reach)
 
-          build_attack.send(:attack_melee, nil, gs)
+          attack.send(:attack_melee, nil, gs)
 
           expect(sent).to eq(['attack #87062820'])
           expect(gs).to have_received(:engage).with(prefer: 87062820)
-          expect(build_attack.send(:melee_locked_ids)).to eq([])
+          expect(attack.send(:melee_locked_ids)).to eq([])
         end
 
         # mrhoribu's probes on #8507, run without clearing the game text between attacks:
