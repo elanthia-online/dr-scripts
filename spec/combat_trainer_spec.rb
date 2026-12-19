@@ -24298,6 +24298,24 @@ RSpec.describe LootProcess do
         expect(blocked).to eq(['nugget'])
       end
 
+      # OSXLich-Doug's F15 on #8510: two crates found by name only, a worn crate takes
+      # "stow crate", the re-stow by the longer name finds the container full. That
+      # blocked "ironwood crate", while the queue asked about "crate".
+      it 'leaves the other queued crate once the re-stow by its longer name filled the container' do
+        $room_loot = []
+        DRRoom.room_objs = ['moldy ironwood crate', 'moldy ironwood crate', 'tiny pink sapphire']
+        instance = build_loot_process(lootables: %w[crate sapphire], box_nouns: ['crate'])
+        gs = blocking_game_state
+
+        loot_with_replies(instance, gs, 'stow crate' => 'But that is already in your inventory.',
+                                        'stow ironwood crate' => full, 'drop ironwood crate' => 'You drop') do |command|
+          Flags['container-full'] = true if command == 'stow ironwood crate'
+        end
+
+        expect(sent).to eq(['stow crate', 'stow ironwood crate', 'drop ironwood crate', 'stow sapphire'])
+        expect(blocked).to contain_exactly('ironwood crate', 'crate')
+      end
+
       it 'stows both nuggets when the container has room' do
         two_nuggets_and_a_sapphire
         instance = build_loot_process(lootables: %w[nugget sapphire])
