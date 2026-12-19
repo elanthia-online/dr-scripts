@@ -923,6 +923,17 @@ module CTTargets
     @ranges&.[](creature.id.to_i)&.first
   end
 
+  # The creature's last known range from this character and when it was
+  # noted, for a caller that needs to know whether the range is newer than
+  # something else it saw (see AttackProcess#melee_locked_ids).
+  #
+  # @param id [Integer] the creature's id
+  # @return [Array(String, Time), nil] e.g. ['melee', <Time>]; nil when no
+  #   line has given its range or the watch is not running
+  def self.range_mark(id)
+    @ranges&.[](id.to_i)
+  end
+
   # Sort key that puts creatures at melee first, then those whose range is
   # not known, then those known to be farther away.
   #
@@ -7637,6 +7648,19 @@ class AttackProcess
   # #face_for_bare_attack): turned, already facing, refused while at melee with
   # another creature, an id that is gone or never was there, a dead creature, and
   # an id the game does not know.
+  # The game's second line after a melee attack (and its whole answer to ENGAGE #<id>) at
+  # a creature out of reach while this character is at melee with another creature:
+  # 'You aren't close enough to attack.' then 'You will have to retreat from your current
+  # melee first.' (Cithrin, 2026-12-20, at melee with a void-black moth too hidden to
+  # pick). The engage cannot help, so #attack_melee holds that creature back instead
+  # (#melee_locked_ids).
+  MELEE_LOCK_LINE = '^You will have to retreat from your current melee first'
+
+  # Seconds #attack_melee passes over a creature after MELEE_LOCK_LINE, unless it closes to
+  # melee on this character sooner. Attacking it again at once drew the same two lines
+  # about every 0.7 seconds.
+  MELEE_LOCK_HOLD = 10
+
   BARE_ATTACK_FACE_REPLIES = [
     CTTargets::FACE_TURNED_REPLY, CTTargets::FACE_ALREADY_REPLY, CTTargets::FACE_TOO_CLOSE_REPLY,
     CTTargets::FACE_GONE_REPLY, CTTargets::FACE_DEAD_REPLY, CTTargets::NOT_FOUND_REPLY
@@ -7649,6 +7673,8 @@ class AttackProcess
     @stow_blades_given_up = false
     # The id of the creature the last aim the game took named (see #aim); nil before one.
     @aim_target_id = nil
+    # Creature id => when it drew MELEE_LOCK_LINE (see #melee_locked_ids).
+    @melee_locked = {}
 
     @fatigue_regen_action = settings.fatigue_regen_action
     echo("  @fatigue_regen_action: #{@fatigue_regen_action}") if $debug_mode_ct
@@ -7830,17 +7856,49 @@ class AttackProcess
     @too_high_ids = (@too_high_ids || []) & live_ids
   end
 
-  # The ids the melee attack passes over while another creature can be picked: those an
-  # attack drew 'flying too high' from (#too_high_ids). When every creature that can be
-  # picked is one of them, none is passed over, so they are still attacked. A creature whose
-  # <crtrStatus> says it is flying is not passed over for that: the game flags flying wyverns
-  # and blight bats that way, and they are attacked like any other.
+  # The ids of the creatures held back after MELEE_LOCK_LINE: out of reach while this
+  # character is at melee with another creature. Each is held for MELEE_LOCK_HOLD seconds,
+  # or until a line says it closed to melee on this character (CTTargets.range_mark newer
+  # than the hold), and is dropped once it is no longer a live, hostile creature, so the
+  # list cannot grow past the room.
+  #
+  # @return [Array<Integer>] empty when none is held
+  def melee_locked_ids
+    @melee_locked ||= {}
+    return [] if @melee_locked.empty?
+
+    live_ids = Lich::DragonRealms::Creature.targets.map(&:id)
+    now = Time.now
+    @melee_locked.delete_if do |id, at|
+      range, noted = CTTargets.range_mark(id)
+      !live_ids.include?(id) || now - at >= MELEE_LOCK_HOLD || (range == 'melee' && noted > at)
+    end
+    @melee_locked.keys
+  end
+
+  # The ids the melee attack passes over: always the creatures held back after
+  # MELEE_LOCK_LINE (#melee_locked_ids), and, while another creature can be picked, those
+  # an attack drew 'flying too high' from (#too_high_ids). When every creature that can be
+  # picked flew too high, those are not passed over, so they are still attacked; when every
+  # one is held back, nothing is attacked until a hold ends. A creature whose <crtrStatus>
+  # says it is flying is not passed over for that: the game flags flying wyverns and blight
+  # bats that way, and they are attacked like any other.
   #
   # @param game_state [GameState] the shared combat state (ignored_npcs)
-  # @return [Array<Integer>] the ids to pass over; empty when nothing else can be picked
+  # @return [Array<Integer>] the ids to pass over
   def melee_skip_ids(game_state)
-    skip_ids = too_high_ids
-    CTTargets.pickable(game_state.ignored_npcs, skip_ids) ? skip_ids : []
+    locked = melee_locked_ids
+    skip_ids = locked | too_high_ids
+    CTTargets.pickable(game_state.ignored_npcs, skip_ids) ? skip_ids : locked
+  end
+
+  # Holds +id+ back from melee attacks (see #melee_locked_ids).
+  #
+  # @param id [Integer] the creature that drew MELEE_LOCK_LINE
+  # @return [void]
+  def hold_melee_locked(id)
+    (@melee_locked ||= {})[id] = Time.now
+    echo("attack_melee: ##{id} is out of reach while at melee with another creature, holding it back #{MELEE_LOCK_HOLD} s") if $debug_mode_ct
   end
 
   # Attacks in melee: the charged maneuver when one is given and it works, else the melee
@@ -7963,7 +8021,14 @@ class AttackProcess
     end
 
     if reget(5, '^You aren\'t close enough to attack', '^It would help if you were closer')
-      game_state.engage(prefer: target&.id)
+      # At melee with another creature: an engage would only draw the same line, so the
+      # creature is held back instead. The line can come after the engage too.
+      if target && reget(5, MELEE_LOCK_LINE)
+        hold_melee_locked(target.id)
+      else
+        game_state.engage(prefer: target&.id)
+        hold_melee_locked(target.id) if target && reget(5, MELEE_LOCK_LINE)
+      end
     else
       game_state.action_taken
     end
