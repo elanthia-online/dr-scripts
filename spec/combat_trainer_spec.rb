@@ -2840,6 +2840,98 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       expect(sent).to eq(['throw left', 'get my dart'] * 3)
     end
+
+    # The command strings of each offhand action's other replies and retrieves,
+    # one example per site. "What are you trying to attack?" and "You aren't close
+    # enough to attack." are game lines from logs; the retrieve replies use the
+    # wording the script matches.
+    context 'with the replies to each action and retrieve' do
+      include GameLineFeed
+
+      # Answers each command with its line from +replies+ ('Roundtime: 3 sec.' when
+      # not listed), picked as DRC.bput picks. Returns the commands sent.
+      def answer_commands(replies = {})
+        sent = []
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          game_reply([replies.fetch(command, 'Roundtime: 3 sec.')], patterns)
+        end
+        sent
+      end
+
+      it "invokes a bonded weapon back after each 'hurl left'" do
+        game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'hammer' },
+                                         aiming_trainables: ['Light Thrown'], attack_overrides: { 'Light Thrown' => 'hurl' })
+        sent = answer_commands('invoke' => 'The hammer flies back, and you are reunited with your hammer.')
+
+        attack_before_the_shot(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
+
+        expect(sent).to eq(['hurl left', 'invoke'] * 3)
+      end
+
+      # The weapon lands on the ground rather than at your feet, where 'get my' does not reach.
+      it "picks the dart up without 'my' when 'get my dart' finds nothing" do
+        game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'dart' },
+                                         aiming_trainables: ['Light Thrown'])
+        sent = answer_commands('get my dart' => 'What were you referring to?', 'get dart' => 'You pick up a dart.')
+
+        attack_before_the_shot.send(:attack_aimed, nil, game_state)
+
+        expect(sent).to eq(['lob left', 'get my dart', 'get dart'] * 3)
+      end
+
+      it "sends 'face next' and stops the actions when a whip finds nothing to attack" do
+        game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'leather whip' },
+                                         aiming_trainables: ['Light Thrown'], attack_overrides: { 'Light Thrown' => 'whip' })
+        attack = attack_before_the_shot(use_overrides_for_aiming_trainables: true)
+        allow(attack).to receive(:fput)
+        sent = answer_commands('whip left' => 'What are you trying to attack?')
+
+        attack.send(:attack_aimed, nil, game_state)
+
+        expect(sent).to eq(['whip left'])
+        expect(attack).to have_received(:fput).with('face next')
+      end
+
+      it "stops the actions without 'face next' when a jab finds nothing to attack" do
+        game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                         aiming_trainables: ['Small Edged'])
+        attack = attack_before_the_shot
+        allow(attack).to receive(:fput)
+        sent = answer_commands('jab left' => 'What are you trying to attack?')
+
+        attack.send(:attack_aimed, nil, game_state)
+
+        expect(sent).to eq(['jab left'])
+        expect(attack).not_to have_received(:fput)
+      end
+
+      it 'engages and carries on with the actions when out of reach' do
+        game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                         aiming_trainables: ['Small Edged'])
+        allow(game_state).to receive(:can_engage?).and_return(true)
+        allow(game_state).to receive(:engage)
+        sent = answer_commands('jab left' => "You aren't close enough to attack.")
+
+        attack_before_the_shot.send(:attack_aimed, nil, game_state)
+
+        expect(sent).to eq(['jab left'] * 3)
+        expect(game_state).to have_received(:engage).exactly(3).times
+      end
+
+      it 'stops the actions without engaging when out of reach and nothing can be engaged' do
+        game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Small Edged' => 'knife' },
+                                         aiming_trainables: ['Small Edged'])
+        allow(game_state).to receive(:can_engage?).and_return(false)
+        allow(game_state).to receive(:engage)
+        sent = answer_commands('jab left' => "You aren't close enough to attack.")
+
+        attack_before_the_shot.send(:attack_aimed, nil, game_state)
+
+        expect(sent).to eq(['jab left'])
+        expect(game_state).not_to have_received(:engage)
+      end
+    end
   end
 
   describe 'GameState#drop_unwieldable_offhand_skill' do
@@ -5445,6 +5537,478 @@ RSpec.describe AttackProcess do
             expect(sent).not_to include('face next'), shape
           end
         end
+      end
+    end
+  end
+
+  # One example per place AttackProcess sends a creature-directed command, each
+  # asserting the exact string sent, so a change to any one command (giving it a
+  # target, say) turns exactly one expectation red. Replies are the game's lines
+  # where a log has them ('Face what?', 'You turn to face ...', the fire lines);
+  # the miss line is a logged thrown-club miss with an arrow in the club's place,
+  # and the rest use the wording the script matches.
+  describe 'the command each attack sends' do
+    include GameLineFeed
+
+    # The matchers initialize registers, in place of the outer placeholders, so a
+    # delivered fire line fills ct-ranged-ammo as it does in game.
+    before(:each) { AttackProcess.new(OpenStruct.new) }
+
+    after(:each) { $server_buffer = [] }
+
+    # Stubs DRC.bput: each command gets its line from +replies+ ('Roundtime:
+    # 3 sec.' when not listed). The line goes to Flags and the DownstreamHooks
+    # as sent, into the buffer reget reads with its tags stripped, and bput
+    # returns what lich-5 would match in it. Returns the commands sent, in order.
+    def game_answers(replies = {})
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        raise "runaway: #{sent.size} commands sent" if sent.size > 20
+
+        line = replies.fetch(command, 'Roundtime: 3 sec.')
+        deliver(line)
+        text = line.gsub(/<[^>]+>|&lt;|&gt;/, '&lt;' => '<', '&gt;' => '>')
+        $server_buffer << text
+        game_reply([text], patterns)
+      end
+      sent
+    end
+
+    # An AttackProcess whose fput calls are kept, in order, in the returned list.
+    def attack_recording_fput(**ivars)
+      fputs = []
+      attack = build_attack(**ivars)
+      allow(attack).to receive(:fput) { |command| fputs << command }
+      allow(attack).to receive(:pause)
+      [attack, fputs]
+    end
+
+    describe '#execute' do
+      it 'marks the current creature not stabbable when every creature in the room shares one noun that cannot be stabbed' do
+        gs = gs_double(npcs: %w[rat rat], stabbable?: false, 'no_stab_current_mob=': nil, 'loaded=': nil)
+        game_answers
+
+        build_attack.execute(gs)
+
+        expect(gs).to have_received(:stabbable?).with('rat')
+        expect(gs).to have_received(:no_stab_current_mob=).with(true)
+      end
+
+      it 'does not mark the current creature not stabbable when two different creatures are in the room' do
+        gs = gs_double(npcs: %w[rat goblin], stabbable?: false, 'no_stab_current_mob=': nil, 'loaded=': nil)
+        game_answers
+
+        build_attack.execute(gs)
+
+        expect(gs).not_to have_received(:no_stab_current_mob=)
+      end
+
+      it 'clears the not-stabbable mark once a creature dies' do
+        gs = gs_double(npcs: %w[rat goblin], mob_died: true, no_stab_current_mob: true,
+                       'no_stab_current_mob=': nil, 'loaded=': nil)
+        game_answers
+
+        build_attack.execute(gs)
+
+        expect(gs).to have_received(:no_stab_current_mob=).with(false)
+      end
+
+      it 'sends the fatigue regen action instead of attacking when fatigue is low' do
+        attack, fputs = attack_recording_fput(fatigue_regen_action: 'bob')
+        gs = gs_double(fatigue_low?: true)
+        sent = game_answers
+
+        result = attack.execute(gs)
+
+        expect(fputs).to eq(['bob'])
+        expect(sent).to be_empty
+        expect(result).to be false
+      end
+
+      it 'marks the weapon unloaded and restarts the firing count before a thrown attack' do
+        attack = build_attack(firing_check: 2)
+        gs = gs_double(thrown_skill?: true, thrown_attack_verb: 'throw', thrown_retrieve_verb: 'get my dart',
+                       weapon_name: 'dart', 'loaded=': nil)
+        sent = game_answers('get my dart' => 'You pick up a dart.')
+
+        attack.execute(gs)
+
+        expect(sent).to eq(['throw', 'get my dart'])
+        expect(gs).to have_received(:loaded=).with(false)
+        expect(attack.instance_variable_get(:@firing_check)).to eq(0)
+      end
+
+      it 'marks the weapon unloaded and restarts the firing count before a melee attack' do
+        attack = build_attack(firing_check: 2)
+        gs = gs_double('loaded=': nil)
+        sent = game_answers
+
+        attack.execute(gs)
+
+        expect(sent).to eq(['attack'])
+        expect(gs).to have_received(:loaded=).with(false)
+        expect(attack.instance_variable_get(:@firing_check)).to eq(0)
+      end
+    end
+
+    describe '#attack_melee' do
+      it 'sends the melee verb and counts the attack as an action' do
+        gs = gs_double(melee_attack_verb: 'slice')
+        sent = game_answers
+
+        build_attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['slice'])
+        expect(gs).to have_received(:action_taken)
+      end
+
+      it "sends '<verb> left' when the weapon is in the left hand" do
+        gs = gs_double(melee_attack_verb: 'jab', offhand?: true)
+        sent = game_answers
+
+        build_attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['jab left'])
+      end
+
+      it 'hides first, then attacks the ambush location once hidden' do
+        allow(DRC).to receive(:hide?).and_return(true)
+        attack = build_attack(ambush_location: 'head')
+        allow(attack).to receive(:hiding?).and_return(true)
+        gs = gs_double(ambush?: true)
+        sent = game_answers
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(DRC).to have_received(:hide?).with('hide')
+        expect(sent).to eq(['attack head'])
+      end
+
+      it 'backstabs, not the ambush location, when both are set and the creature can be stabbed' do
+        attack = build_attack(ambush_location: 'head')
+        allow(attack).to receive(:hiding?).and_return(true)
+        gs = gs_double(backstab?: true, ambush?: true, no_stab_current_mob: false)
+        sent = game_answers
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['backstab'])
+      end
+
+      it 'attacks the ambush location instead of backstabbing a creature that cannot be stabbed' do
+        attack = build_attack(ambush_location: 'back')
+        allow(attack).to receive(:hiding?).and_return(true)
+        gs = gs_double(backstab?: true, ambush?: false, no_stab_current_mob: true)
+        sent = game_answers
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['attack back'])
+      end
+
+      it "sends 'ambush stun' in place of the verb while training it" do
+        attack = build_attack
+        allow(attack).to receive(:hiding?).and_return(true)
+        gs = gs_double(ambush_stun_training?: true)
+        sent = game_answers
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['ambush stun'])
+      end
+
+      it 'sends the plain verb when the hide before a backstab failed' do
+        allow(DRC).to receive(:hide?).and_return(false)
+        attack = build_attack
+        allow(attack).to receive(:hiding?).and_return(false)
+        gs = gs_double(backstab?: true)
+        sent = game_answers
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(DRC).to have_received(:hide?).with('hide')
+        expect(sent).to eq(['attack'])
+      end
+
+      # 'flying too high for you to attack' and 'There is nothing else to face!'
+      # are the script's own patterns; no log line is quoted for either.
+      it "sends 'face next' and waits 5 seconds when the creature flies too high and nothing else is there" do
+        attack, = attack_recording_fput
+        gs = gs_double
+        sent = game_answers('attack'    => 'The bat is flying too high for you to attack.',
+                            'face next' => 'There is nothing else to face!')
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['attack', 'face next'])
+        expect(attack).to have_received(:pause).with(5)
+      end
+
+      it "sends 'face next' and does not wait when it turns to another creature" do
+        attack, = attack_recording_fput
+        gs = gs_double
+        sent = game_answers('attack'    => 'The bat is flying too high for you to attack.',
+                            'face next' => 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!')
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['attack', 'face next'])
+        expect(attack).not_to have_received(:pause)
+      end
+
+      it 'marks only the current creature not stabbable when it refuses a backstab among two kinds of creature' do
+        attack = build_attack
+        allow(attack).to receive(:hiding?).and_return(true)
+        gs = gs_double(backstab?: true, npcs: %w[rat goblin], unstabbable: nil, 'no_stab_current_mob=': nil)
+        sent = game_answers('backstab' => "You can't backstab that.")
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['backstab'])
+        expect(gs).to have_received(:no_stab_current_mob=).with(true)
+        expect(gs).not_to have_received(:unstabbable)
+      end
+
+      it 'stows only the right hand when the weapon that needs two hands is in the left' do
+        $left_hand = 'steel sword'
+        $right_hand = 'wooden torch'
+        attack, fputs = attack_recording_fput
+        gs = gs_double(weapon_name: 'sword')
+        game_answers('attack' => 'You need two hands to wield this weapon.')
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(fputs).to eq(['stow right'])
+      end
+    end
+
+    describe '#attack_thrown' do
+      it "throws with '<verb> left' from the left hand, then sends the retrieve verb" do
+        gs = gs_double(thrown_attack_verb: 'throw', offhand?: true, thrown_retrieve_verb: 'get my dart', weapon_name: 'dart')
+        sent = game_answers('get my dart' => 'You pick up a dart.')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent).to eq(['throw left', 'get my dart'])
+        expect(gs).to have_received(:action_taken)
+      end
+
+      it 'sends only the whip, with nothing to retrieve' do
+        gs = gs_double(thrown_attack_verb: 'whip', thrown_retrieve_verb: 'get my leather whip', weapon_name: 'leather whip')
+        sent = game_answers
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent).to eq(['whip'])
+        expect(gs).to have_received(:action_taken)
+      end
+
+      # The weapon lands on the ground rather than at your feet, where 'get my' does not reach.
+      it "picks the weapon up without 'my' when the retrieve finds nothing" do
+        gs = gs_double(thrown_attack_verb: 'lob', thrown_retrieve_verb: 'get my dart', weapon_name: 'dart')
+        sent = game_answers('get my dart' => 'What were you referring to?', 'get dart' => 'You pick up a dart.')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent).to eq(['lob', 'get my dart', 'get dart'])
+      end
+
+      it 'swaps the invoked weapon back to the left hand when throwing from the left' do
+        gs = gs_double(thrown_attack_verb: 'hurl', offhand?: true, thrown_retrieve_verb: 'invoke', weapon_name: 'hammer')
+        sent = game_answers('invoke' => 'The hammer flies back, and you are reunited with your hammer.')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent).to eq(['hurl left', 'invoke', 'swap'])
+      end
+
+      it 'does not swap the invoked weapon when throwing from the right' do
+        gs = gs_double(thrown_attack_verb: 'hurl', thrown_retrieve_verb: 'invoke', weapon_name: 'hammer')
+        sent = game_answers('invoke' => 'The hammer flies back, and you are reunited with your hammer.')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent).to eq(['hurl', 'invoke'])
+      end
+    end
+
+    describe '#attack_aimed firing' do
+      let(:arrow_fired) do
+        '<pushStream id="combat" />&lt; You fire a blunt-tipped arrow with maroon stripes at a jeol moradu.  A jeol moradu dodges.  '
+      end
+
+      # A loaded bow whose shot is due (the firing timer has passed).
+      def ready_bow(**attrs)
+        gs_double(weapon_skill: 'Bow', weapon_name: 'shortbow', loaded: true, aiming_trainables: [],
+                  use_stealth_ranged?: false, dual_load?: false, clear_aim_queue: nil, 'loaded=': nil, **attrs)
+      end
+
+      it "sends 'shoot', stows the arrow, clears the aim queue and marks the bow unloaded" do
+        gs = ready_bow
+        sent = game_answers('shoot' => arrow_fired, 'stow my arrow' => 'You put your arrow in your quiver.')
+
+        build_attack.send(:attack_aimed, nil, gs)
+
+        expect(sent).to eq(['shoot', 'stow my arrow'])
+        expect(gs).to have_received(:action_taken)
+        expect(gs).to have_received(:clear_aim_queue)
+        expect(gs).to have_received(:loaded=).with(false)
+      end
+
+      it 'shoots before the firing timer when the game says the best shot is ready' do
+        Flags['ct-ranged-ready'] = true
+        gs = ready_bow
+        sent = game_answers('shoot' => arrow_fired, 'stow my arrow' => 'You put your arrow in your quiver.')
+
+        build_attack(firing_timer: Time.now + 60).send(:attack_aimed, nil, gs)
+
+        expect(sent).to eq(['shoot', 'stow my arrow'])
+      end
+
+      # The snipe and poach lines are the fire line with the verb changed; no log line is quoted.
+      it 'snipes with the stealth aimed action when ranged stealth is on and the hide works' do
+        allow(DRC).to receive(:hide?).and_return(true)
+        gs = ready_bow(use_stealth_ranged?: true)
+        sent = game_answers('snipe' => arrow_fired.sub('You fire', 'You snipe'), 'stow my arrow' => 'You put your arrow in your quiver.')
+
+        build_attack(stealth_attack_aimed_action: 'snipe').send(:attack_aimed, nil, gs)
+
+        expect(sent).to eq(['snipe', 'stow my arrow'])
+      end
+
+      it 'poaches with the stealth aimed action when stealth attacks are on and the hide works' do
+        allow(DRC).to receive(:hide?).and_return(true)
+        gs = ready_bow(use_stealth_attack?: true)
+        sent = game_answers('poach' => arrow_fired.sub('You fire', 'You poach'), 'stow my arrow' => 'You put your arrow in your quiver.')
+
+        build_attack(stealth_attack_aimed_action: 'poach').send(:attack_aimed, nil, gs)
+
+        expect(sent).to eq(['poach', 'stow my arrow'])
+      end
+
+      it "sends a plain 'shoot' when the hide for a snipe fails" do
+        allow(DRC).to receive(:hide?).and_return(false)
+        gs = ready_bow(use_stealth_ranged?: true)
+        sent = game_answers('shoot' => arrow_fired, 'stow my arrow' => 'You put your arrow in your quiver.')
+
+        build_attack(stealth_attack_aimed_action: 'snipe').send(:attack_aimed, nil, gs)
+
+        expect(sent).to eq(['shoot', 'stow my arrow'])
+      end
+
+      it 'counts a shot that passes through an incorporeal creature as an action, and stows the arrow from your feet' do
+        gs = ready_bow
+        sent = game_answers('shoot'         => 'Your blunt-tipped arrow passes through the black zephyr with no effect and falls to your feet!',
+                            'stow my arrow' => 'You pick up a blunt-tipped arrow.')
+
+        build_attack.send(:attack_aimed, nil, gs)
+
+        expect(sent).to eq(['shoot', 'stow my arrow'])
+        expect(gs).to have_received(:action_taken)
+      end
+
+      it 'stows both arrows of a dual load, one at a time' do
+        gs = ready_bow(dual_load?: true)
+        sent = game_answers('shoot' => arrow_fired, 'stow my arrow' => 'You pick up a blunt-tipped arrow.')
+
+        build_attack.send(:attack_aimed, nil, gs)
+
+        expect(sent).to eq(['shoot', 'stow my arrow', 'stow my arrow'])
+      end
+
+      # Constructed fire line, after the script's own 'senci stone shard' note: the
+      # ammo stowed is the first and last word of the noun the fire line named.
+      it 'stows two-word ammo by both its words' do
+        gs = ready_bow(weapon_skill: 'Slings', weapon_name: 'sling')
+        sent = game_answers('shoot'               => '<pushStream id="combat" />&lt; You fire a senci stone shard at a jeol moradu.',
+                            'stow my stone shard' => 'You put your stone shard in your pouch.')
+
+        build_attack.send(:attack_aimed, nil, gs)
+
+        expect(sent).to eq(['shoot', 'stow my stone shard'])
+      end
+    end
+
+    describe '#attack_aimed after a powershot' do
+      # An unloaded bow that loads at once; the charged maneuver stands in for the game.
+      def bow_to_load(dual_load:)
+        state = { loaded: false }
+        gs = gs_double(weapon_name: 'shortbow', dual_load?: dual_load, aiming_trainables: [], set_aim_queue: nil,
+                       use_stealth_ranged?: false)
+        allow(gs).to receive(:loaded) { state[:loaded] }
+        allow(gs).to receive(:loaded=) { |value| state[:loaded] = value }
+        gs
+      end
+
+      def powershot_firing(gs, maneuver)
+        allow(gs).to receive(:use_charged_maneuver).with(maneuver) do
+          deliver('With a loud twang, you let fly your arrow!')
+          true
+        end
+      end
+
+      # The follow-up shot stows as for a dual load, two arrows, though it fired
+      # only the one left on the string.
+      it "fires the arrow left from a dual load with 'shoot', then stows twice" do
+        gs = bow_to_load(dual_load: true)
+        powershot_firing(gs, 'powershot')
+        # A real single-load reply stands in for the dual-load one: the load replies are read by their opening words.
+        sent = game_answers('load arrows'   => 'You reach down to your feet to load the Nisha shortbow with your last blunt-tipped arrow.',
+                            'stow my arrow' => 'You put your arrow in your quiver.',
+                            'shoot'         => '<pushStream id="combat" />&lt; You fire a blunt-tipped arrow with maroon stripes at a jeol moradu.')
+
+        build_attack.send(:attack_aimed, 'powershot', gs)
+
+        expect(sent).to eq(['load arrows', 'stow my arrow', 'shoot', 'stow my arrow', 'stow my arrow'])
+        expect(gs.loaded).to be false
+      end
+
+      it 'stows nothing after a maneuver other than powershot, even with a twang line about' do
+        gs = bow_to_load(dual_load: false)
+        powershot_firing(gs, 'cleave')
+        sent = game_answers('load my shortbow' => 'You reach down to your feet to load the Nisha shortbow with your last blunt-tipped arrow.')
+
+        build_attack.send(:attack_aimed, 'cleave', gs)
+
+        expect(sent).to eq(['load my shortbow'])
+        expect(gs).to have_received(:action_taken)
+      end
+    end
+
+    describe '#aim' do
+      it "sends 'aim' and clears the aim queue when nothing is there to aim at" do
+        gs = gs_double(clear_aim_queue: nil, 'loaded=': nil)
+        sent = game_answers('aim' => 'Face what?')
+
+        build_attack.send(:aim, gs)
+
+        expect(sent).to eq(['aim'])
+        expect(gs).to have_received(:clear_aim_queue)
+        expect(gs).not_to have_received(:loaded=)
+      end
+    end
+
+    describe '#dance' do
+      it 'sends the dance action GameState hands it' do
+        gs = gs_double(next_dance_action: 'weave')
+        sent = game_answers
+
+        build_attack.send(:dance, gs)
+
+        expect(sent).to eq(['weave'])
+      end
+    end
+
+    describe '#check_face' do
+      it "engages once per game 'Face what?', not again on the next tick" do
+        gs = gs_double
+        attack = build_attack
+        deliver('Face what?')
+
+        2.times { attack.send(:check_face, gs) }
+
+        expect(gs).to have_received(:engage).once
       end
     end
   end
