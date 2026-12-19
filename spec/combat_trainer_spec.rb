@@ -4072,6 +4072,367 @@ RSpec.describe GameState do
     end
   end
 
+  describe '#stomp "Stomp where" reply' do
+    include GameLineFeed
+
+    # A circle 150 barbarian facing a jeol moradu, electing War Stomp to engage and on
+    # cooldown, with the ability ready.
+    def ready_stomper
+      DRStats.guild = 'Barbarian'
+      DRStats.circle = 150
+      DRRoom.npcs = ['moradu']
+      DRSpells._set_active_spells({})
+      Flags['war-stomp-ready'] = true
+      gs = GameState.allocate
+      gs.instance_variable_set(:@stomp_to_engage, true)
+      gs.instance_variable_set(:@stomp_on_cooldown, true)
+      gs.instance_variable_set(:@ignored_npcs, [])
+      gs.instance_variable_set(:@retreating, false)
+      gs
+    end
+
+    # Script literal: no logged 'Stomp where' line. The script reads it as "War Stomp is
+    # not known", the same as the not-taught reply.
+    it 'turns War Stomp off for the rest of the run, deletes war-stomp-ready and says so' do
+      gs = ready_stomper
+      bput_replying('Stomp where?')
+      told = []
+      allow(DRC).to receive(:message) { |text| told << text }
+
+      expect(gs.stomp).to be false
+
+      expect(Flags.flags.key?('war-stomp-ready')).to be false
+      expect(gs.instance_variable_get(:@stomp_to_engage)).to be false
+      expect(gs.instance_variable_get(:@stomp_on_cooldown)).to be false
+      expect(told).to eq(['You have elected to War Stomp, but you do not know the ability. Learn it or remove war_stomp_on_cooldown from your yaml'])
+    end
+
+    it 'is not read from another player saying it' do
+      gs = ready_stomper
+      bput_replying('Mallory says, "Stomp where? There is nothing here."', 'You are not ready to perform another War Stomp.')
+
+      expect(gs.stomp).to be false
+
+      expect(Flags['war-stomp-ready']).to be true
+      expect(gs.instance_variable_get(:@stomp_to_engage)).to be true
+    end
+  end
+
+  describe '#engage and #engage_slow replies' do
+    include GameLineFeed
+
+    # A Paladin facing a jeol moradu, free to attack, with no engage ability (War Stomp,
+    # pounce, shield rush) elected unless the example elects one. Shield wield and stow
+    # are stubbed; the stomp, pounce and rush paths are the real ones.
+    def engager(guild: 'Paladin', stomp_to_engage: false, pounce_to_engage: false, rush_shield: nil)
+      DRStats.guild = guild
+      DRStats.circle = 150
+      $left_hand = nil
+      DRSpells._set_active_spells({})
+      gs = GameState.allocate
+      {
+        innocence_mode: false, retreating: false, ignored_npcs: [], cached_npcs: ['moradu'],
+        is_empath: false, construct_mode: false, undead_mode: false, loaded: false,
+        stomp_to_engage: stomp_to_engage, stomp_on_cooldown: false,
+        pounce_to_engage: pounce_to_engage, pounce_on_cooldown: false,
+        rush_shield: rush_shield, rush_to_engage: !rush_shield.nil?, rush_retreat_skip: false, rush_engage_only: false,
+        charged_maneuvers: { 'Shield Usage' => 'rush' }, cooldown_timers: {},
+        equipment_manager: double('EquipmentManager', stow_weapon: nil)
+      }.each { |name, value| gs.instance_variable_set(:"@#{name}", value) }
+      allow(gs).to receive(:pause)
+      allow(gs).to receive(:wield_specific_weapon)
+      allow(gs).to receive(:waitrt?)
+      gs
+    end
+
+    # DRC.bput answered from +lines+ as lich-5 picks the reply; returns [command, what
+    # bput returned] for each send, so an example sees which reply ended the wait. Each
+    # send's reply list differs (stomp, pounce, maneuver, engage), so the replies alone
+    # show which commands went out and in what order; one example per method pins the
+    # engage command itself.
+    def answering(*lines)
+      answered = []
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        reply = game_reply(lines, patterns)
+        answered << [command, reply]
+        reply
+      end
+      answered
+    end
+
+    # Real lines (Gorkus at the jeol moradu, 2026-12-12).
+    let(:advance) { 'You begin to advance on a jeol moradu.' }
+    let(:already_advancing) { 'You are already advancing on a jeol moradu.' }
+    let(:already_dead) { 'The jeol moradu is already quite dead.' }
+    let(:togpower_leap) do
+      'Bringing your prodigious Togpower to bear on a jeol moradu, you launch yourself into the air.  ' \
+        'You crest the arc of your leap and plummet like a majestic, smooth meteor!'
+    end
+
+    context 'when the game starts the advance' do
+      it 'sends engage and waits 2 seconds for it' do
+        gs = engager
+        answered = answering(advance)
+
+        gs.engage
+
+        expect(answered).to eq([['engage', 'You begin to advance']])
+        expect(gs).to have_received(:pause).with(2)
+      end
+
+      it 'waits the same 2 seconds when already advancing' do
+        gs = engager
+        answered = answering(already_advancing)
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['You are already advancing'])
+        expect(gs).to have_received(:pause).with(2)
+      end
+
+      # Script literal: no logged stealthy advance line.
+      it 'waits the same 2 seconds for a stealthy advance' do
+        gs = engager
+        answered = answering('You begin to stealthily advance on a jeol moradu.')
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['You begin to stealthily advance'])
+        expect(gs).to have_received(:pause).with(2)
+      end
+    end
+
+    context 'when the advance does not start' do
+      it 'does not wait when the target is already dead' do
+        gs = engager
+        answered = answering(already_dead)
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['is already quite dead'])
+        expect(gs).not_to have_received(:pause)
+      end
+
+      # Script literals: no logged line for these replies to a bare engage.
+      it 'does not wait when there is nothing else to advance on' do
+        gs = engager
+        answered = answering('There is nothing else to engage.')
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['There is nothing else'])
+        expect(gs).not_to have_received(:pause)
+      end
+
+      it 'does not wait when the game asks what to advance towards' do
+        gs = engager
+        answered = answering('What do you want to advance towards?')
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['What do you want to advance towards'])
+        expect(gs).not_to have_received(:pause)
+      end
+
+      it 'does not wait when the character is already at melee' do
+        gs = engager
+        answered = answering('You are already at melee with a jeol moradu.')
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['You are already at melee'])
+        expect(gs).not_to have_received(:pause)
+      end
+
+      it 'does not wait when the game sends no listed reply (DRC.bput times out)' do
+        gs = engager
+        answered = answering
+
+        expect(gs.engage).to be_nil
+
+        expect(answered.map(&:last)).to eq([''])
+        expect(gs).not_to have_received(:pause)
+      end
+    end
+
+    context 'when another player quotes an engage reply' do
+      it 'does not wait for a quoted advance; the real reply that follows decides' do
+        gs = engager
+        answered = answering('Mallory says, "You begin to advance on a jeol moradu."', already_dead)
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['is already quite dead'])
+        expect(gs).not_to have_received(:pause)
+      end
+
+      it 'still waits when a quoted "nothing else" or "advance towards" line comes first' do
+        ['Mallory says, "There is nothing else here."', 'Mallory asks, "What do you want to advance towards?"'].each do |spoof|
+          gs = engager
+          answered = answering(spoof, advance)
+
+          gs.engage
+
+          expect(answered.map(&:last)).to eq(['You begin to advance']), spoof
+          expect(gs).to have_received(:pause).with(2), spoof
+        end
+      end
+    end
+
+    context 'when the character cannot engage' do
+      it 'sends nothing while retreating' do
+        gs = engager(stomp_to_engage: true)
+        gs.instance_variable_set(:@retreating, true)
+        Flags['war-stomp-ready'] = true
+        answered = answering(advance)
+
+        gs.engage
+
+        expect(answered).to be_empty
+      end
+
+      it 'sends nothing in innocence mode' do
+        gs = engager
+        gs.instance_variable_set(:@innocence_mode, true)
+        answered = answering(advance)
+
+        gs.engage
+
+        expect(answered).to be_empty
+      end
+    end
+
+    context 'with an engage ability elected' do
+      it 'sends no engage once War Stomp goes off, and does not try a shield rush' do
+        gs = engager(guild: 'Barbarian', stomp_to_engage: true, rush_shield: 'target shield')
+        Flags['war-stomp-ready'] = true
+        answered = answering(togpower_leap)
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['Bringing your prodigious Togpower to bear on'])
+        expect(gs).not_to have_received(:pause)
+      end
+
+      it 'shield rushes, and sends no engage, when War Stomp is not ready' do
+        gs = engager(guild: 'Barbarian', stomp_to_engage: true, rush_shield: 'target shield')
+        Flags['war-stomp-ready'] = false
+        answered = answering('You lower your shoulders and rush at the jeol moradu.')
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['You lower your shoulders'])
+      end
+
+      # No pounce success line has been logged; this follows a shape the script matches.
+      it 'sends no engage once the pounce lands, and does not try a shield rush' do
+        gs = engager(guild: 'Ranger', pounce_to_engage: true, rush_shield: 'target shield')
+        Flags['pounce-ready'] = true
+        answered = answering('You angle yourself to knock the jeol moradu to the ground.')
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['You angle yourself to knock the jeol moradu to the ground'])
+      end
+
+      it 'goes on to advance when the shield rush is refused (maneuver resting)' do
+        gs = engager(rush_shield: 'target shield')
+        answered = answering('You must rest a bit longer before attempting that maneuver again.', advance)
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['You must rest a bit longer before attempting that maneuver again', 'You begin to advance'])
+        expect(gs).to have_received(:pause).with(2)
+      end
+
+      it 'stomps, then advances without waiting, when the target died before the stomp' do
+        gs = engager(guild: 'Barbarian', stomp_to_engage: true)
+        Flags['war-stomp-ready'] = true
+        answered = answering('What are you trying to attack?', already_dead)
+
+        gs.engage
+
+        expect(answered.map(&:last)).to eq(['What are you trying to attack', 'is already quite dead'])
+        expect(Flags['war-stomp-ready']).to be true
+        expect(gs).not_to have_received(:pause)
+      end
+    end
+
+    describe '#engage_slow' do
+      it 'sends engage and waits 2 seconds when the advance starts' do
+        # Real lines (Gorkus, 2026-12-12), then the script's stealthy shape (not logged).
+        [['You begin to advance on a jeol moradu.', 'You begin to advance'],
+         ['You are already advancing on a jeol moradu.', 'You are already advancing'],
+         ['You begin to stealthily advance on a jeol moradu.', 'You begin to stealthily advance']].each do |line, matched|
+          gs = engager
+          answered = answering(line)
+
+          gs.engage_slow
+
+          expect(answered).to eq([['engage', matched]]), line
+          expect(gs).to have_received(:pause).with(2), line
+        end
+      end
+
+      it 'does not wait when the advance does not start, or there is no reply' do
+        # The dead line is real (Gorkus, 2026-12-12); the rest are the script's shapes.
+        [['The jeol moradu is already quite dead.', 'is already quite dead'],
+         ['There is nothing else to engage.', 'There is nothing else'],
+         ['What do you want to advance towards?', 'What do you want to advance towards'],
+         ['You are already at melee with a jeol moradu.', 'You are already at melee'],
+         [nil, '']].each do |line, matched|
+          gs = engager
+          answered = answering(*line)
+
+          gs.engage_slow
+
+          expect(answered.map(&:last)).to eq([matched]), line.inspect
+          expect(gs).not_to have_received(:pause), line.inspect
+        end
+      end
+
+      it 'is not decided by a line another player quotes' do
+        [['Mallory says, "You begin to advance on a jeol moradu."', 'The jeol moradu is already quite dead.', 'is already quite dead', []],
+         ['Mallory says, "There is nothing else here."', 'You begin to advance on a jeol moradu.', 'You begin to advance', [2]],
+         ['Mallory asks, "What do you want to advance towards?"', 'You begin to advance on a jeol moradu.', 'You begin to advance', [2]]].each do |spoof, real, matched, pauses|
+          gs = engager
+          paused = []
+          allow(gs).to receive(:pause) { |seconds| paused << seconds }
+          answered = answering(spoof, real)
+
+          gs.engage_slow
+
+          expect(answered.map(&:last)).to eq([matched]), spoof
+          expect(paused).to eq(pauses), spoof
+        end
+      end
+
+      it 'never stomps, pounces or rushes, even with each ready' do
+        [{ guild: 'Barbarian', stomp_to_engage: true, rush_shield: 'target shield' },
+         { guild: 'Ranger', pounce_to_engage: true, rush_shield: 'target shield' }].each do |elected|
+          gs = engager(**elected)
+          Flags['war-stomp-ready'] = true
+          Flags['pounce-ready'] = true
+          answered = answering('You begin to advance on a jeol moradu.')
+
+          gs.engage_slow
+
+          expect(answered.map(&:last)).to eq(['You begin to advance']), elected.inspect
+        end
+      end
+
+      it 'sends nothing while retreating' do
+        gs = engager
+        gs.instance_variable_set(:@retreating, true)
+        answered = answering('You begin to advance on a jeol moradu.')
+
+        gs.engage_slow
+
+        expect(answered).to be_empty
+      end
+    end
+  end
+
   # ---- skill_done? ----
 
   describe '#skill_done?' do
