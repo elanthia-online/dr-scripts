@@ -8878,6 +8878,157 @@ RSpec.describe AttackProcess do
       # quoted for it. The FACE #id replies are real (Gorkus at the jeol moradus,
       # 2026-12-12). Only that reply marks a creature: the game flags flying wyverns and
       # blight bats flying="1" in <crtrStatus>, and those are attacked like any other.
+      # Cithrin (2026-12-20 02:10) at melee with a void-black moth too hidden to pick:
+      # 'attack #87062820' drew "You aren't close enough to attack." then "You will have to
+      # retreat from your current melee first.", 'engage #87062820' drew the second line
+      # again, and the pair repeated about every 0.7 seconds.
+      context 'when the creature is out of reach while at melee with another one' do
+        def moradu(id)
+          Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
+        end
+
+        let(:out_of_reach) { "You aren't close enough to attack." }
+        let(:melee_lock) { 'You will have to retreat from your current melee first.' }
+
+        # Like game_answers, but each command can get several lines, as the game sends them.
+        def game_lines(replies = {})
+          sent = []
+          allow(DRC).to receive(:bput) do |command, *patterns|
+            sent << command
+            raise "runaway: #{sent.size} commands sent" if sent.size > 20
+
+            lines = Array(replies.fetch(command, 'Roundtime: 3 sec.'))
+            lines.each do |line|
+              deliver(line)
+              $server_buffer << line
+            end
+            game_reply(lines, patterns)
+          end
+          sent
+        end
+
+        before(:each) { Lich::DragonRealms::Creature._set_room([moradu(87062820)]) }
+
+        it 'does not engage, and sends nothing while that is the only creature' do
+          attack = build_attack
+          gs = gs_double
+          sent = game_lines('attack #87062820' => [out_of_reach, melee_lock])
+          attack.send(:attack_melee, nil, gs)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, gs)
+
+          expect(sent).to eq(['attack #87062820'])
+          expect(gs).not_to have_received(:engage)
+          expect(gs).not_to have_received(:action_taken)
+        end
+
+        it 'attacks another creature meanwhile' do
+          Lich::DragonRealms::Creature._set_room([moradu(87062820), moradu(87062831)])
+          attack = build_attack
+          sent = game_lines('attack #87062820' => [out_of_reach, melee_lock])
+          attack.send(:attack_melee, nil, gs_double)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack #87062820', 'attack #87062831'])
+        end
+
+        it 'holds the creature back when the line comes after the engage' do
+          attack = build_attack
+          gs = gs_double
+          allow(gs).to receive(:engage) { $server_buffer << melee_lock }
+          sent = game_lines('attack #87062820' => out_of_reach)
+          attack.send(:attack_melee, nil, gs)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, gs)
+
+          expect(gs).to have_received(:engage).with(prefer: 87062820).once
+          expect(sent).to eq(['attack #87062820'])
+        end
+
+        it 'attacks it again once the hold is over' do
+          attack = build_attack
+          sent = game_lines('attack #87062820' => [out_of_reach, melee_lock])
+          attack.send(:attack_melee, nil, gs_double)
+          attack.instance_variable_get(:@melee_locked)[87062820] = Time.now - AttackProcess::MELEE_LOCK_HOLD
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack #87062820', 'attack #87062820'])
+        end
+
+        it 'attacks it again as soon as it closes to melee on this character' do
+          CTTargets.watch_ranges
+          attack = build_attack
+          sent = game_lines('attack #87062820' => [out_of_reach, melee_lock])
+          attack.send(:attack_melee, nil, gs_double)
+          attack.instance_variable_get(:@melee_locked)[87062820] = Time.now - 1
+          deliver("<pushBold/>The <a exist=\"87062820\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack #87062820', 'attack #87062820'])
+        ensure
+          CTTargets.stop_watching_ranges
+        end
+
+        it 'does not release the hold for a melee range noted before it' do
+          CTTargets.watch_ranges
+          deliver("<pushBold/>The <a exist=\"87062820\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+          attack = build_attack
+          sent = game_lines('attack #87062820' => [out_of_reach, melee_lock])
+          attack.instance_variable_set(:@melee_locked, {})
+          allow(Time).to receive(:now).and_return(Time.at(Time.now.to_f + 1))
+          attack.send(:attack_melee, nil, gs_double)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, gs_double)
+
+          expect(sent).to eq(['attack #87062820'])
+        ensure
+          CTTargets.stop_watching_ranges
+        end
+
+        it 'forgets a held creature that is gone' do
+          attack = build_attack
+          game_lines('attack #87062820' => [out_of_reach, melee_lock])
+          attack.send(:attack_melee, nil, gs_double)
+          Lich::DragonRealms::Creature._set_room([moradu(87062831)])
+
+          expect(attack.send(:melee_locked_ids)).to eq([])
+          expect(attack.instance_variable_get(:@melee_locked)).to be_empty
+        end
+
+        it 'still engages when the attack is only out of reach' do
+          gs = gs_double
+          sent = game_lines('attack #87062820' => out_of_reach)
+
+          build_attack.send(:attack_melee, nil, gs)
+
+          expect(sent).to eq(['attack #87062820'])
+          expect(gs).to have_received(:engage).with(prefer: 87062820)
+          expect(build_attack.send(:melee_locked_ids)).to eq([])
+        end
+
+        it 'passes a held creature over for a charged maneuver too' do
+          Lich::DragonRealms::Creature._set_room([moradu(87062820), moradu(87062831)])
+          attack = build_attack
+          game_lines('attack #87062820' => [out_of_reach, melee_lock])
+          attack.send(:attack_melee, nil, gs_double)
+          gs = gs_double
+          allow(gs).to receive(:use_charged_maneuver).and_return(true)
+
+          attack.send(:attack_melee, 'cleave', gs)
+
+          expect(gs).to have_received(:use_charged_maneuver).with('cleave', skip_ids: [87062820])
+        end
+      end
+
       # Empty-handed, ATTACK #<id> strikes with the punching hand whatever move it rolls
       # ('You kick your armor-clad fist at a jeol moradu.'), and for some characters about
       # 1 in 25-30 draws no reply at all; a bare ATTACK at the creature faced does neither
