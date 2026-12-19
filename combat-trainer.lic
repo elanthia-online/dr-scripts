@@ -2346,6 +2346,13 @@ class LootProcess
     if items_to_loot.any?
       game_state.sheath_whirlwind_offhand
       items_to_loot.each do |item, id|
+        # A full container marks the item unlootable (stow_loot), so the other
+        # copies queued in this pass are left on the ground too, as the next
+        # pass would leave them.
+        unless game_state.lootable?(item)
+          echo("stow_lootables: #{item} is no longer lootable (container full), leaving it on the ground") if $debug_mode_ct
+          next
+        end
         # Each box stowed moves the count, so the limit is checked again before
         # every box: two boxes on the ground with one slot left stow only one.
         if at_box_limit? && @box_nouns.include?(item)
