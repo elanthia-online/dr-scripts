@@ -9,7 +9,7 @@ RSpec.describe 'arenawatch' do
   let(:ignore_npcs) { %w[Usdiwi Servant Traumatologist Usdiwi] }
 
   def creature(id, noun, name: "a #{noun}", dead: false)
-    OpenStruct.new(id: id, noun: noun, name: name, dead: dead)
+    Lich::DragonRealms::CreatureInstance.new(id, noun, name, dead: dead)
   end
 
   def seed_room(*creatures)

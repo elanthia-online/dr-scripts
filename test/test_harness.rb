@@ -2197,27 +2197,60 @@ module Harness
         end
       end
 
-      # Stand-in for lich-5's CreatureInstance (lib/dragonrealms/creature.rb)
-      # for roster entries a script calls #matches? or #crtr_flag?(:dead) on.
-      # Seed it with Creature._set_room. crtr_flag? answers only :dead (from
-      # the dead: keyword); every other flag is false.
+      # Stand-in for lich-5's CreatureInstance (lib/dragonrealms/creature.rb).
+      # Seed it with Creature._set_room. The two classification flags a spec
+      # sets are :dead (dead: keyword, default false) and :hostile (hostile:
+      # keyword, default true, as for every creature a hunt fights); every
+      # other flag reads false, as an unreported flag does in lich-5.
       class CreatureInstance
         NAME_ARTICLE = /\A(?:an?|the|some)\s+/i.freeze
 
         attr_reader :id, :noun, :name
 
-        # noun_from_server: false models the legacy stream, where Lich derives
-        # the noun from the name's last word instead of reading a link noun.
-        def initialize(id, noun, name, dead: false, noun_from_server: true)
+        # @param id [Integer, nil] server creature id.
+        # @param noun [String, nil] link noun.
+        # @param name [String, nil] display name.
+        # @param dead [Boolean] whether <crtrStatus> reports it dead.
+        # @param hostile [Boolean] whether <crtrStatus> reports it hostile.
+        # @param noun_from_server [Boolean] false models the legacy stream,
+        #   where Lich derives the noun from the name's last word instead of
+        #   reading a link noun.
+        def initialize(id, noun, name, dead: false, hostile: true, noun_from_server: true)
           @id = id
           @noun = noun
           @name = name
           @dead = dead
+          @hostile = hostile
           @noun_from_server = noun_from_server
         end
 
+        # Classification flag check, as lich-5 CreatureInstance#crtr_flag?.
+        #
+        # @param key [String, Symbol] classification key, e.g. :dead.
+        # @return [Boolean] true only for :dead / :hostile when seeded so.
         def crtr_flag?(key)
-          key.to_sym == :dead && @dead == true
+          case key.to_sym
+          when :dead then @dead == true
+          when :hostile then @hostile == true
+          else false
+          end
+        end
+
+        # Whether a status or classification flag is active, as lich-5
+        # CreatureInstance#flag_active?. The harness tracks no timed statuses,
+        # so this is the classification flag alone.
+        #
+        # @param key [String, Symbol] status or classification key.
+        # @return [Boolean]
+        def flag_active?(key)
+          crtr_flag?(key)
+        end
+
+        # The DragonRealms attack rule from lich-5: not reported dead.
+        #
+        # @return [Boolean]
+        def valid_target?
+          !crtr_flag?(:dead)
         end
 
         # Keep in sync with lich-5 CreatureInstance#matches?.
@@ -2234,19 +2267,35 @@ module Harness
         end
       end
 
-      # Stand-in for lich-5's creature registry (lib/dragonrealms/creature.rb).
-      # Real CreatureInstance objects expose id/noun/name plus status flags; a
-      # spec only needs to seed the room roster, so any object answering the
-      # attributes the script under test reads (an OpenStruct is plenty) works;
-      # use CreatureInstance above when the script calls #matches? or
-      # #crtr_flag?.
+      # Stand-in for lich-5's creature registry (lib/dragonrealms/creature.rb
+      # over lib/common/creature/creature_base.rb). Seed the room roster with
+      # CreatureInstance objects (above) through _set_room.
       #
-      # in_room/targets ignore their status filters (:dead, :not_dead, :hostile,
-      # ...) and return whatever was seeded -- seed the roster you want the
-      # filtered call to produce. The filters are still recorded (in
-      # _in_room_filters / _targets_filters) so a spec can assert the script
-      # asked for the right ones. [] resolves a seeded creature by its id.
+      # in_room and targets honour their status filters the way lich-5's
+      # apply_filters does: filters are ANDed, a 'not_' prefix negates one,
+      # and a filter outside lich-5's vocabulary (KNOWN_FLAG_NAMES) makes the
+      # whole query return [] even when negated. targets first keeps only
+      # valid, hostile creatures (lich-5 also counts a sympathetic creature
+      # that was once hostile, and a creature with no <crtrStatus> yet that
+      # GameObj.targets lists; the harness models neither). _set_room refuses
+      # entries that do not answer the flag queries (a bare OpenStruct).
+      #
+      # Every call is also recorded (in _in_room_filters / _targets_filters)
+      # so a spec can assert the script asked for the right filters. []
+      # resolves a seeded creature by its id.
       module Creature
+        # lich-5 CreatureBase::KNOWN_FLAG_NAMES: the <crtrStatus> status
+        # spellings, the timed message statuses and the classification keys.
+        KNOWN_FLAG_NAMES = %w[
+          immobilized webbed sleeping disoriented stunned rooted calm kneeling
+          prone sitting flying hovering hidden
+          breeze bind web entangle hypnotism mass_calm sleep enraged roundtime dazed
+          silenced slowed crippled limb_favored amputated blind sunburst
+          poisoned
+          hostile disengaged dead sympathetic ascended inferior ascension_boss
+          mini_boss challenging rider mount
+        ].freeze
+
         @@_room = []
         @@_in_room_filters = []
         @@_targets_filters = []
@@ -2257,8 +2306,18 @@ module Harness
           @@_targets_filters = []
         end
 
-        # Seed the roster with an array of creature-like objects.
+        # Seed the roster.
+        #
+        # @param creatures [Array<CreatureInstance>] the room's creatures, in
+        #   room-feed order.
+        # @raise [ArgumentError] for an entry that does not answer the flag
+        #   queries in_room/targets make (a bare OpenStruct would answer nil
+        #   and drop out of targets silently).
+        # @return [Array<CreatureInstance>]
         def self._set_room(creatures)
+          stray = creatures.reject { |creature| creature.respond_to?(:flag_active?) && creature.respond_to?(:valid_target?) }
+          raise ArgumentError, "Creature._set_room takes CreatureInstance entries, got #{stray.inspect}" unless stray.empty?
+
           @@_room = creatures
         end
 
@@ -2270,14 +2329,42 @@ module Harness
           @@_targets_filters
         end
 
+        # Every seeded creature that passes the filters.
+        #
+        # @param filters [Array<String, Symbol>] ANDed status/classification
+        #   filters, optionally prefixed with 'not_'.
+        # @return [Array<CreatureInstance>]
         def self.in_room(*filters)
           @@_in_room_filters << filters
-          @@_room
+          _apply_filters(@@_room.dup, filters)
         end
 
+        # Seeded creatures that are valid, hostile targets and pass the
+        # filters.
+        #
+        # @param filters [Array<String, Symbol>] as for in_room.
+        # @return [Array<CreatureInstance>]
         def self.targets(*filters)
           @@_targets_filters << filters
-          @@_room
+          candidates = @@_room.select { |creature| creature.valid_target? && creature.crtr_flag?(:hostile) }
+          _apply_filters(candidates, filters)
+        end
+
+        # lich-5 CreatureBase apply_filters: ANDed, 'not_' negates, an unknown
+        # filter matches nothing.
+        #
+        # @param candidates [Array<CreatureInstance>]
+        # @param filters [Array<String, Symbol>]
+        # @return [Array<CreatureInstance>]
+        def self._apply_filters(candidates, filters)
+          filters.each do |filter|
+            negate = filter.to_s.start_with?('not_')
+            key = negate ? filter.to_s.delete_prefix('not_') : filter.to_s
+            return [] unless KNOWN_FLAG_NAMES.include?(key)
+
+            candidates = candidates.select { |creature| creature.flag_active?(key) != negate }
+          end
+          candidates
         end
 
         def self.[](id)
