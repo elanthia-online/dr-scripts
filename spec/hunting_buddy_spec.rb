@@ -1049,18 +1049,9 @@ RSpec.describe HuntingBuddy do
       )
     end
 
-    # Feed a server line through the registered Flags matchers, the way
-    # Lich's DRParser.check_events does for every downstream line.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        regexes.each do |regex|
-          if (match = line.match(regex))
-            Flags[key] = match
-            break
-          end
-        end
-      end
-    end
+    # deliver: a server line reaches the Flags matchers as lich-5's
+    # DRParser hands it on, object links removed.
+    include GameLineFeed
 
     # Runs the room predicate hunting-buddy hands to find_empty_room, with
     # `say_echo` as the line the game sends back for our own empty-room say
@@ -1316,19 +1307,15 @@ RSpec.describe HuntingBuddy do
       end
     end
 
-    # The sanowret line as the game sends it, crystal link included. lich-5
-    # strips object links before Flags see a line (DRParser.match_line, #1702);
-    # older lich-5 hands Flags the link. Both shapes must take the room.
-    raw_sanowret = 'You hear in your mind a quiet recollection of wisdom.  Though you think that you could get more ' \
-                   'knowledge if you were to GAZE into the <a exist="39237803" noun="crystal">crystal</a>, you come ' \
-                   'away from the experience with a further understanding of Arcana as the scintillating lights fade again.'
-    {
-      'with its link stripped as lich-5 does' => raw_sanowret.gsub(%r{</?a\b[^>]*>}, ''),
-      'with its link left in'                 => raw_sanowret
-    }.each do |shape, line|
-      it "takes an empty room on the raw sanowret line #{shape}" do
-        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be true
-      end
+    # The sanowret line as the game sends it, crystal link included. Every
+    # supported lich-5 removes object links before Flags see a line
+    # (DRParser.match_line, #1702), so it reads as the plain line above.
+    it 'takes an empty room on the raw sanowret line, crystal link included' do
+      raw_sanowret = 'You hear in your mind a quiet recollection of wisdom.  Though you think that you could get more ' \
+                     'knowledge if you were to GAZE into the <a exist="39237803" noun="crystal">crystal</a>, you come ' \
+                     'away from the experience with a further understanding of Arcana as the scintillating lights fade again.'
+
+      expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: raw_sanowret)).to be true
     end
 
     # Every other "You hear ..." line may be the only sign of someone hidden,
@@ -5833,6 +5820,8 @@ RSpec.describe HuntingBuddy do
   # hunt that goes on without a ready combat-trainer (30 s start wait) asks
   # over_box_limit? in that window.
   describe '#over_box_limit?' do
+    include GameLineFeed
+
     let(:buddy) { HuntingBuddy.allocate }
 
     after(:each) { $COMBAT_TRAINER = nil }
@@ -5867,8 +5856,7 @@ RSpec.describe HuntingBuddy do
       %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
       allow(loot).to receive(:pause)
       allow(DRC).to receive(:bput).with('stow coffer', any_args) do |_command, *patterns|
-        line = "You put your coffer in your traveler's pack."
-        patterns.flatten.lazy.map { |p| line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself).to_a.first.to_s
+        game_reply(["You put your coffer in your traveler's pack."], patterns)
       end
       $COMBAT_TRAINER = double('CombatTrainer')
       allow($COMBAT_TRAINER).to receive(:get_process).with('loot').and_return(loot)
