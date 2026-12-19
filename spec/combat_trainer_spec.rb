@@ -29229,6 +29229,81 @@ RSpec.describe 'CTTargets fallback when nothing is engaged with this character' 
     expect(CTTargets.pickable([], prefer: 902).id).to eq(901)
   end
 
+  # Allies: the hunting_buddies setting and the character's group. Mahe, Kythkani,
+  # Jazriel and Gorkus hunt together with each other on their hunting_buddies; with
+  # their lines marking each other's creatures, a Barbarian with nothing engaged
+  # stood by while the others finished the wave (canary, 2026-12-19/20).
+  context 'with allies' do
+    def hits(id, player)
+      "<a exist=\"-10599999\" noun=\"#{player}\">#{player}</a>'s <a exist=\"71086722\" noun=\"greatsword\">greatsword</a> lands a solid hit to <pushBold/>a <a exist=\"#{id}\" noun=\"moradu\">jeol moradu</a><popBold/>'s right arm!\n"
+    end
+
+    after(:each) { DRRoom.group_members = [] }
+
+    it 'takes a creature a hunting buddy is fighting' do
+      CTTargets.watch_other_engagement(%w[Mahe Tenuk])
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true)])
+      deliver(closes_on_player(901, 'Tenuk'))
+
+      expect(CTTargets.pickable([]).id).to eq(901)
+    end
+
+    it 'reads the hunting_buddies names in any case and ignores blank entries' do
+      CTTargets.watch_other_engagement(['tenuk ', nil, '', 'MAHE'])
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true)])
+      deliver(closes_on_player(901, 'Tenuk'))
+      deliver(hits(901, 'Mahe'))
+
+      expect(CTTargets.pickable([]).id).to eq(901)
+    end
+
+    it 'still passes over a creature another player is fighting' do
+      CTTargets.watch_other_engagement(%w[Mahe])
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true)])
+      deliver(closes_on_player(901, 'Corwin'))
+
+      expect(CTTargets.pickable([]).id).to eq(902)
+    end
+
+    it 'passes over a creature once a line names another player too' do
+      CTTargets.watch_other_engagement(%w[Mahe])
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true)])
+      deliver(hits(901, 'Mahe'))
+      deliver('<pushStream id="assess"/><d cmd=\'look #901\'><pushBold/>A <a exist="901" noun="moradu">jeol moradu</a><popBold/></d> (1: balanced) is facing ' \
+              '<d cmd=\'look #-10599999\'><a exist="-10599999" noun="Mahe">Mahe</a></d> next to <a exist="-10599990" noun="Corwin">Corwin</a> at melee range.' + "\n")
+
+      expect(CTTargets.pickable([]).id).to eq(902)
+    end
+
+    it 'takes a creature someone in the group is fighting' do
+      CTTargets.watch_other_engagement
+      DRRoom.group_members = ['Tenuk']
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true)])
+      deliver(closes_on_player(901, 'Tenuk'))
+
+      expect(CTTargets.pickable([]).id).to eq(901)
+    end
+
+    it 'counts a player link without a name as another player' do
+      CTTargets.watch_other_engagement(%w[Tenuk])
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true)])
+      deliver('<pushBold/>The <a exist="901" noun="moradu">jeol moradu</a><popBold/> closes to melee range on <a exist="-10592168">someone</a>.' + "\n")
+
+      expect(CTTargets.pickable([]).id).to eq(902)
+    end
+
+    it 'forgets the allies once the watch is stopped' do
+      CTTargets.watch_other_engagement(%w[Tenuk])
+      CTTargets.stop_watching_other_engagement
+      expect(CTTargets.instance_variable_get(:@allies)).to be_nil
+      CTTargets.watch_other_engagement
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true)])
+      deliver(closes_on_player(901, 'Tenuk'))
+
+      expect(CTTargets.pickable([])).to be_nil
+    end
+  end
+
   it 'reads nothing once the watch is stopped, and keeps no marks' do
     Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true)])
     deliver(closes_on_player(901))
@@ -37228,6 +37303,19 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
 
       expect(DownstreamHook.list).to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK, CTTargets::RANGE_HOOK)
       expect(CTTargets.room_roster_ready?).to be(false)
+    end
+
+    it 'starts the watch for creatures fighting another player with the hunting_buddies setting as allies' do
+      trainer = CombatTrainer.allocate
+      allow(DRC).to receive(:bput)
+      allow(GameState).to receive(:new)
+      allow(SafetyProcess).to receive(:new)
+      allow(trainer).to receive(:make_processes)
+      allow(CTTargets).to receive(:watch_other_engagement).and_call_original
+
+      trainer.setup(OpenStruct.new(default_stance: 'custom', hunting_buddies: %w[Mahe Kythkani]))
+
+      expect(CTTargets).to have_received(:watch_other_engagement).with(%w[Mahe Kythkani])
     end
   end
 
