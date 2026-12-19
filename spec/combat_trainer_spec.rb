@@ -7852,6 +7852,38 @@ RSpec.describe AttackProcess do
         expect(attack.send(:melee_locked_ids)).to eq([])
       end
 
+      # mrhoribu on #8513: no example sent more than one ENGAGE, so nothing showed that the
+      # creature held is the one that drew the lock line, not one passed over before it.
+      it 'holds the creature the engage went to after passing over a gone one' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513990), moradu(46513995)])
+        attack = build_attack
+        sent = bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [no_turn],
+                            'engage #46513978' => [['I could not find what you were referring to.']],
+                            'engage #46513990' => [melee_lock])
+
+        attack.send(:dance, engaging_state('bob'))
+
+        expect(sent).to eq(['bob #46513978', 'face #46513978', 'engage #46513978', 'engage #46513990'])
+        expect(attack.send(:melee_locked_ids)).to eq([46513990])
+      end
+
+      # OSXLich-Doug on #8513: a sample profile ends its dance with 'eng'. Its lock answer
+      # matched none of the dance's replies, so the dance waited out its timeout and went
+      # back to the same creature.
+      it "holds the creature an 'eng' dance action finds out of reach, and ends the wait on that answer" do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        attack = build_attack
+        answers = []
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          (answers << [command, game_reply(melee_lock, patterns)]).last.last
+        end
+
+        2.times { attack.send(:dance, engaging_state('eng')) }
+
+        expect(answers).to eq([['eng #46513978', 'You will have to retreat from your current melee first']])
+        expect(attack.send(:melee_locked_ids)).to eq([46513978])
+      end
+
       it 'passes a held creature over for the engage too' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978, disengaged: true), moradu(46513990, disengaged: true)])
         attack = build_attack
