@@ -421,12 +421,46 @@ module CTTargets
     return sent unless target && reply.to_s.include?('You must be closer') && engaged?(target)
 
     face_reply = DRC.bput(command_at('face', target.id), { 'timeout' => FACE_REPLY_TIMEOUT }, FACE_TURNED_REPLY, FACE_ALREADY_REPLY, FACE_TOO_CLOSE_REPLY, FACE_GONE_REPLY, FACE_DEAD_REPLY, NOT_FOUND_REPLY)
+    note_face_reply(target.id, face_reply)
     Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(face_reply.to_s)
     return sent unless FACE_TURNED_REPLY.match?(face_reply.to_s)
 
     reply = yield(command_at(action, target.id), action_verb(action))
     Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(reply.to_s)
     [target, reply]
+  end
+
+  # The id of the creature this character last turned to by id: the last
+  # FACE #<id> whose reply said it turned or already faces it (the Tactics
+  # retry, {.face_live}, a target_enemy spell, the turn before a bare
+  # brawling ATTACK), or an ENGAGE #<id> that spun it around to face the
+  # creature. Kept in one place so every caller sees a turn any of them made
+  # (AttackProcess#face_for_bare_attack compares against it). Turns the game
+  # makes on its own (a creature closing to melee while nothing is faced, the
+  # auto-turn of a bare command) are not seen. Forgotten when the room watch
+  # starts or stops.
+  #
+  # @return [Integer, nil]
+  def self.faced_id
+    @faced_id
+  end
+
+  # Notes a turn to +id+ when +reply+ (to FACE #<id>, or to ENGAGE #<id>)
+  # says the character turned to it or already faces it ({.faced_id}).
+  #
+  # @param id [Integer] the creature the command named
+  # @param reply [String, nil] what DRC.bput matched
+  # @return [void]
+  def self.note_face_reply(id, reply)
+    text = reply.to_s
+    @faced_id = id if FACE_TURNED_REPLY.match?(text) || FACE_ALREADY_REPLY.match?(text) || ENGAGE_FACED_REPLY.match?(text)
+  end
+
+  # Forgets {.faced_id}.
+  #
+  # @return [void]
+  def self.forget_faced
+    @faced_id = nil
   end
 
   # Whether the creature's <crtrStatus> says it is hidden. The game will not
@@ -558,6 +592,7 @@ module CTTargets
   def self.face_live(ignored_npcs, skip_ids = [], prefer: nil, noun: nil)
     target, reply = at_live(ignored_npcs, 'face', skip_ids, prefer: prefer, noun: noun) do |creature|
       face_reply = DRC.bput(command_at('face', creature.id), { 'timeout' => FACE_REPLY_TIMEOUT }, FACE_TURNED_REPLY, FACE_ALREADY_REPLY, FACE_TOO_CLOSE_REPLY, FACE_GONE_REPLY, FACE_DEAD_REPLY, NOT_FOUND_REPLY)
+      note_face_reply(creature.id, face_reply)
       Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(face_reply)
       face_reply
     end
@@ -588,7 +623,9 @@ module CTTargets
   #   CTTargets.engage(@ignored_npcs, prefer: @aim_target_id) # that creature first
   def self.engage(ignored_npcs, prefer: nil, skip_ids: [])
     _target, reply = at_live(ignored_npcs, 'engage', skip_ids, prefer: prefer) do |creature|
-      DRC.bput(command_at('engage', creature.id), id_reply_options, *ENGAGE_REPLIES)
+      engage_reply = DRC.bput(command_at('engage', creature.id), id_reply_options, *ENGAGE_REPLIES)
+      note_face_reply(creature.id, engage_reply)
+      engage_reply
     end
     reply
   end
@@ -626,6 +663,7 @@ module CTTargets
   # @return [void]
   def self.watch_room_refresh
     @room_roster_ready = true
+    forget_faced
     DownstreamHook.add(ROOM_REFRESH_HOOK, proc { |server_string|
       note_room_refresh(server_string)
       server_string
@@ -640,6 +678,7 @@ module CTTargets
   def self.stop_watching_room_refresh
     DownstreamHook.remove(ROOM_REFRESH_HOOK)
     @room_roster_ready = nil
+    forget_faced
   end
 
   # Reads a server string for a room arrival (`<nav`) and a prompt. A new
@@ -5517,6 +5556,7 @@ class SpellProcess
     target, reply = CTTargets.at_live(@ignored_npcs, 'face', noun: noun) do |creature|
       face_reply = DRC.bput(CTTargets.command_at('face', creature.id), { 'timeout' => CTTargets::FACE_REPLY_TIMEOUT },
                             *TARGET_ENEMY_FACED_REPLIES, CTTargets::FACE_GONE_REPLY, CTTargets::FACE_DEAD_REPLY)
+      CTTargets.note_face_reply(creature.id, face_reply)
       Flags.reset('ct-face-what') if CTTargets::FACE_GONE_REPLY.match?(face_reply)
       face_reply
     end
@@ -7603,9 +7643,6 @@ class AttackProcess
     @stow_blades_given_up = false
     # The id of the creature the last aim the game took named (see #aim); nil before one.
     @aim_target_id = nil
-    # The id of the creature this process last turned to by id before a bare brawling
-    # ATTACK (see #face_for_bare_attack); nil before one.
-    @bare_attack_faced_id = nil
 
     @fatigue_regen_action = settings.fatigue_regen_action
     echo("  @fatigue_regen_action: #{@fatigue_regen_action}") if $debug_mode_ct
@@ -7904,9 +7941,7 @@ class AttackProcess
     # seconds when there is none to turn to.
     if reget(5, "^[^\"]*?#{MELEE_FLYING_TOO_HIGH}")
       @too_high_ids = too_high_ids | [target.id] if target && MELEE_FLYING_TOO_HIGH.casecmp?(reply.to_s)
-      outcome, faced_id = CTTargets.face_live(game_state.ignored_npcs, too_high_ids)
-      # The next bare brawling ATTACK goes to the creature just turned to.
-      @bare_attack_faced_id = faced_id if outcome == :faced
+      outcome, = CTTargets.face_live(game_state.ignored_npcs, too_high_ids)
       pause 5 unless outcome == :faced
     end
 
@@ -7960,30 +7995,28 @@ class AttackProcess
   end
 
   # Turns to a creature by id (FACE #<id>) before a bare brawling ATTACK, unless it is
-  # the creature this process last turned to: one FACE per new creature, not one per
-  # attack. The turn is remembered when the game says it turned or already faces it.
-  # Refused while at melee with another creature ('You are too closely engaged'), or
-  # with no reply in time, nothing is remembered and the ATTACK goes to the creature
-  # faced, which is then the one at melee.
-  #
-  # Another process can turn the character in between (a Tactics retry, a battle cry,
-  # a target_enemy spell); the bare ATTACK then goes to that creature, which those
-  # also pick with CTTargets.pickable, until the pick here changes.
+  # the creature this character last turned to by id (CTTargets.faced_id): one FACE per
+  # new creature, not one per attack. Every turn by id is noted there, whoever made it
+  # (a Tactics retry, Heitak's second stomp or a battle cry through CTTargets.face_live,
+  # a target_enemy spell, an ENGAGE that spun the character around), so after another
+  # creature was faced this turns back to the creature picked here. Refused while at
+  # melee with another creature ('You are too closely engaged'), or with no reply in
+  # time, nothing is noted and the ATTACK goes to the creature faced, which is then the
+  # one at melee.
   #
   # @param creature [Lich::DragonRealms::CreatureInstance] the creature
   #   CTTargets.at_live picked
   # @return [String, nil] the FACE reply when the creature is gone or dead (or the id
   #   unknown), for CTTargets.at_live to pass it over with the 'face' replies; nil when
   #   the ATTACK should go out
-  # @note Sends a game command (FACE #<id>) when the creature is a new one.
+  # @note Sends a game command (FACE #<id>) when the creature is not the one faced.
   def face_for_bare_attack(creature)
-    return nil if @bare_attack_faced_id == creature.id
+    return nil if CTTargets.faced_id == creature.id
 
     reply = DRC.bput(CTTargets.command_at('face', creature.id), { 'timeout' => CTTargets::FACE_REPLY_TIMEOUT }, *BARE_ATTACK_FACE_REPLIES)
-    if CTTargets::FACE_TURNED_REPLY.match?(reply) || CTTargets::FACE_ALREADY_REPLY.match?(reply)
-      @bare_attack_faced_id = creature.id
-      return nil
-    end
+    CTTargets.note_face_reply(creature.id, reply)
+    return nil if CTTargets::FACE_TURNED_REPLY.match?(reply) || CTTargets::FACE_ALREADY_REPLY.match?(reply)
+
     # 'Face what?' here only means the id was gone: no engage on that flag.
     Flags.reset('ct-face-what') if CTTargets::FACE_GONE_REPLY.match?(reply)
     CTTargets::DROP_TARGET.include?(CTTargets.target_reply('face', reply)) ? reply : nil
