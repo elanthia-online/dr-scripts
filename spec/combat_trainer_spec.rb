@@ -4412,6 +4412,22 @@ RSpec.describe GameState do
     let(:rush_lands) { 'You lower your shoulders and rush at the goblin.' }
     let(:cleave_lands) { 'You step to the side and cleave at the goblin.' }
 
+    # mrhoribu on #8507: the maneuver's out-of-reach line also sets AttackProcess's
+    # out-of-reach Flag. The maneuver engages on it itself, so it clears that Flag, and
+    # #attack_melee does not engage a second time after the resend lands.
+    it 'clears the out-of-reach Flag the attack reads once it has engaged on the line itself' do
+      gs = maneuver_state
+      gs.instance_variable_set(:@rush_to_engage, false)
+      sent = game_replies('maneuver cleave #901' => [out_of_range, cleave_lands], 'engage #901' => advancing)
+      allow(gs).to receive(:pause)
+
+      result = gs.use_charged_maneuver('cleave')
+
+      expect(result).to be true
+      expect(sent).to eq(['maneuver cleave #901', 'engage #901', 'maneuver cleave #901'])
+      expect(Flags[AttackProcess::OUT_OF_REACH_FLAG]).to be_falsey
+    end
+
     it 'sends at most 3 rushes when every rush is out of range' do
       gs = maneuver_state
       sent = game_replies('maneuver rush #901' => out_of_range, 'engage #901' => advancing)
@@ -7409,8 +7425,8 @@ RSpec.describe AttackProcess do
 
   before(:each) do
     Flags.add('ct-face-what', 'Face what')
-    Flags.add(AttackProcess::OUT_OF_REACH_FLAG, "^You aren't close enough to attack", '^It would help if you were closer')
-    Flags.add(AttackProcess::MELEE_LOCK_FLAG, AttackProcess::MELEE_LOCK_LINE)
+    Flags.add(AttackProcess::OUT_OF_REACH_FLAG, *AttackProcess::OUT_OF_REACH_PATTERNS)
+    Flags.add(AttackProcess::MELEE_LOCK_FLAG, AttackProcess::MELEE_LOCK_PATTERN)
     Flags.add('ct-ranged-ammo', 'ammo')
     Flags.add('ct-powershot-ammo', 'powershot')
     Flags.add('ct-ranged-loaded', 'loaded')
@@ -8676,6 +8692,15 @@ RSpec.describe AttackProcess do
             expect(gs).not_to have_received(:engage), game_line
             expect(gs).to have_received(:action_taken), game_line
           end
+        end
+
+        # mrhoribu on #8507: Flags see the raw line. An attack from hiding answers with the
+        # hidden indicator in front (Emeshest and Mithandres, 2026-12-19).
+        it 'engages on an out-of-reach answer that starts with a tag' do
+          gs, _ap, sent = attack_after("<indicator id='IconHIDDEN' visible='n'/>You aren't close enough to attack.")
+
+          expect(sent).to eq(['attack #901'])
+          expect(gs).to have_received(:engage).with(prefer: 901)
         end
 
         it 'advances on the creature the attack named' do
