@@ -451,9 +451,15 @@ module CTTargets
   # @param id [Integer] the creature the command named
   # @param reply [String, nil] what DRC.bput matched
   # @return [void]
+  # With no reply in time ('') the command may still have turned the character,
+  # so which creature is faced is no longer known and is forgotten.
   def self.note_face_reply(id, reply)
     text = reply.to_s
-    @faced_id = id if FACE_TURNED_REPLY.match?(text) || FACE_ALREADY_REPLY.match?(text) || ENGAGE_FACED_REPLY.match?(text)
+    if text.empty?
+      @faced_id = nil
+    elsif FACE_TURNED_REPLY.match?(text) || FACE_ALREADY_REPLY.match?(text) || ENGAGE_FACED_REPLY.match?(text)
+      @faced_id = id
+    end
   end
 
   # Forgets {.faced_id}.
@@ -7989,9 +7995,10 @@ class AttackProcess
   # @param game_state [GameState] the shared combat state
   # @param command [String] the melee command #attack_melee built, e.g. 'attack',
   #   'jab left', 'backstab'
-  # @return [Boolean] true for 'attack' while brawling
+  # @return [Boolean] true for 'attack', in any case (an attack_override can be written
+  #   'Attack'), while brawling
   def bare_brawling_attack?(game_state, command)
-    command == 'attack' && game_state.brawling?
+    command.casecmp?('attack') && game_state.brawling?
   end
 
   # Turns to a creature by id (FACE #<id>) before a bare brawling ATTACK, unless it is

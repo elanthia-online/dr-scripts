@@ -9025,6 +9025,15 @@ RSpec.describe AttackProcess do
           expect(sent).to eq(['engage #46502818', 'attack'])
         end
 
+        # OSXLich-Doug's F14 on #8506: an attack_override written 'Attack' kept the id.
+        it 'sends an ATTACK written in another case bare too' do
+          sent = game_answers('face #46502818' => turned)
+
+          build_attack.send(:attack_melee, nil, gs_double(brawling?: true, weapon_skill: 'Brawling', melee_attack_verb: 'Attack'))
+
+          expect(sent).to eq(['face #46502818', 'Attack'])
+        end
+
         it 'keeps the id on a named brawling verb' do
           sent = game_answers
 
@@ -28776,12 +28785,6 @@ RSpec.describe 'CTTargets picking a creature engaged with this character first' 
   end
 end
 
-# With nothing engaged with this character, the game's own fallback (the
-# first creature there) took a creature fighting another fleet character 78%
-# of the time (2026-12-19 logs). combat-trainer instead takes a creature that
-# nothing ties to another player, or none and waits for one to engage it.
-# The lines are the game's shapes (fleet logs, 12-17/18): a creature closing
-# on a player, a player's hit, an assess line, and the room components.
 # Which creature this character last turned to by id (CTTargets.faced_id), noted by
 # every FACE #<id> whose reply says it turned or already faces it, and by an ENGAGE #<id>
 # that spun it around. The bare brawling ATTACK (#8506) relies on it.
@@ -28816,6 +28819,17 @@ RSpec.describe 'CTTargets.faced_id' do
     CTTargets.face_live(nil)
 
     expect(CTTargets.faced_id).to eq(901)
+  end
+
+  # mrhoribu's open question on #8506: a FACE that gets no reply in time may still have
+  # turned the character, so the remembered creature is no longer known.
+  it 'forgets the faced creature when a FACE gets no reply in time' do
+    answers('face #901' => 'You turn to face a jeol moradu.', 'face #902' => 'A jeol moradu gestures.')
+    CTTargets.face_live(nil)
+
+    CTTargets.face_live(nil, [901])
+
+    expect(CTTargets.faced_id).to be_nil
   end
 
   it 'notes nothing when the turn is refused or the creature is gone' do
@@ -28867,6 +28881,12 @@ RSpec.describe 'CTTargets.faced_id' do
   end
 end
 
+# With nothing engaged with this character, the game's own fallback (the
+# first creature there) took a creature fighting another fleet character 78%
+# of the time (2026-12-19 logs). combat-trainer instead takes a creature that
+# nothing ties to another player, or none and waits for one to engage it.
+# The lines are the game's shapes (fleet logs, 12-17/18): a creature closing
+# on a player, a player's hit, an assess line, and the room components.
 RSpec.describe 'CTTargets fallback when nothing is engaged with this character' do
   include GameLineFeed
 
