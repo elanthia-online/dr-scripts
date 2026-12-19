@@ -11617,7 +11617,8 @@ RSpec.describe SpellProcess do
         training_spell_mana_threshold: 0,
         magic_exp_training_max_threshold: 100,
         training_spells_wait: 45,
-        training_cyclic_timer: Time.now,
+        training_cast_timer: Time.now - 1,
+        training_cyclic_timer: Time.now - 1,
         disabled_spells: Set.new(['ward'])
       )
       gs = instance_double(GameState, casting: false, is_offense_allowed?: false)
@@ -11745,6 +11746,816 @@ RSpec.describe SpellProcess do
 
       expect(cast).to be_empty
       expect(caster.instance_variable_get(:@offensive_spell_cycle)).to eq(['Fire Shards', 'Fire Ball'])
+    end
+  end
+
+  # ===========================================================================
+  # Choosing the spell to prepare. check_offensive, check_training and
+  # check_buffs each run a list of filters over the configured spells, then
+  # hand at most one spell per tick to prepare_spell. Each example below
+  # pins one filter at its edge, so a filter that is dropped, inverted or
+  # moved by one point turns an example red. prepare_spell is the hand-off:
+  # it is recorded here, never run (the cast pipeline has its own examples).
+  # ===========================================================================
+  describe 'choosing the spell to prepare' do
+    # A hunt for these examples: one goblin in the room unless given, offense
+    # allowed, not dancing, nothing being cast, no ranged or brawling weapon.
+    # Skills are ranked by GameState's own sort_by_rate_then_rank.
+    def selection_state(npcs: ['goblin'], offense_allowed: true, dancing: false, **extra)
+      state = instance_double(GameState, casting: false, npcs: npcs, is_offense_allowed?: offense_allowed,
+                                         dancing?: dancing, aimed_skill?: false, brawling?: false, **extra)
+      allow(state).to receive(:sort_by_rate_then_rank) { |skills| GameState.allocate.sort_by_rate_then_rank(skills) }
+      allow(state).to receive(:hide_on_cast=)
+      allow(state).to receive(:casting_sorcery=)
+      allow(state).to receive(:casting_weapon_buff=)
+      state
+    end
+
+    # Records the name of every spell handed to prepare_spell, in order.
+    def record_preparations(process)
+      prepared = []
+      allow(process).to receive(:prepare_spell) { |data, *_rest| prepared << data['name'] }
+      prepared
+    end
+
+    # The script's top-level ct_safe_eval, which evaluates must_be_true; the
+    # class loader does not load top-level defs, so this gives one process
+    # the script's own copy.
+    def with_script_conditionals(process)
+      process.extend(load_lic_methods('combat-trainer.lic', 'ct_safe_eval'))
+    end
+
+    before(:each) do
+      DRStats.mana = 100
+      DRSpells._set_active_spells({})
+      allow(DRC).to receive(:message)
+    end
+
+    describe '#check_offensive filters' do
+      def offensive_caster(*spells, mana_threshold: 0, **ivars)
+        build_spell_process(offensive_spells: spells, offensive_spell_cycle: [],
+                            offensive_spell_mana_threshold: mana_threshold, ignored_npcs: [], **ivars)
+      end
+
+      def fire_shards(**extra)
+        { 'name' => 'Fire Shards', 'abbrev' => 'FS', 'skill' => 'Targeted Magic', 'mana' => 5 }.merge(extra.transform_keys(&:to_s))
+      end
+
+      it 'prepares at exactly offensive_spell_mana_threshold mana, and nothing one point below it' do
+        caster = offensive_caster(fire_shards, mana_threshold: 40)
+        prepared = record_preparations(caster)
+
+        DRStats.mana = 39
+        caster.send(:check_offensive, selection_state)
+        DRStats.mana = 40
+        caster.send(:check_offensive, selection_state)
+
+        expect(prepared).to eq(['Fire Shards'])
+      end
+
+      it 'prepares a min_threshold spell once that many creatures are in the room, not before' do
+        caster = offensive_caster(fire_shards(min_threshold: 2))
+        prepared = record_preparations(caster)
+
+        caster.send(:check_offensive, selection_state(npcs: ['goblin']))
+        caster.send(:check_offensive, selection_state(npcs: ['goblin', 'goblin']))
+
+        expect(prepared).to eq(['Fire Shards'])
+      end
+
+      it 'prepares a max_threshold spell with that many creatures in the room, and not with one more' do
+        caster = offensive_caster(fire_shards(max_threshold: 2))
+        prepared = record_preparations(caster)
+
+        caster.send(:check_offensive, selection_state(npcs: ['goblin', 'goblin', 'goblin']))
+        caster.send(:check_offensive, selection_state(npcs: ['goblin', 'goblin']))
+
+        expect(prepared).to eq(['Fire Shards'])
+      end
+
+      it 'prepares an expire spell only while its ct-<abbrev> flag is set' do
+        caster = offensive_caster(fire_shards(expire: 'The shards dissipate'))
+        prepared = record_preparations(caster)
+
+        Flags['ct-FS'] = false
+        caster.send(:check_offensive, selection_state)
+        Flags['ct-FS'] = true
+        caster.send(:check_offensive, selection_state)
+
+        expect(prepared).to eq(['Fire Shards'])
+      end
+
+      it 'prepares only a harmless spell while dancing' do
+        caster = offensive_caster(fire_shards, fire_shards(name: 'Soothing Sanctum', abbrev: 'SS', harmless: true))
+        prepared = record_preparations(caster)
+
+        caster.send(:check_offensive, selection_state(dancing: true))
+
+        expect(prepared).to eq(['Soothing Sanctum'])
+      end
+
+      it 'prepares a recast_every spell once exactly recast_every seconds have passed since its last prep' do
+        now = Time.at(1_800_000_000)
+        allow(Time).to receive(:now) { now }
+        caster = offensive_caster(fire_shards(recast_every: 60), spell_timers: { 'FS' => now })
+        prepared = record_preparations(caster)
+
+        now += 59
+        caster.send(:check_offensive, selection_state)
+        now += 1
+        caster.send(:check_offensive, selection_state)
+
+        expect(prepared).to eq(['Fire Shards'])
+      end
+
+      it 'stops a spell flagged cast_only_to_train once its skill is above magic_exp_training_max_threshold' do
+        caster = offensive_caster(fire_shards(cast_only_to_train: true), magic_exp_training_max_threshold: 32)
+        prepared = record_preparations(caster)
+
+        DRSkill._set_xp('Targeted Magic', 33)
+        caster.send(:check_offensive, selection_state)
+        DRSkill._set_xp('Targeted Magic', 32)
+        caster.send(:check_offensive, selection_state)
+
+        expect(prepared).to eq(['Fire Shards'])
+      end
+
+      it 'stops every offensive spell above magic_exp_training_max_threshold when the cast_only_to_train setting is on' do
+        caster = offensive_caster(fire_shards, cast_only_to_train: true, magic_exp_training_max_threshold: 32)
+        prepared = record_preparations(caster)
+
+        DRSkill._set_xp('Targeted Magic', 33)
+        caster.send(:check_offensive, selection_state)
+
+        expect(prepared).to eq([])
+      end
+
+      it 'keeps preparing a spell above the threshold when neither the spell nor the setting asks for cast_only_to_train' do
+        caster = offensive_caster(fire_shards, cast_only_to_train: nil, magic_exp_training_max_threshold: 32)
+        prepared = record_preparations(caster)
+
+        DRSkill._set_xp('Targeted Magic', 34)
+        caster.send(:check_offensive, selection_state)
+
+        expect(prepared).to eq(['Fire Shards'])
+      end
+
+      it 'does not prepare a cyclic spell that is already active' do
+        caster = offensive_caster(fire_shards(name: 'Rimefang', abbrev: 'RIM', cyclic: true))
+        prepared = record_preparations(caster)
+
+        DRSpells._set_active_spells({ 'Rimefang' => 5 })
+        caster.send(:check_offensive, selection_state)
+        DRSpells._set_active_spells({})
+        caster.send(:check_offensive, selection_state)
+
+        expect(prepared).to eq(['Rimefang'])
+      end
+
+      context 'with a slivers spell' do
+        def telekinetic_storm
+          { 'name' => 'Telekinetic Storm', 'abbrev' => 'TKS', 'skill' => 'Targeted Magic', 'mana' => 5, 'slivers' => true }
+        end
+
+        it 'does not prepare it without slivers and without tk_ammo' do
+          DRSpells._set_slivers(false)
+          caster = offensive_caster(telekinetic_storm, tk_ammo: nil)
+          prepared = record_preparations(caster)
+
+          caster.send(:check_offensive, selection_state)
+
+          expect(prepared).to eq([])
+        end
+
+        it 'prepares it without slivers when tk_ammo is set' do
+          DRSpells._set_slivers(false)
+          caster = offensive_caster(telekinetic_storm, tk_ammo: 'rock')
+          prepared = record_preparations(caster)
+
+          caster.send(:check_offensive, selection_state)
+
+          expect(prepared).to eq(['Telekinetic Storm'])
+        end
+
+        it 'prepares it while slivers are up' do
+          DRSpells._set_slivers(true)
+          caster = offensive_caster(telekinetic_storm, tk_ammo: nil)
+          prepared = record_preparations(caster)
+
+          caster.send(:check_offensive, selection_state)
+
+          expect(prepared).to eq(['Telekinetic Storm'])
+        end
+      end
+
+      it "prepares a Trader's starlight_threshold spell at exactly that starlight level, and not one below" do
+        DRStats.guild = 'Trader'
+        caster = offensive_caster(fire_shards(name: 'Starlight Sphere', abbrev: 'SLS', starlight_threshold: 5))
+        prepared = record_preparations(caster)
+
+        caster.send(:check_offensive, selection_state(starlight_values: { 'level' => 4 }))
+        caster.send(:check_offensive, selection_state(starlight_values: { 'level' => 5 }))
+
+        expect(prepared).to eq(['Starlight Sphere'])
+      end
+
+      # Dazzle and Burn (data/base-spells.yaml) need the sky; the no_ flags are
+      # the reverse. Each row: the spell's flag, what the sky shows, prepared?
+      [
+        ['bright_celestial_object', { bright: false, any: true }, false],
+        ['bright_celestial_object', { bright: true, any: true }, true],
+        ['any_celestial_object', { bright: false, any: false }, false],
+        ['any_celestial_object', { bright: false, any: true }, true],
+        ['no_bright_celestial_object', { bright: true, any: true }, false],
+        ['no_bright_celestial_object', { bright: false, any: true }, true],
+        ['no_celestial_object', { bright: false, any: true }, false],
+        ['no_celestial_object', { bright: false, any: false }, true]
+      ].each do |flag, sky, castable|
+        it "#{castable ? 'prepares' : 'does not prepare'} a spell with #{flag} when the sky has " \
+           "#{sky[:bright] ? 'a' : 'no'} bright object and #{sky[:any] ? 'an' : 'no'} object" do
+          allow(DRCMM).to receive(:bright_celestial_object?).and_return(sky[:bright])
+          allow(DRCMM).to receive(:any_celestial_object?).and_return(sky[:any])
+          caster = offensive_caster(fire_shards(name: 'Dazzle', abbrev: 'dazzle', flag => true))
+          prepared = record_preparations(caster)
+
+          caster.send(:check_offensive, selection_state)
+
+          expect(prepared).to eq(castable ? ['Dazzle'] : [])
+        end
+      end
+
+      context 'with a must_be_true condition' do
+        it 'prepares the spell when the condition, evaluated in the selection, is true' do
+          caster = with_script_conditionals(offensive_caster(fire_shards(must_be_true: 'game_state.npcs.length > 1')))
+          prepared = record_preparations(caster)
+
+          caster.send(:check_offensive, selection_state(npcs: ['goblin']))
+          caster.send(:check_offensive, selection_state(npcs: ['goblin', 'goblin']))
+
+          expect(prepared).to eq(['Fire Shards'])
+        end
+
+        it "reads the process's own settings, as the condition runs with the SpellProcess as self" do
+          caster = with_script_conditionals(offensive_caster(fire_shards(must_be_true: '@tk_ammo == "rock"'), tk_ammo: 'rock'))
+          prepared = record_preparations(caster)
+
+          caster.send(:check_offensive, selection_state)
+
+          expect(prepared).to eq(['Fire Shards'])
+        end
+
+        it 'skips the spell and says why when the condition raises' do
+          caster = with_script_conditionals(offensive_caster(fire_shards(must_be_true: 'no_such_setting.positive?')))
+          prepared = record_preparations(caster)
+
+          caster.send(:check_offensive, selection_state)
+
+          expect(prepared).to eq([])
+          expect(DRC).to have_received(:message).with(/combat-trainer: error evaluating conditional "no_such_setting.positive\?"/)
+        end
+      end
+
+      it 'asks the game state to hide on cast for a use_stealth spell, and not for one without it' do
+        stealthy = offensive_caster(fire_shards(use_stealth: true))
+        plain = offensive_caster(fire_shards)
+        record_preparations(stealthy)
+        record_preparations(plain)
+        stealthy_state = selection_state
+        plain_state = selection_state
+
+        stealthy.send(:check_offensive, stealthy_state)
+        plain.send(:check_offensive, plain_state)
+
+        expect(stealthy_state).to have_received(:hide_on_cast=).with(true)
+        expect(plain_state).not_to have_received(:hide_on_cast=)
+      end
+
+      context 'with a runestone spell' do
+        def runestone_spell
+          fire_shards(name: 'Ease Burden', abbrev: 'EASE', runestone_name: 'ease runestone')
+        end
+
+        it 'drops it from the list, prepares nothing and leaves the spell-loss flags when the runestone is not in storage' do
+          spell = runestone_spell
+          caster = offensive_caster(spell, runestone_storage: 'satchel')
+          prepared = record_preparations(caster)
+          allow(DRCI).to receive(:inside?).with('ease runestone', 'satchel').and_return(false)
+          Flags['ct-spelllost'] = true
+
+          caster.send(:check_offensive, selection_state)
+
+          expect(prepared).to eq([])
+          expect(caster.instance_variable_get(:@offensive_spells)).to eq([])
+          expect(Flags['ct-spelllost']).to be(true)
+        end
+
+        it 'marks it and starts the runestone cast when the runestone is in storage' do
+          spell = runestone_spell
+          caster = offensive_caster(spell, runestone_storage: 'satchel')
+          allow(DRCI).to receive(:inside?).with('ease runestone', 'satchel').and_return(true)
+          allow(DRCA).to receive(:prepare_to_cast_runestone?)
+          allow(DRCI).to receive(:in_hands?).with('ease runestone').and_return(false)
+
+          caster.send(:check_offensive, selection_state)
+
+          expect(DRCA).to have_received(:prepare_to_cast_runestone?).with(spell, anything)
+          expect(spell['runestone_for_combat_exists']).to be(true)
+          expect(caster.instance_variable_get(:@offensive_spells)).to eq([spell])
+        end
+      end
+    end
+
+    describe '#check_training gates' do
+      def training_caster(spells, **ivars)
+        defaults = { training_spells: spells, training_spells_max_threshold: nil, release_cyclic_on_low_mana: nil,
+                     release_cyclic_threshold: nil, training_spell_mana_threshold: 0, magic_exp_training_max_threshold: 32,
+                     training_spells_wait: 45, training_cast_timer: Time.now - 1, training_cyclic_timer: Time.now - 1,
+                     training_spells_combat_sorcery: nil }
+        build_spell_process(**defaults.merge(ivars))
+      end
+
+      def manifest_force(**extra)
+        { 'name' => 'Manifest Force', 'abbrev' => 'MAF', 'mana' => 5 }.merge(extra.transform_keys(&:to_s))
+      end
+
+      # A training cast starts the combat_spell_timer wait, so each side of an
+      # edge gets its own caster: a second tick on the same one would be held
+      # by the timer whatever the gate says.
+      it 'trains with combat_spell_training_max_threshold creatures in the room, and not with one more' do
+        crowded = training_caster({ 'Warding' => manifest_force }, training_spells_max_threshold: 2)
+        at_limit = training_caster({ 'Warding' => manifest_force }, training_spells_max_threshold: 2)
+        crowded_prepared = record_preparations(crowded)
+        at_limit_prepared = record_preparations(at_limit)
+
+        crowded.send(:check_training, selection_state(npcs: ['goblin', 'goblin', 'goblin']))
+        at_limit.send(:check_training, selection_state(npcs: ['goblin', 'goblin']))
+
+        expect(crowded_prepared).to eq([])
+        expect(at_limit_prepared).to eq(['Manifest Force'])
+      end
+
+      it 'releases cyclics below release_cyclic_threshold mana when release_cyclic_on_low_mana is set, and not at it' do
+        caster = training_caster({ 'Warding' => manifest_force }, release_cyclic_on_low_mana: true, release_cyclic_threshold: 20)
+        record_preparations(caster)
+        allow(DRCA).to receive(:release_cyclics)
+
+        DRStats.mana = 20
+        caster.send(:check_training, selection_state)
+        expect(DRCA).not_to have_received(:release_cyclics)
+
+        DRStats.mana = 19
+        caster.send(:check_training, selection_state)
+        expect(DRCA).to have_received(:release_cyclics).once
+      end
+
+      it 'trains at exactly training_spell_mana_threshold mana, and nothing one point below it' do
+        short = training_caster({ 'Warding' => manifest_force }, training_spell_mana_threshold: 30)
+        enough = training_caster({ 'Warding' => manifest_force }, training_spell_mana_threshold: 30)
+        short_prepared = record_preparations(short)
+        enough_prepared = record_preparations(enough)
+
+        DRStats.mana = 29
+        short.send(:check_training, selection_state)
+        DRStats.mana = 30
+        enough.send(:check_training, selection_state)
+
+        expect(short_prepared).to eq([])
+        expect(enough_prepared).to eq(['Manifest Force'])
+      end
+
+      # Each row: the magic skill, who is in the room, training_spells_combat_sorcery,
+      # whether that skill's training spell is prepared. Warding, Utility and
+      # Augmentation train anywhere; Debilitation and Targeted Magic need a
+      # creature; Sorcery trains anywhere unless training_spells_combat_sorcery.
+      [
+        ['Warding', [], nil, true],
+        ['Utility', [], nil, true],
+        ['Augmentation', [], nil, true],
+        ['Sorcery', [], nil, true],
+        ['Sorcery', [], true, false],
+        ['Sorcery', ['goblin'], true, true],
+        ['Debilitation', [], nil, false],
+        ['Debilitation', ['goblin'], nil, true],
+        ['Targeted Magic', [], nil, false],
+        ['Targeted Magic', ['goblin'], nil, true]
+      ].each do |skill, npcs, combat_sorcery, trains|
+        it "#{trains ? 'trains' : 'does not train'} #{skill} with #{npcs.empty? ? 'an empty room' : 'a goblin in the room'}" \
+           "#{combat_sorcery ? ' and training_spells_combat_sorcery set' : ''}" do
+          caster = training_caster({ skill => manifest_force(name: "#{skill} spell") },
+                                   training_spells_combat_sorcery: combat_sorcery)
+          prepared = record_preparations(caster)
+
+          caster.send(:check_training, selection_state(npcs: npcs))
+
+          expect(prepared).to eq(trains ? ["#{skill} spell"] : [])
+        end
+      end
+
+      it 'trains a skill below magic_exp_training_max_threshold, and not one at it' do
+        at_threshold = training_caster({ 'Warding' => manifest_force }, magic_exp_training_max_threshold: 32)
+        below = training_caster({ 'Warding' => manifest_force }, magic_exp_training_max_threshold: 32)
+        at_threshold_prepared = record_preparations(at_threshold)
+        below_prepared = record_preparations(below)
+
+        DRSkill._set_xp('Warding', 32)
+        at_threshold.send(:check_training, selection_state)
+        DRSkill._set_xp('Warding', 31)
+        below.send(:check_training, selection_state)
+
+        expect(at_threshold_prepared).to eq([])
+        expect(below_prepared).to eq(['Manifest Force'])
+      end
+
+      it 'trains only the harmless spell while offense is not allowed' do
+        caster = training_caster({ 'Debilitation' => manifest_force(name: 'Calm', abbrev: 'calm'),
+                                   'Warding'      => manifest_force(harmless: true) })
+        prepared = record_preparations(caster)
+        DRSkill._set_xp('Warding', 10) # Debilitation, at 0, would be picked first
+
+        caster.send(:check_training, selection_state(offense_allowed: false))
+
+        expect(prepared).to eq(['Manifest Force'])
+      end
+
+      context 'with the training timers' do
+        it 'waits combat_spell_timer seconds after a training cast before the next one' do
+          now = Time.at(1_800_000_000)
+          allow(Time).to receive(:now) { now }
+          caster = training_caster({ 'Warding' => manifest_force }, training_spells_wait: 45,
+                                   training_cast_timer: now - 1, training_cyclic_timer: now - 1)
+          prepared = record_preparations(caster)
+
+          caster.send(:check_training, selection_state)
+          now += 45
+          caster.send(:check_training, selection_state)
+          expect(prepared).to eq(['Manifest Force'])
+          now += 1
+          caster.send(:check_training, selection_state)
+
+          expect(prepared).to eq(['Manifest Force', 'Manifest Force'])
+        end
+
+        it 'holds a cyclic training spell for 325 seconds after it is cast' do
+          now = Time.at(1_800_000_000)
+          allow(Time).to receive(:now) { now }
+          caster = training_caster({ 'Warding' => manifest_force(name: 'Ghost Shroud', abbrev: 'GHS', cyclic: true) },
+                                   training_spells_wait: 45, training_cast_timer: now - 1, training_cyclic_timer: now - 1)
+          prepared = record_preparations(caster)
+
+          caster.send(:check_training, selection_state)
+          now += 325
+          caster.send(:check_training, selection_state)
+          expect(prepared).to eq(['Ghost Shroud'])
+          now += 1
+          caster.send(:check_training, selection_state)
+
+          expect(prepared).to eq(['Ghost Shroud', 'Ghost Shroud'])
+        end
+
+        it 'holds a cyclic spell as long as a plain one after a plain training cast' do
+          now = Time.at(1_800_000_000)
+          allow(Time).to receive(:now) { now }
+          caster = training_caster({ 'Warding' => manifest_force,
+                                     'Utility' => manifest_force(name: 'Ghost Shroud', abbrev: 'GHS', cyclic: true) },
+                                   training_spells_wait: 45, training_cast_timer: now - 1, training_cyclic_timer: now - 1)
+          prepared = record_preparations(caster)
+          DRSkill._set_xp('Utility', 10) # Warding, at 0, is cast first
+
+          caster.send(:check_training, selection_state)
+          now += 10
+          caster.send(:check_training, selection_state)
+
+          expect(prepared).to eq(['Manifest Force'])
+        end
+
+        it 'gates a cyclic spell on its own timer and a plain one on the cast timer' do
+          now = Time.at(1_800_000_000)
+          allow(Time).to receive(:now) { now }
+          plain = training_caster({ 'Warding' => manifest_force },
+                                  training_cast_timer: now + 30, training_cyclic_timer: now - 1)
+          cyclic = training_caster({ 'Warding' => manifest_force(name: 'Ghost Shroud', abbrev: 'GHS', cyclic: true) },
+                                   training_cast_timer: now + 30, training_cyclic_timer: now - 1)
+          plain_prepared = record_preparations(plain)
+          cyclic_prepared = record_preparations(cyclic)
+
+          plain.send(:check_training, selection_state)
+          cyclic.send(:check_training, selection_state)
+
+          expect(plain_prepared).to eq([])
+          expect(cyclic_prepared).to eq(['Ghost Shroud'])
+        end
+      end
+
+      it 'asks the game state to hide on cast for a use_stealth training spell' do
+        caster = training_caster({ 'Warding' => manifest_force(use_stealth: true) })
+        record_preparations(caster)
+        state = selection_state
+
+        caster.send(:check_training, state)
+
+        expect(state).to have_received(:hide_on_cast=).with(true)
+      end
+
+      # Each row: the spell's sorcery/mana_type settings, the caster's guild,
+      # and whether the game state is told a sorcery spell is coming (so held
+      # items are stowed). Warrior Mages' native mana is elemental.
+      [
+        ['flagged sorcery, even in its own mana', { 'sorcery' => true, 'mana_type' => 'elemental' }, true],
+        ['with no mana_type', {}, false],
+        ['in the native mana', { 'mana_type' => 'elemental' }, false],
+        ['in the native mana, written in capitals', { 'mana_type' => 'Elemental' }, false],
+        ['in AP mana', { 'mana_type' => 'ap' }, false],
+        ['in AP mana, written in capitals', { 'mana_type' => 'AP' }, false],
+        ['in another realm of mana', { 'mana_type' => 'lunar' }, true]
+      ].each do |label, settings, sorcery|
+        it "#{sorcery ? 'marks' : 'does not mark'} a Warrior Mage's training spell #{label} as sorcery" do
+          DRStats.guild = 'Warrior Mage'
+          caster = training_caster({ 'Warding' => manifest_force.merge(settings) })
+          prepared = record_preparations(caster)
+          state = selection_state
+
+          caster.send(:check_training, state)
+
+          expect(prepared).to eq(['Manifest Force'])
+          if sorcery
+            expect(state).to have_received(:casting_sorcery=).with(true)
+          else
+            expect(state).not_to have_received(:casting_sorcery=)
+          end
+        end
+      end
+
+      it 'trains a spell only when its must_be_true condition holds' do
+        in_combat = with_script_conditionals(training_caster({ 'Warding' => manifest_force(must_be_true: 'game_state.npcs.empty?') }))
+        alone = with_script_conditionals(training_caster({ 'Warding' => manifest_force(must_be_true: 'game_state.npcs.empty?') }))
+        in_combat_prepared = record_preparations(in_combat)
+        alone_prepared = record_preparations(alone)
+
+        in_combat.send(:check_training, selection_state(npcs: ['goblin']))
+        alone.send(:check_training, selection_state(npcs: []))
+
+        expect(in_combat_prepared).to eq([])
+        expect(alone_prepared).to eq(['Manifest Force'])
+      end
+
+      [
+        ['bright_celestial_object', { bright: false, any: true }, false],
+        ['bright_celestial_object', { bright: true, any: true }, true],
+        ['any_celestial_object', { bright: false, any: false }, false],
+        ['any_celestial_object', { bright: false, any: true }, true],
+        ['no_bright_celestial_object', { bright: true, any: true }, false],
+        ['no_bright_celestial_object', { bright: false, any: true }, true],
+        ['no_celestial_object', { bright: false, any: true }, false],
+        ['no_celestial_object', { bright: false, any: false }, true]
+      ].each do |flag, sky, castable|
+        it "#{castable ? 'trains' : 'does not train'} a spell with #{flag} when the sky has " \
+           "#{sky[:bright] ? 'a' : 'no'} bright object and #{sky[:any] ? 'an' : 'no'} object" do
+          allow(DRCMM).to receive(:bright_celestial_object?).and_return(sky[:bright])
+          allow(DRCMM).to receive(:any_celestial_object?).and_return(sky[:any])
+          caster = training_caster({ 'Debilitation' => manifest_force(name: 'Dazzle', abbrev: 'dazzle', flag => true) })
+          prepared = record_preparations(caster)
+
+          caster.send(:check_training, selection_state)
+
+          expect(prepared).to eq(castable ? ['Dazzle'] : [])
+        end
+      end
+    end
+
+    describe '#check_buffs filters' do
+      def buff_caster(buffs, **ivars)
+        defaults = { buff_spells: buffs, buff_spell_mana_threshold: 0, buff_force_cambrinth: nil, spell_timers: {} }
+        build_spell_process(**defaults.merge(ivars))
+      end
+
+      def ease_burden(**extra)
+        { 'name' => 'Ease Burden', 'abbrev' => 'EASE', 'mana' => 5, 'recast' => 2 }.merge(extra.transform_keys(&:to_s))
+      end
+
+      it 'recasts at exactly buff_spell_mana_threshold mana, and nothing one point below it' do
+        caster = buff_caster({ 'Ease Burden' => ease_burden }, buff_spell_mana_threshold: 40)
+        prepared = record_preparations(caster)
+
+        DRStats.mana = 39
+        caster.send(:check_buffs, selection_state)
+        DRStats.mana = 40
+        caster.send(:check_buffs, selection_state)
+
+        expect(prepared).to eq(['Ease Burden'])
+      end
+
+      it 'never casts a buff that has none of recast, recast_every or expire' do
+        caster = buff_caster({ 'Ease Burden' => ease_burden(recast: nil) })
+        prepared = record_preparations(caster)
+
+        caster.send(:check_buffs, selection_state)
+
+        expect(prepared).to eq([])
+      end
+
+      it 'recasts an expire buff only once its ct-<abbrev> flag is set' do
+        caster = buff_caster({ 'Ease Burden' => ease_burden(recast: nil, expire: 'You feel heavier') })
+        prepared = record_preparations(caster)
+        DRSpells._set_active_spells({ 'Ease Burden' => 30 })
+
+        Flags['ct-EASE'] = false
+        caster.send(:check_buffs, selection_state)
+        Flags['ct-EASE'] = true
+        caster.send(:check_buffs, selection_state)
+
+        expect(prepared).to eq(['Ease Burden'])
+      end
+
+      it 'recasts a buff with recast minutes left, and not with one more' do
+        caster = buff_caster({ 'Ease Burden' => ease_burden(recast: 2) })
+        prepared = record_preparations(caster)
+
+        DRSpells._set_active_spells({ 'Ease Burden' => 3 })
+        caster.send(:check_buffs, selection_state)
+        DRSpells._set_active_spells({ 'Ease Burden' => 2 })
+        caster.send(:check_buffs, selection_state)
+
+        expect(prepared).to eq(['Ease Burden'])
+      end
+
+      # recast -1 (data/base-spells.yaml, e.g. Arbiter's Stylus) means: only
+      # when the spell is not active at all.
+      it 'casts a recast -1 buff when it is not active, and never while it is' do
+        caster = buff_caster({ 'Ease Burden' => ease_burden(recast: -1) })
+        prepared = record_preparations(caster)
+
+        DRSpells._set_active_spells({ 'Ease Burden' => 0 })
+        caster.send(:check_buffs, selection_state)
+        DRSpells._set_active_spells({})
+        caster.send(:check_buffs, selection_state)
+
+        expect(prepared).to eq(['Ease Burden'])
+      end
+
+      context 'with a cyclic buff' do
+        it 'does not recast it while it is active' do
+          caster = buff_caster({ 'Ghost Shroud' => ease_burden(name: 'Ghost Shroud', abbrev: 'GHS', cyclic: true, recast: 15) })
+          prepared = record_preparations(caster)
+          DRSpells._set_active_spells({ 'Ghost Shroud' => 10 })
+
+          caster.send(:check_buffs, selection_state)
+
+          expect(prepared).to eq([])
+        end
+
+        it 'recasts it while active when it has a recast_every timer that has run out' do
+          caster = buff_caster({ 'Ghost Shroud' => ease_burden(name: 'Ghost Shroud', abbrev: 'GHS', cyclic: true,
+                                                               recast: nil, recast_every: 60) },
+                               spell_timers: { 'GHS' => Time.now - 61 })
+          prepared = record_preparations(caster)
+          DRSpells._set_active_spells({ 'Ghost Shroud' => 10 })
+
+          caster.send(:check_buffs, selection_state)
+
+          expect(prepared).to eq(['Ghost Shroud'])
+        end
+      end
+
+      # An Empath's Vigor on the guardian warrior (pet_type: warrior,
+      # recast_every in profiles/Samples/archived/Empath/Ssarek-setup.yaml).
+      context 'with a pet_type buff' do
+        def vigor
+          { 'name' => 'Vigor', 'abbrev' => 'VIGOR', 'mana' => 20, 'pet_type' => 'warrior', 'recast_every' => 2100 }
+        end
+
+        it 'recasts it when its timer has run out and the pet is in the room' do
+          caster = buff_caster({ 'Vigor' => vigor }, spell_timers: { 'warrior' => Time.now - 2101 })
+          prepared = record_preparations(caster)
+
+          caster.send(:check_buffs, selection_state(npcs: ['goblin', 'warrior']))
+
+          expect(prepared).to eq(['Vigor'])
+        end
+
+        it 'does not recast it when its timer has run out but the pet is not in the room' do
+          caster = buff_caster({ 'Vigor' => vigor }, spell_timers: { 'warrior' => Time.now - 2101 })
+          prepared = record_preparations(caster)
+
+          caster.send(:check_buffs, selection_state(npcs: ['goblin']))
+
+          expect(prepared).to eq([])
+        end
+      end
+
+      it 'recasts a recast_every buff once exactly recast_every seconds have passed' do
+        now = Time.at(1_800_000_000)
+        allow(Time).to receive(:now) { now }
+        caster = buff_caster({ 'Ease Burden' => ease_burden(recast: nil, recast_every: 600) },
+                             spell_timers: { 'EASE' => now })
+        prepared = record_preparations(caster)
+        DRSpells._set_active_spells({ 'Ease Burden' => 30 })
+
+        now += 599
+        caster.send(:check_buffs, selection_state)
+        now += 1
+        caster.send(:check_buffs, selection_state)
+
+        expect(prepared).to eq(['Ease Burden'])
+      end
+
+      context 'with weapon buffs' do
+        it 'does not cast Ignite while training a ranged weapon' do
+          caster = buff_caster({ 'Ignite' => ease_burden(name: 'Ignite', abbrev: 'IGNITE') })
+          prepared = record_preparations(caster)
+
+          caster.send(:check_buffs, selection_state(aimed_skill?: true))
+
+          expect(prepared).to eq([])
+        end
+
+        it 'does not cast Ignite while training brawling' do
+          caster = buff_caster({ 'Ignite' => ease_burden(name: 'Ignite', abbrev: 'IGNITE') })
+          prepared = record_preparations(caster)
+
+          caster.send(:check_buffs, selection_state(brawling?: true))
+
+          expect(prepared).to eq([])
+        end
+
+        it 'casts Ignite on a melee weapon and tells the game state a weapon buff is being cast' do
+          caster = buff_caster({ 'Ignite' => ease_burden(name: 'Ignite', abbrev: 'IGNITE') })
+          prepared = record_preparations(caster)
+          state = selection_state
+
+          caster.send(:check_buffs, state)
+
+          expect(prepared).to eq(['Ignite'])
+          expect(state).to have_received(:casting_weapon_buff=).with(true)
+        end
+
+        it 'tells the game state Ease Burden is not a weapon buff' do
+          caster = buff_caster({ 'Ease Burden' => ease_burden })
+          record_preparations(caster)
+          state = selection_state
+
+          caster.send(:check_buffs, state)
+
+          expect(state).to have_received(:casting_weapon_buff=).with(false)
+        end
+
+        it 'does not recast Resonance on the weapon it was last cast on, and does on another' do
+          caster = buff_caster({ 'Resonance' => ease_burden(name: 'Resonance', abbrev: 'RESONANCE') },
+                               last_seen_weapon_buff_name: 'steel scimitar')
+          prepared = record_preparations(caster)
+
+          caster.send(:check_buffs, selection_state(weapon_name: 'steel scimitar'))
+          caster.send(:check_buffs, selection_state(weapon_name: 'bastard sword'))
+
+          expect(prepared).to eq(['Resonance'])
+        end
+      end
+
+      it "recasts a Trader's starlight_threshold buff only at that starlight level" do
+        DRStats.guild = 'Trader'
+        caster = buff_caster({ 'Ease Burden' => ease_burden(starlight_threshold: 5) })
+        prepared = record_preparations(caster)
+
+        caster.send(:check_buffs, selection_state(starlight_values: { 'level' => 4 }))
+        caster.send(:check_buffs, selection_state(starlight_values: { 'level' => 5 }))
+
+        expect(prepared).to eq(['Ease Burden'])
+      end
+
+      it 'recasts a buff only when its must_be_true condition holds' do
+        caster = with_script_conditionals(buff_caster({ 'Ease Burden' => ease_burden(must_be_true: 'game_state.npcs.empty?') }))
+        prepared = record_preparations(caster)
+
+        caster.send(:check_buffs, selection_state(npcs: ['goblin']))
+        caster.send(:check_buffs, selection_state(npcs: []))
+
+        expect(prepared).to eq(['Ease Burden'])
+      end
+
+      context 'with a runestone buff' do
+        it 'drops it from the buff list and casts nothing when the runestone is not in storage' do
+          caster = buff_caster({ 'Ease Burden' => ease_burden(runestone_name: 'ease runestone') }, runestone_storage: 'satchel')
+          prepared = record_preparations(caster)
+          allow(DRCI).to receive(:inside?).with('ease runestone', 'satchel').and_return(false)
+
+          caster.send(:check_buffs, selection_state)
+
+          expect(prepared).to eq([])
+          expect(caster.instance_variable_get(:@buff_spells)).to eq({})
+        end
+
+        it 'marks it and starts the runestone cast when the runestone is in storage' do
+          buff = ease_burden(runestone_name: 'ease runestone')
+          caster = buff_caster({ 'Ease Burden' => buff }, runestone_storage: 'satchel')
+          allow(DRCI).to receive(:inside?).with('ease runestone', 'satchel').and_return(true)
+          allow(DRCA).to receive(:prepare_to_cast_runestone?)
+          allow(DRCI).to receive(:in_hands?).with('ease runestone').and_return(false)
+
+          caster.send(:check_buffs, selection_state)
+
+          expect(DRCA).to have_received(:prepare_to_cast_runestone?).with(buff, anything)
+          expect(buff['runestone_for_combat_exists']).to be(true)
+        end
+      end
     end
   end
 
