@@ -8851,8 +8851,9 @@ class AttackProcess
   # action is used up from the queue. Any other action (hide, stalk, perc mana) goes out
   # as written.
   #
-  # When the engage draws "You will have to retreat from your current melee first" (at
-  # melee with another creature), the creature it went to is held back
+  # When the engage, or a dance action that is an engage ('eng'), draws "You will have to
+  # retreat from your current melee first" (at melee with another creature), the creature
+  # it went to is held back
   # (#hold_melee_locked): the action and the engage pass over held creatures until the
   # hold ends (#melee_locked_ids).
   #
@@ -8874,7 +8875,7 @@ class AttackProcess
       # action and the engage: at melee with another creature, neither can reach it.
       held = melee_locked_ids
       sent = CTTargets.tactics_at_live(game_state.ignored_npcs, action, skip_ids: held) do |command, verb|
-        DRC.bput(command, DANCE_BPUT_OPTIONS.dup, *CTTargets.drop_replies(verb), *DANCE_ENGAGE_REPLIES, *DANCE_DONE_REPLIES)
+        DRC.bput(command, DANCE_BPUT_OPTIONS.dup, *CTTargets.drop_replies(verb), CTTargets::ENGAGE_IN_MELEE_REPLY, *DANCE_ENGAGE_REPLIES, *DANCE_DONE_REPLIES)
       end
       unless sent
         echo("dance: no creature to aim '#{action}' at, nothing to send") if $debug_mode_ct
@@ -8882,6 +8883,13 @@ class AttackProcess
       end
 
       target, reply = sent
+      # A dance action that is itself an engage ('eng' in dance_actions) can draw the lock
+      # line as its own answer: that creature is held back the same way, and nothing more
+      # is sent this dance.
+      if target && CTTargets::ENGAGE_IN_MELEE_REPLY.match?(reply.to_s)
+        hold_melee_locked(target.id)
+        return
+      end
       return unless DANCE_ENGAGE_REPLIES.include?(reply)
 
       # Close on the creature the action went to only while it is engaged with this
