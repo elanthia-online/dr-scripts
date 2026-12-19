@@ -5694,9 +5694,21 @@ class TrainerProcess
     game_state.cooldown_timers[ability_name] = Time.now - [(cooldown - offset), 0].max
   end
 
+  # Picks the first training ability that is due this tick and starts its cooldown.
+  #
+  # Abilities are tried in the order of the training_abilities setting; one is due
+  # when #check_ability passes: off cooldown, its skill below the training target, and
+  # any per-ability condition (not while casting, Inner Fire mana) met.
+  # Most ticks have nothing due, and then nothing is recorded in the cooldown timers.
+  #
+  # @param game_state [GameState] reads casting and cooldown_timers
+  # @return [String, nil] the chosen ability name, or nil when nothing is due
+  # @note Writes game_state.cooldown_timers[ability] = Time.now for the chosen ability only.
   def select_ability(game_state)
-    ability = @training_abilities.find { |name, ability_info| check_ability(name, ability_info, game_state) }.first
-    echo("Selected: #{ability}") if ability && $debug_mode_ct
+    ability = @training_abilities.find { |name, ability_info| check_ability(name, ability_info, game_state) }&.first
+    return unless ability
+
+    echo("Selected: #{ability}") if $debug_mode_ct
     game_state.cooldown_timers[ability] = Time.now
     ability
   end
