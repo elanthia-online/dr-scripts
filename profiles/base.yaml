@@ -639,6 +639,8 @@ empty_hunting_room_messages:
   # - This looks like a good room. I hope I'm not taking it from anyone.
   # - My eyes aren't so good. Did I miss someone in the room?
 # a list of friends who hunt in the same zones. If you both add each other to this list you may share a room together.
+# combat-trainer also treats a creature one of them (or anyone in your group) is fighting as free to take,
+# where it otherwise leaves creatures other players are fighting alone.
 hunting_buddies:
 # Max number of hunting buddies you want in room with you
 hunting_buddies_max: 2
