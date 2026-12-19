@@ -23806,15 +23806,9 @@ RSpec.describe LootProcess do
   end
 
   describe '#check_rituals? with two same-noun corpses in the room' do
-    it 'asks the creature registry for dead creatures' do
-      build_necro_loot.check_rituals?(necro_game_state)
-
-      expect(Lich::DragonRealms::Creature._in_room_filters).to include([:dead])
-    end
-
     it 'targets preserve, every butcher and the final dissect at the selected corpse id' do
       build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: true, butcher_count: 2)
-        .check_rituals?(necro_game_state)
+        .check_rituals?(necro_game_state, selected_corpse)
 
       expect(perform_commands).to eq(
         [
@@ -23828,7 +23822,7 @@ RSpec.describe LootProcess do
 
     it 'never addresses a corpse by noun, nor the other same-noun corpse' do
       build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: true, butcher_count: 2)
-        .check_rituals?(necro_game_state)
+        .check_rituals?(necro_game_state, selected_corpse)
 
       expect(sent_commands.grep(/rat/)).to be_empty
       expect(sent_commands.grep(/#222/)).to be_empty
@@ -23841,31 +23835,118 @@ RSpec.describe LootProcess do
       DRSkill._set_xp('Thanatology', 34)
 
       build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false, make_zombie: true)
-        .check_rituals?(necro_game_state)
+        .check_rituals?(necro_game_state, selected_corpse)
 
       expect(perform_commands).to eq(['perform preserve on #111', 'perform arise on #111'])
-    end
-
-    it 'performs on the other corpse while another player is skinning the first' do
-      build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false, corpses_in_use: { 111 => Time.now })
-        .check_rituals?(necro_game_state)
-
-      expect(perform_commands).to eq(['perform dissect on #222'])
-    end
-
-    it 'sends nothing when the room holds no corpse' do
-      Lich::DragonRealms::Creature._set_room([])
-
-      expect(build_necro_loot.check_rituals?(necro_game_state)).to be true
-      expect(perform_commands).to be_empty
     end
 
     it 'skips a corpse the game state already knows is a construct' do
       game_state = necro_game_state(construct: true)
 
-      expect(build_necro_loot.check_rituals?(game_state)).to be true
+      expect(build_necro_loot.check_rituals?(game_state, selected_corpse)).to be true
       expect(game_state).to have_received(:construct?).with('rat')
       expect(perform_commands).to be_empty
+    end
+  end
+
+  # dispose_body picks the corpse to work: the first dead one in the room that
+  # has not been looted and that no other player is working on. The rituals
+  # have to go to that same corpse. A looted corpse lingers dead in the room
+  # for a few seconds, so the room's first corpse can be one already looted.
+  describe '#dispose_body runs the rituals on the corpse it chose' do
+    let(:fresh_corpse) { other_corpse }
+
+    def dispose_game_state(construct_nouns: [])
+      state = necro_game_state
+      allow(state).to receive(:construct?) { |noun| construct_nouns.include?(noun) }
+      allow(state).to receive(:blessed_room).and_return(false)
+      allow(state).to receive(:mob_died=)
+      allow(state).to receive(:sheath_whirlwind_offhand)
+      allow(state).to receive(:wield_whirlwind_offhand)
+      state
+    end
+
+    def build_dispose_necro_loot(**overrides)
+      build_necro_loot(loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0,
+                       last_rites: false, last_rites_timer: Time.now, custom_loot_type: '',
+                       looted_corpse_ids: [], skinned_corpse_ids: [], dissected_corpse_ids: [],
+                       **overrides)
+    end
+
+    it 'dissects the fresh corpse on the next pass while the looted one still lies in the room' do
+      loot = build_dispose_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false)
+      game_state = dispose_game_state
+      Lich::DragonRealms::Creature._set_room([selected_corpse])
+      loot.dispose_body(game_state)
+      Lich::DragonRealms::Creature._set_room([selected_corpse, fresh_corpse])
+
+      loot.dispose_body(game_state)
+
+      expect(sent_commands).to eq(['perform dissect on #111', 'loot #111', 'perform dissect on #222', 'loot #222'])
+    end
+
+    it 'performs nothing more on a later pass while the only corpse is the looted one' do
+      loot = build_dispose_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false)
+      game_state = dispose_game_state
+      Lich::DragonRealms::Creature._set_room([selected_corpse])
+      loot.dispose_body(game_state)
+
+      loot.dispose_body(game_state)
+
+      expect(sent_commands).to eq(['perform dissect on #111', 'loot #111'])
+    end
+
+    it 'butchers and then skins the same corpse, not the looted one ahead of it' do
+      loot = build_dispose_necro_loot(ritual_type: 'butcher', dissect_and_butcher: false, butcher_count: 1,
+                                      looted_corpse_ids: [111])
+      allow(loot).to receive(:skin_or_dissect)
+      game_state = dispose_game_state
+
+      loot.dispose_body(game_state)
+
+      expect(perform_commands).to eq(['perform preserve on #222', 'perform butcher on #222'])
+      expect(loot).to have_received(:skin_or_dissect).with(fresh_corpse, game_state)
+      expect(sent_commands.last).to eq('loot #222')
+    end
+
+    it 'performs on the other corpse while another player is skinning the first' do
+      loot = build_dispose_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false,
+                                      corpses_in_use: { 111 => Time.now })
+
+      loot.dispose_body(dispose_game_state)
+
+      expect(sent_commands).to eq(['perform dissect on #222', 'loot #222'])
+    end
+
+    it 'judges the chosen corpse as a construct, not the looted corpse ahead of it' do
+      golem = Lich::DragonRealms::CreatureInstance.new(111, 'golem', 'a bone golem', dead: true)
+      Lich::DragonRealms::Creature._set_room([golem, fresh_corpse])
+      loot = build_dispose_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false, looted_corpse_ids: [111])
+      allow(loot).to receive(:skin_or_dissect)
+
+      loot.dispose_body(dispose_game_state(construct_nouns: ['golem']))
+
+      expect(sent_commands).to eq(['perform dissect on #222', 'loot #222'])
+    end
+
+    it 'performs no ritual on a corpse the game state knows is a construct, and still loots it' do
+      loot = build_dispose_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false, looted_corpse_ids: [111])
+      allow(loot).to receive(:skin_or_dissect)
+      game_state = dispose_game_state(construct_nouns: ['rat'])
+
+      loot.dispose_body(game_state)
+
+      expect(perform_commands).to be_empty
+      expect(loot).to have_received(:skin_or_dissect).with(fresh_corpse, game_state)
+      expect(sent_commands).to eq(['loot #222'])
+    end
+
+    it 'reads the dead roster once per pass' do
+      loot = build_dispose_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false, looted_corpse_ids: [111])
+
+      loot.dispose_body(dispose_game_state)
+
+      expect(Lich::DragonRealms::Creature._in_room_filters).to eq([[:dead]])
     end
   end
 
@@ -23874,7 +23955,7 @@ RSpec.describe LootProcess do
       bput_responses['perform dissect on #111'] = 'What were you referring to'
 
       build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false)
-        .check_rituals?(necro_game_state)
+        .check_rituals?(necro_game_state, selected_corpse)
 
       expect(DRC).to have_received(:message)
         .with("*** combat-trainer: dissect failed - wrong/missing corpse target (tried 'a giant rat' #111)")
@@ -23886,7 +23967,7 @@ RSpec.describe LootProcess do
       bput_responses['perform dissect on #111'] = 'What were you referring to'
 
       build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false)
-        .check_rituals?(necro_game_state)
+        .check_rituals?(necro_game_state, nameless_corpse)
 
       expect(DRC).to have_received(:message)
         .with("*** combat-trainer: dissect failed - wrong/missing corpse target (tried 'rat' #111)")
@@ -23896,7 +23977,7 @@ RSpec.describe LootProcess do
       bput_responses['perform butcher on #111'] = 'I could not find what you were referring to'
 
       build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: true, butcher_count: 2)
-        .check_rituals?(necro_game_state)
+        .check_rituals?(necro_game_state, selected_corpse)
 
       expect(DRC).to have_received(:message)
         .with("*** combat-trainer: butcher failed - wrong/missing corpse target (tried 'a giant rat' #111)")
@@ -23952,7 +24033,7 @@ RSpec.describe LootProcess do
         game_state = necro_game_state
         allow(game_state).to receive(:necro_casting?).and_return(true)
 
-        result = build_necro_loot(ritual_type: 'butcher').check_rituals?(game_state)
+        result = build_necro_loot(ritual_type: 'butcher').check_rituals?(game_state, selected_corpse)
 
         expect(perform_commands).to be_empty
         expect(result).to be true
@@ -23963,7 +24044,7 @@ RSpec.describe LootProcess do
         game_answers
 
         build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false, force_rituals: true)
-          .check_rituals?(necro_game_state)
+          .check_rituals?(necro_game_state, selected_corpse)
 
         expect(perform_commands).to eq(['perform dissect on #111'])
       end
@@ -23973,7 +24054,7 @@ RSpec.describe LootProcess do
         game_answers(butcher: ['Making several deep cuts with your knife'])
 
         build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: false, butcher_count: 1)
-          .check_rituals?(necro_game_state)
+          .check_rituals?(necro_game_state, selected_corpse)
 
         expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
       end
@@ -23983,7 +24064,7 @@ RSpec.describe LootProcess do
         game_answers
 
         build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: false, butcher_count: 1)
-          .check_rituals?(necro_game_state)
+          .check_rituals?(necro_game_state, selected_corpse)
 
         expect(perform_commands).to be_empty
       end
@@ -23993,7 +24074,7 @@ RSpec.describe LootProcess do
         DRSkill._set_xp('Thanatology', 31)
         game_answers
 
-        build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false).check_rituals?(necro_game_state)
+        build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false).check_rituals?(necro_game_state, selected_corpse)
 
         expect(perform_commands).to eq(['perform dissect on #111'])
       end
@@ -24003,7 +24084,7 @@ RSpec.describe LootProcess do
         DRSkill._set_xp('Thanatology', 32)
         game_answers
 
-        build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false).check_rituals?(necro_game_state)
+        build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false).check_rituals?(necro_game_state, selected_corpse)
 
         expect(perform_commands).to be_empty
       end
@@ -24015,7 +24096,7 @@ RSpec.describe LootProcess do
           game_answers
 
           build_necro_loot(ritual_type: 'cycle', cycle_rituals: true, dissect_and_butcher: false)
-            .check_rituals?(necro_game_state)
+            .check_rituals?(necro_game_state, selected_corpse)
 
           expect(perform_commands).to eq(['perform preserve on #111', 'perform harvest on #111'])
         end
@@ -24026,7 +24107,7 @@ RSpec.describe LootProcess do
           game_answers
 
           build_necro_loot(ritual_type: 'cycle', cycle_rituals: true, dissect_and_butcher: false)
-            .check_rituals?(necro_game_state)
+            .check_rituals?(necro_game_state, selected_corpse)
 
           expect(perform_commands).to eq(['perform dissect on #111'])
         end
@@ -24036,7 +24117,7 @@ RSpec.describe LootProcess do
           game_answers(butcher: ['Making several deep cuts with your knife'])
 
           build_necro_loot(ritual_type: 'cycle', cycle_rituals: true, dissect_and_butcher: true, butcher_count: 1)
-            .check_rituals?(necro_game_state)
+            .check_rituals?(necro_game_state, selected_corpse)
 
           expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111', 'perform dissect on #111'])
         end
@@ -24046,7 +24127,7 @@ RSpec.describe LootProcess do
           game_answers
 
           build_necro_loot(ritual_type: 'cycle', cycle_rituals: true, dissect_and_butcher: false)
-            .check_rituals?(necro_game_state)
+            .check_rituals?(necro_game_state, selected_corpse)
 
           expect(perform_commands).to eq(['perform dissect on #111'])
         end
@@ -24057,7 +24138,7 @@ RSpec.describe LootProcess do
           game_answers
 
           build_necro_loot(ritual_type: 'cycle', cycle_rituals: true, dissect_and_butcher: false)
-            .check_rituals?(necro_game_state)
+            .check_rituals?(necro_game_state, selected_corpse)
 
           expect(perform_commands).to eq(['perform dissect on #111'])
         end
@@ -24070,7 +24151,7 @@ RSpec.describe LootProcess do
         allow(game_state).to receive(:wounds=)
         allow(game_state).to receive(:wounds).and_return({})
 
-        build_necro_loot(necro_heal: true, wound_level_threshold: 1).check_rituals?(game_state)
+        build_necro_loot(necro_heal: true, wound_level_threshold: 1).check_rituals?(game_state, selected_corpse)
 
         expect(DRCH).not_to have_received(:check_health)
       end
@@ -24080,7 +24161,7 @@ RSpec.describe LootProcess do
         game_state = construct_learning_game_state
 
         build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false, make_zombie: true)
-          .check_rituals?(game_state)
+          .check_rituals?(game_state, selected_corpse)
 
         expect(game_state).to have_received(:construct).with('rat')
         expect(perform_commands).not_to include('perform dissect on #111')
@@ -24104,7 +24185,7 @@ RSpec.describe LootProcess do
 
           build_necro_loot(ritual_type: 'dissect', necro_corpse_priority: nil, necro_heal: true,
                            wound_level_threshold: 1, make_zombie: true)
-            .check_rituals?(wounded_game_state)
+            .check_rituals?(wounded_game_state, selected_corpse)
 
           expect(perform_commands).to eq(['perform preserve on #111', 'perform consume on #111',
                                           'perform preserve on #111', 'perform arise on #111'])
@@ -24115,7 +24196,7 @@ RSpec.describe LootProcess do
 
           build_necro_loot(ritual_type: 'dissect', necro_corpse_priority: 'pet', necro_heal: true,
                            wound_level_threshold: 1, make_zombie: true)
-            .check_rituals?(wounded_game_state)
+            .check_rituals?(wounded_game_state, selected_corpse)
 
           expect(perform_commands).to eq(['perform preserve on #111', 'perform arise on #111',
                                           'perform preserve on #111', 'perform consume on #111'])
@@ -24126,7 +24207,7 @@ RSpec.describe LootProcess do
           game_answers
 
           build_necro_loot(ritual_type: 'dissect', necro_heal: true, wound_level_threshold: 1)
-            .check_rituals?(wounded_game_state)
+            .check_rituals?(wounded_game_state, selected_corpse)
 
           expect(perform_commands).to be_empty
         end
@@ -24136,7 +24217,7 @@ RSpec.describe LootProcess do
           game_state = necro_game_state
           allow(game_state).to receive(:cfb_active?).and_return(true)
 
-          build_necro_loot(ritual_type: 'dissect', make_zombie: true).check_rituals?(game_state)
+          build_necro_loot(ritual_type: 'dissect', make_zombie: true).check_rituals?(game_state, selected_corpse)
 
           expect(perform_commands).to be_empty
         end
@@ -24145,7 +24226,7 @@ RSpec.describe LootProcess do
           game_answers
           game_state = necro_game_state
 
-          build_necro_loot(ritual_type: 'dissect', make_zombie: true).check_rituals?(game_state)
+          build_necro_loot(ritual_type: 'dissect', make_zombie: true).check_rituals?(game_state, selected_corpse)
 
           expect(game_state).to have_received(:prepare_nr=).with(true)
           expect(game_state).to have_received(:prepare_cfb=).with(true)
@@ -24156,7 +24237,7 @@ RSpec.describe LootProcess do
           game_answers
           game_state = necro_game_state
 
-          build_necro_loot(ritual_type: 'dissect', make_bonebug: true).check_rituals?(game_state)
+          build_necro_loot(ritual_type: 'dissect', make_bonebug: true).check_rituals?(game_state, selected_corpse)
 
           expect(game_state).to have_received(:prepare_cfw=).with(true)
           expect(game_state).not_to have_received(:prepare_nr=)
@@ -24171,7 +24252,7 @@ RSpec.describe LootProcess do
       it 'returns false after a dissect ritual' do
         game_answers
 
-        result = build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false).check_rituals?(necro_game_state)
+        result = build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: false).check_rituals?(necro_game_state, selected_corpse)
 
         expect(perform_commands).to eq(['perform dissect on #111'])
         expect(result).to be false
@@ -24181,7 +24262,7 @@ RSpec.describe LootProcess do
         game_answers(butcher: ['Making several deep cuts with your knife'])
 
         result = build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: true, butcher_count: 1)
-                 .check_rituals?(necro_game_state)
+                 .check_rituals?(necro_game_state, selected_corpse)
 
         expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111', 'perform dissect on #111'])
         expect(result).to be false
@@ -24191,7 +24272,7 @@ RSpec.describe LootProcess do
         game_answers(butcher: ['Making several deep cuts with your knife'])
 
         result = build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: false, butcher_count: 1)
-                 .check_rituals?(necro_game_state)
+                 .check_rituals?(necro_game_state, selected_corpse)
 
         expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
         expect(result).to be true
@@ -24201,7 +24282,7 @@ RSpec.describe LootProcess do
         game_answers
 
         result = build_necro_loot(ritual_type: 'dissect', current_harvest_count: 0, necro_count: 1, necro_store: false)
-                 .check_rituals?(necro_game_state)
+                 .check_rituals?(necro_game_state, selected_corpse)
 
         expect(sent_commands).to eq(['perform preserve on #111', 'perform harvest on #111', 'drop material'])
         expect(result).to be false
@@ -24211,8 +24292,8 @@ RSpec.describe LootProcess do
         game_answers(replies: { 'perform preserve on #111' => nil }, butcher: ['Making several deep cuts with your knife'])
         loot = build_necro_loot(ritual_type: 'butcher', dissect_and_butcher: false, butcher_count: 1)
 
-        loot.check_rituals?(necro_game_state)
-        loot.check_rituals?(necro_game_state)
+        loot.check_rituals?(necro_game_state, selected_corpse)
+        loot.check_rituals?(necro_game_state, selected_corpse)
 
         expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111'])
       end
@@ -24299,7 +24380,7 @@ RSpec.describe LootProcess do
         game_answers(butcher: [butcher_line, butcher_line, butcher_line])
 
         build_necro_loot(ritual_type: 'dissect', dissect_and_butcher: true, butcher_count: 2)
-          .check_rituals?(necro_game_state)
+          .check_rituals?(necro_game_state, selected_corpse)
 
         expect(perform_commands).to eq(['perform preserve on #111', 'perform butcher on #111',
                                         'perform butcher on #111', 'perform dissect on #111'])

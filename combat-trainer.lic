@@ -1303,13 +1303,29 @@ class LootProcess
     next_ritual
   end
 
-  def check_rituals?(game_state)
+  # Runs a necromancer's rituals on the corpse dispose_body chose, and says
+  # whether that corpse can still be skinned or dissected. dispose_body picks
+  # the corpse (dead, not looted yet, not being worked by another player), so
+  # the rituals, the skinning and the loot all go to the same body.
+  #
+  # Nothing is performed for a non-necromancer, for a corpse whose noun the
+  # game state knows is a construct, or while a ritual from an earlier pass
+  # is still recorded (@last_ritual; dispose_body clears it once the corpse
+  # is looted or the room has no corpse). Otherwise the healing and pet
+  # rituals run in the necro_corpse_priority order, then the training ritual
+  # when should_perform_ritual? allows it.
+  #
+  # @param game_state [GameState] the current hunt state
+  # @param corpse [Lich::DragonRealms::CreatureInstance] the corpse dispose_body
+  #   chose to work this pass
+  # @return [Boolean] false when the last ritual was a consume, harvest or
+  #   dissect, which leaves nothing to skin or dissect; true otherwise (not a
+  #   necromancer, a construct, no ritual, or a ritual that leaves the corpse
+  #   usable, such as a butcher with no dissect)
+  # @note Sends perform commands and may check health, wield and stow the
+  #   weapon, and drop or store harvested material.
+  def check_rituals?(game_state, corpse)
     return true unless DRStats.necromancer?
-
-    # Not a corpse another player is arranging or skinning: dispose_body
-    # leaves those to them.
-    corpse = dead_corpses_in_room.reject { |c| corpse_in_use?(c) }.first
-    return true if corpse.nil?
     return true if game_state.construct?(corpse.noun)
 
     echo "  should_perform_ritual? #{should_perform_ritual?(game_state)}" if $debug_mode_ct
@@ -1589,8 +1605,9 @@ class LootProcess
     # sits at the head and would otherwise block every newer corpse behind it
     # until it decays -- one dead body per decay window instead of looting them
     # as they fall. Skipping looted ids here advances to the next lootable corpse
-    # each pass (necromancer corpses are consumed by rituals, never looted, so
-    # they are never in @looted_corpse_ids and this reject leaves them untouched).
+    # each pass. A necromancer's corpses are looted too (only a necromancer
+    # spell being cast skips the loot), so this also keeps the rituals, which
+    # check_rituals? runs on this same corpse, off a body already worked.
     #
     # Prune the per-corpse action trackers to corpses still present. Every pulse
     # rebuilds the dead roster, so an id we recorded that is no longer in it is a
@@ -1643,7 +1660,7 @@ class LootProcess
     game_state.sheath_whirlwind_offhand
 
     echo("corpse: #{corpse.name || corpse.noun} (##{corpse.id})") if $debug_mode_ct
-    skin_or_dissect(corpse, game_state) if check_rituals?(game_state)
+    skin_or_dissect(corpse, game_state) if check_rituals?(game_state, corpse)
 
     game_state.wield_whirlwind_offhand
 
