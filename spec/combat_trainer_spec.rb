@@ -24268,6 +24268,52 @@ RSpec.describe LootProcess do
       %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
     end
 
+    # #8479: a lootable written with an adjective ("ironwood crate") is not a box noun,
+    # so the box was neither counted nor stopped at box_loot_limit. The object's own
+    # noun from GameObj.loot decides.
+    context 'with a lootable that names a box with an adjective' do
+      def ironwood_crate(id) = OpenStruct.new(id: id, noun: 'crate', name: 'ironwood crate')
+
+      it 'counts a single ironwood crate toward box_loot_limit' do
+        room_holds(ironwood_crate('38900701'))
+        instance = build_loot_process(lootables: ['ironwood crate'], box_nouns: ['crate'], box_loot_limit: 1, current_box_count: 0)
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900701'])
+        expect(box_count(instance)).to eq(1)
+      end
+
+      it 'stows only one of two ironwood crates with one slot left' do
+        room_holds(ironwood_crate('38900701'), ironwood_crate('38900702'))
+        instance = build_loot_process(lootables: ['ironwood crate'], box_nouns: ['crate'], box_loot_limit: 1, current_box_count: 0)
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900701'])
+        expect(box_count(instance)).to eq(1)
+      end
+
+      it 'stows no ironwood crate once the limit is reached' do
+        room_holds(ironwood_crate('38900701'))
+        instance = build_loot_process(lootables: ['ironwood crate'], box_nouns: ['crate'], box_loot_limit: 1, current_box_count: 1)
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq([])
+      end
+
+      it 'does not count an item with an adjective that is not a box' do
+        room_holds(ground_item('38900536', 'tiny pink sapphire'))
+        instance = build_loot_process(lootables: ['pink sapphire'], box_nouns: ['crate'], box_loot_limit: 1, current_box_count: 0)
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900536'])
+        expect(box_count(instance)).to eq(0)
+      end
+    end
+
     # #8480: the container fills on the first of two senci nuggets. The first pass
     # used to stow and drop both; the next pass already skipped the item.
     context 'when the container fills partway through a pass' do

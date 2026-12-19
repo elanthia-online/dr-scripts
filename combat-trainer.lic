@@ -2292,10 +2292,14 @@ class LootProcess
   # stuff") links only the objects before the cut, while DRRoom.room_objs
   # also holds the rest, so for each lootable the copies DRRoom.room_objs
   # lists beyond those GameObj.loot holds are stowed by name. The lootables
-  # are taken in list order; a lootable GameState marks unlootable is left,
-  # and so is a box once box_loot_limit is reached, checked again before
-  # every box. Right before each stow by id, the id must still be in
-  # GameObj.loot: an item another player took in the meantime is skipped.
+  # are taken in list order; a lootable GameState marks unlootable is left
+  # (checked again before every stow, so a full container stops the other
+  # copies too), and so is a box once box_loot_limit is reached, checked again
+  # before every box. An object is a box when its own noun from GameObj.loot is
+  # one of the box nouns, whatever adjectives the lootable has ("ironwood
+  # crate"); a copy stowed by name goes by the lootable itself. Right before
+  # each stow by id, the id must still be in GameObj.loot: an item another
+  # player took in the meantime is skipped.
   # A lootable written as a Regexp (a !ruby/regexp entry in loot_additions,
   # such as /\b(?:senci|tyrium)\b/i) takes each GameObj.loot object whose
   # name it matches, by id, and loots it as its noun: GameState#lootable?
@@ -2346,12 +2350,17 @@ class LootProcess
         linked = linked.reject { |obj| claimed_ids.include?(obj.id) }
         claimed_ids.concat(linked.map(&:id))
         tried_loot ||= linked.any? || unlinked.positive?
-        linked.each { |obj| items_to_loot.push([item.is_a?(Regexp) ? obj.noun.to_s : item, obj.id]) }
-        unlinked.times { items_to_loot.push([item, nil]) }
+        # Whether a pick-up is a box (counted toward box_loot_limit, and left on
+        # the ground at the limit) is read from the object's own noun, which the
+        # game gives in its link, so a lootable written with an adjective
+        # ("ironwood crate") counts like "crate". An object found by name only
+        # goes by the lootable itself.
+        linked.each { |obj| items_to_loot.push([item.is_a?(Regexp) ? obj.noun.to_s : item, obj.id, @box_nouns.include?(obj.noun.to_s)]) }
+        unlinked.times { items_to_loot.push([item, nil, @box_nouns.include?(item)]) }
       end
     if items_to_loot.any?
       game_state.sheath_whirlwind_offhand
-      items_to_loot.each do |item, id|
+      items_to_loot.each do |item, id, box|
         # A full container marks the item unlootable (stow_loot), so the other
         # copies queued in this pass are left on the ground too, as the next
         # pass would leave them.
@@ -2361,7 +2370,7 @@ class LootProcess
         end
         # Each box stowed moves the count, so the limit is checked again before
         # every box: two boxes on the ground with one slot left stow only one.
-        if at_box_limit? && @box_nouns.include?(item)
+        if at_box_limit? && box
           echo("stow_lootables: box_loot_limit reached, leaving #{item} on the ground") if $debug_mode_ct
           next
         end
@@ -2370,7 +2379,7 @@ class LootProcess
           next
         end
 
-        stow_loot(item, game_state, id: id)
+        stow_loot(item, game_state, id: id, box: box)
       end
       game_state.wield_whirlwind_offhand
     end
