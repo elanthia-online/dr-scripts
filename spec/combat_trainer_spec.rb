@@ -15391,8 +15391,10 @@ RSpec.describe SafetyProcess do
 
   # A drop or snatch line names the lost item, and a name can also mean another
   # item of that name. SafetyProcess notes the hands every tick, so on the next
-  # tick the item that has left the hand since, with the noun the line names, is
-  # got back by id. These run whole SafetyProcess ticks; the ids are fixtures in
+  # tick the item that has left the hand since, whose full name (or noun alone) the
+  # line gives, is got back by id; a full-name line that only shares its noun with
+  # that item goes by name (the shared-noun and first-and-last-words examples below).
+  # These run whole SafetyProcess ticks; the ids are fixtures in
   # the shape lich-5 gives them, and the lines are the wordings the matchers expect
   # (no log has one of these lines).
   describe 'recovering a lost item by id' do
