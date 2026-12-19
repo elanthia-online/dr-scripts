@@ -24303,6 +24303,44 @@ RSpec.describe LootProcess do
         expect(sent).to eq([])
       end
 
+      # mrhoribu on #8511: copies past a cut-short listing (GameObj.loot links only the
+      # objects before the cut) were still judged by the whole lootable.
+      context 'with copies past a cut-short room listing' do
+        def cut_after(linked, *names)
+          $room_loot = linked
+          DRRoom.room_objs = names
+        end
+
+        it 'counts a crate stowed by name past the cut, and stops at the limit' do
+          cut_after([ironwood_crate('38900701')], 'ironwood crate', 'ironwood crate', 'ironwood crate')
+          instance = build_loot_process(lootables: ['ironwood crate'], box_nouns: ['crate'], box_loot_limit: 2, current_box_count: 0)
+
+          loot_with_replies(instance, build_game_state)
+
+          expect(sent).to eq(['stow #38900701', 'stow ironwood crate'])
+          expect(box_count(instance)).to eq(2)
+        end
+
+        it 'stows no crate past the cut once the limit is reached' do
+          cut_after([], 'heavy ironwood crate')
+          instance = build_loot_process(lootables: ['ironwood crate'], box_nouns: ['crate'], box_loot_limit: 1, current_box_count: 1)
+
+          loot_with_replies(instance, build_game_state)
+
+          expect(sent).to eq([])
+        end
+
+        it 'does not count an item past the cut whose noun is not a box' do
+          cut_after([], 'tiny pink sapphire')
+          instance = build_loot_process(lootables: ['pink sapphire'], box_nouns: ['crate'], box_loot_limit: 1, current_box_count: 0)
+
+          loot_with_replies(instance, build_game_state)
+
+          expect(sent).to eq(['stow pink sapphire'])
+          expect(box_count(instance)).to eq(0)
+        end
+      end
+
       it 'does not count an item with an adjective that is not a box' do
         room_holds(ground_item('38900536', 'tiny pink sapphire'))
         instance = build_loot_process(lootables: ['pink sapphire'], box_nouns: ['crate'], box_loot_limit: 1, current_box_count: 0)

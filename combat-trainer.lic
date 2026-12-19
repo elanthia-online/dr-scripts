@@ -2297,7 +2297,8 @@ class LootProcess
   # copies too), and so is a box once box_loot_limit is reached, checked again
   # before every box. An object is a box when its own noun from GameObj.loot is
   # one of the box nouns, whatever adjectives the lootable has ("ironwood
-  # crate"); a copy stowed by name goes by the lootable itself. Right before
+  # crate"); a copy stowed by name is one when the lootable is a box noun or
+  # DRC.get_noun reads a box noun from its name in the listing. Right before
   # each stow by id, the id must still be in GameObj.loot: an item another
   # player took in the meantime is skipped.
   # A lootable written as a Regexp (a !ruby/regexp entry in loot_additions,
@@ -2353,10 +2354,14 @@ class LootProcess
         # Whether a pick-up is a box (counted toward box_loot_limit, and left on
         # the ground at the limit) is read from the object's own noun, which the
         # game gives in its link, so a lootable written with an adjective
-        # ("ironwood crate") counts like "crate". An object found by name only
-        # goes by the lootable itself.
+        # ("ironwood crate") counts like "crate". A copy found by name only (past
+        # a cut-short listing, so no link and no noun from the game) is a box when
+        # the lootable is a box noun, or when DRC.get_noun reads a box noun from
+        # its own name in the listing; those copies are the last ones the listing
+        # names.
         linked.each { |obj| items_to_loot.push([item.is_a?(Regexp) ? obj.noun.to_s : item, obj.id, @box_nouns.include?(obj.noun.to_s)]) }
-        unlinked.times { items_to_loot.push([item, nil, @box_nouns.include?(item)]) }
+        unlinked_names = unlinked.positive? ? room_objs.grep(pattern).last(unlinked) : []
+        unlinked_names.each { |name| items_to_loot.push([item, nil, @box_nouns.include?(item) || @box_nouns.include?(DRC.get_noun(name.to_s).to_s)]) }
       end
     if items_to_loot.any?
       game_state.sheath_whirlwind_offhand
