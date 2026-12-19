@@ -5926,9 +5926,12 @@ class AbilityProcess
     echo("  @battle_cries: #{@battle_cries}") if $debug_mode_ct
 
     # An unset battle_cry_cycle arrives as [] (profiles/base-empty.yaml), not nil: either way
-    # the cries go round in their battle_cries order, as profiles/base.yaml documents.
+    # the cries go round in their battle_cries order, as profiles/base.yaml documents. That
+    # default cycle holds each cry's position in battle_cries, not its name: cries without a
+    # name (command only) all share the name nil, and by name the first would win every time.
+    # A cycle the profile sets holds names (see #ready_battle_cry).
     @battle_cry_cycle = Array(settings.battle_cry_cycle)
-    @battle_cry_cycle = @battle_cries.map { |battle_cry| battle_cry['name'] } if @battle_cry_cycle.empty?
+    @battle_cry_cycle = Array(@battle_cries).each_index.to_a if @battle_cry_cycle.empty?
     echo("  @battle_cry_cycle: #{@battle_cry_cycle}") if $debug_mode_ct
 
     @battle_cry_cooldown = settings.battle_cry_cooldown
@@ -6574,11 +6577,10 @@ class AbilityProcess
                    .select { |battle_cry| battle_cry['min_threshold'] ? game_state.npcs.length >= battle_cry['min_threshold'] : true }
                    .select { |battle_cry| battle_cry['max_threshold'] ? game_state.npcs.length <= battle_cry['max_threshold'] : true }
 
-    # Of the ready battle cries, find the next best one according to the preferred cycle
-    battle_cry_name = @battle_cry_cycle.find { |next_cry| battle_cries.find { |ready_cry| ready_cry['name'] == next_cry } }
-
-    # Get the details about the selected battle cry
-    battle_cry_data = battle_cries.find { |battle_cry| battle_cry['name'] == battle_cry_name }
+    # Of the ready battle cries, the first in the cycle. With none of the cycle's cries ready,
+    # a ready cry without a name is used, as it always has been.
+    cycle_entry = @battle_cry_cycle.find { |entry| ready_battle_cry(entry, battle_cries) }
+    battle_cry_data = cycle_entry.nil? ? battle_cries.find { |battle_cry| battle_cry['name'].nil? } : ready_battle_cry(cycle_entry, battle_cries)
 
     unless battle_cry_data
       echo "No battle cries met criteria" if $debug_mode_ct
@@ -6612,8 +6614,23 @@ class AbilityProcess
     # Move past the cry just used, so the next one is the cry after it.
     # A nameless cry picked because no named cry in the cycle was ready may not be in it:
     # nothing to move then.
-    used_at = @battle_cry_cycle.index(battle_cry_name)
+    used_at = @battle_cry_cycle.index(cycle_entry) unless cycle_entry.nil?
     @battle_cry_cycle.rotate!(used_at + 1) if used_at
+  end
+
+  # The ready battle cry a battle_cry_cycle entry stands for: a position in battle_cries
+  # (the default cycle) is that very cry, a name the first ready cry with that name.
+  #
+  # @param entry [Integer, String] a battle_cry_cycle entry
+  # @param ready [Array<Hash>] the battle_cries entries ready now (the same Hash objects)
+  # @return [Hash, nil] the cry, when it is ready; nil otherwise
+  def ready_battle_cry(entry, ready)
+    if entry.is_a?(Integer)
+      cry = Array(@battle_cries)[entry]
+      ready.find { |ready_cry| ready_cry.equal?(cry) }
+    else
+      ready.find { |ready_cry| ready_cry['name'] == entry }
+    end
   end
 
   # Sends a battle cry at a live creature by id, `<command> at #<id>`, through
