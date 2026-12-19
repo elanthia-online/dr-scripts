@@ -7409,6 +7409,8 @@ RSpec.describe AttackProcess do
 
   before(:each) do
     Flags.add('ct-face-what', 'Face what')
+    Flags.add(AttackProcess::OUT_OF_REACH_FLAG, "^You aren't close enough to attack", '^It would help if you were closer')
+    Flags.add(AttackProcess::MELEE_LOCK_FLAG, AttackProcess::MELEE_LOCK_LINE)
     Flags.add('ct-ranged-ammo', 'ammo')
     Flags.add('ct-powershot-ammo', 'powershot')
     Flags.add('ct-ranged-loaded', 'loaded')
@@ -8606,11 +8608,19 @@ RSpec.describe AttackProcess do
     describe 'melee attack follow-up checks (reget)' do
       after(:each) { $server_buffer = [] }
 
-      # Runs one melee attack with +line+ as the latest game output reget reads back. A
-      # jeol moradu that is not flying is in the room, for a re-face to turn to.
-      def attack_after(line)
+      # Runs one melee attack whose answer is +line+: it arrives with the attack, so the
+      # Flags see it, and it is the latest game output reget reads back. A jeol moradu
+      # that is not flying is in the room, for a re-face to turn to.
+      #
+      # +before+, when given, is a line from before this attack: delivered (so the Flags
+      # see it) and left in the game output, as an earlier attack's answer would be.
+      def attack_after(line, before: nil)
         Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'moradu', 'jeol moradu')])
-        $server_buffer = [line]
+        $server_buffer = []
+        if before
+          deliver(before)
+          $server_buffer << before
+        end
         $left_hand = 'steel shield'
         $right_hand = 'sword'
         gs = gs_double(unstabbable: nil)
@@ -8620,6 +8630,10 @@ RSpec.describe AttackProcess do
         sent = []
         allow(DRC).to receive(:bput) do |command, *_matches|
           sent << command
+          if command.start_with?('attack')
+            deliver(line)
+            $server_buffer << line
+          end
           'Roundtime'
         end
         ap.send(:attack_melee, nil, gs)
@@ -8651,6 +8665,19 @@ RSpec.describe AttackProcess do
       end
 
       context 'when out of reach' do
+        # The out-of-reach answers are read from a Flag reset right before the attack
+        # (AttackProcess::OUT_OF_REACH_FLAG), so a line an earlier attack drew, still in
+        # the last lines of game text, does not engage the creature this attack hit.
+        it 'does not engage on an out-of-reach line left from before this attack' do
+          ["You aren't close enough to attack.", 'It would help if you were closer.'].each do |game_line|
+            gs, _ap, sent = attack_after('Roundtime: 3 sec.', before: game_line)
+
+            expect(sent).to eq(['attack #901']), game_line
+            expect(gs).not_to have_received(:engage), game_line
+            expect(gs).to have_received(:action_taken), game_line
+          end
+        end
+
         it 'advances on the creature the attack named' do
           ["You aren't close enough to attack.", 'It would help if you were closer.'].each do |game_line|
             gs, _ap, sent = attack_after(game_line)
@@ -8938,7 +8965,10 @@ RSpec.describe AttackProcess do
         it 'holds the creature back when the line comes after the engage' do
           attack = build_attack
           gs = gs_double
-          allow(gs).to receive(:engage) { $server_buffer << melee_lock }
+          allow(gs).to receive(:engage) do
+            deliver(melee_lock)
+            $server_buffer << melee_lock
+          end
           sent = game_lines('attack #87062820' => out_of_reach)
           attack.send(:attack_melee, nil, gs)
           $server_buffer = []
@@ -9013,6 +9043,42 @@ RSpec.describe AttackProcess do
           expect(sent).to eq(['attack #87062820'])
           expect(gs).to have_received(:engage).with(prefer: 87062820)
           expect(build_attack.send(:melee_locked_ids)).to eq([])
+        end
+
+        # mrhoribu's probes on #8507, run without clearing the game text between attacks:
+        # the lock line one attack drew is still among the last lines when the next
+        # attack's answer comes, and must not count for that attack.
+        context 'with the earlier lines still in the game text' do
+          let(:hit) do
+            ['< You swing a kertig greatsword at a jeol moradu.  A jeol moradu fails to dodge.',
+             'The greatsword lands a solid hit to the jeol moradu\'s right arm!', '[Roundtime 3 sec.]']
+          end
+
+          it 'does not hold back the creature the next attack hit' do
+            Lich::DragonRealms::Creature._set_room([moradu(87062820), moradu(87062831)])
+            attack = build_attack
+            sent = game_lines('attack #87062820' => [out_of_reach, melee_lock], 'attack #87062831' => hit)
+            attack.send(:attack_melee, nil, gs_double)
+            attack.send(:attack_melee, nil, gs_double)
+
+            attack.send(:attack_melee, nil, gs_double)
+
+            expect(sent).to eq(['attack #87062820', 'attack #87062831', 'attack #87062831'])
+            expect(attack.send(:melee_locked_ids)).to eq([87062820])
+          end
+
+          it 'engages, and does not hold back, a creature only out of reach after a hold' do
+            Lich::DragonRealms::Creature._set_room([moradu(87062820), moradu(87062831)])
+            attack = build_attack
+            gs = gs_double
+            game_lines('attack #87062820' => [out_of_reach, melee_lock], 'attack #87062831' => out_of_reach)
+            attack.send(:attack_melee, nil, gs_double)
+
+            attack.send(:attack_melee, nil, gs)
+
+            expect(gs).to have_received(:engage).with(prefer: 87062831)
+            expect(attack.send(:melee_locked_ids)).to eq([87062820])
+          end
         end
 
         it 'passes a held creature over for a charged maneuver too' do

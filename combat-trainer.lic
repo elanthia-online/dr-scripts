@@ -7644,23 +7644,33 @@ class AttackProcess
   # shot.
   FIRE_REPLY = /^[^"]*?\byou (fire|poach|snipe)\b/i.freeze
 
-  # The replies a FACE #<id> before a bare brawling ATTACK waits for (see
-  # #face_for_bare_attack): turned, already facing, refused while at melee with
-  # another creature, an id that is gone or never was there, a dead creature, and
-  # an id the game does not know.
   # The game's second line after a melee attack (and its whole answer to ENGAGE #<id>) at
   # a creature out of reach while this character is at melee with another creature:
   # 'You aren't close enough to attack.' then 'You will have to retreat from your current
   # melee first.' (Cithrin, 2026-12-20, at melee with a void-black moth too hidden to
   # pick). The engage cannot help, so #attack_melee holds that creature back instead
-  # (#melee_locked_ids).
+  # (#melee_locked_ids). Read through the MELEE_LOCK_FLAG Flag, not the last lines of
+  # the game text, so a line an earlier attack drew cannot count for this one.
   MELEE_LOCK_LINE = '^You will have to retreat from your current melee first'
+
+  # The Flag that catches MELEE_LOCK_LINE, reset by #attack_melee right before its attack
+  # (and kept through the engage after it, whose answer it can be).
+  MELEE_LOCK_FLAG = 'ct-melee-lock'
+
+  # The Flag that catches the game's out-of-reach answers to a melee attack ("You aren't
+  # close enough to attack.", "It would help if you were closer"), reset by #attack_melee
+  # right before its attack, so only this attack's answer engages.
+  OUT_OF_REACH_FLAG = 'ct-attack-out-of-reach'
 
   # Seconds #attack_melee passes over a creature after MELEE_LOCK_LINE, unless it closes to
   # melee on this character sooner. Attacking it again at once drew the same two lines
   # about every 0.7 seconds.
   MELEE_LOCK_HOLD = 10
 
+  # The replies a FACE #<id> before a bare brawling ATTACK waits for (see
+  # #face_for_bare_attack): turned, already facing, refused while at melee with
+  # another creature, an id that is gone or never was there, a dead creature, and
+  # an id the game does not know.
   BARE_ATTACK_FACE_REPLIES = [
     CTTargets::FACE_TURNED_REPLY, CTTargets::FACE_ALREADY_REPLY, CTTargets::FACE_TOO_CLOSE_REPLY,
     CTTargets::FACE_GONE_REPLY, CTTargets::FACE_DEAD_REPLY, CTTargets::NOT_FOUND_REPLY
@@ -7731,6 +7741,8 @@ class AttackProcess
     # The twang may follow other game text: a powershot that reveals a hidden creature arrives as
     # 'You point at <creature>, ruining its hiding place.With a loud twang, you let fly your stone!'.
     Flags.add('ct-powershot-ammo', CTGameLine.matcher("With a loud twang, you let fly your #{ammo_pattern}!"))
+    Flags.add(OUT_OF_REACH_FLAG, '^You aren\'t close enough to attack', '^It would help if you were closer')
+    Flags.add(MELEE_LOCK_FLAG, MELEE_LOCK_LINE)
     Flags.add('ct-ranged-loaded', "#{CTGameLine::LINE_START}You reach into", "#{CTGameLine::LINE_START}You reach down to your feet to load", "#{CTGameLine::LINE_START}You load", "#{CTGameLine::LINE_START}You carefully load", '^(?:<[^>]*>|[^"<])*?already loaded', '^(?:<[^>]*>|[^"<])*?in your hand')
     Flags.add('ct-using-repeating-crossbow', /^(?:<[^>]*>|[^"<])*?Your repeating crossbow/i, /^(?:<[^>]*>|[^"<])*?Your repeating arbalest/i, /^(?:<[^>]*>|[^"<])*?Your marksman's arbalest/i, /^(?:<[^>]*>|[^"<])*?Your assassin's crossbow/i, /^(?:<[^>]*>|[^"<])*?Your riot crossbow/i, /^(?:<[^>]*>|[^"<])*?You .* ammunition (chamber|store)/, /^(?:<[^>]*>|[^"<])*?already loaded with as much ammunition as it can hold/, /#{CTGameLine::LINE_START}You realize readying more than one/)
     # 'you stop aiming' may end a sentence: 'Since your left hand is now full, you stop aiming.'
@@ -7892,6 +7904,15 @@ class AttackProcess
     CTTargets.pickable(game_state.ignored_npcs, skip_ids) ? skip_ids : locked
   end
 
+  # Resets the Flags #attack_melee reads its attack's out-of-reach and lock answers from
+  # (OUT_OF_REACH_FLAG, MELEE_LOCK_FLAG).
+  #
+  # @return [void]
+  def reset_melee_reply_flags
+    Flags.reset(OUT_OF_REACH_FLAG)
+    Flags.reset(MELEE_LOCK_FLAG)
+  end
+
   # Holds +id+ back from melee attacks (see #melee_locked_ids).
   #
   # @param id [Integer] the creature that drew MELEE_LOCK_LINE
@@ -7921,6 +7942,7 @@ class AttackProcess
   #   and waits for roundtime.
   def attack_melee(charged_maneuver, game_state)
     waitrt?
+    reset_melee_reply_flags
 
     maneuver_success = false
     if charged_maneuver
@@ -7987,6 +8009,7 @@ class AttackProcess
         face_reply = bare ? face_for_bare_attack(creature) : nil
         next face_reply if face_reply
 
+        reset_melee_reply_flags
         DRC.bput(bare ? sent : CTTargets.command_at(sent, creature.id), CTTargets.id_reply_options, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, *CTTargets::ID_DROP_REPLIES)
       end
       unless target
@@ -8020,14 +8043,16 @@ class AttackProcess
       end
     end
 
-    if reget(5, '^You aren\'t close enough to attack', '^It would help if you were closer')
+    # Read from Flags reset right before this attack, so only its own answer counts.
+    if Flags[OUT_OF_REACH_FLAG]
       # At melee with another creature: an engage would only draw the same line, so the
-      # creature is held back instead. The line can come after the engage too.
-      if target && reget(5, MELEE_LOCK_LINE)
+      # creature is held back instead. The line can come after the engage too, or be the
+      # engage's own answer.
+      if target && Flags[MELEE_LOCK_FLAG]
         hold_melee_locked(target.id)
       else
         game_state.engage(prefer: target&.id)
-        hold_melee_locked(target.id) if target && reget(5, MELEE_LOCK_LINE)
+        hold_melee_locked(target.id) if target && Flags[MELEE_LOCK_FLAG]
       end
     else
       game_state.action_taken
@@ -12203,6 +12228,8 @@ before_dying do
   Flags.delete('ct-successful-skin')
   Flags.delete(LootProcess::OWN_SEARCH_FLAG)
   Flags.delete('ct-lodged')
+  Flags.delete(AttackProcess::OUT_OF_REACH_FLAG)
+  Flags.delete(AttackProcess::MELEE_LOCK_FLAG)
   Flags.delete('ct-parasite')
   Flags.delete('ct-engaged')
   Flags.delete('active-mitigation')
