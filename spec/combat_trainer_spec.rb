@@ -28654,6 +28654,18 @@ RSpec.describe 'CTTargets fallback when nothing is engaged with this character' 
     expect(CTTargets.pickable([]).id).to eq(901)
   end
 
+  # The main-stream copy of the room listing a DR log has on arrival (2026-11-23,
+  # mrhoribu's probe on #8504): a town guard listed beside the town green pond, whose
+  # link has a negative id like a player's. Nobody else is there.
+  it 'does not read the room listing the main stream carries, which links fixtures with negative ids' do
+    Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(70106134, 'guard', 'town guard', disengaged: true)])
+    deliver('<style id=""/>  You also see <pushBold/><pushBold/>a <a exist="70106134" noun="guard">town guard</a><popBold/><popBold/>, ' \
+            'the <a exist="-37" noun="pond">town green pond</a> and a <a exist="-36596" noun="board">public listings board</a>' + "\n")
+    deliver('Also here: <a exist="-10592168" noun="Tenuk">Tenuk</a>, near <a exist="70106134" noun="guard">town guard</a>.' + "\n")
+
+    expect(CTTargets.pickable([]).id).to eq(70106134)
+  end
+
   it 'keeps a preferred creature only while nothing ties it to another player' do
     Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true)])
     deliver(closes_on_player(902))
@@ -36575,7 +36587,9 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
       allow(CombatTrainer).to receive(:new)
         .and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
       CTTargets.watch_room_refresh
+      CTTargets.watch_other_engagement
       deliver(arrival)
+      expect(DownstreamHook.list).to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK)
 
       begin
         run_lic_entry('combat-trainer.lic', 'GameState')
