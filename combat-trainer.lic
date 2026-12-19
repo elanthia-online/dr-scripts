@@ -7587,6 +7587,15 @@ class AttackProcess
   # shot.
   FIRE_REPLY = /^[^"]*?\byou (fire|poach|snipe)\b/i.freeze
 
+  # The replies a FACE #<id> before a bare brawling ATTACK waits for (see
+  # #face_for_bare_attack): turned, already facing, refused while at melee with
+  # another creature, an id that is gone or never was there, a dead creature, and
+  # an id the game does not know.
+  BARE_ATTACK_FACE_REPLIES = [
+    CTTargets::FACE_TURNED_REPLY, CTTargets::FACE_ALREADY_REPLY, CTTargets::FACE_TOO_CLOSE_REPLY,
+    CTTargets::FACE_GONE_REPLY, CTTargets::FACE_DEAD_REPLY, CTTargets::NOT_FOUND_REPLY
+  ].freeze
+
   def initialize(settings)
     echo('New AttackProcess') if $debug_mode_ct
 
@@ -7594,6 +7603,9 @@ class AttackProcess
     @stow_blades_given_up = false
     # The id of the creature the last aim the game took named (see #aim); nil before one.
     @aim_target_id = nil
+    # The id of the creature this process last turned to by id before a bare brawling
+    # ATTACK (see #face_for_bare_attack); nil before one.
+    @bare_attack_faced_id = nil
 
     @fatigue_regen_action = settings.fatigue_regen_action
     echo("  @fatigue_regen_action: #{@fatigue_regen_action}") if $debug_mode_ct
@@ -7865,10 +7877,16 @@ class AttackProcess
 
       # The creature is picked again right before the send, with the id last: hiding and
       # choosing the verb (which can analyze) take time, and it may have died meanwhile.
-      # Whether it can be backstabbed is judged for that creature.
-      target, reply = CTTargets.at_live(game_state.ignored_npcs, command.split.first, skip_ids) do |creature|
+      # Whether it can be backstabbed is judged for that creature. An empty-handed ATTACK
+      # goes out without the id, after a turn to the creature (#bare_brawling_attack?);
+      # its gone and dead FACE replies are then the ones that pass the creature over.
+      bare = bare_brawling_attack?(game_state, command)
+      target, reply = CTTargets.at_live(game_state.ignored_npcs, bare ? 'face' : command.split.first, skip_ids) do |creature|
         sent = backstabbing && !game_state.stabbable?(creature.noun) ? location_command : command
-        DRC.bput(CTTargets.command_at(sent, creature.id), CTTargets.id_reply_options, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, *CTTargets::ID_DROP_REPLIES)
+        face_reply = bare ? face_for_bare_attack(creature) : nil
+        next face_reply if face_reply
+
+        DRC.bput(bare ? sent : CTTargets.command_at(sent, creature.id), CTTargets.id_reply_options, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, *CTTargets::ID_DROP_REPLIES)
       end
       unless target
         echo('attack_melee: the creature to attack is gone') if $debug_mode_ct
@@ -7886,7 +7904,9 @@ class AttackProcess
     # seconds when there is none to turn to.
     if reget(5, "^[^\"]*?#{MELEE_FLYING_TOO_HIGH}")
       @too_high_ids = too_high_ids | [target.id] if target && MELEE_FLYING_TOO_HIGH.casecmp?(reply.to_s)
-      outcome, = CTTargets.face_live(game_state.ignored_npcs, too_high_ids)
+      outcome, faced_id = CTTargets.face_live(game_state.ignored_npcs, too_high_ids)
+      # The next bare brawling ATTACK goes to the creature just turned to.
+      @bare_attack_faced_id = faced_id if outcome == :faced
       pause 5 unless outcome == :faced
     end
 
@@ -7910,6 +7930,63 @@ class AttackProcess
 
     fput('stow left') if DRC.left_hand && DRC.left_hand !~ /\b#{game_state.weapon_name}/i
     fput('stow right') if DRC.right_hand && DRC.right_hand !~ /\b#{game_state.weapon_name}/i
+  end
+
+  # Whether this melee attack goes out as a bare ATTACK, without the creature id:
+  # the plain ATTACK verb with empty hands (Brawling, not the brawling blowgun).
+  #
+  # With empty hands the game handles ATTACK #<id> differently from a bare ATTACK
+  # (seen in game, 2026-12-19, side by side at the creature faced):
+  # - ATTACK #<id> strikes with the punching hand whatever move it rolls: 'You kick
+  #   your armor-clad fist at a jeol moradu.  ...  The fist lands a hard hit ...',
+  #   where a bare ATTACK kicks with the foot ('The foot lands ...') and claws or
+  #   gouges with the fingers.
+  # - For some characters about 1 in 25-30 ATTACK #<id> draws no reply at all: no
+  #   attack line, no roundtime, no refusal. Each one waited out
+  #   CTTargets::ID_REPLY_TIMEOUT. A bare ATTACK at the same creature never did.
+  # Named brawling verbs and maneuvers (gouge, palmstrike) are not affected and keep
+  # the id; so does ATTACK with a weapon in hand.
+  #
+  # The bare ATTACK goes to the creature faced, so #attack_melee first turns to the
+  # creature it picked (#face_for_bare_attack): the pick stays the one
+  # CTTargets.pickable makes.
+  #
+  # @param game_state [GameState] the shared combat state
+  # @param command [String] the melee command #attack_melee built, e.g. 'attack',
+  #   'jab left', 'backstab'
+  # @return [Boolean] true for 'attack' while brawling
+  def bare_brawling_attack?(game_state, command)
+    command == 'attack' && game_state.brawling?
+  end
+
+  # Turns to a creature by id (FACE #<id>) before a bare brawling ATTACK, unless it is
+  # the creature this process last turned to: one FACE per new creature, not one per
+  # attack. The turn is remembered when the game says it turned or already faces it.
+  # Refused while at melee with another creature ('You are too closely engaged'), or
+  # with no reply in time, nothing is remembered and the ATTACK goes to the creature
+  # faced, which is then the one at melee.
+  #
+  # Another process can turn the character in between (a Tactics retry, a battle cry,
+  # a target_enemy spell); the bare ATTACK then goes to that creature, which those
+  # also pick with CTTargets.pickable, until the pick here changes.
+  #
+  # @param creature [Lich::DragonRealms::CreatureInstance] the creature
+  #   CTTargets.at_live picked
+  # @return [String, nil] the FACE reply when the creature is gone or dead (or the id
+  #   unknown), for CTTargets.at_live to pass it over with the 'face' replies; nil when
+  #   the ATTACK should go out
+  # @note Sends a game command (FACE #<id>) when the creature is a new one.
+  def face_for_bare_attack(creature)
+    return nil if @bare_attack_faced_id == creature.id
+
+    reply = DRC.bput(CTTargets.command_at('face', creature.id), { 'timeout' => CTTargets::FACE_REPLY_TIMEOUT }, *BARE_ATTACK_FACE_REPLIES)
+    if CTTargets::FACE_TURNED_REPLY.match?(reply) || CTTargets::FACE_ALREADY_REPLY.match?(reply)
+      @bare_attack_faced_id = creature.id
+      return nil
+    end
+    # 'Face what?' here only means the id was gone: no engage on that flag.
+    Flags.reset('ct-face-what') if CTTargets::FACE_GONE_REPLY.match?(reply)
+    CTTargets::DROP_TARGET.include?(CTTargets.target_reply('face', reply)) ? reply : nil
   end
 
   # Throws the thrown weapon at a live creature by id, `<verb>[ left] #<id>`, then gets it
