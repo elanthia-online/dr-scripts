@@ -3829,9 +3829,10 @@ class SafetyProcess
   #
   # The game line names the item, and a name can also mean another item of that
   # name. So the item is named by id when the hands as this method last saw them, a
-  # tick earlier, held exactly one item that has left the hand since and whose noun
-  # the line names (#dropped_item_id). Otherwise, as on the first tick, it is named
-  # as the line names it. Last, the hands are noted for the next tick.
+  # tick earlier, held exactly one item that has left the hand since and whose full
+  # name, or noun alone, the line gives (#dropped_item_id); a noun shared with a
+  # longer name the line gives is not enough. Otherwise, as on the first tick, it is
+  # named as the line names it. Last, the hands are noted for the next tick.
   #
   # @param game_state [GameState] sheathes and wields the whirlwind offhand around
   #   the pick-up
