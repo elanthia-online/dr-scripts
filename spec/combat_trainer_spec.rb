@@ -5583,10 +5583,10 @@ RSpec.describe LootProcess do
       allow(DRCI).to receive(:get_item?).and_return(true)
     end
 
+    # build_loot sets no loot_bodies and no autoloot container, so the corpse loot,
+    # the ground stow and the gem-pouch fill each return at their own gate and only
+    # the bundle step acts.
     def run_execute(instance, game_state)
-      allow(instance).to receive(:dispose_body)
-      allow(instance).to receive(:stow_lootables)
-      allow(instance).to receive(:fill_pouch_with_autolooter)
       instance.execute(game_state)
     end
 
@@ -5654,6 +5654,160 @@ RSpec.describe LootProcess do
     end
   end
 
+  # #execute with every step it calls left real: the corpse loot (dispose_body), the
+  # ground stow, the autoloot gem-pouch fill, and the return value the combat loop
+  # reads, where true makes the processes after LootProcess sit out the tick.
+  describe '#execute with its loot steps unstubbed' do
+    let(:corpse) { Lich::DragonRealms::CreatureInstance.new(111, 'rat', 'a giant rat', dead: true) }
+    let(:sent) { [] }
+
+    before(:each) do
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        'You search'
+      end
+    end
+
+    # A LootProcess that loots bodies at once (no loot delay, no last rites) and has
+    # nothing listed to pick up from the ground.
+    def looting_loot(**overrides)
+      build_loot(
+        loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0,
+        last_rites: false, last_rites_timer: Time.now, custom_loot_type: '',
+        looted_corpse_ids: [], skinned_corpse_ids: [], dissected_corpse_ids: [],
+        corpses_in_use: {}, corpses_searched_by_others: {}, corpses_in_use_lock: Mutex.new,
+        lootables: [], box_nouns: [], **overrides
+      )
+    end
+
+    # gs_double plus what the corpse loot reads, for a creature that is neither
+    # skinned nor dissected.
+    def looting_game_state(**attrs)
+      state = gs_double(need_bundle: false, dissectable?: false, skinnable?: false,
+                        necro_casting?: false, blessed_room: false, **attrs)
+      allow(state).to receive(:sheath_whirlwind_offhand)
+      allow(state).to receive(:wield_whirlwind_offhand)
+      state
+    end
+
+    describe 'the corpse loot' do
+      it 'loots the dead creature in the room by its id and marks the kill' do
+        Lich::DragonRealms::Creature._set_room([corpse])
+        game_state = looting_game_state
+
+        looting_loot.execute(game_state)
+
+        expect(sent).to eq(['loot #111'])
+        expect(game_state).to have_received(:mob_died=).with(true)
+      end
+
+      it 'loots the corpse once over two ticks while it lingers in the room' do
+        Lich::DragonRealms::Creature._set_room([corpse])
+        loot = looting_loot
+        game_state = looting_game_state
+
+        2.times { loot.execute(game_state) }
+
+        expect(sent).to eq(['loot #111'])
+      end
+
+      it 'sends no loot and marks no kill while the creature is still alive' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(111, 'rat', 'a giant rat')])
+        game_state = looting_game_state
+
+        looting_loot.execute(game_state)
+
+        expect(sent).to be_empty
+        expect(game_state).not_to have_received(:mob_died=).with(true)
+      end
+    end
+
+    describe 'the return value' do
+      {
+        'stowing'           => { stowing?: true },
+        'finishing a spell' => { finish_spell_casting?: true }
+      }.each do |label, state_attrs|
+        it "is true while #{label}" do
+          expect(looting_loot.execute(looting_game_state(**state_attrs))).to be(true)
+        end
+      end
+
+      it 'is false otherwise, after looting a corpse' do
+        Lich::DragonRealms::Creature._set_room([corpse])
+
+        expect(looting_loot.execute(looting_game_state)).to be(false)
+        expect(sent).to eq(['loot #111'])
+      end
+    end
+
+    describe 'the autoloot gem-pouch fill' do
+      let(:steps) { [] }
+
+      before(:each) do
+        allow(DRCI).to receive(:fill_gem_pouch_with_container) { steps << :fill }
+      end
+
+      def autoloot_loot(autoloot_gems: true)
+        looting_loot(
+          autoloot_container: 'satchel', autoloot_gems: autoloot_gems,
+          autoloot_fill_gem_pouch_timer: Time.now - 600, autoloot_fill_gem_pouch_delay: 300,
+          gem_pouch_adjective: 'suede', gem_pouch_noun: 'pouch',
+          full_pouch_container: 'rucksack', spare_gem_pouch_container: 'backpack', tie_pouch: true
+        )
+      end
+
+      def whirlwinding_game_state
+        state = looting_game_state(currently_whirlwinding: true)
+        allow(state).to receive(:sheath_whirlwind_offhand) { steps << :sheath }
+        allow(state).to receive(:wield_whirlwind_offhand) { steps << :wield }
+        state
+      end
+
+      it 'fills the gem pouch from the container when the left hand is empty' do
+        $left_hand = nil
+
+        autoloot_loot.execute(looting_game_state)
+
+        expect(DRCI).to have_received(:fill_gem_pouch_with_container)
+          .with('suede', 'pouch', 'satchel', 'rucksack', 'backpack', true).once
+      end
+
+      it 'leaves the pouch alone while the left hand holds something, outside a whirlwind' do
+        $left_hand = 'target shield'
+
+        autoloot_loot.execute(looting_game_state)
+
+        expect(DRCI).not_to have_received(:fill_gem_pouch_with_container)
+      end
+
+      it 'leaves the pouch alone when autoloot_gems is off, even with an empty left hand' do
+        $left_hand = nil
+
+        autoloot_loot(autoloot_gems: false).execute(looting_game_state)
+
+        expect(DRCI).not_to have_received(:fill_gem_pouch_with_container)
+      end
+
+      it 'puts the whirlwind offhand away for the fill and wields it again after' do
+        $left_hand = 'steel scimitar'
+
+        autoloot_loot.execute(whirlwinding_game_state)
+
+        expect(steps).to eq(%i[sheath fill wield])
+      end
+
+      it 'fills once over two ticks inside the fill delay' do
+        $left_hand = nil
+        loot = autoloot_loot
+        game_state = looting_game_state
+
+        2.times { loot.execute(game_state) }
+
+        expect(DRCI).to have_received(:fill_gem_pouch_with_container).once
+      end
+    end
+  end
+
   # After a tie, 'adjust my bundle' was resent until the game said "so that you
   # can more easily". A DRC.bput timeout ('') or any other reply resent it
   # forever inside the loot step, so the hunt hung there. The tie and
@@ -5715,8 +5869,6 @@ RSpec.describe LootProcess do
     def tie_bundle_through(via, lp, game_state)
       if via == '#execute'
         Flags['ct-successful-skin'] = true
-        allow(lp).to receive(:dispose_body)
-        allow(lp).to receive(:stow_lootables)
         lp.execute(game_state)
       else
         allow(lp).to receive(:corpse_present?).and_return(true)
@@ -6933,14 +7085,11 @@ RSpec.describe SafetyProcess do
     SafetyProcess.new(settings, equipment_manager)
   end
 
-  # Stub the rest of execute that runs after the safety branches
+  # Seeds what the bail-out chain reads (not bleeding or stunned, full health and
+  # concentration, Vanish answering) for an example to change. The housekeeping
+  # after the chain runs for real: with no flag set it does nothing, and at full
+  # health it neither exits nor retreats.
   def stub_post_safety(instance)
-    allow(instance).to receive(:check_item_recovery)
-    allow(instance).to receive(:tend_lodged)
-    allow(instance).to receive(:tend_parasite)
-    allow(instance).to receive(:active_mitigation)
-    allow(instance).to receive(:in_danger?).and_return(false)
-    allow(instance).to receive(:keep_away)
     allow(instance).to receive(:bleeding?).and_return(false)
     allow(instance).to receive(:stunned?).and_return(false)
     DRStats.health = 100
@@ -7158,16 +7307,6 @@ RSpec.describe SafetyProcess do
 
         expect($HUNTING_BUDDY).not_to have_received(:stop_hunting)
         expect($COMBAT_TRAINER).not_to have_received(:stop)
-      end
-
-      it 'still runs post-safety housekeeping during cleanup' do
-        instance = build_safety_process(stop_on_bleeding: true)
-        stub_post_safety(instance)
-        allow(instance).to receive(:bleeding?).and_return(true)
-
-        instance.execute(build_game_state(cleaning_up?: true))
-
-        expect(instance).to have_received(:tend_parasite)
       end
     end
 
@@ -7641,6 +7780,148 @@ RSpec.describe SafetyProcess do
 
           expect($COMBAT_TRAINER).to have_received(:stop).with(emergency: true, reason: :ct_stunned)
         end
+      end
+    end
+  end
+
+  # Every tick ends with the same housekeeping, whatever the bail-out chain decided:
+  # 'exit' below health_threshold, standing up, the flag-driven recoveries and dodges,
+  # then the danger retreats. These run it for real, on a SafetyProcess that initialize
+  # built, with none of its own steps stubbed. The bleeding, blood mite and engaged
+  # lines go through the real matchers; the engaged line is from game logs, the blood
+  # mite line is the wording the matcher expects.
+  describe 'the housekeeping at the end of #execute' do
+    include GameLineFeed
+
+    before(:each) do
+      DRStats.health = 100
+      allow(DRC).to receive(:fix_standing)
+      allow(DRC).to receive(:retreat)
+      allow(Script).to receive(:start_child).and_return(nil)
+    end
+
+    # build_game_state with a danger reader that returns what execute last wrote, as
+    # GameState's accessor does.
+    def tracking_game_state(**attrs)
+      state = build_game_state(**attrs)
+      allow(state).to receive(:danger=) { |value| allow(state).to receive(:danger).and_return(value) }
+      state
+    end
+
+    # What the tick sent with fput, oldest first.
+    def commands_sent
+      Array.new(sent_messages.size) { sent_messages.pop }
+    end
+
+    describe "'exit' below health_threshold" do
+      it "sends 'exit' at 19 health with health_threshold 20" do
+        DRStats.health = 19
+
+        registered_safety_process.execute(tracking_game_state)
+
+        expect(commands_sent).to eq(['exit'])
+      end
+
+      it "sends no 'exit' at exactly health_threshold 20" do
+        DRStats.health = 20
+
+        registered_safety_process.execute(tracking_game_state)
+
+        expect(commands_sent).to be_empty
+      end
+    end
+
+    describe 'standing up' do
+      it 'stands up when the tick finds the character off its feet' do
+        $standing = false
+
+        registered_safety_process.execute(tracking_game_state)
+
+        expect(DRC).to have_received(:fix_standing).once
+      end
+
+      it 'leaves a standing character alone' do
+        $standing = true
+
+        registered_safety_process.execute(tracking_game_state)
+
+        expect(DRC).not_to have_received(:fix_standing)
+      end
+    end
+
+    # The tick that escapes during the last kill, a clean-up tick (which skips the
+    # chain) and a normal tick that stops the hunt all reach the housekeeping.
+    {
+      'a last-kill tick that escapes for bleeding' => [{ finish_killing?: true }, true],
+      'a clean-up tick, which skips the stop'      => [{ cleaning_up?: true }, false],
+      'a normal tick that stops for bleeding'      => [{}, true]
+    }.each do |tick, (state_attrs, stops)|
+      it "still exits, stands up and runs ;tendme for a blood mite on #{tick}" do
+        DRStats.health = 19
+        $standing = false
+        $bleeding = true
+        safety = registered_safety_process
+        deliver('You notice a blood mite on your neck.')
+
+        safety.execute(tracking_game_state(**state_attrs))
+
+        expect(commands_sent).to eq(['exit'])
+        expect(DRC).to have_received(:fix_standing).once
+        expect(Script).to have_received(:start_child).with('tendme', '').once
+        if stops
+          expect($COMBAT_TRAINER).to have_received(:stop).with(emergency: true, reason: :bleeding)
+        else
+          expect($COMBAT_TRAINER).not_to have_received(:stop)
+        end
+      end
+    end
+
+    describe 'the danger retreat' do
+      it 'is not in danger at exactly 75 health: no retreat, and danger recorded as false' do
+        DRStats.health = 75
+        game_state = tracking_game_state
+
+        registered_safety_process.execute(game_state)
+
+        expect(DRC).not_to have_received(:retreat)
+        expect(game_state.danger).to be(false)
+      end
+
+      it 'retreats once and records the danger at 74 health' do
+        DRStats.health = 74
+        game_state = tracking_game_state
+
+        registered_safety_process.execute(game_state)
+
+        expect(DRC).to have_received(:retreat).once
+        expect(game_state.danger).to be(true)
+      end
+
+      # In danger, in_danger? has already run keep_away. A creature that closes in again
+      # while that retreat goes out is left for the next tick, not retreated from a
+      # second time on this one.
+      it 'retreats once while in danger when the creature closes again during the retreat' do
+        DRStats.health = 50
+        game_state = tracking_game_state(danger: true, retreating?: true)
+        safety = registered_safety_process
+        deliver('The jeol moradu closes to melee range on you!')
+        allow(DRC).to receive(:retreat) { deliver('The jeol moradu closes to melee range on you!') }
+
+        safety.execute(game_state)
+
+        expect(DRC).to have_received(:retreat).once
+        expect(Flags['ct-engaged']).to be_truthy
+      end
+
+      it 'does not retreat from a creature that closes in when not retreating, and keeps the flag' do
+        game_state = tracking_game_state(retreating?: false)
+        safety = registered_safety_process
+        deliver('The jeol moradu closes to melee range on you!')
+
+        safety.execute(game_state)
+
+        expect(DRC).not_to have_received(:retreat)
+        expect(Flags['ct-engaged']).to be_truthy
       end
     end
   end
