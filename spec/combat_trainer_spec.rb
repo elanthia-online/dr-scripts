@@ -6921,6 +6921,18 @@ RSpec.describe SafetyProcess do
     state
   end
 
+  # A real SafetyProcess, so the matchers under test are the ones initialize registers.
+  # Health threshold 20 and no Vanish, stun or concentration settings, so a tick at
+  # full health runs straight to the housekeeping steps.
+  def registered_safety_process(equipment_manager: double('EquipmentManager'))
+    allow(DRC).to receive(:message)
+    settings = OpenStruct.new(
+      health_threshold: 20, stop_hunting_if_bleeding: true, safety_exit_on_bleeding: false,
+      safety_exit_when_stunned: false, safety_concentration_minimum: nil, safety_escape_health_threshold: nil
+    )
+    SafetyProcess.new(settings, equipment_manager)
+  end
+
   # Stub the rest of execute that runs after the safety branches
   def stub_post_safety(instance)
     allow(instance).to receive(:check_item_recovery)
@@ -7640,16 +7652,6 @@ RSpec.describe SafetyProcess do
 
     include GameLineFeed
 
-    # A real SafetyProcess, so the matchers under test are the ones initialize registers.
-    def registered_safety_process
-      allow(DRC).to receive(:message)
-      settings = OpenStruct.new(
-        health_threshold: 20, stop_hunting_if_bleeding: true, safety_exit_on_bleeding: false,
-        safety_exit_when_stunned: false, safety_concentration_minimum: nil, safety_escape_health_threshold: nil
-      )
-      SafetyProcess.new(settings, double('EquipmentManager'))
-    end
-
     # Deliver the lines, run the mitigation step once, and return what was sent to the game.
     def commands_after(*lines)
       sent = []
@@ -7732,16 +7734,6 @@ RSpec.describe SafetyProcess do
 
   describe 'safety flags only hear the game' do
     include GameLineFeed
-
-    # A real SafetyProcess, so the matchers under test are the ones initialize registers.
-    def registered_safety_process
-      allow(DRC).to receive(:message)
-      settings = OpenStruct.new(
-        health_threshold: 20, stop_hunting_if_bleeding: true, safety_exit_on_bleeding: false,
-        safety_exit_when_stunned: false, safety_concentration_minimum: nil, safety_escape_health_threshold: nil
-      )
-      SafetyProcess.new(settings, double('EquipmentManager'))
-    end
 
     # The same text as other players' ESP, speech and whispers, plain and as raw XML.
     def player_shapes(text)
@@ -7833,6 +7825,348 @@ RSpec.describe SafetyProcess do
     it 'still retreats when tags sit inside the line, as around a bolded creature name' do
       run_steps_after('<pushBold/>The jeol moradu<popBold/> closes to melee range on you!')
       expect(DRC).to have_received(:retreat)
+    end
+
+    # ct-itemdropped is anchored with a bare '^', without the leading-tag allowance the
+    # flags above have, so it is not in their table. Neither line is in a log sample;
+    # these are the wordings the matchers expect.
+    describe 'ct-itemdropped (pick the item back up)' do
+      {
+        'hand-loss line' => 'Your steel broadsword falls to your feet.',
+        'lost-grip line' => 'You cannot maintain your grip on the steel broadsword, and it falls to the ground!'
+      }.each do |name, game_line|
+        it "picks the item back up after the #{name}" do
+          run_steps_after(game_line)
+
+          expect(DRCI).to have_received(:get_item_unsafe).with('steel broadsword')
+        end
+
+        it "ignores the #{name} inside every player-text shape" do
+          player_shapes(game_line).each_value { |line| run_steps_after(line) }
+
+          expect_no_action
+        end
+      end
+    end
+  end
+
+  # Each safety flag stays set until its step resets it, and SafetyProcess runs every
+  # tick, so a step that dropped its reset would repeat its bind, ;tendme, retreat or
+  # pick-up on every tick until the hunt ended. These use the real matchers and whole
+  # ticks: one game line, two ticks, one action. The engaged line is from game logs; the
+  # others are the wordings the matchers expect.
+  describe 'acting once on each safety flag' do
+    include GameLineFeed
+
+    let(:game_state) do
+      build_game_state.tap do |gs|
+        allow(gs).to receive(:sheath_whirlwind_offhand)
+        allow(gs).to receive(:wield_whirlwind_offhand)
+      end
+    end
+
+    before(:each) do
+      DRStats.health = 100
+      allow(DRCI).to receive(:get_item_unsafe).and_return(true)
+      allow(DRCI).to receive(:wear_item?).and_return(true)
+      allow(DRCH).to receive(:bind_wound)
+      allow(Script).to receive(:start_child).and_return(nil)
+      allow(DRC).to receive(:retreat)
+      allow(DRC).to receive(:bput)
+      allow(DRC).to receive(:beep)
+    end
+
+    # The five-line alarm SafetyProcess raises when an item it lost stays lost.
+    def expect_loss_alarm(item)
+      expect(DRC).to have_received(:message).with("UNABLE TO RECOVER FROM #{item} LOSS!").exactly(5).times
+      expect(DRC).to have_received(:beep).exactly(5).times
+    end
+
+    def expect_no_loss_alarm
+      expect(DRC).not_to have_received(:message).with(/UNABLE TO RECOVER/)
+      expect(DRC).not_to have_received(:beep)
+    end
+
+    describe 'ct-lodged' do
+      it 'binds the wound once over two ticks and clears the flag' do
+        safety = registered_safety_process
+        deliver('You feel pain from the bolt lodged in your right arm.')
+
+        2.times { safety.execute(game_state) }
+
+        expect(DRCH).to have_received(:bind_wound).with('right arm').once
+        expect(Flags['ct-lodged']).to be_falsey
+      end
+
+      it 'binds once when the same line arrives twice before a tick' do
+        safety = registered_safety_process
+        2.times { deliver('You feel pain from the bolt lodged in your right arm.') }
+
+        2.times { safety.execute(game_state) }
+
+        expect(DRCH).to have_received(:bind_wound).once
+      end
+
+      it 'binds again for a second lodged line that arrives after the first was bound' do
+        safety = registered_safety_process
+        deliver('You feel pain from the bolt lodged in your right arm.')
+        safety.execute(game_state)
+
+        deliver('You feel pain from the bolt lodged in your left leg.')
+        safety.execute(game_state)
+
+        expect(DRCH).to have_received(:bind_wound).twice
+        expect(DRCH).to have_received(:bind_wound).with('left leg')
+      end
+    end
+
+    describe 'ct-parasite' do
+      it 'runs ;tendme once over two ticks and clears the flag' do
+        safety = registered_safety_process
+        deliver('You notice a blood mite on your neck.')
+
+        2.times { safety.execute(game_state) }
+
+        expect(Script).to have_received(:start_child).with('tendme', '').once
+        expect(Flags['ct-parasite']).to be_falsey
+      end
+    end
+
+    describe 'ct-engaged' do
+      it 'retreats once over two ticks while retreating, and clears the flag' do
+        retreating_state = build_game_state(retreating?: true)
+        safety = registered_safety_process
+        deliver('The jeol moradu closes to melee range on you!')
+
+        2.times { safety.execute(retreating_state) }
+
+        expect(DRC).to have_received(:retreat).once
+        expect(Flags['ct-engaged']).to be_falsey
+      end
+
+      # in_danger? retreats first and then runs keep_away; with the engaged flag left
+      # set, keep_away would send a second retreat on the same tick.
+      it 'retreats once, not twice, when danger starts on the tick an engaged line came in' do
+        DRStats.health = 50
+        safety = registered_safety_process
+        deliver('The jeol moradu closes to melee range on you!')
+
+        safety.execute(game_state)
+
+        expect(DRC).to have_received(:retreat).once
+        expect(Flags['ct-engaged']).to be_falsey
+      end
+    end
+
+    describe 'active-mitigation' do
+      # Flags match case-insensitively, so a capitalised verb still sets the flag.
+      it 'sends the dodge verb in lower case once when the line capitalises it' do
+        safety = registered_safety_process
+        deliver('You believe you could Duck out of the way of the leucro, if you act quickly enough.')
+
+        2.times { safety.execute(game_state) }
+
+        expect(DRC).to have_received(:bput).with('duck leucro', any_args).once
+      end
+    end
+
+    describe 'ct-germshieldlost' do
+      it 'picks the shield up and wears it once over two ticks, and clears the flag' do
+        safety = registered_safety_process
+        deliver('It jerks the steel shield out of your hands!')
+
+        2.times { safety.execute(game_state) }
+
+        expect(DRCI).to have_received(:get_item_unsafe).once
+        expect(DRCI).to have_received(:wear_item?).with('shield').once
+        expect_no_loss_alarm
+        expect(Flags['ct-germshieldlost']).to be_falsey
+      end
+
+      it 'raises the loss alarm when the shield it picked up cannot be worn, and does not retry' do
+        allow(DRCI).to receive(:wear_item?).and_return(false)
+        safety = registered_safety_process
+        deliver('It jerks the steel shield out of your hands!')
+
+        2.times { safety.execute(game_state) }
+
+        expect(DRCI).to have_received(:get_item_unsafe).once
+        expect_loss_alarm('shield')
+        expect(Flags['ct-germshieldlost']).to be_falsey
+      end
+
+      it 'raises the loss alarm without trying to wear a shield it could not pick up' do
+        allow(DRCI).to receive(:get_item_unsafe).and_return(false)
+        safety = registered_safety_process
+        deliver('It jerks the steel shield out of your hands!')
+
+        safety.execute(game_state)
+
+        expect(DRCI).not_to have_received(:wear_item?)
+        expect_loss_alarm('shield')
+      end
+    end
+
+    describe 'ct-itemdropped' do
+      it 'picks the item up once over two ticks, without wearing it, and clears the flag' do
+        safety = registered_safety_process
+        deliver('Your steel broadsword falls to your feet.')
+
+        2.times { safety.execute(game_state) }
+
+        expect(DRCI).to have_received(:get_item_unsafe).once
+        expect(DRCI).not_to have_received(:wear_item?)
+        expect_no_loss_alarm
+        expect(Flags['ct-itemdropped']).to be_falsey
+      end
+
+      it 'takes the item named in the lost-grip line' do
+        registered_safety_process
+
+        deliver('You cannot maintain your grip on the steel broadsword, and it falls to the ground!')
+
+        expect(Flags['ct-itemdropped'][:item]).to eq('steel broadsword')
+      end
+
+      it 'puts the whirlwind offhand away before the pick-up and wields it again after' do
+        steps = []
+        allow(game_state).to receive(:sheath_whirlwind_offhand) { steps << :sheath_offhand }
+        allow(DRCI).to receive(:get_item_unsafe) { steps << :pick_up; true }
+        allow(game_state).to receive(:wield_whirlwind_offhand) { steps << :wield_offhand }
+        safety = registered_safety_process
+        deliver('Your steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(steps).to eq(%i[sheath_offhand pick_up wield_offhand])
+      end
+
+      it 'raises the loss alarm when the pick-up fails, clears the flag and still wields the offhand again' do
+        allow(DRCI).to receive(:get_item_unsafe).and_return(false)
+        safety = registered_safety_process
+        deliver('Your steel broadsword falls to your feet.')
+
+        2.times { safety.execute(game_state) }
+
+        expect(DRCI).to have_received(:get_item_unsafe).once
+        expect_loss_alarm('steel broadsword')
+        expect(game_state).to have_received(:wield_whirlwind_offhand).once
+        expect(Flags['ct-itemdropped']).to be_falsey
+      end
+
+      it 'frees the other hand for the pick-up, then takes back what that hand held, with no swap' do
+        steps = []
+        equipment_manager = double('EquipmentManager')
+        allow(equipment_manager).to receive(:stow_weapon) do |item|
+          steps << [:stow, item]
+          $left_hand = nil
+          true
+        end
+        allow(DRCI).to receive(:get_item_unsafe) do
+          steps << :pick_up
+          $right_hand = 'steel broadsword'
+          true
+        end
+        allow(equipment_manager).to receive(:wield_weapon?) do |item|
+          steps << [:wield, item]
+          $left_hand = 'target shield'
+          true
+        end
+        $left_hand = 'target shield'
+        safety = registered_safety_process(equipment_manager: equipment_manager)
+        allow(safety).to receive(:fput)
+        deliver('Your steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(steps).to eq([[:stow, 'target shield'], :pick_up, [:wield, 'target shield']])
+        expect(safety).not_to have_received(:fput).with('swap')
+      end
+
+      it 'swaps hands when the two items come back in each other\'s hand' do
+        equipment_manager = double('EquipmentManager')
+        allow(equipment_manager).to receive(:stow_weapon) { $left_hand = nil; true }
+        allow(DRCI).to receive(:get_item_unsafe) { $left_hand = 'steel broadsword'; true }
+        allow(equipment_manager).to receive(:wield_weapon?) { $right_hand = 'target shield'; true }
+        $left_hand = 'target shield'
+        safety = registered_safety_process(equipment_manager: equipment_manager)
+        allow(safety).to receive(:fput)
+        deliver('Your steel broadsword falls to your feet.')
+
+        safety.execute(game_state)
+
+        expect(safety).to have_received(:fput).with('swap').once
+      end
+    end
+  end
+
+  # The Vanish and stunned exits compare health with '<': exactly at the threshold the
+  # hunt goes on, one point under it stops.
+  describe 'escape thresholds and the stun wait' do
+    context 'with a Thief who knows Vanish and safety_escape_health_threshold 90' do
+      before(:each) do
+        DRStats.guild = 'Thief'
+        DRSpells._set_known_spells({ 'Vanish' => true })
+      end
+
+      it 'keeps hunting, without Vanish, at exactly 90 health' do
+        run_safety_tick(health: 90, safety_escape_health_threshold: 90)
+
+        expect(DRCA).not_to have_received(:activate_khri?)
+        expect($COMBAT_TRAINER).not_to have_received(:stop)
+      end
+
+      it 'vanishes and stops at 89 health' do
+        run_safety_tick(health: 89, safety_escape_health_threshold: 90)
+
+        expect(DRCA).to have_received(:activate_khri?).with(false, 'Vanish')
+        expect($COMBAT_TRAINER).to have_received(:stop).with(emergency: true, reason: :ct_vanish)
+      end
+
+      # Khri cannot be activated while stunned, so the Vanish waits for the stun to pass.
+      it 'waits out a stun before activating Vanish' do
+        safety = build_safety_process(safety_escape_health_threshold: 90)
+        stub_post_safety(safety)
+        stun_pauses_left = 2
+        allow(safety).to receive(:stunned?) { stun_pauses_left.positive? }
+        allow(safety).to receive(:pause) { stun_pauses_left -= 1 }
+        stunned_at_vanish = nil
+        allow(DRCA).to receive(:activate_khri?) do
+          stunned_at_vanish = stun_pauses_left.positive?
+          true
+        end
+
+        safety.execute(build_game_state)
+
+        expect(safety).to have_received(:pause).with(0.1).twice
+        expect(stunned_at_vanish).to be(false)
+      end
+    end
+
+    context 'with safety_exit_when_stunned and no escape threshold (the 80 floor)' do
+      it 'keeps hunting when stunned at exactly 80 health' do
+        run_safety_tick(safety_exit_when_stunned: true, stop_on_bleeding: false, stunned: true, health: 80)
+
+        expect($COMBAT_TRAINER).not_to have_received(:stop)
+      end
+
+      it 'stops when stunned at 79 health' do
+        run_safety_tick(safety_exit_when_stunned: true, stop_on_bleeding: false, stunned: true, health: 79)
+
+        expect($COMBAT_TRAINER).to have_received(:stop).with(emergency: true, reason: :ct_stunned)
+      end
+    end
+
+    context 'when bleeding with no bleed stop and no heal-over-time' do
+      it 'leaves ;tendme alone when no wound is tendable' do
+        allow(DRCH).to receive(:has_tendable_bleeders?).and_return(false)
+        allow(Script).to receive(:start_child).and_return(nil)
+
+        run_safety_tick(stop_on_bleeding: false, bleeding: true)
+
+        expect(DRCH).to have_received(:has_tendable_bleeders?)
+        expect(Script).not_to have_received(:start_child)
+      end
     end
   end
 end
