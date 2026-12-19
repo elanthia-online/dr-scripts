@@ -7662,6 +7662,15 @@ class AttackProcess
   # right before its attack, so only this attack's answer engages.
   OUT_OF_REACH_FLAG = 'ct-attack-out-of-reach'
 
+  # OUT_OF_REACH_FLAG's patterns. Flags match the raw line, which can start with tags (an
+  # attack from hiding: "<indicator id='IconHIDDEN' visible='n'/>You aren't close enough
+  # to attack."), so they allow leading tags (CTGameLine::LINE_START) but no speech.
+  OUT_OF_REACH_PATTERNS = ["#{CTGameLine::LINE_START}You aren't close enough to attack",
+                           "#{CTGameLine::LINE_START}It would help if you were closer"].freeze
+
+  # MELEE_LOCK_FLAG's pattern, with leading tags allowed the same way.
+  MELEE_LOCK_PATTERN = CTGameLine.matcher(MELEE_LOCK_LINE)
+
   # Seconds #attack_melee passes over a creature after MELEE_LOCK_LINE, unless it closes to
   # melee on this character sooner. Attacking it again at once drew the same two lines
   # about every 0.7 seconds.
@@ -7741,8 +7750,8 @@ class AttackProcess
     # The twang may follow other game text: a powershot that reveals a hidden creature arrives as
     # 'You point at <creature>, ruining its hiding place.With a loud twang, you let fly your stone!'.
     Flags.add('ct-powershot-ammo', CTGameLine.matcher("With a loud twang, you let fly your #{ammo_pattern}!"))
-    Flags.add(OUT_OF_REACH_FLAG, '^You aren\'t close enough to attack', '^It would help if you were closer')
-    Flags.add(MELEE_LOCK_FLAG, MELEE_LOCK_LINE)
+    Flags.add(OUT_OF_REACH_FLAG, *OUT_OF_REACH_PATTERNS)
+    Flags.add(MELEE_LOCK_FLAG, MELEE_LOCK_PATTERN)
     Flags.add('ct-ranged-loaded', "#{CTGameLine::LINE_START}You reach into", "#{CTGameLine::LINE_START}You reach down to your feet to load", "#{CTGameLine::LINE_START}You load", "#{CTGameLine::LINE_START}You carefully load", '^(?:<[^>]*>|[^"<])*?already loaded', '^(?:<[^>]*>|[^"<])*?in your hand')
     Flags.add('ct-using-repeating-crossbow', /^(?:<[^>]*>|[^"<])*?Your repeating crossbow/i, /^(?:<[^>]*>|[^"<])*?Your repeating arbalest/i, /^(?:<[^>]*>|[^"<])*?Your marksman's arbalest/i, /^(?:<[^>]*>|[^"<])*?Your assassin's crossbow/i, /^(?:<[^>]*>|[^"<])*?Your riot crossbow/i, /^(?:<[^>]*>|[^"<])*?You .* ammunition (chamber|store)/, /^(?:<[^>]*>|[^"<])*?already loaded with as much ammunition as it can hold/, /#{CTGameLine::LINE_START}You realize readying more than one/)
     # 'you stop aiming' may end a sentence: 'Since your left hand is now full, you stop aiming.'
@@ -11105,6 +11114,9 @@ class GameState
     end
 
     if Flags['ct-attack-out-of-range']
+      # The same line set AttackProcess's out-of-reach Flag, and this engage answers it:
+      # cleared, so #attack_melee does not engage again after the maneuver.
+      Flags.reset(AttackProcess::OUT_OF_REACH_FLAG)
       # The shield rush engage may start goes to this creature too, passing over the same
       # ones. Engaging and then sending again (rather than leaving the send to the next
       # pass) is kept on purpose: in the fleet's logs about one in five of these sends
