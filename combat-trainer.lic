@@ -4076,8 +4076,12 @@ class SpellProcess
 
   # How many times one prepared spell's target pattern is moved
   # (#retarget_pattern) before the spell is dropped. Each move is one
-  # TARGET #<id>, so a creature roster that lags the game, or a TARGET the
-  # game does not take, cannot hold a prepared spell for long.
+  # #retarget_pattern call, which sends up to CTTargets::RETARGET_LIMIT
+  # TARGET #<id>, another only after an answer that a creature is dead or
+  # gone (the game gives those at once). At most PATTERN_RETARGET_LIMIT times
+  # CTTargets::RETARGET_LIMIT (9) TARGETs go out per prepared spell, so a
+  # creature roster that lags the game, or a TARGET the game does not take,
+  # cannot hold a prepared spell for long.
   PATTERN_RETARGET_LIMIT = 3
 
   # Why a prepared target spell is not cast at the creature its pattern sits
@@ -4851,10 +4855,13 @@ class SpellProcess
   # @param game_state [GameState] the shared combat state (is_offense_allowed?)
   # @param reason [Symbol] why the pattern creature is unusable, a key of
   #   PATTERN_TARGET_UNUSABLE
-  # @return [Boolean] true when TARGET #<id> was sent and the spell stays
-  #   prepared; false when no creature can be picked or no move is left
-  # @note Sends a game command (TARGET #<id>) and waits up to
-  #   RETARGET_REPLY_TIMEOUT seconds for its reply.
+  # @return [Boolean] true when TARGET #<id> was sent: the spell stays
+  #   prepared unless the game answered that none is
+  #   (RETARGET_NO_SPELL_REPLY), and then ct-spelllost abandons it on the
+  #   next tick; false when no creature can be picked or no move is left
+  # @note Sends up to CTTargets::RETARGET_LIMIT game commands (TARGET #<id>),
+  #   another only after an answer that the creature is dead or gone; each
+  #   waits up to RETARGET_REPLY_TIMEOUT seconds for its reply.
   def retarget_pattern(game_state, reason)
     return false if @pattern_retargets.to_i >= PATTERN_RETARGET_LIMIT
     return false unless game_state.is_offense_allowed? || @prepared_spell&.[]('harmless')

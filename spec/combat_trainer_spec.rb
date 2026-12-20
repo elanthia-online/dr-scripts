@@ -22614,6 +22614,22 @@ RSpec.describe 'Spell and ability flags match only the game line' do
           .with("Spell SV: TARGET #46502895 moved no pattern (got '#{dead_reply_text}'); the creature its target pattern is on is dead, trying again next tick.")
       end
 
+      # PATTERN_RETARGET_LIMIT (3) moves of up to CTTargets::RETARGET_LIMIT (3)
+      # TARGETs each, while the roster still shows the dead creatures alive.
+      it 'sends nine TARGETs at most per prepared spell when every creature answers that it is already dead, then drops the spell' do
+        ids = [46_502_830, 46_502_894, 46_502_895, 46_502_896]
+        target_replies_by_command(ids.to_h { |id| ["target ##{id}", { text: [dead_reply_text] }] })
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), *ids.map { |id| live_moradu(id) })
+
+        4.times { process.execute(game_state) }
+
+        expect(sent).to eq((['target #46502830', 'target #46502894', 'target #46502895'] * 3) + ['release spell', 'release mana'])
+        expect(game_state.casting).to be false
+      end
+
       it 'moves the pattern to the next creature when TARGET answers that the id is gone' do
         target_replies_by_command('target #46502830' => { text: ['I could not find what you were referring to.'] },
                                   'target #46502894' => { raw: [next_moradu_raw], text: [moradu_text] })
