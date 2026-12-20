@@ -29249,11 +29249,6 @@ RSpec.describe 'CTTargets picking a preferred creature' do
   end
 end
 
-# CTTargets and creatures whose name has not arrived yet. <crtrStatus>
-# registers a creature by id first, with no noun and no name; the name comes
-# later from the room objects or assess. Until then no ignored_npcs entry can
-# match it, so an ignored summon (an Empath's Guardian Spirit 'alfar warrior'
-# carries hostile="1", like an ordinary creature) would pass the filter.
 # The game's own pick for a bare command, read from 3,872 auto-turns in the
 # fleet logs (2026-12-19): a creature engaged with you first, else the first
 # creature there. <crtrStatus disengaged="1"> marks a creature that is not
@@ -29744,6 +29739,11 @@ RSpec.describe 'CTTargets preferring an engaged creature at melee' do
   end
 end
 
+# CTTargets and creatures whose name has not arrived yet. <crtrStatus>
+# registers a creature by id first, with no noun and no name; the name comes
+# later from the room objects or assess. Until then no ignored_npcs entry can
+# match it, so an ignored summon (an Empath's Guardian Spirit 'alfar warrior'
+# carries hostile="1", like an ordinary creature) would pass the filter.
 RSpec.describe 'CTTargets.unignored with a name-less creature' do
   let(:warrior) { Lich::DragonRealms::CreatureInstance.new(41_853_452, nil, nil, noun_from_server: false) }
   let(:mob) { Lich::DragonRealms::CreatureInstance.new(902, 'moradu', 'jeol moradu') }
