@@ -103,7 +103,7 @@ module CTTargets
   # TARGET #<id>, which moves a prepared spell's target pattern
   # (SpellProcess#retarget_pattern), at a creature that has died: 'There is no
   # need to target a jeol moradu.  It is already dead.' (seen in game, with two
-  # spaces between the sentences), most often when another character's blow
+  # spaces between the sentences), for example when another character's blow
   # killed the creature between the pick and the send. {.target_reply} reads it
   # as :dead for TARGET, so {.at_live} moves on to the next creature.
   TARGET_DEAD_REPLY = /^[^"]*?There is no need to target .+?\.  It is already dead\./.freeze
