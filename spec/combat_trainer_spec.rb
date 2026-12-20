@@ -22534,6 +22534,119 @@ RSpec.describe 'Spell and ability flags match only the game line' do
           .with('Spell SV: TARGET #46502830 moved no pattern (no reply in 3 seconds); the creature its target pattern is on is dead, trying again next tick.')
       end
 
+      # The game's answer to TARGET #<id> at a creature that died after the
+      # roster last showed it alive, as bput reads it (Saelia's log, 2026-12-20
+      # 21:51:47; the creature's name and the "It" are links in the raw line).
+      dead_reply_text = 'There is no need to target a jeol moradu.  It is already dead.'
+
+      # TARGET #<id> sent just as the pattern dissipated with its creature
+      # (Saelia's log, 2026-12-21 06:55:29): the loss line, then this answer.
+      spell_lost_raw = '<spell>None</spell>Your pattern dissipates with the loss of your target.'
+      no_spell_text = 'You must be preparing a spell in order to target it!'
+
+      next_moradu_raw = 'You begin to weave mana lines into a target pattern around ' \
+                        '<pushBold/>a <a exist="46502894" noun="moradu">jeol moradu</a><popBold/>.'
+
+      # Each TARGET #<id> gets the lines +by_command+ lists for that command
+      # (raw: raw XML the hooks and flags read; text: the lines bput reads), or
+      # no reply in time when it lists none; release commands get the release reply.
+      def target_replies_by_command(by_command)
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          if command.start_with?('target ')
+            replies = by_command.fetch(command, {})
+            Array(replies[:raw]).each { |raw| deliver(raw) }
+            game_reply(Array(replies[:text]), patterns)
+          else
+            'You let your concentration lapse'
+          end
+        end
+      end
+
+      it 'moves the pattern to the next creature at once when TARGET answers that the creature is already dead' do
+        target_replies_by_command('target #46502830' => { text: [dead_reply_text] },
+                                  'target #46502894' => { raw: [next_moradu_raw], text: [moradu_text] })
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu, live_moradu(46_502_894))
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830', 'target #46502894'])
+        expect(game_state.casting).to be true
+        expect(DRC).to have_received(:message).with('Re-targeting spell SV at jeol moradu (#46502894): the creature its target pattern was on is dead.')
+        expect(DRC).not_to have_received(:message).with(/moved no pattern/)
+
+        Flags['ct-spellcast'] = true
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830', 'target #46502894', 'cast #46502894'])
+      end
+
+      it 'drops the spell when the only creature it could move to answers that it is already dead' do
+        target_replies_by_command('target #46502830' => { text: [dead_reply_text] })
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu)
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830', 'release spell', 'release mana'])
+        expect(game_state.casting).to be false
+        expect(DRC).to have_received(:message).with('Dropping spell SV: the creature its target pattern is on is dead.')
+      end
+
+      it 'sends TARGET to three creatures at most in one tick when each answers that it is already dead' do
+        ids = [46_502_830, 46_502_894, 46_502_895, 46_502_896]
+        target_replies_by_command(ids.to_h { |id| ["target ##{id}", { text: [dead_reply_text] }] })
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), *ids.map { |id| live_moradu(id) })
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830', 'target #46502894', 'target #46502895'])
+        expect(game_state.casting).to be true
+        expect(DRC).to have_received(:message)
+          .with("Spell SV: TARGET #46502895 moved no pattern (got '#{dead_reply_text}'); the creature its target pattern is on is dead, trying again next tick.")
+      end
+
+      it 'moves the pattern to the next creature when TARGET answers that the id is gone' do
+        target_replies_by_command('target #46502830' => { text: ['I could not find what you were referring to.'] },
+                                  'target #46502894' => { raw: [next_moradu_raw], text: [moradu_text] })
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu, live_moradu(46_502_894))
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830', 'target #46502894'])
+        expect(DRC).to have_received(:message).with('Re-targeting spell SV at jeol moradu (#46502894): the creature its target pattern was on is dead.')
+      end
+
+      # The loss line set ct-spelllost, so the next tick abandons the spell
+      # ("clears all of the abandoned spell's casting state on the loss line"
+      # above); this tick releases nothing and tries no other creature.
+      it 'stops waiting and tries no other creature when TARGET answers that no spell is prepared' do
+        target_replies_by_command('target #46502830' => { raw: [spell_lost_raw], text: [no_spell_text] })
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu, live_moradu(46_502_894))
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830'])
+        expect(DRC).to have_received(:message)
+          .with("Spell SV: TARGET #46502830 found no spell prepared (got 'You must be preparing a spell in order to target it'); the spell is gone, so there is no pattern to move.")
+        expect(DRC).not_to have_received(:message).with(/moved no pattern/)
+        expect(Flags['ct-spelllost']).to be_truthy
+      end
+
       # ignored_npcs means combat-trainer never acts on that creature; a bare
       # 'target' prep lets the game put the pattern on it all the same.
       it 'moves the pattern off a live creature that ignored_npcs leaves alone' do
@@ -22790,10 +22903,30 @@ RSpec.describe 'Spell and ability flags match only the game line' do
         expect(matches?('< You begin to weave mana lines into a target pattern around a jeol moradu.')).to be true
       end
 
+      it 'matches the answers at a dead creature, at a gone id, and with no spell prepared' do
+        expect(matches?('There is no need to target a jeol moradu.  It is already dead.')).to be true
+        expect(matches?('There is no need to target a void-black umbral moth.  It is already dead.')).to be true
+        expect(matches?('I could not find what you were referring to.')).to be true
+        expect(matches?('The jeol moradu is already quite dead.')).to be true
+        expect(matches?('You must be preparing a spell in order to target it!')).to be true
+      end
+
       it 'does not match another player quoting them in speech or ESP' do
         expect(matches?('Qizhan says, "You begin to weave mana lines into a target pattern around a moth."')).to be false
         expect(matches?('[General][Qizhan] "Your formation of a targeting pattern around a moth has completed."')).to be false
         expect(matches?('Qizhan asks, "There is nothing else to face?"')).to be false
+        expect(matches?('Qizhan says, "There is no need to target a jeol moradu.  It is already dead."')).to be false
+        expect(matches?('[General][Qizhan] "There is no need to target a moth.  It is already dead."')).to be false
+        expect(matches?('Qizhan says, "You must be preparing a spell in order to target it!"')).to be false
+        expect(matches?('[General][Qizhan] "You must be preparing a spell in order to target it!"')).to be false
+      end
+
+      # Only the first two mean the pattern moved (#retarget_message says so).
+      it 'counts none of the other answers as the pattern moving' do
+        others = ['There is nothing else to face!', 'There is no need to target a jeol moradu.  It is already dead.',
+                  'I could not find what you were referring to.', 'You must be preparing a spell in order to target it!']
+
+        expect(others.select { |line| SpellProcess::RETARGET_PATTERN_REPLIES.any? { |pattern| pattern.match?(line) } }).to be_empty
       end
     end
   end
@@ -28680,6 +28813,31 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
         expect(CTTargets.target_reply(verb, %(Evro says, "#{line}"))).to be_nil, "#{verb} said"
         expect(CTTargets.target_reply(verb, %([General][Evro] "#{line}"))).to be_nil, "#{verb} over ESP"
       end
+    end
+  end
+
+  # TARGET #<id> moves a prepared spell's target pattern
+  # (SpellProcess#retarget_pattern). Seen in game: Saelia's log, 2026-12-20
+  # 21:51:47, at a jeol moradu that had died after the roster last showed it.
+  describe '.target_reply for TARGET at a creature that has died' do
+    line = 'There is no need to target a jeol moradu.  It is already dead.'
+
+    it 'reads "There is no need to target ... It is already dead." as dead' do
+      expect(CTTargets.target_reply('target', line)).to eq(:dead)
+    end
+
+    it 'keeps that answer to TARGET' do
+      expect(CTTargets.target_reply('face', line)).to be_nil
+      expect(CTTargets.target_reply('engage', line)).to be_nil
+    end
+
+    it 'reads the answer with no spell prepared as nothing to drop, since another creature would not help' do
+      expect(CTTargets.target_reply('target', 'You must be preparing a spell in order to target it!')).to be_nil
+    end
+
+    it 'is nil when another player quotes it, by speech or ESP' do
+      expect(CTTargets.target_reply('target', %(Evro says, "#{line}"))).to be_nil
+      expect(CTTargets.target_reply('target', %([General][Evro] "#{line}"))).to be_nil
     end
   end
 
