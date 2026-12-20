@@ -871,9 +871,9 @@ class Craft
     ids.sum { |id| count_herb_stack(id) }
   end
 
-  # Whether a supply (the catalyst) is carried: in hand, or directly in an
-  # open container a get reaches ({#herb_reachable?}), in one inventory
-  # feed listing, by its name: the name's last word is the item's noun (a
+  # Whether a supply (the catalyst) is carried where a plain get by name
+  # reaches ({#supply_reachable?}), in one inventory feed listing, by its
+  # name: the name's last word is the item's noun (a
   # trailing "s" aside) and each other word is a word of its full name
   # ("coal nugget" names "a massive coal nugget", and "water" no
   # waterskin, as the game's TAP would). With no listing it is
@@ -892,8 +892,22 @@ class Craft
 
     snapshot.all.any? do |item|
       item.noun.to_s.downcase.delete_suffix('s') == words.last.delete_suffix('s') && (words[0..-2] - herb_full_name(item).split).empty? &&
-        (item.held? || herb_reachable?(item))
+        supply_reachable?(item)
     end
+  end
+
+  # Whether a plain get by name (`get my coal nugget`) reaches a feed item:
+  # it is in hand, or directly in an open container worn on the character.
+  # A nugget one container deeper (in a box in a worn bag) is not reached,
+  # nor one in a container held in hand. The rule of remedy.lic's
+  # Remedy.supply_reachable?, which remedy's own supply check uses.
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @return [Boolean]
+  def supply_reachable?(item)
+    return true if item.held?
+
+    herb_reachable?(item) && item.parent_item.worn?
   end
 
   # The base-ingredients.yaml entry a recipe herb names: the one ingredient

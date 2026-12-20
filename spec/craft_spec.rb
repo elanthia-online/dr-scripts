@@ -187,7 +187,7 @@ RSpec.describe Craft do
       end
 
       it 'looks for the catalyst in one feed listing, with no TAP' do
-        bag = double('feed duffel bag', id: '77343474', noun: 'bag', container?: true, closed?: false, in_selector: nil)
+        bag = double('feed duffel bag', id: '77343474', noun: 'bag', container?: true, closed?: false, in_selector: nil, worn?: true, held?: false)
         nugget = double('feed nugget', id: '79862047', long: 'a massive coal nugget', name: 'a massive coal nugget', noun: 'nugget',
                                        relation: 'in', parent_item: bag, held?: false)
         allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: [nugget]))
@@ -195,6 +195,31 @@ RSpec.describe Craft do
         expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error
         expect(DRCI).not_to have_received(:exists?).with('coal nugget')
         expect(craft).not_to have_received(:money_for_training?)
+      end
+
+      # The 2026-12-20 reported log's shape, for the nugget: an item in a
+      # container inside a worn container is out of reach of `get my coal
+      # nugget` (the holy water, in a silver vial in the worn backpack, was
+      # out of reach of `get my water`). craft then makes sure of the coins
+      # for one, as when none is carried.
+      it 'counts no catalyst in a box inside the worn bag, and makes sure of the coins for one' do
+        bag = double('feed duffel bag', id: '77343474', noun: 'bag', container?: true, closed?: false, in_selector: nil, worn?: true, held?: false)
+        box = double('feed box', id: '77343475', noun: 'box', container?: true, closed?: false, in_selector: nil, worn?: false, held?: false,
+                                 relation: 'in', parent_item: bag)
+        nugget = double('feed nugget', id: '79862047', long: 'a massive coal nugget', name: 'a massive coal nugget', noun: 'nugget',
+                                       relation: 'in', parent_item: box, held?: false)
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: [nugget]))
+        expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error
+        expect(craft).to have_received(:money_for_training?).with(4000, 'Alchemy')
+      end
+
+      it 'counts a catalyst in a container held in hand as not carried' do
+        pouch = double('feed pouch', id: '77343476', noun: 'pouch', container?: true, closed?: false, in_selector: nil, worn?: false, held?: true)
+        nugget = double('feed nugget', id: '79862047', long: 'a massive coal nugget', name: 'a massive coal nugget', noun: 'nugget',
+                                       relation: 'in', parent_item: pouch, held?: false)
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: [nugget]))
+        expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error
+        expect(craft).to have_received(:money_for_training?).with(4000, 'Alchemy')
       end
 
       it 'finds it in the right hand too' do
