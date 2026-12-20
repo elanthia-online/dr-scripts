@@ -7921,6 +7921,39 @@ RSpec.describe AttackProcess do
       expect(sent).to eq(['bob #46502818', 'face #46502818'])
     end
 
+    it 'clears the ct-face-what flag when the resend after the turn gets "Face what?", so the next tick does not engage' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+      attack = build_attack(fatigue_regen_action: 'bob')
+      bob_replies = [[refused], ['Face what?']]
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        if command == 'face #46502818'
+          game_reply([turned], patterns)
+        else
+          lines = bob_replies.shift
+          deliver('Face what?') if lines == ['Face what?']
+          game_reply(lines, patterns)
+        end
+      end
+
+      attack.execute(gs_double(fatigue_low?: true))
+
+      expect(bob_replies).to be_empty
+      expect(Flags['ct-face-what']).to be_falsey
+    end
+
+    it 'ends the wait on analyze\'s "You fail to find any holes", which has no roundtime' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+      attack = build_attack(fatigue_regen_action: 'analyze')
+      no_holes = "You fail to find any holes in the jeol moradu's defenses."
+      calls = bput_calls('analyze #46502818' => [no_holes])
+
+      attack.execute(gs_double(fatigue_low?: true))
+
+      command, args = calls.first
+      expect(command).to eq('analyze #46502818')
+      expect(game_reply([no_holes], args)).to eq('You fail to find any holes')
+    end
+
     it 'sends a fatigue regen action that names no creature as written, through fput' do
       Lich::DragonRealms::Creature._set_room([moradu(46502818)])
       attack = build_attack(fatigue_regen_action: 'hide')
