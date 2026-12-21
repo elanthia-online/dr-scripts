@@ -3,6 +3,15 @@
 =end
 
 class MoonMagery
+  # A room title line, as a locate vision shows it. With the game's ShowRoomID
+  # option on, the room's UID follows the title: "[Title] (230008)", or
+  # "[Title] (**)" for a room without one.
+  VISION_ROOM_TITLE = /\A\s*\[(?<title>[^\]]+)\](?:\s+\((?<uid>\d+|\*\*)\))?/.freeze
+
+  # Lines of a locate vision that are not the room description. A vision can
+  # leave the description out, so the line after the title may be one of these.
+  VISION_NOT_DESCRIPTION = /\A\s*(?:You also see|Also here:|Obvious (?:paths|exits):)/.freeze
+
   def initialize
     args = get_args
     create_flags(args)
@@ -90,19 +99,57 @@ class MoonMagery
       false
     else
       lines = reget(30).map(&:chomp)
-      index = lines.find_index('You gesture.')
+      index = lines.rindex('You gesture.')
       unless index
         echo 'Unable to determine room number'
         return false
       end
-      lines = lines[index..-1]
-      line = lines.find { |each_line| each_line =~ /(?<roomtitle>\[.*?\])(?:\s\((?<uid>\d+)\))?/ }
-      index = lines.find_index(line)
-      room_description = lines[index + 1]
-      room_data = Room.list.find { |room| room.description.find { |item| item =~ /#{room_description.split('.').first}/i } }
-      echo "#{person} appears to be in room ##{room_data.id}" if room_data
-      room_data.id
+      vision = lines[index..]
+      title_index = vision.index { |line| line.match?(VISION_ROOM_TITLE) }
+      unless title_index
+        echo "Your locate showed no vision of #{person}'s location"
+        return false
+      end
+      room_id = vision_room_id(vision[title_index..])
+      if room_id
+        echo "#{person} appears to be in room ##{room_id}"
+        room_id
+      else
+        # The vision itself means the locate worked, which is all Rift needs.
+        echo "Located #{person}, but could not match their room to the map"
+        true
+      end
     end
+  end
+
+  # Finds the map room a locate vision shows.
+  #
+  # Uses the UID in the room title when the game shows one, then falls back to
+  # a room whose title matches and whose description starts like the vision's.
+  #
+  # @param vision [Array<String>] the vision's lines, starting at the room title
+  # @return [Integer, nil] the map room id, or nil when no room matches
+  def vision_room_id(vision)
+    title = vision.first.match(VISION_ROOM_TITLE)
+    if title[:uid]&.match?(/\A\d+\z/)
+      id = Map.ids_from_uid(title[:uid].to_i).first
+      return id if id
+    end
+
+    description = vision[1]
+    return nil if description.nil? || description.match?(VISION_NOT_DESCRIPTION)
+
+    opening = description.strip.split('.').first
+    return nil if opening.nil? || opening.empty?
+
+    map_title = "[[#{title[:title]}]]"
+    opening_pattern = /#{Regexp.escape(opening)}/i
+    room = Map.list.find do |each_room|
+      each_room &&
+        Array(each_room.title).include?(map_title) &&
+        Array(each_room.description).any? { |text| text.match?(opening_pattern) }
+    end
+    room&.id
   end
 end
 

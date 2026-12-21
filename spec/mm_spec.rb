@@ -194,6 +194,143 @@ RSpec.describe MoonMagery do
     end
   end
 
+  # Fidon's locate of Abalachre (2026-12-22), as the game sent it. The vision
+  # shows the room title with its UID (ShowRoomID on) but no description.
+  def vision_xml(title: '[Obsidian Pass, Platform] (2029011)', description: nil)
+    [
+      '<prompt time="1797882727">&gt;</prompt>',
+      "<component id='room objs'></component>",
+      '<clearStream id="percWindow"/>',
+      '<spell>None</spell>You gesture.',
+      %(<resource picture="0"/><style id="roomName" />#{title}),
+      description,
+      '<style id=""/>  You also see a <a exist="-6485" noun="frame">door frame</a>.',
+      'Also here: <a exist="-10594277" noun="Abalachre">Abalachre</a>.',
+      'Obvious paths: none.',
+      '<compass></compass><pushStream id="percWindow"/>Clear Vision  (25 roisaen)',
+      'Righteous Wrath  (23 roisaen)',
+      "<popStream/><castTime value='1797882728'/>",
+      '<prompt time="1797882728">&gt;</prompt>',
+      'Evro drops a sturdy iron chest into a portable silversteel bucket with a flared rim.'
+    ].compact
+  end
+
+  def map_room(id, title, description)
+    OpenStruct.new(id: id, title: [title], description: [description])
+  end
+
+  let(:platform_description) do
+    'The greying wooden boards of the platform have been replaced by paving stones.  Two massive granite pillars offer support.'
+  end
+
+  # A locate that gets this vision back from the game.
+  def locate_answers_with(lines)
+    allow(DRCA).to receive(:cast_spell) do |data, _settings|
+      $server_buffer.concat(lines) if data['abbrev'] == 'locate'
+    end
+  end
+
+  def bare_mm
+    mm = MoonMagery.allocate
+    mm.instance_variable_set(:@settings, settings)
+    mm
+  end
+
+  describe 'locate? reading the vision' do
+    it 'finds the room from the UID in the title when the vision has no description' do
+      locate_answers_with(vision_xml)
+      allow(Map).to receive(:ids_from_uid).with(2029011).and_return([2904])
+
+      expect(bare_mm.locate?('abalachre')).to eq(2904)
+      expect(displayed_messages).to include('Abalachre appears to be in room #2904')
+    end
+
+    it 'counts the locate as working when the room is not in the map' do
+      locate_answers_with(vision_xml)
+
+      expect(bare_mm.locate?('abalachre')).to be(true)
+      expect(displayed_messages).to include('Located Abalachre, but could not match their room to the map')
+    end
+
+    it 'does not take the objects line for a description' do
+      locate_answers_with(vision_xml(title: '[Obsidian Pass, Platform] (**)'))
+      allow(Map).to receive(:list).and_return([map_room(7, '[[Somewhere]]', '  You also see a door frame.')])
+
+      expect(bare_mm.locate?('abalachre')).to be(true)
+    end
+
+    it 'falls back to the title and description when the game shows no UID' do
+      locate_answers_with(vision_xml(title: '[Obsidian Pass, Platform]', description: platform_description))
+      allow(Map).to receive(:list).and_return([
+                                                map_room(10, '[[Elsewhere]]', platform_description),
+                                                nil,
+                                                map_room(2904, '[[Obsidian Pass, Platform]]', platform_description)
+                                              ])
+
+      expect(bare_mm.locate?('abalachre')).to eq(2904)
+    end
+
+    it 'falls back to the description when the UID is not in the map' do
+      locate_answers_with(vision_xml(description: platform_description))
+      allow(Map).to receive(:list).and_return([map_room(2904, '[[Obsidian Pass, Platform]]', platform_description)])
+
+      expect(bare_mm.locate?('abalachre')).to eq(2904)
+    end
+
+    it 'treats a description with regexp characters as plain text' do
+      odd = 'A sign (in [brackets]) reads *closed* + 50% off? Yes'
+      locate_answers_with(vision_xml(title: '[Odd Shop] (**)', description: odd))
+      allow(Map).to receive(:list).and_return([map_room(55, '[[Odd Shop]]', odd)])
+
+      expect(bare_mm.locate?('bob')).to eq(55)
+    end
+
+    it 'reads the newest vision when an older one is still in the buffer' do
+      $server_buffer.concat(vision_xml(title: '[Old Place] (111)'))
+      locate_answers_with(vision_xml(title: '[New Place] (222)'))
+      allow(Map).to receive(:ids_from_uid) { |uid| { 111 => [1], 222 => [2] }.fetch(uid, []) }
+
+      expect(bare_mm.locate?('bob')).to eq(2)
+    end
+
+    it 'fails when no vision follows the gesture' do
+      locate_answers_with(['<spell>None</spell>You gesture.', 'Evro drums his fingers on his bucket rhythmically.'])
+
+      expect(bare_mm.locate?('bob')).to be(false)
+      expect(displayed_messages).to include("Your locate showed no vision of Bob's location")
+    end
+
+    it 'fails when the cast never gestured' do
+      locate_answers_with(['You have no spell prepared.'])
+
+      expect(bare_mm.locate?('bob')).to be(false)
+      expect(displayed_messages).to include('Unable to determine room number')
+    end
+  end
+
+  describe 'rift after a vision with no description (Fidon, 2026-12-22)' do
+    before do
+      allow(DRCMM).to receive(:check_moonwatch).and_return(true)
+      UserVars.moons = moons(visible: %w[katamba])
+      locate_answers_with(vision_xml)
+    end
+
+    it 'casts Rift at the located person' do
+      run_rift('abalachre')
+
+      expect(DRCA).to have_received(:cast_spell).with(hash_including('abbrev' => 'RS', 'cast' => 'cast Abalachre'), settings)
+      expect(displayed_messages).not_to include('Unable to rift Abalachre due to failed locate')
+    end
+
+    it 'casts Rift when the UID maps to a room' do
+      allow(Map).to receive(:ids_from_uid).with(2029011).and_return([2904])
+
+      run_rift('abalachre')
+
+      expect(DRCA).to have_received(:cast_spell).with(hash_including('abbrev' => 'RS', 'cast' => 'cast Abalachre'), settings)
+    end
+  end
+
   describe 'locate' do
     it 'does not check moonwatch' do
       allow(DRCMM).to receive(:check_moonwatch).and_return(false)

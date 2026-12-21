@@ -908,6 +908,17 @@ module Harness
       @@_data_store = {}
     end
 
+    # Map rooms (none by default; override with allow(Map).to receive(:list)).
+    def self.list
+      []
+    end
+
+    # Room ids for a game room UID (none by default, as Lich returns for an
+    # unknown UID).
+    def self.ids_from_uid(_uid)
+      []
+    end
+
     def id
       @@_data_store['id']
     end
