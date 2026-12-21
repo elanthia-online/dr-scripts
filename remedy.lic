@@ -146,11 +146,13 @@
 # hometown; hometown's shop when base-crafting.yaml has none for the
 # crafting town), with coins from that town's bank, then walks to
 # alchemy_room, or back to the room it was started in when alchemy_room is
-# not set. remedy never buys brewer's brine. It looks for loose water,
-# alcohol and coal at the start of every run, whether or not the recipe
-# uses them, unless the instructions form says stocked: then it looks for
-# none of them and buys nothing, and a catalyst that cannot be got stops
-# it with the vessel in hand. A water_container or alcohol_container is
+# not set. remedy never buys brewer's brine. It looks for water, alcohol
+# and coal in hand or loose in a worn container (where `get my water`
+# reaches; holy water in a vial in a backpack is not water on hand) at
+# the start of every run, whether or not the recipe uses them, unless the
+# instructions form says stocked: then it looks for none of them and buys
+# nothing, and a catalyst that cannot be got stops it with the vessel in
+# hand. A water_container or alcohol_container is
 # got and counted at the start of every run, stocked or not; when it holds
 # none remedy tries to refill it, goes on with the plain liquid if that
 # finds none, and puts the vessel away.
@@ -4172,10 +4174,10 @@ class Remedy
     exit
   end
 
-  # Whether a supply is carried: in hand, or directly in an open container
-  # a get reaches ({HerbStacks.reachable?}), in an inventory feed listing,
-  # by its name ({.supply_named?}). With no listing it
-  # is tapped (DRCI.exists?), as before.
+  # Whether a supply is carried where the plain get that later takes it
+  # (`get my water`) reaches ({.supply_reachable?}), in an inventory feed
+  # listing, by its name ({.supply_named?}). With no listing it is tapped
+  # (DRCI.exists?), as before.
   #
   # @param snapshot [Lich::Common::Inventory::Snapshot, nil] the listing
   # @param name [String] e.g. "water", "alcohol", "coal nugget"
@@ -4184,7 +4186,30 @@ class Remedy
   def self.supply_carried?(snapshot, name)
     return DRCI.exists?(name) unless snapshot
 
-    snapshot.all.any? { |item| supply_named?(item, name) && (item.held? || HerbStacks.reachable?(item)) }
+    snapshot.all.any? { |item| supply_named?(item, name) && supply_reachable?(item) }
+  end
+
+  # Whether a plain get by name (`get my water`, `get my coal nugget`)
+  # reaches a feed item: it is in hand, or directly in an open container
+  # worn on the character ({HerbStacks.reachable?} for the container).
+  #
+  # One container deeper it is not reached. The 2026-12-20 reported log had
+  # "some holy water" in a silver vial in the worn backpack:
+  #   <i id='93660000' loc='in,93659966' name="a,silver,vial" in_max='50'/>
+  #   <i id='93660001' loc='in,93660000' name="some,holy,water"/>
+  # The listing counted it as water, so remedy bought none, and the
+  # `get my water` the brew asked for answered "What were you referring
+  # to?", which stopped the craft. A container held in hand is not counted
+  # either: no log shows a plain get reaching into one, and buying a supply
+  # that was there costs a few coins, where counting one that isn't stops
+  # the craft.
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @return [Boolean]
+  def self.supply_reachable?(item)
+    return true if item.held?
+
+    HerbStacks.reachable?(item) && item.parent_item.worn?
   end
 
   # Whether a feed item is the supply a name means: the name's last word is
