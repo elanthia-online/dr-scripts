@@ -230,6 +230,26 @@ module CTTargets
     'punch' => 'punch', 'claw' => 'claw'
   }.freeze
 
+  # The {ACTION_VERBS} verbs the game aims at the creature this character
+  # faces, at any range, and refuses ("You must be closer...") when the
+  # creature named by id is not the one faced. Sent bare, the game uses the
+  # creature faced, or turns to one first when the faced one is gone, and
+  # never refused a bare BOB in the canary logs (2026-12-21); BOB #<id> was
+  # refused at 0.7% when the id was the faced creature, 22.8% when it was
+  # another, and never right after FACE #<id>. These go out bare
+  # ({.action_at_live}) while there is a creature to face.
+  FACED_VERBS = %w[bob].freeze
+
+  # The {ACTION_VERBS} verbs the game refuses ("You must be closer...") at a
+  # creature not within reach, faced or not: in the canary logs (2026-12-21)
+  # ANALYZE, WEAVE and CIRCLE #<id> were refused at 0.1-0.2% when this
+  # character's range marks ({.range_of}) put the creature at melee and at
+  # 72-89% when its range was not known, and FACE #<id> did not help (sent
+  # again right after it, WEAVE, CIRCLE and ANALYZE were still refused 45%,
+  # 80% and 88% of the time). {.action_at_live} sends these only to a
+  # creature at melee.
+  REACH_VERBS = %w[analyze weave circle].freeze
+
   # The {.target_reply} answers that mean the id is no use any more, so
   # {.at_live} drops it and tries the next creature. :out_of_range is not
   # one: the creature is still there, so {.at_live} hands that reply back
@@ -366,13 +386,23 @@ module CTTargets
     ACTION_VERBS[action.to_s.split.first.to_s.downcase]
   end
 
-  # Sends a dance, Tactics or fatigue action. One that acts on a creature
-  # ({.action_verb}) goes to a live creature by id, `<action> #<id>`,
-  # through {.at_live}: the first creature that is not ignored, hidden or
-  # nameless, picked right before each send, and the next one when the
-  # reply says the id is gone or dead. A 'Face what?' reply to an id only
-  # means that id was gone, so it also clears the 'ct-face-what' flag
-  # AttackProcess engages on. Any other action goes out once, as written.
+  # Sends a dance, Tactics or fatigue action, aimed as the game aims it.
+  #
+  # - A {FACED_VERBS} action (bob) goes out bare, so the game uses the
+  #   creature this character faces (turning to one first when that one is
+  #   gone), and only while there is a creature to face ({.faceable?}).
+  # - Any other action that acts on a creature ({.action_verb}) goes to a
+  #   live creature by id, `<action> #<id>`, through {.at_live}: picked
+  #   right before each send, and the next one when the reply says the id is
+  #   gone or dead. A {REACH_VERBS} action (analyze, weave, circle) goes only
+  #   to a creature at melee ({.pickable} with melee: true). A 'Face what?'
+  #   reply to an id only means that id was gone, so it also clears the
+  #   'ct-face-what' flag AttackProcess engages on.
+  # - Any other action goes out once, as written.
+  #
+  # Nothing is ever resent after "You must be closer": for a facing verb the
+  # bare send cannot draw it, and for a reach verb turning to the creature
+  # does not bring it into reach, so the caller engages instead.
   #
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
   # @param action [String, nil] the action as configured
@@ -385,72 +415,67 @@ module CTTargets
   # @return [Array(Lich::DragonRealms::CreatureInstance, String), Array(nil, String), nil]
   #   the creature last sent to and its reply (which can still be a gone or
   #   dead reply when the last allowed send got one); [nil, reply] for an
-  #   action that names no creature; nil when the action acts on a creature
-  #   and none could be picked, or every creature tried after a gone or dead
-  #   reply left none, so nothing more was sent
+  #   action that names no creature, or a {FACED_VERBS} action sent bare;
+  #   nil when nothing was sent: no creature to face for a facing verb, no
+  #   creature at melee for a reach verb, none to pick for any other, or
+  #   every creature tried after a gone or dead reply left none
   # @param skip_ids [Array<Integer>] ids not to send to (see {.at_live}), e.g. the
-  #   creatures AttackProcess holds back after the lock line; not changed
+  #   creatures AttackProcess holds back after the lock line; not changed. A
+  #   facing verb goes to whatever the game faces, so it cannot pass one over.
   # @example
+  #   CTTargets.action_at_live(@ignored_npcs, 'circle') { |command, _verb| DRC.bput(command, 'Roundtime') }
+  #   # sends "circle #46513978" to a creature at melee
   #   CTTargets.action_at_live(@ignored_npcs, 'bob') { |command, _verb| DRC.bput(command, 'Roundtime') }
-  #   # sends "bob #46513978"
+  #   # sends "bob"
   #   CTTargets.action_at_live(@ignored_npcs, 'hide') { |command, _verb| DRC.bput(command, 'Roundtime') }
   #   # sends "hide"
   def self.action_at_live(ignored_npcs, action, skip_ids: [])
     verb = action_verb(action)
     return [nil, yield(action, nil)] unless verb
 
-    at_live(ignored_npcs, verb, skip_ids) do |creature|
+    if FACED_VERBS.include?(verb)
+      await_room_roster
+      return nil unless faceable?(ignored_npcs)
+
+      return [nil, yield(action.to_s.split.join(' '), verb)]
+    end
+
+    at_live(ignored_npcs, verb, skip_ids, melee: REACH_VERBS.include?(verb)) do |creature|
       reply = yield(command_at(action, creature.id), verb)
       Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(reply.to_s)
       reply
     end
   end
 
-  # Sends a Tactics-type action (bob, weave, circle, analyze and the like) at
-  # a creature by id through {.action_at_live}, and when the game refuses it
-  # as out of reach ("You must be closer to use tactical abilities on your
-  # opponent") at a creature engaged with this character, turns to that
-  # creature (FACE #<id>) and sends the action once more. Tactics land far
-  # more often at the creature you face (W3 canary: 96% faced vs about 80%
-  # engaged but behind or flanking). Only a FACE that turns you is followed by
-  # the resend: "You are already facing" means facing was not the problem.
-  # At most one FACE and one resend per call. A "Face what?" to the FACE or
-  # to the resend means that id was gone, so it clears the 'ct-face-what'
-  # flag, as {.action_at_live} does for the first send.
+  # Whether there is a creature the game can turn this character to for a
+  # bare {FACED_VERBS} action: a live, named creature that `ignored_npcs`
+  # does not leave alone and that is not hidden (the game will not turn to a
+  # hidden one). With none, a bare BOB draws "There is nothing else to face".
   #
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
-  # @param action [String] the action as configured, e.g. 'bob'
-  # @param skip_ids [Array<Integer>] ids not to send to (see {.action_at_live})
-  # @yieldparam command [String] the command to send, e.g. "bob #902"
-  # @yieldparam verb [String, nil] its {TARGET_REPLIES} verb (see {.action_verb})
-  # @yieldreturn [String] the reply (what DRC.bput matched)
-  # @return [Array(Lich::DragonRealms::CreatureInstance, String), Array(nil, String), nil]
-  #   as {.action_at_live}, with the resend's reply when there was one
-  # @note Sends game commands (the action, FACE #<id>).
-  def self.tactics_at_live(ignored_npcs, action, skip_ids: [], &send)
-    sent = action_at_live(ignored_npcs, action, skip_ids: skip_ids, &send)
-    target, reply = sent
-    return sent unless target && reply.to_s.include?('You must be closer') && engaged?(target)
+  # @return [Boolean]
+  def self.faceable?(ignored_npcs)
+    unignored(ignored_npcs).any? { |creature| !hidden?(creature) }
+  end
 
-    face_reply = DRC.bput(command_at('face', target.id), { 'timeout' => FACE_REPLY_TIMEOUT }, FACE_TURNED_REPLY, FACE_ALREADY_REPLY, FACE_TOO_CLOSE_REPLY, FACE_GONE_REPLY, FACE_DEAD_REPLY, NOT_FOUND_REPLY)
-    note_face_reply(target.id, face_reply)
-    Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(face_reply.to_s)
-    return sent unless FACE_TURNED_REPLY.match?(face_reply.to_s)
-
-    reply = yield(command_at(action, target.id), action_verb(action))
-    Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(reply.to_s)
-    [target, reply]
+  # Whether the action's verb is one of {REACH_VERBS}, which go only to a
+  # creature at melee.
+  #
+  # @param action [String, nil] the action as configured, e.g. 'circle'
+  # @return [Boolean]
+  def self.reach_action?(action)
+    REACH_VERBS.include?(action_verb(action))
   end
 
   # The id of the creature this character last turned to by id: the last
-  # FACE #<id> whose reply said it turned or already faces it (the Tactics
-  # retry, {.face_live}, a target_enemy spell, the turn before a bare
-  # brawling ATTACK), or an ENGAGE #<id> that spun it around to face the
-  # creature. Kept in one place so every caller sees a turn any of them made
+  # FACE #<id> whose reply said it turned or already faces it ({.face_live},
+  # a target_enemy spell, the turn before a bare brawling ATTACK), or an
+  # ENGAGE #<id> that spun it around to face the creature. Kept in one place
+  # so every caller sees a turn any of them made
   # (AttackProcess#face_for_bare_attack compares against it). Turns the game
   # makes on its own (a creature closing to melee while nothing is faced, the
-  # auto-turn of a bare command) are not seen. Forgotten when the room watch
-  # starts or stops.
+  # auto-turn of a bare command such as BOB) are not seen. Forgotten when the
+  # room watch starts or stops.
   #
   # @return [Integer, nil]
   def self.faced_id
@@ -513,7 +538,8 @@ module CTTargets
   # engage it instead of taking another player's (the game's own fallback,
   # the first creature there, took another player's creature 78% of the
   # time). Only creatures that are not hidden, have the noun +noun+ when one
-  # is given, and whose id is not in +skip_ids+ count. The creature with id
+  # is given, and whose id is not in +skip_ids+ count, and with +melee+ only
+  # those the range marks put at melee ({.range_of}). The creature with id
   # +prefer+ comes first while it is engaged with this character, or while
   # nothing is and nothing ties it to another player. Reads the roster and
   # the marks only; sends nothing.
@@ -526,14 +552,19 @@ module CTTargets
   #   nil picks as above
   # @param noun [String, nil] pick only a creature with exactly this noun,
   #   e.g. a spell's target_enemy setting; nil picks any noun
+  # @param melee [Boolean] pick only a creature at melee, for a {REACH_VERBS}
+  #   action. While the range watch is not running ({.watch_ranges}) no range
+  #   is known, so this picks as without it rather than never picking.
   # @return [Lich::DragonRealms::CreatureInstance, nil] nil when no creature
   #   can be picked
   # @example
   #   CTTargets.pickable(@ignored_npcs, [46502818]) # => the first engaged creature other than #46502818
   #   CTTargets.pickable(@ignored_npcs, prefer: 46502830) # => that creature while it can be picked
-  def self.pickable(ignored_npcs, skip_ids = [], prefer: nil, noun: nil)
+  #   CTTargets.pickable(@ignored_npcs, melee: true) # => a creature at melee, or nil
+  def self.pickable(ignored_npcs, skip_ids = [], prefer: nil, noun: nil, melee: false)
     candidates = unignored(ignored_npcs).select do |creature|
-      !skip_ids.include?(creature.id) && !hidden?(creature) && (noun.nil? || creature.noun == noun)
+      !skip_ids.include?(creature.id) && !hidden?(creature) && (noun.nil? || creature.noun == noun) &&
+        (!melee || @ranges.nil? || range_of(creature) == 'melee')
     end
     engaged = candidates.select { |creature| engaged?(creature) }
     preferred = candidates.find { |creature| creature.id == prefer }
@@ -559,6 +590,7 @@ module CTTargets
   #   picked (see {.pickable}); a dropped id is not preferred again
   # @param noun [String, nil] send only to creatures with exactly this noun
   #   (see {.pickable}); nil sends to any
+  # @param melee [Boolean] send only to a creature at melee (see {.pickable})
   # @yieldparam creature [Lich::DragonRealms::CreatureInstance] the creature
   #   to send to
   # @yieldreturn [String] the reply (what DRC.bput matched)
@@ -572,11 +604,11 @@ module CTTargets
   #   target, reply = CTTargets.at_live(@ignored_npcs, 'face') do |creature|
   #     DRC.bput(CTTargets.command_at('face', creature.id), CTTargets::FACE_TURNED_REPLY)
   #   end
-  def self.at_live(ignored_npcs, verb, skip_ids = [], prefer: nil, noun: nil)
+  def self.at_live(ignored_npcs, verb, skip_ids = [], prefer: nil, noun: nil, melee: false)
     tried = Array(skip_ids).dup
     RETARGET_LIMIT.times do |send_number|
       await_room_roster
-      target = pickable(ignored_npcs, tried, prefer: prefer, noun: noun)
+      target = pickable(ignored_npcs, tried, prefer: prefer, noun: noun, melee: melee)
       return nil unless target
 
       reply = yield(target)
@@ -916,7 +948,12 @@ module CTTargets
     [/^[^"]*?begins to (?:stealthily )?advance on you\b/, :first, 'advancing'],
     [/^[^"]*?You close to (melee|pole weapon) range on\b/, :last],
     [/^[^"]*?(?:is|are) (?:facing|behind|flanking|moving to flank|advancing on) you at (melee|pole weapon|missile) range\b/, :first],
-    [/^[^"]*?You \([^)]*\) are (?:facing|behind|flanking|advancing on) .+ at (melee|pole weapon|missile) range\b/, :first]
+    [/^[^"]*?You \([^)]*\) are (?:facing|behind|flanking|advancing on) .+ at (melee|pole weapon|missile) range\b/, :first],
+    # ENGAGE #<id> at a creature already at melee: 'You are already at melee
+    # with a jeol moradu.' Without it, a creature at melee whose range no
+    # other line gave would keep a {REACH_VERBS} action waiting, and the
+    # dance would engage it again each time instead.
+    [/^[^"]*?You are already at melee with\b/, :first, 'melee']
   ].freeze
 
   # This character has left combat with every creature (lich-5 DRC.retreat's
@@ -956,7 +993,8 @@ module CTTargets
     # script's thread while this runs on the thread that reads the game.
     ranges = @ranges
     return unless ranges && (server_string.include?(' range') || server_string.include?('advance on you') ||
-                             server_string.include?(' combat') || server_string.include?('as far away'))
+                             server_string.include?(' combat') || server_string.include?('as far away') ||
+                             server_string.include?('at melee with'))
 
     now = Time.now
     server_string.each_line do |line|
@@ -7416,20 +7454,20 @@ class TrainerProcess
              'dumping some dirt', 'What were you referring')
   end
 
-  # Trains Tactics with one of $tactics_actions (bob, weave or circle, at random) at a live
-  # creature by id, `<action> #<id>`, through CTTargets.action_at_live: the first creature
-  # that is not ignored, hidden or nameless, picked right before the send. "Face what?" or
-  # "I could not find what you were referring to" to an id is read as the id being gone, and
-  # "is already quite dead" as the creature having died (CTTargets.drop_replies); either way
-  # the action goes to the next creature, CTTargets::RETARGET_LIMIT creatures at most. Each
-  # send waits CTTargets::ID_REPLY_TIMEOUT seconds for its reply. "You must be closer" at a
-  # creature engaged with this character turns to it and sends once more
-  # (CTTargets.tactics_at_live). With no creature to pick nothing is sent.
+  # Trains Tactics with one of $tactics_actions (bob, weave or circle, at random), aimed as
+  # the game aims it (CTTargets.action_at_live): BOB goes out bare, at the creature this
+  # character faces, while there is one to face; WEAVE and CIRCLE go by id, `<action> #<id>`,
+  # only to a creature at melee, picked right before the send. "Face what?" or "I could not
+  # find what you were referring to" to an id is read as the id being gone, and "is already
+  # quite dead" as the creature having died (CTTargets.drop_replies); either way the action
+  # goes to the next creature, CTTargets::RETARGET_LIMIT creatures at most. Each send waits
+  # CTTargets::ID_REPLY_TIMEOUT seconds for its reply. With no creature to send to nothing is
+  # sent, and the next call tries again.
   #
   # @return [void]
-  # @note Sends game commands (bob, weave or circle #<id>).
+  # @note Sends game commands (bob, or weave or circle #<id>).
   def tactics
-    sent = CTTargets.tactics_at_live(@ignored_npcs, $tactics_actions.sample) do |command, verb|
+    sent = CTTargets.action_at_live(@ignored_npcs, $tactics_actions.sample) do |command, verb|
       DRC.bput(command, CTTargets.id_reply_options, 'roundtime', 'There is nothing else', *CTTargets.drop_replies(verb), 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack')
     end
     echo('tactics: no creature to aim the tactics action at') if sent.nil? && $debug_mode_ct
@@ -7438,8 +7476,11 @@ class TrainerProcess
   # Trains Tactics with ANALYZE at a live creature by id, `analyze #<id>`, retrying a failed
   # analyze up to combat_analyze_retry_count times within this one call (one tick).
   #
-  # The creature is the first CTTargets.pickable gives (no ignored, hidden or nameless
-  # creature), picked right before each send. A failed analyze is "You fail to find any
+  # The creature is the first CTTargets.pickable gives at melee (no ignored, hidden or
+  # nameless creature), picked right before each send: ANALYZE is one of
+  # CTTargets::REACH_VERBS, refused at a creature out of reach whichever way it is faced.
+  # With a creature there but none at melee, it engages that creature instead, as it does
+  # after "You must be closer", and sends no ANALYZE this tick. A failed analyze is "You fail to find any
   # holes", or "Analyze what?" (CTTargets::ANALYZE_GONE_REPLY), which means the game no
   # longer knows the id: that id is dropped for the rest of the call and the next creature
   # is analyzed. Both kinds count against the same limit, so a reply that never changes
@@ -7470,8 +7511,14 @@ class TrainerProcess
     return if DRSkill.getxp('Tactics') >= @combat_training_abilities_target
 
     CTTargets.await_room_roster
-    target = CTTargets.pickable(@ignored_npcs, gone_ids)
+    target = CTTargets.pickable(@ignored_npcs, gone_ids, melee: true)
     unless target
+      out_of_reach = CTTargets.pickable(@ignored_npcs, gone_ids)
+      if out_of_reach
+        game_state.engage(prefer: out_of_reach.id)
+        return
+      end
+
       game_state.engage unless CTTargets.unignored(@ignored_npcs).any? { |creature| CTTargets.hidden?(creature) }
       warn_nothing_to_analyze
       return
@@ -7976,28 +8023,30 @@ class AttackProcess
   end
 
   # Seconds the fatigue_regen_action is held back after the game refused it as out of
-  # reach and turning to the creature did not help (#regen_fatigue). Fatigue comes back
-  # on its own meanwhile; without the hold the action went out again on every tick.
+  # reach (#regen_fatigue). Fatigue comes back on its own meanwhile; without the hold the
+  # action went out again on every tick.
   FATIGUE_REGEN_REFUSAL_HOLD = 10
 
-  # Sends the fatigue_regen_action setting while fatigue is low. An action that acts on a
-  # creature (CTTargets::ACTION_VERBS, e.g. bob, analyze or circle) goes to a live creature
-  # by id, `<action> #<id>`, through CTTargets.tactics_at_live: a creature engaged with this
-  # character first (CTTargets.pickable), picked right before the send, and the next one
-  # when the reply says the id is gone or dead. The reply is read: "You must be closer" at
-  # a creature engaged with this character turns to it and sends once more; if the action
-  # is still refused, it is held back for FATIGUE_REGEN_REFUSAL_HOLD seconds. Analyze's
-  # "You fail to find any holes" has no roundtime (see DANCE_DONE_REPLIES), so it ends the
-  # wait too; "Analyze what?" is in CTTargets.drop_replies('analyze'). With no creature to
-  # pick nothing is sent. Any other action goes out as written, through fput.
+  # Sends the fatigue_regen_action setting while fatigue is low, aimed as the game aims it
+  # (CTTargets.action_at_live). BOB, the shipped setting, goes out bare at the creature this
+  # character faces while there is one to face (CTTargets::FACED_VERBS). ANALYZE, WEAVE and
+  # CIRCLE (CTTargets::REACH_VERBS) go by id, `<action> #<id>`, only to a creature at melee;
+  # any other action that acts on a creature goes by id to a creature engaged with this
+  # character first (CTTargets.pickable). Each is picked right before the send, and the next
+  # one when the reply says the id is gone or dead. The reply is read: when the action is
+  # refused as out of reach ("You must be closer") it is held back for
+  # FATIGUE_REGEN_REFUSAL_HOLD seconds. Analyze's "You fail to find any holes" has no
+  # roundtime (see DANCE_DONE_REPLIES), so it ends the wait too; "Analyze what?" is in
+  # CTTargets.drop_replies('analyze'). With no creature to send to nothing is sent. Any other
+  # action goes out as written, through fput.
   #
   # @param game_state [GameState] the shared combat state (ignored_npcs)
   # @return [void]
-  # @note Sends game commands (the fatigue regen action, FACE #<id>).
+  # @note Sends game commands (the fatigue regen action).
   def regen_fatigue(game_state)
     return if @fatigue_regen_held_until && Time.now < @fatigue_regen_held_until
 
-    sent = CTTargets.tactics_at_live(game_state.ignored_npcs, @fatigue_regen_action) do |command, verb|
+    sent = CTTargets.action_at_live(game_state.ignored_npcs, @fatigue_regen_action) do |command, verb|
       if verb
         DRC.bput(command, CTTargets.id_reply_options, 'roundtime', 'There is nothing else', *CTTargets.drop_replies(verb), 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack', 'You fail to find any holes')
       else
@@ -8248,7 +8297,7 @@ class AttackProcess
   # Turns to a creature by id (FACE #<id>) before a bare brawling ATTACK, unless it is
   # the creature this character last turned to by id (CTTargets.faced_id): one FACE per
   # new creature, not one per attack. Every turn by id is noted there, whoever made it
-  # (a Tactics retry, Heitak's second stomp or a battle cry through CTTargets.face_live,
+  # (Heitak's second stomp or a battle cry through CTTargets.face_live,
   # a target_enemy spell, an ENGAGE that spun the character around), so after another
   # creature was faced this turns back to the creature picked here. Refused while at
   # melee with another creature ('You are too closely engaged'), or with no reply in
@@ -8717,21 +8766,32 @@ class AttackProcess
     game_state.action_taken(99)
   end
 
-  # Sends one aiming trainable's action (its attack, or a Tactics bob, weave or circle) at a
-  # live creature by id, `<action> #<id>`, and reads its reply. The creature is the one the
-  # last aim named while it can be picked, else the first live creature
-  # (CTTargets.pickable), picked right before the send. With no creature to pick nothing is
-  # sent and the actions stop for this aim. Out of reach, it engages when it may and goes
-  # on. When there is nothing to attack, a whip turns to a live creature by id
-  # (CTTargets.face_live) for the next action; either way the actions stop for this aim.
+  # Sends one aiming trainable's action (its attack, or a Tactics bob, weave or circle) and
+  # reads its reply. A BOB (CTTargets::FACED_VERBS) goes out bare, so the game aims it at
+  # the creature this character faces, while there is one to face. Any other action goes to
+  # a live creature by id, `<action> #<id>`: the one the last aim named while it can be
+  # picked, else the first live creature (CTTargets.pickable), picked right before the send;
+  # a WEAVE or CIRCLE (CTTargets::REACH_VERBS) only to a creature at melee, since the game
+  # refuses it at one out of reach. With no creature to send to nothing is sent and the
+  # actions stop for this aim. Out of reach, it engages when it may and goes on. When there
+  # is nothing to attack, a whip turns to a live creature by id (CTTargets.face_live) for
+  # the next action; either way the actions stop for this aim.
   #
   # @param action [String] the action to send, without the id, e.g. 'jab left' or 'whip left'
   # @param game_state [GameState] the shared combat state (can_engage?, engage, ignored_npcs)
   # @return [Boolean] false when the actions should stop (no creature to send to, nothing to
-  #   attack, or out of reach with engaging not allowed); true otherwise
+  #   attack or face, or out of reach with engaging not allowed); true otherwise
   # @note Sends game commands (the action, and engage or face #<id>).
   def execute_aiming_action?(action, game_state)
-    target, reply = CTTargets.at_live(game_state.ignored_npcs, action.split.first, prefer: @aim_target_id) do |creature|
+    if CTTargets::FACED_VERBS.include?(CTTargets.action_verb(action))
+      sent = CTTargets.action_at_live(game_state.ignored_npcs, action) do |command, _verb|
+        DRC.bput(command, CTTargets.id_reply_options, 'Roundtime', 'There is nothing', 'Bumbling, you slip', *CTTargets::ID_DROP_REPLIES)
+      end
+      return !sent.nil? && sent[1] != 'There is nothing'
+    end
+
+    target, reply = CTTargets.at_live(game_state.ignored_npcs, action.split.first, prefer: @aim_target_id,
+                                                                                   melee: CTTargets.reach_action?(action)) do |creature|
       DRC.bput(CTTargets.command_at(action, creature.id), CTTargets.id_reply_options, 'Roundtime', 'close enough', 'What are you', 'There is nothing', 'must be closer', 'Bumbling, you slip', *CTTargets::ID_DROP_REPLIES)
     end
     return false unless target
@@ -8880,14 +8940,18 @@ class AttackProcess
   # past. With no dance actions configured nothing is sent. When nothing can be engaged,
   # waits a second instead (unless retreating).
   #
-  # An action that acts on a creature (CTTargets::ACTION_VERBS: bob, weave, circle,
-  # analyze, feint and the like) goes to a live creature by id, `<action> #<id>`, through
-  # CTTargets.tactics_at_live: a creature engaged with this character first, picked right
-  # before the send, and the next one when the reply says the id is gone or dead
-  # (CTTargets.drop_replies). "You must be closer" at a creature engaged with this
-  # character turns to it and sends once more before anything is engaged. With no creature to pick nothing is sent, and that
-  # action is used up from the queue. Any other action (hide, stalk, perc mana) goes out
-  # as written.
+  # Each action is aimed as the game aims it (CTTargets.action_at_live):
+  # - BOB (CTTargets::FACED_VERBS) goes out bare, at the creature this character faces,
+  #   while there is one to face.
+  # - ANALYZE, WEAVE and CIRCLE (CTTargets::REACH_VERBS) go by id, `<action> #<id>`, only to
+  #   a creature at melee. With a creature there but none at melee, no action is sent and
+  #   the dance engages that creature, as it does after "You must be closer".
+  # - Any other action that acts on a creature (feint, jab, eng and the like) goes by id to
+  #   a creature engaged with this character first.
+  # Each is picked right before the send, and the next one when the reply says the id is
+  # gone or dead (CTTargets.drop_replies). With no creature to send to nothing is sent, and
+  # that action is used up from the queue. Any other action (hide, stalk, perc mana) goes
+  # out as written.
   #
   # When the engage, or a dance action that is an engage ('eng'), draws "You will have to
   # retreat from your current melee first" (at melee with another creature), the creature
@@ -8912,7 +8976,16 @@ class AttackProcess
       # A creature held back after the lock line (#melee_locked_ids) is left out of the
       # action and the engage: at melee with another creature, neither can reach it.
       held = melee_locked_ids
-      sent = CTTargets.tactics_at_live(game_state.ignored_npcs, action, skip_ids: held) do |command, verb|
+      # A reach action with no creature at melee: close on one that is there instead of
+      # sending an action the game would refuse. Checked before any send, so a creature
+      # that answers gone or dead during the send is never engaged.
+      if CTTargets.reach_action?(action)
+        CTTargets.await_room_roster
+        out_of_reach = !CTTargets.pickable(game_state.ignored_npcs, held, melee: true) && CTTargets.pickable(game_state.ignored_npcs, held)
+        return engage_after_dance(game_state, out_of_reach, held) if out_of_reach
+      end
+
+      sent = CTTargets.action_at_live(game_state.ignored_npcs, action, skip_ids: held) do |command, verb|
         DRC.bput(command, DANCE_BPUT_OPTIONS.dup, *CTTargets.drop_replies(verb), CTTargets::ENGAGE_IN_MELEE_REPLY, *DANCE_ENGAGE_REPLIES, *DANCE_DONE_REPLIES)
       end
       unless sent
@@ -8930,19 +9003,30 @@ class AttackProcess
       end
       return unless DANCE_ENGAGE_REPLIES.include?(reply)
 
-      # Close on the creature the action went to only while it is engaged with this
-      # character; one fighting someone else is left to them, and the engage picks as
-      # CTTargets.pickable does.
-      CTTargets.forget_last_engage
-      game_state.engage(prefer: target && CTTargets.engaged?(target) ? target.id : nil, skip_ids: held)
-      # The engage's answer "You will have to retreat from your current melee first": at
-      # melee with another creature, so the creature it went to is held back, as
-      # #attack_melee holds one, instead of being acted on and engaged again next dance.
-      engaged_id, engage_reply = CTTargets.last_engage
-      hold_melee_locked(engaged_id) if engaged_id && CTTargets::ENGAGE_IN_MELEE_REPLY.match?(engage_reply.to_s)
+      engage_after_dance(game_state, target, held)
     elsif !game_state.retreating?
       pause 1
     end
+  end
+
+  # The dance's engage: closes on +target+ only while it is engaged with this character
+  # (one fighting someone else is left to them, and the engage then picks as
+  # CTTargets.pickable does), passing over the +held+ creatures. When the engage draws
+  # "You will have to retreat from your current melee first" (at melee with another
+  # creature), the creature it went to is held back (#hold_melee_locked), as #attack_melee
+  # holds one, instead of being acted on and engaged again next dance.
+  #
+  # @param game_state [GameState] the shared combat state (engage)
+  # @param target [Lich::DragonRealms::CreatureInstance, nil] the creature the dance
+  #   action went to, or would have gone to; nil lets the engage pick
+  # @param held [Array<Integer>] the creatures held back (#melee_locked_ids)
+  # @return [void]
+  # @note Sends a game command (ENGAGE).
+  def engage_after_dance(game_state, target, held)
+    CTTargets.forget_last_engage
+    game_state.engage(prefer: target && CTTargets.engaged?(target) ? target.id : nil, skip_ids: held)
+    engaged_id, engage_reply = CTTargets.last_engage
+    hold_melee_locked(engaged_id) if engaged_id && CTTargets::ENGAGE_IN_MELEE_REPLY.match?(engage_reply.to_s)
   end
 
   def stow_ammo(ammo = nil, quantity = 1)
