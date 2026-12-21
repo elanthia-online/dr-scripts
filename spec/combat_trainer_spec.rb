@@ -8060,6 +8060,22 @@ RSpec.describe AttackProcess do
         expect(gs).not_to have_received(:engage)
       end
 
+      # The engage the dance makes instead, at a creature already at melee it was not
+      # facing, answers 'You spin around to face ...' (CTTargets::ENGAGE_FACED_REPLY).
+      it 'sends the reach action on the next dance once the engage it made instead spins this character around to face the creature' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        gs = gs_double(next_dance_action: 'circle')
+        sent = bput_replying('Roundtime: 3 sec.')
+        attack = build_attack
+
+        attack.send(:dance, gs)
+        deliver("You spin around to face <pushBold/>a <a exist=\"46513978\" noun=\"moradu\">jeol moradu</a><popBold/>.\n")
+        attack.send(:dance, gs)
+
+        expect(sent).to eq(['circle #46513978'])
+        expect(gs).to have_received(:engage).once
+      end
+
       # The legacy stream (lich-5 with --keep-fe-string) sends no links, so no range line
       # marks a creature there.
       it 'sends the reach action by id as before, and does not engage, on a stream without creature links' do
@@ -26889,6 +26905,35 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
           expect(sent).to eq(['circle #902'])
         end
 
+        # combat-trainer started mid-fight: the creature is at melee, but no line has said so.
+        it 'sends BOB bare instead of the drawn CIRCLE while no creature is marked at melee' do
+          Lich::DragonRealms::Creature._set_room([goblin(901)])
+          sent = bput_replying('You bob suddenly, lowering yourself into a smaller target.', 'Roundtime: 3 sec.')
+
+          trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+          expect(sent).to eq(['bob'])
+        end
+
+        it 'sends BOB bare instead of the drawn CIRCLE when the creature is at pole weapon range' do
+          Lich::DragonRealms::Creature._set_room([goblin(901)])
+          deliver("<pushBold/>The <a exist=\"901\" noun=\"goblin\">goblin</a><popBold/> closes to pole weapon range on you!\n")
+          sent = bput_replying('You bob suddenly, lowering yourself into a smaller target.', 'Roundtime: 3 sec.')
+
+          trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+          expect(sent).to eq(['bob'])
+        end
+
+        it 'sends nothing, BOB included, when there is no live creature' do
+          Lich::DragonRealms::Creature._set_room([goblin(901, dead: true)])
+          sent = bput_replying('Roundtime: 3 sec.')
+
+          trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+          expect(sent).to be_empty
+        end
+
         # The legacy stream (lich-5 with --keep-fe-string) sends no links, so no range
         # line marks a creature there.
         it 'sends the action by id as before on a stream without creature links' do
@@ -30203,6 +30248,24 @@ RSpec.describe 'CTTargets aiming Tactics as the game aims them' do
   it 'does not read "You are already at melee with" when another player says it' do
     Lich::DragonRealms::Creature._set_room([moradu(901)])
     deliver("Evro says, \"You are already at melee with #{link(901)}.\"\n")
+
+    expect(CTTargets.range_of(moradu(901))).to be_nil
+  end
+
+  # ENGAGE #<id> at a creature at melee this character was not facing (logs, 2026-12-18
+  # to 2026-12-21): 'You spin around to face a jeol moradu.', naming the creature ENGAGE
+  # went to; a reach action at it within 5 seconds was refused 0.7% of the time.
+  it 'reads "You spin around to face" as the creature it names being at melee' do
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+    deliver("You spin around to face #{link(902)}.\n")
+
+    expect(CTTargets.range_of(moradu(902))).to eq('melee')
+    expect(sends('weave').first).to eq(['weave #902'])
+  end
+
+  it 'does not read "You spin around to face" when another player says it' do
+    Lich::DragonRealms::Creature._set_room([moradu(901)])
+    deliver("Evro says, \"You spin around to face #{link(901)}.\"\n")
 
     expect(CTTargets.range_of(moradu(901))).to be_nil
   end

@@ -955,7 +955,13 @@ module CTTargets
     # with a jeol moradu.' Without it, a creature at melee whose range no
     # other line gave would keep a {REACH_VERBS} action waiting, and the
     # dance would engage it again each time instead.
-    [/^[^"]*?You are already at melee with\b/, :first, 'melee']
+    [/^[^"]*?You are already at melee with\b/, :first, 'melee'],
+    # ENGAGE #<id> at a creature at melee that this character was not facing
+    # ({ENGAGE_FACED_REPLY}): 'You spin around to face a jeol moradu.' In the
+    # logs (2026-12-18 to 2026-12-21) each such answer named the creature the
+    # ENGAGE went to, and ANALYZE, WEAVE or CIRCLE at it within 5 seconds was
+    # refused 0.7% of the time.
+    [/^[^"]*?You spin around to face\b/, :first, 'melee']
   ].freeze
 
   # This character has left combat with every creature (lich-5 DRC.retreat's
@@ -996,7 +1002,7 @@ module CTTargets
     ranges = @ranges
     return unless ranges && (server_string.include?(' range') || server_string.include?('advance on you') ||
                              server_string.include?(' combat') || server_string.include?('as far away') ||
-                             server_string.include?('at melee with'))
+                             server_string.include?('at melee with') || server_string.include?('spin around to face'))
 
     now = Time.now
     server_string.each_line do |line|
@@ -7469,6 +7475,11 @@ class TrainerProcess
              'dumping some dirt', 'What were you referring')
   end
 
+  # The Tactics action #tactics sends instead of a drawn WEAVE or CIRCLE while no creature is
+  # at melee: BOB, which the game aims at the creature this character faces, at any range
+  # (CTTargets::FACED_VERBS), and which it did not refuse bare in the canary logs.
+  TACTICS_WITHOUT_MELEE = 'bob'
+
   # Trains Tactics with one of $tactics_actions (bob, weave or circle, at random), aimed as
   # the game aims it (CTTargets.action_at_live): BOB goes out bare, at the creature this
   # character faces, while there is one to face; WEAVE and CIRCLE go by id, `<action> #<id>`,
@@ -7476,13 +7487,22 @@ class TrainerProcess
   # find what you were referring to" to an id is read as the id being gone, and "is already
   # quite dead" as the creature having died (CTTargets.drop_replies); either way the action
   # goes to the next creature, CTTargets::RETARGET_LIMIT creatures at most. Each send waits
-  # CTTargets::ID_REPLY_TIMEOUT seconds for its reply. With no creature to send to nothing is
-  # sent, and the next call tries again.
+  # CTTargets::ID_REPLY_TIMEOUT seconds for its reply. A WEAVE or CIRCLE drawn while no
+  # creature is at melee becomes TACTICS_WITHOUT_MELEE, so the tick still trains Tactics.
+  # Nothing on this path closes on a creature, so a creature already at melee that no range
+  # line has marked (combat-trainer started mid-fight) gets BOB until a line, or an engage
+  # elsewhere, marks it. With no creature to send to nothing is sent, and the next call
+  # tries again.
   #
   # @return [void]
   # @note Sends game commands (bob, or weave or circle #<id>).
   def tactics
-    sent = CTTargets.action_at_live(@ignored_npcs, $tactics_actions.sample) do |command, verb|
+    action = $tactics_actions.sample
+    if CTTargets.reach_action?(action)
+      CTTargets.await_room_roster
+      action = TACTICS_WITHOUT_MELEE unless CTTargets.pickable(@ignored_npcs, melee: true)
+    end
+    sent = CTTargets.action_at_live(@ignored_npcs, action) do |command, verb|
       DRC.bput(command, CTTargets.id_reply_options, 'roundtime', 'There is nothing else', *CTTargets.drop_replies(verb), 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack')
     end
     echo('tactics: no creature to aim the tactics action at') if sent.nil? && $debug_mode_ct
