@@ -338,6 +338,21 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
     $HUNTING_BUDDY = nil
   end
 
+  # CombatTrainer#setup starts CTTargets' room, other-engagement and range
+  # watches, and the before_dying block stops them. A before_dying cut short
+  # by an error (release_cyclics raises in one example below), or a
+  # CombatTrainer built and never ended, leaves them on. In Lich the script's
+  # death removes its persist: false hooks anyway (lich-5 ScriptDeath and
+  # DownstreamHook.cleanup_on_death), and the next run's #setup starts the
+  # watches afresh. The harness models neither, so stop them here: a range
+  # watch left on makes later specs read every creature as out of reach.
+  # A hook of its own, so the error check above cannot skip it.
+  after do
+    CTTargets.stop_watching_room_refresh
+    CTTargets.stop_watching_other_engagement
+    CTTargets.stop_watching_ranges
+  end
+
   describe 'starting combat-trainer' do
     # One row per argument CombatTrainer#set_args reads, as hunting_info's
     # args pass them through plan.args, then all of them together: the args,
