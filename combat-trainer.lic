@@ -247,7 +247,7 @@ module CTTargets
   # 72-89% when its range was not known, and FACE #<id> did not help (sent
   # again right after it, WEAVE, CIRCLE and ANALYZE were still refused 45%,
   # 80% and 88% of the time). {.action_at_live} sends these only to a
-  # creature at melee.
+  # creature at melee while the range marks can tell ({.ranges_known?}).
   REACH_VERBS = %w[analyze weave circle].freeze
 
   # The {.target_reply} answers that mean the id is no use any more, so
@@ -395,7 +395,8 @@ module CTTargets
   #   live creature by id, `<action> #<id>`, through {.at_live}: picked
   #   right before each send, and the next one when the reply says the id is
   #   gone or dead. A {REACH_VERBS} action (analyze, weave, circle) goes only
-  #   to a creature at melee ({.pickable} with melee: true). A 'Face what?'
+  #   to a creature at melee ({.pickable} with melee: true; to any creature
+  #   while no range can be known, {.ranges_known?}). A 'Face what?'
   #   reply to an id only means that id was gone, so it also clears the
   #   'ct-face-what' flag AttackProcess engages on.
   # - Any other action goes out once, as written.
@@ -553,8 +554,9 @@ module CTTargets
   # @param noun [String, nil] pick only a creature with exactly this noun,
   #   e.g. a spell's target_enemy setting; nil picks any noun
   # @param melee [Boolean] pick only a creature at melee, for a {REACH_VERBS}
-  #   action. While the range watch is not running ({.watch_ranges}) no range
-  #   is known, so this picks as without it rather than never picking.
+  #   action. While no range can be known ({.ranges_known?}: the range watch
+  #   is not running, or the stream has no links) this picks as without it
+  #   rather than never picking.
   # @return [Lich::DragonRealms::CreatureInstance, nil] nil when no creature
   #   can be picked
   # @example
@@ -564,7 +566,7 @@ module CTTargets
   def self.pickable(ignored_npcs, skip_ids = [], prefer: nil, noun: nil, melee: false)
     candidates = unignored(ignored_npcs).select do |creature|
       !skip_ids.include?(creature.id) && !hidden?(creature) && (noun.nil? || creature.noun == noun) &&
-        (!melee || @ranges.nil? || range_of(creature) == 'melee')
+        (!melee || !ranges_known? || range_of(creature) == 'melee')
     end
     engaged = candidates.select { |creature| engaged?(creature) }
     preferred = candidates.find { |creature| creature.id == prefer }
@@ -1024,6 +1026,19 @@ module CTTargets
   # @return [String, nil]
   def self.range_of(creature)
     @ranges&.[](creature.id.to_i)&.first
+  end
+
+  # Whether the range marks can tell which creatures are at melee: the watch
+  # is running ({.watch_ranges}) and this session's stream has links (lich-5
+  # XMLData.stream_feature?(:links), set once the parser has seen a linked
+  # item). The legacy stream (lich-5 with --keep-fe-string) sends no links,
+  # so no line there can mark a creature; with this false, {.pickable} picks
+  # for a {REACH_VERBS} action as it does with the watch off, rather than
+  # never.
+  #
+  # @return [Boolean]
+  def self.ranges_known?
+    !@ranges.nil? && XMLData.stream_feature?(:links)
   end
 
   # The creature's last known range from this character and when it was
@@ -7476,8 +7491,9 @@ class TrainerProcess
   # Trains Tactics with ANALYZE at a live creature by id, `analyze #<id>`, retrying a failed
   # analyze up to combat_analyze_retry_count times within this one call (one tick).
   #
-  # The creature is the first CTTargets.pickable gives at melee (no ignored, hidden or
-  # nameless creature), picked right before each send: ANALYZE is one of
+  # The creature is the first CTTargets.pickable gives at melee (any creature while no range
+  # can be known, CTTargets.ranges_known?; never an ignored, hidden or nameless one), picked
+  # right before each send: ANALYZE is one of
   # CTTargets::REACH_VERBS, refused at a creature out of reach whichever way it is faced.
   # With a creature there but none at melee, it engages that creature instead, as it does
   # after "You must be closer", and sends no ANALYZE this tick. A failed analyze is "You fail to find any
@@ -8030,8 +8046,8 @@ class AttackProcess
   # Sends the fatigue_regen_action setting while fatigue is low, aimed as the game aims it
   # (CTTargets.action_at_live). BOB, the shipped setting, goes out bare at the creature this
   # character faces while there is one to face (CTTargets::FACED_VERBS). ANALYZE, WEAVE and
-  # CIRCLE (CTTargets::REACH_VERBS) go by id, `<action> #<id>`, only to a creature at melee;
-  # any other action that acts on a creature goes by id to a creature engaged with this
+  # CIRCLE (CTTargets::REACH_VERBS) go by id, `<action> #<id>`, only to a creature at melee
+  # (to any creature while no range can be known, CTTargets.ranges_known?); any other action that acts on a creature goes by id to a creature engaged with this
   # character first (CTTargets.pickable). Each is picked right before the send, and the next
   # one when the reply says the id is gone or dead. The reply is read: when the action is
   # refused as out of reach ("You must be closer") it is held back for
@@ -8772,7 +8788,8 @@ class AttackProcess
   # a live creature by id, `<action> #<id>`: the one the last aim named while it can be
   # picked, else the first live creature (CTTargets.pickable), picked right before the send;
   # a WEAVE or CIRCLE (CTTargets::REACH_VERBS) only to a creature at melee, since the game
-  # refuses it at one out of reach. With no creature to send to nothing is sent and the
+  # refuses it at one out of reach (to any creature while no range can be known,
+  # CTTargets.ranges_known?). With no creature to send to nothing is sent and the
   # actions stop for this aim. Out of reach, it engages when it may and goes on. When there
   # is nothing to attack, a whip turns to a live creature by id (CTTargets.face_live) for
   # the next action; either way the actions stop for this aim.
@@ -8944,8 +8961,9 @@ class AttackProcess
   # - BOB (CTTargets::FACED_VERBS) goes out bare, at the creature this character faces,
   #   while there is one to face.
   # - ANALYZE, WEAVE and CIRCLE (CTTargets::REACH_VERBS) go by id, `<action> #<id>`, only to
-  #   a creature at melee. With a creature there but none at melee, no action is sent and
-  #   the dance engages that creature, as it does after "You must be closer".
+  #   a creature at melee (to any creature while no range can be known,
+  #   CTTargets.ranges_known?). With a creature there but none at melee, no action is sent
+  #   and the dance engages that creature, as it does after "You must be closer".
   # - Any other action that acts on a creature (feint, jab, eng and the like) goes by id to
   #   a creature engaged with this character first.
   # Each is picked right before the send, and the next one when the reply says the id is

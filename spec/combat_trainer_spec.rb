@@ -8060,6 +8060,21 @@ RSpec.describe AttackProcess do
         expect(gs).not_to have_received(:engage)
       end
 
+      # The legacy stream (lich-5 with --keep-fe-string) sends no links, so no range line
+      # marks a creature there.
+      it 'sends the reach action by id as before, and does not engage, on a stream without creature links' do
+        allow(XMLData).to receive(:stream_feature?).with(:links).and_return(false)
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        deliver("The jeol moradu closes to melee range on you!\n")
+        gs = gs_double(next_dance_action: 'circle')
+        sent = bput_replying('Roundtime: 3 sec.')
+
+        build_attack.send(:dance, gs)
+
+        expect(sent).to eq(['circle #46513978'])
+        expect(gs).not_to have_received(:engage)
+      end
+
       it 'passes a held creature over for the engage it makes instead' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513990)])
         attack = build_attack
@@ -26855,6 +26870,38 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
       ensure
         $debug_mode_ct = false
       end
+
+      # With the range watch running, as in a run: WEAVE and CIRCLE go only to a creature
+      # at melee.
+      context 'with the range watch running' do
+        def closes_to_melee(id) = "<pushBold/>The <a exist=\"#{id}\" noun=\"goblin\">goblin</a><popBold/> closes to melee range on you!\n"
+
+        before(:each) { CTTargets.watch_ranges }
+        after(:each) { CTTargets.stop_watching_ranges }
+
+        it 'sends the action by id to the creature at melee, passing over one of unknown range listed first' do
+          Lich::DragonRealms::Creature._set_room([goblin(901), goblin(902)])
+          deliver(closes_to_melee(902))
+          sent = bput_replying('Roundtime: 3 sec.')
+
+          trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+          expect(sent).to eq(['circle #902'])
+        end
+
+        # The legacy stream (lich-5 with --keep-fe-string) sends no links, so no range
+        # line marks a creature there.
+        it 'sends the action by id as before on a stream without creature links' do
+          allow(XMLData).to receive(:stream_feature?).with(:links).and_return(false)
+          Lich::DragonRealms::Creature._set_room([goblin(901)])
+          deliver("The goblin closes to melee range on you!\n")
+          sent = bput_replying('Roundtime: 3 sec.')
+
+          trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+          expect(sent).to eq(['circle #901'])
+        end
+      end
     end
 
     describe 'Hunt' do
@@ -30081,6 +30128,34 @@ RSpec.describe 'CTTargets aiming Tactics as the game aims them' do
     Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
 
     expect(sends('circle').first).to eq(['circle #901'])
+  end
+
+  # The legacy stream (lich-5 with --keep-fe-string) sends no links, so its range lines
+  # name no creature by id and no mark is ever made; lich-5 tells it by
+  # XMLData.stream_feature?(:links).
+  context 'on a stream without creature links' do
+    before(:each) { allow(XMLData).to receive(:stream_feature?).with(:links).and_return(false) }
+
+    it 'sends ANALYZE, WEAVE and CIRCLE by id as before, to the first engaged creature' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+      deliver("The jeol moradu closes to melee range on you!\n")
+      deliver("You are already at melee with a jeol moradu.\n")
+
+      expect(CTTargets.range_of(moradu(901))).to be_nil
+      expect(%w[analyze weave circle].map { |action| sends(action).first }).to eq([['analyze #901'], ['weave #901'], ['circle #901']])
+    end
+
+    it 'knows no ranges, though the range watch is running' do
+      expect(CTTargets.ranges_known?).to be(false)
+    end
+  end
+
+  it 'knows ranges with the range watch running on a stream with links, and not once the watch stops' do
+    expect(CTTargets.ranges_known?).to be(true)
+
+    CTTargets.stop_watching_ranges
+
+    expect(CTTargets.ranges_known?).to be(false)
   end
 
   it 'sends BOB bare with no creature at melee, since the game aims it at the creature faced' do
@@ -36904,6 +36979,19 @@ RSpec.describe TrainerProcess, '#analyze by id' do
       sent, game_state = analyze_with_lines('analyze #46511652' => [["Your analysis reveals a massive opening in the jeol moradu's defenses."]])
 
       expect(sent).to eq(['analyze #46511652'])
+      expect(game_state).not_to have_received(:engage)
+    end
+
+    # The legacy stream (lich-5 with --keep-fe-string) sends no links, so no range line
+    # marks a creature there.
+    it 'analyzes the creature by id as before, and does not engage, on a stream without creature links' do
+      allow(XMLData).to receive(:stream_feature?).with(:links).and_return(false)
+      Lich::DragonRealms::Creature._set_room([moradu(46511648)])
+      deliver("You are already at melee with a jeol moradu.\n")
+
+      sent, game_state = analyze_with_lines('analyze #46511648' => [["Your analysis reveals a massive opening in the jeol moradu's defenses."]])
+
+      expect(sent).to eq(['analyze #46511648'])
       expect(game_state).not_to have_received(:engage)
     end
   end

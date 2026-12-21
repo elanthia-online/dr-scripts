@@ -960,6 +960,7 @@ module Harness
     @@_roundtime_end = 0
     @@_room_description = nil
     @@_prepared_spell = 'None'
+    @@_stream_features = [:links]
 
     def self._reset
       @@_room_title = nil
@@ -971,6 +972,27 @@ module Harness
       @@_roundtime_end = 0
       @@_room_description = nil
       @@_prepared_spell = 'None'
+      @@_stream_features = [:links]
+    end
+
+    # Whether this session's stream has shown a capability (lich-5
+    # XMLData.stream_feature?, xmlparser.rb). :links is set once the parser
+    # has seen a linked item (<a exist="...">). Defaults to [:links]: since
+    # lich-5 5.23.0 every session gets the linked stream unless the front
+    # end's own handshake is kept (--keep-fe-string), whose legacy stream
+    # sends no links. Override per example, e.g.
+    #   allow(XMLData).to receive(:stream_feature?).with(:links).and_return(false)
+    #
+    # @param feature [Symbol] e.g. :links
+    # @return [Boolean]
+    def self.stream_feature?(feature)
+      @@_stream_features.include?(feature)
+    end
+
+    # @param features [Array<Symbol>] the capabilities the stream has shown
+    # @return [Array<Symbol>]
+    def self.stream_features=(features)
+      @@_stream_features = features
     end
 
     # The spell the game shows as being prepared (lich-5 XMLData.prepared_spell):
