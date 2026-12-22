@@ -2816,6 +2816,52 @@ RSpec.describe Forge do
   # players' speech, whispers and ESP included, and these flags are never reset
   # during a craft. Lines are fed through the matchers the way
   # DRParser.check_events does.
+  # 2026-12-22 player log: forge and smith ran in the Crossing private forge
+  # for a Shard-hometown character, and every errand went to Shard.
+  describe "'here' uses the town the character is in" do
+    let(:forge_instance) { Forge.allocate }
+
+    before do
+      $test_data[:crafting] = { 'blacksmithing' => { 'Shard' => {}, 'Crossing' => {}, 'Riverhaven' => {} } }
+      allow(Lich::Messaging).to receive(:msg)
+    end
+
+    {
+      '[Crossing Forging Society, A Private Forge]' => 'Crossing',
+      '[The Crossing, Trothfang Street]'            => 'Crossing',
+      '[Shard Forging Society, Supply Stand]'       => 'Shard',
+      '[Segoltha River, Midstream]'                 => nil
+    }.each do |title, town|
+      it "reads #{town.inspect} from #{title.inspect}" do
+        XMLData.room_title = title
+        expect(forge_instance.send(:current_crafting_town)).to eq(town)
+      end
+    end
+
+    it 'falls back to the crafting hometown, saying so, when the room names no town' do
+      XMLData.room_title = '[Segoltha River, Midstream]'
+      settings = OpenStruct.new
+      allow(DRCC).to receive(:crafting_hometown).with(settings).and_return('Shard')
+      expect(Lich::Messaging).to receive(:msg).with('plain', "Forge: Can't tell which town this room is in; using Shard.")
+      expect(forge_instance.send(:town_here, settings)).to eq('Shard')
+    end
+
+    it 'uses the town here for the crafting data with here, the hometown without' do
+      XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
+      settings = OpenStruct.new(forging_tools: ['forging hammer'])
+      allow(forge_instance).to receive(:get_settings).and_return(settings)
+      allow(DRCC).to receive(:crafting_hometown).and_return('Shard')
+      allow(DRCC).to receive(:use_private_forge?).and_return(false)
+      allow(DRCC).to receive(:private_forge_cost).and_return(0)
+
+      forge_instance.send(:load_settings, OpenStruct.new(here: 'here', noun: 'mallet'))
+      expect(forge_instance.instance_variable_get(:@hometown)).to eq('Crossing')
+
+      forge_instance.send(:load_settings, OpenStruct.new(noun: 'mallet'))
+      expect(forge_instance.instance_variable_get(:@hometown)).to eq('Shard')
+    end
+  end
+
   describe 'Flags matchers (game lines only)' do
     let(:forge_instance) { Forge.allocate }
     let(:flag_keys) { %w[forge-assembly work-done ingot-restow forge-rental-warning] }

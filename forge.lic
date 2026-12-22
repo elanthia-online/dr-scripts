@@ -445,7 +445,7 @@ class Forge
   # @return [void]
   def load_settings(args)
     settings = get_settings
-    @hometown = DRCC.crafting_hometown(settings)
+    @hometown = args.here ? town_here(settings) : DRCC.crafting_hometown(settings)
     @stamp = settings.mark_crafted_goods
     @cube = settings.cube_armor_piece
     @bag = settings.crafting_container
@@ -467,6 +467,36 @@ class Forge
     @private_forge_cost = DRCC.private_forge_cost(settings)
     @show_progress = settings.forge_show_progress
     @settings = settings
+  end
+
+  # The town forge restocks its oil and wire brush in, and finds an anvil,
+  # grindstone or forge in, when run with 'here': the town the character
+  # stands in ({#current_crafting_town}), or the crafting hometown, with a
+  # message, when the room doesn't say. 2026-12-22 player log: smith ran
+  # in the Crossing private forge for a Shard-hometown character, and
+  # every errand went to Shard.
+  #
+  # @param settings [OpenStruct] the character's settings
+  # @return [String]
+  def town_here(settings)
+    town = current_crafting_town
+    return town if town
+
+    home = DRCC.crafting_hometown(settings)
+    info_log("Can't tell which town this room is in; using #{home}.")
+    home
+  end
+
+  # The blacksmithing town the room's title names before its first comma
+  # ("[Crossing Forging Society, A Private Forge]" is Crossing, "[The
+  # Crossing, Trothfang Street]" too). Nil when it names none. Per-script
+  # for now (makesteel.lic and smith.lic have the same rule); a shared
+  # lich-5 rule is to replace it.
+  #
+  # @return [String, nil]
+  def current_crafting_town
+    place = XMLData.room_title.to_s.delete('[]').split(',').first.to_s
+    get_data('crafting')['blacksmithing'].keys.find { |town| place.match?(/\b#{Regexp.escape(town)}\b/i) }
   end
 
   # Validate required settings and preconditions.
