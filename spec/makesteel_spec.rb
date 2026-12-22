@@ -429,4 +429,83 @@ RSpec.describe MakeSteel do
       instance.buy_flux
     end
   end
+
+  # 2026-12-22 player log: started in the Crossing private forge, makesteel
+  # banked and bought in Shard (the hometown) and walked off to smelt there.
+  describe "'here'" do
+    let(:instance) { build(hometown: 'Crossing', settings: OpenStruct.new(hometown: 'Shard')) }
+
+    before do
+      allow(Lich::Messaging).to receive(:msg)
+      allow(DRCI).to receive(:stow_hands)
+      instance.instance_variable_set(:@here, 'here')
+      instance.instance_variable_set(:@start_room, 52_507)
+    end
+
+    describe '#current_crafting_town' do
+      {
+        '[Crossing Forging Society, A Private Forge]' => 'Crossing',
+        '[The Crossing, Trothfang Street]'            => 'Crossing',
+        '[Shard Forging Society, Supply Stand]'       => 'Shard',
+        '[Segoltha River, Midstream]'                 => nil,
+        ''                                            => nil
+      }.each do |title, town|
+        it "is #{town.inspect} in #{title.inspect}" do
+          XMLData.room_title = title
+          expect(instance.current_crafting_town).to eq(town)
+        end
+      end
+
+      it 'does not take a town named only after the comma' do
+        XMLData.room_title = '[Riverbank Trail, near the Crossing]'
+        expect(instance.current_crafting_town).to be_nil
+      end
+    end
+
+    describe '#town_here' do
+      it 'is the town the room names' do
+        XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
+        expect(instance.town_here).to eq('Crossing')
+      end
+
+      it 'falls back to the crafting hometown, saying so, when the room names none' do
+        XMLData.room_title = '[Segoltha River, Midstream]'
+        expect(DRCC).to receive(:crafting_hometown).and_return('Shard')
+        expect(Lich::Messaging).to receive(:msg).with('bold', "makesteel: Can't tell which town this room is in; shopping in Shard.")
+        expect(instance.town_here).to eq('Shard')
+      end
+    end
+
+    describe '#find_crucible' do
+      it 'walks back to the room it started in and smelts there, never to a hometown crucible' do
+        allow(DRCC).to receive(:private_forge_room).with('Crossing').and_return(16_936)
+        expect(DRCT).to receive(:walk_to).with(52_507).and_return(true)
+        expect(DRCC).not_to receive(:find_empty_crucible)
+        expect(DRCC).not_to receive(:go_to_private_forge)
+        instance.find_crucible
+      end
+
+      it "goes back into the town's private forge through DRCC when it started there" do
+        allow(DRCC).to receive(:private_forge_room).with('Crossing').and_return(52_507)
+        expect(DRCC).to receive(:go_to_private_forge).with('Crossing', instance.instance_variable_get(:@settings)).and_return(true)
+        expect(DRCT).not_to receive(:walk_to)
+        instance.find_crucible
+      end
+
+      it 'stops when it cannot get back' do
+        allow(DRCC).to receive(:private_forge_room).and_return(nil)
+        allow(DRCT).to receive(:walk_to).and_return(false)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not get back to room 52507 to smelt there.')
+        expect { instance.find_crucible }.to raise_error(SystemExit)
+      end
+
+      it 'stops when the room has no empty crucible' do
+        allow(DRCC).to receive(:private_forge_room).and_return(nil)
+        allow(DRCT).to receive(:walk_to).and_return(true)
+        allow(DRCC).to receive(:empty_crucible?).and_return(false)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: There is no empty crucible here to smelt in.')
+        expect { instance.find_crucible }.to raise_error(SystemExit)
+      end
+    end
+  end
 end

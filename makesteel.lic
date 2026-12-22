@@ -25,7 +25,8 @@ class MakeSteel
       [
         { name: 'count', regex: /^(0?[1-9]|1[0-9]|2[0-1])$/, description: 'Number of iron ingots to smelt. (e.g. 1-21)' },
         { name: 'type', options: %w[l m h], optional: true, description: 'Carbon content, defaults to high' },
-        { name: 'refine', regex: /refine/i, optional: true, description: 'If provided, refine the resulting ingot' }
+        { name: 'refine', regex: /refine/i, optional: true, description: 'If provided, refine the resulting ingot' },
+        { name: 'here', regex: /^here$/i, optional: true, description: 'Smelt in this room, shopping and banking in the town you are in' }
       ]
     ]
 
@@ -33,11 +34,13 @@ class MakeSteel
     total_count = args.count.to_i
     type = args.type || 'h'
     @settings = get_settings
-    @hometown = DRCC.crafting_hometown(@settings)
+    @here = args.here
+    @start_room = Room.current.id if @here
+    @hometown = @here ? town_here : DRCC.crafting_hometown(@settings)
     @stock_room = get_data('crafting')['blacksmithing'][@hometown]['stock-room']
     @private_forge = DRCC.private_forge_room(@hometown)
     @use_private_forge = DRCC.use_private_forge?(@settings)
-    validate_private_forge
+    validate_private_forge unless @here
 
     DRCM.ensure_copper_on_hand(2000 * total_count, @settings, @hometown)
 
@@ -277,10 +280,56 @@ class MakeSteel
     exit
   end
 
+  # The town to shop and bank in with 'here': the town the character
+  # stands in ({#current_crafting_town}), or the crafting hometown, with a
+  # message, when the room doesn't say. 2026-12-22 player log: started in
+  # the Crossing private forge, makesteel banked and bought in Shard (the
+  # hometown) and went to smelt there.
+  #
+  # @return [String]
+  def town_here
+    town = current_crafting_town
+    return town if town
+
+    home = DRCC.crafting_hometown(@settings)
+    Lich::Messaging.msg('bold', "makesteel: Can't tell which town this room is in; shopping in #{home}.")
+    home
+  end
+
+  # The blacksmithing town the room's title names before its first comma
+  # ("[Crossing Forging Society, A Private Forge]" is Crossing, "[The
+  # Crossing, Trothfang Street]" too, "[Shard Forging Society, Supply
+  # Stand]" Shard). Nil when the title names none. Per-script for now; the
+  # shared rule is to come from lich-5.
+  #
+  # @return [String, nil]
+  def current_crafting_town
+    place = XMLData.room_title.to_s.delete('[]').split(',').first.to_s
+    get_data('crafting')['blacksmithing'].keys.find { |town| place.match?(/\b#{Regexp.escape(town)}\b/i) }
+  end
+
+  # With 'here', walk back to the room makesteel started in (into the
+  # town's private forge through DRCC when that is where it started) and
+  # check it has an empty crucible. Stops when it can't get back or there
+  # is none.
+  #
+  # @return [void]
+  def return_to_crucible_here
+    back = if @start_room == DRCC.private_forge_room(@hometown)
+             DRCC.go_to_private_forge(@hometown, @settings)
+           else
+             DRCT.walk_to(@start_room)
+           end
+    stop("Could not get back to room #{@start_room} to smelt there.") unless back
+    stop('There is no empty crucible here to smelt in.') unless DRCC.empty_crucible?
+  end
+
   # Locate a crucible to work in. When use_private_forge is set we first travel to
   # the town's private forge so find_empty_crucible's in-room check keeps us
   # there instead of falling back to the public crucible rooms.
   def find_crucible
+    return return_to_crucible_here if @here
+
     DRCC.go_to_private_forge(@hometown, @settings) if @use_private_forge
     DRCC.find_empty_crucible(@hometown)
   end

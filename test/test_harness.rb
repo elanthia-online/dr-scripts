@@ -1963,6 +1963,9 @@ module Harness
       def find_recipe2(*_args); end
       def find_grindstone(*_args); end
       def find_empty_crucible(*_args); end
+      # lich-5's DRCC.empty_crucible?: whether the crucible here is empty
+      # (it tilts or clears it first). Specs stub the answer they need.
+      def empty_crucible?(*_args); true; end
       def find_enchanting_room(*_args); end
       def find_sewing_room(*_args); end
       # Station finders walk to a free room and say whether they found one
