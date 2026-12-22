@@ -644,14 +644,29 @@ class Forge
   # only a reply saying nothing by that name is carried answers no
   # (BOOK_MISSING_PATTERN). 2026-12-22 player log: the checks sent `tap my
   # weaponsmithing book` and `tap my steel ingot` by name while both lay
-  # in the duffel bag.
+  # in the duffel bag. The TAP looks where the get will
+  # ({#tap_container}).
   #
   # @param name [String] e.g. "weaponsmithing book", "steel ingot"
   # @return [Boolean]
   def carried?(name)
     return true if Array(reachable_items).any? { |item| DRCI.item_named?(item, name) }
 
-    !DRCI.tap(name).to_s.match?(BOOK_MISSING_PATTERN)
+    !DRCI.tap(name, *tap_container(name)).to_s.match?(BOOK_MISSING_PATTERN)
+  end
+
+  # Where the TAP in {#carried?} looks: the crafting container, as
+  # crafting_bag_ref names it, when crafting_items_in_container lists
+  # +name+ (DRCC gets it `from` there); else nil, for a plain TAP.
+  # Review question on #8530: lich-5's have_item_by_look? says TAP can't
+  # reach into some containers, so a book kept in, say, an eddy, which
+  # `get my weaponsmithing book from my eddy` finds, might be reported
+  # missing by `tap my weaponsmithing book`.
+  #
+  # @param name [String]
+  # @return [String, nil] e.g. "#102971544" or "my eddy"
+  def tap_container(name)
+    DRCI.worn_ref(@bag) if @bag && Array(@bag_items).include?(name)
   end
 
   # How to get the one item a get of +name+ may take ({#gettable_named}):

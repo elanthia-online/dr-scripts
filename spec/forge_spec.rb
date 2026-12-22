@@ -1577,6 +1577,28 @@ RSpec.describe Forge do
             expect(DRCI).not_to receive(:tap)
             forge_instance.send(:validate_ingot, args)
           end
+
+          # Review question on #8530: TAP may not reach into some containers.
+          it 'taps in the crafting container, where the get looks, when the feed shows none' do
+            allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+            expect(DRCI).to receive(:tap).with('steel ingot', '#102971544').and_return('You tap a steel ingot inside your bag.')
+            forge_instance.send(:validate_ingot, args)
+          end
+
+          it "names the crafting container as DRCC would when it isn't worn" do
+            allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+            forge_instance.instance_variable_set(:@bag, 'eddy')
+            expect(DRCI).to receive(:tap).with('steel ingot', 'my eddy').and_return('I could not find what you were referring to.')
+            allow(forge_instance).to receive(:magic_cleanup)
+            allow(forge_instance).to receive(:stow_both_hands)
+            expect { forge_instance.send(:validate_ingot, args) }.to raise_error(SystemExit)
+          end
+
+          it 'taps plainly for an item the setting does not list' do
+            allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+            expect(DRCI).to receive(:tap).with('weaponsmithing book').and_return('You tap a book.')
+            forge_instance.send(:validate_recipe_book, args)
+          end
         end
       end
 
