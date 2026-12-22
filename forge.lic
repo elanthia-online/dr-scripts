@@ -662,6 +662,18 @@ class Forge
     @item_id = nil
   end
 
+  # Whether a get's reply says the game found nothing to get. DRC.bput
+  # makes a String pattern a Regexp, so the "?" of GET_FAILURE_PATTERN
+  # ("What were you referring to?") is a quantifier and the text it gives
+  # back has no question mark: `result == GET_FAILURE_PATTERN` was never
+  # true in the game, and its "Failed to get" lines never showed.
+  #
+  # @param result [String, nil] the reply bput gave back
+  # @return [Boolean]
+  def get_failed?(result)
+    result.to_s.match?(/\AWhat were you referring to/i)
+  end
+
   # Gets the item being forged from where it lies ("from anvil", "on
   # forge"), by id when one is known and by its noun when the game can't
   # find that id.
@@ -670,7 +682,7 @@ class Forge
   # @return [String] the game's reply, GET_SUCCESS_PATTERN or GET_FAILURE_PATTERN
   def get_placed_item(location)
     result = DRC.bput("get #{placed_item_ref} #{location}", GET_SUCCESS_PATTERN, GET_FAILURE_PATTERN)
-    return result unless result == GET_FAILURE_PATTERN && @item_id
+    return result unless get_failed?(result) && @item_id
 
     forget_item_id
     DRC.bput("get #{@item} #{location}", GET_SUCCESS_PATTERN, GET_FAILURE_PATTERN)
@@ -747,8 +759,8 @@ class Forge
     # are about to pick up.
     stow_both_hands
     result = get_placed_item(location)
-    if result == GET_FAILURE_PATTERN
-      error_log("Failed to get #{@item} from #{location} for #{context}.")
+    if get_failed?(result)
+      error_log("Failed to get #{@item} #{location} for #{context}.")
     end
     ensure_item_in_left_hand
     true
@@ -1707,8 +1719,8 @@ class Forge
       # one and tie the finished item to the belt.
       stow_both_hands
       result = get_placed_item(@location)
-      if result == GET_FAILURE_PATTERN
-        error_log("Failed to get #{@item} from #{@location} for oiling.")
+      if get_failed?(result)
+        error_log("Failed to get #{@item} #{@location} for oiling.")
       end
     end
     ensure_item_in_left_hand
@@ -1731,7 +1743,7 @@ class Forge
   # @return [void]
   def handle_handle_assembly
     result = get_placed_item('from anvil')
-    if result == GET_FAILURE_PATTERN
+    if get_failed?(result)
       error_log("Failed to get #{@item} from anvil for handle assembly.")
     end
     ensure_item_in_left_hand

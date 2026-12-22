@@ -1804,6 +1804,25 @@ RSpec.describe Forge do
           expect(forge_instance.send(:get_placed_item, 'from anvil')).to eq('What were you referring to?')
         end
 
+        # DRC.bput gives back the matched text, and the "?" of the pattern is a
+        # Regexp quantifier: the game's "What were you referring to?" comes
+        # back as "What were you referring to".
+        it 'takes the text bput really gives back for the miss and retries by noun' do
+          forge_instance.instance_variable_set(:@item_id, '102051383')
+          expect(DRC).to receive(:bput).with('get #102051383 from anvil', any_args).ordered.and_return('What were you referring to')
+          expect(DRC).to receive(:bput).with('get hauberk from anvil', any_args).ordered.and_return('You get')
+          expect(forge_instance.send(:get_placed_item, 'from anvil')).to eq('You get')
+        end
+
+        it 'says it failed to get the item when the noun misses too' do
+          allow(DRCC).to receive(:stow_crafting_item)
+          allow(DRC).to receive(:bput).and_return('What were you referring to')
+          allow(forge_instance).to receive(:ensure_item_in_left_hand)
+          expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: Failed to get hauberk from anvil for pliers work.')
+          allow(Lich::Messaging).to receive(:msg).with('plain', anything)
+          forge_instance.send(:prepare_item_in_left_hand, 'from anvil', 'pliers work')
+        end
+
         it 'gets it by its noun, once, when no id is known' do
           expect(DRC).to receive(:bput).once.with('get hauberk on forge', any_args).and_return('What were you referring to?')
           expect(forge_instance.send(:get_placed_item, 'on forge')).to eq('What were you referring to?')
