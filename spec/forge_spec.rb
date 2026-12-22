@@ -1712,6 +1712,83 @@ RSpec.describe Forge do
         end
       end
 
+      # With two tiers of one discipline's book in the bag, `get my
+      # weaponsmithing book` took whichever the game found first.
+      describe 'the highest-tier book' do
+        def book(id, tier)
+          OpenStruct.new(id: id, noun: 'book', name: "book of #{tier} weaponsmithing instructions")
+        end
+
+        def bag_of(*items)
+          bag = OpenStruct.new(closed?: false, in_selector: nil)
+          bag.define_singleton_method(:contents) { |_where| items }
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(OpenStruct.new(right_hand: nil, left_hand: nil, worn: [bag]))
+        end
+
+        before { forge_instance.instance_variable_set(:@book_type, 'weaponsmithing') }
+
+        it 'gets the master book by id over an apprentice one listed first' do
+          bag_of(book('1', 'apprentice'), book('3', 'master'))
+          expect(DRCC).to receive(:get_crafting_item).with('#3', 'backpack', [], nil, true).and_return(true)
+          forge_instance.send(:get_recipe_book)
+        end
+
+        it 'gets the journeyman book over an apprentice one' do
+          bag_of(book('1', 'apprentice'), book('2', 'journeyman'))
+          expect(forge_instance.send(:highest_tier_book_ref, 'weaponsmithing book')).to eq('#2')
+        end
+
+        it 'takes the first of two books of the same tier' do
+          bag_of(book('4', 'master'), book('5', 'master'))
+          expect(forge_instance.send(:highest_tier_book_ref, 'weaponsmithing book')).to eq('#4')
+        end
+
+        it 'ranks a book with no tier word below the tiers' do
+          bag_of(OpenStruct.new(id: '9', noun: 'book', name: 'battered weaponsmithing book'), book('1', 'apprentice'))
+          expect(forge_instance.send(:highest_tier_book_ref, 'weaponsmithing book')).to eq('#1')
+        end
+
+        it "doesn't take another discipline's master book" do
+          bag_of(book('1', 'apprentice'), OpenStruct.new(id: '7', noun: 'book', name: 'book of master armorsmithing instructions'))
+          expect(forge_instance.send(:highest_tier_book_ref, 'weaponsmithing book')).to eq('#1')
+        end
+
+        %w[weaponsmithing armorsmithing blacksmithing].each do |discipline|
+          it "gets the highest #{discipline} book, and no other discipline's" do
+            forge_instance.instance_variable_set(:@book_type, discipline)
+            others = %w[weaponsmithing armorsmithing blacksmithing] - [discipline]
+            bag_of(OpenStruct.new(id: '1', noun: 'book', name: "book of apprentice #{discipline} instructions"),
+                   *others.each_with_index.map { |other, i| OpenStruct.new(id: "8#{i}", noun: 'book', name: "book of master #{other} instructions") },
+                   OpenStruct.new(id: '2', noun: 'book', name: "book of journeyman #{discipline} instructions"))
+            expect(DRCC).to receive(:get_crafting_item).with('#2', 'backpack', [], nil, true).and_return(true)
+            forge_instance.send(:get_recipe_book)
+          end
+        end
+
+        it 'gets the highest armorsmithing book for a lighten, which studies chapter 5 of it' do
+          forge_instance.instance_variable_set(:@recipe_name, 'metal armor lightening')
+          allow(DRCI).to receive(:in_left_hand?).and_return(true)
+          forge_instance.send(:set_defaults)
+          bag_of(OpenStruct.new(id: '1', noun: 'book', name: 'book of apprentice armorsmithing instructions'),
+                 OpenStruct.new(id: '3', noun: 'book', name: 'book of master armorsmithing instructions'))
+          expect(DRCC).to receive(:get_crafting_item).with('#3', any_args).and_return(true)
+          forge_instance.send(:get_recipe_book)
+        end
+
+        it 'gets by name when the feed does not answer, or shows no such book' do
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+          expect(DRCC).to receive(:get_crafting_item).once.with('weaponsmithing book', 'backpack', [], nil, true).and_return(true)
+          forge_instance.send(:get_recipe_book)
+        end
+
+        it 'gets by name when the get by id fails' do
+          bag_of(book('3', 'master'))
+          expect(DRCC).to receive(:get_crafting_item).with('#3', any_args).ordered.and_return(false)
+          expect(DRCC).to receive(:get_crafting_item).with('weaponsmithing book', any_args).ordered.and_return(true)
+          forge_instance.send(:get_recipe_book)
+        end
+      end
+
       it "stops through forge's own cleanup, not DRCC's exit, when the book get fails" do
         expect(DRCC).to receive(:get_crafting_item).with('weaponsmithing book', 'backpack', [], nil, true).and_return(false)
         allow(DRCI).to receive(:in_hands?).with('book').and_return(false)
