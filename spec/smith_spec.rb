@@ -1424,6 +1424,39 @@ RSpec.describe Smith do
       expect(DRC).to have_received(:bput).with('mark my star with my stamp', 'carefully hammer the stamp', "already a maker's mark", any_args).ordered
       expect(DRCC).to have_received(:stow_crafting_item).with('stamp', 'duffel bag', belt).ordered
     end
+
+    # The finished star in hand (2026-12-10 player log: <a
+    # exist="38753676" noun="star">steel morning star</a>) and the stamp
+    # just got are marked by id.
+    it 'marks the finished item in hand with the stamp, both by id' do
+      $left_hand = 'steel morning star'
+      $hand_ids = { 'steel morning star' => '38753676', 'iron stamp' => '8' }
+      allow(DRCC).to receive(:get_crafting_item) { $right_hand = 'iron stamp' }
+
+      build_smith.stamp_item('star')
+
+      expect(DRC).to have_received(:bput).with('mark #38753676 with #8', 'carefully hammer the stamp', "already a maker's mark", any_args)
+    end
+
+    it 'marks by name what the hands show no id for' do
+      $left_hand = 'steel morning star'
+      $hand_ids = { 'iron stamp' => '8' }
+      allow(DRCC).to receive(:get_crafting_item) { $right_hand = 'iron stamp' }
+
+      build_smith.stamp_item('star')
+
+      expect(DRC).to have_received(:bput).with('mark my star with #8', any_args)
+    end
+
+    it 'marks by name when both hands hold something with the noun' do
+      $left_hand = 'steel morning star'
+      $right_hand = 'bronze morning star'
+      $hand_ids = { 'steel morning star' => '1', 'bronze morning star' => '2' }
+
+      build_smith.stamp_item('star')
+
+      expect(DRC).to have_received(:bput).with('mark my star with my stamp', any_args)
+    end
   end
 
   describe '#handle_leftover' do
