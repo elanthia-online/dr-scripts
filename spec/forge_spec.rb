@@ -1625,6 +1625,16 @@ RSpec.describe Forge do
             forge_instance.send(:get_ingot)
           end
 
+          # Review on #8551: the feed's first is the pack's here, but `get my
+          # steel ingot from my duffel bag` takes the duffel bag's first.
+          it "takes the crafting container's first of several, not the feed's first" do
+            duffel.define_singleton_method(:contents) do |_where|
+              [OpenStruct.new(id: '103470002', noun: 'ingot', name: 'steel ingot'), OpenStruct.new(id: '103470003', noun: 'ingot', name: 'steel ingot')]
+            end
+            expect(DRCC).to receive(:get_crafting_item).once.with('#103470002', 'duffel bag', ['steel ingot'], nil, true).and_return(true)
+            forge_instance.send(:get_ingot)
+          end
+
           it 'gets by name when the crafting container is not named by its worn id' do
             allow(GameObj).to receive(:inv).and_return([])
             expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', any_args).and_return(true)
