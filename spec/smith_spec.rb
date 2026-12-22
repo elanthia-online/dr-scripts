@@ -831,6 +831,38 @@ RSpec.describe Smith do
       XMLData.room_title = '[Riverbank Trail, near the Crossing]'
       expect(instance.send(:current_crafting_town)).to be_nil
     end
+
+    # Titles that name no town (map titles); the room id decides, from the
+    # real base-crafting tables.
+    context 'when the title names no town' do
+      {
+        [52505, '']                                 => 'Volcano',
+        [52506, '']                                 => "Shadow's Reach",
+        [19252, '[Lava Forge, Forge]']              => 'Volcano',
+        [16406, '[Reach Forge, Eastern Smithy]']    => "Shadow's Reach",
+        [10762, '[Forging Society, Grinding Room]'] => 'Ratha'
+      }.each do |(room, title), town|
+        it "shops in #{town} from room #{room} #{title.inspect}" do
+          XMLData.room_title = title
+          allow(Room).to receive(:current).and_return(OpenStruct.new(id: room))
+          instance.send(:load_settings, here: 'here')
+          expect(instance.instance_variable_get(:@hometown)).to eq(town)
+          expect(instance.instance_variable_get(:@discipline)).to eq(SmithSpecData.crafting['blacksmithing'][town])
+        end
+      end
+
+      it 'gives the first town in the data when two list the same rooms (Leth Deriel copies Crossing)' do
+        XMLData.room_title = '[Somewhere]'
+        allow(Room).to receive(:current).and_return(OpenStruct.new(id: 16936))
+        expect(instance.send(:current_crafting_town)).to eq('Crossing')
+      end
+
+      it 'gives nil for an unknown room' do
+        XMLData.room_title = '[Segoltha River, Midstream]'
+        allow(Room).to receive(:current).and_return(nil)
+        expect(instance.send(:current_crafting_town)).to be_nil
+      end
+    end
   end
 
   describe 'the shipped instructions recipes' do
