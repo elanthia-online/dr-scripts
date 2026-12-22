@@ -3,6 +3,12 @@
 =end
 
 class MakeSteel
+  # The game's reply when a nugget or ingot goes into the crucible.
+  PUT_IN_CRUCIBLE = /You put your.*in the.*crucible\./
+
+  # The game's refusal when the crucible already holds too much metal.
+  TOO_MUCH_METAL = /You decide that smelting such a volume of metal at once would be dangerous/
+
   def initialize
     arg_definitions = [
       [
@@ -30,12 +36,21 @@ class MakeSteel
   end
 
   def refine
-    DRCT.order_item(get_data('crafting')['blacksmithing'][@hometown]['finisher-room'], 9) unless DRCI.exists?('flux')
+    buy_flux unless DRCI.exists?('flux')
     find_crucible
-    DRCI.get_item('steel ingot')
-    DRC.bput('put my steel ingot in crucible', /You put your.*in the.*crucible\./)
+    stop('Could not get the steel ingot to refine.') unless DRCI.get_item?('steel ingot')
+    stop("The steel ingot didn't go in the crucible.") unless DRC.bput('put my steel ingot in crucible', PUT_IN_CRUCIBLE).match?(PUT_IN_CRUCIBLE)
     DRC.wait_for_script_to_complete('smelt', ['refine'])
     DRCI.stow_item?('ingot')
+  end
+
+  # Buy a flask of flux for the refine, and stop when the purchase fails.
+  #
+  # @return [void]
+  def buy_flux
+    return unless DRCT.order_item(get_data('crafting')['blacksmithing'][@hometown]['finisher-room'], 9).to_s.empty?
+
+    stop('Could not buy flux for the refine.')
   end
 
   def smelt_ingot(count, type)
@@ -57,31 +72,54 @@ class MakeSteel
                    3
                  end
 
-    (count * multiplier).times do
-      DRCI.get_item('coal nugget')
-      case DRC.bput('put my nugget in crucible', /You put your.*in the.*crucible\./, /You decide that smelting such a volume of metal at once would be dangerous/)
-      when /You decide that smelting such a volume of metal at once would be dangerous/
-        DRC.message("*** An error has occurred, too much metal in crucible. ***")
-        exit
-      end
-    end
-
-    count.times do
-      DRCI.get_item('iron nugget')
-      case DRC.bput('put my nugget in cruc', /You put your.*in the.*crucible\./, /You decide that smelting such a volume of metal at once would be dangerous/)
-      when /You decide that smelting such a volume of metal at once would be dangerous/
-        DRC.message("*** An error has occurred, too much metal in crucible. ***")
-        exit
-      end
-    end
+    coal = count * multiplier
+    coal.times { |added| add_nugget('coal nugget', added, coal) }
+    count.times { |added| add_nugget('iron nugget', added, count) }
 
     DRC.wait_for_script_to_complete('smelt')
     DRCI.stow_item?('ingot')
   end
 
+  # Buy stock item +num+ and stow it. Stops when the purchase or the stow
+  # fails, rather than go on short of nuggets.
+  #
+  # @param num [Integer] the stock number (7 iron, 2 coal)
+  # @return [void]
   def order_stow(num)
-    DRCT.order_item(@stock_room, num)
-    DRCI.stow_item?('nugget')
+    stop("Could not buy stock item #{num} (not enough coin, or no reply).") if DRCT.order_item(@stock_room, num).to_s.empty?
+    stop('Could not put away the nugget just bought.') unless DRCI.stow_item?('nugget')
+  end
+
+  # Put one nugget of +name+ in the crucible. The get is checked: once the
+  # coal ran out, `put my nugget in crucible` took whatever nugget came
+  # first (an iron one), and the steel came out with the wrong carbon
+  # without a word. The put is checked too.
+  #
+  # @param name [String] "coal nugget" or "iron nugget"
+  # @param added [Integer] how many of this kind are in already
+  # @param total [Integer] how many of this kind go in
+  # @return [void]
+  def add_nugget(name, added, total)
+    stop("No #{name} left to get after #{added} of #{total}; the crucible holds what went in so far.") unless DRCI.get_item?(name)
+
+    case DRC.bput('put my nugget in crucible', PUT_IN_CRUCIBLE, TOO_MUCH_METAL)
+    when TOO_MUCH_METAL
+      stop('Too much metal in the crucible to smelt at once.')
+    when PUT_IN_CRUCIBLE
+      nil
+    else
+      stop("The #{name} didn't go in the crucible (#{added} of #{total} in).")
+    end
+  end
+
+  # Say why makesteel stops, put away what is in hand, and stop.
+  #
+  # @param message [String]
+  # @return [void]
+  def stop(message)
+    Lich::Messaging.msg('bold', "makesteel: #{message}")
+    DRCI.stow_hands
+    exit
   end
 
   # Ensure the configured hometown actually has a private forge when the
