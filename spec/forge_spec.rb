@@ -1709,6 +1709,35 @@ RSpec.describe Forge do
           expect(forge_instance.send(:held_item_ref)).to eq('my tongs')
         end
 
+        context 'forging a pair of tongs with no tongs out' do
+          before do
+            forge_instance.instance_variable_set(:@item, 'tongs')
+            $right_hand = nil
+            $left_hand = 'unfinished steel tongs'
+            $hand_ids['unfinished steel tongs'] = '501'
+            allow(DRCI).to receive(:in_hands?).with('tongs').and_return(true)
+          end
+
+          it 'names the held tongs by the id it knows they have' do
+            forge_instance.instance_variable_set(:@item_id, '501')
+            expect(forge_instance.send(:held_item_ref)).to eq('#501')
+          end
+
+          it 'still puts them on the anvil before pounding, by that id' do
+            forge_instance.instance_variable_set(:@item_id, '501')
+            allow(forge_instance).to receive(:ready_hammer_with_tongs)
+            expect(DRC).to receive(:bput).with('put #501 on anvil', 'You put')
+            forge_instance.send(:handle_pounding)
+          end
+
+          it 'puts them on the anvil by noun, as before, when no id is known yet' do
+            forge_instance.instance_variable_set(:@item_id, nil)
+            allow(forge_instance).to receive(:ready_hammer_with_tongs)
+            expect(DRC).to receive(:bput).with('put my tongs on anvil', 'You put')
+            forge_instance.send(:handle_pounding)
+          end
+        end
+
         it 'still puts the held item on the anvil when the hands show no ids, as before' do
           $hand_ids = {}
           $right_hand = nil

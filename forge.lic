@@ -585,14 +585,17 @@ class Forge
   #
   # The forging tools in hand ({#held_tool_ids}) are never taken for the
   # item: while a hammer, a mallet or a pair of tongs is forged, the hammer
-  # and tongs in hand share its noun, and the item lies on the anvil.
+  # and tongs in hand share its noun, and the item lies on the anvil. A
+  # held object with the item's own known id (@item_id) is the item even
+  # when a tool name matches it, as for a pair of tongs being forged with
+  # no tongs out.
   #
   # The id is also kept as @item_id, the id {#placed_item_ref} names the
   # item by once it is put down on the anvil or the forge.
   #
   # @return [String, nil] the id, without "#"
   def held_item_id
-    id = DRCI.held_id(@item, except: held_tool_ids)
+    id = DRCI.held_id(@item, except: held_tool_ids - [@item_id])
     @item_id = id if id
     id
   end
@@ -606,7 +609,8 @@ class Forge
   # The ids of the forging tools in hand: the hammer and each of
   # FORGING_TOOL_NAMES that names exactly one held item. A tool name that
   # also matches the held item (forging a pair of tongs with no tongs out)
-  # leaves that item out too, so it is named by its noun, as before.
+  # gives that item's id; held_item_id keeps it when it is the item's own
+  # known id, and otherwise names the item by noun, as before.
   #
   # @return [Array<String>] ids, without "#"
   def held_tool_ids
@@ -617,14 +621,14 @@ class Forge
   # noun, so while a hammer is forged the hammer in hand answered for it:
   # handle_pounding put the tool on the anvil and the progress report
   # analyzed it. Now a held id the item has ({#held_item_id}) says yes; a
-  # single held match that held_item_id left out is a tool, so no; with no
-  # single match (no ids in the hands, or two held items of the noun) the
-  # noun decides, as before.
+  # single held match that held_item_id left out while the item's own id
+  # is known is a tool, so no; otherwise (no id known yet, no ids in the
+  # hands, two held items of the noun) the noun decides, as before.
   #
   # @return [Boolean]
   def item_in_hand?
     return true if held_item_id
-    return false if DRCI.held_id(@item)
+    return false if @item_id && DRCI.held_id(@item)
 
     DRCI.in_hands?(@item)
   end
