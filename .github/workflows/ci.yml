@@ -7,6 +7,9 @@ on:
   # Manual run for a branch whose pull_request run GitHub never created (a
   # stacked PR whose merge commit is stuck "unknown" gets no pull_request
   # event). Run it with: gh workflow run ci.yml --ref <branch>
+  # The branch must include this trigger: GitHub checks the branch's own copy
+  # of this file and refuses (HTTP 422) if the trigger is missing there, even
+  # when main has it. Merge main into an older branch first.
   # Its ci-gate check lands on the branch's head commit, which is what the
   # required ci-gate check on a PR into main looks at.
   workflow_dispatch:
