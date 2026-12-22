@@ -4,12 +4,19 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Manual run for a branch whose pull_request run GitHub never created (a
+  # stacked PR whose merge commit is stuck "unknown" gets no pull_request
+  # event). Run it with: gh workflow run ci.yml --ref <branch>
+  # Its ci-gate check lands on the branch's head commit, which is what the
+  # required ci-gate check on a PR into main looks at.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # event_name keeps a manual run on main from cancelling the push run there.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -32,6 +39,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           zero=0000000000000000000000000000000000000000
@@ -39,6 +47,10 @@ jobs:
             range="$PR_BASE...HEAD"
           elif [ -n "${PUSH_BEFORE:-}" ] && [ "$PUSH_BEFORE" != "$zero" ]; then
             range="$PUSH_BEFORE..HEAD"
+          elif [ "$EVENT" = "workflow_dispatch" ] \
+            && base=$(git merge-base "origin/$DEFAULT_BRANCH" HEAD 2>/dev/null) \
+            && [ "$base" != "$(git rev-parse HEAD)" ]; then
+            range="$base..HEAD"   # manual run on a branch: everything it adds over main
           else
             range="HEAD~1..HEAD"
           fi
