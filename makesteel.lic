@@ -20,17 +20,22 @@ class MakeSteel
   # The game's refusal when the crucible already holds too much metal.
   TOO_MUCH_METAL = /You decide that smelting such a volume of metal at once would be dangerous/
 
-  def initialize
-    arg_definitions = [
-      [
-        { name: 'count', regex: /^(0?[1-9]|1[0-9]|2[0-1])$/, description: 'Number of iron ingots to smelt. (e.g. 1-21)' },
-        { name: 'type', options: %w[l m h], optional: true, description: 'Carbon content, defaults to high' },
-        { name: 'refine', regex: /refine/i, optional: true, description: 'If provided, refine the resulting ingot' },
-        { name: 'here', regex: /^here$/i, optional: true, description: 'Smelt in this room, shopping and banking in the town you are in' }
-      ]
+  # parse_args definitions. 'here' comes before 'type': lich-5's ArgParser
+  # matches optional arguments in this order, and an option by prefix, so
+  # with 'type' first its option "h" took "here" as high carbon and 'here'
+  # was never set (2026-12-22 player log: `;makesteel 21 refine here` in
+  # the Crossing private forge banked in Shard, the hometown).
+  ARG_DEFINITIONS = [
+    [
+      { name: 'count', regex: /^(0?[1-9]|1[0-9]|2[0-1])$/, description: 'Number of iron ingots to smelt. (e.g. 1-21)' },
+      { name: 'here', regex: /^here$/i, optional: true, description: 'Smelt in this room, shopping and banking in the town you are in' },
+      { name: 'type', options: %w[l m h], optional: true, description: 'Carbon content, defaults to high' },
+      { name: 'refine', regex: /refine/i, optional: true, description: 'If provided, refine the resulting ingot' }
     ]
+  ].freeze
 
-    args = parse_args(arg_definitions)
+  def initialize
+    args = parse_args(ARG_DEFINITIONS)
     total_count = args.count.to_i
     type = args.type || 'h'
     @settings = get_settings

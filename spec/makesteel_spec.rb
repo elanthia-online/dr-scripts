@@ -442,6 +442,34 @@ RSpec.describe MakeSteel do
       instance.instance_variable_set(:@start_room, 52_507)
     end
 
+    # 2026-12-22 player log: `;makesteel 21 refine here` in the Crossing
+    # private forge banked in Shard: lich-5's ArgParser gave "here" to
+    # 'type', whose option "h" matches it as a prefix.
+    describe 'ARG_DEFINITIONS, through the ArgParser model' do
+      def parsed(line)
+        $parse_args_model = true
+        $script_vars = [line, *line.split]
+        parse_args(MakeSteel::ARG_DEFINITIONS)
+      end
+
+      it "sets here, and leaves the carbon at its default, for '21 refine here'" do
+        args = parsed('21 refine here')
+        expect(args.here).to eq('here')
+        expect(args.type).to be_nil
+        expect(args.refine).to eq('refine')
+      end
+
+      it "sets both for '21 h refine here' and '21 here m'" do
+        expect(parsed('21 h refine here').to_h.slice(:here, :type)).to eq(here: 'here', type: 'h')
+        expect(parsed('21 here m').to_h.slice(:here, :type)).to eq(here: 'here', type: 'm')
+      end
+
+      it "leaves here unset for the callers' forms: '5 refine' (newbie-gear) and '5 m'" do
+        expect(parsed('5 refine').here).to be_nil
+        expect(parsed('5 m').to_h.slice(:here, :type)).to eq(type: 'm')
+      end
+    end
+
     describe '#current_crafting_town' do
       {
         '[Crossing Forging Society, A Private Forge]' => 'Crossing',
