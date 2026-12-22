@@ -599,6 +599,8 @@ RSpec.describe Smith do
     def carrying_instructions(tap_reply)
       allow(DRCI).to receive(:tap).with('spear instructions').and_return(tap_reply)
       allow(DRCI).to receive(:tap).with('naginata instructions').and_return(tap_reply)
+      # The ingot check (no 'buy'): no reply goes on.
+      allow(DRCI).to receive(:tap).with(/ ingot\z/).and_return(nil)
     end
 
     context 'when the instructions are carried' do
@@ -757,6 +759,38 @@ RSpec.describe Smith do
 
       expect(instance.book_carried?(morning_star)).to be false
       expect(DRCI).to have_received(:tap).with('master forging book')
+    end
+  end
+
+  # 2026-12-22 player log: with no steel ingot, smith started forge, which
+  # studied the mallet before its get of the ingot failed.
+  describe '#ingot_carried?' do
+    let(:instance) { build_smith }
+
+    it "stops before buying anything when there is no ingot and no 'buy'" do
+      allow(DRCI).to receive(:tap).with('weaponsmithing book').and_return('You tap a book.')
+      allow(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+      allow(instance).to receive(:fund_run)
+
+      instance.smith(smith_args, morning_star)
+
+      expect(Lich::Messaging).to have_received(:msg).with('bold', "smith: You don't carry a steel ingot for a metal morning star. Add 'buy' to buy one, or get one, then run smith again. Stopping before buying anything.")
+      expect(instance).not_to have_received(:fund_run)
+      expect(forge_runs).to be_empty
+    end
+
+    it "doesn't check for an ingot with 'buy'" do
+      allow(DRCI).to receive(:tap).and_return('You tap a book.')
+      allow(instance).to receive(:ingot_to_buy).and_return(nil)
+
+      instance.smith(smith_args(buy: 'buy'), morning_star)
+
+      expect(DRCI).not_to have_received(:tap).with('steel ingot')
+    end
+
+    it 'goes on when the ingot is tapped, or TAP gets no reply' do
+      allow(DRCI).to receive(:tap).and_return("You tap a steel ingot inside your traveler's pack.", '')
+      2.times { expect(instance.ingot_carried?('steel', morning_star)).to be true }
     end
   end
 
