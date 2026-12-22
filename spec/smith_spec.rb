@@ -133,6 +133,7 @@ RSpec.describe Smith do
   def feed_answers(worn: [], right_hand: nil, left_hand: nil)
     snapshot = double('feed snapshot', worn: worn, right_hand: right_hand, left_hand: left_hand)
     allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
+    snapshot
   end
 
   # The feed lists these items in the worn crafting container, and nothing
@@ -293,16 +294,19 @@ RSpec.describe Smith do
     # forge.lic exits with "Need a free hand to forge" (validate_free_hand).
     # buy_parts used to empty the hands, but with every part carried it
     # isn't called.
-    it 'empties its hands before reading the inventory feed, even with nothing to buy' do
+    # The book and ingot checks read the feed first; the read that counts
+    # the parts still comes after the hands are emptied.
+    it 'empties its hands before reading the inventory feed for the parts, even with nothing to buy' do
       instance = build_smith
       allow(instance).to receive(:buy_parts)
-      allow(DRCI).to receive(:stow_hands)
-      bag_holds('a simple,oak,haft')
+      calls = []
+      allow(DRCI).to receive(:stow_hands) { calls << :stow }
+      snapshot = bag_holds('a simple,oak,haft')
+      allow(Lich::Common::Inventory).to receive(:refresh) { calls << :feed && snapshot }
 
       instance.smith(smith_args, morning_star)
 
-      expect(DRCI).to have_received(:stow_hands).ordered
-      expect(Lich::Common::Inventory).to have_received(:refresh).ordered
+      expect(calls.last(2)).to eq(%i[stow feed])
       expect(instance).not_to have_received(:buy_parts)
       expect(forge_runs.size).to eq(1)
     end
@@ -336,12 +340,14 @@ RSpec.describe Smith do
       expect(forge_runs.size).to eq(1)
     end
 
-    it "doesn't ask the inventory feed with 'here' for a recipe without parts" do
+    # One read, for the book and ingot checks (in place of two TAPs); none
+    # for parts, as there are none.
+    it "asks the inventory feed once with 'here' for a recipe without parts" do
       allow(Lich::Common::Inventory).to receive(:refresh)
 
       build_smith.smith(smith_args(here: 'here'), morning_star.except('part'))
 
-      expect(Lich::Common::Inventory).not_to have_received(:refresh)
+      expect(Lich::Common::Inventory).to have_received(:refresh).once
       expect(forge_runs.size).to eq(1)
     end
 
@@ -862,6 +868,41 @@ RSpec.describe Smith do
         allow(Room).to receive(:current).and_return(nil)
         expect(instance.send(:current_crafting_town)).to be_nil
       end
+    end
+  end
+
+  # 2026-12-22 player log (a bola): `tap my weaponsmithing book` and `tap
+  # my steel ingot` by name while both lay in the duffel bag.
+  describe 'the book and ingot checks from the feed' do
+    let(:instance) { build_smith }
+    let(:carried) do
+      [OpenStruct.new(id: '103206127', noun: 'book', name: 'book of master weaponsmithing instructions'),
+       OpenStruct.new(id: '103470001', noun: 'ingot', name: 'steel ingot')]
+    end
+
+    it 'checks both with no game command, reading the feed once, when it shows them' do
+      expect(instance).to receive(:reachable_items).once.and_return(carried)
+      expect(DRCI).not_to receive(:tap)
+      expect(instance.book_carried?(morning_star)).to be true
+      expect(instance.ingot_carried?('steel', morning_star)).to be true
+    end
+
+    it 'taps by name when the feed shows neither, and stops on a miss' do
+      allow(instance).to receive(:reachable_items).and_return([])
+      expect(DRCI).to receive(:tap).with('weaponsmithing book').and_return('What were you referring to')
+      expect(instance.book_carried?(morning_star)).to be false
+    end
+
+    it 'taps by name when the feed does not answer' do
+      allow(instance).to receive(:reachable_items).and_return(nil)
+      expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+      expect(instance.ingot_carried?('steel', morning_star)).to be true
+    end
+
+    it 'does not take a bronze ingot for a steel one' do
+      allow(instance).to receive(:reachable_items).and_return([OpenStruct.new(id: '5', noun: 'ingot', name: 'bronze ingot')])
+      expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+      expect(instance.ingot_carried?('steel', morning_star)).to be false
     end
   end
 

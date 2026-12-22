@@ -232,7 +232,7 @@ class Smith
   # @return [Boolean] false (with a message) when the book is not carried
   def book_carried?(recipe)
     book = @settings.master_crafting_book || "#{recipe['type']} book"
-    return true unless DRCI.tap(book).to_s.match?(BOOK_MISSING)
+    return true if carried?(book)
 
     Lich::Messaging.msg('bold', "smith: You don't carry a #{book}, which forge needs to make #{recipe['name']}. Stopping before buying anything.")
     false
@@ -473,10 +473,26 @@ class Smith
   # @param recipe [Hash] the base-recipes entry, for the message
   # @return [Boolean] false (with a message) when no such ingot is carried
   def ingot_carried?(material, recipe)
-    return true unless DRCI.tap("#{material} ingot").to_s.match?(BOOK_MISSING)
+    return true if carried?("#{material} ingot")
 
     Lich::Messaging.msg('bold', "smith: You don't carry a #{material} ingot for #{recipe['name']}. Add 'buy' to buy one, or get one, then run smith again. Stopping before buying anything.")
     false
+  end
+
+  # Whether +name+ is carried: when the feed shows it within reach
+  # ({#reachable_items}, read once for the book and ingot checks), with no
+  # game command; otherwise by a TAP, which only a reply saying nothing by
+  # that name is carried answers no (BOOK_MISSING). 2026-12-22 player log
+  # (a bola): smith sent `tap my weaponsmithing book` and `tap my steel
+  # ingot` by name while both lay in the duffel bag.
+  #
+  # @param name [String] e.g. "weaponsmithing book", "steel ingot"
+  # @return [Boolean]
+  def carried?(name)
+    @check_items = reachable_items unless defined?(@check_items)
+    return true if Array(@check_items).any? { |item| DRCI.item_named?(item, name) }
+
+    !DRCI.tap(name).to_s.match?(BOOK_MISSING)
   end
 
   # forge.lic takes the first "<metal> ingot" it finds, so with one already
