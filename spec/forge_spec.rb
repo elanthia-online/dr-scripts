@@ -1610,6 +1610,210 @@ RSpec.describe Forge do
         forge_instance.send(:handle_pounding)
       end
     end
+
+    # The item on the anvil or the forge is named by the id it had when last
+    # seen in a hand. 2026-12-22 player log: the hauberk was #102051383 from
+    # the ingot to the oil, yet forge sent `pound hauberk on anvil`, `turn
+    # hauberk on anvil with my tongs`, `get hauberk from anvil` and `turn
+    # hauberk on forge with my tongs`.
+    describe 'the placed item by id' do
+      let(:hauberk) { 'unfinished ring hauberk' }
+
+      before do
+        forge_instance.instance_variable_set(:@item, 'hauberk')
+        forge_instance.instance_variable_set(:@show_progress, false)
+        $hand_ids = { hauberk => '102051383' }
+        allow(forge_instance).to receive(:swap_tool)
+      end
+
+      describe '#placed_item_ref' do
+        it 'is the bare noun while no id is known (a resume that finds it on the anvil)' do
+          expect(forge_instance.send(:placed_item_ref)).to eq('hauberk')
+        end
+
+        it 'is the id the item had when last seen in a hand' do
+          $left_hand = hauberk
+          forge_instance.send(:held_item_ref)
+          $left_hand = nil
+
+          expect(forge_instance.send(:placed_item_ref)).to eq('#102051383')
+        end
+
+        it 'keeps the last id seen when the hands no longer show the item' do
+          forge_instance.instance_variable_set(:@item_id, '102051383')
+          $left_hand = 'pair of pliers'
+          $hand_ids['pair of pliers'] = '99627829'
+          forge_instance.send(:held_item_ref)
+
+          expect(forge_instance.send(:placed_item_ref)).to eq('#102051383')
+        end
+
+        it 'takes the newer id when the hand shows the item under another one' do
+          forge_instance.instance_variable_set(:@item_id, '102051383')
+          $left_hand = 'agonite ring hauberk'
+          $hand_ids['agonite ring hauberk'] = '102091306'
+          forge_instance.send(:held_item_ref)
+
+          expect(forge_instance.send(:placed_item_ref)).to eq('#102091306')
+        end
+      end
+
+      context 'with the id known' do
+        before { forge_instance.instance_variable_set(:@item_id, '102051383') }
+
+        it 'pounds it on the anvil by id' do
+          expect(forge_instance.send(:pound_command)).to eq('pound #102051383 on anvil with my forging hammer')
+        end
+
+        it 'goes back to pounding it by id after a roundtime' do
+          stub_flags_class
+          forge_instance.instance_variable_set(:@home_action, :pound)
+          forge_instance.instance_variable_set(:@home_tool, 'forging hammer')
+          allow(forge_instance).to receive(:waitrt?)
+          allow(DRCC).to receive(:get_adjust_tongs?)
+          forge_instance.send(:handle_roundtime)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pound #102051383 on anvil with my forging hammer')
+        end
+
+        it 'turns it on the anvil with the tongs by id' do
+          forge_instance.send(:handle_tongs_turn)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('turn #102051383 on anvil with my tongs')
+        end
+
+        it 'turns it on the forge with the tongs by id' do
+          forge_instance.send(:handle_temper_continue)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('turn #102051383 on forge with my tongs')
+        end
+
+        it 'analyzes it on the anvil by id when it is not in hand' do
+          forge_instance.instance_variable_set(:@location, 'on anvil')
+          allow(DRCI).to receive(:in_hands?).with('hauberk').and_return(false)
+          expect(DRC).to receive(:bput).with('analyze #102051383 on anvil', any_args).and_return('is practically finished')
+          expect(forge_instance.send(:analyze_progress)).to eq(percent: 99)
+        end
+
+        it 'gets it from the anvil by id for the pliers' do
+          allow(DRCC).to receive(:stow_crafting_item)
+          allow(DRCI).to receive(:in_left_hand?).with('hauberk').and_return(false, true)
+          expect(DRC).to receive(:bput).with('get #102051383 from anvil', 'You get', 'What were you referring to?').and_return('You get')
+          forge_instance.send(:handle_pliers)
+        end
+
+        it 'gets it from the forge by id for the oil' do
+          forge_instance.instance_variable_set(:@home_tool, 'tongs')
+          forge_instance.instance_variable_set(:@location, 'on forge')
+          allow(DRCC).to receive(:stow_crafting_item)
+          allow(DRCI).to receive(:in_left_hand?).with('hauberk').and_return(true)
+          expect(DRC).to receive(:bput).with('get #102051383 on forge', 'You get', 'What were you referring to?').and_return('You get')
+          forge_instance.send(:handle_oiling)
+        end
+
+        it 'gets it from the anvil by id for a handle assembly' do
+          allow(DRCI).to receive(:in_left_hand?).with('hauberk').and_return(true)
+          allow(forge_instance).to receive(:assemble_part)
+          allow(DRC).to receive(:bput).with(/\Aput /, anything)
+          expect(DRC).to receive(:bput).with('get #102051383 from anvil', 'You get', 'What were you referring to?').and_return('You get')
+          forge_instance.send(:handle_handle_assembly)
+        end
+
+        it 'analyzes it on the anvil by id when a resume finds it there' do
+          forge_instance.send(:configure_anvil_resume)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('analyze #102051383 on anvil')
+        end
+      end
+
+      describe '#get_placed_item' do
+        it 'gets it by id' do
+          forge_instance.instance_variable_set(:@item_id, '102051383')
+          expect(DRC).to receive(:bput).with('get #102051383 from anvil', 'You get', 'What were you referring to?').and_return('You get')
+          expect(forge_instance.send(:get_placed_item, 'from anvil')).to eq('You get')
+        end
+
+        it 'gets it by its noun, once, when the game cannot find the id, and forgets the id' do
+          forge_instance.instance_variable_set(:@item_id, '102051383')
+          expect(DRC).to receive(:bput).with('get #102051383 from anvil', any_args).ordered.and_return('What were you referring to?')
+          expect(DRC).to receive(:bput).with('get hauberk from anvil', any_args).ordered.and_return('You get')
+          expect(forge_instance.send(:get_placed_item, 'from anvil')).to eq('You get')
+          expect(forge_instance.instance_variable_get(:@item_id)).to be_nil
+        end
+
+        it 'says it could not find it when the noun fails too, without a third get' do
+          forge_instance.instance_variable_set(:@item_id, '102051383')
+          expect(DRC).to receive(:bput).twice.and_return('What were you referring to?')
+          expect(forge_instance.send(:get_placed_item, 'from anvil')).to eq('What were you referring to?')
+        end
+
+        it 'gets it by its noun, once, when no id is known' do
+          expect(DRC).to receive(:bput).once.with('get hauberk on forge', any_args).and_return('What were you referring to?')
+          expect(forge_instance.send(:get_placed_item, 'on forge')).to eq('What were you referring to?')
+        end
+      end
+
+      describe '#handle_item_not_found' do
+        before do
+          forge_instance.instance_variable_set(:@home_action, :pound)
+          allow(DRC).to receive(:bput)
+          allow(DRCC).to receive(:stow_crafting_item)
+        end
+
+        it 'drops the id and goes back to pounding by noun when the command named the item by id' do
+          forge_instance.instance_variable_set(:@item_id, '102051383')
+          forge_instance.instance_variable_set(:@command, 'turn #102051383 on anvil with my tongs')
+          expect(Lich::Messaging).to receive(:msg).with('plain', 'Forge: The game could not find the hauberk as #102051383; naming it hauberk from here on.')
+          forge_instance.send(:handle_work_result, Forge::ITEM_NOT_FOUND_PATTERN)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pound hauberk on anvil with my forging hammer')
+        end
+
+        it 'stops when the command named the item by its noun, so a missing item cannot loop' do
+          forge_instance.instance_variable_set(:@command, 'pound hauberk on anvil with my forging hammer')
+          expect { forge_instance.send(:handle_work_result, Forge::ITEM_NOT_FOUND_PATTERN) }.to raise_error(SystemExit)
+        end
+
+        it 'stops when the id fallback already ran and the noun is not found either' do
+          forge_instance.instance_variable_set(:@item_id, '102051383')
+          forge_instance.instance_variable_set(:@command, 'pound #102051383 on anvil with my forging hammer')
+          forge_instance.send(:handle_work_result, Forge::ITEM_NOT_FOUND_PATTERN)
+          expect { forge_instance.send(:handle_work_result, Forge::ITEM_NOT_FOUND_PATTERN) }.to raise_error(SystemExit)
+        end
+
+        it 'stops when only a tool id is in the command' do
+          forge_instance.instance_variable_set(:@item_id, '102051383')
+          forge_instance.instance_variable_set(:@command, 'push #99627831')
+          expect { forge_instance.send(:handle_work_result, Forge::ITEM_NOT_FOUND_PATTERN) }.to raise_error(SystemExit)
+        end
+      end
+
+      describe '#names_item_id?' do
+        before { forge_instance.instance_variable_set(:@item_id, '1020') }
+
+        it 'matches the id as a whole word' do
+          expect(forge_instance.send(:names_item_id?, 'pound #1020 on anvil with my hammer')).to be true
+          expect(forge_instance.send(:names_item_id?, 'push grindstone with #1020')).to be true
+        end
+
+        it 'does not match a longer id that starts with it' do
+          expect(forge_instance.send(:names_item_id?, 'pound #102051383 on anvil')).to be false
+        end
+
+        it 'is false with no id or no command' do
+          expect(forge_instance.send(:names_item_id?, nil)).to be false
+          forge_instance.instance_variable_set(:@item_id, nil)
+          expect(forge_instance.send(:names_item_id?, 'pound # on anvil')).to be false
+        end
+      end
+
+      it 'tempers by id from the first put to the turns' do
+        $left_hand = 'agonite ring hauberk'
+        $hand_ids['agonite ring hauberk'] = '102091306'
+        forge_instance.instance_variable_set(:@recipe_name, 'temper')
+        allow(DRCI).to receive(:in_left_hand?).and_return(true)
+        forge_instance.send(:set_defaults)
+        expect(forge_instance.instance_variable_get(:@command)).to eq('put #102091306 on the forge')
+
+        $left_hand = nil
+        expect(forge_instance.send(:home_command)).to eq('turn #102091306 on forge with my tongs')
+      end
+    end
   end
 
   # load_settings resolves the crafting town and the private-forge settings
