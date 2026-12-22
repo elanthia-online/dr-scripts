@@ -564,7 +564,7 @@ class Forge
   def validate_recipe_book(args)
     book = recipe_book(args)
     return unless book
-    return unless DRCI.tap(book).to_s.match?(BOOK_MISSING_PATTERN)
+    return if carried?(book)
 
     cleanup_and_exit("You don't carry a #{book}, which forge needs for #{@recipe_name}. Get one, then run forge again.")
   end
@@ -581,9 +581,48 @@ class Forge
   # @raise [SystemExit] when the ingot is not carried
   def validate_ingot(args)
     return if args.resume || @metal.nil?
-    return unless DRCI.tap("#{@metal} ingot").to_s.match?(BOOK_MISSING_PATTERN)
+    return if carried?("#{@metal} ingot")
 
     cleanup_and_exit("You don't carry a #{@metal} ingot, which forge needs for #{@recipe_name || @item}. Get one, then run forge again.")
+  end
+
+  # What a plain get reaches, from one Inventory feed refresh per run:
+  # what is held, and what lies directly inside a worn container that is
+  # open (smith.lic's reachable_items rule). Nil when the feed doesn't
+  # answer.
+  #
+  # @return [Array<Lich::Common::Inventory::Item>, nil]
+  def reachable_items
+    return @reachable_items if defined?(@reachable_items)
+
+    snapshot = Lich::Common::Inventory.refresh
+    @reachable_items = snapshot && ([snapshot.right_hand, snapshot.left_hand].compact +
+                                    snapshot.worn.reject { |container| container.closed? || container.in_selector }.flat_map { |container| container.contents(:in) })
+  end
+
+  # Whether +name+ is carried: when the feed shows it within reach (by
+  # DRCI.item_named?), with no game command; otherwise by a TAP, which
+  # only a reply saying nothing by that name is carried answers no
+  # (BOOK_MISSING_PATTERN). 2026-12-22 player log: the checks sent `tap my
+  # weaponsmithing book` and `tap my steel ingot` by name while both lay
+  # in the duffel bag.
+  #
+  # @param name [String] e.g. "weaponsmithing book", "steel ingot"
+  # @return [Boolean]
+  def carried?(name)
+    return true if Array(reachable_items).any? { |item| DRCI.item_named?(item, name) }
+
+    !DRCI.tap(name).to_s.match?(BOOK_MISSING_PATTERN)
+  end
+
+  # How to get the one item within reach that +name+ means: "#<id>" when
+  # the feed shows exactly one, else +name+.
+  #
+  # @param name [String]
+  # @return [String]
+  def reachable_ref(name)
+    ids = Array(reachable_items).select { |item| DRCI.item_named?(item, name) }.filter_map(&:id).uniq
+    ids.size == 1 ? "##{ids.first}" : name
   end
 
   # The book this run studies its recipe from: the master_crafting_book
@@ -1512,7 +1551,7 @@ class Forge
   # @raise [SystemExit] if ingot cannot be found
   def prep_ingot
     free_hand_for_ingot
-    DRCC.get_crafting_item("#{@metal} ingot", @bag, @bag_items, @forging_belt, true)
+    get_ingot
     unless DRCI.in_hands?('ingot')
       cleanup_and_exit("Failed to get #{@metal} ingot.")
     end
@@ -1523,6 +1562,19 @@ class Forge
     @item_id = ingot_id
     ready_hammer_with_tongs
     @command = ingot_id ? pound_command : "pound ingot on anvil with #{tool_ref(@hammer)}"
+  end
+
+  # Get the ingot by the id the feed shows for it ({#reachable_ref}),
+  # and by name when there is none or the get by id fails (2026-12-22
+  # player log: `get my steel ingot`, with the ingot in the duffel bag).
+  #
+  # @return [void]
+  def get_ingot
+    name = "#{@metal} ingot"
+    ref = reachable_ref(name)
+    return if ref != name && DRCC.get_crafting_item(ref, @bag, @bag_items, @forging_belt, true)
+
+    DRCC.get_crafting_item(name, @bag, @bag_items, @forging_belt, true)
   end
 
   # Make sure a hand is free to pick up the ingot.

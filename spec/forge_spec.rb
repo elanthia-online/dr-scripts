@@ -1465,6 +1465,71 @@ RSpec.describe Forge do
         end
       end
 
+      # 2026-12-22 player log (the bola): `tap my weaponsmithing book` and
+      # `tap my steel ingot` by name while both lay in the duffel bag, then
+      # `get my steel ingot`.
+      describe 'the book and ingot from the feed' do
+        let(:book) { OpenStruct.new(id: '103206127', noun: 'book', name: 'book of master weaponsmithing instructions') }
+        let(:ingot) { OpenStruct.new(id: '103470001', noun: 'ingot', name: 'steel ingot') }
+        let(:duffel) do
+          contents = [book, ingot]
+          bag = OpenStruct.new(id: '102971544', noun: 'bag', name: 'heavy silk duffel bag', closed?: false, in_selector: nil)
+          bag.define_singleton_method(:contents) { |_where| contents }
+          bag
+        end
+        let(:snapshot) { OpenStruct.new(right_hand: nil, left_hand: nil, worn: [duffel]) }
+
+        before do
+          forge_instance.instance_variable_set(:@metal, 'steel')
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
+        end
+
+        it 'checks both with no game command when the feed shows them in reach, reading the feed once' do
+          expect(DRCI).not_to receive(:tap)
+          expect(Lich::Common::Inventory).to receive(:refresh).once.and_return(snapshot)
+          forge_instance.send(:validate_recipe_book, args)
+          forge_instance.send(:validate_ingot, args)
+        end
+
+        it 'taps by name only when the feed does not show it' do
+          duffel.define_singleton_method(:contents) { |_where| [] }
+          expect(DRCI).to receive(:tap).with('weaponsmithing book').and_return('You tap a book.')
+          forge_instance.send(:validate_recipe_book, args)
+        end
+
+        it 'taps by name when the feed does not answer' do
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+          expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+          forge_instance.send(:validate_ingot, args)
+        end
+
+        it 'does not count what lies in a closed container' do
+          closed = OpenStruct.new(closed?: true, in_selector: nil)
+          closed.define_singleton_method(:contents) { |_where| [OpenStruct.new(id: '9', noun: 'ingot', name: 'steel ingot')] }
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(OpenStruct.new(right_hand: nil, left_hand: nil, worn: [closed]))
+          expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+          forge_instance.send(:validate_ingot, args)
+        end
+
+        it 'gets the ingot by the id the feed shows' do
+          expect(DRCC).to receive(:get_crafting_item).with('#103470001', 'backpack', [], nil, true).and_return(true)
+          expect(DRCC).not_to receive(:get_crafting_item).with('steel ingot', any_args)
+          forge_instance.send(:get_ingot)
+        end
+
+        it 'gets it by name when the get by id fails' do
+          expect(DRCC).to receive(:get_crafting_item).with('#103470001', any_args).ordered.and_return(false)
+          expect(DRCC).to receive(:get_crafting_item).with('steel ingot', 'backpack', [], nil, true).ordered.and_return(true)
+          forge_instance.send(:get_ingot)
+        end
+
+        it 'gets it by name when the feed shows two steel ingots' do
+          duffel.define_singleton_method(:contents) { |_where| [OpenStruct.new(id: '1', noun: 'ingot', name: 'steel ingot'), OpenStruct.new(id: '2', noun: 'ingot', name: 'steel ingot')] }
+          expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', any_args).and_return(true)
+          forge_instance.send(:get_ingot)
+        end
+      end
+
       it "stops through forge's own cleanup, not DRCC's exit, when the book get fails" do
         expect(DRCC).to receive(:get_crafting_item).with('weaponsmithing book', 'backpack', [], nil, true).and_return(false)
         allow(DRCI).to receive(:in_hands?).with('book').and_return(false)
