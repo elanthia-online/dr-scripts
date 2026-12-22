@@ -595,9 +595,48 @@ class Forge
   def reachable_items
     return @reachable_items if defined?(@reachable_items)
 
-    snapshot = Lich::Common::Inventory.refresh
+    snapshot = inventory_snapshot
     @reachable_items = snapshot && ([snapshot.right_hand, snapshot.left_hand].compact +
-                                    snapshot.worn.reject { |container| container.closed? || container.in_selector }.flat_map { |container| container.contents(:in) })
+                                    open_worn_containers(snapshot).flat_map { |container| container.contents(:in) })
+  end
+
+  # The one Inventory feed refresh {#reachable_items} and {#gettable_named}
+  # read, taken on first use. Nil when the feed doesn't answer.
+  #
+  # @return [Lich::Common::Inventory::Snapshot, nil]
+  def inventory_snapshot
+    return @inventory_snapshot if defined?(@inventory_snapshot)
+
+    @inventory_snapshot = Lich::Common::Inventory.refresh
+  end
+
+  # The worn containers a plain get reaches into: open, and not a selector.
+  #
+  # @param snapshot [Lich::Common::Inventory::Snapshot]
+  # @return [Array<Lich::Common::Inventory::Item>]
+  def open_worn_containers(snapshot)
+    snapshot.worn.reject { |container| container.closed? || container.in_selector }
+  end
+
+  # The items a get of +name+ may take, in feed order. When
+  # crafting_items_in_container lists +name+, DRCC gets it `from` the
+  # crafting container (crafting_bag_ref, the bag's worn id when one worn
+  # item has its name), so only those directly in that container count:
+  # none when it isn't named by its worn id, or is closed. Else every one
+  # within reach ({#reachable_items}). Review on #8545: with "steel ingot"
+  # listed and the only steel ingot in the pack, the get by id took it
+  # from the pack, where `get my steel ingot from my duffel bag` looks only
+  # in the duffel bag.
+  #
+  # @param name [String] e.g. "steel ingot"
+  # @return [Array<Lich::Common::Inventory::Item>]
+  def gettable_named(name)
+    return Array(reachable_items).select { |item| DRCI.item_named?(item, name) } unless Array(@bag_items).include?(name)
+
+    snapshot = inventory_snapshot
+    bag_id = DRCI.worn_ref(@bag).to_s[/\A#(\d+)\z/, 1]
+    bag = snapshot && bag_id && open_worn_containers(snapshot).find { |container| container.id.to_s == bag_id }
+    bag ? bag.contents(:in).select { |item| DRCI.item_named?(item, name) } : []
   end
 
   # Whether +name+ is carried: when the feed shows it within reach (by
@@ -615,13 +654,13 @@ class Forge
     !DRCI.tap(name).to_s.match?(BOOK_MISSING_PATTERN)
   end
 
-  # How to get the one item within reach that +name+ means: "#<id>" when
-  # the feed shows exactly one, else +name+.
+  # How to get the one item a get of +name+ may take ({#gettable_named}):
+  # "#<id>" when the feed shows exactly one, else +name+.
   #
   # @param name [String]
   # @return [String]
   def reachable_ref(name)
-    ids = Array(reachable_items).select { |item| DRCI.item_named?(item, name) }.filter_map(&:id).uniq
+    ids = gettable_named(name).filter_map(&:id).uniq
     ids.size == 1 ? "##{ids.first}" : name
   end
 

@@ -1528,6 +1528,56 @@ RSpec.describe Forge do
           expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', any_args).and_return(true)
           forge_instance.send(:get_ingot)
         end
+
+        # Review on #8545: DRCC gets an item crafting_items_in_container lists
+        # `from` the crafting container, so the get by id may only take one
+        # from there.
+        context 'when crafting_items_in_container lists the ingot' do
+          let(:pack_ingot) { OpenStruct.new(id: '103470009', noun: 'ingot', name: 'steel ingot') }
+          let(:pack) do
+            contents = [pack_ingot]
+            bag = OpenStruct.new(id: '102971500', noun: 'pack', name: "traveler's pack", closed?: false, in_selector: nil)
+            bag.define_singleton_method(:contents) { |_where| contents }
+            bag
+          end
+          let(:snapshot) { OpenStruct.new(right_hand: nil, left_hand: nil, worn: [pack, duffel]) }
+
+          before do
+            forge_instance.instance_variable_set(:@bag, 'duffel bag')
+            forge_instance.instance_variable_set(:@bag_items, ['steel ingot'])
+            allow(GameObj).to receive(:inv).and_return([OpenStruct.new(id: '102971544', noun: 'bag', name: 'heavy silk duffel bag'),
+                                                        OpenStruct.new(id: '102971500', noun: 'pack', name: "traveler's pack")])
+          end
+
+          it 'does not take one from another container' do
+            duffel.define_singleton_method(:contents) { |_where| [] }
+            expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', 'duffel bag', ['steel ingot'], nil, true).and_return(true)
+            forge_instance.send(:get_ingot)
+          end
+
+          it 'takes the one in the crafting container by id' do
+            expect(DRCC).to receive(:get_crafting_item).once.with('#103470001', 'duffel bag', ['steel ingot'], nil, true).and_return(true)
+            forge_instance.send(:get_ingot)
+          end
+
+          it 'gets by name when the crafting container is not named by its worn id' do
+            allow(GameObj).to receive(:inv).and_return([])
+            expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', any_args).and_return(true)
+            forge_instance.send(:get_ingot)
+          end
+
+          it 'gets by name when the crafting container is closed' do
+            allow(duffel).to receive(:closed?).and_return(true)
+            expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', any_args).and_return(true)
+            forge_instance.send(:get_ingot)
+          end
+
+          it 'still counts an ingot in another container as carried, as the TAP did' do
+            duffel.define_singleton_method(:contents) { |_where| [] }
+            expect(DRCI).not_to receive(:tap)
+            forge_instance.send(:validate_ingot, args)
+          end
+        end
       end
 
       it "stops through forge's own cleanup, not DRCC's exit, when the book get fails" do
