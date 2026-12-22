@@ -2217,6 +2217,166 @@ RSpec.describe Forge do
         end
       end
 
+      # The room names every fixture of a private forge by id (2026-12-22
+      # player log: <a exist="102059138" noun="anvil">iron anvil</a>, forge
+      # #102059141, grindstone #102059140, tub #102059139, fuel #102059135,
+      # notice #102059131), yet forge sent `turn grind`, `push grindstone
+      # with my hauberk`, `push tub`, `push fuel with my tongs`, `look on
+      # forge` and `read notice`.
+      describe 'the room fixtures by id' do
+        def fixture(noun, id)
+          OpenStruct.new(noun: noun, id: id, name: noun)
+        end
+
+        let(:private_forge) do
+          [fixture('bucket', '102059133'), fixture('fuel', '102059135'), fixture('anvil', '102059138'),
+           fixture('tub', '102059139'), fixture('grindstone', '102059140'), fixture('forge', '102059141'),
+           fixture('notice', '102059131')]
+        end
+
+        before { $room_loot = private_forge }
+
+        describe '#fixture_ref' do
+          it 'is the id of the one object with the noun' do
+            expect(forge_instance.send(:fixture_ref, 'grindstone')).to eq('#102059140')
+          end
+
+          it 'is nil when the room has none' do
+            expect(forge_instance.send(:fixture_ref, 'crucible')).to be_nil
+          end
+
+          it 'is nil when the room has two, so neither is picked by guessing' do
+            $room_loot = private_forge + [fixture('anvil', '5')]
+            expect(forge_instance.send(:fixture_ref, 'anvil')).to be_nil
+          end
+
+          it 'is nil when the object has no id, or the room list is not there yet' do
+            $room_loot = [fixture('anvil', nil)]
+            expect(forge_instance.send(:fixture_ref, 'anvil')).to be_nil
+            $room_loot = nil
+            expect(forge_instance.send(:fixture_ref, 'anvil')).to be_nil
+          end
+        end
+
+        describe '#with_fixture_ids' do
+          {
+            'pound #102051383 on anvil with #99627830' => 'pound #102051383 on #102059138 with #99627830',
+            'turn #102051383 on anvil with #99627832'  => 'turn #102051383 on #102059138 with #99627832',
+            'turn #102091306 on forge with #99627832'  => 'turn #102091306 on #102059141 with #99627832',
+            'put #102091306 on the forge'              => 'put #102091306 on #102059141',
+            'get #102051383 from anvil'                => 'get #102051383 from #102059138',
+            'get #102091306 on forge'                  => 'get #102091306 on #102059141',
+            'analyze #102051383 on anvil'              => 'analyze #102051383 on #102059138',
+            'push grindstone with #102091306'          => 'push #102059140 with #102091306',
+            'turn grind'                               => 'turn #102059140',
+            'push tub'                                 => 'push #102059139',
+            'push fuel with #99627832'                 => 'push #102059135 with #99627832',
+            'look on forge'                            => 'look on #102059141',
+            'look on anvil'                            => 'look on #102059138'
+          }.each do |command, sent|
+            it "sends #{command.inspect} as #{sent.inspect}" do
+              expect(forge_instance.send(:with_fixture_ids, command)).to eq(sent)
+            end
+          end
+
+          it 'leaves a command with no fixture alone' do
+            ['pull #102091306 with #99627829', 'pour #102073175 on #102091306', 'push #99627831', 'push my bellows'].each do |command|
+              expect(forge_instance.send(:with_fixture_ids, command)).to eq(command)
+            end
+          end
+
+          it 'does not take words that only start with a fixture noun' do
+            expect(forge_instance.send(:with_fixture_ids, 'pound sword on anvil with my forging hammer')).to eq('pound sword on #102059138 with my forging hammer')
+            expect(forge_instance.send(:with_fixture_ids, 'push tubs')).to eq('push tubs')
+          end
+
+          it 'keeps the nouns where the room shows no single fixture, as before' do
+            $room_loot = []
+            ['turn grind', 'push grindstone with #1', 'put #1 on the forge', 'push fuel with #2', 'look on anvil'].each do |command|
+              expect(forge_instance.send(:with_fixture_ids, command)).to eq(command)
+            end
+          end
+
+          it 'reads the ids of the room it is in when it sends, after a walk to another room' do
+            command = 'push grindstone with #102091306'
+            $room_loot = [fixture('grindstone', '777')]
+            expect(forge_instance.send(:with_fixture_ids, command)).to eq('push #777 with #102091306')
+          end
+        end
+
+        it 'sends the work command with fixture ids, keeping the nouns in @command for the grindstone and forge checks' do
+          forge_instance.instance_variable_set(:@command, 'push grindstone with #102091306')
+          expect(DRC).to receive(:bput).with('push #102059140 with #102091306', any_args).and_return('Roundtime')
+          forge_instance.send(:execute_work_command)
+          expect(forge_instance.instance_variable_get(:@command)).to include('grindstone')
+        end
+
+        it 'spins the grindstone by id' do
+          allow(forge_instance).to receive(:waitrt?)
+          expect(DRC).to receive(:bput).with('turn #102059140', any_args).and_return('making it spin even faster')
+          forge_instance.send(:spin_grindstone)
+        end
+
+        it 'spins the grindstone of the room it walked to after "Turn what"' do
+          allow(forge_instance).to receive(:waitrt?)
+          expect(DRC).to receive(:bput).with('turn #102059140', any_args).ordered.and_return('Turn what')
+          allow(DRCC).to receive(:find_grindstone) { $room_loot = [fixture('grindstone', '888')] }
+          expect(DRC).to receive(:bput).with('turn #888', any_args).ordered.and_return('making it spin even faster')
+          forge_instance.send(:spin_grindstone)
+        end
+
+        it 'looks on the forge and the anvil by id' do
+          expect(DRC).to receive(:bput).with('look on #102059141', any_args).and_return(Forge::FORGE_EMPTY_PATTERN)
+          expect(forge_instance.send(:forge_in_room?)).to be true
+          expect(DRC).to receive(:bput).with('look on #102059138', any_args).and_return(Forge::ANVIL_EMPTY_PATTERN)
+          expect(forge_instance.send(:check_anvil_for_item)).to be false
+        end
+
+        it 'still finds no forge where the room lists none' do
+          $room_loot = [fixture('grindstone', '102059140')]
+          expect(DRC).to receive(:bput).with('look on forge', any_args).and_return('I could not find')
+          expect(forge_instance.send(:forge_in_room?)).to be false
+        end
+
+        it 'puts the held item on the anvil by id' do
+          $left_hand = 'agonite ring hauberk'
+          $hand_ids['agonite ring hauberk'] = '102091306'
+          allow(DRCI).to receive(:in_hands?).with('hauberk').and_return(true)
+          expect(DRC).to receive(:bput).with('put #102091306 on #102059138', 'You put')
+          forge_instance.send(:handle_pounding)
+        end
+
+        it 'gets the item from the anvil by id' do
+          forge_instance.instance_variable_set(:@item_id, '102051383')
+          expect(DRC).to receive(:bput).with('get #102051383 from #102059138', any_args).and_return('You get')
+          forge_instance.send(:get_placed_item, 'from anvil')
+        end
+
+        it 'puts the ingot on the anvil by id' do
+          forge_instance.instance_variable_set(:@metal, 'agonite')
+          $left_hand = 'agonite ingot'
+          $hand_ids['agonite ingot'] = '102051383'
+          allow(DRCC).to receive(:get_crafting_item)
+          allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+          allow(forge_instance).to receive(:ready_hammer_with_tongs)
+          expect(DRC).to receive(:bput).with('put #102051383 on #102059138', 'You put')
+          forge_instance.send(:prep_ingot)
+        end
+
+        it 'reads and renews the rental notice by id' do
+          expect(DRCC).to receive(:private_forge_rental_minutes_left).with('#102059131').and_return(5)
+          expect(DRCC).to receive(:renew_private_forge_rental).with('#102059131').and_return(:renewed)
+          allow(Flags).to receive(:reset)
+          forge_instance.send(:check_rental_status)
+        end
+
+        it 'reads the notice by noun where the room lists none' do
+          $room_loot = []
+          expect(DRCC).to receive(:private_forge_rental_minutes_left).with('notice').and_return(nil)
+          forge_instance.send(:check_rental_status)
+        end
+      end
+
       it 'tempers by id from the first put to the turns' do
         $left_hand = 'agonite ring hauberk'
         $hand_ids['agonite ring hauberk'] = '102091306'
