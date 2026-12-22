@@ -2320,6 +2320,8 @@ RSpec.describe Forge do
         it 'spins the grindstone of the room it walked to after "Turn what"' do
           allow(forge_instance).to receive(:waitrt?)
           expect(DRC).to receive(:bput).with('turn #102059140', any_args).ordered.and_return('Turn what')
+          # The noun is tried once first; it misses too, so the room has none.
+          expect(DRC).to receive(:bput).with('turn grind', any_args).ordered.and_return('Turn what')
           allow(DRCC).to receive(:find_grindstone) { $room_loot = [fixture('grindstone', '888')] }
           expect(DRC).to receive(:bput).with('turn #888', any_args).ordered.and_return('making it spin even faster')
           forge_instance.send(:spin_grindstone)
@@ -2342,7 +2344,7 @@ RSpec.describe Forge do
           $left_hand = 'agonite ring hauberk'
           $hand_ids['agonite ring hauberk'] = '102091306'
           allow(DRCI).to receive(:in_hands?).with('hauberk').and_return(true)
-          expect(DRC).to receive(:bput).with('put #102091306 on #102059138', 'You put')
+          expect(DRC).to receive(:bput).with('put #102091306 on #102059138', 'You put', any_args).and_return('You put')
           forge_instance.send(:handle_pounding)
         end
 
@@ -2359,7 +2361,7 @@ RSpec.describe Forge do
           allow(DRCC).to receive(:get_crafting_item)
           allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
           allow(forge_instance).to receive(:ready_hammer_with_tongs)
-          expect(DRC).to receive(:bput).with('put #102051383 on #102059138', 'You put')
+          expect(DRC).to receive(:bput).with('put #102051383 on #102059138', 'You put', any_args).and_return('You put')
           forge_instance.send(:prep_ingot)
         end
 
@@ -2368,6 +2370,87 @@ RSpec.describe Forge do
           expect(DRCC).to receive(:renew_private_forge_rental).with('#102059131').and_return(:renewed)
           allow(Flags).to receive(:reset)
           forge_instance.send(:check_rental_status)
+        end
+
+        # Review on #8526: no log shows these verbs with a fixture id yet, so
+        # a refused id falls back to the nouns.
+        describe '#fixture_bput' do
+          it 'sends once, by id, when the game takes it' do
+            expect(DRC).to receive(:bput).once.with('look on #102059141', any_args).and_return(Forge::FORGE_EMPTY_PATTERN)
+            forge_instance.send(:fixture_bput, 'look on forge', Forge::FORGE_EMPTY_PATTERN)
+          end
+
+          it 'sends once, by noun, when the command names no fixture the room shows' do
+            $room_loot = []
+            expect(DRC).to receive(:bput).once.with('look on forge', any_args).and_return('I could not find')
+            forge_instance.send(:fixture_bput, 'look on forge', Forge::FORGE_EMPTY_PATTERN)
+          end
+
+          it 'resends by noun when the id is not found, and names fixtures by noun from then on' do
+            expect(DRC).to receive(:bput).with('turn #102059140', any_args).ordered.and_return('Turn what')
+            expect(DRC).to receive(:bput).with('turn grind', any_args).ordered.and_return('making it spin even faster')
+            expect(Lich::Messaging).to receive(:msg).with('plain', 'Forge: The game did not take `turn #102059140`, but took the fixtures by noun; naming them by noun from here on.')
+            expect(forge_instance.send(:fixture_bput, 'turn grind', 'making it spin even faster')).to eq('making it spin even faster')
+            expect(forge_instance.send(:with_fixture_ids, 'push tub')).to eq('push tub')
+            expect(forge_instance.send(:notice_ref)).to eq('notice')
+          end
+
+          it 'resends by noun when the id gets no reply at all' do
+            expect(DRC).to receive(:bput).with('push #102059139', any_args).ordered.and_return('')
+            expect(DRC).to receive(:bput).with('push tub', any_args).ordered.and_return('Roundtime')
+            expect(forge_instance.send(:fixture_bput, 'push tub', 'Roundtime')).to eq('Roundtime')
+            expect(forge_instance.instance_variable_get(:@fixture_ids_off)).to be true
+          end
+
+          it 'keeps the ids when the nouns miss too: the miss was about something else' do
+            expect(DRC).to receive(:bput).twice.and_return('I could not find what you were referring to')
+            result = forge_instance.send(:fixture_bput, 'pound #500 on anvil with #900', Forge::ITEM_NOT_FOUND_PATTERN)
+            expect(result).to eq('I could not find what you were referring to')
+            expect(forge_instance.instance_variable_get(:@fixture_ids_off)).to be_nil
+            expect(forge_instance.send(:with_fixture_ids, 'push tub')).to eq('push #102059139')
+          end
+
+          it 'takes the short "I could not find" a command waits for as a miss too' do
+            expect(DRC).to receive(:bput).with('look on #102059141', any_args).ordered.and_return('I could not find')
+            expect(DRC).to receive(:bput).with('look on forge', any_args).ordered.and_return('There is nothing')
+            expect(forge_instance.send(:forge_in_room?)).to be true
+            expect(forge_instance.instance_variable_get(:@fixture_ids_off)).to be true
+          end
+
+          it 'never sends a third time' do
+            expect(DRC).to receive(:bput).twice.and_return('')
+            forge_instance.send(:fixture_bput, 'push tub', 'Roundtime')
+          end
+
+          it 'spins by noun after "Turn what" to the id, without walking to another grindstone' do
+            allow(forge_instance).to receive(:waitrt?)
+            allow(DRC).to receive(:bput).with('turn #102059140', any_args).and_return('Turn what')
+            allow(DRC).to receive(:bput).with('turn grind', any_args).and_return('making it spin even faster')
+            expect(DRCC).not_to receive(:find_grindstone)
+            forge_instance.send(:spin_grindstone)
+          end
+
+          it 'sends the work command by noun after the id is refused' do
+            forge_instance.instance_variable_set(:@command, 'push grindstone with #102091306')
+            expect(DRC).to receive(:bput).with('push #102059140 with #102091306', any_args).ordered.and_return('I could not find what you were referring to')
+            expect(DRC).to receive(:bput).with('push grindstone with #102091306', any_args).ordered.and_return('Roundtime')
+            expect(forge_instance.send(:execute_work_command)).to eq('Roundtime')
+          end
+        end
+
+        it 'reads the notice by noun when the game will not read it by id' do
+          expect(DRCC).to receive(:private_forge_rental_minutes_left).with('#102059131').ordered.and_return(nil)
+          expect(DRCC).to receive(:private_forge_rental_minutes_left).with('notice').ordered.and_return(30)
+          forge_instance.send(:check_rental_status)
+        end
+
+        it 'renews by noun when the game finds no notice by id' do
+          allow(Flags).to receive(:reset)
+          expect(DRCC).to receive(:renew_private_forge_rental).with('#102059131').ordered.and_return(:no_notice)
+          expect(DRCC).to receive(:renew_private_forge_rental).with('notice').ordered.and_return(:renewed)
+          expect(Lich::Messaging).to receive(:msg).with('plain', 'Forge: RENTAL RENEWED')
+          allow(Lich::Messaging).to receive(:msg).with('bold', anything)
+          forge_instance.send(:renew_forge_rental)
         end
 
         it 'reads the notice by noun where the room lists none' do
