@@ -1567,7 +1567,7 @@ RSpec.describe Forge do
         it 'pulls it and grinds with it by id when lightening' do
           forge_instance.instance_variable_set(:@recipe_name, 'metal armor lightening')
           forge_instance.send(:set_defaults)
-          expect(forge_instance.instance_variable_get(:@command)).to eq('pull #102091306 with my pliers')
+          expect(forge_instance.send(:opening_command)).to eq('pull #102091306 with my pliers')
           expect(forge_instance.send(:home_command)).to eq('push grindstone with #102091306')
         end
 
@@ -2003,6 +2003,157 @@ RSpec.describe Forge do
 
         it 'is the ingot name when the hand shows no id' do
           expect(forge_instance.send(:held_ingot_name, 'agonite ingot')).to eq('agonite ingot')
+        end
+      end
+
+      # The forging tools are named by the ids the hands show once swap_tool
+      # has them out. 2026-12-22 player log: mallet #99627830, tongs
+      # #99627832, pliers #99627829, bellows #99627831 and oil #102073175
+      # were all got or untied by id, then used as "my silversteel mallet",
+      # "my tongs", "my pliers", "my bellows" and "my oil".
+      describe 'the tools by id' do
+        before do
+          forge_instance.instance_variable_set(:@hammer, 'silversteel mallet')
+          forge_instance.instance_variable_set(:@item_id, '102051383')
+          $hand_ids.merge!(
+            'silversteel mallet' => '99627830', 'clockwork tongs' => '99627832',
+            'pair of pliers' => '99627829', 'set of bellows' => '99627831',
+            'flask of oil' => '102073175', 'stiff wire brush' => '7', 'iron stamp' => '8',
+            'wide shovel' => '9', 'agonite ring hauberk' => '102091306'
+          )
+        end
+
+        describe '#tool_ref' do
+          it 'is the id of the tool in hand' do
+            $right_hand = 'pair of pliers'
+            expect(forge_instance.send(:tool_ref, 'pliers')).to eq('#99627829')
+          end
+
+          it 'is "my <tool>" when the tool is not in hand' do
+            expect(forge_instance.send(:tool_ref, 'pliers')).to eq('my pliers')
+          end
+
+          it 'is "my <tool>" when both hands hold something with its noun' do
+            $right_hand = 'clockwork tongs'
+            $left_hand = 'steel tongs'
+            $hand_ids['steel tongs'] = '11'
+            expect(forge_instance.send(:tool_ref, 'tongs')).to eq('my tongs')
+          end
+
+          it 'does not take the held item for the tool when the nouns differ' do
+            $left_hand = 'agonite ring hauberk'
+            expect(forge_instance.send(:tool_ref, 'pliers')).to eq('my pliers')
+          end
+        end
+
+        it 'pounds with the hammer by id' do
+          $right_hand = 'silversteel mallet'
+          $left_hand = 'clockwork tongs'
+          expect(forge_instance.send(:pound_command)).to eq('pound #102051383 on anvil with #99627830')
+        end
+
+        it 'pounds the fresh ingot with the hammer by id even when the ingot has no id' do
+          forge_instance.instance_variable_set(:@metal, 'agonite')
+          allow(DRCC).to receive(:get_crafting_item)
+          allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+          allow(DRC).to receive(:bput)
+          allow(forge_instance).to receive(:ready_hammer_with_tongs) { $right_hand = 'silversteel mallet' }
+          forge_instance.send(:prep_ingot)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pound ingot on anvil with #99627830')
+        end
+
+        it 'turns on the anvil and the forge with the tongs by id' do
+          $left_hand = 'clockwork tongs'
+          forge_instance.send(:handle_tongs_turn)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('turn #102051383 on anvil with #99627832')
+          expect(forge_instance.send(:temper_turn_command)).to eq('turn #102051383 on forge with #99627832')
+        end
+
+        it 'pulls with the pliers by id' do
+          $left_hand = 'agonite ring hauberk'
+          allow(DRCI).to receive(:in_left_hand?).with('hauberk').and_return(true)
+          allow(forge_instance).to receive(:swap_tool).with('pliers') { $right_hand = 'pair of pliers' }
+          forge_instance.send(:handle_pliers)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pull #102091306 with #99627829')
+        end
+
+        it 'pours the oil by id' do
+          $left_hand = 'agonite ring hauberk'
+          forge_instance.instance_variable_set(:@home_tool, 'forging hammer')
+          allow(DRCI).to receive(:in_left_hand?).with('hauberk').and_return(true)
+          allow(forge_instance).to receive(:swap_tool).with('oil', true) { $right_hand = 'flask of oil' }
+          forge_instance.send(:handle_oiling)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pour #102073175 on #102091306')
+        end
+
+        it 'pours the new flask by its id after the empty one is replaced' do
+          $left_hand = 'agonite ring hauberk'
+          $right_hand = 'flask of oil'
+          forge_instance.instance_variable_set(:@command, 'pour #102073175 on #102091306')
+          allow(DRCC).to receive(:check_consumables) { $hand_ids['flask of oil'] = '200' }
+          forge_instance.send(:handle_work_result, Forge::OIL_EMPTY_PATTERN)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pour #200 on #102091306')
+        end
+
+        it 'rubs with the wire brush by id' do
+          $left_hand = 'agonite ring hauberk'
+          allow(forge_instance).to receive(:swap_tool).with('wire brush') { $right_hand = 'stiff wire brush' }
+          forge_instance.send(:handle_wire_brush)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('rub #102091306 with #7')
+        end
+
+        it 'pushes the bellows by id' do
+          allow(forge_instance).to receive(:swap_tool).with('bellows') { $right_hand = 'set of bellows' }
+          forge_instance.send(:handle_bellows_needed)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('push #99627831')
+        end
+
+        it 'pushes the fuel with the shovel by id' do
+          allow(forge_instance).to receive(:swap_tool).with('shovel') { $right_hand = 'wide shovel' }
+          forge_instance.send(:handle_fuel_needed)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('push fuel with #9')
+        end
+
+        it 'pushes the fuel with adjustable tongs, set as a shovel, by id' do
+          forge_instance.instance_variable_set(:@adjustable_tongs, true)
+          allow(forge_instance).to receive(:swap_tool).with('shovel') { $right_hand = 'clockwork tongs' }
+          forge_instance.send(:handle_fuel_needed)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('push fuel with #99627832')
+        end
+
+        it 'marks with the stamp by id' do
+          $left_hand = 'agonite ring hauberk'
+          allow(forge_instance).to receive(:swap_tool).with('stamp') { $right_hand = 'iron stamp' }
+          allow(DRCC).to receive(:stow_crafting_item)
+          expect(DRC).to receive(:bput).with('mark #102091306 with #8', *Forge::STAMP_PATTERNS)
+          forge_instance.send(:stamp_item)
+        end
+
+        describe '#opening_command' do
+          it 'is the pliers pull of an armor enhancement, built once the pliers are in hand, and given once' do
+            $left_hand = 'agonite ring hauberk'
+            forge_instance.instance_variable_set(:@recipe_name, 'metal armor lightening')
+            allow(DRCI).to receive(:in_left_hand?).and_return(true)
+            forge_instance.send(:set_defaults)
+            expect(forge_instance.instance_variable_get(:@command)).to be_nil
+
+            $right_hand = 'pair of pliers'
+            expect(forge_instance.send(:opening_command)).to eq('pull #102091306 with #99627829')
+            expect(forge_instance.send(:opening_command)).to be_nil
+          end
+
+          it 'is nil when the routine has no opening' do
+            expect(forge_instance.send(:opening_command)).to be_nil
+          end
+
+          it 'is not set when a resume already chose the command' do
+            forge_instance.instance_variable_set(:@recipe_name, 'metal armor lightening')
+            forge_instance.instance_variable_set(:@command, 'analyze my hauberk')
+            allow(DRCI).to receive(:in_left_hand?).and_return(true)
+            forge_instance.send(:set_defaults)
+            expect(forge_instance.send(:opening_command)).to be_nil
+            expect(forge_instance.instance_variable_get(:@command)).to eq('analyze my hauberk')
+          end
         end
       end
 
