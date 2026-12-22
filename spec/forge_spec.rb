@@ -588,6 +588,16 @@ RSpec.describe Forge do
         expect(Flags['ingot-restow']).to be(false)
       end
 
+      it 'puts the leftover away by the new id the hand shows once it is got by name' do
+        forge_instance.instance_variable_set(:@bag, 'duffel bag')
+        $right_hand = nil
+        $hand_ids = { 'bronze ingot' => '38751059' }
+        split_into('pack')
+        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'pack') { $left_hand = 'bronze ingot' }
+        expect(DRCI).to receive(:put_away_item?).with('#38751059', 'duffel bag').and_return(true)
+        forge_instance.send(:restow_ingot)
+      end
+
       it 'moves it when the crafting container merely contains the word, like a backpack or leather-pack and the pack' do
         ['backpack', 'leather-pack', 'pack.basket'].each do |bag|
           forge_instance.instance_variable_set(:@bag, bag)
@@ -1926,6 +1936,73 @@ RSpec.describe Forge do
           expect(forge_instance.send(:names_item_id?, nil)).to be false
           forge_instance.instance_variable_set(:@item_id, nil)
           expect(forge_instance.send(:names_item_id?, 'pound # on anvil')).to be false
+        end
+      end
+
+      describe '#prep_ingot by id' do
+        before do
+          forge_instance.instance_variable_set(:@metal, 'agonite')
+          allow(forge_instance).to receive(:ready_hammer_with_tongs)
+          allow(DRCC).to receive(:get_crafting_item)
+          allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+        end
+
+        it 'puts the ingot on the anvil by id and pounds the item by that id' do
+          $left_hand = 'agonite ingot'
+          $hand_ids['agonite ingot'] = '102051383'
+          expect(DRC).to receive(:bput).with('put #102051383 on anvil', 'You put').and_return('You put')
+          forge_instance.send(:prep_ingot)
+          expect(forge_instance.instance_variable_get(:@item_id)).to eq('102051383')
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pound #102051383 on anvil with my forging hammer')
+        end
+
+        it 'keeps pounding by the ingot id, which the item keeps, after the ingot is gone' do
+          $left_hand = 'agonite ingot'
+          $hand_ids['agonite ingot'] = '102051383'
+          allow(DRC).to receive(:bput).and_return('You put')
+          forge_instance.send(:prep_ingot)
+          forge_instance.instance_variable_set(:@home_action, :pound)
+          $left_hand = nil
+
+          expect(forge_instance.send(:home_command)).to eq('pound #102051383 on anvil with my forging hammer')
+        end
+
+        it 'puts and pounds by name, as before, when the hand shows no id' do
+          $left_hand = 'agonite ingot'
+          expect(DRC).to receive(:bput).with('put my ingot on anvil', 'You put')
+          forge_instance.send(:prep_ingot)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pound ingot on anvil with my forging hammer')
+          expect(forge_instance.instance_variable_get(:@item_id)).to be_nil
+        end
+
+        it 'drops an id seen before, so it cannot name the new item' do
+          forge_instance.instance_variable_set(:@item_id, '99999999')
+          $left_hand = 'agonite ingot'
+          allow(DRC).to receive(:bput)
+          forge_instance.send(:prep_ingot)
+          expect(forge_instance.instance_variable_get(:@item_id)).to be_nil
+          expect(forge_instance.send(:placed_item_ref)).to eq('hauberk')
+        end
+
+        it 'puts by name when an ingot of another metal is the only one held' do
+          $left_hand = 'bronze ingot'
+          $hand_ids['bronze ingot'] = '5'
+          allow(DRCI).to receive(:held_id).and_call_original
+          allow(DRCI).to receive(:held_id).with('agonite ingot').and_return(nil)
+          expect(DRC).to receive(:bput).with('put my ingot on anvil', 'You put')
+          forge_instance.send(:prep_ingot)
+        end
+      end
+
+      describe '#held_ingot_name' do
+        it 'is the leftover ingot id the hand shows' do
+          $right_hand = 'agonite ingot'
+          $hand_ids['agonite ingot'] = '38751059'
+          expect(forge_instance.send(:held_ingot_name, 'agonite ingot')).to eq('#38751059')
+        end
+
+        it 'is the ingot name when the hand shows no id' do
+          expect(forge_instance.send(:held_ingot_name, 'agonite ingot')).to eq('agonite ingot')
         end
       end
 
