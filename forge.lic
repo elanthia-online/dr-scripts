@@ -912,11 +912,43 @@ class Forge
     end
   end
 
-  # Touch the cube armor piece for crafting bonus.
+  # Touch the cube armor piece for crafting bonus, by its worn id
+  # ({#cube_ref}).
   #
   # @return [void]
   def touch_cube
-    DRC.bput("touch my #{@cube}", /^Warm vapor swirls around your head in a misty halo/, /^A thin cloud of vapor manifests with no particular effect./, /^Touch what/)
+    DRC.bput("touch #{cube_ref}", /^Warm vapor swirls around your head in a misty halo/, /^A thin cloud of vapor manifests with no particular effect./, /^Touch what/)
+  end
+
+  # The cube as TOUCH names it: the "#<id>" of the one worn item the
+  # cube_armor_piece setting names, by {#cube_reference_matches?}, so
+  # "pugilist armguard" is the worn "pugilist's armguard of layered black
+  # steel plates" (2026-12-22 player log: forge sent `touch my pugilist
+  # armguard` while the worn list showed <a exist="99627778"
+  # noun="armguard">pugilist's armguard of layered black steel plates</a>).
+  # With no worn list yet, no match or two, it is "my <setting>" as
+  # before. The rule is sew.lic's cube_ref; lich-5's DRCI.worn_ref wants
+  # whole words, so "pugilist" would not match "pugilist's".
+  #
+  # @return [String] e.g. "#99627778", or "my pugilist armguard"
+  def cube_ref
+    matches = Array(GameObj.inv).select { |obj| obj&.id && obj.noun && cube_reference_matches?(@cube, obj) }
+    matches.size == 1 ? "##{matches.first.id}" : "my #{@cube}"
+  end
+
+  # Whether the setting's words name +obj+: its noun is the setting's last
+  # word, and each other word starts a word of its name (sew.lic's
+  # reference_matches?).
+  #
+  # @param words [String] e.g. "pugilist armguard"
+  # @param obj [GameObj, OpenStruct] a worn object
+  # @return [Boolean]
+  def cube_reference_matches?(words, obj)
+    *adjectives, noun = words.downcase.split(/[ .]+/)
+    return false unless noun && obj.noun.to_s.casecmp?(noun)
+
+    name_words = obj.name.to_s.downcase.scan(/[a-z'-]+/)
+    adjectives.all? { |adjective| name_words.any? { |word| word.start_with?(adjective) } }
   end
 
   # Check all consumables (oil and wire brush).
