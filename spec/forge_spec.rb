@@ -1684,13 +1684,13 @@ RSpec.describe Forge do
         it 'is not taken for the item, which keeps its id' do
           expect(forge_instance.send(:held_item_ref)).to eq('my hammer')
           expect(forge_instance.instance_variable_get(:@item_id)).to eq('500')
-          expect(forge_instance.send(:pound_command)).to eq('pound #500 on anvil with my forging hammer')
+          expect(forge_instance.send(:pound_command)).to eq('pound #500 on anvil with #900')
         end
 
         it 'keeps the id through handle_pounding, and does not put the tool on the anvil' do
           expect(DRC).not_to receive(:bput).with(/\Aput /, anything)
           forge_instance.send(:handle_pounding)
-          expect(forge_instance.instance_variable_get(:@command)).to eq('pound #500 on anvil with my forging hammer')
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pound #500 on anvil with #900')
         end
 
         it 'keeps the id through the progress report at cooling, and analyzes the item on the anvil' do
