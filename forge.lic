@@ -486,6 +486,7 @@ class Forge
     DRC.wait_for_script_to_complete('buff', ['forge'])
     validate_free_hand
     validate_recipe_book(args)
+    validate_ingot(args)
     setup_adjustable_tongs if @settings.adjustable_tongs && @item != 'tongs'
     find_item if args.resume
   end
@@ -508,6 +509,23 @@ class Forge
     return unless DRCI.tap(book).to_s.match?(BOOK_MISSING_PATTERN)
 
     cleanup_and_exit("You don't carry a #{book}, which forge needs for #{@recipe_name}. Get one, then run forge again.")
+  end
+
+  # Stop before anything else happens when the ingot the item is forged
+  # from isn't carried, by the same rule as {#validate_recipe_book}.
+  # 2026-12-22 player log: with no steel ingot, forge got the book, turned
+  # it, studied the mallet and untied the mallet before `get my steel
+  # ingot` failed. Runs that use no ingot (enhancements, tempering, a
+  # resume) tap nothing.
+  #
+  # @param args [OpenStruct] parsed command-line arguments
+  # @return [void]
+  # @raise [SystemExit] when the ingot is not carried
+  def validate_ingot(args)
+    return if args.resume || @metal.nil?
+    return unless DRCI.tap("#{@metal} ingot").to_s.match?(BOOK_MISSING_PATTERN)
+
+    cleanup_and_exit("You don't carry a #{@metal} ingot, which forge needs for #{@recipe_name || @item}. Get one, then run forge again.")
   end
 
   # The book this run studies its recipe from: the master_crafting_book

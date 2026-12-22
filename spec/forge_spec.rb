@@ -1424,6 +1424,46 @@ RSpec.describe Forge do
         end
       end
 
+      # 2026-12-22 player log: with no steel ingot, forge got the book,
+      # studied the mallet and untied the mallet before `get my steel ingot`
+      # failed.
+      describe '#validate_ingot' do
+        before { forge_instance.instance_variable_set(:@metal, 'steel') }
+
+        it "stops through forge's own cleanup when the ingot isn't carried" do
+          expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+          expect(forge_instance).to receive(:stow_both_hands)
+          expect(forge_instance).to receive(:magic_cleanup)
+          expect(Lich::Messaging).to receive(:msg).with('bold', "Forge: You don't carry a steel ingot, which forge needs for a metal mallet. Get one, then run forge again.")
+          expect { forge_instance.send(:validate_ingot, args) }.to raise_error(SystemExit)
+        end
+
+        it 'goes on when the ingot is tapped, or TAP gets no reply' do
+          allow(DRCI).to receive(:tap).and_return('You tap a steel ingot inside your traveler\'s pack.', '')
+          2.times { expect { forge_instance.send(:validate_ingot, args) }.not_to raise_error }
+        end
+
+        it 'taps nothing for a run with no metal, or a resume' do
+          expect(DRCI).not_to receive(:tap)
+          forge_instance.send(:validate_ingot, OpenStruct.new(resume: 'resume'))
+          forge_instance.instance_variable_set(:@metal, nil)
+          forge_instance.send(:validate_ingot, args)
+        end
+
+        it 'runs in validate_setup, before the book is got' do
+          forge_instance.instance_variable_set(:@settings, OpenStruct.new(master_crafting_book: nil, adjustable_tongs: false))
+          allow(forge_instance).to receive(:validate_crafting_container)
+          allow(forge_instance).to receive(:validate_hammer)
+          allow(forge_instance).to receive(:validate_free_hand)
+          allow(DRC).to receive(:wait_for_script_to_complete)
+          allow(DRCI).to receive(:tap).with('weaponsmithing book').and_return('You tap a book.')
+          allow(DRCI).to receive(:tap).with('steel ingot').and_return('What were you referring to')
+          allow(forge_instance).to receive(:magic_cleanup)
+          expect(DRCC).not_to receive(:get_crafting_item)
+          expect { forge_instance.send(:validate_setup, args) }.to raise_error(SystemExit)
+        end
+      end
+
       it "stops through forge's own cleanup, not DRCC's exit, when the book get fails" do
         expect(DRCC).to receive(:get_crafting_item).with('weaponsmithing book', 'backpack', [], nil, true).and_return(false)
         allow(DRCI).to receive(:in_hands?).with('book').and_return(false)
