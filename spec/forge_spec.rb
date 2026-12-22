@@ -2,6 +2,7 @@
 
 require 'ostruct'
 require 'time'
+require 'yaml'
 
 require_relative 'spec_helper'
 
@@ -2812,10 +2813,6 @@ RSpec.describe Forge do
     end
   end
 
-  # lich-5 tests every Flags matcher against every raw (XML) game line, other
-  # players' speech, whispers and ESP included, and these flags are never reset
-  # during a craft. Lines are fed through the matchers the way
-  # DRParser.check_events does.
   # 2026-12-22 player log: forge and smith ran in the Crossing private forge
   # for a Shard-hometown character, and every errand went to Shard.
   describe "'here' uses the town the character is in" do
@@ -2846,6 +2843,52 @@ RSpec.describe Forge do
       expect(forge_instance.send(:town_here, settings)).to eq('Shard')
     end
 
+    # Titles that name no town (map titles); the room id decides, from the
+    # real base-crafting tables.
+    context 'when the title names no town' do
+      let(:crafting) { YAML.unsafe_load_file(File.expand_path('../data/base-crafting.yaml', __dir__)) }
+
+      before { $test_data[:crafting] = crafting }
+
+      {
+        [52505, '']                                      => 'Volcano',
+        [52506, '']                                      => "Shadow's Reach",
+        [19252, '[Lava Forge, Forge]']                   => 'Volcano',
+        [19255, '[Smelting and Grinding Area]']          => 'Volcano',
+        [16406, '[Reach Forge, Eastern Smithy]']         => "Shadow's Reach",
+        [16410, '[Reach Forge, Eastern Foundry]']        => "Shadow's Reach",
+        [10759, '[Forging Society, Forge]']              => 'Ratha',
+        [10762, '[Forging Society, Grinding Room]']      => 'Ratha',
+        [8888, '[Hibarnhvidar Forging Society, Smithy]'] => 'Hibarnhvidar'
+      }.each do |(room, title), town|
+        it "gives #{town} in room #{room} #{title.inspect}" do
+          XMLData.room_title = title
+          allow(Room).to receive(:current).and_return(OpenStruct.new(id: room))
+          expect(forge_instance.send(:current_crafting_town)).to eq(town)
+        end
+      end
+
+      it 'gives the first town in the data when two list the same rooms (Leth Deriel copies Crossing)' do
+        XMLData.room_title = '[Somewhere]'
+        allow(Room).to receive(:current).and_return(OpenStruct.new(id: 16936))
+        expect(forge_instance.send(:current_crafting_town)).to eq('Crossing')
+      end
+
+      it 'gives nil for a room no town lists, or an unknown room' do
+        XMLData.room_title = '[Segoltha River, Midstream]'
+        allow(Room).to receive(:current).and_return(OpenStruct.new(id: 1))
+        expect(forge_instance.send(:current_crafting_town)).to be_nil
+        allow(Room).to receive(:current).and_return(nil)
+        expect(forge_instance.send(:current_crafting_town)).to be_nil
+      end
+
+      it 'still takes the town the title names first' do
+        XMLData.room_title = '[Shard Forging Society, Forge]'
+        allow(Room).to receive(:current).and_return(OpenStruct.new(id: 52505))
+        expect(forge_instance.send(:current_crafting_town)).to eq('Shard')
+      end
+    end
+
     it 'uses the town here for the crafting data with here, the hometown without' do
       XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
       settings = OpenStruct.new(forging_tools: ['forging hammer'])
@@ -2862,6 +2905,10 @@ RSpec.describe Forge do
     end
   end
 
+  # lich-5 tests every Flags matcher against every raw (XML) game line, other
+  # players' speech, whispers and ESP included, and these flags are never reset
+  # during a craft. Lines are fed through the matchers the way
+  # DRParser.check_events does.
   describe 'Flags matchers (game lines only)' do
     let(:forge_instance) { Forge.allocate }
     let(:flag_keys) { %w[forge-assembly work-done ingot-restow forge-rental-warning] }
