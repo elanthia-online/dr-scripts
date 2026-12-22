@@ -93,8 +93,8 @@ class Smith
 
   def initialize
     args = parse_args(ARG_DEFINITIONS)
-    load_settings
-    exit_unless_private_forge_exists
+    load_settings(here: args.here)
+    exit_unless_private_forge_exists unless args.here
 
     recipe = find_recipe(args.item_name)
     return unless recipe
@@ -621,14 +621,41 @@ class Smith
   private
 
   # @return [void]
-  def load_settings
+  def load_settings(here: nil)
     @settings = get_settings
-    @hometown = DRCC.crafting_hometown(@settings)
+    @hometown = here ? town_here : DRCC.crafting_hometown(@settings)
     @discipline = get_data('crafting')['blacksmithing'][@hometown]
     @bag = @settings.crafting_container
     @bag_items = @settings.crafting_items_in_container
     @belt = @settings.forging_belt
     @use_private_forge = DRCC.use_private_forge?(@settings)
+  end
+
+  # The town smith shops and banks in with 'here': the town the character
+  # stands in ({#current_crafting_town}), or the crafting hometown, with a
+  # message, when the room doesn't say. 2026-12-22 player log: run with
+  # 'here' in the Crossing private forge, smith walked to Shard (the
+  # hometown) three times, for coin, the paddings and oil.
+  #
+  # @return [String]
+  def town_here
+    town = current_crafting_town
+    return town if town
+
+    home = DRCC.crafting_hometown(@settings)
+    Lich::Messaging.msg('bold', "smith: Can't tell which town this room is in; shopping in #{home}.")
+    home
+  end
+
+  # The blacksmithing town the room's title names before its first comma
+  # ("[Crossing Forging Society, A Private Forge]" is Crossing). Nil when
+  # it names none. Per-script for now (forge.lic and makesteel.lic have the
+  # same rule); a shared lich-5 rule is to replace it.
+  #
+  # @return [String, nil]
+  def current_crafting_town
+    place = XMLData.room_title.to_s.delete('[]').split(',').first.to_s
+    get_data('crafting')['blacksmithing'].keys.find { |town| place.match?(/\b#{Regexp.escape(town)}\b/i) }
   end
 
   # Stop early, before buying anything, when use_private_forge is on in a
