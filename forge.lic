@@ -575,6 +575,39 @@ class Forge
     Lich::Messaging.msg('plain', "Forge: #{message}")
   end
 
+  # The id of the item being forged while it is in a hand: the one held
+  # item @item names (DRCI.held_id). The hands carry its id, and the
+  # finished item's new id once the game hands it back ("Applying the final
+  # touches", 2026-12-22 player log: the ring hauberk forged from ingot
+  # #102051383 was #102091306 when done). Nil when it is not held, or when
+  # both hands hold something @item names (a tool sharing its noun), so a
+  # command never picks one of two by guessing.
+  #
+  # @return [String, nil] the id, without "#"
+  def held_item_id
+    DRCI.held_id(@item)
+  end
+
+  # How a command names the item being forged while it is in a hand:
+  # "#<id>" ({#held_item_id}), so a tool or another item with the same noun
+  # can't be taken instead; "my <item>", as before, when no id is known.
+  #
+  # @return [String] e.g. "#102091306", or "my hauberk"
+  def held_item_ref
+    id = held_item_id
+    id ? "##{id}" : "my #{@item}"
+  end
+
+  # How DRCC and DRCI helpers name the item being forged while it is in a
+  # hand: "#<id>" ({#held_item_id}), else the plain item name they always
+  # got (they add "my " themselves).
+  #
+  # @return [String] e.g. "#102091306", or "hauberk"
+  def held_item_name
+    id = held_item_id
+    id ? "##{id}" : @item
+  end
+
   # Stow whatever is in both hands.
   #
   # Uses DRCC.stow_crafting_item for proper tool/container handling.
@@ -809,7 +842,7 @@ class Forge
     swap_tool('tongs')
     ensure_item_in_left_hand('tongs') unless DRCI.in_left_hand?('tongs')
     @location = 'on forge'
-    @command ||= "put my #{@item} on the forge"
+    @command ||= "put #{held_item_ref} on the forge"
   end
 
   # Configure defaults for weapon honing/balancing.
@@ -831,7 +864,7 @@ class Forge
   def setup_armor_enhancement_defaults
     @home_tool = 'pliers'
     @home_action = :grind
-    @command ||= "pull my #{@item} with my pliers"
+    @command ||= "pull #{held_item_ref} with my pliers"
     ensure_item_in_left_hand unless DRCI.in_left_hand?(@item)
     @chapter = 5
     @book_type = 'armorsmithing'
@@ -891,7 +924,7 @@ class Forge
   #
   # @return [String]
   def grind_command
-    "push grindstone with my #{@item}"
+    "push grindstone with #{held_item_ref}"
   end
 
   # Swap current tool for the next required tool.
@@ -1093,7 +1126,7 @@ class Forge
   #   - :percent [Integer] completion percentage (0-100), 99 for "final stage"
   #   - :quality [String, nil] current quality assessment
   def analyze_progress
-    location = DRCI.in_hands?(@item) ? "my #{@item}" : "#{@item} #{@location}"
+    location = DRCI.in_hands?(@item) ? held_item_ref : "#{@item} #{@location}"
     result = DRC.bput("analyze #{location}",
                       ANALYZE_PROGRESS_PATTERN,
                       ANALYZE_QUALITY_PATTERN,
@@ -1202,7 +1235,7 @@ class Forge
         cleanup_and_exit("Missing #{part}. Cannot continue assembly.")
       end
 
-      result = DRC.bput("assemble my #{@item} with my #{part}", *ASSEMBLE_SUCCESS_PATTERNS, ASSEMBLE_NOT_REQUIRED_PATTERN)
+      result = DRC.bput("assemble #{held_item_ref} with my #{part}", *ASSEMBLE_SUCCESS_PATTERNS, ASSEMBLE_NOT_REQUIRED_PATTERN)
       DRCI.put_away_item?(part, @bag) if result == ASSEMBLE_NOT_REQUIRED_PATTERN
       swap_tool(tool) if tool
     end
@@ -1232,7 +1265,7 @@ class Forge
   # @return [void]
   def configure_held_item_resume
     @recipe_name = 'metal weapon balancing'
-    @command = "analyze my #{@item}"
+    @command = "analyze #{held_item_ref}"
   end
 
   # Check if item is on the anvil.
@@ -1394,7 +1427,7 @@ class Forge
     when TOOL_NOT_SUITABLE_PATTERN
       handle_tool_not_suitable
     when TEMPER_START_PATTERN
-      @command = "put my #{@item} on the forge"
+      @command = "put #{held_item_ref} on the forge"
     when TEMPER_CONTINUE_PATTERN
       handle_temper_continue
     when TEMPER_ALREADY_DONE_PATTERN
@@ -1512,7 +1545,7 @@ class Forge
   # @return [void]
   def handle_wire_brush
     swap_tool('wire brush')
-    @command = "rub my #{@item} with my brush"
+    @command = "rub #{held_item_ref} with my brush"
   end
 
   # Handle pounding needed.
@@ -1521,7 +1554,7 @@ class Forge
   #
   # @return [void]
   def handle_pounding
-    DRC.bput("put my #{@item} on anvil", PUT_SUCCESS_PATTERN) if DRCI.in_hands?(@item)
+    DRC.bput("put #{held_item_ref} on anvil", PUT_SUCCESS_PATTERN) if DRCI.in_hands?(@item)
     ready_hammer_with_tongs
     @command = pound_command
   end
@@ -1549,7 +1582,7 @@ class Forge
     report_progress_milestone('Pliers')
     prepare_item_in_left_hand('from anvil', 'pliers work')
     swap_tool('pliers')
-    @command = "pull my #{@item} with my pliers"
+    @command = "pull #{held_item_ref} with my pliers"
   end
 
   # Handle oiling needed.
@@ -1573,7 +1606,7 @@ class Forge
     end
     ensure_item_in_left_hand
     swap_tool('oil', true)
-    @command = "pour my oil on my #{@item}"
+    @command = "pour my oil on #{held_item_ref}"
   end
 
   # Handle oil container empty.
@@ -1596,7 +1629,7 @@ class Forge
     end
     ensure_item_in_left_hand
     assemble_part
-    DRC.bput("put my #{@item} on anvil", PUT_SUCCESS_PATTERN)
+    DRC.bput("put #{held_item_ref} on anvil", PUT_SUCCESS_PATTERN)
     ready_hammer_with_tongs
     @command = pound_command
   end
@@ -1639,11 +1672,14 @@ class Forge
   # @return [void]
   def stamp_item
     swap_tool('stamp')
-    DRC.bput("mark my #{@item} with my stamp", *STAMP_PATTERNS)
+    DRC.bput("mark #{held_item_ref} with my stamp", *STAMP_PATTERNS)
     DRCC.stow_crafting_item('stamp', @bag, @forging_belt)
   end
 
-  # Finalize item based on finish setting.
+  # Finalize item based on finish setting. The finished item is in hand,
+  # so stow and trash name it by its id ({#held_item_name}). The logbook
+  # still gets the noun: DRCC.logbook_item sends "bundle my <noun> with my
+  # logbook", which can't take an id.
   #
   # @return [void]
   def finalize_item
@@ -1652,13 +1688,13 @@ class Forge
       DRCC.logbook_item('forging', @item, @bag)
       info_log("#{@item} logged to forging logbook.")
     when /stow/
-      if DRCC.stow_crafting_item(@item, @bag, @forging_belt)
+      if DRCC.stow_crafting_item(held_item_name, @bag, @forging_belt)
         info_log("#{@item} stowed in #{@bag}.")
       else
         error_log("Failed to stow #{@item}. Item may still be in hand.")
       end
     when /trash/
-      DRCI.dispose_trash(@item)
+      DRCI.dispose_trash(held_item_name)
       info_log("#{@item} disposed.")
     else
       info_log("#{@item} complete. Holding in hand.")

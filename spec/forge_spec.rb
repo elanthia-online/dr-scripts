@@ -1422,6 +1422,194 @@ RSpec.describe Forge do
         expect(forge_instance.instance_variable_get(:@command)).to eq('turn sword on forge with my tongs')
       end
     end
+
+    # The item being forged, while it is in a hand, is named by the id the
+    # hand shows. 2026-12-22 player log: forge sent `pull my hauberk with my
+    # pliers`, `pour my oil on my hauberk`, `push grindstone with my
+    # hauberk` and `put my hauberk on the forge` while the hand showed
+    # <left exist="102091306" noun="hauberk">ring hauberk</left>.
+    describe 'the held item by id' do
+      let(:hauberk) { 'agonite ring hauberk' }
+
+      before do
+        forge_instance.instance_variable_set(:@item, 'hauberk')
+        forge_instance.instance_variable_set(:@show_progress, false)
+        $hand_ids = { hauberk => '102091306' }
+        allow(forge_instance).to receive(:swap_tool)
+      end
+
+      describe '#held_item_ref' do
+        it 'is the id of the item in the left hand' do
+          $left_hand = hauberk
+          expect(forge_instance.send(:held_item_ref)).to eq('#102091306')
+        end
+
+        it 'is the id of the item in the right hand' do
+          $right_hand = hauberk
+          expect(forge_instance.send(:held_item_ref)).to eq('#102091306')
+        end
+
+        it 'is the id when the other hand holds a tool with another noun' do
+          $left_hand = hauberk
+          $right_hand = 'pair of pliers'
+          $hand_ids['pair of pliers'] = '99627829'
+          expect(forge_instance.send(:held_item_ref)).to eq('#102091306')
+        end
+
+        it 'falls back to "my <item>" when nothing is held' do
+          expect(forge_instance.send(:held_item_ref)).to eq('my hauberk')
+        end
+
+        it 'falls back to "my <item>" when the hand shows no id' do
+          $left_hand = hauberk
+          $hand_ids = {}
+          expect(forge_instance.send(:held_item_ref)).to eq('my hauberk')
+        end
+
+        it 'falls back to "my <item>" when both hands hold something with its noun' do
+          forge_instance.instance_variable_set(:@item, 'tongs')
+          $left_hand = 'steel tongs'
+          $right_hand = 'clockwork tongs'
+          $hand_ids = { 'steel tongs' => '1', 'clockwork tongs' => '99627832' }
+          expect(forge_instance.send(:held_item_ref)).to eq('my tongs')
+        end
+
+        it 'does not take a held tool for the item when the item is not held' do
+          $right_hand = 'pair of pliers'
+          $hand_ids['pair of pliers'] = '99627829'
+          expect(forge_instance.send(:held_item_ref)).to eq('my hauberk')
+        end
+
+        it 'reads the hand each time, so the finished item is named by its new id' do
+          $left_hand = 'unfinished ring hauberk'
+          $hand_ids['unfinished ring hauberk'] = '102051383'
+          expect(forge_instance.send(:held_item_ref)).to eq('#102051383')
+
+          $left_hand = hauberk
+          expect(forge_instance.send(:held_item_ref)).to eq('#102091306')
+        end
+      end
+
+      describe '#held_item_name' do
+        it 'is "#<id>" when held' do
+          $left_hand = hauberk
+          expect(forge_instance.send(:held_item_name)).to eq('#102091306')
+        end
+
+        it 'is the plain item name, without "my ", when no id is known' do
+          expect(forge_instance.send(:held_item_name)).to eq('hauberk')
+        end
+      end
+
+      context 'with the hauberk in the left hand' do
+        before do
+          $left_hand = hauberk
+          allow(DRCI).to receive(:in_hands?).with('hauberk').and_return(true)
+          allow(DRCI).to receive(:in_left_hand?).with('hauberk').and_return(true)
+        end
+
+        it 'pulls it with the pliers by id' do
+          forge_instance.send(:handle_pliers)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pull #102091306 with my pliers')
+        end
+
+        it 'pours oil on it by id' do
+          forge_instance.instance_variable_set(:@home_tool, 'forging hammer')
+          forge_instance.send(:handle_oiling)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pour my oil on #102091306')
+        end
+
+        it 'rubs it with the brush by id' do
+          forge_instance.send(:handle_wire_brush)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('rub #102091306 with my brush')
+        end
+
+        it 'pushes the grindstone with it by id' do
+          forge_instance.instance_variable_set(:@resume, false)
+          forge_instance.send(:handle_grindstone)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('push grindstone with #102091306')
+        end
+
+        it 'puts it on the anvil by id before pounding' do
+          expect(DRC).to receive(:bput).with('put #102091306 on anvil', 'You put')
+          forge_instance.send(:handle_pounding)
+        end
+
+        it 'puts it back on the anvil by id after a handle assembly' do
+          allow(DRC).to receive(:bput).with('get hauberk from anvil', anything, anything).and_return('You get')
+          allow(forge_instance).to receive(:assemble_part)
+          expect(DRC).to receive(:bput).with('put #102091306 on anvil', 'You put')
+          forge_instance.send(:handle_handle_assembly)
+        end
+
+        it 'puts it on the forge by id when the game says tempering starts' do
+          forge_instance.send(:handle_work_result, Forge::TEMPER_START_PATTERN)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('put #102091306 on the forge')
+        end
+
+        it 'puts it on the forge by id as the first temper command' do
+          forge_instance.instance_variable_set(:@recipe_name, 'temper')
+          allow(DRCI).to receive(:in_left_hand?).with('tongs').and_return(true)
+          forge_instance.send(:set_defaults)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('put #102091306 on the forge')
+        end
+
+        it 'pulls it and grinds with it by id when lightening' do
+          forge_instance.instance_variable_set(:@recipe_name, 'metal armor lightening')
+          forge_instance.send(:set_defaults)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pull #102091306 with my pliers')
+          expect(forge_instance.send(:home_command)).to eq('push grindstone with #102091306')
+        end
+
+        it 'analyzes it by id when a resume finds it in hand' do
+          forge_instance.send(:find_item)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('analyze #102091306')
+        end
+
+        it 'analyzes it by id for a progress report' do
+          expect(DRC).to receive(:bput).with('analyze #102091306', any_args).and_return('is approximately 40% complete')
+          expect(forge_instance.send(:analyze_progress)).to eq(percent: 40)
+        end
+
+        it 'assembles a part into it by id' do
+          stub_flags_class
+          Flags['forge-assembly'] = ['full match', 'large', 'padding']
+          allow(DRCI).to receive(:get_item?).with('large padding').and_return(true)
+          expect(DRC).to receive(:bput).with('assemble #102091306 with my large padding', any_args).and_return('affix it securely in place')
+          forge_instance.send(:assemble_part)
+        end
+
+        it 'marks it with the stamp by id' do
+          expect(DRC).to receive(:bput).with('mark #102091306 with my stamp', *Forge::STAMP_PATTERNS)
+          allow(DRCC).to receive(:stow_crafting_item)
+          forge_instance.send(:stamp_item)
+        end
+
+        it 'stows the finished item by id' do
+          forge_instance.instance_variable_set(:@finish, 'stow')
+          expect(DRCC).to receive(:stow_crafting_item).with('#102091306', 'backpack', nil).and_return(true)
+          forge_instance.send(:finalize_item)
+        end
+
+        it 'throws the finished item away by id' do
+          forge_instance.instance_variable_set(:@finish, 'trash')
+          expect(DRCI).to receive(:dispose_trash).with('#102091306')
+          forge_instance.send(:finalize_item)
+        end
+
+        it 'still gives the logbook the noun, which DRCC.logbook_item bundles as "my <noun>"' do
+          forge_instance.instance_variable_set(:@finish, 'log')
+          expect(DRCC).to receive(:logbook_item).with('forging', 'hauberk', 'backpack')
+          forge_instance.send(:finalize_item)
+        end
+      end
+
+      it 'puts nothing on the anvil when the item is not in hand' do
+        allow(DRCI).to receive(:in_hands?).with('hauberk').and_return(false)
+        expect(DRC).not_to receive(:bput).with(/\Aput .* on anvil\z/, anything)
+        forge_instance.send(:handle_pounding)
+      end
+    end
   end
 
   # load_settings resolves the crafting town and the private-forge settings
