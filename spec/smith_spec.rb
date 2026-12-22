@@ -704,15 +704,59 @@ RSpec.describe Smith do
       expect(Lich::Messaging).to have_received(:msg).with('bold', /You don't carry any spear instructions/)
     end
 
-    it 'never taps for a book recipe' do
+    it 'taps only the recipe book for a book recipe, never instructions' do
       allow(DRCI).to receive(:tap)
       forge_runs_end_holding('steel morning star')
       parts_already_carried(instance)
 
       instance.smith(smith_args, morning_star)
 
-      expect(DRCI).not_to have_received(:tap)
+      expect(DRCI).to have_received(:tap).once.with('weaponsmithing book')
       expect(forge_runs.first.first(3)).to eq(['weaponsmithing', 5, 'a metal morning star'])
+    end
+  end
+
+  # 2026-12-22 player log: smith walked to the shops, withdrew coin and
+  # bought a haft for a metal mallet, then forge found no weaponsmithing book.
+  describe '#book_carried?' do
+    let(:instance) { build_smith }
+
+    it 'stops before buying anything when the book is not carried' do
+      allow(DRCI).to receive(:tap).with('weaponsmithing book').and_return('What were you referring to')
+      allow(instance).to receive(:fund_run)
+      allow(instance).to receive(:buy_parts)
+
+      instance.smith(smith_args, morning_star)
+
+      expect(Lich::Messaging).to have_received(:msg).with('bold', "smith: You don't carry a weaponsmithing book, which forge needs to make a metal morning star. Stopping before buying anything.")
+      expect(instance).not_to have_received(:fund_run)
+      expect(instance).not_to have_received(:buy_parts)
+      expect(forge_runs).to be_empty
+    end
+
+    it 'takes "I could not find" and "I don\'t know what you are referring to" as missing too' do
+      ['I could not find what you were referring to.', "I don't know what you are referring to."].each do |reply|
+        allow(DRCI).to receive(:tap).and_return(reply)
+        expect(instance.book_carried?(morning_star)).to be false
+      end
+    end
+
+    it 'goes on when the book is tapped' do
+      allow(DRCI).to receive(:tap).and_return('You tap a book of master weaponsmithing instructions inside your duffel bag.')
+      expect(instance.book_carried?(morning_star)).to be true
+    end
+
+    it 'goes on when TAP gets no reply, and leaves the last word to forge' do
+      allow(DRCI).to receive(:tap).and_return('')
+      expect(instance.book_carried?(morning_star)).to be true
+    end
+
+    it 'checks the master crafting book when one is set' do
+      settings.master_crafting_book = 'master forging book'
+      allow(DRCI).to receive(:tap).and_return('What were you referring to')
+
+      expect(instance.book_carried?(morning_star)).to be false
+      expect(DRCI).to have_received(:tap).with('master forging book')
     end
   end
 

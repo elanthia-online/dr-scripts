@@ -108,7 +108,7 @@ class Smith
   # @param recipe [Hash] the base-recipes entry
   # @return [void]
   def smith(args, recipe)
-    return if recipe['instructions'] && !instructions_carried?(recipe)
+    return unless recipe['instructions'] ? instructions_carried?(recipe) : book_carried?(recipe)
 
     parts = parts_for(recipe, args)
     ingot = nil
@@ -202,6 +202,33 @@ class Smith
     return true unless other
 
     Lich::Messaging.msg('bold', "smith: Your #{@bag} also holds #{other}, and forge may take that set instead. Put it away from your #{@bag}, then run smith again.")
+    false
+  end
+
+  # The start of a TAP reply that means nothing by that name is carried
+  # (lich-5 DRCI::TAP_FAILURE_PATTERNS less the "can't move" one; forge.lic's
+  # BOOK_MISSING_PATTERN is the same).
+  BOOK_MISSING = /\A(?:I could not find|What were you referring to|I don't know what you are referring to)/
+
+  # Whether the character carries the book forge.lic will study the recipe
+  # from, checked before anything is bought: the master_crafting_book
+  # setting when set, else "<type> book" (forge's "get my weaponsmithing
+  # book"). Only a reply that says nothing by that name is carried counts
+  # as missing; any other reply, or none, goes on, and forge itself stops
+  # cleanly if the book can't be got. 2026-12-22 player log: smith walked
+  # to the shops, withdrew coin and bought a haft for a metal mallet, then
+  # forge found no weaponsmithing book.
+  #
+  # The books of the enhancements asked for aren't checked here: forge
+  # checks each one before its run starts, and nothing is bought for them.
+  #
+  # @param recipe [Hash] a base-recipes book recipe
+  # @return [Boolean] false (with a message) when the book is not carried
+  def book_carried?(recipe)
+    book = @settings.master_crafting_book || "#{recipe['type']} book"
+    return true unless DRCI.tap(book).to_s.match?(BOOK_MISSING)
+
+    Lich::Messaging.msg('bold', "smith: You don't carry a #{book}, which forge needs to make #{recipe['name']}. Stopping before buying anything.")
     false
   end
 
