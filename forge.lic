@@ -1965,10 +1965,10 @@ class Forge
   # How a put-away names something just got into a hand (a leftover
   # ingot, an assembly part the game didn't need): "#<id>" when +name+
   # names exactly one held item, else +name+, for DRCI to add "my " to.
-  # The leftover ingot itself is got by name: it gets a new id when the
-  # game splits it off (2026-12-10 player log: #38751059 from ingot
-  # #38713971), seen only in the stow container's listing, where it can't
-  # be told from other ingots of the metal.
+  # The leftover ingot itself is got by id when a fresh feed read shows
+  # one new ingot in the stow container ({#leftover_ingot_ref}), else by
+  # name: the game gives it a new id when it splits it off (2026-12-10
+  # player log: #38751059 from ingot #38713971).
   #
   # @param name [String] e.g. "steel ingot", "leather strips"
   # @return [String] e.g. "#38751059", or "steel ingot"
