@@ -1904,6 +1904,15 @@ module Harness
     # (#1560). Scripts (forge) reference these directly instead of keeping
     # their own copy. Keep in sync with lich-5.
     PRIVATE_FORGE_ENTRY_SUCCESS = ['You head through', 'You walk', 'You go', 'Obvious exits'].freeze
+    # lich-5's recipe-book replies (DRCC::BOOK_*), for scripts that turn and
+    # study a book themselves.
+    BOOK_CHAPTER_DISTRACTED = 'You are too distracted to be doing that right now'
+    BOOK_CHAPTER2_SUCCESS = /^You turn your .* to chapter/
+    BOOK_CHAPTER2_ALREADY = /^The .* is already turned to chapter/
+    BOOK_PAGE_SUCCESS = /^You turn your .* to page/
+    BOOK_PAGE_ALREADY = /^You are already on page/
+    BOOK_DISCIPLINE_SUCCESS = /^You turn the .* to the section on/
+    BOOK_STUDY_SUCCESS = /^Roundtime/
     PRIVATE_FORGE_ENTRY_BLOCKED = ["You don't have enough", 'The sentry blocks', 'cannot enter', 'You need to pay'].freeze
 
     # The game's bracketed private forge rental warning, mirroring lich-5's

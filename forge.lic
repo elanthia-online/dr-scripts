@@ -1562,7 +1562,7 @@ class Forge
   # @raise [SystemExit] if book cannot be found
   def prep_with_book
     if @settings.master_crafting_book
-      DRCC.find_recipe2(@chapter, @recipe_name, @settings.master_crafting_book, @book_type)
+      study_recipe(@settings.master_crafting_book, @book_type)
     else
       prep_with_individual_book
     end
@@ -1580,8 +1580,38 @@ class Forge
       cleanup_and_exit("Failed to get #{@book_type} book.")
     end
     warn_about_skill_cap
-    DRCC.find_recipe2(@chapter, @recipe_name)
+    study_recipe('book')
     DRCC.stow_crafting_item('book', @bag, @forging_belt)
+  end
+
+  # Turn the book to the recipe and study it, naming the book by the id
+  # the hand shows: lich-5's DRCC.find_recipe2 named it "my book" in every
+  # command (2026-12-22 player log: `turn my book to chapter 4`, `read my
+  # book`, `turn my book to page 18`, `study my book`, with the book in
+  # hand as #103206127). A copy of find_recipe2 until a Lich release has
+  # lich-5#2737, which does the same there; then forge calls it again. A
+  # book not in hand (a master book left in its container) is named "my
+  # <book>" as before. Stops cleanly when the book can't be turned (in
+  # combat) or the chapter lists no such recipe, where find_recipe2 went
+  # on to `turn my book to page ` with no page.
+  #
+  # @param book [String] "book", or the master crafting book's name
+  # @param discipline [String, nil] the master book's discipline
+  # @return [void]
+  # @raise [SystemExit] when the book can't be turned or has no such recipe
+  def study_recipe(book, discipline = nil)
+    id = DRCI.held_id(book)
+    ref = id ? "##{id}" : "my #{book}"
+    DRC.bput("turn #{ref} to discipline #{discipline}", DRCC::BOOK_DISCIPLINE_SUCCESS) unless discipline.nil?
+    turned = DRC.bput("turn #{ref} to chapter #{@chapter}", DRCC::BOOK_CHAPTER2_SUCCESS, DRCC::BOOK_CHAPTER2_ALREADY, DRCC::BOOK_CHAPTER_DISTRACTED)
+    cleanup_and_exit('Cannot turn the book: too distracted (in combat?).') if turned == DRCC::BOOK_CHAPTER_DISTRACTED
+
+    listing = DRC.bput("read #{ref}", "Page \\d+:\\s(?:some|a|an)?\\s*#{@recipe_name}")
+    page = listing.split('Page').find { |entry| entry =~ /#{@recipe_name}/i }&.match(/(?<page>\d+):/)&.[](:page)
+    cleanup_and_exit("Chapter #{@chapter} of the #{book} lists no #{@recipe_name}.") unless page
+
+    DRC.bput("turn #{ref} to page #{page}", DRCC::BOOK_PAGE_SUCCESS, DRCC::BOOK_PAGE_ALREADY)
+    DRC.bput("study #{ref}", DRCC::BOOK_STUDY_SUCCESS)
   end
 
   # Warn if approaching skill cap for current book tier.
