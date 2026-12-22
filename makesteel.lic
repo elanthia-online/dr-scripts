@@ -49,8 +49,8 @@ class MakeSteel
   def refine
     buy_flux unless DRCI.exists?('flux')
     find_crucible
-    stop('Could not get the steel ingot to refine.') unless DRCI.get_item?('steel ingot')
-    stop("The steel ingot didn't go in the crucible.") unless DRC.bput('put my steel ingot in crucible', PUT_IN_CRUCIBLE).match?(PUT_IN_CRUCIBLE)
+    stop('Could not get the steel ingot to refine.') unless get_by_id_or_name(@ingot_id, 'steel ingot')
+    stop("The steel ingot didn't go in the crucible.") unless DRC.bput("put #{held_ref('steel ingot')} in #{crucible_ref}", PUT_IN_CRUCIBLE).match?(PUT_IN_CRUCIBLE)
     DRC.wait_for_script_to_complete('smelt', ['refine'])
     stop_unless_ingot_in_hand
     put_away_steel_ingot
@@ -60,9 +60,11 @@ class MakeSteel
   #
   # @return [void]
   def buy_flux
-    return unless DRCT.order_item(get_data('crafting')['blacksmithing'][@hometown]['finisher-room'], 9).to_s.empty?
-
-    stop('Could not buy flux for the refine.')
+    result = nil
+    id = DRCI.id_into_hand(name: 'flux') { (result = DRCT.order_item_result(get_data('crafting')['blacksmithing'][@hometown]['finisher-room'], 9)) == :bought }
+    stop("Could not buy flux for the refine (#{ORDER_FAILURES.fetch(result, 'no reply')}).") unless result == :bought
+    # Through DRCC, so smelt's get_crafting_item('flux') finds it by this id.
+    DRCC.stow_crafting_item(id ? "##{id}" : 'flux', @settings.crafting_container, @settings.forging_belt)
   end
 
   def smelt_ingot(count, type)
@@ -109,11 +111,16 @@ class MakeSteel
     stop("smelt didn't leave a steel ingot in hand, so it stopped early; the metal is still in the crucible.")
   end
 
-  # Stow the steel ingot in hand, saying so when it can't be put away.
+  # Put the steel ingot smelt left in hand in the crafting container by
+  # the id the hand shows, and keep the id for a refine (2026-12-22 player
+  # log: `stow my ingot`, then `get my steel ingot` for the refine). With
+  # no id in the hand it is stowed by name, as before. Says so when it
+  # can't be put away.
   #
   # @return [void]
   def put_away_steel_ingot
-    return if DRCI.stow_item?('ingot')
+    @ingot_id = DRCI.held_id('steel ingot')
+    return if @ingot_id ? DRCI.put_away_item?("##{@ingot_id}", crafting_bag_ref) : DRCI.stow_item?('ingot')
 
     Lich::Messaging.msg('bold', 'makesteel: Could not put away the steel ingot; it is still in your hands.')
   end
@@ -198,9 +205,9 @@ class MakeSteel
   # @param total [Integer] how many of this kind go in
   # @return [void]
   def add_nugget(name, added, total)
-    stop("No #{name} left to get after #{added} of #{total}; the crucible holds what went in so far.") unless DRCI.get_item?(name)
+    stop("No #{name} left to get after #{added} of #{total}; the crucible holds what went in so far.") unless get_by_id_or_name(nugget_ids(name).shift, name)
 
-    case DRC.bput('put my nugget in crucible', PUT_IN_CRUCIBLE, TOO_MUCH_METAL)
+    case DRC.bput("put #{held_ref(name)} in #{crucible_ref}", PUT_IN_CRUCIBLE, TOO_MUCH_METAL)
     when TOO_MUCH_METAL
       stop('Too much metal in the crucible to smelt at once.')
     when PUT_IN_CRUCIBLE
@@ -208,6 +215,39 @@ class MakeSteel
     else
       stop("The #{name} didn't go in the crucible (#{added} of #{total} in).")
     end
+  end
+
+  # Get the item with +id+ from the crafting container, or by +name+ when
+  # no id is known or the game can't find that id (one put away in a
+  # different place, say). 2026-12-22 player log: every nugget was got
+  # `get my coal nugget` / `get my iron nugget`.
+  #
+  # @param id [String, nil] the item's id, without "#"
+  # @param name [String] e.g. "coal nugget"
+  # @return [Boolean] whether it is in hand
+  def get_by_id_or_name(id, name)
+    (id && DRCI.get_item?("##{id}", crafting_bag_ref)) || DRCI.get_item?(name)
+  end
+
+  # How a command names what was just got: "#<id>" when +name+ names
+  # exactly one held item, else "my <noun>" (2026-12-22 player log: `put
+  # my nugget in crucible`, 84 times).
+  #
+  # @param name [String] e.g. "coal nugget", "steel ingot"
+  # @return [String]
+  def held_ref(name)
+    id = DRCI.held_id(name)
+    id ? "##{id}" : "my #{name.split.last}"
+  end
+
+  # The crucible as a command names it: "#<id>" when the room's object
+  # list (GameObj.loot) has exactly one crucible, else "crucible". Same
+  # rule as smelt.lic's room_ref, which already stirs and pours by it.
+  #
+  # @return [String]
+  def crucible_ref
+    found = Array(GameObj.loot).select { |obj| obj&.noun == 'crucible' }
+    found.size == 1 && found.first.id ? "##{found.first.id}" : 'crucible'
   end
 
   # Say why makesteel stops, put away what is in hand, and stop.
