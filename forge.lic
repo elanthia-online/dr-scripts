@@ -781,7 +781,7 @@ class Forge
 
   # Set default tool and command based on recipe type.
   #
-  # Configures @home_tool, @home_command, @location, and @chapter
+  # Configures @home_tool, @home_action, @location, and @chapter
   # based on whether crafting, tempering, or enhancing.
   #
   # @return [void]
@@ -804,7 +804,7 @@ class Forge
   # @return [void]
   def setup_temper_defaults
     @home_tool = 'tongs'
-    @home_command = "turn #{@item} on forge with my tongs"
+    @home_action = :temper_turn
     @stamp = false
     swap_tool('tongs')
     ensure_item_in_left_hand('tongs') unless DRCI.in_left_hand?('tongs')
@@ -817,7 +817,7 @@ class Forge
   # @return [void]
   def setup_weapon_enhancement_defaults
     @home_tool = 'wire brush'
-    @home_command = "push grindstone with my #{@item}"
+    @home_action = :grind
     ensure_item_in_left_hand unless DRCI.in_left_hand?(@item)
     spin_grindstone unless @resume
     @chapter = 10
@@ -830,7 +830,7 @@ class Forge
   # @return [void]
   def setup_armor_enhancement_defaults
     @home_tool = 'pliers'
-    @home_command = "push grindstone with my #{@item}"
+    @home_action = :grind
     @command ||= "pull my #{@item} with my pliers"
     ensure_item_in_left_hand unless DRCI.in_left_hand?(@item)
     @chapter = 5
@@ -844,7 +844,7 @@ class Forge
   def setup_crafting_defaults
     @location = 'on anvil'
     @home_tool = @hammer
-    @home_command = "pound #{@item} on anvil with my #{@hammer}"
+    @home_action = :pound
   end
 
   # Log the configured defaults for debugging.
@@ -853,9 +853,45 @@ class Forge
   def log_defaults
     debug_log("Recipe                                       :: #{@recipe_name}")
     debug_log("Default tool for this routine                :: #{@home_tool}")
-    debug_log("Default command for this routine             :: #{@home_command}")
+    debug_log("Default command for this routine             :: #{home_command}")
     debug_log("Item is where? Empty if held                 :: #{@location}")
     debug_log("Item's name?                                 :: #{@item}")
+  end
+
+  # The command the routine comes back to after each side step (fuel,
+  # bellows, cooling, a roundtime with nothing else to do). It is built from
+  # @home_action each time it is sent, so it names the item and the tools
+  # as they are then, not as they were when set_defaults ran, before the
+  # ingot was on the anvil.
+  #
+  # @return [String, nil] nil until set_defaults or a resume chose an action
+  def home_command
+    case @home_action
+    when :pound then pound_command
+    when :temper_turn then temper_turn_command
+    when :grind then grind_command
+    end
+  end
+
+  # Pound the item on the anvil with the hammer.
+  #
+  # @return [String]
+  def pound_command
+    "pound #{@item} on anvil with my #{@hammer}"
+  end
+
+  # Turn the item on the forge with the tongs (tempering).
+  #
+  # @return [String]
+  def temper_turn_command
+    "turn #{@item} on forge with my tongs"
+  end
+
+  # Push the grindstone with the item (grinding, lightening, honing).
+  #
+  # @return [String]
+  def grind_command
+    "push grindstone with my #{@item}"
   end
 
   # Swap current tool for the next required tool.
@@ -1213,7 +1249,7 @@ class Forge
   def configure_anvil_resume
     @home_tool = @hammer
     @recipe_name = 'metal thing'
-    @home_command = "pound #{@item} on anvil with my #{@hammer}"
+    @home_action = :pound
     @command = "analyze #{@item} on anvil"
     @location = 'on anvil'
   end
@@ -1232,7 +1268,7 @@ class Forge
   def configure_forge_resume
     @recipe_name = 'temper'
     @home_tool = 'tongs'
-    @home_command = "turn #{@item} on forge with my tongs"
+    @home_action = :temper_turn
     @stamp = false
     @command = "analyze #{@item} on forge"
     @location = 'on forge'
@@ -1305,7 +1341,7 @@ class Forge
       DRCA.crafting_magic_routine(@settings)
       renew_forge_rental if Flags['forge-rental-warning']
       assemble_part
-      @command ||= @home_command
+      @command ||= home_command
       ensure_forge if @command.include?('forge')
       spin_grindstone if @command.include?('grindstone')
 
@@ -1412,7 +1448,7 @@ class Forge
   # @return [void]
   def handle_tool_not_suitable
     swap_tool(@home_tool)
-    @command = @home_command
+    @command = home_command
   end
 
   # Handle temper continue state.
@@ -1420,7 +1456,7 @@ class Forge
   # @return [void]
   def handle_temper_continue
     swap_tool('tongs')
-    @command = "turn #{@item} on forge with my tongs"
+    @command = temper_turn_command
   end
 
   # Handle item already tempered.
@@ -1487,7 +1523,7 @@ class Forge
   def handle_pounding
     DRC.bput("put my #{@item} on anvil", PUT_SUCCESS_PATTERN) if DRCI.in_hands?(@item)
     ready_hammer_with_tongs
-    @command = "pound #{@item} on anvil with my #{@hammer}"
+    @command = pound_command
   end
 
   # Handle grindstone work needed.
@@ -1500,7 +1536,7 @@ class Forge
     report_progress_milestone('Grinding')
     prepare_item_in_left_hand('from anvil', 'grindstone work')
     @home_tool = 'wire brush' if @resume
-    @command = "push grindstone with my #{@item}"
+    @command = grind_command
   end
 
   # Handle pliers work needed.
@@ -1562,7 +1598,7 @@ class Forge
     assemble_part
     DRC.bput("put my #{@item} on anvil", PUT_SUCCESS_PATTERN)
     ready_hammer_with_tongs
-    @command = "pound #{@item} on anvil with my #{@hammer}"
+    @command = pound_command
   end
 
   # Handle roundtime with no specific action needed.
@@ -1576,7 +1612,7 @@ class Forge
     complete_crafting if Flags['work-done']
     swap_tool(@home_tool)
     DRCC.get_adjust_tongs?('tongs', @bag, @bag_items, @forging_belt, @adjustable_tongs) if @home_tool == @hammer
-    @command = @home_command
+    @command = home_command
   end
 
   # @!endgroup
