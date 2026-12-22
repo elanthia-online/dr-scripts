@@ -251,7 +251,7 @@ RSpec.describe MakeSteel do
           allow(DRC).to receive(:wait_for_script_to_complete)
           allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
           expect(DRCI).to receive(:stow_item?).with('ingot').and_return(true)
-          expect(Lich::Messaging).not_to receive(:msg)
+          expect(Lich::Messaging).not_to receive(:msg).with('bold', anything)
           instance.smelt_ingot(1, 'l')
         end
 
@@ -649,6 +649,94 @@ RSpec.describe MakeSteel do
         expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: There is no crucible here to smelt in.')
         expect { run('2 here') }.to raise_error(SystemExit)
       end
+    end
+  end
+
+  # Iron and coal nuggets are only used for steel: the ones already in the
+  # crafting container go in first, and only the rest are bought.
+  describe 'using the nuggets already carried' do
+    let(:instance) { build(settings: OpenStruct.new(crafting_container: 'duffel bag', forging_belt: nil)) }
+    let(:snapshot) { Object.new }
+
+    before do
+      $worn_items = [OpenStruct.new(name: 'heavy silk duffel bag', noun: 'bag', id: '102971544')]
+      instance.instance_variable_set(:@stock_room, 8775)
+      instance.instance_variable_set(:@copper_needed, 42_000)
+      allow(Lich::Messaging).to receive(:msg)
+      allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
+      allow(instance).to receive(:find_crucible)
+      allow(instance).to receive(:add_nugget)
+      allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+      allow(instance).to receive(:put_away_steel_ingot)
+    end
+
+    def carrying(iron:, coal:)
+      allow(DRCI).to receive(:stored_ids).with('massive iron nugget', '102971544', snapshot: snapshot).and_return(iron)
+      allow(DRCI).to receive(:stored_ids).with('massive coal nugget', '102971544', snapshot: snapshot).and_return(coal)
+    end
+
+    it 'buys nothing, and draws no coin, when the crafting container holds them all' do
+      carrying(iron: Array.new(21) { |i| "i#{i}" }, coal: Array.new(63) { |i| "c#{i}" })
+      expect(DRCT).not_to receive(:order_item_result)
+      expect(DRCM).not_to receive(:ensure_copper_on_hand)
+      instance.smelt_ingot(21, 'h')
+      expect(Lich::Messaging).to have_received(:msg).with('plain', 'makesteel: Using 63 massive coal nuggets from your duffel bag; buying 0.')
+    end
+
+    it 'buys only the shortfall, drawing coin once, and puts the carried ones in first' do
+      carrying(iron: %w[i1 i2], coal: %w[c1 c2 c3 c4])
+      bought = []
+      allow(DRCT).to receive(:order_item_result) { |_room, num| bought << num && :bought }
+      expect(DRCM).to receive(:ensure_copper_on_hand).once.with(42_000, anything, anything).and_return(true)
+      instance.smelt_ingot(3, 'h')
+      expect(bought.tally).to eq(7 => 1, 2 => 5)
+      expect(instance.nugget_ids('coal nugget').first(4)).to eq(%w[c1 c2 c3 c4])
+    end
+
+    it 'leaves any beyond what this run needs in the container' do
+      carrying(iron: %w[i1 i2 i3], coal: %w[c1 c2 c3 c4 c5])
+      expect(DRCT).not_to receive(:order_item_result)
+      added = []
+      allow(instance).to receive(:add_nugget) { |name, *| added << name }
+      instance.smelt_ingot(1, 'h')
+      expect(added.tally).to eq('coal nugget' => 3, 'iron nugget' => 1)
+    end
+
+    it 'asks for massive nuggets only, the size the ratio counts' do
+      carrying(iron: [], coal: [])
+      allow(DRCT).to receive(:order_item_result).and_return(:bought)
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+      instance.smelt_ingot(1, 'l')
+      expect(DRCI).to have_received(:stored_ids).with('massive iron nugget', '102971544', snapshot: snapshot)
+      expect(DRCI).to have_received(:stored_ids).with('massive coal nugget', '102971544', snapshot: snapshot)
+    end
+
+    it 'buys every nugget, saying why, when the feed does not answer' do
+      allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+      allow(DRCT).to receive(:order_item_result).and_return(:bought)
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+      expect(DRCT).to receive(:order_item_result).exactly(2).times
+      instance.smelt_ingot(1, 'l')
+      expect(Lich::Messaging).to have_received(:msg).with('plain', "makesteel: Couldn't read what your duffel bag holds; buying every nugget.")
+    end
+
+    it 'buys every nugget when the crafting container is not one worn item it can name by id' do
+      $worn_items = []
+      expect(Lich::Common::Inventory).not_to receive(:refresh)
+      allow(DRCT).to receive(:order_item_result).and_return(:bought)
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+      expect(DRCT).to receive(:order_item_result).exactly(2).times
+      instance.smelt_ingot(1, 'l')
+    end
+
+    it 'draws coin for the flux only when it has to buy flux, once per run' do
+      expect(DRCM).to receive(:ensure_copper_on_hand).once.and_return(true)
+      $test_data[:crafting]['blacksmithing']['Shard']['finisher-room'] = 8775
+      allow(DRCT).to receive(:order_item_result).and_return(:bought)
+      allow(DRCC).to receive(:stow_crafting_item)
+      instance.buy_flux
+      instance.buy_flux
     end
   end
 end

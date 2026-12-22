@@ -9,6 +9,10 @@ class MakeSteel
   # The nugget each stock number buys.
   NUGGETS = { 7 => 'iron nugget', 2 => 'coal nugget' }.freeze
 
+  # The nuggets makesteel buys are massive ones, and its coal-to-iron
+  # ratio counts massive nuggets, so only massive ones carried count.
+  CARRIED_NUGGETS = { 'iron nugget' => 'massive iron nugget', 'coal nugget' => 'massive coal nugget' }.freeze
+
   # Why a purchase failed, by DRCT.order_item_result's answer.
   ORDER_FAILURES = {
     no_coins: 'not enough coin on hand',
@@ -52,7 +56,7 @@ class MakeSteel
     validate_private_forge unless @here
     check_room_here if @here
 
-    DRCM.ensure_copper_on_hand(2000 * total_count, @settings, @hometown)
+    @copper_needed = 2000 * total_count
 
     smelt_ingot(total_count, type)
 
@@ -73,6 +77,7 @@ class MakeSteel
   #
   # @return [void]
   def buy_flux
+    fund_purchases
     result = nil
     id = DRCI.id_into_hand(name: 'flux') { (result = DRCT.order_item_result(get_data('crafting')['blacksmithing'][@hometown]['finisher-room'], 9)) == :bought }
     stop("Could not buy flux for the refine (#{ORDER_FAILURES.fetch(result, 'no reply')}).") unless result == :bought
@@ -81,15 +86,6 @@ class MakeSteel
   end
 
   def smelt_ingot(count, type)
-    count.times do
-      order_stow(7)
-      order_stow(2)
-      order_stow(2) if %w[m h].include?(type)
-      order_stow(2) if type == 'h'
-    end
-
-    find_crucible
-
     multiplier = case type
                  when 'l'
                    1
@@ -98,8 +94,14 @@ class MakeSteel
                  when 'h'
                    3
                  end
-
     coal = count * multiplier
+
+    use_carried_nuggets
+    buy_nuggets('iron nugget', 7, count)
+    buy_nuggets('coal nugget', 2, coal)
+
+    find_crucible
+
     coal.times { |added| add_nugget('coal nugget', added, coal) }
     count.times { |added| add_nugget('iron nugget', added, count) }
 
@@ -183,8 +185,61 @@ class MakeSteel
     DRCI.stow_item?("##{id}")
   end
 
-  # The ids of the nuggets of +name+ bought this run and put in the
-  # crafting container, oldest first.
+  # Take the massive iron and coal nuggets already directly in the
+  # crafting container, by id, read from one Inventory feed refresh. Iron
+  # and coal nuggets are only ever used for steel, so the ones carried go
+  # in the crucible first and only the rest are bought (makesteel used to
+  # buy every nugget each run, whatever the bag held). Without a feed
+  # answer, or a crafting container named by its worn id, nothing is
+  # taken and every nugget is bought, as before.
+  #
+  # @return [void]
+  def use_carried_nuggets
+    container_id = crafting_bag_ref.to_s[/\A#(\d+)\z/, 1]
+    snapshot = container_id && Lich::Common::Inventory.refresh
+    unless snapshot
+      Lich::Messaging.msg('plain', "makesteel: Couldn't read what your #{crafting_bag} holds; buying every nugget.")
+      return
+    end
+
+    CARRIED_NUGGETS.each do |name, full_name|
+      nugget_ids(name).concat(DRCI.stored_ids(full_name, container_id, snapshot: snapshot))
+    end
+  end
+
+  # Buy as many nuggets of +name+ as +needed+ beyond those already kept
+  # ({#nugget_ids}), drawing coin once, before the first purchase of the
+  # run ({#fund_purchases}). Says how many came from the crafting
+  # container.
+  #
+  # @param name [String] "iron nugget" or "coal nugget"
+  # @param stock [Integer] its stock number
+  # @param needed [Integer] how many go in the crucible
+  # @return [void]
+  def buy_nuggets(name, stock, needed)
+    carried = [nugget_ids(name).size, needed].min
+    short = needed - carried
+    Lich::Messaging.msg('plain', "makesteel: Using #{carried} massive #{name}s from your #{crafting_bag}; buying #{short}.") if carried.positive?
+    return unless short.positive?
+
+    fund_purchases
+    short.times { order_stow(stock) }
+  end
+
+  # Draw the coin for this run's purchases, once, and only when something
+  # is bought (makesteel used to visit the bank every run).
+  #
+  # @return [void]
+  def fund_purchases
+    return if @funded
+
+    @funded = true
+    DRCM.ensure_copper_on_hand(@copper_needed || 0, @settings, @hometown)
+  end
+
+  # The ids of the nuggets of +name+ in the crafting container for this
+  # run: those already there ({#use_carried_nuggets}) first, then those
+  # bought ({#order_stow}). Each goes in the crucible in that order.
   #
   # @param name [String] "coal nugget" or "iron nugget"
   # @return [Array<String>]
