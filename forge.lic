@@ -713,7 +713,7 @@ class Forge
   end
 
   # How a command names a forging tool it uses, which swap_tool has just
-  # put in hand: "#<id>" when +tool+ names exactly one held item
+  # put in hand, or an assembly part just got: "#<id>" when +tool+ names exactly one held item
   # (DRCI.held_id), so another item with the tool's noun (a crafted pair of
   # tongs, a second brush in the pack) can't be used instead; "my <tool>",
   # as before, otherwise. 2026-12-22 player log: forge untied the mallet,
@@ -1381,6 +1381,15 @@ class Forge
   # Gets each required part, assembles it, and continues until
   # no more parts are needed.
   #
+  # The part is got through DRCC.get_crafting_item, which goes by the id
+  # DRCC remembers for it (smith stows the parts it buys through DRCC) or
+  # the one the Inventory feed shows, and sends the same "get my <part>"
+  # as before when it knows none. The assemble and a put-away of a part
+  # the game doesn't need then name the part by the id the hand shows.
+  # 2026-12-22 player log: smith put the large and two small cloth padding
+  # in the bag as #102069626, #102069706 and #102069753; forge then sent
+  # `get my large padding` and `assemble my hauberk with my large padding`.
+  #
   # @return [void]
   # @raise [SystemExit] if required part cannot be found
   def assemble_part
@@ -1390,12 +1399,12 @@ class Forge
       part = Flags['forge-assembly'].to_a[1..-1].join(' ')
       Flags.reset('forge-assembly')
 
-      unless DRCI.get_item?(part)
+      unless DRCC.get_crafting_item(part, @bag, nil, nil, true)
         cleanup_and_exit("Missing #{part}. Cannot continue assembly.")
       end
 
-      result = DRC.bput("assemble #{held_item_ref} with my #{part}", *ASSEMBLE_SUCCESS_PATTERNS, ASSEMBLE_NOT_REQUIRED_PATTERN)
-      DRCI.put_away_item?(part, @bag) if result == ASSEMBLE_NOT_REQUIRED_PATTERN
+      result = DRC.bput("assemble #{held_item_ref} with #{tool_ref(part)}", *ASSEMBLE_SUCCESS_PATTERNS, ASSEMBLE_NOT_REQUIRED_PATTERN)
+      DRCI.put_away_item?(held_name(part), @bag) if result == ASSEMBLE_NOT_REQUIRED_PATTERN
       swap_tool(tool) if tool
     end
   end
@@ -1493,24 +1502,25 @@ class Forge
     DRCC.stow_crafting_item(tool, @bag, @forging_belt) if tool
     if !DRCI.get_item?(ingot, container)
       error_log("Could not get the leftover #{ingot} from your #{container}, so it stays there.")
-    elsif !DRCI.put_away_item?(held_ingot_name(ingot), @bag)
+    elsif !DRCI.put_away_item?(held_name(ingot), @bag)
       error_log("Failed to stow #{ingot} in #{@bag}.")
     end
     swap_tool(tool) if tool
   end
 
-  # How the put-away names the leftover ingot just got into a hand: "#<id>"
-  # when the hand shows one, else +ingot+. The get itself goes by name: the
-  # leftover gets a new id when the game splits it off (2026-12-10 player
-  # log: #38751059 from ingot #38713971), seen only in the stow
-  # container's listing, where it can't be told from other ingots of the
-  # metal.
+  # How a put-away names something just got into a hand (a leftover
+  # ingot, an assembly part the game didn't need): "#<id>" when +name+
+  # names exactly one held item, else +name+, for DRCI to add "my " to.
+  # The leftover ingot itself is got by name: it gets a new id when the
+  # game splits it off (2026-12-10 player log: #38751059 from ingot
+  # #38713971), seen only in the stow container's listing, where it can't
+  # be told from other ingots of the metal.
   #
-  # @param ingot [String] e.g. "steel ingot"
+  # @param name [String] e.g. "steel ingot", "leather strips"
   # @return [String] e.g. "#38751059", or "steel ingot"
-  def held_ingot_name(ingot)
-    id = DRCI.held_id(ingot)
-    id ? "##{id}" : ingot
+  def held_name(name)
+    id = DRCI.held_id(name)
+    id ? "##{id}" : name
   end
 
   # Whether the container the split line names is the crafting container.
