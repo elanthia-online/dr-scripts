@@ -484,7 +484,8 @@ class Smith
   # game command; otherwise by a TAP, which only a reply saying nothing by
   # that name is carried answers no (BOOK_MISSING). 2026-12-22 player log
   # (a bola): smith sent `tap my weaponsmithing book` and `tap my steel
-  # ingot` by name while both lay in the duffel bag.
+  # ingot` by name while both lay in the duffel bag. The TAP looks where
+  # forge's get will ({#tap_container}).
   #
   # @param name [String] e.g. "weaponsmithing book", "steel ingot"
   # @return [Boolean]
@@ -492,7 +493,19 @@ class Smith
     @check_items = reachable_items unless defined?(@check_items)
     return true if Array(@check_items).any? { |item| DRCI.item_named?(item, name) }
 
-    !DRCI.tap(name).to_s.match?(BOOK_MISSING)
+    !DRCI.tap(name, *tap_container(name)).to_s.match?(BOOK_MISSING)
+  end
+
+  # Where the TAP in {#carried?} looks: the crafting container, as DRCC's
+  # crafting_bag_ref names it, when crafting_items_in_container lists
+  # +name+ (forge gets it `from` there); else nil, for a plain TAP. Review
+  # question on #8530/#8531: lich-5's have_item_by_look? says TAP can't
+  # reach into some containers. forge.lic has the same rule.
+  #
+  # @param name [String]
+  # @return [String, nil] e.g. "#102971544" or "my eddy"
+  def tap_container(name)
+    DRCI.worn_ref(@bag) if @bag && Array(@bag_items).include?(name)
   end
 
   # forge.lic takes the first "<metal> ingot" it finds, so with one already

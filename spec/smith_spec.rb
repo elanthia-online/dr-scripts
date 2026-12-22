@@ -798,6 +798,20 @@ RSpec.describe Smith do
       allow(DRCI).to receive(:tap).and_return("You tap a steel ingot inside your traveler's pack.", '')
       2.times { expect(instance.ingot_carried?('steel', morning_star)).to be true }
     end
+
+    # Review question on #8530/#8531: TAP may not reach into some
+    # containers, and forge gets a listed item `from` the crafting container.
+    it 'taps in the crafting container when crafting_items_in_container lists the ingot' do
+      instance.instance_variable_set(:@bag_items, ['steel ingot'])
+      allow(GameObj).to receive(:inv).and_return([OpenStruct.new(id: '102971544', noun: 'bag', name: 'heavy silk duffel bag')])
+      expect(DRCI).to receive(:tap).with('steel ingot', '#102971544').and_return('I could not find what you were referring to.')
+      expect(instance.ingot_carried?('steel', morning_star)).to be false
+    end
+
+    it 'taps plainly for an ingot the setting does not list' do
+      expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+      expect(instance.ingot_carried?('steel', morning_star)).to be true
+    end
   end
 
   # 2026-12-22 player log: run with 'here' in the Crossing private forge,
