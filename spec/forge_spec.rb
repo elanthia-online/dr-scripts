@@ -1787,6 +1787,21 @@ RSpec.describe Forge do
           expect(DRCC).to receive(:get_crafting_item).with('weaponsmithing book', any_args).ordered.and_return(true)
           forge_instance.send(:get_recipe_book)
         end
+
+        # Review note on #8550 (raised for the ingot on #8545): with the book
+        # in crafting_items_in_container, DRCC gets it `from` that container.
+        it 'takes the best book in the crafting container when the setting lists it' do
+          duffel = OpenStruct.new(id: '102971544', closed?: false, in_selector: nil)
+          duffel.define_singleton_method(:contents) { |_where| [OpenStruct.new(id: '1', noun: 'book', name: 'book of apprentice weaponsmithing instructions')] }
+          pack = OpenStruct.new(id: '102971500', closed?: false, in_selector: nil)
+          pack.define_singleton_method(:contents) { |_where| [OpenStruct.new(id: '3', noun: 'book', name: 'book of master weaponsmithing instructions')] }
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(OpenStruct.new(right_hand: nil, left_hand: nil, worn: [pack, duffel]))
+          allow(GameObj).to receive(:inv).and_return([OpenStruct.new(id: '102971544', noun: 'bag', name: 'heavy silk duffel bag')])
+          forge_instance.instance_variable_set(:@bag, 'duffel bag')
+          forge_instance.instance_variable_set(:@bag_items, ['weaponsmithing book'])
+          expect(DRCC).to receive(:get_crafting_item).once.with('#1', 'duffel bag', ['weaponsmithing book'], nil, true).and_return(true)
+          forge_instance.send(:get_recipe_book)
+        end
       end
 
       it "stops through forge's own cleanup, not DRCC's exit, when the book get fails" do

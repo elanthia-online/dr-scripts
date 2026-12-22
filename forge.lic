@@ -1604,15 +1604,16 @@ class Forge
     DRCC.get_crafting_item(name, @bag, @bag_items, @forging_belt, true)
   end
 
-  # How to get the highest-tier book +name+ means among those within
-  # reach ({#reachable_items}): "#<id>" of the one whose name has the
-  # highest BOOK_TIERS word (the first such, when two share a tier), else
-  # +name+ when the feed shows none or doesn't answer.
+  # How to get the highest-tier book +name+ means among those a get may
+  # take ({#gettable_named}: only the crafting container's when
+  # crafting_items_in_container lists the book): "#<id>" of the one whose
+  # name has the highest BOOK_TIERS word (the first such, when two share a
+  # tier), else +name+ when the feed shows none or doesn't answer.
   #
   # @param name [String] e.g. "weaponsmithing book"
   # @return [String] e.g. "#103206127", or +name+
   def highest_tier_book_ref(name)
-    books = Array(reachable_items).select { |item| item.id && DRCI.item_named?(item, name) }
+    books = gettable_named(name).select(&:id)
     best = books.min_by.with_index { |book, index| [book_tier_rank(book), index] }
     best ? "##{best.id}" : name
   end
