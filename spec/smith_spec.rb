@@ -881,6 +881,19 @@ RSpec.describe Smith do
       expect(forge_runs.map(&:first)).to eq(%w[weaponsmithing temper])
     end
 
+    # 2026-12-22 player log: the temper was refused for a missing technique
+    # right after the mallet was finished, and smith said "forge did not
+    # finish the mallet".
+    it 'says the enhancement run stopped, not that the item was never made' do
+      forge_runs_end_holding('steel morning star', nil)
+
+      make_star_with_everything
+
+      expect(forge_runs.size).to eq(2)
+      expect(Lich::Messaging).to have_received(:msg).with('bold', "smith: forge stopped in the temper run; the star itself was made, and forge's message above says why. Stopping before the rest of the enhancements and cleanup.")
+      expect(Lich::Messaging).not_to have_received(:msg).with('bold', /did not finish/)
+    end
+
     # Regression guards: smith no longer trashes parts (forge.lic uses them)
     # or a bulk ingot's leftover (it's kept). Its old trash step threw parts
     # away even after a failed run.

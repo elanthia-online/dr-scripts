@@ -155,7 +155,7 @@ class Smith
     return false unless forge_finished?(noun, [*item_run_args(recipe, args.material), *stay_args])
 
     stamp_item(noun) if args.stamp
-    enhancements(args).all? { |enhancement| forge_finished?(noun, [enhancement, noun, *stay_args]) }
+    enhancements(args).all? { |enhancement| forge_finished?(noun, [enhancement, noun, *stay_args], enhancement: enhancement) }
   end
 
   # forge.lic's arguments for the item run: the book form, or its
@@ -257,6 +257,12 @@ class Smith
   # the run worked. On a failed run smith stops: stamping, more forge runs
   # or disposal would act on an item that was never made.
   #
+  # A failed enhancement run is reported as that: the item itself was made
+  # by the item run, and forge's own message says why the enhancement
+  # stopped (2026-12-22 player log: a temper refused for the missing Metal
+  # Weapon Tempering technique was reported as "forge did not finish the
+  # mallet", right after the mallet was finished).
+  #
   # Limits: an exit through DRCC's missing-tool check (crafting_item_failed)
   # doesn't stow. Forge's own tool left in hand isn't mistaken for the item
   # (see #forging_tool?), but an enhancement run that exits that way looks
@@ -271,9 +277,10 @@ class Smith
   # @param noun [String] the recipe's item noun
   # @param args [Array<String, Integer>] forge.lic arguments (the recipe chapter is an Integer)
   # @return [Boolean] true when the finished item is in hand
-  def forge_finished?(noun, args)
+  def forge_finished?(noun, args, enhancement: nil)
     DRC.wait_for_script_to_complete('forge', args)
     return true if finished_item_in_hand?(noun)
+    return enhancement_stopped(noun, enhancement) if enhancement
 
     tool = finished_items_in_hand(noun).find { |held| forging_tool?(held) }
     if tool
@@ -379,6 +386,16 @@ class Smith
       index = carried.index { |item| part_item?(item, part) }
       carried.delete_at(index) if index
     end
+  end
+
+  # Report an enhancement run that didn't finish.
+  #
+  # @param noun [String] the recipe's item noun
+  # @param enhancement [String] e.g. "temper"
+  # @return [false]
+  def enhancement_stopped(noun, enhancement)
+    Lich::Messaging.msg('bold', "smith: forge stopped in the #{enhancement} run; the #{noun} itself was made, and forge's message above says why. Stopping before the rest of the enhancements and cleanup.")
+    false
   end
 
   # What 'get my <part>' can reach, from a fresh inventory feed snapshot:
