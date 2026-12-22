@@ -89,29 +89,57 @@ RSpec.describe MakeSteel do
     end
 
     describe '#order_stow' do
-      it 'buys and stows' do
-        expect(DRCT).to receive(:order_item).with(8775, 2).and_return('The attendant takes some coins from you')
-        expect(DRCI).to receive(:stow_item?).with('nugget').and_return(true)
-        instance.order_stow(2)
+      let(:bag) { OpenStruct.new(name: 'heavy silk duffel bag', noun: 'bag', id: '102971544') }
+
+      before do
+        instance.instance_variable_set(:@settings, OpenStruct.new(crafting_container: 'duffel bag'))
+        $worn_items = [bag]
       end
 
-      it 'stops when the purchase fails, before stowing anything' do
-        allow(DRCT).to receive(:order_item).and_return(nil)
+      # 2026-12-22 player log: each nugget went `stow my nugget`, into the
+      # traveler's pack, not the crafting container.
+      it 'buys the nugget and puts it in the crafting container by the id the hand shows, keeping the id' do
+        allow(DRCT).to receive(:order_item_result).with(8775, 2) do
+          $right_hand = 'massive coal nugget'
+          $hand_ids = { 'massive coal nugget' => '103230001' }
+          :bought
+        end
+        expect(DRCI).to receive(:put_away_item?).with('#103230001', '#102971544').and_return(true)
         expect(DRCI).not_to receive(:stow_item?)
-        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not buy stock item 7 (not enough coin, or no reply).')
-        expect { instance.order_stow(7) }.to raise_error(SystemExit)
+        instance.order_stow(2)
+        expect(instance.nugget_ids('coal nugget')).to eq(['103230001'])
+        expect(instance.nugget_ids('iron nugget')).to eq([])
       end
 
-      it 'stops when the purchase gets no reply' do
-        allow(DRCT).to receive(:order_item).and_return('')
+      it 'stows by name, as before, when the hand shows no id' do
+        allow(DRCT).to receive(:order_item_result) { $right_hand = 'massive iron nugget' and :bought }
+        expect(DRCI).to receive(:stow_item?).with('nugget').and_return(true)
+        instance.order_stow(7)
+        expect(instance.nugget_ids('iron nugget')).to eq([])
+      end
+
+      { no_coins: 'not enough coin on hand', hands_full: 'both hands are full', unreachable: "couldn't reach the shop", timeout: 'no reply', nil => 'no reply' }.each do |result, why|
+        it "stops, stowing nothing, when the purchase answers #{result.inspect}" do
+          allow(DRCT).to receive(:order_item_result).and_return(result)
+          expect(DRCI).not_to receive(:put_away_item?)
+          expect(DRCI).not_to receive(:stow_item?)
+          expect(Lich::Messaging).to receive(:msg).with('bold', "makesteel: Could not buy a iron nugget (#{why}).")
+          expect { instance.order_stow(7) }.to raise_error(SystemExit)
+        end
+      end
+
+      it 'stops when the nugget cannot be put in the crafting container' do
+        allow(DRCT).to receive(:order_item_result) { $right_hand = 'massive coal nugget' and $hand_ids = { 'massive coal nugget' => '5' } and :bought }
+        allow(DRCI).to receive(:put_away_item?).and_return(false)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not put the coal nugget (#5) in your duffel bag.')
         expect { instance.order_stow(2) }.to raise_error(SystemExit)
       end
 
-      it 'stops when the nugget cannot be put away' do
-        allow(DRCT).to receive(:order_item).and_return('takes some coins from you')
-        allow(DRCI).to receive(:stow_item?).and_return(false)
-        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not put away the nugget just bought.')
-        expect { instance.order_stow(2) }.to raise_error(SystemExit)
+      it 'puts it away by id with no crafting container set, leaving the container to DRCI' do
+        instance.instance_variable_set(:@settings, OpenStruct.new(crafting_container: nil))
+        allow(DRCT).to receive(:order_item_result) { $right_hand = 'massive coal nugget' and $hand_ids = { 'massive coal nugget' => '6' } and :bought }
+        expect(DRCI).to receive(:put_away_item?).with('#6', nil).and_return(true)
+        instance.order_stow(2)
       end
     end
 
@@ -151,7 +179,7 @@ RSpec.describe MakeSteel do
         allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
         allow(DRCI).to receive(:stow_item?).and_return(true)
         bought = []
-        allow(DRCT).to receive(:order_item) { |_room, num| bought << num && 'takes some coins from you' }
+        allow(DRCT).to receive(:order_item_result) { |_room, num| bought << num && :bought }
         added = []
         allow(instance).to receive(:add_nugget) { |name, *| added << name }
 
