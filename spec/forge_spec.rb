@@ -1658,6 +1658,67 @@ RSpec.describe Forge do
         end
       end
 
+      # Review on #8522: forging a hammer, mallet or tongs, the hammer and
+      # tongs in hand share the item's noun while the item lies on the anvil.
+      describe 'a held tool that shares the item noun' do
+        before do
+          forge_instance.instance_variable_set(:@item, 'hammer')
+          forge_instance.instance_variable_set(:@item_id, '500')
+          forge_instance.instance_variable_set(:@location, 'on anvil')
+          $right_hand = 'forging hammer'
+          $left_hand = 'clockwork tongs'
+          $hand_ids.merge!('forging hammer' => '900', 'clockwork tongs' => '99627832')
+          allow(DRCI).to receive(:in_hands?).with('hammer').and_return(true)
+        end
+
+        it 'is not taken for the item, which keeps its id' do
+          expect(forge_instance.send(:held_item_ref)).to eq('my hammer')
+          expect(forge_instance.instance_variable_get(:@item_id)).to eq('500')
+          expect(forge_instance.send(:pound_command)).to eq('pound #500 on anvil with my forging hammer')
+        end
+
+        it 'keeps the id through handle_pounding, and does not put the tool on the anvil' do
+          expect(DRC).not_to receive(:bput).with(/\Aput /, anything)
+          forge_instance.send(:handle_pounding)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('pound #500 on anvil with my forging hammer')
+        end
+
+        it 'keeps the id through the progress report at cooling, and analyzes the item on the anvil' do
+          forge_instance.instance_variable_set(:@show_progress, true)
+          allow(DRCC).to receive(:stow_crafting_item)
+          expect(DRC).to receive(:bput).with('analyze #500 on anvil', any_args).and_return('is approximately 60% complete')
+          forge_instance.send(:handle_cooling)
+          expect(forge_instance.instance_variable_get(:@item_id)).to eq('500')
+        end
+
+        it 'still finds the forged hammer once it is picked up, the tongs put away' do
+          $left_hand = 'unfinished steel hammer'
+          $hand_ids['unfinished steel hammer'] = '500'
+          # lich-5's held_id also wants "forging" in the name, so it names
+          # only the tool; the harness copy checks the noun alone.
+          allow(DRCI).to receive(:held_id).and_call_original
+          allow(DRCI).to receive(:held_id).with('forging hammer').and_return('900')
+          expect(forge_instance.send(:held_item_ref)).to eq('#500')
+        end
+
+        it 'names the item by noun when only it and no tool is held and a tool name matches it' do
+          forge_instance.instance_variable_set(:@item, 'tongs')
+          $right_hand = nil
+          $left_hand = 'unfinished steel tongs'
+          $hand_ids['unfinished steel tongs'] = '501'
+          expect(forge_instance.send(:held_item_ref)).to eq('my tongs')
+        end
+
+        it 'still puts the held item on the anvil when the hands show no ids, as before' do
+          $hand_ids = {}
+          $right_hand = nil
+          $left_hand = 'unfinished steel hammer'
+          expect(DRC).to receive(:bput).with('put my hammer on anvil', 'You put')
+          allow(forge_instance).to receive(:ready_hammer_with_tongs)
+          forge_instance.send(:handle_pounding)
+        end
+      end
+
       context 'with the id known' do
         before { forge_instance.instance_variable_set(:@item_id, '102051383') }
 
@@ -1780,6 +1841,24 @@ RSpec.describe Forge do
           forge_instance.instance_variable_set(:@item_id, '102051383')
           forge_instance.instance_variable_set(:@command, 'push #99627831')
           expect { forge_instance.send(:handle_work_result, Forge::ITEM_NOT_FOUND_PATTERN) }.to raise_error(SystemExit)
+        end
+
+        # Review on #8522: with the item in hand, naming it again read the
+        # same id back from the hand, so the retry never ended.
+        it 'stops at once when the item is in hand under the id the game could not find' do
+          $left_hand = 'agonite ring hauberk'
+          $hand_ids['agonite ring hauberk'] = '102091306'
+          forge_instance.instance_variable_set(:@item_id, '102091306')
+          forge_instance.instance_variable_set(:@home_action, :grind)
+          forge_instance.instance_variable_set(:@command, 'push grindstone with #102091306')
+          replies = 0
+          expect do
+            50.times do
+              replies += 1
+              forge_instance.send(:handle_work_result, Forge::ITEM_NOT_FOUND_PATTERN)
+            end
+          end.to raise_error(SystemExit)
+          expect(replies).to eq(1)
         end
       end
 

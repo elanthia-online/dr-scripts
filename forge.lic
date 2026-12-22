@@ -580,17 +580,53 @@ class Forge
   # finished item's new id once the game hands it back ("Applying the final
   # touches", 2026-12-22 player log: the ring hauberk forged from ingot
   # #102051383 was #102091306 when done). Nil when it is not held, or when
-  # both hands hold something @item names (a tool sharing its noun), so a
-  # command never picks one of two by guessing.
+  # both hands hold something @item names, so a command never picks one of
+  # two by guessing.
+  #
+  # The forging tools in hand ({#held_tool_ids}) are never taken for the
+  # item: while a hammer, a mallet or a pair of tongs is forged, the hammer
+  # and tongs in hand share its noun, and the item lies on the anvil.
   #
   # The id is also kept as @item_id, the id {#placed_item_ref} names the
   # item by once it is put down on the anvil or the forge.
   #
   # @return [String, nil] the id, without "#"
   def held_item_id
-    id = DRCI.held_id(@item)
+    id = DRCI.held_id(@item, except: held_tool_ids)
     @item_id = id if id
     id
+  end
+
+  # The names swap_tool fetches the forging tools by. The configured
+  # forging_tools can't stand in for them: the default list names "tong"
+  # and "bellow", which never match a held pair of tongs or set of bellows.
+  # @return [Array<String>]
+  FORGING_TOOL_NAMES = %w[tongs shovel pliers bellows brush oil stamp].freeze
+
+  # The ids of the forging tools in hand: the hammer and each of
+  # FORGING_TOOL_NAMES that names exactly one held item. A tool name that
+  # also matches the held item (forging a pair of tongs with no tongs out)
+  # leaves that item out too, so it is named by its noun, as before.
+  #
+  # @return [Array<String>] ids, without "#"
+  def held_tool_ids
+    [@hammer, *FORGING_TOOL_NAMES].compact.filter_map { |tool| DRCI.held_id(tool) }.uniq
+  end
+
+  # Whether the item being forged is in a hand. DRCI.in_hands? goes by the
+  # noun, so while a hammer is forged the hammer in hand answered for it:
+  # handle_pounding put the tool on the anvil and the progress report
+  # analyzed it. Now a held id the item has ({#held_item_id}) says yes; a
+  # single held match that held_item_id left out is a tool, so no; with no
+  # single match (no ids in the hands, or two held items of the noun) the
+  # noun decides, as before.
+  #
+  # @return [Boolean]
+  def item_in_hand?
+    return true if held_item_id
+    return false if DRCI.held_id(@item)
+
+    DRCI.in_hands?(@item)
   end
 
   # How a command names the item being forged while it lies on the anvil
@@ -1178,7 +1214,7 @@ class Forge
   #   - :percent [Integer] completion percentage (0-100), 99 for "final stage"
   #   - :quality [String, nil] current quality assessment
   def analyze_progress
-    location = DRCI.in_hands?(@item) ? held_item_ref : "#{placed_item_ref} #{@location}"
+    location = item_in_hand? ? held_item_ref : "#{placed_item_ref} #{@location}"
     result = DRC.bput("analyze #{location}",
                       ANALYZE_PROGRESS_PATTERN,
                       ANALYZE_QUALITY_PATTERN,
@@ -1529,12 +1565,16 @@ class Forge
   # named the item by an id the game no longer finds, the id is dropped
   # and the routine goes back to its home command, now naming the item by
   # its noun; the game's reply to that says what the item needs next.
-  # Any other command stops the script, as before.
+  # Any other command stops the script, as before, and so does one that
+  # named the item by an id a hand still shows: that id is good, so
+  # something else is missing, and naming the item again would only read
+  # the same id back from the hand and loop.
   #
   # @return [void]
-  # @raise [SystemExit] when the command did not name the item by id
+  # @raise [SystemExit] when the command did not name the item by id, or
+  #   the item is in hand under that id
   def handle_item_not_found
-    cleanup_and_exit('Could not find item or tool. Check your setup.') unless names_item_id?(@command)
+    cleanup_and_exit('Could not find item or tool. Check your setup.') if !names_item_id?(@command) || DRCI.held_ids.include?(@item_id)
 
     forget_item_id
     @command = home_command
@@ -1621,7 +1661,7 @@ class Forge
   #
   # @return [void]
   def handle_pounding
-    DRC.bput("put #{held_item_ref} on anvil", PUT_SUCCESS_PATTERN) if DRCI.in_hands?(@item)
+    DRC.bput("put #{held_item_ref} on anvil", PUT_SUCCESS_PATTERN) if item_in_hand?
     ready_hammer_with_tongs
     @command = pound_command
   end
