@@ -7510,7 +7510,8 @@ RSpec.describe AttackProcess do
 
       build_attack.send(:dance, gs)
 
-      expect(sent).to eq(['bob #46513978'])
+      # The turn is tried first (CTTargets.tactics_at_live); FACE answered nothing it reads.
+      expect(sent).to eq(['bob #46513978', 'face #46513978'])
       expect(gs).to have_received(:engage).with(prefer: 46513978)
     end
 
@@ -7684,6 +7685,59 @@ RSpec.describe AttackProcess do
       expect(sent).to eq(['hide'])
     end
 
+    # Stubs DRC.bput so the n-th send of a command gets the n-th entry of its list
+    # (each entry the lines after that send), repeating the last entry after that.
+    def bput_in_turn(replies)
+      sent = []
+      seen = Hash.new(0)
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        entries = replies.fetch(command, [[]])
+        lines = entries[[seen[command], entries.size - 1].min]
+        seen[command] += 1
+        game_reply(lines, patterns)
+      end
+      sent
+    end
+
+    context 'when the game refuses a dance verb as out of reach' do
+      let(:refused) { ['You must be closer to use tactical abilities on your opponent.'] }
+      let(:turned) { ['You turn to face a jeol moradu.'] }
+
+      it 'turns to the engaged creature and sends the verb once more, without engaging, when that lands' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        gs = gs_double(next_dance_action: 'bob')
+        sent = bput_in_turn('bob #46513978' => [refused, ['Roundtime: 3 sec.']], 'face #46513978' => [turned])
+
+        build_attack.send(:dance, gs)
+
+        expect(sent).to eq(['bob #46513978', 'face #46513978', 'bob #46513978'])
+        expect(gs).not_to have_received(:engage)
+      end
+
+      it 'engages that creature when the verb is still refused after the turn' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        gs = gs_double(next_dance_action: 'bob')
+        sent = bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [turned])
+
+        build_attack.send(:dance, gs)
+
+        expect(sent).to eq(['bob #46513978', 'face #46513978', 'bob #46513978'])
+        expect(gs).to have_received(:engage).with(prefer: 46513978)
+      end
+
+      it 'does not turn to, or engage by name, a creature not engaged with this character' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978, disengaged: true)])
+        gs = gs_double(next_dance_action: 'bob')
+        sent = bput_in_turn('bob #46513978' => [refused])
+
+        build_attack.send(:dance, gs)
+
+        expect(sent).to eq(['bob #46513978'])
+        expect(gs).to have_received(:engage).with(prefer: nil)
+      end
+    end
+
     it 'sends nothing and does not engage when no creature can be picked for a dance verb' do
       Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'warrior', 'alfar warrior')])
       gs = gs_double(next_dance_action: 'bob', ignored_npcs: ['warrior'])
@@ -7789,7 +7843,8 @@ RSpec.describe AttackProcess do
 
       build_attack.send(:dance, gs)
 
-      expect(sent).to eq(['circle #46513970'])
+      # The turn is tried first (CTTargets.tactics_at_live); FACE answered nothing it reads.
+      expect(sent).to eq(['circle #46513970', 'face #46513970'])
       expect(gs).to have_received(:engage).with(prefer: 46513970)
     end
 
@@ -25662,6 +25717,25 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         expect(sent).to eq(['bob #901', 'bob #902'])
       end
 
+      it 'turns to the engaged creature and sends the action once more when it is refused as out of reach' do
+        Lich::DragonRealms::Creature._set_room([goblin(901)])
+        sent = []
+        seen = Hash.new(0)
+        replies = { 'bob #901'  => [['You must be closer to use tactical abilities on your opponent.'], ['Roundtime: 3 sec.']],
+                    'face #901' => [['You turn to face a goblin.']] }
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          entries = replies.fetch(command, [[]])
+          lines = entries[[seen[command], entries.size - 1].min]
+          seen[command] += 1
+          game_reply(lines, patterns)
+        end
+
+        trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+        expect(sent).to eq(['bob #901', 'face #901', 'bob #901'])
+      end
+
       it 'does not move on when another player says the creature is already quite dead' do
         Lich::DragonRealms::Creature._set_room([goblin(901), goblin(902)])
         sent = bput_replying('Evro says, "The goblin is already quite dead."')
@@ -25687,7 +25761,8 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
 
         trainer_from(training_abilities: { 'Tactics' => 60 }).execute(gs)
 
-        expect(sent).to eq(['bob #901'])
+        # The turn is tried first (CTTargets.tactics_at_live); FACE answered nothing it reads.
+        expect(sent).to eq(['bob #901', 'face #901'])
       end
 
       it 'sends nothing when it cannot engage, even with a creature to pick' do
