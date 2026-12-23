@@ -2051,9 +2051,26 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       ap
     end
 
-    # Seen in game: an empty-handed ATTACK #<id> sometimes gets no reply at all, and
-    # with DRC.bput's 15 second default each one held the combat tick.
+    # Seen in game: some ATTACK #<id> get no reply at all, and with DRC.bput's 15 second
+    # default each one held the combat tick.
     it 'waits ID_REPLY_TIMEOUT seconds for the reply to a melee attack by id, and both drop replies' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(77698936, 'moradu', 'jeol moradu')])
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'scimitar' }))
+      game_state.update_weapon_info('Small Edged')
+      calls = []
+      allow(DRC).to receive(:bput) { |command, *patterns| calls << [command, patterns]; '' }
+
+      attack_process.send(:attack_melee, nil, game_state)
+
+      command, patterns = calls.find { |sent, _| sent.start_with?('attack') }
+      expect(command).to eq('attack #77698936')
+      expect(patterns.first).to eq({ 'timeout' => CTTargets::ID_REPLY_TIMEOUT })
+      expect(patterns).to include(CTTargets::DEAD_REPLY, CTTargets::NOT_FOUND_REPLY)
+    end
+
+    # Empty-handed, the ATTACK goes out bare after a turn to the creature (see
+    # AttackProcess#bare_brawling_attack?), with the same reply wait.
+    it 'sends an empty-handed ATTACK bare after FACE #<id>, with the same reply wait and drop replies' do
       Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(77698936, 'moradu', 'jeol moradu')])
       game_state = real_game_state(hunt_settings(weapon_training: { 'Brawling' => '' }))
       game_state.update_weapon_info('Brawling')
@@ -2062,8 +2079,8 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       attack_process.send(:attack_melee, nil, game_state)
 
-      command, patterns = calls.find { |sent, _| sent.start_with?('attack') }
-      expect(command).to eq('attack #77698936')
+      expect(calls.map(&:first)).to eq(['face #77698936', 'attack'])
+      _, patterns = calls.last
       expect(patterns.first).to eq({ 'timeout' => CTTargets::ID_REPLY_TIMEOUT })
       expect(patterns).to include(CTTargets::DEAD_REPLY, CTTargets::NOT_FOUND_REPLY)
     end
@@ -8861,6 +8878,205 @@ RSpec.describe AttackProcess do
       # quoted for it. The FACE #id replies are real (Gorkus at the jeol moradus,
       # 2026-12-12). Only that reply marks a creature: the game flags flying wyverns and
       # blight bats flying="1" in <crtrStatus>, and those are attacked like any other.
+      # Empty-handed, ATTACK #<id> strikes with the punching hand whatever move it rolls
+      # ('You kick your armor-clad fist at a jeol moradu.'), and for some characters about
+      # 1 in 25-30 draws no reply at all; a bare ATTACK at the creature faced does neither
+      # (Fidon and Mahe side by side, 2026-12-19). So the plain ATTACK goes out bare, after
+      # one FACE #<id> per new creature, which keeps the pick CTTargets.pickable makes.
+      context 'with empty hands (Brawling)' do
+        def moradu(id)
+          Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
+        end
+
+        let(:turned) { 'You turn to face a jeol moradu.' }
+        let(:already) { 'You are already facing the jeol moradu.' }
+        let(:brawler) { gs_double(brawling?: true, weapon_skill: 'Brawling') }
+
+        # CTTargets.faced_id is module state, shared by every process like the game's own facing.
+        before(:each) { CTTargets.forget_faced }
+        after(:each) { CTTargets.forget_faced }
+
+        it 'turns to the picked creature by id, then attacks without the id' do
+          sent = game_answers('face #46502818' => turned)
+
+          build_attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818', 'attack'])
+          expect(brawler).to have_received(:action_taken)
+        end
+
+        it 'does not turn again while the pick is the same creature' do
+          attack = build_attack
+          sent = game_answers('face #46502818' => turned)
+          attack.send(:attack_melee, nil, brawler)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818', 'attack', 'attack'])
+        end
+
+        it 'remembers a creature the game says it already faces' do
+          attack = build_attack
+          sent = game_answers('face #46502818' => already)
+          attack.send(:attack_melee, nil, brawler)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818', 'attack', 'attack'])
+        end
+
+        it 'turns again once the pick changes to another creature' do
+          attack = build_attack
+          sent = game_answers('face #46502818' => turned, 'face #46502830' => turned)
+          attack.send(:attack_melee, nil, brawler)
+          Lich::DragonRealms::Creature._set_room([moradu(46502830)])
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818', 'attack', 'face #46502830', 'attack'])
+        end
+
+        it 'passes over a creature that is gone and turns to the next one' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502818), moradu(46502830)])
+          sent = game_answers('face #46502818' => 'Face what?', 'face #46502830' => turned)
+
+          build_attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818', 'face #46502830', 'attack'])
+          expect(Flags['ct-face-what']).to be_falsey
+        end
+
+        it 'passes over a dead creature and turns to the next one' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502818), moradu(46502830)])
+          sent = game_answers('face #46502818' => "What's the point in facing a dead moradu?", 'face #46502830' => turned)
+
+          build_attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818', 'face #46502830', 'attack'])
+        end
+
+        it 'sends nothing when the only creature is gone' do
+          sent = game_answers('face #46502818' => 'I could not find what you were referring to.')
+
+          build_attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818'])
+        end
+
+        it 'attacks the creature at melee when the turn is refused, and turns again next time' do
+          attack = build_attack
+          sent = game_answers('face #46502818' => 'You are too closely engaged and will have to retreat first.')
+          attack.send(:attack_melee, nil, brawler)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818', 'attack', 'face #46502818', 'attack'])
+        end
+
+        it 'attacks when the turn draws no reply in time, and turns again next time' do
+          attack = build_attack
+          sent = game_answers('face #46502818' => 'A jeol moradu gestures.')
+          attack.send(:attack_melee, nil, brawler)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818', 'attack', 'face #46502818', 'attack'])
+        end
+
+        # mrhoribu's probe on #8506: with A (the pick) and B in the room, another turn by
+        # id to B in between used to leave the next bare ATTACK going to B.
+        it 'turns back to the picked creature after another process turned the character by id' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502818), moradu(46502830)])
+          attack = build_attack
+          sent = game_answers('face #46502818' => turned, 'face #46502830' => turned)
+          attack.send(:attack_melee, nil, brawler)
+          CTTargets.face_live(nil, [46502818])
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818', 'attack', 'face #46502830', 'face #46502818', 'attack'])
+        end
+
+        it 'does not turn when the last turn by id, made elsewhere, was to the picked creature' do
+          attack = build_attack
+          sent = game_answers('face #46502818' => turned)
+          CTTargets.face_live(nil)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818', 'attack'])
+        end
+
+        it 'does not turn after an ENGAGE that spun the character around to face the picked creature' do
+          attack = build_attack
+          sent = game_answers('engage #46502818' => 'You spin around to face a jeol moradu.')
+          CTTargets.engage(nil)
+          $server_buffer = []
+
+          attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['engage #46502818', 'attack'])
+        end
+
+        # OSXLich-Doug's F14 on #8506: an attack_override written 'Attack' kept the id.
+        it 'sends an ATTACK written in another case bare too' do
+          sent = game_answers('face #46502818' => turned)
+
+          build_attack.send(:attack_melee, nil, gs_double(brawling?: true, weapon_skill: 'Brawling', melee_attack_verb: 'Attack'))
+
+          expect(sent).to eq(['face #46502818', 'Attack'])
+        end
+
+        it 'keeps the id on a named brawling verb' do
+          sent = game_answers
+
+          build_attack.send(:attack_melee, nil, gs_double(brawling?: true, weapon_skill: 'Brawling', melee_attack_verb: 'gouge'))
+
+          expect(sent).to eq(['gouge #46502818'])
+        end
+
+        it 'keeps the id on ATTACK with a weapon in hand' do
+          sent = game_answers
+
+          build_attack.send(:attack_melee, nil, gs_double(brawling?: false))
+
+          expect(sent).to eq(['attack #46502818'])
+        end
+
+        it 'engages the creature it turned to when the bare attack is out of reach' do
+          sent = game_answers('face #46502818' => turned, 'attack' => "You aren't close enough to attack.")
+
+          build_attack.send(:attack_melee, nil, brawler)
+
+          expect(sent).to eq(['face #46502818', 'attack'])
+          expect(brawler).to have_received(:engage).with(prefer: 46502818)
+        end
+
+        it 'does not turn again to the creature the flying-too-high turn faced' do
+          bat = Lich::DragonRealms::CreatureInstance.new(801, 'bat', 'cave bat')
+          Lich::DragonRealms::Creature._set_room([bat, moradu(46502830)])
+          attack, = attack_recording_fput
+          first = game_answers('face #801'      => 'You turn to face a cave bat.',
+                               'attack'         => 'The bat is flying too high for you to attack.',
+                               'face #46502830' => turned)
+          attack.send(:attack_melee, nil, brawler)
+          $server_buffer = []
+          second = game_answers
+
+          attack.send(:attack_melee, nil, brawler)
+
+          expect(first).to eq(['face #801', 'attack', 'face #46502830'])
+          expect(second).to eq(['attack'])
+        end
+      end
+
       context 'when the creature flies too high to attack' do
         def flying_bat(id = 801)
           Lich::DragonRealms::CreatureInstance.new(id, 'bat', 'cave bat', statuses: ['flying'])
@@ -28566,6 +28782,102 @@ RSpec.describe 'CTTargets picking a creature engaged with this character first' 
       expect(sent_commands { CTTargets.action_at_live([], 'bob') { |command, _verb| DRC.bput(command, 'Roundtime') } })
         .to eq(['bob #902'])
     end
+  end
+end
+
+# Which creature this character last turned to by id (CTTargets.faced_id), noted by
+# every FACE #<id> whose reply says it turned or already faces it, and by an ENGAGE #<id>
+# that spun it around. The bare brawling ATTACK (#8506) relies on it.
+RSpec.describe 'CTTargets.faced_id' do
+  include GameLineFeed
+
+  def moradu(id) = Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
+
+  def answers(map)
+    allow(DRC).to receive(:bput) { |command, *patterns| game_reply([map.fetch(command, 'Roundtime: 3 sec.')], patterns) }
+  end
+
+  before(:each) do
+    CTTargets.forget_faced
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+    Flags.add('ct-face-what', 'Face what')
+  end
+
+  after(:each) { CTTargets.forget_faced }
+
+  it 'notes the creature a FACE through face_live turned to' do
+    answers('face #902' => 'You turn to face a jeol moradu.')
+
+    CTTargets.face_live(nil, [901])
+
+    expect(CTTargets.faced_id).to eq(902)
+  end
+
+  it 'notes a creature the character already faces' do
+    answers('face #901' => 'You are already facing the jeol moradu.')
+
+    CTTargets.face_live(nil)
+
+    expect(CTTargets.faced_id).to eq(901)
+  end
+
+  # mrhoribu's open question on #8506: a FACE that gets no reply in time may still have
+  # turned the character, so the remembered creature is no longer known.
+  it 'forgets the faced creature when a FACE gets no reply in time' do
+    answers('face #901' => 'You turn to face a jeol moradu.', 'face #902' => 'A jeol moradu gestures.')
+    CTTargets.face_live(nil)
+
+    CTTargets.face_live(nil, [901])
+
+    expect(CTTargets.faced_id).to be_nil
+  end
+
+  it 'notes nothing when the turn is refused or the creature is gone' do
+    answers('face #901' => 'You are too closely engaged and will have to retreat first.', 'face #902' => 'Face what?')
+
+    CTTargets.face_live(nil)
+    CTTargets.face_live(nil, [901])
+
+    expect(CTTargets.faced_id).to be_nil
+  end
+
+  it 'notes the creature the Tactics retry turned to' do
+    answers('bob #901'  => 'You must be closer to use tactical abilities on your opponent.',
+            'face #901' => 'You turn to face a jeol moradu.')
+
+    CTTargets.tactics_at_live(nil, 'bob') { |command, _verb| DRC.bput(command, 'You must be closer', 'Roundtime') }
+
+    expect(CTTargets.faced_id).to eq(901)
+  end
+
+  it 'notes the creature a target_enemy spell turned to' do
+    answers('face #902' => 'You turn to face a jeol moradu.')
+    Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'orc', 'an orc'), moradu(902)])
+
+    SpellProcess.allocate.send(:face_target_enemy, 'moradu')
+
+    expect(CTTargets.faced_id).to eq(902)
+  end
+
+  it 'notes an ENGAGE that spun the character around, but not one that only advances' do
+    answers('engage #901' => 'You begin to advance on a jeol moradu.')
+    CTTargets.engage(nil)
+    expect(CTTargets.faced_id).to be_nil
+
+    answers('engage #901' => 'You spin around to face a jeol moradu.')
+    CTTargets.engage(nil)
+    expect(CTTargets.faced_id).to eq(901)
+  end
+
+  it 'is forgotten when the room watch starts and when it stops' do
+    answers('face #901' => 'You turn to face a jeol moradu.')
+    CTTargets.face_live(nil)
+    CTTargets.watch_room_refresh
+    expect(CTTargets.faced_id).to be_nil
+
+    CTTargets.face_live(nil)
+    CTTargets.stop_watching_room_refresh
+    expect(CTTargets.faced_id).to be_nil
   end
 end
 
