@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'yaml'
 require_relative 'spec_helper'
 
 # Load the MakeSteel class (the trailing MakeSteel.new is not executed;
@@ -427,6 +428,227 @@ RSpec.describe MakeSteel do
       allow(DRCT).to receive(:order_item_result) { $right_hand = 'flask of flux' and $hand_ids = { 'flask of flux' => '103258849' } and :bought }
       expect(DRCC).to receive(:stow_crafting_item).with('#103258849', 'duffel bag', nil)
       instance.buy_flux
+    end
+  end
+
+  # 2026-12-22 player log: started in the Crossing private forge, makesteel
+  # banked and bought in Shard (the hometown) and walked off to smelt there.
+  describe "'here'" do
+    let(:instance) { build(hometown: 'Crossing', settings: OpenStruct.new(hometown: 'Shard')) }
+
+    before do
+      allow(Lich::Messaging).to receive(:msg)
+      allow(DRCI).to receive(:stow_hands)
+      instance.instance_variable_set(:@here, 'here')
+      instance.instance_variable_set(:@start_room, 52_507)
+    end
+
+    # 2026-12-22 player log: `;makesteel 21 refine here` in the Crossing
+    # private forge banked in Shard: lich-5's ArgParser gave "here" to
+    # 'type', whose option "h" matches it as a prefix.
+    describe 'ARG_DEFINITIONS, through the ArgParser model' do
+      def parsed(line)
+        $parse_args_model = true
+        $script_vars = [line, *line.split]
+        parse_args(MakeSteel::ARG_DEFINITIONS)
+      end
+
+      it "sets here, and leaves the carbon at its default, for '21 refine here'" do
+        args = parsed('21 refine here')
+        expect(args.here).to eq('here')
+        expect(args.type).to be_nil
+        expect(args.refine).to eq('refine')
+      end
+
+      it "sets both for '21 h refine here' and '21 here m'" do
+        expect(parsed('21 h refine here').to_h.slice(:here, :type)).to eq(here: 'here', type: 'h')
+        expect(parsed('21 here m').to_h.slice(:here, :type)).to eq(here: 'here', type: 'm')
+      end
+
+      it "leaves here unset for the callers' forms: '5 refine' (newbie-gear) and '5 m'" do
+        expect(parsed('5 refine').here).to be_nil
+        expect(parsed('5 m').to_h.slice(:here, :type)).to eq(type: 'm')
+      end
+    end
+
+    describe '#current_crafting_town' do
+      {
+        '[Crossing Forging Society, A Private Forge]' => 'Crossing',
+        '[The Crossing, Trothfang Street]'            => 'Crossing',
+        '[Shard Forging Society, Supply Stand]'       => 'Shard',
+        '[Segoltha River, Midstream]'                 => nil,
+        ''                                            => nil
+      }.each do |title, town|
+        it "is #{town.inspect} in #{title.inspect}" do
+          XMLData.room_title = title
+          expect(instance.current_crafting_town).to eq(town)
+        end
+      end
+
+      it 'does not take a town named only after the comma' do
+        XMLData.room_title = '[Riverbank Trail, near the Crossing]'
+        expect(instance.current_crafting_town).to be_nil
+      end
+
+      # Review on #8539: Ratha's, the Volcano's and Shadow's Reach's titles
+      # name no town, so the room id decides, from the real base-crafting
+      # tables (forge.lic's and smith.lic's rule).
+      context 'when the title names no town' do
+        before do
+          $test_data[:crafting] = YAML.unsafe_load_file(File.expand_path('../data/base-crafting.yaml', __dir__))
+        end
+
+        {
+          [52_505, '']                                 => 'Volcano',
+          [52_506, '']                                 => "Shadow's Reach",
+          [19_252, '[Lava Forge, Forge]']              => 'Volcano',
+          [16_406, '[Reach Forge, Eastern Smithy]']    => "Shadow's Reach",
+          [10_762, '[Forging Society, Grinding Room]'] => 'Ratha'
+        }.each do |(room, title), town|
+          it "is #{town} in room #{room} #{title.inspect}" do
+            XMLData.room_title = title
+            allow(Room).to receive(:current).and_return(OpenStruct.new(id: room))
+            expect(instance.current_crafting_town).to eq(town)
+          end
+        end
+
+        it 'still takes the town the title names over the room id' do
+          XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
+          allow(Room).to receive(:current).and_return(OpenStruct.new(id: 52_505))
+          expect(instance.current_crafting_town).to eq('Crossing')
+        end
+
+        it 'gives the first town in the data when two list the same rooms (Leth Deriel copies Crossing)' do
+          XMLData.room_title = '[Somewhere]'
+          allow(Room).to receive(:current).and_return(OpenStruct.new(id: 16_936))
+          expect(instance.current_crafting_town).to eq('Crossing')
+        end
+
+        it 'is nil for an unknown room' do
+          XMLData.room_title = '[Segoltha River, Midstream]'
+          allow(Room).to receive(:current).and_return(nil)
+          expect(instance.current_crafting_town).to be_nil
+        end
+      end
+    end
+
+    describe '#town_here' do
+      it 'is the town the room names' do
+        XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
+        expect(instance.town_here).to eq('Crossing')
+      end
+
+      it 'falls back to the crafting hometown, saying so, when the room names none' do
+        XMLData.room_title = '[Segoltha River, Midstream]'
+        expect(DRCC).to receive(:crafting_hometown).and_return('Shard')
+        expect(Lich::Messaging).to receive(:msg).with('bold', "makesteel: Can't tell which town this room is in; shopping in Shard.")
+        expect(instance.town_here).to eq('Shard')
+      end
+    end
+
+    describe '#find_crucible' do
+      it 'walks back to the room it started in and smelts there, never to a hometown crucible' do
+        allow(DRCC).to receive(:private_forge_room).with('Crossing').and_return(16_936)
+        expect(DRCT).to receive(:walk_to).with(52_507).and_return(true)
+        expect(DRCC).not_to receive(:find_empty_crucible)
+        expect(DRCC).not_to receive(:go_to_private_forge)
+        instance.find_crucible
+      end
+
+      it "goes back into the town's private forge through DRCC when it started there" do
+        allow(DRCC).to receive(:private_forge_room).with('Crossing').and_return(52_507)
+        expect(DRCC).to receive(:go_to_private_forge).with('Crossing', instance.instance_variable_get(:@settings)).and_return(true)
+        expect(DRCT).not_to receive(:walk_to)
+        instance.find_crucible
+      end
+
+      it 'stops when it cannot get back' do
+        allow(DRCC).to receive(:private_forge_room).and_return(nil)
+        allow(DRCT).to receive(:walk_to).and_return(false)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not get back to room 52507 to smelt there.')
+        expect { instance.find_crucible }.to raise_error(SystemExit)
+      end
+
+      it 'stops when the room has no empty crucible' do
+        allow(DRCC).to receive(:private_forge_room).and_return(nil)
+        allow(DRCT).to receive(:walk_to).and_return(true)
+        allow(DRCC).to receive(:empty_crucible?).and_return(false)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: There is no empty crucible here to smelt in.')
+        expect { instance.find_crucible }.to raise_error(SystemExit)
+      end
+
+      # Review on #8539: from inside the rented forge, go_to_private_forge
+      # made sure of 50,000 coin first and could leave for the bank.
+      it 'does not walk at all when already in the room it started in, even the private forge' do
+        allow(Room).to receive(:current).and_return(OpenStruct.new(id: 52_507))
+        allow(DRCC).to receive(:private_forge_room).with('Crossing').and_return(52_507)
+        expect(DRCC).not_to receive(:go_to_private_forge)
+        expect(DRCT).not_to receive(:walk_to)
+        expect(DRCC).to receive(:empty_crucible?).and_return(true)
+        instance.find_crucible
+      end
+
+      # Review on #8539: DRCC.empty_crucible? tilts out molten metal and
+      # trashes the rest, so it must not run on a crucible someone else
+      # may have started on while makesteel was shopping.
+      context 'with someone else in the room' do
+        before do
+          allow(DRCC).to receive(:private_forge_room).and_return(nil)
+          allow(DRCT).to receive(:walk_to).and_return(true)
+          DRRoom.pcs = ['Saelia']
+        end
+
+        it 'only looks, and stops, leaving a crucible that holds anything alone' do
+          expect(DRCC).not_to receive(:empty_crucible?)
+          allow(DRC).to receive(:bput).with('look in cruc', any_args).and_return('In the granite crucible you see some molten steel.')
+          expect(Lich::Messaging).to receive(:msg).with('bold', "makesteel: Someone else is here and the crucible isn't empty, so makesteel leaves it alone.")
+          expect { instance.find_crucible }.to raise_error(SystemExit)
+        end
+
+        it 'smelts in an empty crucible all the same' do
+          expect(DRCC).not_to receive(:empty_crucible?)
+          allow(DRC).to receive(:bput).with('look in cruc', any_args).and_return('There is nothing in there.')
+          expect { instance.find_crucible }.not_to raise_error
+        end
+
+        it 'clears it as before when the only others are in the group' do
+          DRRoom.group_members = ['Saelia']
+          expect(DRCC).to receive(:empty_crucible?).and_return(true)
+          instance.find_crucible
+        end
+      end
+    end
+
+    # Review on #8539: an unmapped room, or one with no crucible, was only
+    # found out after every nugget was bought.
+    describe 'checking the room before buying' do
+      def run(line)
+        $parse_args_model = true
+        $script_vars = [line, *line.split]
+        $test_settings = OpenStruct.new(crafting_container: 'duffel bag', hometown: 'Shard')
+        XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
+        $test_data[:crafting]['blacksmithing']['Crossing']['stock-room'] = 8775
+        MakeSteel.new
+      end
+
+      before do
+        expect(DRCM).not_to receive(:ensure_copper_on_hand)
+        expect(DRCT).not_to receive(:order_item_result)
+      end
+
+      it 'stops, with nothing bought, in a room the map does not know' do
+        allow(Room).to receive(:current).and_return(nil)
+        expect(DRC).not_to receive(:bput).with('tap crucible', any_args)
+        expect(Lich::Messaging).to receive(:msg).with('bold', "makesteel: Can't tell which room this is, so makesteel couldn't walk back to it after shopping. Run it with 'here' in a mapped room.")
+        expect { run('2 here') }.to raise_error(SystemExit)
+      end
+
+      it 'stops, with nothing bought, in a room with no crucible' do
+        allow(Room).to receive(:current).and_return(OpenStruct.new(id: 52_507))
+        allow(DRC).to receive(:bput).with('tap crucible', any_args).and_return('I could not find what you were referring to.')
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: There is no crucible here to smelt in.')
+        expect { run('2 here') }.to raise_error(SystemExit)
+      end
     end
   end
 end
