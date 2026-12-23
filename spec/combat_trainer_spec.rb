@@ -22518,14 +22518,17 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
       end
 
       context 'once hidden with a creature in the room' do
-        before(:each) { allow(DRC).to receive(:hide?).and_return(true) }
+        before(:each) do
+          allow(DRC).to receive(:hide?).and_return(true)
+          Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(444, 'goblin', 'a goblin')])
+        end
 
-        it "stalks it, then stops stalking" do
+        it "stalks it by id, then stops stalking" do
           sent = bput_replying('You move into position')
 
           stealth_trainer.execute(game_state)
 
-          expect(sent).to eq(['stalk', 'stop stalk'])
+          expect(sent).to eq(['stalk #444', 'stop stalk'])
         end
 
         it 'stops a stalk that was already going' do
@@ -22533,15 +22536,15 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
 
           stealth_trainer.execute(game_state)
 
-          expect(sent).to eq(['stalk', 'stop stalk'])
+          expect(sent).to eq(['stalk #444', 'stop stalk'])
         end
 
-        it "does not stop a stalk that never started ('Stalk what')" do
-          sent = bput_replying('Stalk what')
+        it "does not stop a stalk that never started ('Stalk what?')" do
+          sent = bput_replying('Stalk what?')
 
           stealth_trainer.execute(game_state)
 
-          expect(sent).to eq(['stalk'])
+          expect(sent).to eq(['stalk #444'])
         end
 
         it 'does not stalk with dont_stalk' do
@@ -22567,7 +22570,7 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
 
           stealth_trainer(force_unhide: true).execute(game_state)
 
-          expect(sent).to eq(['stalk', 'stop stalk', 'unhide'])
+          expect(sent).to eq(['stalk #444', 'stop stalk', 'unhide'])
         end
 
         it 'stays hidden without force_unhide' do
@@ -22581,6 +22584,7 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
       end
 
       it 'does not stalk when the hide failed' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(444, 'goblin', 'a goblin')])
         allow(DRC).to receive(:hide?).and_return(false)
         sent = bput_replying('You move into position')
 
@@ -22608,6 +22612,143 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         stealth_trainer.execute(game_state(npcs: []))
 
         expect(sent).to be_empty
+      end
+    end
+
+    describe 'Stealth stalks a live creature by id' do
+      before(:each) { allow(DRC).to receive(:hide?).and_return(true) }
+
+      def stealth_trainer(**overrides)
+        trainer_from(training_abilities: { 'Stealth' => 60 }, **overrides)
+      end
+
+      def goblin(id, **status)
+        Lich::DragonRealms::CreatureInstance.new(id, 'goblin', 'a goblin', **status)
+      end
+
+      it 'stalks the hostile creature, passing over a dead, a hidden and an ignored one' do
+        Lich::DragonRealms::Creature._set_room([goblin(801, dead: true), goblin(802, statuses: ['hidden']),
+                                                Lich::DragonRealms::CreatureInstance.new(901, 'warrior', 'alfar warrior'), goblin(803)])
+        sent = bput_replying('You move into position')
+
+        stealth_trainer(ignored_npcs: ['alfar warrior']).execute(game_state)
+
+        expect(sent).to eq(['stalk #803', 'stop stalk'])
+      end
+
+      it 'hides but stalks nothing with no live creature, whatever the room noun list holds' do
+        Lich::DragonRealms::Creature._set_room([goblin(801, dead: true)])
+        sent = bput_replying('You move into position')
+
+        stealth_trainer.execute(game_state(npcs: ['goblin']))
+
+        expect(DRC).to have_received(:hide?).with('hide')
+        expect(sent).to be_empty
+      end
+
+      it 'stalks nothing when the only creature is one ignored_npcs leaves alone' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'warrior', 'alfar warrior')])
+        sent = bput_replying('You move into position')
+
+        stealth_trainer(ignored_npcs: ['alfar warrior']).execute(game_state)
+
+        expect(sent).to be_empty
+      end
+
+      it 'stalks a live creature the room noun list does not hold yet, and still comes out of hiding for the empty list' do
+        $hidden = true
+        Lich::DragonRealms::Creature._set_room([goblin(801)])
+        sent = bput_replying('You move into position')
+
+        stealth_trainer.execute(game_state(npcs: []))
+
+        expect(sent).to eq(['stalk #801', 'stop stalk', 'unhide'])
+      end
+
+      it 'stalks the next live creature when the first dies while hiding' do
+        Lich::DragonRealms::Creature._set_room([goblin(801), goblin(802)])
+        allow(DRC).to receive(:hide?) do
+          Lich::DragonRealms::Creature._set_room([goblin(801, dead: true), goblin(802)])
+          true
+        end
+        sent = bput_replying('You move into position')
+
+        stealth_trainer.execute(game_state)
+
+        expect(sent).to eq(['stalk #802', 'stop stalk'])
+      end
+
+      it "drops an id that answers 'Stalk what?' and stalks the next creature, then stops stalking" do
+        Lich::DragonRealms::Creature._set_room([goblin(801), goblin(802)])
+        sent = bput_replying_to('stalk #801' => ['Stalk what?'], 'stalk #802' => ['You move into position to stalk the goblin.'])
+
+        stealth_trainer.execute(game_state)
+
+        expect(sent).to eq(['stalk #801', 'stalk #802', 'stop stalk'])
+      end
+
+      it 'does not stalk the same id again, nor stop stalking, when it was the only creature' do
+        Lich::DragonRealms::Creature._set_room([goblin(801)])
+        sent = bput_replying('Stalk what?')
+
+        stealth_trainer.execute(game_state)
+
+        expect(sent).to eq(['stalk #801'])
+      end
+
+      it 'stops after three creatures in a row answer that way' do
+        Lich::DragonRealms::Creature._set_room([goblin(801), goblin(802), goblin(803), goblin(804)])
+        sent = bput_replying('Stalk what?')
+
+        stealth_trainer.execute(game_state)
+
+        expect(sent).to eq(['stalk #801', 'stalk #802', 'stalk #803'])
+      end
+
+      it 'stalks no other creature when another player says the line, by speech or ESP' do
+        Lich::DragonRealms::Creature._set_room([goblin(801), goblin(802)])
+        sent = bput_replying('Evro says, "Stalk what?"', '[General][Evro] "Stalk what?"')
+
+        stealth_trainer.execute(game_state)
+
+        expect(sent).to eq(['stalk #801'])
+      end
+
+      it 'stalks no other creature, and stops nothing, when the stalk ruins the hiding place' do
+        Lich::DragonRealms::Creature._set_room([goblin(801), goblin(802)])
+        sent = bput_replying('The goblin discovers you, ruining your hiding place!')
+
+        stealth_trainer.execute(game_state)
+
+        expect(sent).to eq(['stalk #801'])
+      end
+
+      it 'says there is no creature to stalk, only in debug mode' do
+        $debug_mode_ct = true
+        Lich::DragonRealms::Creature._set_room([])
+        bput_replying
+        trainer = stealth_trainer
+        allow(trainer).to receive(:echo)
+
+        trainer.execute(game_state)
+
+        expect(trainer).to have_received(:echo).with('hide_action: no creature to stalk by id')
+      ensure
+        $debug_mode_ct = false
+      end
+
+      it 'does not say so in debug mode when a creature was stalked' do
+        $debug_mode_ct = true
+        Lich::DragonRealms::Creature._set_room([goblin(801)])
+        bput_replying('You move into position')
+        trainer = stealth_trainer
+        allow(trainer).to receive(:echo)
+
+        trainer.execute(game_state)
+
+        expect(trainer).not_to have_received(:echo).with('hide_action: no creature to stalk by id')
+      ensure
+        $debug_mode_ct = false
       end
     end
 
@@ -22651,7 +22792,7 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
       # hide and the commands.
       def stun_state(log, weapon_name: 'club', offhand: false, can_ambush_stun: true)
         state = game_state(can_ambush_stun?: can_ambush_stun, weapon_name: weapon_name, offhand?: offhand)
-        allow(state).to receive(:wield_specific_weapon) { |weapon, skill| log << [:wield, weapon, skill] }
+        allow(state).to receive(:wield_specific_weapon) { |weapon, skill| (log << [:wield, weapon, skill]) && weapon }
         allow(state).to receive(:wield_weapon) { log << :wield_training_weapon }
         state
       end
@@ -22660,68 +22801,70 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         trainer_from(stun_weapon: 'club', stun_weapon_skill: 'Small Blunt', training_abilities: { 'Ambush Stun' => 60 })
       end
 
-      # The stun lands and the goblin falls: DRRoom lists one more dead creature.
+      def goblin(id, **status)
+        Lich::DragonRealms::CreatureInstance.new(id, 'goblin', 'a goblin', **status)
+      end
+
+      # The stun lands and the goblin falls: the creature roster flags it dead.
       def stun_drops_the_goblin(log)
         allow(DRC).to receive(:bput) do |command, *_patterns|
           log << command
-          DRRoom.dead_npcs = ['goblin']
+          Lich::DragonRealms::Creature._set_room([goblin(444, dead: true)])
           'Roundtime'
         end
       end
 
       before(:each) do
-        DRRoom.dead_npcs = []
+        Lich::DragonRealms::Creature._set_room([goblin(444)])
       end
 
-      it "sends 'ambush stun' once hidden, and returns true when a creature falls, so the attack skips this tick" do
+      it "sends 'ambush stun #444' once hidden, and returns true when that creature falls, so the attack skips this tick" do
         log = []
         allow(DRC).to receive(:hide?).and_return(true)
         stun_drops_the_goblin(log)
 
         result = stun_trainer.execute(stun_state(log))
 
-        expect(log).to eq(['ambush stun'])
+        expect(log).to eq(['ambush stun #444'])
         expect(result).to be(true)
       end
 
-      it 'returns false when no creature falls' do
+      it 'returns false when the creature does not fall' do
         log = []
         allow(DRC).to receive(:hide?).and_return(true)
         sent = bput_replying('Roundtime')
 
         result = stun_trainer.execute(stun_state(log))
 
-        expect(sent).to eq(['ambush stun'])
+        expect(sent).to eq(['ambush stun #444'])
         expect(result).to be(false)
       end
 
       it 'returns false when the only dead creature was already lying there' do
-        DRRoom.dead_npcs = ['rat']
+        Lich::DragonRealms::Creature._set_room([goblin(443, dead: true), goblin(444)])
         log = []
         allow(DRC).to receive(:hide?).and_return(true)
         sent = bput_replying('Roundtime')
 
         result = stun_trainer.execute(stun_state(log))
 
-        expect(sent).to eq(['ambush stun'])
+        expect(sent).to eq(['ambush stun #444'])
         expect(result).to be(false)
       end
 
-      # Success is judged by DRRoom's dead count alone, so a creature someone
-      # else kills while the weapons are swapped counts as a stun today.
-      it 'returns true without stunning when a creature dies during the swap' do
+      it 'returns false without stunning when the only creature dies during the swap' do
         log = []
-        allow(DRC).to receive(:hide?).and_return(false)
+        allow(DRC).to receive(:hide?).and_return(true)
         allow(equipment_manager).to receive(:stow_weapon) do |weapon|
           log << [:stow, weapon]
-          DRRoom.dead_npcs = ['goblin']
+          Lich::DragonRealms::Creature._set_room([goblin(444, dead: true)])
         end
         sent = bput_replying('Roundtime')
 
         result = stun_trainer.execute(stun_state(log, weapon_name: 'scimitar'))
 
         expect(sent).to be_empty
-        expect(result).to be(true)
+        expect(result).to be(false)
       end
 
       it 'swaps to the stun weapon for the stun and back to the training weapon after' do
@@ -22732,7 +22875,7 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
 
         stun_trainer.execute(stun_state(log, weapon_name: 'scimitar'))
 
-        expect(log).to eq([[:stow, 'scimitar'], [:wield, 'club', 'Small Blunt'], 'ambush stun', [:stow, 'club'], :wield_training_weapon])
+        expect(log).to eq([[:stow, 'scimitar'], [:wield, 'club', 'Small Blunt'], 'ambush stun #444', [:stow, 'club'], :wield_training_weapon])
       end
 
       it 'swaps when the stun weapon is held in the off hand' do
@@ -22743,7 +22886,7 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
 
         stun_trainer.execute(stun_state(log, weapon_name: 'club', offhand: true))
 
-        expect(log).to eq([[:stow, 'club'], [:wield, 'club', 'Small Blunt'], 'ambush stun', [:stow, 'club'], :wield_training_weapon])
+        expect(log).to eq([[:stow, 'club'], [:wield, 'club', 'Small Blunt'], 'ambush stun #444', [:stow, 'club'], :wield_training_weapon])
       end
 
       it 'swaps back without stunning when the hide fails' do
@@ -22769,6 +22912,193 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         expect(equipment_moves).to be_empty
         expect(DRC).not_to have_received(:hide?)
         expect(result).to be(false)
+      end
+    end
+
+    describe 'Ambush Stun stuns a live creature by id and judges success by that creature' do
+      # Each step lands in +log+: the weapon moves, the hide and the commands.
+      def stun_state(log, weapon_name: 'scimitar', wield_result: 'club')
+        state = game_state(can_ambush_stun?: true, weapon_name: weapon_name, offhand?: false)
+        allow(state).to receive(:wield_specific_weapon) { |weapon, skill| (log << [:wield, weapon, skill]) && wield_result }
+        allow(state).to receive(:wield_weapon) { log << :wield_training_weapon }
+        allow(equipment_manager).to receive(:stow_weapon) { |weapon| log << [:stow, weapon] }
+        state
+      end
+
+      def stun_trainer(**overrides)
+        trainer_from(stun_weapon: 'club', stun_weapon_skill: 'Small Blunt', training_abilities: { 'Ambush Stun' => 60 }, **overrides)
+      end
+
+      def goblin(id, **status)
+        Lich::DragonRealms::CreatureInstance.new(id, 'goblin', 'a goblin', **status)
+      end
+
+      # Records each command in +log+ and answers 'Roundtime'; after the
+      # stun, the roster is +room_after+.
+      def stun_leaves_room(log, room_after)
+        allow(DRC).to receive(:bput) do |command, *_patterns|
+          log << command
+          Lich::DragonRealms::Creature._set_room(room_after)
+          'Roundtime'
+        end
+      end
+
+      before(:each) { allow(DRC).to receive(:hide?).and_return(true) }
+
+      it 'swaps no weapon, does not hide and returns false with no live creature, whatever the room noun list holds' do
+        Lich::DragonRealms::Creature._set_room([goblin(801, dead: true), goblin(802, statuses: ['hidden'])])
+        log = []
+        stun_leaves_room(log, [])
+
+        result = stun_trainer.execute(stun_state(log))
+
+        expect(log).to be_empty
+        expect(DRC).not_to have_received(:hide?)
+        expect(result).to be(false)
+      end
+
+      it 'swaps no weapon when the only creature is one ignored_npcs leaves alone' do
+        warrior = Lich::DragonRealms::CreatureInstance.new(901, 'warrior', 'alfar warrior')
+        Lich::DragonRealms::Creature._set_room([warrior])
+        log = []
+        stun_leaves_room(log, [warrior])
+
+        result = stun_trainer(ignored_npcs: ['alfar warrior']).execute(stun_state(log))
+
+        expect(log).to be_empty
+        expect(result).to be(false)
+      end
+
+      it 'stuns the hostile creature, passing over a dead, a hidden and an ignored one' do
+        Lich::DragonRealms::Creature._set_room([goblin(801, dead: true), goblin(802, statuses: ['hidden']),
+                                                Lich::DragonRealms::CreatureInstance.new(901, 'warrior', 'alfar warrior'), goblin(803)])
+        log = []
+        stun_leaves_room(log, [goblin(803)])
+
+        stun_trainer(ignored_npcs: ['alfar warrior']).execute(stun_state(log))
+
+        expect(log).to include('ambush stun #803')
+      end
+
+      it 'returns false when another creature falls but the stunned one does not' do
+        Lich::DragonRealms::Creature._set_room([goblin(801), goblin(802)])
+        log = []
+        stun_leaves_room(log, [goblin(801), goblin(802, dead: true)])
+
+        result = stun_trainer.execute(stun_state(log))
+
+        expect(log).to include('ambush stun #801')
+        expect(result).to be(false)
+      end
+
+      it 'returns true when the stunned creature falls with others still standing' do
+        Lich::DragonRealms::Creature._set_room([goblin(801), goblin(802)])
+        log = []
+        stun_leaves_room(log, [goblin(801, dead: true), goblin(802)])
+
+        result = stun_trainer.execute(stun_state(log))
+
+        expect(result).to be(true)
+      end
+
+      it 'returns true when the stunned creature is flagged dead only while the weapons swap back' do
+        Lich::DragonRealms::Creature._set_room([goblin(801)])
+        log = []
+        stun_leaves_room(log, [goblin(801)])
+        state = stun_state(log)
+        allow(state).to receive(:wield_weapon) do
+          log << :wield_training_weapon
+          Lich::DragonRealms::Creature._set_room([goblin(801, dead: true)])
+        end
+
+        result = stun_trainer.execute(state)
+
+        expect(log).to eq([[:stow, 'scimitar'], [:wield, 'club', 'Small Blunt'], 'ambush stun #801', [:stow, 'club'], :wield_training_weapon])
+        expect(result).to be(true)
+      end
+
+      it 'returns false when the stunned creature leaves the room' do
+        Lich::DragonRealms::Creature._set_room([goblin(801)])
+        log = []
+        stun_leaves_room(log, [])
+
+        result = stun_trainer.execute(stun_state(log))
+
+        expect(log).to include('ambush stun #801')
+        expect(result).to be(false)
+      end
+
+      it 'stuns the next live creature when the first dies during the swap, and judges success by that one' do
+        Lich::DragonRealms::Creature._set_room([goblin(801), goblin(802)])
+        log = []
+        state = stun_state(log)
+        allow(equipment_manager).to receive(:stow_weapon) do |weapon|
+          log << [:stow, weapon]
+          Lich::DragonRealms::Creature._set_room([goblin(801, dead: true), goblin(802)]) if weapon == 'scimitar'
+        end
+        stun_leaves_room(log, [goblin(801, dead: true), goblin(802)])
+
+        result = stun_trainer.execute(state)
+
+        expect(log).to eq([[:stow, 'scimitar'], [:wield, 'club', 'Small Blunt'], 'ambush stun #802', [:stow, 'club'], :wield_training_weapon])
+        expect(result).to be(false)
+      end
+
+      it 'does not hide or stun when the stun weapon could not be wielded, and swaps back' do
+        Lich::DragonRealms::Creature._set_room([goblin(801)])
+        log = []
+        stun_leaves_room(log, [goblin(801, dead: true)])
+
+        result = stun_trainer.execute(stun_state(log, wield_result: nil))
+
+        expect(log).to eq([[:stow, 'scimitar'], [:wield, 'club', 'Small Blunt'], [:stow, 'club'], :wield_training_weapon])
+        expect(DRC).not_to have_received(:hide?)
+        expect(result).to be(false)
+      end
+
+      it 'says the stun weapon could not be wielded, only in debug mode' do
+        $debug_mode_ct = true
+        Lich::DragonRealms::Creature._set_room([goblin(801)])
+        log = []
+        stun_leaves_room(log, [goblin(801)])
+        trainer = stun_trainer
+        allow(trainer).to receive(:echo)
+
+        trainer.execute(stun_state(log, wield_result: nil))
+
+        expect(trainer).to have_received(:echo).with('ambush_stun: could not wield club, no stun')
+      ensure
+        $debug_mode_ct = false
+      end
+
+      it 'does not say so in debug mode when the stun weapon was wielded' do
+        $debug_mode_ct = true
+        Lich::DragonRealms::Creature._set_room([goblin(801)])
+        log = []
+        stun_leaves_room(log, [goblin(801)])
+        trainer = stun_trainer
+        allow(trainer).to receive(:echo)
+
+        trainer.execute(stun_state(log))
+
+        expect(trainer).not_to have_received(:echo).with('ambush_stun: could not wield club, no stun')
+      ensure
+        $debug_mode_ct = false
+      end
+
+      it 'says there is no creature to stun, only in debug mode' do
+        $debug_mode_ct = true
+        Lich::DragonRealms::Creature._set_room([])
+        log = []
+        stun_leaves_room(log, [])
+        trainer = stun_trainer
+        allow(trainer).to receive(:echo)
+
+        trainer.execute(stun_state(log))
+
+        expect(trainer).to have_received(:echo).with('ambush_stun: no creature to stun by id')
+      ensure
+        $debug_mode_ct = false
       end
     end
 
@@ -24104,6 +24434,21 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
     it 'is nil when another player quotes "What are you trying to attack?", by speech or ESP' do
       expect(CTTargets.target_reply('smite', 'Evro says, "What are you trying to attack?"')).to be_nil
       expect(CTTargets.target_reply('smite', '[General][Evro] "What are you trying to attack?"')).to be_nil
+    end
+  end
+
+  describe '.target_reply for STALK at an id the game does not know' do
+    it 'reads "Stalk what?" as the id being gone' do
+      expect(CTTargets.target_reply('stalk', 'Stalk what?')).to eq(:gone)
+    end
+
+    it 'keeps "Stalk what?" to STALK' do
+      expect(CTTargets.target_reply('smite', 'Stalk what?')).to be_nil
+    end
+
+    it 'is nil when another player quotes "Stalk what?", by speech or ESP' do
+      expect(CTTargets.target_reply('stalk', 'Evro says, "Stalk what?"')).to be_nil
+      expect(CTTargets.target_reply('stalk', '[General][Evro] "Stalk what?"')).to be_nil
     end
   end
 

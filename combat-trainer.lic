@@ -107,6 +107,12 @@ module CTTargets
   # reply is read as the id being gone.
   SMITE_GONE_REPLY = /^[^"]*?What are you trying to attack/.freeze
 
+  # STALK #<id> at an id the game does not know: 'Stalk what?', the game's
+  # answer to STALK with nothing to stalk. Its answer to STALK at an id that
+  # is gone has not been seen yet; until it has, this reply is read as the id
+  # being gone.
+  STALK_GONE_REPLY = /^[^"]*?Stalk what/.freeze
+
   # Any command with the id somewhere other than last: 'You cannot figure
   # out how to do that.'.
   SYNTAX_REPLY = /^[^"]*?You cannot figure out how to do that/.freeze
@@ -120,6 +126,7 @@ module CTTargets
     'engage'  => { ENGAGE_DEAD_REPLY => :dead }.freeze,
     'analyze' => { ANALYZE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'smite'   => { SMITE_GONE_REPLY => :gone }.freeze,
+    'stalk'   => { STALK_GONE_REPLY => :gone }.freeze,
     'bob'     => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'weave'   => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'circle'  => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze
@@ -6205,16 +6212,30 @@ class TrainerProcess
     @training_abilities.delete('Favor Orb')
   end
 
+  # Hides with the hide_type setting. Once hidden, with hide_type 'hide' and dont_stalk
+  # off, stalks a live creature by id, `stalk #<id>`, and stops stalking when the stalk
+  # started or was already going. Then comes out of hiding when the room's creature
+  # noun list is empty or force_unhide is on.
+  #
+  # The creature to stalk is picked with CTTargets.at_live (no ignored, hidden or nameless
+  # creature) right before the send. "Stalk what?" to an id (CTTargets::STALK_GONE_REPLY)
+  # is read as the id being gone: it is dropped and the next creature is stalked, a few
+  # creatures at most. With no creature to pick no stalk is sent.
+  #
+  # @param game_state [GameState] the shared combat state (npcs, for the unhide)
+  # @return [void]
+  # @note Sends game commands (hide, stalk #<id>, stop stalk, unhide).
   def hide_action(game_state)
-    if DRC.hide?(@hide_type) && !@dont_stalk && !game_state.npcs.empty? && @hide_type == 'hide'
-      stalked = ['You move into position', 'already stalking'].include?(
-        DRC.bput('stalk', 'Stalk what',
+    if DRC.hide?(@hide_type) && !@dont_stalk && @hide_type == 'hide'
+      _target, reply = CTTargets.at_live(@ignored_npcs, 'stalk') do |creature|
+        DRC.bput(CTTargets.command_at('stalk', creature.id), CTTargets::STALK_GONE_REPLY,
                  'Try being out of sight',
                  'You move into position',
                  'already stalking',
                  'discovers you, ruining your hiding place')
-      )
-      DRC.bput('stop stalk', "You're not stalking anything though", 'You stop stalking') if stalked
+      end
+      echo('hide_action: no creature to stalk by id') if reply.nil? && $debug_mode_ct
+      DRC.bput('stop stalk', "You're not stalking anything though", 'You stop stalking') if ['You move into position', 'already stalking'].include?(reply)
     end
     DRC.bput('unhide', 'You come out of hiding', 'You slip out of hiding', 'But you are not', 'You try to creep out of hiding but your injuries cause you to stumble and crash to the ground!') if (game_state.npcs.empty? || @force_unhide) && hidden
   end
@@ -6374,17 +6395,43 @@ class TrainerProcess
     @equipment_manager.wield_weapon?(game_state.weapon_name, game_state.weapon_skill)
   end
 
+  # Stuns a live creature by id from hiding, `ambush stun #<id>`, with the stun_weapon in
+  # the main hand: swaps the training weapon for it first and back after, unless it is
+  # already the main-hand training weapon.
+  #
+  # The creature is picked with CTTargets.pickable (no ignored, hidden or nameless creature)
+  # before any weapon is swapped, so with none to stun nothing is sent, and picked again with
+  # CTTargets.at_live right before the stun, since one can die during the swap or the hide.
+  # When none is left by then, or the stun weapon could not be wielded, or the hide fails,
+  # no stun is sent and the weapons are swapped back.
+  #
+  # @param game_state [GameState] the shared combat state (can_ambush_stun?, weapon_name,
+  #   offhand?, wield_specific_weapon, wield_weapon)
+  # @return [Boolean] true when the creature the stun went to is flagged dead once the
+  #   weapons are swapped back, so TrainerProcess#execute ends this tick's processes; false
+  #   otherwise, including when another creature died meanwhile or no stun was sent
+  # @note Sends game commands (the weapon swaps, hide, ambush stun #<id>) and waits for
+  #   roundtime.
   def ambush_stun(game_state)
     return false unless game_state.can_ambush_stun?
 
-    dead_count = DRRoom.dead_npcs.size
-    unless game_state.weapon_name == @stun_weapon && !game_state.offhand?
-      @equipment_manager.stow_weapon(game_state.weapon_name)
-      game_state.wield_specific_weapon(@stun_weapon, @stun_weapon_skill)
+    unless CTTargets.pickable(@ignored_npcs)
+      echo('ambush_stun: no creature to stun by id') if $debug_mode_ct
+      return false
     end
 
-    if DRC.hide?
-      DRC.bput('ambush stun', 'Wouldn\'t it be better if you used a melee weapon?', 'You must be hidden or invisible to ambush', 'You aren\'t close enough to attack', 'You don\'t have enough focus', 'You don\'t think you have enough focus', 'Roundtime', 'is already out cold')
+    wielded = true
+    unless game_state.weapon_name == @stun_weapon && !game_state.offhand?
+      @equipment_manager.stow_weapon(game_state.weapon_name)
+      wielded = game_state.wield_specific_weapon(@stun_weapon, @stun_weapon_skill)
+      echo("ambush_stun: could not wield #{@stun_weapon}, no stun") if wielded.nil? && $debug_mode_ct
+    end
+
+    stunned = nil
+    if wielded && DRC.hide?
+      stunned, = CTTargets.at_live(@ignored_npcs, 'ambush') do |creature|
+        DRC.bput(CTTargets.command_at('ambush stun', creature.id), 'Wouldn\'t it be better if you used a melee weapon?', 'You must be hidden or invisible to ambush', 'You aren\'t close enough to attack', 'You don\'t have enough focus', 'You don\'t think you have enough focus', 'Roundtime', 'is already out cold')
+      end
       waitrt?
     end
 
@@ -6392,7 +6439,7 @@ class TrainerProcess
       @equipment_manager.stow_weapon(@stun_weapon)
       game_state.wield_weapon
     end
-    DRRoom.dead_npcs.size > dead_count
+    !stunned.nil? && CTTargets.dead?(stunned.id)
   end
 
   # Chokes a live creature by id from hiding, `ambush choke #<id>`: pushes dirt out of the
