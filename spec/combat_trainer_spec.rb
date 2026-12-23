@@ -4099,6 +4099,8 @@ RSpec.describe GameState do
       AttackProcess.new(OpenStruct.new)
       DRStats.guild = 'Paladin'
       $left_hand = nil
+      # The goblin engage advances on, by id.
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'goblin', 'goblin')])
     end
 
     # A shield-rush user training Small Edged with cleave, facing one goblin, and every
@@ -4148,7 +4150,7 @@ RSpec.describe GameState do
 
     it 'sends at most 3 rushes when every rush is out of range' do
       gs = maneuver_state
-      sent = game_replies('maneuver rush' => out_of_range, 'engage' => advancing)
+      sent = game_replies('maneuver rush' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('rush')
 
@@ -4169,7 +4171,7 @@ RSpec.describe GameState do
     it 'says it gave up, once per maneuver, only in debug mode' do
       $debug_mode_ct = true
       gs = maneuver_state
-      game_replies('maneuver rush' => out_of_range, 'engage' => advancing)
+      game_replies('maneuver rush' => out_of_range, 'engage #901' => advancing)
 
       gs.use_charged_maneuver('rush')
 
@@ -4181,7 +4183,7 @@ RSpec.describe GameState do
 
     it 'sends at most 3 rushes and 3 cleaves when a cleave and every rush after it are out of range' do
       gs = maneuver_state
-      sent = game_replies('maneuver cleave' => out_of_range, 'maneuver rush' => out_of_range, 'engage' => advancing)
+      sent = game_replies('maneuver cleave' => out_of_range, 'maneuver rush' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('cleave')
 
@@ -4205,7 +4207,7 @@ RSpec.describe GameState do
       gs = maneuver_state
       sent = game_replies(
         'maneuver rush' => [out_of_range, rush_lands, 'You must rest a bit longer before attempting that maneuver again.'],
-        'engage'        => advancing
+        'engage #901'   => advancing
       )
 
       result = gs.use_charged_maneuver('rush')
@@ -4221,18 +4223,18 @@ RSpec.describe GameState do
       # without any rush landing.
       gs.instance_variable_get(:@cooldown_timers)['rush'] = Time.now - 5
       rest_longer = 'You must rest a bit longer before attempting that maneuver again.'
-      sent = game_replies('maneuver rush' => [out_of_range, rest_longer, rest_longer], 'engage' => advancing)
+      sent = game_replies('maneuver rush' => [out_of_range, rest_longer, rest_longer], 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('rush')
 
       expect(result).to be false
-      expect(sent).to eq(['maneuver rush', 'maneuver rush', 'engage', 'maneuver rush'])
+      expect(sent).to eq(['maneuver rush', 'maneuver rush', 'engage #901', 'maneuver rush'])
     end
 
     it 'stops when the rush that engage sent is deferred by rush_retreat_skip, and returns true' do
       gs = maneuver_state
       gs.instance_variable_set(:@rush_retreat_skip, true)
-      sent = game_replies('maneuver rush' => [out_of_range, 'You are already engaged to a goblin.'], 'engage' => advancing)
+      sent = game_replies('maneuver rush' => [out_of_range, 'You are already engaged to a goblin.'], 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('rush')
 
@@ -4244,7 +4246,7 @@ RSpec.describe GameState do
     it 'counts a capitalised maneuver name against the same cap' do
       gs = maneuver_state
       gs.instance_variable_get(:@charged_maneuvers)['Shield Usage'] = 'Rush'
-      sent = game_replies('maneuver Rush' => out_of_range, 'engage' => advancing)
+      sent = game_replies('maneuver Rush' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('Rush')
 
@@ -4254,7 +4256,7 @@ RSpec.describe GameState do
 
     it 'gives the next call its own 3 attempts after one used them all' do
       gs = maneuver_state
-      game_replies('maneuver rush' => out_of_range, 'engage' => advancing)
+      game_replies('maneuver rush' => out_of_range, 'engage #901' => advancing)
       gs.use_charged_maneuver('rush')
       sent = game_replies('maneuver rush' => rush_lands)
 
@@ -4266,10 +4268,10 @@ RSpec.describe GameState do
 
     it 'does not let a rush that landed in one call stop the next call\'s out-of-range retry' do
       gs = maneuver_state
-      game_replies('maneuver rush' => [out_of_range, rush_lands], 'engage' => advancing)
+      game_replies('maneuver rush' => [out_of_range, rush_lands], 'engage #901' => advancing)
       gs.use_charged_maneuver('rush')
       # Still on cooldown from that landing, so engage does not rush this time.
-      sent = game_replies('maneuver rush' => out_of_range, 'engage' => advancing)
+      sent = game_replies('maneuver rush' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('rush')
 
@@ -4281,7 +4283,7 @@ RSpec.describe GameState do
       gs = maneuver_state
       allow(DRC).to receive(:bput).and_raise(RuntimeError, 'connection lost')
       expect { gs.use_charged_maneuver('rush') }.to raise_error(RuntimeError, 'connection lost')
-      sent = game_replies('maneuver rush' => out_of_range, 'engage' => advancing)
+      sent = game_replies('maneuver rush' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('rush')
 
@@ -4292,12 +4294,12 @@ RSpec.describe GameState do
     it 'counts the attempts the caller passes as already used' do
       gs = maneuver_state
       gs.instance_variable_get(:@cooldown_timers)['rush'] = Time.now + 60
-      sent = game_replies('maneuver cleave' => out_of_range, 'engage' => advancing)
+      sent = game_replies('maneuver cleave' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('cleave', 2)
 
       expect(result).to be false
-      expect(sent).to eq(['maneuver cleave', 'engage'])
+      expect(sent).to eq(['maneuver cleave', 'engage #901'])
     end
   end
 
@@ -4698,11 +4700,12 @@ RSpec.describe GameState do
       it 'lets engage go on to advance on the target' do
         gs = ready_stomper
         gs.instance_variable_set(:@innocence_mode, false)
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46509316, 'moradu', 'jeol moradu')])
         sent = bput_replying
 
         gs.engage
 
-        expect(sent).to eq(%w[stomp engage])
+        expect(sent).to eq(['stomp', 'engage #46509316'])
       end
     end
 
@@ -4962,10 +4965,12 @@ RSpec.describe GameState do
   describe '#engage and #engage_slow replies' do
     include GameLineFeed
 
-    # A Paladin facing a jeol moradu, free to attack, with no engage ability (War Stomp,
-    # pounce, shield rush) elected unless the example elects one. Shield wield and stow
-    # are stubbed; the stomp, pounce and rush paths are the real ones.
+    # A Paladin facing a jeol moradu (id 46509316 in the creature roster), free to attack,
+    # with no engage ability (War Stomp, pounce, shield rush) elected unless the example
+    # elects one. Shield wield and stow are stubbed; the stomp, pounce and rush paths are
+    # the real ones.
     def engager(guild: 'Paladin', stomp_to_engage: false, pounce_to_engage: false, rush_shield: nil)
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46509316, 'moradu', 'jeol moradu')])
       DRStats.guild = guild
       DRStats.circle = 150
       $left_hand = nil
@@ -5017,7 +5022,7 @@ RSpec.describe GameState do
 
         gs.engage
 
-        expect(answered).to eq([['engage', 'You begin to advance']])
+        expect(answered).to eq([['engage #46509316', 'You begin to advance']])
         expect(gs).to have_received(:pause).with(2)
       end
 
@@ -5050,7 +5055,7 @@ RSpec.describe GameState do
 
         gs.engage
 
-        expect(answered.map(&:last)).to eq(['is already quite dead'])
+        expect(answered.map(&:last)).to eq(['The jeol moradu is already quite dead'])
         expect(gs).not_to have_received(:pause)
       end
 
@@ -5103,7 +5108,7 @@ RSpec.describe GameState do
 
         gs.engage
 
-        expect(answered.map(&:last)).to eq(['is already quite dead'])
+        expect(answered.map(&:last)).to eq(['The jeol moradu is already quite dead'])
         expect(gs).not_to have_received(:pause)
       end
 
@@ -5193,7 +5198,7 @@ RSpec.describe GameState do
 
         gs.engage
 
-        expect(answered.map(&:last)).to eq(['What are you trying to attack', 'is already quite dead'])
+        expect(answered.map(&:last)).to eq(['What are you trying to attack', 'The jeol moradu is already quite dead'])
         expect(Flags['war-stomp-ready']).to be true
         expect(gs).not_to have_received(:pause)
       end
@@ -5210,14 +5215,14 @@ RSpec.describe GameState do
 
           gs.engage_slow
 
-          expect(answered).to eq([['engage', matched]]), line
+          expect(answered).to eq([['engage #46509316', matched]]), line
           expect(gs).to have_received(:pause).with(2), line
         end
       end
 
       it 'does not wait when the advance does not start, or there is no reply' do
         # The dead line is real (Gorkus, 2026-12-12); the rest are the script's shapes.
-        [['The jeol moradu is already quite dead.', 'is already quite dead'],
+        [['The jeol moradu is already quite dead.', 'The jeol moradu is already quite dead'],
          ['There is nothing else to engage.', 'There is nothing else'],
          ['What do you want to advance towards?', 'What do you want to advance towards'],
          ['You are already at melee with a jeol moradu.', 'You are already at melee'],
@@ -5233,7 +5238,7 @@ RSpec.describe GameState do
       end
 
       it 'is not decided by a line another player quotes' do
-        [['Mallory says, "You begin to advance on a jeol moradu."', 'The jeol moradu is already quite dead.', 'is already quite dead', []],
+        [['Mallory says, "You begin to advance on a jeol moradu."', 'The jeol moradu is already quite dead.', 'The jeol moradu is already quite dead', []],
          ['Mallory says, "There is nothing else here."', 'You begin to advance on a jeol moradu.', 'You begin to advance', [2]],
          ['Mallory asks, "What do you want to advance towards?"', 'You begin to advance on a jeol moradu.', 'You begin to advance', [2]]].each do |spoof, real, matched, pauses|
           gs = engager
@@ -5270,6 +5275,166 @@ RSpec.describe GameState do
         gs.engage_slow
 
         expect(answered).to be_empty
+      end
+    end
+
+    # ENGAGE names a live creature by id, last, picked right before the send. The
+    # advance and dead lines are real (Gorkus at the jeol moradus, 2026-12-12); "What
+    # do you want to advance towards?" is the game's answer to a bare ENGAGE with
+    # nothing to advance on, read here as the id being gone.
+    context 'by creature id' do
+      def moradu(id, **flags)
+        Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+      end
+
+      # DRC.bput answered per command: each ENGAGE #<id> gets the lines listed for it,
+      # matched as bput matches them; an unlisted command gets no reply. Returns the
+      # commands sent, in order.
+      def engage_replies(lines_by_command)
+        sent = []
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          raise "runaway: #{sent.size} commands sent" if sent.size > 10
+
+          game_reply(Array(lines_by_command[command]), patterns)
+        end
+        sent
+      end
+
+      it 'passes over a creature the ignored_npcs setting names' do
+        gs = engager
+        gs.instance_variable_set(:@ignored_npcs, ['alfar warrior'])
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502829, 'warrior', 'alfar warrior'), moradu(46509316)])
+        sent = engage_replies('engage #46509316' => advance)
+
+        gs.engage
+
+        expect(sent).to eq(['engage #46509316'])
+        expect(gs).to have_received(:pause).with(2)
+      end
+
+      it 'passes over a hidden creature and one whose name has not arrived' do
+        gs = engager
+        Lich::DragonRealms::Creature._set_room([moradu(46509310, statuses: ['hidden']), Lich::DragonRealms::CreatureInstance.new(46509312, nil, nil), moradu(46509316)])
+        sent = engage_replies('engage #46509316' => advance)
+
+        gs.engage_slow
+
+        expect(sent).to eq(['engage #46509316'])
+      end
+
+      it 'sends nothing, and does not wait, when no creature can be picked though the room lists one' do
+        [[], [moradu(46513878, dead: true)], [moradu(46509310, statuses: ['hidden'])]].each do |roster|
+          gs = engager
+          Lich::DragonRealms::Creature._set_room(roster)
+          sent = engage_replies({})
+
+          expect(gs.engage).to be_nil
+          expect(gs.engage_slow).to be_nil
+
+          expect(sent).to be_empty, roster.inspect
+          expect(gs).not_to have_received(:pause), roster.inspect
+        end
+      end
+
+      it 'advances on the next creature when the first is already dead, and waits for that advance' do
+        gs = engager
+        Lich::DragonRealms::Creature._set_room([moradu(46513878), moradu(46509316)])
+        sent = engage_replies('engage #46513878' => already_dead, 'engage #46509316' => advance)
+
+        gs.engage
+
+        expect(sent).to eq(['engage #46513878', 'engage #46509316'])
+        expect(gs).to have_received(:pause).with(2).once
+      end
+
+      it 'advances on the next creature when the game asks what to advance towards' do
+        gs = engager
+        Lich::DragonRealms::Creature._set_room([moradu(46509310), moradu(46509316)])
+        sent = engage_replies('engage #46509310' => 'What do you want to advance towards?', 'engage #46509316' => advance)
+
+        gs.engage_slow
+
+        expect(sent).to eq(['engage #46509310', 'engage #46509316'])
+        expect(gs).to have_received(:pause).with(2).once
+      end
+
+      it 'does not name a dead id again while the roster still lists it, and stops when none is left' do
+        gs = engager
+        Lich::DragonRealms::Creature._set_room([moradu(46513878)])
+        sent = engage_replies('engage #46513878' => already_dead)
+
+        gs.engage
+
+        expect(sent).to eq(['engage #46513878'])
+        expect(gs).not_to have_received(:pause)
+      end
+
+      it 'tries three creatures at most when each is already dead' do
+        gs = engager
+        Lich::DragonRealms::Creature._set_room([moradu(46513871), moradu(46513872), moradu(46513873), moradu(46509316)])
+        sent = engage_replies(Hash.new(already_dead).merge('engage #46509316' => advance))
+
+        gs.engage
+
+        expect(sent).to eq(['engage #46513871', 'engage #46513872', 'engage #46513873'])
+        expect(gs).not_to have_received(:pause)
+      end
+
+      it 'does not pass over a creature when another player quotes the dead line' do
+        gs = engager
+        Lich::DragonRealms::Creature._set_room([moradu(46513878), moradu(46509316)])
+        sent = engage_replies('engage #46513878' => ['Mallory says, "The jeol moradu is already quite dead."',
+                                                     '[General][Mallory] "What do you want to advance towards?"',
+                                                     advance])
+
+        gs.engage
+
+        expect(sent).to eq(['engage #46513878'])
+        expect(gs).to have_received(:pause).with(2)
+      end
+
+      it 'advances on the preferred creature first while it can be picked' do
+        gs = engager
+        Lich::DragonRealms::Creature._set_room([moradu(46509316), moradu(46502818)])
+        sent = engage_replies('engage #46502818' => advance)
+
+        gs.engage(prefer: 46502818)
+        gs.engage_slow(prefer: 46502818)
+
+        expect(sent).to eq(['engage #46502818', 'engage #46502818'])
+      end
+
+      it 'advances on the first creature when the preferred one is dead or gone' do
+        [[moradu(46509316), moradu(46502818, dead: true)], [moradu(46509316)]].each do |roster|
+          gs = engager
+          Lich::DragonRealms::Creature._set_room(roster)
+          sent = engage_replies('engage #46509316' => advance)
+
+          gs.engage(prefer: 46502818)
+
+          expect(sent).to eq(['engage #46509316']), roster.inspect
+        end
+      end
+
+      it 'picks the creature after War Stomp, so one that died during the stomp is not named' do
+        gs = engager(guild: 'Barbarian', stomp_to_engage: true)
+        Flags['war-stomp-ready'] = true
+        first = moradu(46513878)
+        Lich::DragonRealms::Creature._set_room([first, moradu(46509316)])
+        sent = []
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          next game_reply([advance], patterns) unless command == 'stomp'
+
+          # The first moradu dies while the stomp goes out.
+          first.instance_variable_set(:@dead, true)
+          game_reply(['You are not ready to perform another War Stomp.'], patterns)
+        end
+
+        gs.engage
+
+        expect(sent).to eq(['stomp', 'engage #46509316'])
       end
     end
   end
@@ -6897,6 +7062,17 @@ RSpec.describe AttackProcess do
           end
         end
       end
+
+      context 'when out of reach' do
+        it 'advances on the creature the attack named' do
+          ["You aren't close enough to attack.", 'It would help if you were closer.'].each do |game_line|
+            gs, _ap, sent = attack_after(game_line)
+
+            expect(sent).to eq(['attack #901']), game_line
+            expect(gs).to have_received(:engage).with(prefer: 901), game_line
+          end
+        end
+      end
     end
   end
 
@@ -8178,6 +8354,23 @@ RSpec.describe AttackProcess do
           build_attack(firing_timer: Time.now + 60).send(:attack_aimed, nil, gs)
 
           expect(sent).to eq(['get my rock', 'stow my rock'])
+        end
+      end
+
+      describe 'engaging the aimed creature when an action is out of reach' do
+        it 'advances on the creature the action named, not the first in the roster' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502830, statuses: ['hidden']), moradu(46502818)])
+          attack = build_attack
+          sent = game_answers('aim #46502818'   => 'You begin to target a jeol moradu.',
+                              'weave #46502818' => 'You must be closer to use tactical abilities on your opponent.')
+          attack.send(:aim, ready_sling)
+          Lich::DragonRealms::Creature._set_room([moradu(46502830), moradu(46502818)])
+          gs = ready_sling
+
+          attack.send(:execute_aiming_action?, 'weave', gs)
+
+          expect(sent).to eq(['aim #46502818', 'weave #46502818'])
+          expect(gs).to have_received(:engage).with(prefer: 46502818)
         end
       end
     end
@@ -24305,25 +24498,25 @@ RSpec.describe 'CTTargets creature picks and FACE/ENGAGE sends' do
   end
 
   describe '.engage and .advancing?' do
-    # What CTTargets.engage returns when the game answers with +line+. The
-    # lines are real (Gorkus at the jeol moradu, 2026-12-12), save the one
-    # another player says.
+    # What CTTargets.engage returns when the game answers every send with
+    # +line+. The lines are real (Gorkus at the jeol moradu, 2026-12-12),
+    # save the one another player says.
     def engage_with(line)
       allow(DRC).to receive(:bput) { |_command, *patterns| game_reply([line], patterns) }
-      CTTargets.engage
+      CTTargets.engage([])
     end
 
-    it "sends 'engage' with every engage reply" do
+    it "sends 'engage #<id>' at the first live creature, with every engage reply" do
       allow(DRC).to receive(:bput).and_return('')
 
-      CTTargets.engage
+      CTTargets.engage([])
 
       expect(DRC).to have_received(:bput).with(
-        'engage',
-        /^You (are already|begin to) (stealthily )?(advanc(e|ing)|at melee)/,
-        /^There is nothing else/,
-        /is already quite dead/,
-        /^What do you want to advance towards/
+        'engage #901',
+        CTTargets::ENGAGE_ADVANCE_REPLY,
+        CTTargets::ENGAGE_NOTHING_REPLY,
+        CTTargets::ENGAGE_DEAD_REPLY,
+        CTTargets::ENGAGE_GONE_REPLY
       )
     end
 
@@ -24334,10 +24527,11 @@ RSpec.describe 'CTTargets creature picks and FACE/ENGAGE sends' do
       expect(CTTargets.advancing?(engage_with('The jeol moradu is already quite dead.'))).to be(false)
     end
 
-    it 'counts a stealthy advance, but not standing at melee already or no reply' do
+    it 'counts a stealthy advance, but not standing at melee already, no reply or nothing sent' do
       expect(CTTargets.advancing?('You begin to stealthily advance')).to be(true)
       expect(CTTargets.advancing?('You are already at melee')).to be(false)
       expect(CTTargets.advancing?('')).to be(false)
+      expect(CTTargets.advancing?(nil)).to be(false)
     end
   end
 end
@@ -24419,6 +24613,21 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
         expect(CTTargets.target_reply(verb, %(Evro says, "#{line}"))).to be_nil, "#{verb} said"
         expect(CTTargets.target_reply(verb, %([General][Evro] "#{line}"))).to be_nil, "#{verb} over ESP"
       end
+    end
+  end
+
+  describe '.target_reply for ENGAGE at an id the game does not know' do
+    it 'reads "What do you want to advance towards?" as the id being gone' do
+      expect(CTTargets.target_reply('engage', 'What do you want to advance towards?')).to eq(:gone)
+    end
+
+    it 'keeps "What do you want to advance towards?" to ENGAGE' do
+      expect(CTTargets.target_reply('face', 'What do you want to advance towards?')).to be_nil
+    end
+
+    it 'is nil when another player quotes it, by speech or ESP' do
+      expect(CTTargets.target_reply('engage', 'Evro asks, "What do you want to advance towards?"')).to be_nil
+      expect(CTTargets.target_reply('engage', '[General][Evro] "What do you want to advance towards?"')).to be_nil
     end
   end
 
@@ -31385,6 +31594,18 @@ RSpec.describe TrainerProcess, '#analyze by id' do
 
     expect(sent).to eq(['analyze #46511648'])
     expect(game_state).to have_received(:engage).once
+  end
+
+  context 'when the creature analyzed is out of reach' do
+    it 'advances on that creature, not the first in the roster' do
+      Lich::DragonRealms::Creature._set_room([moradu(46511640), moradu(46511648)])
+
+      sent, game_state = analyze_with_lines('analyze #46511640' => [['Analyze what?']],
+                                            'analyze #46511648' => [['You must be closer to use tactical abilities on your opponent.']])
+
+      expect(sent).to eq(['analyze #46511640', 'analyze #46511648'])
+      expect(game_state).to have_received(:engage).with(prefer: 46511648).once
+    end
   end
 
   it 'analyzes the same creature again after a revealed weakness, until the massive opening' do
