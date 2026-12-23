@@ -12162,16 +12162,27 @@ class GameState
     STOMP_SUCCESS_REPLIES.any? { |pattern| pattern.match?(text) } || STOMP_COOLDOWN_REPLY.match?(text)
   end
 
-  # The second War Stomp Heitak allows right after one went off. Waits for roundtime,
-  # turns to another live creature by id (CTTargets.face_live, passing over
-  # +stomped_id+) and stomps the creature it turned to (see #stomp_live). When it turns
-  # to none (no other creature, or no FACE reply in time) it stomps +stomped_id+ again,
-  # as the character still faces it. The creature is picked again right before the
-  # stomp, so when that one has died the stomp goes to the first creature that can be
-  # picked, and with none no second stomp is sent. The replies change nothing beyond
-  # dropping a gone id for the next creature. Its STOMP uses the war-stomp-ready flag
-  # that Heitak's ready line armed (see #stomp_live): with no creature to stomp, or no
-  # stomp going off, the flag stays armed and a later pass uses that stomp.
+  # The second War Stomp Heitak allows right after one went off, which the game only
+  # lets go to another creature. Waits for roundtime, turns to another live creature by
+  # id (CTTargets.face_live, passing over +stomped_id+) and stomps the creature it turned
+  # to (see #stomp_live), passing over +stomped_id+ there too. The creature is picked
+  # again right before the stomp, so when that one has died the stomp goes to the next
+  # other creature that can be picked, and with none no second stomp is sent.
+  #
+  # When FACE turns to no other creature (none to pick, "You are too closely engaged and
+  # will have to retreat first", or no reply in time) no second stomp is sent. STOMP at
+  # +stomped_id+ again drew "You are not ready to perform another War Stomp" 79% of the
+  # time in the canary logs (2026-12-21 to 2026-12-23; 0.06% at another creature).
+  #
+  # Before, the stomp did not pass over +stomped_id+, and CTTargets.pickable keeps
+  # +prefer+ only while that creature is engaged with this character or none is. So
+  # when FACE turned to a creature not engaged with this character, the stomp went back
+  # to +stomped_id+, still engaged, and was refused: about half the refused follow-ups.
+  #
+  # The replies change nothing beyond dropping a gone id for the next creature. Its
+  # STOMP uses the war-stomp-ready flag that Heitak's ready line armed (see
+  # #stomp_live): with no creature to stomp, or no stomp going off, the flag stays armed
+  # and a later pass uses that stomp.
   #
   # @param stomped_id [Integer] the id the first stomp went to
   # @return [void]
@@ -12179,8 +12190,10 @@ class GameState
   # @api private
   def stomp_again_with_heitak(stomped_id)
     waitrt?
-    _outcome, faced_id = CTTargets.face_live(@ignored_npcs, [stomped_id])
-    stomp_live([], faced_id || stomped_id)
+    outcome, faced_id = CTTargets.face_live(@ignored_npcs, [stomped_id])
+    return unless outcome == :faced
+
+    stomp_live([stomped_id], faced_id)
   end
 
   # The skills from an offhand picker's list it may still train this hunt:
