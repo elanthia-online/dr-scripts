@@ -673,38 +673,57 @@ RSpec.describe MakeSteel do
       allow(instance).to receive(:put_away_steel_ingot)
     end
 
-    # +own+: the coal ids makesteel remembers buying (all of +coal+ unless
-    # given).
-    def carrying(iron:, coal:, own: coal)
+    # +own+: how many massive coal nuggets makesteel remembers leaving in
+    # the container (all of +coal+ unless given).
+    def carrying(iron:, coal:, own: coal.size)
       allow(DRCI).to receive(:stored_ids).with('massive iron nugget', '102971544', snapshot: snapshot).and_return(iron)
       allow(DRCI).to receive(:stored_ids).with('massive coal nugget', '102971544', snapshot: snapshot).and_return(coal)
-      UserVars.makesteel_coal_ids = own
+      UserVars.makesteel_coal_left = own
     end
 
     # Review on #8544: remedy.lic buys and uses a massive coal nugget as its
     # catalyst, and taskmaster keeps one for Nezhiri's tasks.
     context 'with coal makesteel did not buy' do
-      it 'leaves it in the container, and buys coal instead' do
-        carrying(iron: %w[i1], coal: %w[catalyst c1 c2], own: %w[c1 c2])
+      it 'takes only as many as it left there, says how many it leaves alone, and buys the rest' do
+        carrying(iron: %w[i1], coal: %w[c1 c2 c3], own: 2)
         bought = []
         allow(DRCT).to receive(:order_item_result) { |_room, num| bought << num && :bought }
         allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
         instance.smelt_ingot(1, 'h')
         expect(instance.nugget_ids('coal nugget').first(2)).to eq(%w[c1 c2])
-        expect(instance.nugget_ids('coal nugget')).not_to include('catalyst')
+        expect(instance.nugget_ids('coal nugget')).not_to include('c3')
         expect(bought.tally).to eq(2 => 1)
+        expect(Lich::Messaging).to have_received(:msg).with('plain', "makesteel: Leaving 1 massive coal nugget in your duffel bag that makesteel didn't buy (remedy and taskmaster use one as a catalyst).")
       end
 
-      it 'forgets remembered coal that is no longer in the container' do
-        carrying(iron: [], coal: %w[c2], own: %w[c1 c2 c3])
+      it 'says so for a lone catalyst, with nothing else to take' do
+        carrying(iron: [], coal: %w[catalyst], own: 0)
         allow(DRCT).to receive(:order_item_result).and_return(:bought)
         allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
         instance.use_carried_nuggets
-        expect(UserVars.makesteel_coal_ids).to eq(%w[c2])
+        expect(instance.nugget_ids('coal nugget')).to be_empty
+        expect(Lich::Messaging).to have_received(:msg).with('plain', "makesteel: Leaving 1 massive coal nugget in your duffel bag that makesteel didn't buy (remedy and taskmaster use one as a catalyst).")
       end
 
-      it 'remembers the coal it buys, and forgets each one once it is in the crucible' do
-        UserVars.makesteel_coal_ids = %w[c1]
+      # Review on #8544, round 2: item ids change at each login, so a
+      # record of ids missed all 63 nuggets on a retry after a relog.
+      it 'takes them all after a relog, when every id has changed' do
+        UserVars.makesteel_coal_left = 63
+        carrying(iron: Array.new(21) { |i| "new-i#{i}" }, coal: Array.new(63) { |i| "new-c#{i}" }, own: 63)
+        expect(DRCT).not_to receive(:order_item_result)
+        instance.smelt_ingot(21, 'h')
+        expect(Lich::Messaging).to have_received(:msg).with('plain', 'makesteel: Using 63 massive coal nuggets from your duffel bag; buying 0.')
+        expect(Lich::Messaging).not_to have_received(:msg).with('plain', /Leaving/)
+      end
+
+      it 'counts down to what the container holds, forgetting coal used or moved elsewhere' do
+        carrying(iron: [], coal: %w[c2], own: 3)
+        instance.use_carried_nuggets
+        expect(UserVars.makesteel_coal_left).to eq(1)
+      end
+
+      it 'counts the coal it buys, and counts each one down once it is in the crucible' do
+        UserVars.makesteel_coal_left = 1
         allow(DRCT).to receive(:order_item_result) do
           $right_hand = 'massive coal nugget'
           $hand_ids = { 'massive coal nugget' => '103230001' }
@@ -712,13 +731,24 @@ RSpec.describe MakeSteel do
         end
         allow(DRCI).to receive(:put_away_item?).and_return(true)
         instance.order_stow(2)
-        expect(UserVars.makesteel_coal_ids).to eq(%w[c1 103230001])
+        expect(UserVars.makesteel_coal_left).to eq(2)
 
         allow(instance).to receive(:add_nugget).and_call_original
         allow(DRCI).to receive(:get_item?).and_return(true)
         allow(DRC).to receive(:bput).and_return('You put your nugget in the granite crucible.')
-        instance.add_nugget('coal nugget', 0, 1)
-        expect(UserVars.makesteel_coal_ids).to eq(%w[c1])
+        instance.add_nugget('coal nugget', 0, 2)
+        instance.add_nugget('coal nugget', 1, 2)
+        instance.add_nugget('coal nugget', 2, 2)
+        expect(UserVars.makesteel_coal_left).to eq(0)
+      end
+
+      it 'leaves the count alone for iron' do
+        UserVars.makesteel_coal_left = 4
+        allow(instance).to receive(:add_nugget).and_call_original
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRC).to receive(:bput).and_return('You put your nugget in the granite crucible.')
+        instance.add_nugget('iron nugget', 0, 1)
+        expect(UserVars.makesteel_coal_left).to eq(4)
       end
     end
 

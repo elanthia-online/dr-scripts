@@ -161,7 +161,7 @@ class MakeSteel
     if id
       stop("Could not put the #{name} (##{id}) in your #{crafting_bag} or stow it.") unless put_nugget_away?(name, id)
       nugget_ids(name) << id
-      self.own_coal_ids = own_coal_ids | [id] if name == 'coal nugget'
+      self.own_coal_left = own_coal_left + 1 if name == 'coal nugget'
     else
       stop('Could not put away the nugget just bought.') unless DRCI.stow_item?('nugget')
     end
@@ -188,7 +188,7 @@ class MakeSteel
 
   # Take the massive nuggets already directly in the crafting container,
   # by id, read from one Inventory feed refresh: every iron one, and the
-  # coal ones makesteel bought itself ({#own_coal_ids}; remedy and
+  # coal ones makesteel bought itself ({#own_coal_left}; remedy and
   # taskmaster use a coal nugget as their catalyst).
   # They go in the crucible first and only the rest are bought (makesteel
   # used to buy every nugget each run, whatever the bag held). The feed
@@ -218,35 +218,39 @@ class MakeSteel
     carried.each { |name, ids| nugget_ids(name).concat(ids) }
   end
 
-  # The coal nuggets in the crafting container that makesteel bought
-  # itself, in container order. The record keeps only those, so a nugget
+  # As many of the massive coal nuggets in the crafting container as
+  # makesteel left there itself ({#own_coal_left}), the rest left alone
+  # with a message. The count drops to what the container holds, so coal
   # used or moved elsewhere since is forgotten.
   #
   # @param carried [Array<String>] the ids of the massive coal nuggets there
-  # @return [Array<String>]
+  # @return [Array<String>] the ids makesteel takes
   def own_carried_coal(carried)
-    own = carried & own_coal_ids
-    self.own_coal_ids = own
+    own = carried.first(own_coal_left)
+    self.own_coal_left = own.size
+    left = carried.size - own.size
+    Lich::Messaging.msg('plain', "makesteel: Leaving #{left} massive coal nugget#{'s' unless left == 1} in your #{crafting_bag} that makesteel didn't buy (remedy and taskmaster use one as a catalyst).") if left.positive?
     own
   end
 
-  # The ids of the coal nuggets makesteel bought and put away, and hasn't
+  # How many massive coal nuggets makesteel bought, put away and hasn't
   # yet put in a crucible, kept per character in
-  # UserVars.makesteel_coal_ids. Coal nuggets are remedy's and taskmaster's
-  # catalyst too (remedy.lic's COAL, taskmaster.lic's NEZHIRI_CATALYST),
-  # so makesteel takes only these from the crafting container.
+  # UserVars.makesteel_coal_left. Coal nuggets are remedy's and
+  # taskmaster's catalyst too (remedy.lic's COAL, taskmaster.lic's
+  # NEZHIRI_CATALYST), so makesteel takes only this many from the crafting
+  # container. A count, not ids: item ids change at each login (Mahtra's
+  # duffel bag was #31934257 overnight on 2026-11-11, #33714458 from the
+  # next login on), and one massive coal nugget is as good as another.
   #
-  # @return [Array<String>]
-  def own_coal_ids
-    Array(UserVars.makesteel_coal_ids)
+  # @return [Integer]
+  def own_coal_left
+    UserVars.makesteel_coal_left.to_i
   end
 
-  # Replace the record (a new array, so Lich saves the change).
-  #
-  # @param ids [Array<String>]
+  # @param count [Integer] never stored below 0
   # @return [void]
-  def own_coal_ids=(ids)
-    UserVars.makesteel_coal_ids = ids
+  def own_coal_left=(count)
+    UserVars.makesteel_coal_left = [count, 0].max
   end
 
   # Buy as many nuggets of +name+ as +needed+ beyond those already kept
@@ -320,12 +324,11 @@ class MakeSteel
   def add_nugget(name, added, total)
     stop("No #{name} left to get after #{added} of #{total}; the crucible holds what went in so far.") unless get_by_id_or_name(nugget_ids(name).shift, name)
 
-    ref = held_ref(name)
-    case DRC.bput("put #{ref} in #{crucible_ref}", PUT_IN_CRUCIBLE, TOO_MUCH_METAL)
+    case DRC.bput("put #{held_ref(name)} in #{crucible_ref}", PUT_IN_CRUCIBLE, TOO_MUCH_METAL)
     when TOO_MUCH_METAL
       stop('Too much metal in the crucible to smelt at once.')
     when PUT_IN_CRUCIBLE
-      self.own_coal_ids = own_coal_ids - [ref.delete_prefix('#')] if name == 'coal nugget'
+      self.own_coal_left = own_coal_left - 1 if name == 'coal nugget'
     else
       stop("The #{name} didn't go in the crucible (#{added} of #{total} in).")
     end
