@@ -206,6 +206,22 @@ def take_into_hand(hands, id, name)
   true
 end
 
+# Expects +command+ among +calls+ (from GameLineFeed#bput_calls) to have been
+# sent as every combat command by id is: waiting CTTargets::ID_REPLY_TIMEOUT
+# seconds for its reply, not DRC.bput's 15 second default, and listening for
+# CTTargets::NOT_FOUND_REPLY, the game's answer to an id that has gone, so the
+# command can move on to the next creature.
+#
+# @param calls [Array<Array(String, Array)>] what bput_calls recorded
+# @param command [String] the command by id, e.g. 'stalk #444'
+# @return [void]
+def expect_id_send_wait(calls, command)
+  _sent, args = calls.find { |sent, _| sent == command }
+  expect(args).not_to be_nil, "#{command.inspect} was not sent; sent: #{calls.map(&:first).inspect}"
+  expect(args.first).to eq({ 'timeout' => CTTargets::ID_REPLY_TIMEOUT })
+  expect(args.flatten).to include(CTTargets::NOT_FOUND_REPLY)
+end
+
 # ===================================================================
 # GameState -- the stances setting
 # A bad stances entry used to call exit inside GameState.new, before
@@ -2033,6 +2049,23 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
         .merge(ivars).each { |k, v| ap.instance_variable_set(:"@#{k}", v) }
       allow(ap).to receive(:waitrt?)
       ap
+    end
+
+    # Seen in game: an empty-handed ATTACK #<id> sometimes gets no reply at all, and
+    # with DRC.bput's 15 second default each one held the combat tick.
+    it 'waits ID_REPLY_TIMEOUT seconds for the reply to a melee attack by id, and both drop replies' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(77698936, 'moradu', 'jeol moradu')])
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Brawling' => '' }))
+      game_state.update_weapon_info('Brawling')
+      calls = []
+      allow(DRC).to receive(:bput) { |command, *patterns| calls << [command, patterns]; '' }
+
+      attack_process.send(:attack_melee, nil, game_state)
+
+      command, patterns = calls.find { |sent, _| sent.start_with?('attack') }
+      expect(command).to eq('attack #77698936')
+      expect(patterns.first).to eq({ 'timeout' => CTTargets::ID_REPLY_TIMEOUT })
+      expect(patterns).to include(CTTargets::DEAD_REPLY, CTTargets::NOT_FOUND_REPLY)
     end
 
     it 'puts nothing away after a doublestrike when the offhand weapon could not be wielded' do
@@ -4824,6 +4857,15 @@ RSpec.describe GameState do
     # Gorkus, 2026-12-10 00:03:28 UTC: the ENGAGE right after it.
     let(:already_advancing) { ['You are already advancing on a jeol moradu.'] }
 
+    it 'waits ID_REPLY_TIMEOUT seconds for the maneuver by id, and for the gone reply' do
+      Lich::DragonRealms::Creature._set_room([moradu(46518186)])
+      calls = bput_calls('maneuver cleave #46518186' => cleave_lands)
+
+      cleaver.use_charged_maneuver('cleave')
+
+      expect_id_send_wait(calls, 'maneuver cleave #46518186')
+    end
+
     it 'sends MANEUVER CLEAVE with the creature id last' do
       Lich::DragonRealms::Creature._set_room([moradu(46518186)])
       gs = cleaver
@@ -5358,6 +5400,18 @@ RSpec.describe GameState do
     let(:turned) { 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!' }
 
     context 'when the game sends no listed reply (DRC.bput times out)' do
+      # Seen in game: STOMP at a creature that dies as the stomp lands gets no reply at all.
+      it 'waits ID_REPLY_TIMEOUT seconds for the reply, not the bput default of 15' do
+        gs = ready_stomper
+        options = []
+        allow(DRC).to receive(:bput) { |_command, *patterns| options << patterns.first; '' }
+
+        gs.stomp
+
+        expect(options).to eq([{ 'timeout' => CTTargets::ID_REPLY_TIMEOUT }])
+        expect(CTTargets::ID_REPLY_TIMEOUT).to eq(5)
+      end
+
       it 'does not count a stomp, but waits for the ready line before stomping again' do
         gs = ready_stomper
         sent = bput_replying
@@ -5388,6 +5442,21 @@ RSpec.describe GameState do
         gs.engage
 
         expect(sent).to eq(['stomp #46509316', 'engage #46509316'])
+      end
+    end
+
+    # Seen in game: the stomped creature had melted away a few milliseconds before.
+    context 'when the game cannot find the stomped creature' do
+      it 'stomps the next creature' do
+        gs = ready_stomper
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(77645833, 'moradu', 'jeol moradu'),
+                                                Lich::DragonRealms::CreatureInstance.new(77645834, 'moradu', 'jeol moradu')])
+        replies = { 'stomp #77645833' => 'I could not find what you were referring to.', 'stomp #77645834' => togpower_leap }
+        sent = []
+        allow(DRC).to receive(:bput) { |command, *patterns| sent << command; game_reply([replies.fetch(command, '')], patterns) }
+
+        expect(gs.stomp).to be true
+        expect(sent).to eq(['stomp #77645833', 'stomp #77645834'])
       end
     end
 
@@ -5576,6 +5645,15 @@ RSpec.describe GameState do
     let(:pounce_on_nothing) { 'Doing your best impression of a house cat, you pounce on absolutely nothing at all.' }
 
     context 'when the game sends no listed reply (DRC.bput times out)' do
+      it 'waits ID_REPLY_TIMEOUT seconds for the pounce by id, and for the gone reply' do
+        gs = ready_pouncer
+        calls = bput_calls
+
+        gs.pounce
+
+        expect_id_send_wait(calls, 'pounce #46509316')
+      end
+
       it 'does not count a pounce, and holds pounce back until the ready line or the retry time' do
         gs = ready_pouncer
         sent = bput_replying
@@ -9355,6 +9433,15 @@ RSpec.describe AttackProcess do
         gs_double(thrown_attack_verb: 'throw', thrown_retrieve_verb: 'get my dart', weapon_name: 'dart', **attrs)
       end
 
+      it 'waits ID_REPLY_TIMEOUT seconds for the throw by id, and for the gone reply' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        calls = bput_calls('get my dart' => ['You pick up a dart.'])
+
+        build_attack.send(:attack_thrown, thrown_dart)
+
+        expect_id_send_wait(calls, 'throw #46513978')
+      end
+
       it 'passes over a creature the ignored_npcs setting names and throws at the next one' do
         Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502829, 'warrior', 'alfar warrior'),
                                                 moradu(46513978)])
@@ -9464,6 +9551,15 @@ RSpec.describe AttackProcess do
       def ready_bow(**attrs)
         gs_double(weapon_skill: 'Bow', weapon_name: 'shortbow', loaded: true, aiming_trainables: [],
                   use_stealth_ranged?: false, dual_load?: false, clear_aim_queue: nil, 'loaded=': nil, **attrs)
+      end
+
+      it 'waits ID_REPLY_TIMEOUT seconds for the shot by id, and for the gone reply' do
+        calls = bput_calls('shoot #46502818' => ['< You fire a blunt-tipped arrow with maroon stripes at a jeol moradu.  A jeol moradu dodges.'],
+                           'stow my arrow'   => ['You put your arrow in your quiver.'])
+
+        build_attack.send(:attack_aimed, nil, ready_bow)
+
+        expect_id_send_wait(calls, 'shoot #46502818')
       end
 
       it "sends 'shoot', stows the arrow, clears the aim queue and marks the bow unloaded" do
@@ -9607,6 +9703,14 @@ RSpec.describe AttackProcess do
       # The aim goes to a live creature by id, last in the command.
       before(:each) do
         Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
+      end
+
+      it 'waits ID_REPLY_TIMEOUT seconds for the aim by id, and for the gone reply' do
+        calls = bput_calls('aim #46502818' => ['Face what?'])
+
+        build_attack.send(:aim, gs_double(clear_aim_queue: nil, 'loaded=': nil))
+
+        expect_id_send_wait(calls, 'aim #46502818')
       end
 
       it "sends 'aim #<id>' and clears the aim queue when the game answers there is nothing to aim at" do
@@ -9852,6 +9956,15 @@ RSpec.describe AttackProcess do
 
         # 'You must be closer to use tactical abilities on your opponent.' is the game's
         # answer to bob #id at pole range (probe, 2026-12-12).
+        it 'waits ID_REPLY_TIMEOUT seconds for a Tactics action while aiming by id, and for the gone reply' do
+          Lich::DragonRealms::Creature._set_room([moradu(46511648)])
+          calls = bput_calls('weave #46511648' => ['Roundtime: 3 sec.'])
+
+          build_attack.send(:execute_aiming_action?, 'weave', ready_sling)
+
+          expect_id_send_wait(calls, 'weave #46511648')
+        end
+
         it 'engages and goes on when a Tactics action at an id is out of reach' do
           Lich::DragonRealms::Creature._set_room([moradu(46511648)])
           gs = ready_sling
@@ -9862,6 +9975,16 @@ RSpec.describe AttackProcess do
           expect(sent).to eq(['weave #46511648'])
           expect(gs).to have_received(:engage)
           expect(result).to be true
+        end
+
+        it 'waits ID_REPLY_TIMEOUT seconds for an attack filler by id, and for the gone reply' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+          gs = ready_sling(aiming_trainables: [], loaded: true, next_aim_action: 'jab')
+          calls = bput_calls('jab #46502818' => ['Roundtime: 3 sec.'])
+
+          build_attack(firing_timer: Time.now + 60).send(:attack_aimed, nil, gs)
+
+          expect_id_send_wait(calls, 'jab #46502818')
         end
 
         it 'gives an attack filler the aimed id and leaves the get and stow fillers bare' do
@@ -25305,6 +25428,14 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         end
       end
 
+      it 'waits ID_REPLY_TIMEOUT seconds for the appraisal by id, and for the gone reply' do
+        calls = bput_calls('app #444 quick' => ['Taking stock of its abilities, you see...'])
+
+        trainer_from(training_abilities: { 'App Quick' => 60 }).execute(game_state)
+
+        expect_id_send_wait(calls, 'app #444 quick')
+      end
+
       it 'does not appraise the same creature again after it cannot be appraised' do
         sent = bput_replying('Perhaps that')
         trainer = trainer_from(training_abilities: { 'App Quick' => 60 })
@@ -25371,6 +25502,16 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
 
         expect(sent).to eq(['circle #901'])
+      end
+
+      it 'waits ID_REPLY_TIMEOUT seconds for the action by id, and for the gone reply' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'goblin', 'goblin')])
+        allow($tactics_actions).to receive(:sample).and_return('weave')
+        calls = bput_calls('weave #901' => ['Roundtime: 3 sec.'])
+
+        trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+        expect_id_send_wait(calls, 'weave #901')
       end
 
       it 'sends nothing when it cannot engage' do
@@ -25607,6 +25748,14 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
           stealth_trainer.execute(game_state)
 
           expect(sent).to eq(['stalk #444', 'stop stalk'])
+        end
+
+        it 'waits ID_REPLY_TIMEOUT seconds for the stalk by id, and for the gone reply' do
+          calls = bput_calls('stalk #444' => ['You move into position'])
+
+          stealth_trainer.execute(game_state)
+
+          expect_id_send_wait(calls, 'stalk #444')
         end
 
         it 'stops a stalk that was already going' do
@@ -25907,6 +26056,15 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         expect(result).to be(true)
       end
 
+      it 'waits ID_REPLY_TIMEOUT seconds for the ambush stun by id, and for the gone reply' do
+        allow(DRC).to receive(:hide?).and_return(true)
+        calls = bput_calls('ambush stun #444' => ['Roundtime: 3 sec.'])
+
+        stun_trainer.execute(stun_state([]))
+
+        expect_id_send_wait(calls, 'ambush stun #444')
+      end
+
       it 'returns false when the creature does not fall' do
         log = []
         allow(DRC).to receive(:hide?).and_return(true)
@@ -26200,6 +26358,15 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         choke_trainer.execute(choke_state)
 
         expect(sent).to eq(['push my sack', 'ambush choke #444'])
+      end
+
+      it 'waits ID_REPLY_TIMEOUT seconds for the ambush choke by id, and for the gone reply' do
+        allow(DRC).to receive(:hide?).and_return(true)
+        calls = bput_calls('push my sack' => ['You push'], 'ambush choke #444' => ['Roundtime: 3 sec.'])
+
+        choke_trainer.execute(choke_state)
+
+        expect_id_send_wait(calls, 'ambush choke #444')
       end
 
       it 'puts the dirt back when the choke misses' do
@@ -26523,6 +26690,15 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         trainer_from(training_abilities: { 'Smite' => 60 }).execute(smite_state)
 
         expect(sent).to eq(['smite #444'])
+      end
+
+      it 'waits ID_REPLY_TIMEOUT seconds for the smite by id, and for the gone reply' do
+        $right_hand = 'heavy mace'
+        calls = bput_calls
+
+        trainer_from(training_abilities: { 'Smite' => 60 }).execute(smite_state)
+
+        expect_id_send_wait(calls, 'smite #444')
       end
 
       it 'sends nothing with no live creature in the room, whatever the room noun list holds' do
@@ -27377,12 +27553,14 @@ RSpec.describe 'CTTargets creature picks and FACE/ENGAGE sends' do
 
       expect(DRC).to have_received(:bput).with(
         'engage #901',
+        { 'timeout' => CTTargets::ID_REPLY_TIMEOUT },
         CTTargets::ENGAGE_ADVANCE_REPLY,
         CTTargets::ENGAGE_NOTHING_REPLY,
         CTTargets::ENGAGE_DEAD_REPLY,
         CTTargets::ENGAGE_GONE_REPLY,
         CTTargets::ENGAGE_FACED_REPLY,
-        CTTargets::ENGAGE_IN_MELEE_REPLY
+        CTTargets::ENGAGE_IN_MELEE_REPLY,
+        CTTargets::NOT_FOUND_REPLY
       )
     end
 
@@ -27470,6 +27648,14 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
 
       expect(verbs.map { |verb| CTTargets.target_reply(verb, 'The void-black moth is already quite dead.') }).to all(eq(:dead))
       expect(CTTargets.target_reply('jab', 'Mallory says, "The moth is already quite dead."')).to be_nil
+    end
+
+    # Seen in game: STOMP, WEAVE and THRUST #<id> at a creature that had just melted away.
+    it 'reads "I could not find what you were referring to" as gone for any verb, but not when another player quotes it' do
+      verbs = %w[stomp weave thrust attack aim analyze]
+
+      expect(verbs.map { |verb| CTTargets.target_reply(verb, 'I could not find what you were referring to.') }).to all(eq(:gone))
+      expect(CTTargets.target_reply('stomp', 'Mallory says, "I could not find what you were referring to."')).to be_nil
     end
 
     it 'reads the out-of-reach reply for each tactical ability' do
@@ -27680,7 +27866,22 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
 
       expect(CTTargets::FACE_REPLY_TIMEOUT).to eq(3)
       expect(DRC).to have_received(:bput).with('face #901', { 'timeout' => 3 }, CTTargets::FACE_TURNED_REPLY,
-                                               CTTargets::FACE_GONE_REPLY, CTTargets::FACE_DEAD_REPLY)
+                                               CTTargets::FACE_ALREADY_REPLY, CTTargets::FACE_TOO_CLOSE_REPLY,
+                                               CTTargets::FACE_GONE_REPLY, CTTargets::FACE_DEAD_REPLY,
+                                               CTTargets::NOT_FOUND_REPLY)
+    end
+
+    # Seen in game: FACE #<id> drew these at once, and each waited out FACE_REPLY_TIMEOUT
+    # while neither was listed.
+    it 'takes "You are already facing" as faced, and "too closely engaged" as no turn, without trying another creature' do
+      Lich::DragonRealms::Creature._set_room([moradu(77552720), moradu(77552721)])
+      already = face_replies('face #77552720' => ['You are already facing the jeol moradu.'])
+      expect(CTTargets.face_live([])).to eq([:faced, 77552720])
+      expect(already).to eq(['face #77552720'])
+
+      too_close = face_replies('face #77552720' => ['You are too closely engaged and will have to retreat first.'])
+      expect(CTTargets.face_live([])).to eq([:none, nil])
+      expect(too_close).to eq(['face #77552720'])
     end
 
     it 'turns to the next creature when the first has melted away or died' do
@@ -27884,14 +28085,14 @@ RSpec.describe 'CTTargets dance, Tactics and fatigue actions' do
 
   describe '.drop_replies' do
     it 'lists the gone and dead replies of a verb, then the dead reply every verb can draw, not its out-of-reach reply' do
-      expect(CTTargets.drop_replies('bob')).to eq([CTTargets::FACE_GONE_REPLY, CTTargets::DEAD_REPLY])
-      expect(CTTargets.drop_replies('analyze')).to eq([CTTargets::ANALYZE_GONE_REPLY, CTTargets::DEAD_REPLY])
-      expect(CTTargets.drop_replies('engage')).to eq([CTTargets::ENGAGE_GONE_REPLY, CTTargets::DEAD_REPLY])
+      expect(CTTargets.drop_replies('bob')).to eq([CTTargets::FACE_GONE_REPLY, CTTargets::DEAD_REPLY, CTTargets::NOT_FOUND_REPLY])
+      expect(CTTargets.drop_replies('analyze')).to eq([CTTargets::ANALYZE_GONE_REPLY, CTTargets::DEAD_REPLY, CTTargets::NOT_FOUND_REPLY])
+      expect(CTTargets.drop_replies('engage')).to eq([CTTargets::ENGAGE_GONE_REPLY, CTTargets::DEAD_REPLY, CTTargets::NOT_FOUND_REPLY])
     end
 
-    it 'is the dead reply alone for nil and a verb with no gone or dead reply of its own' do
-      expect(CTTargets.drop_replies(nil)).to eq([CTTargets::DEAD_REPLY])
-      expect(CTTargets.drop_replies('feint')).to eq([CTTargets::DEAD_REPLY])
+    it 'is the dead and not-found replies alone for nil and a verb with no gone or dead reply of its own' do
+      expect(CTTargets.drop_replies(nil)).to eq(CTTargets::ID_DROP_REPLIES)
+      expect(CTTargets.drop_replies('feint')).to eq(CTTargets::ID_DROP_REPLIES)
     end
   end
 
@@ -34655,6 +34856,22 @@ RSpec.describe TrainerProcess, '#analyze by id' do
     Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
   end
 
+  it 'waits ID_REPLY_TIMEOUT seconds for the analyze by id, and for the gone reply' do
+    Lich::DragonRealms::Creature._set_room([moradu(46511648)])
+    trainer = TrainerProcess.allocate
+    trainer.instance_variable_set(:@analyze_retry_count, 0)
+    trainer.instance_variable_set(:@combat_training_abilities_target, 32)
+    trainer.instance_variable_set(:@ignored_npcs, [])
+    allow(trainer).to receive(:waitrt?)
+    allow(DRSkill).to receive(:getxp).with('Tactics').and_return(0)
+    allow(DRC).to receive(:message)
+    calls = bput_calls('analyze #46511648' => ['You must be closer to use tactical abilities on your opponent.'])
+
+    trainer.send(:analyze, instance_double(GameState, can_engage?: true, engage: nil), 0)
+
+    expect_id_send_wait(calls, 'analyze #46511648')
+  end
+
   it 'engages, and sends nothing more, when the creature is out of reach' do
     Lich::DragonRealms::Creature._set_room([moradu(46511648)])
 
@@ -35122,6 +35339,8 @@ end
 # timeout (''). The bput stub raises once 40 commands go out, so an uncapped retry
 # fails fast.
 RSpec.describe GameState, 'analyze combos' do
+  include GameLineFeed
+
   before(:each) { ct_setup }
 
   # A real combo line; bput returns its 'by landing an? .*' match.
@@ -35165,6 +35384,16 @@ RSpec.describe GameState, 'analyze combos' do
   end
 
   describe '#perform_analyze?' do
+    it 'waits ID_REPLY_TIMEOUT seconds for the combo analyze by id, and for the gone reply' do
+      gs = build_state(barbarian: true)
+      Flags['ct-accuracy-ready'] = true
+      calls = bput_calls('analyze accuracy #801' => ['You cannot repeat that analysis yet.'])
+
+      gs.send(:perform_analyze?, 'accuracy', 50)
+
+      expect_id_send_wait(calls, 'analyze accuracy #801')
+    end
+
     it 'stops after 3 analyzes and returns false when the game keeps finding no holes' do
       gs = build_state
       sent = record_bput('analyze #801' => 'You fail to find any')
