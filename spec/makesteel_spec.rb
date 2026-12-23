@@ -75,4 +75,179 @@ RSpec.describe MakeSteel do
       instance.find_crucible
     end
   end
+
+  # 2026-12-22 player log: a 21-ingot run bought 84 nuggets and put 63
+  # coal and 21 iron in the crucible, every step unchecked. With the coal
+  # gone, `put my nugget in crucible` would take the next nugget, iron.
+  describe 'checking each step' do
+    let(:instance) { build }
+
+    before do
+      instance.instance_variable_set(:@stock_room, 8775)
+      allow(Lich::Messaging).to receive(:msg)
+      allow(DRCI).to receive(:stow_hands)
+    end
+
+    describe '#order_stow' do
+      it 'buys and stows' do
+        expect(DRCT).to receive(:order_item).with(8775, 2).and_return('The attendant takes some coins from you')
+        expect(DRCI).to receive(:stow_item?).with('nugget').and_return(true)
+        instance.order_stow(2)
+      end
+
+      it 'stops when the purchase fails, before stowing anything' do
+        allow(DRCT).to receive(:order_item).and_return(nil)
+        expect(DRCI).not_to receive(:stow_item?)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not buy stock item 7 (not enough coin, or no reply).')
+        expect { instance.order_stow(7) }.to raise_error(SystemExit)
+      end
+
+      it 'stops when the purchase gets no reply' do
+        allow(DRCT).to receive(:order_item).and_return('')
+        expect { instance.order_stow(2) }.to raise_error(SystemExit)
+      end
+
+      it 'stops when the nugget cannot be put away' do
+        allow(DRCT).to receive(:order_item).and_return('takes some coins from you')
+        allow(DRCI).to receive(:stow_item?).and_return(false)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not put away the nugget just bought.')
+        expect { instance.order_stow(2) }.to raise_error(SystemExit)
+      end
+    end
+
+    describe '#add_nugget' do
+      it 'gets the nugget and puts it in the crucible' do
+        expect(DRCI).to receive(:get_item?).with('coal nugget').and_return(true)
+        expect(DRC).to receive(:bput).with('put my nugget in crucible', any_args).and_return('You put your nugget in the granite crucible.')
+        instance.add_nugget('coal nugget', 0, 63)
+      end
+
+      it 'stops, putting nothing in, when there is no coal left to get' do
+        allow(DRCI).to receive(:get_item?).with('coal nugget').and_return(false)
+        expect(DRC).not_to receive(:bput)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: No coal nugget left to get after 40 of 63; the crucible holds what went in so far.')
+        expect { instance.add_nugget('coal nugget', 40, 63) }.to raise_error(SystemExit)
+      end
+
+      it 'stops when the crucible already holds too much metal' do
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRC).to receive(:bput).and_return('You decide that smelting such a volume of metal at once would be dangerous')
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Too much metal in the crucible to smelt at once.')
+        expect { instance.add_nugget('iron nugget', 3, 21) }.to raise_error(SystemExit)
+      end
+
+      it 'stops when the put gets no reply it knows' do
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRC).to receive(:bput).and_return('')
+        expect(Lich::Messaging).to receive(:msg).with('bold', "makesteel: The iron nugget didn't go in the crucible (3 of 21 in).")
+        expect { instance.add_nugget('iron nugget', 3, 21) }.to raise_error(SystemExit)
+      end
+    end
+
+    describe '#smelt_ingot' do
+      it 'buys and adds three coal and one iron per ingot for high carbon' do
+        allow(instance).to receive(:find_crucible)
+        allow(DRC).to receive(:wait_for_script_to_complete)
+        allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+        allow(DRCI).to receive(:stow_item?).and_return(true)
+        bought = []
+        allow(DRCT).to receive(:order_item) { |_room, num| bought << num && 'takes some coins from you' }
+        added = []
+        allow(instance).to receive(:add_nugget) { |name, *| added << name }
+
+        instance.smelt_ingot(2, 'h')
+
+        expect(bought.tally).to eq(7 => 2, 2 => 6)
+        expect(added.tally).to eq('coal nugget' => 6, 'iron nugget' => 2)
+        expect(added.first(6)).to all(eq('coal nugget'))
+      end
+
+      # smelt exits early (no rod or shovel) with the nuggets in the
+      # crucible; a refine would then clear the crucible and refine an
+      # older ingot.
+      context 'after smelt' do
+        before do
+          allow(instance).to receive(:find_crucible)
+          allow(instance).to receive(:add_nugget)
+          allow(DRCT).to receive(:order_item).and_return('takes some coins from you')
+          allow(DRCI).to receive(:stow_item?).with('nugget').and_return(true)
+        end
+
+        it 'stops, before putting anything away, when smelt left no ingot in hand' do
+          allow(DRC).to receive(:wait_for_script_to_complete)
+          allow(DRCI).to receive(:in_hands?).with('ingot').and_return(false)
+          expect(DRCI).not_to receive(:stow_item?).with('ingot')
+          expect(Lich::Messaging).to receive(:msg).with('bold', "makesteel: smelt didn't leave a steel ingot in hand, so it stopped early; the metal is still in the crucible.")
+          expect { instance.smelt_ingot(1, 'l') }.to raise_error(SystemExit)
+        end
+
+        it 'stows the ingot smelt left in hand' do
+          allow(DRC).to receive(:wait_for_script_to_complete)
+          allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+          expect(DRCI).to receive(:stow_item?).with('ingot').and_return(true)
+          expect(Lich::Messaging).not_to receive(:msg)
+          instance.smelt_ingot(1, 'l')
+        end
+
+        it 'says so when the ingot cannot be put away, and goes on' do
+          allow(DRC).to receive(:wait_for_script_to_complete)
+          allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+          allow(DRCI).to receive(:stow_item?).with('ingot').and_return(false)
+          expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not put away the steel ingot; it is still in your hands.')
+          expect { instance.smelt_ingot(1, 'l') }.not_to raise_error
+        end
+      end
+    end
+
+    describe '#refine' do
+      before do
+        $test_data[:crafting]['blacksmithing']['Shard']['finisher-room'] = 8775
+        allow(instance).to receive(:find_crucible)
+        allow(DRCI).to receive(:exists?).with('flux').and_return(true)
+      end
+
+      # Review on #8536, round 2: a refine's smelt that stopped early (a
+      # missing tool or flux) left the metal in the crucible, and the
+      # failed stow then said the ingot was in hand.
+      it "says the metal is still in the crucible when the refine's smelt leaves no ingot in hand" do
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRC).to receive(:bput).and_return('You put your ingot in the granite crucible.')
+        allow(DRC).to receive(:wait_for_script_to_complete)
+        allow(DRCI).to receive(:in_hands?).with('ingot').and_return(false)
+        expect(DRCI).not_to receive(:stow_item?).with('ingot')
+        expect(Lich::Messaging).to receive(:msg).with('bold', "makesteel: smelt didn't leave a steel ingot in hand, so it stopped early; the metal is still in the crucible.")
+        expect { instance.refine }.to raise_error(SystemExit)
+      end
+
+      it 'stows the refined ingot smelt left in hand' do
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRC).to receive(:bput).and_return('You put your ingot in the granite crucible.')
+        allow(DRC).to receive(:wait_for_script_to_complete)
+        allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+        expect(DRCI).to receive(:stow_item?).with('ingot').and_return(true)
+        instance.refine
+      end
+
+      it 'stops when the steel ingot cannot be got' do
+        allow(DRCI).to receive(:get_item?).with('steel ingot').and_return(false)
+        expect(DRC).not_to receive(:bput)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not get the steel ingot to refine.')
+        expect { instance.refine }.to raise_error(SystemExit)
+      end
+
+      it 'stops when the flux cannot be bought' do
+        allow(DRCI).to receive(:exists?).with('flux').and_return(false)
+        allow(DRCT).to receive(:order_item).and_return(nil)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not buy flux for the refine.')
+        expect { instance.refine }.to raise_error(SystemExit)
+      end
+
+      it "stops when the ingot doesn't go in the crucible, before smelting" do
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRC).to receive(:bput).and_return('')
+        expect(DRC).not_to receive(:wait_for_script_to_complete)
+        expect { instance.refine }.to raise_error(SystemExit)
+      end
+    end
+  end
 end
