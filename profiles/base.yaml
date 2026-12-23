@@ -274,7 +274,7 @@ dance_actions:
   - weave
 
 # how many times to retry a failed analyze when using Analyze in training_abilities
-# (no holes found, or no target to face; the first FACE that turns to a creature is free)
+# (no holes found, or the creature's id is gone; the first gone id in a tick moves on to the next creature for free, any later one counts)
 combat_analyze_retry_count: 3
 # Empath setting for using script empathylink script for combat. True means you have Hodierna to use that linking method. False means you use the standard linking method.
 has_hodierna: false
