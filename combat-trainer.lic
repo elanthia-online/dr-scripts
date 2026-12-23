@@ -100,6 +100,14 @@ module CTTargets
   # ENGAGE #<id> at a dead creature; the same answer as {DEAD_REPLY}.
   ENGAGE_DEAD_REPLY = DEAD_REPLY
 
+  # TARGET #<id>, which moves a prepared spell's target pattern
+  # (SpellProcess#retarget_pattern), at a creature that has died: 'There is no
+  # need to target a jeol moradu.  It is already dead.' (seen in game, with two
+  # spaces between the sentences), for example when another character's blow
+  # killed the creature between the pick and the send. {.target_reply} reads it
+  # as :dead for TARGET, so {.at_live} moves on to the next creature.
+  TARGET_DEAD_REPLY = /^[^"]*?There is no need to target .+?\.  It is already dead\./.freeze
+
   # A command aimed at the id of a creature that has gone (melted away, or
   # left behind in another room): 'I could not find what you were referring
   # to.' Seen in game for STOMP, WEAVE and THRUST #<id>. {.target_reply}
@@ -202,7 +210,8 @@ module CTTargets
     # being gone.
     'bob'      => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
     'weave'    => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
-    'circle'   => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze
+    'circle'   => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'target'   => { TARGET_DEAD_REPLY => :dead }.freeze
   }.freeze
 
   # The first words of a dance, Tactics or fatigue action (the dance_actions,
@@ -4030,18 +4039,31 @@ class SpellProcess
   # The DownstreamHook that reads the target pattern's creature.
   PATTERN_TARGET_HOOK = 'combat-trainer-pattern-target'
 
+  # TARGET #<id> sent just as the prepared spell was lost: 'You must be
+  # preparing a spell in order to target it!' (seen in game, right after "Your
+  # pattern dissipates with the loss of your target.", when the pattern's
+  # creature died between the pick and the send). The loss line has set the
+  # ct-spelllost flag, so the next tick abandons the spell (#execute).
+  RETARGET_NO_SPELL_REPLY = /^[^"]*?You must be preparing a spell in order to target it/.freeze
+
   # The replies TARGET #<id> waits for when it moves a prepared target spell's
   # pattern off a dead creature: the lines that start or complete a pattern
   # around a creature (PATTERN_TARGET_LINK reads the new creature's id from
-  # them), and the line the game sends when there is nothing to target.
-  # These are the replies to TARGET at spell preparation; what the game
-  # answers to TARGET #<id> with a spell already prepared has not been seen.
-  # No quote may come before the message, so speech or ESP quoting it does
-  # not end the wait.
+  # them), the line the game sends when there is nothing to target, its
+  # answer at a creature that has died (CTTargets::TARGET_DEAD_REPLY), its
+  # answer with no spell prepared (RETARGET_NO_SPELL_REPLY), and the replies
+  # every command aimed at a creature id waits for (CTTargets::ID_DROP_REPLIES).
+  # With a spell prepared, the game answers a TARGET that moves the pattern
+  # "You stop targeting <the old creature>." and then the line that starts the
+  # pattern around the new one. No quote may come before the message, so
+  # speech or ESP quoting it does not end the wait.
   RETARGET_REPLIES = [
     /^[^"]*?You begin to weave mana lines into a target pattern around/,
     /^[^"]*?Your formation of a targeting pattern around/,
-    /^[^"]*?There is nothing else to face/
+    /^[^"]*?There is nothing else to face/,
+    CTTargets::TARGET_DEAD_REPLY,
+    RETARGET_NO_SPELL_REPLY,
+    *CTTargets::ID_DROP_REPLIES
   ].freeze
 
   # Seconds TARGET #<id> waits for one of RETARGET_REPLIES. The game answers
@@ -4054,8 +4076,12 @@ class SpellProcess
 
   # How many times one prepared spell's target pattern is moved
   # (#retarget_pattern) before the spell is dropped. Each move is one
-  # TARGET #<id>, so a creature roster that lags the game, or a TARGET the
-  # game does not take, cannot hold a prepared spell for long.
+  # #retarget_pattern call, which sends up to CTTargets::RETARGET_LIMIT
+  # TARGET #<id>, another only after an answer that a creature is dead or
+  # gone (the game gives those at once). At most PATTERN_RETARGET_LIMIT times
+  # CTTargets::RETARGET_LIMIT (9) TARGETs go out per prepared spell, so a
+  # creature roster that lags the game, or a TARGET the game does not take,
+  # cannot hold a prepared spell for long.
   PATTERN_RETARGET_LIMIT = 3
 
   # Why a prepared target spell is not cast at the creature its pattern sits
@@ -4807,6 +4833,11 @@ class SpellProcess
   # it is live (never a dead pattern creature), not ignored and not hidden,
   # and for a spell with a target_enemy setting it has that noun, as
   # #prepare_spell requires; with none of that kind left the spell is dropped.
+  # A creature whose TARGET the game answers is already dead
+  # (CTTargets::TARGET_DEAD_REPLY) or gone is passed over for the next one, up
+  # to CTTargets::RETARGET_LIMIT sends in one call; when none is left the
+  # spell is dropped too. An answer that no spell is prepared ends the wait
+  # without trying another creature: the spell was lost with its creature.
   # The pattern creature is read again from the game's own pattern line (see
   # PATTERN_TARGET_LINK); while the line names none, the pattern still reads
   # as before on the next tick, which tries again. At most
@@ -4824,10 +4855,13 @@ class SpellProcess
   # @param game_state [GameState] the shared combat state (is_offense_allowed?)
   # @param reason [Symbol] why the pattern creature is unusable, a key of
   #   PATTERN_TARGET_UNUSABLE
-  # @return [Boolean] true when TARGET #<id> was sent and the spell stays
-  #   prepared; false when no creature can be picked or no move is left
-  # @note Sends a game command (TARGET #<id>) and waits up to
-  #   RETARGET_REPLY_TIMEOUT seconds for its reply.
+  # @return [Boolean] true when TARGET #<id> was sent: the spell stays
+  #   prepared unless the game answered that none is
+  #   (RETARGET_NO_SPELL_REPLY), and then ct-spelllost abandons it on the
+  #   next tick; false when no creature can be picked or no move is left
+  # @note Sends up to CTTargets::RETARGET_LIMIT game commands (TARGET #<id>),
+  #   another only after an answer that the creature is dead or gone; each
+  #   waits up to RETARGET_REPLY_TIMEOUT seconds for its reply.
   def retarget_pattern(game_state, reason)
     return false if @pattern_retargets.to_i >= PATTERN_RETARGET_LIMIT
     return false unless game_state.is_offense_allowed? || @prepared_spell&.[]('harmless')
@@ -4845,7 +4879,8 @@ class SpellProcess
   end
 
   # What #retarget_pattern tells the player: the pattern moved when the
-  # game's reply was a pattern line, else what came back instead.
+  # game's reply was a pattern line; the spell is gone when the game says no
+  # spell is prepared (RETARGET_NO_SPELL_REPLY); else what came back instead.
   #
   # @param target [Lich::DragonRealms::CreatureInstance] the creature TARGET
   #   named
@@ -4856,6 +4891,9 @@ class SpellProcess
     why = PATTERN_TARGET_UNUSABLE.fetch(reason)
     if RETARGET_PATTERN_REPLIES.any? { |pattern| pattern.match?(reply) }
       return "Re-targeting spell #{@abbrev} at #{target.name} (##{target.id}): the creature its target pattern was on #{why}."
+    end
+    if RETARGET_NO_SPELL_REPLY.match?(reply.to_s)
+      return "Spell #{@abbrev}: TARGET ##{target.id} found no spell prepared (got '#{reply}'); the spell is gone, so there is no pattern to move."
     end
 
     answer = reply.to_s.empty? ? "no reply in #{RETARGET_REPLY_TIMEOUT} seconds" : "got '#{reply}'"
