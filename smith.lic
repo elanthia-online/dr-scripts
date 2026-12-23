@@ -501,7 +501,10 @@ class Smith
     DRCC.check_consumables('oil', @discipline['finisher-room'], @discipline['finisher-number'], @bag, @bag_items, @belt)
   end
 
-  # Put the maker's mark on the finished item.
+  # Put the maker's mark on the finished item. The item (forge leaves it
+  # in hand) and the stamp just got are named by the ids the hands show
+  # ({#held_ref}), so a second item of the noun in the pack can't be
+  # marked instead.
   #
   # @param noun [String] the recipe's item noun
   # @return [void]
@@ -511,8 +514,18 @@ class Smith
     # forge.lic already stamps it then (when mark_crafted_goods is set), so the
     # mark may already be present here -- treat "already a maker's mark" as a
     # success instead of retrying the command until it times out.
-    DRC.bput("mark my #{noun} with my stamp", 'carefully hammer the stamp', 'already a maker\'s mark', 'You cannot figure out how to do that', 'too badly damaged')
+    DRC.bput("mark #{held_ref(noun)} with #{held_ref('stamp')}", 'carefully hammer the stamp', 'already a maker\'s mark', 'You cannot figure out how to do that', 'too badly damaged')
     DRCC.stow_crafting_item('stamp', @bag, @belt)
+  end
+
+  # How a command names something in hand: "#<id>" when +name+ names
+  # exactly one held item (DRCI.held_id), else "my <name>" as before.
+  #
+  # @param name [String] e.g. "star", "stamp"
+  # @return [String] e.g. "#38753676", or "my star"
+  def held_ref(name)
+    id = DRCI.held_id(name)
+    id ? "##{id}" : "my #{name}"
   end
 
   # Deal with what is left of a bought ingot. forge.lic puts the unused part
