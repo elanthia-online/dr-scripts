@@ -752,6 +752,9 @@ module CTTargets
   # A line that names another player: a link with a negative exist id.
   PLAYER_LINK = /exist="-\d+"/
 
+  # The name in a player link: <a exist="-10314462" noun="Mahe">Mahe</a>.
+  PLAYER_NAME_LINK = /exist="-\d+"[^>]*?\bnoun="([^"]*)"/
+
   # Creature links in a line: positive exist ids.
   CREATURE_LINK = /exist="(\d+)"/
 
@@ -772,8 +775,17 @@ module CTTargets
   # of that name left by an earlier run). Removed when the script dies
   # (persist: false, and the before_dying block).
   #
+  # Allies don't count as another player: the players named in +allies+ (the
+  # hunting_buddies setting, the friends who may share a room) and those in
+  # this character's group (DRRoom.group_members, read as each line comes).
+  # A creature an ally is fighting stays free to take, as in a group hunt; a
+  # line that also names anyone else still marks it.
+  #
+  # @param allies [Array<String>, String, nil] player names, in any case;
+  #   blank entries are ignored
   # @return [void]
-  def self.watch_other_engagement
+  def self.watch_other_engagement(allies = nil)
+    @allies = Array(allies).compact.map { |name| name.to_s.strip.downcase }.reject(&:empty?).uniq.freeze
     @engaged_with_others = {}
     DownstreamHook.add(OTHER_ENGAGEMENT_HOOK, proc { |server_string|
       note_other_engagement(server_string)
@@ -787,10 +799,11 @@ module CTTargets
   def self.stop_watching_other_engagement
     DownstreamHook.remove(OTHER_ENGAGEMENT_HOOK)
     @engaged_with_others = nil
+    @allies = nil
   end
 
-  # Marks every creature named in a line that also names another player. The
-  # room components are skipped.
+  # Marks every creature named in a line that also names another player who
+  # is not an ally ({.names_another_player?}). The room components are skipped.
   #
   # @param server_string [String] raw XML from the game, as a DownstreamHook
   #   receives it
@@ -802,13 +815,32 @@ module CTTargets
     marks = @engaged_with_others
     return unless marks && server_string.include?('exist="-')
 
+    allies = @allies || []
     now = Time.now
     server_string.each_line do |line|
-      next unless PLAYER_LINK.match?(line) && !ROOM_COMPONENT.match?(line)
+      next if ROOM_COMPONENT.match?(line) || !names_another_player?(line, allies)
 
       line.scan(CREATURE_LINK) { |(id)| marks[id.to_i] = now }
     end
     prune_other_engagement(marks, now) if marks.size > OTHER_ENGAGEMENT_PRUNE_AT
+  end
+
+  # Whether a line names a player who is neither in +allies+ nor in this
+  # character's group (DRRoom.group_members). A player link without a name
+  # counts as another player.
+  #
+  # @param line [String] one line of raw XML
+  # @param allies [Array<String>] ally names, downcased ({.watch_other_engagement})
+  # @return [Boolean] false when the line names no player at all
+  def self.names_another_player?(line, allies)
+    links = line.scan(PLAYER_LINK).size
+    return false if links.zero?
+
+    names = line.scan(PLAYER_NAME_LINK).flatten.map { |name| name.strip.downcase }
+    return true if names.size < links
+
+    group = Array(DRRoom.group_members).map { |name| name.to_s.strip.downcase }
+    names.any? { |name| name.empty? || !(allies.include?(name) || group.include?(name)) }
   end
 
   # Drops marks older than {OTHER_ENGAGEMENT_WINDOW}.
@@ -9207,7 +9239,7 @@ class CombatTrainer
 
   # Builds the rest of the run from the settings: starts the room watch creature picks wait
   # on (CTTargets.watch_room_refresh), the watch for creatures fighting another player
-  # (CTTargets.watch_other_engagement) and the range watch (CTTargets.watch_ranges), adds the ct-spellcast and last-stance
+  # (CTTargets.watch_other_engagement, with the hunting_buddies setting as allies) and the range watch (CTTargets.watch_ranges), adds the ct-spellcast and last-stance
   # flags, sets the default stance, reads the loop tick and debug mode, and builds the
   # GameState, the SafetyProcess and the combat processes (#make_processes). It leaves
   # #running and the stop flags alone: #initialize owns them, so a stop sent while this
@@ -9218,7 +9250,7 @@ class CombatTrainer
   # @note Sends a game command (stance set) and adds two Flags.
   def setup(settings)
     CTTargets.watch_room_refresh
-    CTTargets.watch_other_engagement
+    CTTargets.watch_other_engagement(settings.hunting_buddies)
     CTTargets.watch_ranges
     Flags.add('ct-spellcast', '^Your formation of a targeting pattern around .+ has completed\.', CTGameLine.matcher('^Your target pattern has finished forming around the area'), '^You feel fully prepared to cast your spell\.', '^Your spell pattern snaps into shape with little preparation!')
 
