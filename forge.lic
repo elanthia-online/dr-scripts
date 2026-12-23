@@ -342,6 +342,24 @@ class Forge
 
   # @!endgroup
 
+  # @!group Recipe Book Constants
+
+  # The book and chapter each enhancement is studied from.
+  # @return [Hash{String => Array(String, Integer)}]
+  ENHANCEMENT_BOOKS = {
+    'metal weapon honing'     => ['weaponsmithing', 10],
+    'metal weapon balancing'  => ['weaponsmithing', 10],
+    'metal armor lightening'  => ['armorsmithing', 5],
+    'metal armor reinforcing' => ['armorsmithing', 5]
+  }.freeze
+
+  # The start of a TAP reply that means nothing by that name is carried
+  # (lich-5 DRCI::TAP_FAILURE_PATTERNS, less the "can't move" one).
+  # @return [Regexp]
+  BOOK_MISSING_PATTERN = /\A(?:I could not find|What were you referring to|I don't know what you are referring to)/
+
+  # @!endgroup
+
   # Initialize and run the forge script.
   #
   # Parses command-line arguments, validates settings, and orchestrates
@@ -450,8 +468,44 @@ class Forge
     validate_hammer
     DRC.wait_for_script_to_complete('buff', ['forge'])
     validate_free_hand
+    validate_recipe_book(args)
     setup_adjustable_tongs if @settings.adjustable_tongs && @item != 'tongs'
     find_item if args.resume
+  end
+
+  # Stop before anything else happens (the walk to a private forge, the
+  # rental, the grindstone, the recipe) when the book the recipe is studied
+  # from isn't carried. Only a reply that says nothing by that name is
+  # carried counts: any other reply, or none, lets the run go on, and
+  # prep_with_individual_book still stops it cleanly if the get fails.
+  # 2026-12-22 player log: `get my weaponsmithing book` got "What were you
+  # referring to?" and DRCC stopped forge from inside get_crafting_item,
+  # after smith had walked to the shops and back.
+  #
+  # @param args [OpenStruct] parsed command-line arguments
+  # @return [void]
+  # @raise [SystemExit] when the book is not carried
+  def validate_recipe_book(args)
+    book = recipe_book(args)
+    return unless book
+    return unless DRCI.tap(book).to_s.match?(BOOK_MISSING_PATTERN)
+
+    cleanup_and_exit("You don't carry a #{book}, which forge needs for #{@recipe_name}. Get one, then run forge again.")
+  end
+
+  # The book this run studies its recipe from: the master_crafting_book
+  # setting when set, else "<book type> book" for the item's or the
+  # enhancement's book type. Nil when nothing is studied from a book:
+  # tempering, instructions, or a resume (which goes straight to work).
+  #
+  # @param args [OpenStruct] parsed command-line arguments
+  # @return [String, nil] e.g. "weaponsmithing book"
+  def recipe_book(args)
+    return nil if args.resume || @instruction || @recipe_name == 'temper'
+    return @settings.master_crafting_book if @settings.master_crafting_book
+
+    type = ENHANCEMENT_BOOKS.dig(@recipe_name, 0) || @book_type
+    type && "#{type} book"
   end
 
   # Validate that a crafting container is configured.
@@ -1120,8 +1174,7 @@ class Forge
     @home_action = :grind
     ensure_item_in_left_hand unless DRCI.in_left_hand?(@item)
     spin_grindstone unless @resume
-    @chapter = 10
-    @book_type = 'weaponsmithing'
+    @book_type, @chapter = ENHANCEMENT_BOOKS.fetch(@recipe_name)
     @stamp = false
   end
 
@@ -1135,8 +1188,7 @@ class Forge
     # fetches the pliers only after the recipe book is put away.
     @opening_action = :pull unless @command
     ensure_item_in_left_hand unless DRCI.in_left_hand?(@item)
-    @chapter = 5
-    @book_type = 'armorsmithing'
+    @book_type, @chapter = ENHANCEMENT_BOOKS.fetch(@recipe_name)
     @stamp = false
   end
 
@@ -1330,12 +1382,14 @@ class Forge
     end
   end
 
-  # Prepare using an individual (non-master) recipe book.
+  # Prepare using an individual (non-master) recipe book. A book that
+  # can't be got stops forge through its own cleanup (stowing both hands,
+  # releasing magic), not from inside DRCC.
   #
   # @return [void]
   # @raise [SystemExit] if book cannot be found
   def prep_with_individual_book
-    DRCC.get_crafting_item("#{@book_type} book", @bag, @bag_items, @forging_belt)
+    DRCC.get_crafting_item("#{@book_type} book", @bag, @bag_items, @forging_belt, true)
     unless DRCI.in_hands?('book')
       cleanup_and_exit("Failed to get #{@book_type} book.")
     end

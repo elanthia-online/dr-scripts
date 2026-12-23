@@ -1228,6 +1228,109 @@ RSpec.describe Forge do
       end
     end
 
+    # 2026-12-22 player log: `get my weaponsmithing book` got "What were you
+    # referring to?", and DRCC stopped forge from inside get_crafting_item,
+    # after smith had already walked to the shops and back.
+    describe 'the recipe book check' do
+      let(:args) { OpenStruct.new }
+
+      before do
+        forge_instance.instance_variable_set(:@settings, OpenStruct.new(master_crafting_book: nil))
+        forge_instance.instance_variable_set(:@recipe_name, 'a metal mallet')
+        forge_instance.instance_variable_set(:@book_type, 'weaponsmithing')
+        forge_instance.instance_variable_set(:@instruction, nil)
+        allow(DRC).to receive(:bput)
+        allow(DRCC).to receive(:stow_crafting_item)
+      end
+
+      describe '#recipe_book' do
+        it "is the item's book type for a recipe" do
+          expect(forge_instance.send(:recipe_book, args)).to eq('weaponsmithing book')
+        end
+
+        it "is the enhancement's book, which set_defaults has not set yet" do
+          forge_instance.instance_variable_set(:@book_type, nil)
+          { 'metal weapon balancing' => 'weaponsmithing book', 'metal weapon honing' => 'weaponsmithing book',
+            'metal armor lightening' => 'armorsmithing book', 'metal armor reinforcing' => 'armorsmithing book' }.each do |recipe, book|
+            forge_instance.instance_variable_set(:@recipe_name, recipe)
+            expect(forge_instance.send(:recipe_book, args)).to eq(book)
+          end
+        end
+
+        it 'is the master crafting book when one is set' do
+          forge_instance.instance_variable_set(:@settings, OpenStruct.new(master_crafting_book: 'master forging book'))
+          expect(forge_instance.send(:recipe_book, args)).to eq('master forging book')
+        end
+
+        it 'is nil for tempering, instructions and a resume' do
+          forge_instance.instance_variable_set(:@recipe_name, 'temper')
+          expect(forge_instance.send(:recipe_book, args)).to be_nil
+          forge_instance.instance_variable_set(:@recipe_name, 'a metal mallet')
+          forge_instance.instance_variable_set(:@instruction, 'instructions')
+          expect(forge_instance.send(:recipe_book, args)).to be_nil
+          forge_instance.instance_variable_set(:@instruction, nil)
+          expect(forge_instance.send(:recipe_book, OpenStruct.new(resume: 'resume'))).to be_nil
+        end
+      end
+
+      describe '#validate_recipe_book' do
+        %w[What\ were\ you\ referring\ to I\ could\ not\ find I\ don't\ know\ what\ you\ are\ referring\ to].each do |miss|
+          it "stops through forge's own cleanup when TAP answers #{miss.inspect}" do
+            expect(DRCI).to receive(:tap).with('weaponsmithing book').and_return(miss)
+            expect(forge_instance).to receive(:stow_both_hands)
+            expect(forge_instance).to receive(:magic_cleanup)
+            expect(Lich::Messaging).to receive(:msg).with('bold', "Forge: You don't carry a weaponsmithing book, which forge needs for a metal mallet. Get one, then run forge again.")
+            expect { forge_instance.send(:validate_recipe_book, args) }.to raise_error(SystemExit)
+          end
+        end
+
+        it 'goes on when the book is carried' do
+          allow(DRCI).to receive(:tap).and_return('You tap a book of master weaponsmithing instructions inside your duffel bag.')
+          expect { forge_instance.send(:validate_recipe_book, args) }.not_to raise_error
+        end
+
+        it 'goes on when TAP gets no reply, so a lagging game never stops a run that can work' do
+          allow(DRCI).to receive(:tap).and_return('')
+          expect { forge_instance.send(:validate_recipe_book, args) }.not_to raise_error
+        end
+
+        it 'taps nothing for a temper' do
+          forge_instance.instance_variable_set(:@recipe_name, 'temper')
+          expect(DRCI).not_to receive(:tap)
+          forge_instance.send(:validate_recipe_book, args)
+        end
+
+        it 'runs in validate_setup, before the walk to the private forge or anything else' do
+          forge_instance.instance_variable_set(:@settings, OpenStruct.new(master_crafting_book: nil, adjustable_tongs: false))
+          allow(forge_instance).to receive(:validate_crafting_container)
+          allow(forge_instance).to receive(:validate_hammer)
+          allow(forge_instance).to receive(:validate_free_hand)
+          allow(DRC).to receive(:wait_for_script_to_complete)
+          allow(DRCI).to receive(:tap).and_return('What were you referring to')
+          allow(forge_instance).to receive(:magic_cleanup)
+          expect(forge_instance).not_to receive(:go_to_private_forge)
+          expect { forge_instance.send(:validate_setup, args) }.to raise_error(SystemExit)
+        end
+      end
+
+      it "stops through forge's own cleanup, not DRCC's exit, when the book get fails" do
+        expect(DRCC).to receive(:get_crafting_item).with('weaponsmithing book', 'backpack', [], nil, true).and_return(false)
+        allow(DRCI).to receive(:in_hands?).with('book').and_return(false)
+        expect(forge_instance).to receive(:stow_both_hands)
+        expect(forge_instance).to receive(:magic_cleanup)
+        expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: Failed to get weaponsmithing book.')
+        expect { forge_instance.send(:prep_with_individual_book) }.to raise_error(SystemExit)
+      end
+
+      it 'sets the enhancement book and chapter from the same table the check reads' do
+        forge_instance.instance_variable_set(:@recipe_name, 'metal weapon balancing')
+        forge_instance.instance_variable_set(:@resume, true)
+        allow(DRCI).to receive(:in_left_hand?).and_return(true)
+        forge_instance.send(:set_defaults)
+        expect([forge_instance.instance_variable_get(:@book_type), forge_instance.instance_variable_get(:@chapter)]).to eq(['weaponsmithing', 10])
+      end
+    end
+
     describe '#prep' do
       before do
         forge_instance.instance_variable_set(:@bag, 'backpack')
