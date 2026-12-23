@@ -576,41 +576,32 @@ class Burgle
   end
 
   def store_loot
-    # if you've seen footsteps, don't bother storing items, and just get out if in safe mode
-    return if Flags['burgle-footsteps']
+    %w[right left].each do |side|
+      # if you've seen footsteps, don't bother storing items, and just get out if in safe mode
+      break if Flags['burgle-footsteps']
 
-    # store loot in your loot container, unless the item in your hands is a rope or lockpick
-    case DRC.right_hand
-    when /(?:lockpick|rope)$/
-      DRCI.stow_hand("right")
-    when *@burgle_settings['item_whitelist']
-      put_item?(DRC.right_hand)
-    else
-      case @loot_type
-      when 'drop', 'bin', 'pawn', 'keep'
-        temp_loot = DRC.right_hand
-        @loot_list.push(temp_loot) if put_item?(DRC.right_hand)
-      when 'trashcan'
-        DRCI.dispose_trash(DRC.right_hand, @worn_trashcan, @worn_trashcan_verb)
-      end
+      store_hand(side)
     end
+  end
 
-    # if you've seen footsteps, don't bother still storing items, and just get out if in safe mode
-    return if Flags['burgle-footsteps']
+  # Store what one hand holds: a rope or lockpick is stowed, anything else goes in the loot container
+  # (or the worn trashcan). An empty hand is skipped -- DRC.right_hand/left_hand are nil then, and
+  # "put my  in my <container>" only gets "What were you referring to?".
+  def store_hand(side)
+    item = side == 'right' ? DRC.right_hand : DRC.left_hand
+    return if item.nil? || item.empty?
 
-    # store loot in your loot container, unless the item in your hands is a rope or lockpick
-    case DRC.left_hand
+    case item
     when /(?:lockpick|rope)$/
-      DRCI.stow_hand("left")
+      DRCI.stow_hand(side)
     when *@burgle_settings['item_whitelist']
-      put_item?(DRC.left_hand)
+      put_item?(item)
     else
       case @loot_type
       when 'drop', 'bin', 'pawn', 'keep'
-        temp_loot = DRC.left_hand
-        @loot_list.push(temp_loot) if put_item?(DRC.left_hand)
+        @loot_list.push(item) if put_item?(item)
       when 'trashcan'
-        DRCI.dispose_trash(DRC.left_hand, @worn_trashcan, @worn_trashcan_verb)
+        DRCI.dispose_trash(item, @worn_trashcan, @worn_trashcan_verb)
       end
     end
   end
@@ -656,7 +647,7 @@ class Burgle
 
   # ripped out of steal.lic
   def held_item(item)
-    [DRC.right_hand, DRC.left_hand].each do |hand_item|
+    [DRC.right_hand, DRC.left_hand].compact.each do |hand_item|
       hand_item.split.each do |item_word|
         return hand_item if item.include?(item_word)
       end

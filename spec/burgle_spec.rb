@@ -3,6 +3,7 @@
 require 'ostruct'
 
 require_relative 'spec_helper'
+require_relative 'support/hunt_loop_harness'
 
 load_lic_class('burgle.lic', 'Burgle')
 
@@ -959,6 +960,140 @@ RSpec.describe Burgle do
 
         expect(commands).to all(eq('put my ring in my backpack'))
         expect(commands.size).to eq(15)
+      end
+    end
+
+    # After `go window` the run calls store_loot to empty the hands, whatever they hold. Lich's
+    # DRC.right_hand/left_hand are nil for an empty hand, and Lich's nil answers any message it
+    # lacks with nil (lib/common/class_exts/nilclass.rb), so a nil item went on to
+    # "put my  in my backpack" and "What were you referring to?" with nothing raised.
+    describe '#store_loot' do
+      include HuntLoopHarness # stub_lich_nil: nil as Lich has it
+
+      let(:loot_list) { [] }
+      let(:put_ring) { 'You put your ring in your backpack.' }
+
+      def burglar(loot_type: 'keep', whitelist: nil)
+        build_instance(loot_container: 'backpack', loot_type: loot_type, loot_list: loot_list,
+                       burgle_settings: { 'max_search_count' => 2, 'room_blacklist' => [], 'item_whitelist' => whitelist })
+      end
+
+      before(:each) do
+        stub_lich_nil(:split)
+        Flags.reset('burgle-footsteps')
+        allow(DRCI).to receive(:dispose_trash)
+        allow(DRCI).to receive(:stow_hand)
+      end
+
+      after(:each) do
+        $right_hand = nil
+        $left_hand = nil
+      end
+
+      %w[keep drop pawn bin trashcan].each do |loot_type|
+        it "sends nothing for two empty hands (loot_type #{loot_type})" do
+          $right_hand = nil
+          $left_hand = nil
+
+          burglar(loot_type: loot_type).send(:store_loot)
+
+          expect(commands).to be_empty
+          expect(loot_list).to be_empty
+          expect(DRCI).not_to have_received(:dispose_trash)
+          expect(DRCI).not_to have_received(:stow_hand)
+        end
+      end
+
+      it 'sends nothing for an empty hand even with an item_whitelist' do
+        $right_hand = nil
+        $left_hand = nil
+
+        burglar(whitelist: [/ring/, 'necklace']).send(:store_loot)
+
+        expect(commands).to be_empty
+      end
+
+      it 'puts away the left hand alone when only the right is empty' do
+        $right_hand = nil
+        $left_hand = 'ring'
+        incoming['put'] << put_ring
+
+        burglar.send(:store_loot)
+
+        expect(commands).to eq(['put my ring in my backpack'])
+        expect(loot_list).to eq(['ring'])
+      end
+
+      it 'puts away the right hand alone when only the left is empty' do
+        $right_hand = 'ring'
+        $left_hand = nil
+        incoming['put'] << put_ring
+
+        burglar.send(:store_loot)
+
+        expect(commands).to eq(['put my ring in my backpack'])
+        expect(loot_list).to eq(['ring'])
+      end
+
+      it 'drops a right-hand item that will not fit and sends nothing for the empty left' do
+        $right_hand = 'anli quarterstaff'
+        $left_hand = nil
+        incoming['put'] << "You just can't get the anli quarterstaff to fit in the backpack, no matter how you arrange it."
+        incoming['drop'] << 'You drop a sturdy anli quarterstaff displaying the crest of House Turmar.'
+
+        burglar.send(:store_loot)
+
+        expect(commands).to eq(['put my anli quarterstaff in my backpack', 'drop my anli quarterstaff'])
+        expect(loot_list).to be_empty
+      end
+
+      it 'trashes the held hand only, never an empty one' do
+        $right_hand = nil
+        $left_hand = 'ring'
+
+        burglar(loot_type: 'trashcan').send(:store_loot)
+
+        expect(DRCI).to have_received(:dispose_trash).once
+        expect(DRCI).to have_received(:dispose_trash).with('ring', anything, anything)
+      end
+
+      it 'stows a rope or lockpick by the hand that holds it' do
+        $right_hand = nil
+        $left_hand = 'heavy rope'
+
+        burglar.send(:store_loot)
+
+        expect(DRCI).to have_received(:stow_hand).once
+        expect(DRCI).to have_received(:stow_hand).with('left')
+        expect(commands).to be_empty
+      end
+
+      it 'stores nothing once footsteps were heard' do
+        $right_hand = 'ring'
+        $left_hand = 'necklace'
+        Flags['burgle-footsteps'] = true
+
+        burglar.send(:store_loot)
+
+        expect(commands).to be_empty
+      end
+    end
+
+    describe '#held_item' do
+      it 'finds the item in the left hand when the right hand is empty' do
+        $right_hand = nil
+        $left_hand = 'anli quarterstaff'
+
+        expect(build_instance.send(:held_item, 'quarterstaff')).to eq('anli quarterstaff')
+      ensure
+        $left_hand = nil
+      end
+
+      it 'is nil for two empty hands' do
+        $right_hand = nil
+        $left_hand = nil
+
+        expect(build_instance.send(:held_item, 'quarterstaff')).to be_nil
       end
     end
 
