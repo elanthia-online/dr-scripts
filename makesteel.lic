@@ -6,6 +6,17 @@ class MakeSteel
   # The game's reply when a nugget or ingot goes into the crucible.
   PUT_IN_CRUCIBLE = /You put your.*in the.*crucible\./
 
+  # The nugget each stock number buys.
+  NUGGETS = { 7 => 'iron nugget', 2 => 'coal nugget' }.freeze
+
+  # Why a purchase failed, by DRCT.order_item_result's answer.
+  ORDER_FAILURES = {
+    no_coins: 'not enough coin on hand',
+    hands_full: 'both hands are full',
+    unreachable: "couldn't reach the shop",
+    timeout: 'no reply'
+  }.freeze
+
   # The game's refusal when the crucible already holds too much metal.
   TOO_MUCH_METAL = /You decide that smelting such a volume of metal at once would be dangerous/
 
@@ -107,14 +118,74 @@ class MakeSteel
     Lich::Messaging.msg('bold', 'makesteel: Could not put away the steel ingot; it is still in your hands.')
   end
 
-  # Buy stock item +num+ and stow it. Stops when the purchase or the stow
-  # fails, rather than go on short of nuggets.
+  # Buy stock item +num+ and put it in the crafting container by the id
+  # the hand shows (DRCI.id_into_hand), keeping that id for the crucible.
+  # 2026-12-22 player log: each nugget went `stow my nugget`, into the
+  # traveler's pack (the stow container), not the crafting container.
+  # With no id in the hand it is stowed by name, as before. Stops when the
+  # purchase or the put-away fails, rather than go on short of nuggets.
   #
   # @param num [Integer] the stock number (7 iron, 2 coal)
   # @return [void]
   def order_stow(num)
-    stop("Could not buy stock item #{num} (not enough coin, or no reply).") if DRCT.order_item(@stock_room, num).to_s.empty?
-    stop('Could not put away the nugget just bought.') unless DRCI.stow_item?('nugget')
+    name = NUGGETS.fetch(num)
+    result = nil
+    id = DRCI.id_into_hand(name: name) { (result = DRCT.order_item_result(@stock_room, num)) == :bought }
+    stop("Could not buy a #{name} (#{ORDER_FAILURES.fetch(result, 'no reply')}).") unless result == :bought
+
+    if id
+      stop("Could not put the #{name} (##{id}) in your #{crafting_bag} or stow it.") unless put_nugget_away?(name, id)
+      nugget_ids(name) << id
+    else
+      stop('Could not put away the nugget just bought.') unless DRCI.stow_item?('nugget')
+    end
+  end
+
+  # Put the nugget with +id+ in the crafting container, or stow it by id,
+  # as makesteel did before, once the container refuses one. A 21-ingot
+  # run holds 84 nuggets before the first goes in the crucible, so the
+  # container can fill partway; every later nugget then goes straight to
+  # the stow container rather than being refused first.
+  #
+  # @param name [String] "iron nugget" or "coal nugget"
+  # @param id [String] the nugget's id, without "#"
+  # @return [Boolean] whether it was put away
+  def put_nugget_away?(name, id)
+    unless @crafting_bag_refused
+      return true if DRCI.put_away_item?("##{id}", crafting_bag_ref)
+
+      @crafting_bag_refused = true
+      Lich::Messaging.msg('plain', "makesteel: Your #{crafting_bag} didn't take the #{name}; stowing it and the rest instead.")
+    end
+    DRCI.stow_item?("##{id}")
+  end
+
+  # The ids of the nuggets of +name+ bought this run and put in the
+  # crafting container, oldest first.
+  #
+  # @param name [String] "coal nugget" or "iron nugget"
+  # @return [Array<String>]
+  def nugget_ids(name)
+    @nugget_ids ||= Hash.new { |ids, kind| ids[kind] = [] }
+    @nugget_ids[name]
+  end
+
+  # The crafting container's name (crafting_container setting), or the
+  # stow container's word when none is set.
+  #
+  # @return [String]
+  def crafting_bag
+    @settings.crafting_container || 'stow container'
+  end
+
+  # How a put-away names the crafting container: its worn id
+  # (DRCI.worn_ref) when one worn item is it, else "my <container>"; with
+  # no crafting_container set, nil, so DRCI stows.
+  #
+  # @return [String, nil]
+  def crafting_bag_ref
+    container = @settings.crafting_container
+    container && DRCI.worn_ref(container)
   end
 
   # Put one nugget of +name+ in the crucible. The get is checked: once the

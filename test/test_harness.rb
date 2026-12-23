@@ -2042,6 +2042,9 @@ module Harness
       def sort_destinations(ids); ids; end
       def buy_item(*_args); end
       def order_item(*_args); end
+      # lich-5's DRCT.order_item_result: :bought, :no_coins, :hands_full,
+      # :unreachable or :timeout. Specs stub the outcome they need.
+      def order_item_result(*_args); end
       def order_from_npc_result(*_args); end
       def find_empty_room(*_args); true; end
       def dispose(*_args); end
