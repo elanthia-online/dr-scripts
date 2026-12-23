@@ -1162,7 +1162,13 @@ class Forge
     error_log('You will need to upgrade to a journeyman or master book before 176 ranks!')
   end
 
-  # Prepare ingot by placing on anvil.
+  # Prepare ingot by placing on anvil, by the id the hand shows for it.
+  # The item forged from it keeps that id (2026-12-10 player log: steel
+  # ingot #38713971 went on the anvil and was the "unfinished steel
+  # morning star" #38713971 after the first pound, while the leftover the
+  # game split off went to the pack as a new ingot, #38751059), so it is
+  # kept as @item_id and the first pound names the item by it. Without an
+  # id the ingot is put and pounded by name, as before.
   #
   # @return [void]
   # @raise [SystemExit] if ingot cannot be found
@@ -1172,9 +1178,13 @@ class Forge
     unless DRCI.in_hands?('ingot')
       cleanup_and_exit("Failed to get #{@metal} ingot.")
     end
-    DRC.bput('put my ingot on anvil', PUT_SUCCESS_PATTERN)
+    ingot_id = DRCI.held_id("#{@metal} ingot")
+    DRC.bput("put #{ingot_id ? "##{ingot_id}" : 'my ingot'} on anvil", PUT_SUCCESS_PATTERN)
+    # Unconditionally: an id seen before (a finished item of the same noun
+    # that free_hand_for_ingot stowed) must never name this one.
+    @item_id = ingot_id
     ready_hammer_with_tongs
-    @command = "pound ingot on anvil with my #{@hammer}"
+    @command = ingot_id ? pound_command : "pound ingot on anvil with my #{@hammer}"
   end
 
   # Make sure a hand is free to pick up the ingot.
@@ -1438,10 +1448,24 @@ class Forge
     DRCC.stow_crafting_item(tool, @bag, @forging_belt) if tool
     if !DRCI.get_item?(ingot, container)
       error_log("Could not get the leftover #{ingot} from your #{container}, so it stays there.")
-    elsif !DRCI.put_away_item?(ingot, @bag)
+    elsif !DRCI.put_away_item?(held_ingot_name(ingot), @bag)
       error_log("Failed to stow #{ingot} in #{@bag}.")
     end
     swap_tool(tool) if tool
+  end
+
+  # How the put-away names the leftover ingot just got into a hand: "#<id>"
+  # when the hand shows one, else +ingot+. The get itself goes by name: the
+  # leftover gets a new id when the game splits it off (2026-12-10 player
+  # log: #38751059 from ingot #38713971), seen only in the stow
+  # container's listing, where it can't be told from other ingots of the
+  # metal.
+  #
+  # @param ingot [String] e.g. "steel ingot"
+  # @return [String] e.g. "#38751059", or "steel ingot"
+  def held_ingot_name(ingot)
+    id = DRCI.held_id(ingot)
+    id ? "##{id}" : ingot
   end
 
   # Whether the container the split line names is the crafting container.
