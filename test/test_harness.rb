@@ -1915,6 +1915,15 @@ module Harness
     BOOK_STUDY_SUCCESS = /^Roundtime/
     PRIVATE_FORGE_ENTRY_BLOCKED = ["You don't have enough", 'The sentry blocks', 'cannot enter', 'You need to pay'].freeze
 
+    # lich-5's crucible replies (common-crafting.rb, DRCC::TAP_CRUCIBLE_* and
+    # DRCC::LOOK_CRUCIBLE_*), for scripts that check a crucible themselves
+    # (makesteel). Keep in sync with lich-5.
+    TAP_CRUCIBLE_NOT_FOUND = 'I could not'
+    TAP_CRUCIBLE_SUCCESS = /You tap.*crucible/
+    LOOK_CRUCIBLE_NOT_FOUND = '^I could not find'
+    LOOK_CRUCIBLE_EMPTY = '^There is nothing in there'
+    LOOK_CRUCIBLE_SEE_PATTERN = /^In the .* crucible you see (?<items>.*)\./
+
     # The game's bracketed private forge rental warning, mirroring lich-5's
     # DRCC::PRIVATE_FORGE_RENTAL_WARNING (v5.26.0). Scripts (forge, sew,
     # smelt) register their rental flag with it. Keep in sync with lich-5.

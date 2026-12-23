@@ -20,6 +20,10 @@ class MakeSteel
   # The game's refusal when the crucible already holds too much metal.
   TOO_MUCH_METAL = /You decide that smelting such a volume of metal at once would be dangerous/
 
+  # Where base-crafting lists a town's forging rooms, for the titles that
+  # name no town ({#crafting_town_by_room}). smith.lic has the same list.
+  CRAFTING_ROOM_KEYS = %w[private_forge anvils grindstones crucibles].freeze
+
   # parse_args definitions. 'here' comes before 'type': lich-5's ArgParser
   # matches optional arguments in this order, and an option by prefix, so
   # with 'type' first its option "h" took "here" as high carbon and 'here'
@@ -40,12 +44,13 @@ class MakeSteel
     type = args.type || 'h'
     @settings = get_settings
     @here = args.here
-    @start_room = Room.current.id if @here
+    @start_room = Room.current&.id if @here
     @hometown = @here ? town_here : DRCC.crafting_hometown(@settings)
     @stock_room = get_data('crafting')['blacksmithing'][@hometown]['stock-room']
     @private_forge = DRCC.private_forge_room(@hometown)
     @use_private_forge = DRCC.use_private_forge?(@settings)
     validate_private_forge unless @here
+    check_room_here if @here
 
     DRCM.ensure_copper_on_hand(2000 * total_count, @settings, @hometown)
 
@@ -301,32 +306,94 @@ class MakeSteel
     home
   end
 
-  # The blacksmithing town the room's title names before its first comma
-  # ("[Crossing Forging Society, A Private Forge]" is Crossing, "[The
-  # Crossing, Trothfang Street]" too, "[Shard Forging Society, Supply
-  # Stand]" Shard). Nil when the title names none. Per-script for now; the
-  # shared rule is to come from lich-5.
+  # The blacksmithing town the character is in: the one the room's title
+  # names before its first comma ("[Crossing Forging Society, A Private
+  # Forge]" is Crossing, "[The Crossing, Trothfang Street]" too, "[Shard
+  # Forging Society, Supply Stand]" Shard), else the one whose crafting
+  # rooms list this room ({#crafting_town_by_room}). Nil when neither
+  # says. Per-script for now (forge.lic and smith.lic have the same rule);
+  # a shared lich-5 rule is to replace it.
   #
   # @return [String, nil]
   def current_crafting_town
     place = XMLData.room_title.to_s.delete('[]').split(',').first.to_s
-    get_data('crafting')['blacksmithing'].keys.find { |town| place.match?(/\b#{Regexp.escape(town)}\b/i) }
+    get_data('crafting')['blacksmithing'].keys.find { |town| place.match?(/\b#{Regexp.escape(town)}\b/i) } ||
+      crafting_town_by_room
+  end
+
+  # The blacksmithing town whose crafting rooms (CRAFTING_ROOM_KEYS) list
+  # the room the character is in, for the titles that name no town:
+  # Ratha's "[Forging Society, Forge]", the Volcano's "[Lava Forge,
+  # Forge]", Shadow's Reach's "[Reach Forge, Eastern Smithy]", and the
+  # Volcano and Shadow's Reach private forges. Some rooms are listed by
+  # more than one town (the Lava Forge by Crossing and Leth Deriel too,
+  # the Reach Forge by Shard too), so the town that lists the fewest rooms
+  # wins, the one the room is in; a tie (Leth Deriel lists Crossing's
+  # rooms) goes to the first town in the data. Nil when the room isn't
+  # known or no town lists it. smith.lic and forge.lic have the same rule.
+  #
+  # @return [String, nil]
+  def crafting_town_by_room
+    room = Room.current&.id
+    return nil unless room
+
+    rooms = get_data('crafting')['blacksmithing'].transform_values do |info|
+      CRAFTING_ROOM_KEYS.flat_map { |key| Array(info[key]) }.uniq
+    end
+    rooms.select { |_town, ids| ids.include?(room) }.min_by.with_index { |(_town, ids), index| [ids.size, index] }&.first
+  end
+
+  # With 'here', makesteel walks off to bank and shop and comes back to
+  # smelt, so before anything is bought it checks it can: the room is on
+  # the map (an unmapped room has no id to walk back to) and has a
+  # crucible. smith.lic refuses early the same way (return_room_known?).
+  #
+  # @return [void]
+  def check_room_here
+    stop("Can't tell which room this is, so makesteel couldn't walk back to it after shopping. Run it with 'here' in a mapped room.") unless @start_room
+    return if DRC.bput('tap crucible', DRCC::TAP_CRUCIBLE_NOT_FOUND, DRCC::TAP_CRUCIBLE_SUCCESS).to_s.match?(DRCC::TAP_CRUCIBLE_SUCCESS)
+
+    stop('There is no crucible here to smelt in.')
   end
 
   # With 'here', walk back to the room makesteel started in (into the
   # town's private forge through DRCC when that is where it started) and
-  # check it has an empty crucible. Stops when it can't get back or there
-  # is none.
+  # check its crucible ({#check_crucible_here}). No walk when already
+  # there: DRCC.go_to_private_forge makes sure of the rental cost (50,000
+  # by default) before it looks at the room, so from inside the forge it
+  # would leave for the bank. Stops when it can't get back.
   #
   # @return [void]
   def return_to_crucible_here
-    back = if @start_room == DRCC.private_forge_room(@hometown)
+    back = if Room.current&.id == @start_room
+             true
+           elsif @start_room == DRCC.private_forge_room(@hometown)
              DRCC.go_to_private_forge(@hometown, @settings)
            else
              DRCT.walk_to(@start_room)
            end
     stop("Could not get back to room #{@start_room} to smelt there.") unless back
-    stop('There is no empty crucible here to smelt in.') unless DRCC.empty_crucible?
+    check_crucible_here
+  end
+
+  # Stop unless the crucible here is empty, ready to smelt in.
+  # DRCC.empty_crucible? empties what it finds (it tilts out molten metal
+  # and trashes the rest), so, as in DRCC.find_empty_crucible, it runs
+  # only with no one outside the group in the room. With someone else
+  # there, who may have started smelting while makesteel was shopping,
+  # makesteel only looks, and leaves a crucible holding anything alone.
+  #
+  # @return [void]
+  def check_crucible_here
+    if (DRRoom.pcs - DRRoom.group_members).empty?
+      return if DRCC.empty_crucible?
+
+      stop('There is no empty crucible here to smelt in.')
+    end
+    look = DRC.bput('look in cruc', DRCC::LOOK_CRUCIBLE_NOT_FOUND, DRCC::LOOK_CRUCIBLE_EMPTY, DRCC::LOOK_CRUCIBLE_SEE_PATTERN)
+    return if look.to_s.match?(/#{DRCC::LOOK_CRUCIBLE_EMPTY}/)
+
+    stop("Someone else is here and the crucible isn't empty, so makesteel leaves it alone.")
   end
 
   # Locate a crucible to work in. When use_private_forge is set we first travel to
