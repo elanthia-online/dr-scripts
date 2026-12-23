@@ -10634,19 +10634,21 @@ class GameState
   # having died (CTTargets.drop_replies('stomp')): either way it is dropped and the stomp
   # goes to the next creature, CTTargets::RETARGET_LIMIT creatures at most.
   #
-  # Only a reply in STOMP_SUCCESS_REPLIES counts as a stomp. Then the war-stomp-ready
-  # flag is reset until the game's ready line sets it again, and with Heitak active a
-  # second stomp follows (see #stomp_again_with_heitak).
+  # Only a reply in STOMP_SUCCESS_REPLIES counts as a stomp, and with Heitak active a
+  # second stomp follows (see #stomp_again_with_heitak), so a Heitak cycle sends two
+  # stomps, never three.
   #
-  # When no stomp went off the flag stays set, so the next pass stomps again: no reply in
-  # time (DRC.bput timed out, ''), "What are you trying to attack?", or every creature
-  # named had died or gone ("The jeol moradu is already dead!" is the answer to STOMP #<id>
-  # at a creature another character killed between the pick and the send,
-  # CTTargets::STOMP_DEAD_REPLY). The game sends its ready line only after a stomp, so
-  # resetting the flag there kept War Stomp off for the rest of the run. "You are not ready
-  # to perform another War Stomp" resets the flag, as the ready line will set it again:
-  # a stomp that went off with a reply missed costs one more STOMP, not one every pass.
-  # "You are too fatigued to perform a War Stomp" leaves it set, as no ready line follows.
+  # The war-stomp-ready flag is used when STOMP goes out and set back when no stomp went
+  # off (see #stomp_live). So the game's ready line arms it again whenever it comes after
+  # the send: Heitak's, in the same packet as the stomp that went off, or the one at the
+  # end of the cooldown. With no reply in time (DRC.bput timed out, ''), "What are you
+  # trying to attack?", every creature named dead or gone ("The jeol moradu is already
+  # dead!" is the answer to STOMP #<id> at a creature another character killed between
+  # the pick and the send, CTTargets::STOMP_DEAD_REPLY), or "You are too fatigued to
+  # perform a War Stomp" the flag stays set, so the next pass stomps again. "You are not
+  # ready to perform another War Stomp" leaves it reset, as the cooldown's ready line will
+  # set it: a stomp that went off with a reply missed costs one more STOMP, not one every
+  # pass.
   #
   # A reply that says War Stomp is not known turns it off for the rest of the run
   # (message printed).
@@ -10681,13 +10683,7 @@ class GameState
       @stomp_to_engage, @stomp_on_cooldown = [false, false]
       Flags.delete('war-stomp-ready')
       false
-    when STOMP_COOLDOWN_REPLY
-      Flags.reset('war-stomp-ready')
-      false
-    when STOMP_FATIGUED_REPLY, NOTHING_TO_ATTACK_REPLY
-      false
     when *STOMP_SUCCESS_REPLIES
-      Flags.reset('war-stomp-ready')
       stomp_again_with_heitak(target.id) if DRSpells.active_spells.include?('Heitak')
       true
     else
@@ -12117,17 +12113,46 @@ class GameState
   # each send. A gone reply drops that id and the stomp goes to the next creature,
   # CTTargets::RETARGET_LIMIT creatures at most.
   #
+  # The war-stomp-ready flag is used when a STOMP goes out: it is reset right before each
+  # send, so the game's ready line arms it again whenever it comes after the send. With
+  # Heitak active that line comes in the same packet as the stomp that went off. Reset
+  # after the reply, as before, the flag lost it, and when no second stomp then went off
+  # to start a cooldown, no ready line came again and War Stomp stayed off for the rest of
+  # the run. When no stomp went off (no reply in time, every creature named dead or gone,
+  # "What are you trying to attack?", too fatigued) the flag is set back if it was set
+  # before the send (#war_stomp_spent?). "You are not ready to perform another War Stomp"
+  # leaves it reset: the cooldown's ready line arms it.
+  #
   # @param skip_ids [Array<Integer>] ids not to stomp; not changed
   # @param prefer [Integer, nil] the id to stomp first while it can be picked
   # @return [Array(Lich::DragonRealms::CreatureInstance, String), nil] the creature last
   #   stomped and what DRC.bput matched for it ('' when no reply came in time); nil when
-  #   no creature could be picked, so nothing was sent
+  #   no creature could be picked
   # @note Sends game commands (STOMP #<id>).
   # @api private
   def stomp_live(skip_ids = [], prefer = nil)
-    CTTargets.at_live(@ignored_npcs, 'stomp', skip_ids, prefer: prefer) do |creature|
+    armed = Flags['war-stomp-ready']
+    sent = false
+    result = CTTargets.at_live(@ignored_npcs, 'stomp', skip_ids, prefer: prefer) do |creature|
+      Flags.reset('war-stomp-ready')
+      sent = true
       DRC.bput(CTTargets.command_at('stomp', creature.id), CTTargets.id_reply_options, *STOMP_REPLIES)
     end
+    Flags['war-stomp-ready'] = true if sent && armed && !war_stomp_spent?(result&.last)
+    result
+  end
+
+  # Whether a STOMP reply means War Stomp was used, or is still recovering from its last
+  # use: a stomp went off (STOMP_SUCCESS_REPLIES) or "You are not ready to perform another
+  # War Stomp" (STOMP_COOLDOWN_REPLY). Either way the game's ready line comes later and
+  # arms the war-stomp-ready flag again.
+  #
+  # @param reply [String, nil] what DRC.bput matched ('' or nil for no reply)
+  # @return [Boolean]
+  # @api private
+  def war_stomp_spent?(reply)
+    text = reply.to_s
+    STOMP_SUCCESS_REPLIES.any? { |pattern| pattern.match?(text) } || STOMP_COOLDOWN_REPLY.match?(text)
   end
 
   # The second War Stomp Heitak allows right after one went off. Waits for roundtime,
@@ -12137,7 +12162,9 @@ class GameState
   # as the character still faces it. The creature is picked again right before the
   # stomp, so when that one has died the stomp goes to the first creature that can be
   # picked, and with none no second stomp is sent. The replies change nothing beyond
-  # dropping a gone id for the next creature.
+  # dropping a gone id for the next creature. Its STOMP uses the war-stomp-ready flag
+  # that Heitak's ready line armed (see #stomp_live): with no creature to stomp, or no
+  # stomp going off, the flag stays armed and a later pass uses that stomp.
   #
   # @param stomped_id [Integer] the id the first stomp went to
   # @return [void]
