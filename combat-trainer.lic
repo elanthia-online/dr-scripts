@@ -4403,6 +4403,22 @@ class SpellProcess
     Time.now - (@spell_timers[data['pet_type']] || @spell_timers[data['abbrev']] || Time.at(0)) >= data['recast_every']
   end
 
+  # Whether the pet a pet_type buff is cast on is in the room: a living
+  # creature in the Creature roster with that noun, or that noun in the
+  # room's noun list (DRRoom.npcs) while the roster has not named the pet
+  # yet. Hostile or not, and whatever ignored_npcs says: a pet is listed
+  # there so that it is not fought (profiles/base.yaml lists an Empath's
+  # Guardian Spirit, 'a lean alfar warrior', which the game flags hostile,
+  # by the phrase 'alfar warrior'), not so that its buff stops.
+  # game_state.npcs is no use here, since it leaves out both.
+  #
+  # @param pet_type [String] the buff's pet_type, the pet's noun (e.g. 'warrior')
+  # @return [Boolean]
+  def pet_in_room?(pet_type)
+    Lich::DragonRealms::Creature.in_room(:not_dead).any? { |creature| creature.noun == pet_type } ||
+      DRRoom.npcs.include?(pet_type)
+  end
+
   def check_buff_conditions?(name, game_state)
     return false if $weapon_buffs.include?(name) && (game_state.aimed_skill? || game_state.brawling?)
     # Resonance does not show up in Active Spells, so we need to track the last weapon on which it was cast to avoid recasting it continuously
@@ -4629,7 +4645,7 @@ class SpellProcess
 
     name, data = recastable_buffs.find do |name, data|
       due = if data['pet_type']
-              check_spell_timer?(data) && game_state.npcs.include?(data['pet_type'])
+              check_spell_timer?(data) && pet_in_room?(data['pet_type'])
             elsif data['recast_every']
               check_spell_timer?(data)
             elsif data['expire']
@@ -5995,8 +6011,8 @@ class ManipulateProcess
   private
 
   # Creatures we may manipulate this tick (CTTargets.unignored). Constructs are
-  # still counted here (matching the pre-migration threshold, which read the
-  # hostility-agnostic game_state.npcs) but skipped in #manipulate below.
+  # still counted here (as the threshold always counted them) but skipped in
+  # #manipulate below.
   def manipulable_targets
     CTTargets.unignored(@ignored_npcs)
   end
@@ -9867,6 +9883,14 @@ class GameState
     @action_count >= @target_action_count || current_exp >= @target_weapon_skill
   end
 
+  # Takes this pass's snapshot of the room's creatures ({#npcs}) and sets
+  # the dancing and retreating states from how many there are. Counts and
+  # thresholds read the snapshot for the rest of the pass; a command aimed at
+  # one creature checks that creature's id again right before it goes out
+  # (CTTargets.at_live), so a creature that dies or leaves mid-pass is not
+  # attacked from the snapshot.
+  #
+  # @return [void]
   def update_room_npcs
     @cached_npcs = unignored_room_npcs
     @dancing = @cached_npcs.length <= @dance_threshold || @cached_npcs.empty?
@@ -10509,6 +10533,14 @@ class GameState
     @charges = []
   end
 
+  # The nouns of the creatures in the room this run may fight, duplicates
+  # repeated (["goblin", "goblin"]): this pass's snapshot from
+  # {#update_room_npcs}, or the live roster before the first pass takes one.
+  # Conditions such as must_be_true read it, and see the server's noun for
+  # each creature (see {#unignored_room_npcs}), not the description's last
+  # word.
+  #
+  # @return [Array<String>] see {#unignored_room_npcs}
   def npcs
     @cached_npcs || unignored_room_npcs
   end
@@ -11077,8 +11109,25 @@ class GameState
     kept + (STANCE_SKILLS - kept)
   end
 
+  # The nouns of the live, hostile, named, not hidden creatures in the room
+  # that no ignored_npcs entry names (CTTargets.unignored less
+  # CTTargets.hidden?), sorted as DRRoom.npcs is. These are the creatures
+  # the commands aimed at a creature pick from (CTTargets.pickable), so the
+  # counts and the targets agree: a creature the game does not report
+  # hostile (a moon mage's shadowling), does not name yet, or reports hidden
+  # is not counted. A room holding only hidden creatures therefore reads as
+  # empty: dancing, and done for the loot clean-up, rather than waiting on a
+  # creature no command can be aimed at. A creature with no noun is left out.
+  #
+  # Each noun is the server's link noun (CreatureInstance#noun), not the
+  # last word of the description that DRRoom.npcs lists after Lich's noun
+  # clean-up: 'a sleek golden panther with enigmatic violet eyes' reads
+  # 'panther' here, not 'eyes', and custom_creature_normalizations do not
+  # change it.
+  #
+  # @return [Array<String>] a new array
   def unignored_room_npcs
-    DRRoom.unignored_npcs(@ignored_npcs || [])
+    CTTargets.unignored(@ignored_npcs).reject { |creature| CTTargets.hidden?(creature) }.map(&:noun).compact.sort
   end
 
   # Is the weapon swappable, like a riste?
