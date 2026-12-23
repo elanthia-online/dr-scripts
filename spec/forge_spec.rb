@@ -1602,6 +1602,67 @@ RSpec.describe Forge do
         end
       end
 
+      # 2026-12-22 player log (a bola): `turn my book to chapter 4`, `read my
+      # book`, `turn my book to page 18`, `study my book` with the book in
+      # hand as #103206127.
+      describe '#study_recipe' do
+        let(:sent) { [] }
+
+        before do
+          forge_instance.instance_variable_set(:@chapter, 4)
+          forge_instance.instance_variable_set(:@recipe_name, 'a metal bola')
+          allow(DRC).to receive(:bput) do |command, *|
+            sent << command
+            case command
+            when /to chapter/ then 'You turn your book to chapter 4'
+            when /\Aread / then ' Page 18: a metal bola'
+            else ''
+            end
+          end
+        end
+
+        it 'turns, reads and studies the book in hand by its id' do
+          $right_hand = 'book of master weaponsmithing instructions'
+          $hand_ids = { 'book of master weaponsmithing instructions' => '103206127' }
+          $hand_nouns = { 'book of master weaponsmithing instructions' => 'book' }
+          forge_instance.send(:study_recipe, 'book')
+          expect(sent).to eq(['turn #103206127 to chapter 4', 'read #103206127', 'turn #103206127 to page 18', 'study #103206127'])
+        end
+
+        it 'turns a held master book to its discipline by id first' do
+          $right_hand = 'master forging book'
+          $hand_ids = { 'master forging book' => '7' }
+          forge_instance.send(:study_recipe, 'master forging book', 'weaponsmithing')
+          expect(sent.first).to eq('turn #7 to discipline weaponsmithing')
+          expect(sent.drop(1)).to all(include('#7'))
+        end
+
+        it 'names a book not in hand "my <book>", as before' do
+          forge_instance.send(:study_recipe, 'master forging book')
+          expect(sent).to eq(['turn my master forging book to chapter 4', 'read my master forging book', 'turn my master forging book to page 18', 'study my master forging book'])
+        end
+
+        it 'stops cleanly when too distracted to turn the book, reading nothing' do
+          allow(DRC).to receive(:bput) { |command, *| (sent << command) && 'You are too distracted to be doing that right now' }
+          expect(forge_instance).to receive(:stow_both_hands)
+          expect(forge_instance).to receive(:magic_cleanup)
+          expect { forge_instance.send(:study_recipe, 'book') }.to raise_error(SystemExit)
+          expect(sent.grep(/\Aread /)).to be_empty
+        end
+
+        it 'stops cleanly when the chapter lists no such recipe, never turning to an empty page' do
+          allow(DRC).to receive(:bput) do |command, *|
+            sent << command
+            command.start_with?('read ') ? '' : 'You turn your book to chapter 4'
+          end
+          expect(forge_instance).to receive(:stow_both_hands)
+          expect(forge_instance).to receive(:magic_cleanup)
+          expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: Chapter 4 of the book lists no a metal bola.')
+          expect { forge_instance.send(:study_recipe, 'book') }.to raise_error(SystemExit)
+          expect(sent.grep(/to page/)).to be_empty
+        end
+      end
+
       it "stops through forge's own cleanup, not DRCC's exit, when the book get fails" do
         expect(DRCC).to receive(:get_crafting_item).with('weaponsmithing book', 'backpack', [], nil, true).and_return(false)
         allow(DRCI).to receive(:in_hands?).with('book').and_return(false)
@@ -1640,7 +1701,7 @@ RSpec.describe Forge do
         before do
           forge_instance.instance_variable_set(:@metal, 'bronze')
           allow(DRCC).to receive(:get_crafting_item)
-          allow(DRCC).to receive(:find_recipe2)
+          allow(forge_instance).to receive(:study_recipe)
           allow(DRCC).to receive(:stow_crafting_item)
           allow(forge_instance).to receive(:swap_tool)
           # prep runs the recipe-book flow before fetching the ingot; default the
