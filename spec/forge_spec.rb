@@ -532,6 +532,7 @@ RSpec.describe Forge do
         forge_instance.send(:find_item)
         expect(forge_instance.instance_variable_get(:@recipe_name)).to eq('metal thing')
         expect(forge_instance.instance_variable_get(:@location)).to eq('on anvil')
+        expect(forge_instance.send(:home_command)).to eq('pound sword on anvil with my forging hammer')
       end
 
       it 'sets up for temper when item on forge' do
@@ -542,6 +543,7 @@ RSpec.describe Forge do
         expect(forge_instance.instance_variable_get(:@recipe_name)).to eq('temper')
         expect(forge_instance.instance_variable_get(:@home_tool)).to eq('tongs')
         expect(forge_instance.instance_variable_get(:@location)).to eq('on forge')
+        expect(forge_instance.send(:home_command)).to eq('turn sword on forge with my tongs')
       end
 
       it 'exits with error when item not found' do
@@ -848,7 +850,7 @@ RSpec.describe Forge do
         stub_flags_class
         Flags.add('work-done', 'pattern')
         forge_instance.instance_variable_set(:@home_tool, 'forging hammer')
-        forge_instance.instance_variable_set(:@home_command, 'pound sword on anvil with my forging hammer')
+        forge_instance.instance_variable_set(:@home_action, :pound)
       end
 
       it 'calls complete_crafting when work-done flag is set' do
@@ -1342,6 +1344,7 @@ RSpec.describe Forge do
         expect(forge_instance.instance_variable_get(:@home_tool)).to eq('tongs')
         expect(forge_instance.instance_variable_get(:@stamp)).to eq(false)
         expect(forge_instance.instance_variable_get(:@location)).to eq('on forge')
+        expect(forge_instance.send(:home_command)).to eq('turn sword on forge with my tongs')
       end
 
       it 'sets up for metal weapon honing recipe' do
@@ -1350,6 +1353,7 @@ RSpec.describe Forge do
         allow(DRCI).to receive(:in_left_hand?).and_return(true)
         forge_instance.send(:set_defaults)
         expect(forge_instance.instance_variable_get(:@home_tool)).to eq('wire brush')
+        expect(forge_instance.send(:home_command)).to eq('push grindstone with my sword')
         expect(forge_instance.instance_variable_get(:@chapter)).to eq(10)
         expect(forge_instance.instance_variable_get(:@book_type)).to eq('weaponsmithing')
       end
@@ -1359,6 +1363,7 @@ RSpec.describe Forge do
         allow(DRCI).to receive(:in_left_hand?).and_return(true)
         forge_instance.send(:set_defaults)
         expect(forge_instance.instance_variable_get(:@home_tool)).to eq('pliers')
+        expect(forge_instance.send(:home_command)).to eq('push grindstone with my sword')
         expect(forge_instance.instance_variable_get(:@chapter)).to eq(5)
         expect(forge_instance.instance_variable_get(:@book_type)).to eq('armorsmithing')
       end
@@ -1368,6 +1373,53 @@ RSpec.describe Forge do
         forge_instance.send(:set_defaults)
         expect(forge_instance.instance_variable_get(:@home_tool)).to eq('forging hammer')
         expect(forge_instance.instance_variable_get(:@location)).to eq('on anvil')
+        expect(forge_instance.send(:home_command)).to eq('pound sword on anvil with my forging hammer')
+      end
+    end
+
+    # The home command used to be a string fixed by set_defaults, before the
+    # ingot was on the anvil. It is now built from @home_action whenever it
+    # is sent, with the same text it had for each routine.
+    describe '#home_command' do
+      it 'is nil before set_defaults or a resume chose an action' do
+        expect(forge_instance.send(:home_command)).to be_nil
+      end
+
+      it 'pounds on the anvil with the hammer for :pound' do
+        forge_instance.instance_variable_set(:@home_action, :pound)
+        expect(forge_instance.send(:home_command)).to eq('pound sword on anvil with my forging hammer')
+      end
+
+      it 'turns on the forge with the tongs for :temper_turn' do
+        forge_instance.instance_variable_set(:@home_action, :temper_turn)
+        expect(forge_instance.send(:home_command)).to eq('turn sword on forge with my tongs')
+      end
+
+      it 'pushes the grindstone with the item for :grind' do
+        forge_instance.instance_variable_set(:@home_action, :grind)
+        expect(forge_instance.send(:home_command)).to eq('push grindstone with my sword')
+      end
+
+      it 'is nil for an action it does not know, so work falls back to nothing rather than a stale string' do
+        forge_instance.instance_variable_set(:@home_action, :polish)
+        expect(forge_instance.send(:home_command)).to be_nil
+      end
+
+      it 'is built when it is sent, from the item and hammer as they are then' do
+        forge_instance.instance_variable_set(:@recipe_name, 'short sword')
+        forge_instance.send(:set_defaults)
+        forge_instance.instance_variable_set(:@item, 'ring hauberk')
+        forge_instance.instance_variable_set(:@hammer, 'silversteel mallet')
+
+        expect(forge_instance.send(:home_command)).to eq('pound ring hauberk on anvil with my silversteel mallet')
+      end
+
+      it 'is what handle_tool_not_suitable goes back to' do
+        forge_instance.instance_variable_set(:@home_action, :temper_turn)
+        forge_instance.instance_variable_set(:@home_tool, 'tongs')
+        expect(forge_instance).to receive(:swap_tool).with('tongs')
+        forge_instance.send(:handle_tool_not_suitable)
+        expect(forge_instance.instance_variable_get(:@command)).to eq('turn sword on forge with my tongs')
       end
     end
   end
@@ -1442,7 +1494,7 @@ RSpec.describe Forge do
       forge_instance.instance_variable_set(:@item, 'sword')
       forge_instance.instance_variable_set(:@hammer, 'forging hammer')
       forge_instance.instance_variable_set(:@home_tool, 'forging hammer')
-      forge_instance.instance_variable_set(:@home_command, 'pound sword on anvil with my forging hammer')
+      forge_instance.instance_variable_set(:@home_action, :pound)
       forge_instance.instance_variable_set(:@adjustable_tongs, false)
       forge_instance.instance_variable_set(:@bag_items, [])
       forge_instance.instance_variable_set(:@stamp, false)
