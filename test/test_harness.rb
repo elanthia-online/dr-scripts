@@ -1783,6 +1783,20 @@ module Harness
       def wear_item?(*_args); true; end
       def lower_item?(*_args); true; end
       def stow_item?(*_args); true; end
+
+      # lich-5's DRCI.item_named?(item, name): the name's last word is the
+      # item's noun (ignoring case) and each other word is a word of its
+      # name. The real rule also drops flavor text and a leading "my ".
+      def item_named?(item, name)
+        return false if item.nil? || name.nil?
+
+        *words, noun = name.to_s.downcase.split
+        return false unless noun && item.noun.to_s.casecmp?(noun)
+
+        item_words = item.name.to_s.downcase.split
+        words.all? { |word| item_words.include?(word) }
+      end
+
       def stow_hand(*_args); true; end
       def stow_hands(*_args); true; end
       def untie_item?(*_args); true; end

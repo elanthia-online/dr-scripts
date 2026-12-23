@@ -564,7 +564,7 @@ class Forge
   def validate_recipe_book(args)
     book = recipe_book(args)
     return unless book
-    return unless DRCI.tap(book).to_s.match?(BOOK_MISSING_PATTERN)
+    return if carried?(book)
 
     cleanup_and_exit("You don't carry a #{book}, which forge needs for #{@recipe_name}. Get one, then run forge again.")
   end
@@ -581,9 +581,102 @@ class Forge
   # @raise [SystemExit] when the ingot is not carried
   def validate_ingot(args)
     return if args.resume || @metal.nil?
-    return unless DRCI.tap("#{@metal} ingot").to_s.match?(BOOK_MISSING_PATTERN)
+    return if carried?("#{@metal} ingot")
 
     cleanup_and_exit("You don't carry a #{@metal} ingot, which forge needs for #{@recipe_name || @item}. Get one, then run forge again.")
+  end
+
+  # What a plain get reaches, from one Inventory feed refresh per run:
+  # what is held, and what lies directly inside a worn container that is
+  # open (smith.lic's reachable_items rule). Nil when the feed doesn't
+  # answer.
+  #
+  # @return [Array<Lich::Common::Inventory::Item>, nil]
+  def reachable_items
+    return @reachable_items if defined?(@reachable_items)
+
+    snapshot = inventory_snapshot
+    @reachable_items = snapshot && ([snapshot.right_hand, snapshot.left_hand].compact +
+                                    open_worn_containers(snapshot).flat_map { |container| container.contents(:in) })
+  end
+
+  # The one Inventory feed refresh {#reachable_items} and {#gettable_named}
+  # read, taken on first use. Nil when the feed doesn't answer.
+  #
+  # @return [Lich::Common::Inventory::Snapshot, nil]
+  def inventory_snapshot
+    return @inventory_snapshot if defined?(@inventory_snapshot)
+
+    @inventory_snapshot = Lich::Common::Inventory.refresh
+  end
+
+  # The worn containers a plain get reaches into: open, and not a selector.
+  #
+  # @param snapshot [Lich::Common::Inventory::Snapshot]
+  # @return [Array<Lich::Common::Inventory::Item>]
+  def open_worn_containers(snapshot)
+    snapshot.worn.reject { |container| container.closed? || container.in_selector }
+  end
+
+  # The items a get of +name+ may take, in feed order. When
+  # crafting_items_in_container lists +name+, DRCC gets it `from` the
+  # crafting container (crafting_bag_ref, the bag's worn id when one worn
+  # item has its name), so only those directly in that container count:
+  # none when it isn't named by its worn id, or is closed. Else every one
+  # within reach ({#reachable_items}). Review on #8545: with "steel ingot"
+  # listed and the only steel ingot in the pack, the get by id took it
+  # from the pack, where `get my steel ingot from my duffel bag` looks only
+  # in the duffel bag.
+  #
+  # @param name [String] e.g. "steel ingot"
+  # @return [Array<Lich::Common::Inventory::Item>]
+  def gettable_named(name)
+    return Array(reachable_items).select { |item| DRCI.item_named?(item, name) } unless Array(@bag_items).include?(name)
+
+    snapshot = inventory_snapshot
+    bag_id = DRCI.worn_ref(@bag).to_s[/\A#(\d+)\z/, 1]
+    bag = snapshot && bag_id && open_worn_containers(snapshot).find { |container| container.id.to_s == bag_id }
+    bag ? bag.contents(:in).select { |item| DRCI.item_named?(item, name) } : []
+  end
+
+  # Whether +name+ is carried: when the feed shows it within reach (by
+  # DRCI.item_named?), with no game command; otherwise by a TAP, which
+  # only a reply saying nothing by that name is carried answers no
+  # (BOOK_MISSING_PATTERN). 2026-12-22 player log: the checks sent `tap my
+  # weaponsmithing book` and `tap my steel ingot` by name while both lay
+  # in the duffel bag. The TAP looks where the get will
+  # ({#tap_container}).
+  #
+  # @param name [String] e.g. "weaponsmithing book", "steel ingot"
+  # @return [Boolean]
+  def carried?(name)
+    return true if Array(reachable_items).any? { |item| DRCI.item_named?(item, name) }
+
+    !DRCI.tap(name, *tap_container(name)).to_s.match?(BOOK_MISSING_PATTERN)
+  end
+
+  # Where the TAP in {#carried?} looks: the crafting container, as
+  # crafting_bag_ref names it, when crafting_items_in_container lists
+  # +name+ (DRCC gets it `from` there); else nil, for a plain TAP.
+  # Review question on #8530: lich-5's have_item_by_look? says TAP can't
+  # reach into some containers, so a book kept in, say, an eddy, which
+  # `get my weaponsmithing book from my eddy` finds, might be reported
+  # missing by `tap my weaponsmithing book`.
+  #
+  # @param name [String]
+  # @return [String, nil] e.g. "#102971544" or "my eddy"
+  def tap_container(name)
+    DRCI.worn_ref(@bag) if @bag && Array(@bag_items).include?(name)
+  end
+
+  # How to get the one item a get of +name+ may take ({#gettable_named}):
+  # "#<id>" when the feed shows exactly one, else +name+.
+  #
+  # @param name [String]
+  # @return [String]
+  def reachable_ref(name)
+    ids = gettable_named(name).filter_map(&:id).uniq
+    ids.size == 1 ? "##{ids.first}" : name
   end
 
   # The book this run studies its recipe from: the master_crafting_book
@@ -1512,7 +1605,7 @@ class Forge
   # @raise [SystemExit] if ingot cannot be found
   def prep_ingot
     free_hand_for_ingot
-    DRCC.get_crafting_item("#{@metal} ingot", @bag, @bag_items, @forging_belt, true)
+    get_ingot
     unless DRCI.in_hands?('ingot')
       cleanup_and_exit("Failed to get #{@metal} ingot.")
     end
@@ -1523,6 +1616,19 @@ class Forge
     @item_id = ingot_id
     ready_hammer_with_tongs
     @command = ingot_id ? pound_command : "pound ingot on anvil with #{tool_ref(@hammer)}"
+  end
+
+  # Get the ingot by the id the feed shows for it ({#reachable_ref}),
+  # and by name when there is none or the get by id fails (2026-12-22
+  # player log: `get my steel ingot`, with the ingot in the duffel bag).
+  #
+  # @return [void]
+  def get_ingot
+    name = "#{@metal} ingot"
+    ref = reachable_ref(name)
+    return if ref != name && DRCC.get_crafting_item(ref, @bag, @bag_items, @forging_belt, true)
+
+    DRCC.get_crafting_item(name, @bag, @bag_items, @forging_belt, true)
   end
 
   # Make sure a hand is free to pick up the ingot.
