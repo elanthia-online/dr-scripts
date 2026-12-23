@@ -712,6 +712,23 @@ class Forge
     id ? "##{id}" : @item
   end
 
+  # How a command names a forging tool it uses, which swap_tool has just
+  # put in hand: "#<id>" when +tool+ names exactly one held item
+  # (DRCI.held_id), so another item with the tool's noun (a crafted pair of
+  # tongs, a second brush in the pack) can't be used instead; "my <tool>",
+  # as before, otherwise. 2026-12-22 player log: forge untied the mallet,
+  # tongs and pliers by id (#99627830, #99627832, #99627829), then sent
+  # `pound hauberk on anvil with my silversteel mallet`, `turn hauberk on
+  # anvil with my tongs` and `pull my hauberk with my pliers`.
+  #
+  # @param tool [String] the tool as the command names it, e.g. "pliers",
+  #   "silversteel mallet", "oil"
+  # @return [String] e.g. "#99627829", or "my pliers"
+  def tool_ref(tool)
+    id = DRCI.held_id(tool)
+    id ? "##{id}" : "my #{tool}"
+  end
+
   # Stow whatever is in both hands.
   #
   # Uses DRCC.stow_crafting_item for proper tool/container handling.
@@ -968,7 +985,9 @@ class Forge
   def setup_armor_enhancement_defaults
     @home_tool = 'pliers'
     @home_action = :grind
-    @command ||= "pull #{held_item_ref} with my pliers"
+    # The opening pull is built when it is sent (#opening_command): prep
+    # fetches the pliers only after the recipe book is put away.
+    @opening_action = :pull unless @command
     ensure_item_in_left_hand unless DRCI.in_left_hand?(@item)
     @chapter = 5
     @book_type = 'armorsmithing'
@@ -1014,14 +1033,40 @@ class Forge
   #
   # @return [String]
   def pound_command
-    "pound #{placed_item_ref} on anvil with my #{@hammer}"
+    "pound #{placed_item_ref} on anvil with #{tool_ref(@hammer)}"
   end
 
   # Turn the item on the forge with the tongs (tempering).
   #
   # @return [String]
   def temper_turn_command
-    "turn #{placed_item_ref} on forge with my tongs"
+    "turn #{placed_item_ref} on forge with #{tool_ref('tongs')}"
+  end
+
+  # Pull the held item with the pliers (lightening, reinforcing, chain
+  # armor).
+  #
+  # @return [String]
+  def pliers_command
+    "pull #{held_item_ref} with #{tool_ref('pliers')}"
+  end
+
+  # Pour the oil in hand on the held item.
+  #
+  # @return [String]
+  def oil_command
+    "pour #{tool_ref('oil')} on #{held_item_ref}"
+  end
+
+  # The routine's first command when set_defaults left one to build once
+  # the tools are in hand: the opening pull of an armor enhancement. Given
+  # once; nil after that, or when there is none.
+  #
+  # @return [String, nil]
+  def opening_command
+    action = @opening_action
+    @opening_action = nil
+    pliers_command if action == :pull
   end
 
   # Push the grindstone with the item (grinding, lightening, honing).
@@ -1184,7 +1229,7 @@ class Forge
     # that free_hand_for_ingot stowed) must never name this one.
     @item_id = ingot_id
     ready_hammer_with_tongs
-    @command = ingot_id ? pound_command : "pound ingot on anvil with my #{@hammer}"
+    @command = ingot_id ? pound_command : "pound ingot on anvil with #{tool_ref(@hammer)}"
   end
 
   # Make sure a hand is free to pick up the ingot.
@@ -1502,7 +1547,7 @@ class Forge
       DRCA.crafting_magic_routine(@settings)
       renew_forge_rental if Flags['forge-rental-warning']
       assemble_part
-      @command ||= home_command
+      @command ||= opening_command || home_command
       ensure_forge if @command.include?('forge')
       spin_grindstone if @command.include?('grindstone')
 
@@ -1657,7 +1702,7 @@ class Forge
     shovel = @adjustable_tongs ? 'tongs' : 'shovel'
     debug_log("Tool selected for shovel (AjT #{@adjustable_tongs ? 'TRUE' : 'FALSE'})          :: #{shovel}")
     swap_tool('shovel')
-    @command = "push fuel with my #{shovel}"
+    @command = "push fuel with #{tool_ref(shovel)}"
   end
 
   # Handle forge fire needs bellows.
@@ -1665,7 +1710,7 @@ class Forge
   # @return [void]
   def handle_bellows_needed
     swap_tool('bellows')
-    @command = 'push my bellows'
+    @command = "push #{tool_ref('bellows')}"
   end
 
   # Handle item needs turning with tongs.
@@ -1673,7 +1718,7 @@ class Forge
   # @return [void]
   def handle_tongs_turn
     ready_hammer_with_tongs
-    @command = "turn #{placed_item_ref} on anvil with my tongs"
+    @command = "turn #{placed_item_ref} on anvil with #{tool_ref('tongs')}"
   end
 
   # Handle item needs cooling in slack tub.
@@ -1692,7 +1737,7 @@ class Forge
   # @return [void]
   def handle_wire_brush
     swap_tool('wire brush')
-    @command = "rub #{held_item_ref} with my brush"
+    @command = "rub #{held_item_ref} with #{tool_ref('brush')}"
   end
 
   # Handle pounding needed.
@@ -1729,7 +1774,7 @@ class Forge
     report_progress_milestone('Pliers')
     prepare_item_in_left_hand('from anvil', 'pliers work')
     swap_tool('pliers')
-    @command = "pull #{held_item_ref} with my pliers"
+    @command = pliers_command
   end
 
   # Handle oiling needed.
@@ -1753,15 +1798,17 @@ class Forge
     end
     ensure_item_in_left_hand
     swap_tool('oil', true)
-    @command = "pour my oil on #{held_item_ref}"
+    @command = oil_command
   end
 
-  # Handle oil container empty.
+  # Handle oil container empty. The pour is built again once the new
+  # flask is in hand: the one it named by id was thrown away.
   #
   # @return [void]
   def handle_oil_empty
     DRCC.check_consumables('oil', @info['finisher-room'], @info['finisher-number'], @bag, @bag_items, @forging_belt)
     swap_tool('oil')
+    @command = oil_command
   end
 
   # Handle handle assembly needed.
@@ -1819,7 +1866,7 @@ class Forge
   # @return [void]
   def stamp_item
     swap_tool('stamp')
-    DRC.bput("mark #{held_item_ref} with my stamp", *STAMP_PATTERNS)
+    DRC.bput("mark #{held_item_ref} with #{tool_ref('stamp')}", *STAMP_PATTERNS)
     DRCC.stow_crafting_item('stamp', @bag, @forging_belt)
   end
 
