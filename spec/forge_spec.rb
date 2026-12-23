@@ -1124,6 +1124,115 @@ RSpec.describe Forge do
         expect(DRCC).to receive(:stow_crafting_item).with('stamp', 'backpack', nil)
         expect { forge_instance.send(:complete_crafting) }.to raise_error(SystemExit)
       end
+
+      # #8554. Every run ends with the oil poured on the item in the left
+      # hand and the oil in the right, and "Applying the final touches"
+      # hands the item back under a new id (2026-12-22 player log: the ring
+      # hauberk went from #102051383 to #102091306). complete_crafting puts
+      # the oil away first.
+      context 'when the finished item comes back under a new id' do
+        let(:old_id) { '102051383' }
+        let(:new_id) { '102091306' }
+        let(:belt) { { 'name' => 'forging belt', 'items' => ['forging hammer', 'tongs', 'shovel', 'pliers', 'bellows'] } }
+        let(:stowed) { [] }
+
+        def finish_holding(item, held_name, finish: 'stow')
+          forge_instance.instance_variable_set(:@item, item)
+          forge_instance.instance_variable_set(:@item_id, old_id)
+          forge_instance.instance_variable_set(:@forging_belt, belt)
+          forge_instance.instance_variable_set(:@bag, 'duffel bag')
+          forge_instance.instance_variable_set(:@finish, finish)
+          $right_hand = 'flask of oil'
+          $left_hand = held_name
+          $hand_ids = { 'flask of oil' => '102073175', held_name => new_id }
+          allow(DRCC).to receive(:stow_crafting_item) do |name, _bag, _belt|
+            stowed << name
+            $right_hand = nil if name == 'flask of oil'
+            true
+          end
+          expect { forge_instance.send(:complete_crafting) }.to raise_error(SystemExit)
+        end
+
+        # The issue's closing condition. DRCC.stow_crafting_item ties a
+        # belt-listed name to the belt unless it is an id ("#..."), so the
+        # id is what sends the tongs into the crafting container.
+        it 'stows finished tongs by their new id, with a forging belt that lists tongs' do
+          finish_holding('tongs', 'steel tongs')
+          expect(DRCC).to have_received(:stow_crafting_item).with("##{new_id}", 'duffel bag', belt)
+          expect(stowed).to eq(['flask of oil', "##{new_id}"])
+        end
+
+        %w[shovel pliers bellows].each do |noun|
+          it "stows finished #{noun} by the new id" do
+            finish_holding(noun, "steel #{noun}")
+            expect(stowed).to eq(['flask of oil', "##{new_id}"])
+          end
+        end
+
+        it 'stows a finished hammer named like the forging hammer by its new id' do
+          finish_holding('hammer', 'forging hammer')
+          expect(stowed).to eq(['flask of oil', "##{new_id}"])
+        end
+
+        it 'trashes finished tongs by their new id' do
+          expect(DRCI).to receive(:dispose_trash).with("##{new_id}")
+          finish_holding('tongs', 'steel tongs', finish: 'trash')
+        end
+
+        it 'marks finished tongs by their new id' do
+          forge_instance.instance_variable_set(:@stamp, true)
+          allow(forge_instance).to receive(:swap_tool).with('stamp') do
+            $right_hand = 'iron stamp'
+            $hand_ids['iron stamp'] = '99627900'
+          end
+          expect(DRC).to receive(:bput).with("mark ##{new_id} with #99627900", *Forge::STAMP_PATTERNS)
+          finish_holding('tongs', 'steel tongs', finish: 'hold')
+        end
+
+        it 'keeps the id after the run, so it is the one the item is known by' do
+          finish_holding('tongs', 'steel tongs', finish: 'hold')
+          expect(forge_instance.instance_variable_get(:@item_id)).to eq(new_id)
+        end
+
+        it 'still stows a finished hauberk by its new id' do
+          finish_holding('hauberk', 'ring hauberk')
+          expect(stowed).to eq(['flask of oil', "##{new_id}"])
+        end
+
+        # An enhancement keeps the item's id (2026-12-22 player log: the
+        # hauberk stayed #102091306 through the temper and the lighten).
+        it 'stows tempered tongs by the id they kept' do
+          finish_holding('tongs', 'steel tongs')
+          forge_instance.instance_variable_set(:@item_id, new_id)
+          stowed.clear
+          $right_hand = 'flask of oil'
+          expect { forge_instance.send(:complete_crafting) }.to raise_error(SystemExit)
+          expect(stowed).to eq(['flask of oil', "##{new_id}"])
+        end
+
+        it 'names the tongs by noun, as before, when the oil stow fails and forging tongs are still held' do
+          forge_instance.instance_variable_set(:@item, 'tongs')
+          forge_instance.instance_variable_set(:@item_id, old_id)
+          forge_instance.instance_variable_set(:@forging_belt, belt)
+          forge_instance.instance_variable_set(:@finish, 'stow')
+          $right_hand = 'clockwork tongs'
+          $left_hand = 'steel tongs'
+          $hand_ids = { 'clockwork tongs' => '99627832', 'steel tongs' => new_id }
+          allow(DRCC).to receive(:stow_crafting_item) { |name, *| stowed << name && true }
+          expect { forge_instance.send(:complete_crafting) }.to raise_error(SystemExit)
+          expect(stowed).to eq(['clockwork tongs', 'tongs'])
+          expect(forge_instance.instance_variable_get(:@item_id)).to eq(old_id)
+        end
+
+        it 'keeps the old id when nothing the item names is held' do
+          finish_holding('tongs', 'steel tongs', finish: 'hold')
+          forge_instance.instance_variable_set(:@item_id, old_id)
+          $right_hand = nil
+          $left_hand = nil
+          forge_instance.send(:note_finished_item_id)
+          expect(forge_instance.instance_variable_get(:@item_id)).to eq(old_id)
+        end
+      end
     end
 
     describe '#magic_cleanup' do

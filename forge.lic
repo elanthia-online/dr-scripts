@@ -2432,10 +2432,36 @@ class Forge
   # @raise [SystemExit] exits after completion
   def complete_crafting
     DRCC.stow_crafting_item(DRC.right_hand, @bag, @forging_belt)
+    note_finished_item_id
     stamp_item if @stamp
     finalize_item
     magic_cleanup
     exit
+  end
+
+  # Keeps the finished item's id as @item_id once the right hand is put
+  # away. "Applying the final touches" hands the item back under a new id
+  # (2026-12-22 player log: the ring hauberk in the left hand went from
+  # #102051383 to #102091306), so @item_id still holds the old one. For an
+  # item with a forging tool's noun (tongs, a shovel, pliers, bellows, or a
+  # hammer named like @hammer), {#held_tool_ids} gives the finished item's
+  # new id, {#held_item_id} left it out as a tool, and the stamp, stow and
+  # trash named the item by its noun. DRCC.stow_crafting_item ties a noun
+  # the forging belt lists to the belt, so finished tongs went on the belt
+  # instead of into the crafting container.
+  #
+  # Every item and enhancement run ends with the oil poured on the item in
+  # the left hand and the oil in the right (2026-12 player logs), and
+  # complete_crafting has just put the right hand away, so the one held
+  # item @item names is the finished item. An enhancement keeps the item's
+  # id, so this reads the same id back. With no match, or two (the right
+  # hand's stow failed and left a tool with the item's noun), @item_id is
+  # left as it was and the item is named as before.
+  #
+  # @return [void]
+  def note_finished_item_id
+    id = DRCI.held_id(@item)
+    @item_id = id if id
   end
 
   # Stamp the finished item with maker's mark.
@@ -2448,7 +2474,8 @@ class Forge
   end
 
   # Finalize item based on finish setting. The finished item is in hand,
-  # so stow and trash name it by its id ({#held_item_name}). The logbook
+  # so stow and trash name it by its id ({#held_item_name}, with the id
+  # {#note_finished_item_id} kept). The logbook
   # still gets the noun: DRCC.logbook_item sends "bundle my <noun> with my
   # logbook", which can't take an id.
   #
