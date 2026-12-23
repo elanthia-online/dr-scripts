@@ -623,7 +623,7 @@ class Forge
   # crafting container (crafting_bag_ref, the bag's worn id when one worn
   # item has its name), so only those directly in that container count:
   # none when it isn't named by its worn id, or is closed. Else every one
-  # within reach ({#reachable_items}). Review on #8545: with "steel ingot"
+  # within reach ({#carried_named}). Review on #8545: with "steel ingot"
   # listed and the only steel ingot in the pack, the get by id took it
   # from the pack, where `get my steel ingot from my duffel bag` looks only
   # in the duffel bag.
@@ -631,7 +631,7 @@ class Forge
   # @param name [String] e.g. "steel ingot"
   # @return [Array<Lich::Common::Inventory::Item>]
   def gettable_named(name)
-    return Array(reachable_items).select { |item| DRCI.item_named?(item, name) } unless Array(@bag_items).include?(name)
+    return carried_named(name) unless Array(@bag_items).include?(name)
 
     snapshot = inventory_snapshot
     bag_id = DRCI.worn_ref(@bag).to_s[/\A#(\d+)\z/, 1]
@@ -639,8 +639,21 @@ class Forge
     bag ? bag.contents(:in).select { |item| DRCI.item_named?(item, name) } : []
   end
 
-  # Whether +name+ is carried: when the feed shows it within reach (by
-  # DRCI.item_named?), with no game command; otherwise by a TAP, which
+  # The items within reach ({#reachable_items}) that +name+ means, in
+  # feed order: the shape of lich-5's DRCI.carried_named(name) (#2688, in
+  # the 5.28.0 betas, not yet in the 5.26.0 dr-scripts requires). This is
+  # the temporary copy; once a stable release has it, this method becomes
+  # `DRCI.carried_named(name)` and {#reachable_items} goes.
+  #
+  # @param name [String] e.g. "steel ingot", "weaponsmithing book"
+  # @return [Array<Lich::Common::Inventory::Item>] empty when the feed
+  #   doesn't answer or shows none
+  def carried_named(name)
+    Array(reachable_items).select { |item| DRCI.item_named?(item, name) }
+  end
+
+  # Whether +name+ is carried: when the feed shows it within reach
+  # ({#carried_named}), with no game command; otherwise by a TAP, which
   # only a reply saying nothing by that name is carried answers no
   # (BOOK_MISSING_PATTERN). 2026-12-22 player log: the checks sent `tap my
   # weaponsmithing book` and `tap my steel ingot` by name while both lay
@@ -650,7 +663,7 @@ class Forge
   # @param name [String] e.g. "weaponsmithing book", "steel ingot"
   # @return [Boolean]
   def carried?(name)
-    return true if Array(reachable_items).any? { |item| DRCI.item_named?(item, name) }
+    return true if carried_named(name).any?
 
     !DRCI.tap(name, *tap_container(name)).to_s.match?(BOOK_MISSING_PATTERN)
   end
@@ -669,14 +682,19 @@ class Forge
     DRCI.worn_ref(@bag) if @bag && Array(@bag_items).include?(name)
   end
 
-  # How to get the one item a get of +name+ may take ({#gettable_named}):
-  # "#<id>" when the feed shows exactly one, else +name+.
+  # How to get an item a get of +name+ may take ({#gettable_named}):
+  # "#<id>" of the first the feed lists, else +name+. With several
+  # (2026-12-22 player log: more than one steel ingot in the duffel bag,
+  # and forge fell back to `get my steel ingot`), a get by name takes the
+  # game's first match too (in the crafting container, when the setting
+  # lists +name+), so naming the feed's first by id is no worse a choice,
+  # and an exact one.
   #
   # @param name [String]
   # @return [String]
   def reachable_ref(name)
-    ids = gettable_named(name).filter_map(&:id).uniq
-    ids.size == 1 ? "##{ids.first}" : name
+    id = gettable_named(name).filter_map(&:id).first
+    id ? "##{id}" : name
   end
 
   # The book this run studies its recipe from: the master_crafting_book
@@ -1996,7 +2014,7 @@ class Forge
     container_id = container_ref.to_s[/\A#(\d+)\z/, 1]
     return nil unless container_id
 
-    before = Array(reachable_items).select { |item| DRCI.item_named?(item, ingot) }.filter_map(&:id)
+    before = carried_named(ingot).filter_map(&:id)
     snapshot = Lich::Common::Inventory.refresh
     return nil unless snapshot
 

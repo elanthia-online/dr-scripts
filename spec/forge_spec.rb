@@ -1572,10 +1572,26 @@ RSpec.describe Forge do
           forge_instance.send(:get_ingot)
         end
 
-        it 'gets it by name when the feed shows two steel ingots' do
+        # 2026-12-22 player log: with more than one steel ingot in the duffel
+        # bag, forge fell back to `get my steel ingot`.
+        it 'gets the first of two steel ingots the feed lists, by id' do
           duffel.define_singleton_method(:contents) { |_where| [OpenStruct.new(id: '1', noun: 'ingot', name: 'steel ingot'), OpenStruct.new(id: '2', noun: 'ingot', name: 'steel ingot')] }
-          expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', any_args).and_return(true)
+          expect(DRCC).to receive(:get_crafting_item).once.with('#1', 'backpack', [], nil, true).and_return(true)
           forge_instance.send(:get_ingot)
+        end
+
+        describe '#carried_named' do
+          it 'is the matching items within reach, in feed order, as DRCI.carried_named gives them' do
+            duffel.define_singleton_method(:contents) do |_where|
+              [OpenStruct.new(id: '2', noun: 'ingot', name: 'steel ingot'), OpenStruct.new(id: '5', noun: 'ingot', name: 'bronze ingot'), OpenStruct.new(id: '1', noun: 'ingot', name: 'steel ingot')]
+            end
+            expect(forge_instance.send(:carried_named, 'steel ingot').map(&:id)).to eq(%w[2 1])
+          end
+
+          it 'is empty when the feed does not answer' do
+            allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+            expect(forge_instance.send(:carried_named, 'steel ingot')).to eq([])
+          end
         end
 
         # Review on #8545: DRCC gets an item crafting_items_in_container lists
@@ -1606,6 +1622,16 @@ RSpec.describe Forge do
 
           it 'takes the one in the crafting container by id' do
             expect(DRCC).to receive(:get_crafting_item).once.with('#103470001', 'duffel bag', ['steel ingot'], nil, true).and_return(true)
+            forge_instance.send(:get_ingot)
+          end
+
+          # Review on #8551: the feed's first is the pack's here, but `get my
+          # steel ingot from my duffel bag` takes the duffel bag's first.
+          it "takes the crafting container's first of several, not the feed's first" do
+            duffel.define_singleton_method(:contents) do |_where|
+              [OpenStruct.new(id: '103470002', noun: 'ingot', name: 'steel ingot'), OpenStruct.new(id: '103470003', noun: 'ingot', name: 'steel ingot')]
+            end
+            expect(DRCC).to receive(:get_crafting_item).once.with('#103470002', 'duffel bag', ['steel ingot'], nil, true).and_return(true)
             forge_instance.send(:get_ingot)
           end
 
