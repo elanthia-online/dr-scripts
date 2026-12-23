@@ -898,14 +898,14 @@ RSpec.describe Forge do
 
       it 'does nothing when flag is not set' do
         Flags['forge-assembly'] = false
-        expect(DRCI).not_to receive(:get_item?)
+        expect(DRCC).not_to receive(:get_crafting_item)
         forge_instance.send(:assemble_part)
       end
 
       it 'gets part and assembles when flag is set' do
         Flags['forge-assembly'] = ['full match', 'leather', 'cord']
         $right_hand = 'tongs'
-        allow(DRCI).to receive(:get_item?).with('leather cord').and_return(true)
+        allow(DRCC).to receive(:get_crafting_item).with('leather cord', 'backpack', nil, nil, true).and_return(true)
         expect(DRC).to receive(:bput).with('assemble my sword with my leather cord', *Forge::ASSEMBLE_SUCCESS_PATTERNS, Forge::ASSEMBLE_NOT_REQUIRED_PATTERN).and_return('affix it securely in place')
         expect(forge_instance).to receive(:swap_tool).with('tongs')
         forge_instance.send(:assemble_part)
@@ -914,7 +914,7 @@ RSpec.describe Forge do
       it 'stows part when not required' do
         Flags['forge-assembly'] = ['full match', 'leather', 'strips']
         $right_hand = nil
-        allow(DRCI).to receive(:get_item?).with('leather strips').and_return(true)
+        allow(DRCC).to receive(:get_crafting_item).with('leather strips', 'backpack', nil, nil, true).and_return(true)
         expect(DRC).to receive(:bput).and_return('is not required to continue crafting')
         expect(DRCI).to receive(:put_away_item?).with('leather strips', 'backpack')
         forge_instance.send(:assemble_part)
@@ -923,7 +923,7 @@ RSpec.describe Forge do
       it 'exits with error when part not found' do
         Flags['forge-assembly'] = ['full match', 'wooden', 'hilt']
         $right_hand = nil
-        allow(DRCI).to receive(:get_item?).with('wooden hilt').and_return(false)
+        allow(DRCC).to receive(:get_crafting_item).with('wooden hilt', 'backpack', nil, nil, true).and_return(false)
         expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: Missing wooden hilt. Cannot continue assembly.')
         expect { forge_instance.send(:assemble_part) }.to raise_error(SystemExit)
       end
@@ -1584,7 +1584,7 @@ RSpec.describe Forge do
         it 'assembles a part into it by id' do
           stub_flags_class
           Flags['forge-assembly'] = ['full match', 'large', 'padding']
-          allow(DRCI).to receive(:get_item?).with('large padding').and_return(true)
+          allow(DRCC).to receive(:get_crafting_item).with('large padding', 'backpack', nil, nil, true).and_return(true)
           expect(DRC).to receive(:bput).with('assemble #102091306 with my large padding', any_args).and_return('affix it securely in place')
           forge_instance.send(:assemble_part)
         end
@@ -1994,15 +1994,15 @@ RSpec.describe Forge do
         end
       end
 
-      describe '#held_ingot_name' do
+      describe '#held_name' do
         it 'is the leftover ingot id the hand shows' do
           $right_hand = 'agonite ingot'
           $hand_ids['agonite ingot'] = '38751059'
-          expect(forge_instance.send(:held_ingot_name, 'agonite ingot')).to eq('#38751059')
+          expect(forge_instance.send(:held_name, 'agonite ingot')).to eq('#38751059')
         end
 
         it 'is the ingot name when the hand shows no id' do
-          expect(forge_instance.send(:held_ingot_name, 'agonite ingot')).to eq('agonite ingot')
+          expect(forge_instance.send(:held_name, 'agonite ingot')).to eq('agonite ingot')
         end
       end
 
@@ -2154,6 +2154,66 @@ RSpec.describe Forge do
             expect(forge_instance.send(:opening_command)).to be_nil
             expect(forge_instance.instance_variable_get(:@command)).to eq('analyze my hauberk')
           end
+        end
+      end
+
+      # 2026-12-22 player log: smith put the paddings in the bag by id
+      # (#102069626, #102069706, #102069753); forge got them with `get my
+      # large padding` and assembled `with my large padding`.
+      describe 'the assembly parts by id' do
+        before do
+          stub_flags_class
+          $left_hand = 'agonite ring hauberk'
+          $right_hand = nil
+          $hand_ids.merge!('agonite ring hauberk' => '102091306', 'large cloth padding' => '102069626', 'some leather strips' => '55')
+        end
+
+        it 'gets the part through DRCC, which goes by the id it remembers, and assembles with it by id' do
+          Flags['forge-assembly'] = ['full match', 'large', 'padding']
+          expect(DRCC).to receive(:get_crafting_item).with('large padding', 'backpack', nil, nil, true) { $right_hand = 'large cloth padding' }
+          expect(DRC).to receive(:bput).with('assemble #102091306 with #102069626', any_args).and_return('affix it securely in place')
+          forge_instance.send(:assemble_part)
+        end
+
+        it 'assembles with "my <part>" when the hand shows no id for it' do
+          Flags['forge-assembly'] = ['full match', 'large', 'padding']
+          $hand_ids.delete('large cloth padding')
+          allow(DRCC).to receive(:get_crafting_item) { $right_hand = 'large cloth padding' }
+          expect(DRC).to receive(:bput).with('assemble #102091306 with my large padding', any_args).and_return('affix it securely in place')
+          forge_instance.send(:assemble_part)
+        end
+
+        it 'puts a part the game does not need away by id' do
+          Flags['forge-assembly'] = ['full match', 'leather strips']
+          allow(DRCC).to receive(:get_crafting_item) { $right_hand = 'some leather strips' }
+          allow(DRC).to receive(:bput).and_return('is not required to continue crafting')
+          expect(DRCI).to receive(:put_away_item?).with('#55', 'backpack')
+          forge_instance.send(:assemble_part)
+        end
+
+        it 'stops, naming the part, when DRCC cannot get it' do
+          Flags['forge-assembly'] = ['full match', 'small', 'padding']
+          allow(DRCC).to receive(:get_crafting_item).and_return(false)
+          allow(DRCC).to receive(:stow_crafting_item)
+          allow(DRC).to receive(:bput)
+          expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: Missing small padding. Cannot continue assembly.')
+          expect { forge_instance.send(:assemble_part) }.to raise_error(SystemExit)
+        end
+
+        it 'gets each of two parts of one kind on its own' do
+          Flags['forge-assembly'] = ['full match', 'small', 'padding']
+          $hand_ids['small cloth padding'] = '102069706'
+          got = 0
+          allow(DRCC).to receive(:get_crafting_item) do
+            got += 1
+            Flags['forge-assembly'] = ['full match', 'small', 'padding'] if got == 1
+            $hand_ids['small cloth padding'] = got == 1 ? '102069706' : '102069753'
+            $right_hand = 'small cloth padding'
+          end
+          commands = []
+          allow(DRC).to receive(:bput) { |command, *| commands << command && 'affix it securely in place' }
+          forge_instance.send(:assemble_part)
+          expect(commands).to eq(['assemble #102091306 with #102069706', 'assemble #102091306 with #102069753'])
         end
       end
 
@@ -2318,7 +2378,7 @@ RSpec.describe Forge do
       def assembled_part
         part = nil
         $right_hand = nil
-        allow(DRCI).to receive(:get_item?) { |name| part = name }
+        allow(DRCC).to receive(:get_crafting_item) { |name, *| part = name }
         allow(DRC).to receive(:bput).and_return('affix it securely in place')
         forge_instance.send(:assemble_part)
         part
