@@ -31,12 +31,15 @@ describe 'AttackProcess#attack_thrown' do
     double('game_state',
            thrown_attack_verb: verb,
            offhand?: offhand,
+           ignored_npcs: [],
            weapon_name: 'frying pan',
            thrown_retrieve_verb: 'get my frying pan',
            action_taken: :action_taken)
   end
 
   before do
+    # The throw names a live creature by id, last; the id is a fixture.
+    Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'mage', 'grey clay mage')])
     # The retrieve step's bput returns a benign "picked it up" outcome.
     allow(DRC).to receive(:bput).and_return('You pick up')
   end
@@ -53,7 +56,7 @@ describe 'AttackProcess#attack_thrown' do
   end
 
   it 'matches the throw success line from #7529 even when no roundtime is printed' do
-    matchers = attack_matchers_for('lob left') do
+    matchers = attack_matchers_for('lob left #46502818') do
       attack_process.send(:attack_thrown, build_game_state(verb: 'lob', offhand: true))
     end
 
@@ -69,7 +72,7 @@ describe 'AttackProcess#attack_thrown' do
   { 'lob' => 'you lob a pan at a mage', 'throw' => 'you throw a pan at a mage',
     'hurl' => 'you hurl a pan at a mage' }.each do |verb, success_line|
     it "matches the '#{verb}' success text for a mainhand throw" do
-      matchers = attack_matchers_for(verb) do
+      matchers = attack_matchers_for("#{verb} #46502818") do
         attack_process.send(:attack_thrown, build_game_state(verb: verb, offhand: false))
       end
 
@@ -102,12 +105,15 @@ describe 'AttackProcess#attack_thrown with blades' do
     double('game_state',
            thrown_attack_verb: 'throw',
            offhand?: false,
+           ignored_npcs: [],
            weapon_name: 'blades',
            thrown_retrieve_verb: 'get my blades',
            action_taken: :action_taken)
   end
 
   before do
+    # The throw names a live creature by id, last; the id is a fixture.
+    Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
     allow(attack_process).to receive(:waitrt?)
     allow(DRC).to receive(:message)
   end
@@ -137,7 +143,7 @@ describe 'AttackProcess#attack_thrown with blades' do
   it "stops sending 'stow blade' after 3 replies it does not recognise, and still retrieves" do
     sent, result = run_with_stow_replies([])
 
-    expect(sent).to eq(['throw', 'stow blade', 'stow blade', 'stow blade', 'get my blades'])
+    expect(sent).to eq(['throw #46502818', 'stow blade', 'stow blade', 'stow blade', 'get my blades'])
     expect(result).to eq(:action_taken)
   end
 
@@ -160,7 +166,7 @@ describe 'AttackProcess#attack_thrown with blades' do
   it "stops at once on 'Stow what'" do
     sent, = run_with_stow_replies(['Stow what?'])
 
-    expect(sent).to eq(['throw', 'stow blade', 'get my blades'])
+    expect(sent).to eq(['throw #46502818', 'stow blade', 'get my blades'])
   end
 
   it 'does not count pick-ups against the cap: two unrecognised replies among pick-ups still finish' do
@@ -199,7 +205,7 @@ describe 'AttackProcess#attack_thrown with blades' do
   it "stops at once on a lowercase 'stow what?' (bput matches case-insensitively)" do
     sent, = run_with_stow_replies(['stow what?'])
 
-    expect(sent).to eq(['throw', 'stow blade', 'get my blades'])
+    expect(sent).to eq(['throw #46502818', 'stow blade', 'get my blades'])
     expect(DRC).not_to have_received(:message)
   end
 
@@ -213,8 +219,8 @@ describe 'AttackProcess#attack_thrown with blades' do
   it "gives up for the run: a later throw skips 'stow blade', goes straight to the retrieve, and says nothing more" do
     sent, result = run_with_stow_replies([], throws: 2)
 
-    expect(sent).to eq(['throw', 'stow blade', 'stow blade', 'stow blade', 'get my blades',
-                        'throw', 'get my blades'])
+    expect(sent).to eq(['throw #46502818', 'stow blade', 'stow blade', 'stow blade', 'get my blades',
+                        'throw #46502818', 'get my blades'])
     expect(result).to eq(:action_taken)
     expect(DRC).to have_received(:message).once
     expect(DRC).to have_received(:message).with(/skipping 'stow blade' for the rest of this run/)
@@ -224,7 +230,7 @@ describe 'AttackProcess#attack_thrown with blades' do
     sent, = run_with_stow_replies(Array.new(60, 'You pick up a steel blade'), throws: 2)
 
     expect(sent.count('stow blade')).to eq(20)
-    expect(sent.last(2)).to eq(['throw', 'get my blades'])
+    expect(sent.last(2)).to eq(['throw #46502818', 'get my blades'])
     expect(DRC).to have_received(:message).once
   end
 
@@ -232,8 +238,8 @@ describe 'AttackProcess#attack_thrown with blades' do
     sent, = run_with_stow_replies(['You pick up a steel blade', 'You put your blades in your pouch',
                                    'You pick up a steel blade', 'You put your blades in your pouch'], throws: 2)
 
-    expect(sent).to eq(['throw', 'stow blade', 'stow blade', 'get my blades',
-                        'throw', 'stow blade', 'stow blade', 'get my blades'])
+    expect(sent).to eq(['throw #46502818', 'stow blade', 'stow blade', 'get my blades',
+                        'throw #46502818', 'stow blade', 'stow blade', 'get my blades'])
     expect(DRC).not_to have_received(:message)
   end
 
