@@ -1797,6 +1797,10 @@ module Harness
         words.all? { |word| item_words.include?(word) }
       end
 
+      # lich-5's DRCI.stored_ids(name, container, snapshot:): the ids of the
+      # items directly in a container that a name means, from a feed
+      # snapshot. Specs stub the ids they need.
+      def stored_ids(*_args, **_opts); []; end
       def stow_hand(*_args); true; end
       def stow_hands(*_args); true; end
       def untie_item?(*_args); true; end
