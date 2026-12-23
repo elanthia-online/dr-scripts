@@ -24268,6 +24268,75 @@ RSpec.describe LootProcess do
       %w[container-full ct-pouch-full pouch-needs-tie].each { |key| Flags[key] = nil }
     end
 
+    # #8480: the container fills on the first of two senci nuggets. The first pass
+    # used to stow and drop both; the next pass already skipped the item.
+    context 'when the container fills partway through a pass' do
+      let(:full) { "There isn't any more room in the backpack for that." }
+      let(:blocked) { [] }
+
+      def blocking_game_state
+        gs = build_game_state
+        allow(gs).to receive(:unlootable) { |noun| blocked << noun }
+        allow(gs).to receive(:lootable?) { |noun| !blocked.include?(noun) }
+        gs
+      end
+
+      def two_nuggets_and_a_sapphire
+        room_holds(ground_item('38900101', 'senci nugget'), ground_item('38900102', 'senci nugget'),
+                   ground_item('38900536', 'tiny pink sapphire'))
+      end
+
+      it 'leaves the second nugget on the ground once the first filled the container, and still stows the sapphire' do
+        two_nuggets_and_a_sapphire
+        instance = build_loot_process(lootables: %w[nugget sapphire])
+
+        loot_with_replies(instance, blocking_game_state, 'stow #38900101' => full, 'drop #38900101' => 'You drop') do |command|
+          Flags['container-full'] = true if command == 'stow #38900101'
+        end
+
+        expect(sent).to eq(['stow #38900101', 'drop #38900101', 'stow #38900536'])
+        expect(blocked).to eq(['nugget'])
+      end
+
+      # OSXLich-Doug's F15 on #8510: two crates found by name only, a worn crate takes
+      # "stow crate", the re-stow by the longer name finds the container full. That
+      # blocked "ironwood crate", while the queue asked about "crate".
+      it 'leaves the other queued crate once the re-stow by its longer name filled the container' do
+        $room_loot = []
+        DRRoom.room_objs = ['moldy ironwood crate', 'moldy ironwood crate', 'tiny pink sapphire']
+        instance = build_loot_process(lootables: %w[crate sapphire], box_nouns: ['crate'])
+        gs = blocking_game_state
+
+        loot_with_replies(instance, gs, 'stow crate' => 'But that is already in your inventory.',
+                                        'stow ironwood crate' => full, 'drop ironwood crate' => 'You drop') do |command|
+          Flags['container-full'] = true if command == 'stow ironwood crate'
+        end
+
+        expect(sent).to eq(['stow crate', 'stow ironwood crate', 'drop ironwood crate', 'stow sapphire'])
+        expect(blocked).to contain_exactly('ironwood crate', 'crate')
+      end
+
+      it 'stows both nuggets when the container has room' do
+        two_nuggets_and_a_sapphire
+        instance = build_loot_process(lootables: %w[nugget sapphire])
+
+        loot_with_replies(instance, blocking_game_state)
+
+        expect(sent).to eq(['stow #38900101', 'stow #38900102', 'stow #38900536'])
+      end
+
+      it 'stows nothing of the item on the next pass either' do
+        two_nuggets_and_a_sapphire
+        instance = build_loot_process(lootables: ['nugget'])
+        gs = blocking_game_state
+        blocked << 'nugget'
+
+        loot_with_replies(instance, gs)
+
+        expect(sent).to eq([])
+      end
+    end
+
     it 'stows each lootable item by its id, in the order of the lootables list' do
       room_holds(ground_item('38900810', 'tiny mint green bloodstone'), ground_item('38900536', 'tiny pink sapphire'))
       instance = build_loot_process(lootables: %w[sapphire bloodstone])
