@@ -580,12 +580,116 @@ class Forge
   # finished item's new id once the game hands it back ("Applying the final
   # touches", 2026-12-22 player log: the ring hauberk forged from ingot
   # #102051383 was #102091306 when done). Nil when it is not held, or when
-  # both hands hold something @item names (a tool sharing its noun), so a
-  # command never picks one of two by guessing.
+  # both hands hold something @item names, so a command never picks one of
+  # two by guessing.
+  #
+  # The forging tools in hand ({#held_tool_ids}) are never taken for the
+  # item: while a hammer, a mallet or a pair of tongs is forged, the hammer
+  # and tongs in hand share its noun, and the item lies on the anvil. A
+  # held object with the item's own known id (@item_id) is the item even
+  # when a tool name matches it, as for a pair of tongs being forged with
+  # no tongs out.
+  #
+  # The id is also kept as @item_id, the id {#placed_item_ref} names the
+  # item by once it is put down on the anvil or the forge.
   #
   # @return [String, nil] the id, without "#"
   def held_item_id
-    DRCI.held_id(@item)
+    id = DRCI.held_id(@item, except: held_tool_ids - [@item_id])
+    @item_id = id if id
+    id
+  end
+
+  # The names swap_tool fetches the forging tools by. The configured
+  # forging_tools can't stand in for them: the default list names "tong"
+  # and "bellow", which never match a held pair of tongs or set of bellows.
+  # @return [Array<String>]
+  FORGING_TOOL_NAMES = %w[tongs shovel pliers bellows brush oil stamp].freeze
+
+  # The ids of the forging tools in hand: the hammer and each of
+  # FORGING_TOOL_NAMES that names exactly one held item. A tool name that
+  # also matches the held item (forging a pair of tongs with no tongs out)
+  # gives that item's id; held_item_id keeps it when it is the item's own
+  # known id, and otherwise names the item by noun, as before.
+  #
+  # @return [Array<String>] ids, without "#"
+  def held_tool_ids
+    [@hammer, *FORGING_TOOL_NAMES].compact.filter_map { |tool| DRCI.held_id(tool) }.uniq
+  end
+
+  # Whether the item being forged is in a hand. DRCI.in_hands? goes by the
+  # noun, so while a hammer is forged the hammer in hand answered for it:
+  # handle_pounding put the tool on the anvil and the progress report
+  # analyzed it. Now a held id the item has ({#held_item_id}) says yes; a
+  # single held match that held_item_id left out while the item's own id
+  # is known is a tool, so no; otherwise (no id known yet, no ids in the
+  # hands, two held items of the noun) the noun decides, as before.
+  #
+  # @return [Boolean]
+  def item_in_hand?
+    return true if held_item_id
+    return false if @item_id && DRCI.held_id(@item)
+
+    DRCI.in_hands?(@item)
+  end
+
+  # How a command names the item being forged while it lies on the anvil
+  # or the forge: "#<id>", the id it had when last seen in a hand
+  # ({#held_item_id}); the item keeps that id while it is worked (2026-12-22
+  # player log: the hauberk put on the anvil as #102051383 was pounded,
+  # turned, picked up and pulled under that id until it was finished).
+  # The bare item name, as before, when no id is known: a resume that finds
+  # the item on the anvil, or after the game could not find it by id
+  # ({#forget_item_id}).
+  #
+  # @return [String] e.g. "#102051383", or "hauberk"
+  def placed_item_ref
+    @item_id ? "##{@item_id}" : @item
+  end
+
+  # Whether a command named the item by the id {#placed_item_ref} or
+  # {#held_item_ref} gives.
+  #
+  # @param command [String, nil]
+  # @return [Boolean]
+  def names_item_id?(command)
+    !@item_id.nil? && command.to_s.match?(/(?:\A|\s)##{@item_id}(?:\s|\z)/)
+  end
+
+  # Drops the item's id after the game could not find the item by it, so
+  # the commands that follow name it by its noun again. A later look at
+  # the hands that finds it there gives it an id again.
+  #
+  # @return [void]
+  def forget_item_id
+    info_log("The game could not find the #{@item} as ##{@item_id}; naming it #{@item} from here on.")
+    @item_id = nil
+  end
+
+  # Whether a get's reply says the game found nothing to get. DRC.bput
+  # makes a String pattern a Regexp, so the "?" of GET_FAILURE_PATTERN
+  # ("What were you referring to?") is a quantifier and the text it gives
+  # back has no question mark: `result == GET_FAILURE_PATTERN` was never
+  # true in the game, and its "Failed to get" lines never showed.
+  #
+  # @param result [String, nil] the reply bput gave back
+  # @return [Boolean]
+  def get_failed?(result)
+    result.to_s.match?(/\AWhat were you referring to/i)
+  end
+
+  # Gets the item being forged from where it lies ("from anvil", "on
+  # forge"), by id when one is known and by its noun when the game can't
+  # find that id.
+  #
+  # @param location [String] e.g. "from anvil", "on forge"
+  # @return [String] the game's reply, GET_SUCCESS_PATTERN or GET_FAILURE_PATTERN
+  def get_placed_item(location)
+    result = DRC.bput("get #{placed_item_ref} #{location}", GET_SUCCESS_PATTERN, GET_FAILURE_PATTERN)
+    return result unless get_failed?(result) && @item_id
+
+    forget_item_id
+    DRC.bput("get #{@item} #{location}", GET_SUCCESS_PATTERN, GET_FAILURE_PATTERN)
   end
 
   # How a command names the item being forged while it is in a hand:
@@ -658,9 +762,9 @@ class Forge
     # crafted "wide shovel" -- is left in hand to be confused with the item we
     # are about to pick up.
     stow_both_hands
-    result = DRC.bput("get #{@item} #{location}", GET_SUCCESS_PATTERN, GET_FAILURE_PATTERN)
-    if result == GET_FAILURE_PATTERN
-      error_log("Failed to get #{@item} from #{location} for #{context}.")
+    result = get_placed_item(location)
+    if get_failed?(result)
+      error_log("Failed to get #{@item} #{location} for #{context}.")
     end
     ensure_item_in_left_hand
     true
@@ -910,14 +1014,14 @@ class Forge
   #
   # @return [String]
   def pound_command
-    "pound #{@item} on anvil with my #{@hammer}"
+    "pound #{placed_item_ref} on anvil with my #{@hammer}"
   end
 
   # Turn the item on the forge with the tongs (tempering).
   #
   # @return [String]
   def temper_turn_command
-    "turn #{@item} on forge with my tongs"
+    "turn #{placed_item_ref} on forge with my tongs"
   end
 
   # Push the grindstone with the item (grinding, lightening, honing).
@@ -1126,7 +1230,7 @@ class Forge
   #   - :percent [Integer] completion percentage (0-100), 99 for "final stage"
   #   - :quality [String, nil] current quality assessment
   def analyze_progress
-    location = DRCI.in_hands?(@item) ? held_item_ref : "#{@item} #{@location}"
+    location = item_in_hand? ? held_item_ref : "#{placed_item_ref} #{@location}"
     result = DRC.bput("analyze #{location}",
                       ANALYZE_PROGRESS_PATTERN,
                       ANALYZE_QUALITY_PATTERN,
@@ -1283,7 +1387,7 @@ class Forge
     @home_tool = @hammer
     @recipe_name = 'metal thing'
     @home_action = :pound
-    @command = "analyze #{@item} on anvil"
+    @command = "analyze #{placed_item_ref} on anvil"
     @location = 'on anvil'
   end
 
@@ -1303,7 +1407,7 @@ class Forge
     @home_tool = 'tongs'
     @home_action = :temper_turn
     @stamp = false
-    @command = "analyze #{@item} on forge"
+    @command = "analyze #{placed_item_ref} on forge"
     @location = 'on forge'
   end
 
@@ -1459,7 +1563,7 @@ class Forge
     when OIL_EMPTY_PATTERN
       handle_oil_empty
     when ITEM_NOT_FOUND_PATTERN
-      cleanup_and_exit('Could not find item or tool. Check your setup.')
+      handle_item_not_found
     when INGREDIENTS_PATTERN
       assemble_part
     when FINAL_TOUCHES_PATTERN
@@ -1472,6 +1576,25 @@ class Forge
   # @!endgroup
 
   # @!group Work Result Handlers
+
+  # Handle "I could not find what you were referring to". When the command
+  # named the item by an id the game no longer finds, the id is dropped
+  # and the routine goes back to its home command, now naming the item by
+  # its noun; the game's reply to that says what the item needs next.
+  # Any other command stops the script, as before, and so does one that
+  # named the item by an id a hand still shows: that id is good, so
+  # something else is missing, and naming the item again would only read
+  # the same id back from the hand and loop.
+  #
+  # @return [void]
+  # @raise [SystemExit] when the command did not name the item by id, or
+  #   the item is in hand under that id
+  def handle_item_not_found
+    cleanup_and_exit('Could not find item or tool. Check your setup.') if !names_item_id?(@command) || DRCI.held_ids.include?(@item_id)
+
+    forget_item_id
+    @command = home_command
+  end
 
   # Handle tool not suitable for current state.
   #
@@ -1526,7 +1649,7 @@ class Forge
   # @return [void]
   def handle_tongs_turn
     ready_hammer_with_tongs
-    @command = "turn #{@item} on anvil with my tongs"
+    @command = "turn #{placed_item_ref} on anvil with my tongs"
   end
 
   # Handle item needs cooling in slack tub.
@@ -1554,7 +1677,7 @@ class Forge
   #
   # @return [void]
   def handle_pounding
-    DRC.bput("put #{held_item_ref} on anvil", PUT_SUCCESS_PATTERN) if DRCI.in_hands?(@item)
+    DRC.bput("put #{held_item_ref} on anvil", PUT_SUCCESS_PATTERN) if item_in_hand?
     ready_hammer_with_tongs
     @command = pound_command
   end
@@ -1599,9 +1722,9 @@ class Forge
       # leaving it in the other hand makes the following get/swap grab the wrong
       # one and tie the finished item to the belt.
       stow_both_hands
-      result = DRC.bput("get #{@item} #{@location}", GET_SUCCESS_PATTERN, GET_FAILURE_PATTERN)
-      if result == GET_FAILURE_PATTERN
-        error_log("Failed to get #{@item} from #{@location} for oiling.")
+      result = get_placed_item(@location)
+      if get_failed?(result)
+        error_log("Failed to get #{@item} #{@location} for oiling.")
       end
     end
     ensure_item_in_left_hand
@@ -1623,8 +1746,8 @@ class Forge
   #
   # @return [void]
   def handle_handle_assembly
-    result = DRC.bput("get #{@item} from anvil", GET_SUCCESS_PATTERN, GET_FAILURE_PATTERN)
-    if result == GET_FAILURE_PATTERN
+    result = get_placed_item('from anvil')
+    if get_failed?(result)
       error_log("Failed to get #{@item} from anvil for handle assembly.")
     end
     ensure_item_in_left_hand
