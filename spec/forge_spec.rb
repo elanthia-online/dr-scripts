@@ -1228,6 +1228,117 @@ RSpec.describe Forge do
       end
     end
 
+    # 2026-12-22 player log: the temper's second put left the mallet on the
+    # forge and got "Your lack of knowledge of the Metal Weapon Tempering
+    # technique prevents you from proceeding."; forge then sent `put
+    # #103278192 on #103206474` 44 times, each "What were you referring to?",
+    # until it was killed.
+    describe 'replies forge must not loop on' do
+      let(:technique) { 'Your lack of knowledge of the Metal Weapon Tempering technique prevents you from proceeding' }
+
+      before do
+        forge_instance.instance_variable_set(:@item, 'mallet')
+        forge_instance.instance_variable_set(:@recipe_name, 'temper')
+        forge_instance.instance_variable_set(:@location, 'on forge')
+        forge_instance.instance_variable_set(:@item_id, '103278192')
+        forge_instance.instance_variable_set(:@home_action, :temper_turn)
+        allow(forge_instance).to receive(:magic_cleanup)
+        allow(DRCC).to receive(:stow_crafting_item)
+      end
+
+      it 'waits for the technique refusal and the bare "What were you referring to" in the work command' do
+        forge_instance.instance_variable_set(:@command, 'turn mallet on forge with my tongs')
+        sent = nil
+        allow(DRC).to receive(:bput) { |*args| sent = args }
+        forge_instance.send(:execute_work_command)
+        expect(sent.first).to eq('turn mallet on forge with my tongs')
+        expect(sent).to include(Forge::TECHNIQUE_MISSING_PATTERN, 'What were you referring to')
+      end
+
+      describe 'a missing technique' do
+        it 'picks the item back up off the forge, then stops through its cleanup, naming the technique' do
+          expect(DRC).to receive(:bput).with('get #103278192 on forge', any_args).ordered.and_return('You get')
+          expect(forge_instance).to receive(:stow_both_hands).twice
+          expect(Lich::Messaging).to receive(:msg).with('bold', "Forge: You don't know the Metal Weapon Tempering technique, which temper needs. Learn it, then run forge again.")
+          expect { forge_instance.send(:handle_work_result, technique) }.to raise_error(SystemExit)
+        end
+
+        it 'gets nothing back when the item is already in hand' do
+          $left_hand = 'steel mallet'
+          $hand_ids = { 'steel mallet' => '103278192' }
+          expect(DRC).not_to receive(:bput).with(/\Aget /, any_args)
+          allow(Lich::Messaging).to receive(:msg)
+          expect { forge_instance.send(:handle_work_result, technique) }.to raise_error(SystemExit)
+        end
+
+        it 'gets nothing back for a routine that never puts the item down' do
+          forge_instance.instance_variable_set(:@location, nil)
+          expect(DRC).not_to receive(:bput).with(/\Aget /, any_args)
+          allow(Lich::Messaging).to receive(:msg)
+          expect { forge_instance.send(:handle_work_result, technique) }.to raise_error(SystemExit)
+        end
+
+        it 'says where the item is when it cannot be picked back up' do
+          allow(DRC).to receive(:bput).and_return('What were you referring to')
+          expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: Could not pick the mallet back up; it is still on forge.')
+          allow(Lich::Messaging).to receive(:msg).with('plain', anything)
+          allow(Lich::Messaging).to receive(:msg).with('bold', /technique/)
+          expect { forge_instance.send(:handle_work_result, technique) }.to raise_error(SystemExit)
+        end
+
+        it 'stops on the live sequence: the temper starts, the put is refused, the mallet comes back' do
+          $left_hand = 'steel mallet'
+          $hand_ids = { 'steel mallet' => '103278192' }
+          forge_instance.send(:handle_work_result, Forge::TEMPER_START_PATTERN)
+          expect(forge_instance.instance_variable_get(:@command)).to eq('put #103278192 on the forge')
+
+          $left_hand = nil # the put left it on the forge
+          expect(DRC).to receive(:bput).with('get #103278192 on forge', any_args).and_return('You get')
+          allow(Lich::Messaging).to receive(:msg)
+          expect { forge_instance.send(:handle_work_result, technique) }.to raise_error(SystemExit)
+        end
+      end
+
+      describe '"What were you referring to"' do
+        it 'is a not-found: a command naming the item by id falls back to the home command by noun' do
+          forge_instance.instance_variable_set(:@command, 'put #103278192 on the forge')
+          allow(Lich::Messaging).to receive(:msg)
+          forge_instance.send(:handle_work_result, 'What were you referring to')
+          expect(forge_instance.instance_variable_get(:@command)).to start_with('turn mallet on forge with ')
+        end
+
+        it 'stops when the command named nothing by id' do
+          forge_instance.instance_variable_set(:@command, 'push tub')
+          allow(Lich::Messaging).to receive(:msg)
+          expect { forge_instance.send(:handle_work_result, 'What were you referring to') }.to raise_error(SystemExit)
+        end
+      end
+
+      describe 'replies forge does not know' do
+        before do
+          forge_instance.instance_variable_set(:@command, 'push #102971341')
+          forge_instance.instance_variable_set(:@location, nil)
+          allow(Lich::Messaging).to receive(:msg)
+        end
+
+        it 'sends the command again for the first two, and stops on the third in a row' do
+          2.times { forge_instance.send(:handle_work_result, 'Something new happens.') }
+          expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: The game answered `push #102971341` 3 times in a row with nothing forge knows (no reply). Stopping.')
+          expect { forge_instance.send(:handle_work_result, '') }.to raise_error(SystemExit)
+        end
+
+        it 'counts only replies in a row: a known one starts the count again' do
+          allow(forge_instance).to receive(:waitrt?)
+          allow(forge_instance).to receive(:swap_tool)
+          allow(DRCC).to receive(:get_adjust_tongs?)
+          stub_flags_class
+          2.times { forge_instance.send(:handle_work_result, nil) }
+          forge_instance.send(:handle_work_result, Forge::ROUNDTIME_PATTERN)
+          expect { 2.times { forge_instance.send(:handle_work_result, nil) } }.not_to raise_error
+        end
+      end
+    end
+
     # 2026-12-22 player log: `get my weaponsmithing book` got "What were you
     # referring to?", and DRCC stopped forge from inside get_crafting_item,
     # after smith had already walked to the shops and back.

@@ -236,6 +236,23 @@ class Forge
   # @return [String]
   ITEM_NOT_FOUND_PATTERN = 'I could not find what you were referring to'
 
+  # The game's refusal when the character lacks the technique a step needs
+  # (2026-12-22 player log, the first put of a temper: "Your lack of
+  # knowledge of the Metal Weapon Tempering technique prevents you from
+  # proceeding."). Captures the technique's name.
+  # @return [Regexp]
+  TECHNIQUE_MISSING_PATTERN = /Your lack of knowledge of the (.+?) technique prevents you from proceeding/
+
+  # The game's reply when the command names nothing it can find, as bput
+  # gives it back (no "?": bput's String-to-Regexp makes it a quantifier).
+  # @return [String]
+  WORK_REFERENCE_MISSING_PATTERN = 'What were you referring to'
+
+  # How many replies in a row forge may get that match nothing it handles
+  # before it stops, rather than send the same command for good.
+  # @return [Integer]
+  MAX_UNRECOGNIZED_REPLIES = 3
+
   # Pattern indicating oil container is empty
   # @return [String]
   OIL_EMPTY_PATTERN = 'Pour what'
@@ -1793,6 +1810,8 @@ class Forge
                  HANDLE_ASSEMBLY_PATTERN,
                  INGOT_TOO_SMALL_PATTERN,
                  ITEM_NOT_FOUND_PATTERN,
+                 WORK_REFERENCE_MISSING_PATTERN,
+                 TECHNIQUE_MISSING_PATTERN,
                  INGREDIENTS_PATTERN,
                  OIL_EMPTY_PATTERN,
                  FINAL_TOUCHES_PATTERN,
@@ -1841,15 +1860,20 @@ class Forge
       cleanup_and_exit('You need a larger ingot to forge this item.')
     when OIL_EMPTY_PATTERN
       handle_oil_empty
-    when ITEM_NOT_FOUND_PATTERN
+    when ITEM_NOT_FOUND_PATTERN, WORK_REFERENCE_MISSING_PATTERN
       handle_item_not_found
+    when TECHNIQUE_MISSING_PATTERN
+      handle_missing_technique(result)
     when INGREDIENTS_PATTERN
       assemble_part
     when FINAL_TOUCHES_PATTERN
       complete_crafting
     when ROUNDTIME_PATTERN
       handle_roundtime
+    else
+      return handle_unrecognized_reply(result)
     end
+    @unrecognized_replies = 0
   end
 
   # @!endgroup
@@ -1873,6 +1897,52 @@ class Forge
 
     forget_item_id
     @command = home_command
+  end
+
+  # Handle a step the character lacks the technique for: fatal, since no
+  # retry teaches it. The item is picked back up first when it lies on the
+  # forge or anvil (2026-12-22 player log: the mallet was on the forge
+  # when the temper was refused, and forge then sent `put #103278192 on
+  # #103206474` 44 times, each answered "What were you referring to?"),
+  # then forge stops through its own cleanup, naming the technique.
+  #
+  # @param result [String] the refusal bput gave back
+  # @return [void]
+  # @raise [SystemExit] always
+  def handle_missing_technique(result)
+    technique = result.to_s[TECHNIQUE_MISSING_PATTERN, 1] || 'needed'
+    retrieve_placed_item
+    cleanup_and_exit("You don't know the #{technique} technique, which #{@recipe_name} needs. Learn it, then run forge again.")
+  end
+
+  # Pick the item back up from the forge or anvil before forge stops, so
+  # it isn't left there. Nothing to do when it is in hand or the routine
+  # never puts it down (@location nil).
+  #
+  # @return [void]
+  def retrieve_placed_item
+    return if @location.nil? || item_in_hand?
+
+    stow_both_hands
+    return unless get_failed?(get_placed_item(@location))
+
+    error_log("Could not pick the #{@item} back up; it is still #{@location}.")
+  end
+
+  # Handle a reply that matches nothing forge handles (or no reply). The
+  # command is sent again, as before, but after MAX_UNRECOGNIZED_REPLIES in
+  # a row forge stops through its cleanup instead of looping for good.
+  #
+  # @param result [String, nil] what bput gave back
+  # @return [void]
+  # @raise [SystemExit] on the MAX_UNRECOGNIZED_REPLIES-th in a row
+  def handle_unrecognized_reply(result)
+    @unrecognized_replies = (@unrecognized_replies || 0) + 1
+    return if @unrecognized_replies < MAX_UNRECOGNIZED_REPLIES
+
+    reply = result.to_s.empty? ? 'no reply' : result
+    retrieve_placed_item
+    cleanup_and_exit("The game answered `#{@command}` #{MAX_UNRECOGNIZED_REPLIES} times in a row with nothing forge knows (#{reply}). Stopping.")
   end
 
   # Handle tool not suitable for current state.
