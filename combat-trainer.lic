@@ -67,9 +67,6 @@ end
 # gone or dead, drops it and tries the next one, a few times at most.
 # {.target_reply} reads those answers from {TARGET_REPLIES}.
 module CTTargets
-  # The command that turns to whichever creature the game picks next.
-  FACE_NEXT = 'face next'
-
   # FACE #<id> turned to the creature: 'You turn to face a jeol moradu,
   # leaving the jeol moradu on your flank at melee!'. The reply patterns here
   # admit other game text before the message but no quote, so another
@@ -239,17 +236,6 @@ module CTTargets
     unignored(ignored_npcs).find { |creature| !skip_ids.include?(creature.id) }
   end
 
-  # The first creature in {.unignored} with exactly this noun.
-  #
-  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
-  # @param noun [String] a creature noun, e.g. a spell's or battle cry's
-  #   target_enemy setting
-  # @return [Lich::DragonRealms::CreatureInstance, nil] nil when no
-  #   selectable creature has that noun
-  def self.with_noun(ignored_npcs, noun)
-    unignored(ignored_npcs).find { |creature| creature.noun == noun }
-  end
-
   # Whether the creature with this id is known to the creature registry and
   # flagged dead. A creature the registry does not know (gone, or a nil id)
   # is not dead.
@@ -259,15 +245,6 @@ module CTTargets
   def self.dead?(id)
     creature = Lich::DragonRealms::Creature[id]
     creature ? creature.crtr_flag?(:dead) : false
-  end
-
-  # Sends FACE NEXT and waits for one of +replies+.
-  #
-  # @param replies [Array<String, Regexp>] the reply patterns the caller acts on
-  # @return [String] what DRC.bput matched, '' when no reply came in time
-  # @note Sends a game command.
-  def self.face_next(*replies)
-    DRC.bput(FACE_NEXT, *replies)
   end
 
   # A command aimed at a creature: +command+ (verb and any modifiers) with
@@ -439,6 +416,12 @@ module CTTargets
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
   # @param skip_ids [Array<Integer>] ids not to turn to, e.g. ones already
   #   turned to in this call
+  # @param prefer [Integer, nil] the id to turn to first while it can be
+  #   picked (see {.pickable}), e.g. the creature a battle cry went to; nil
+  #   turns to the first creature {.pickable} gives
+  # @param noun [String, nil] turn only to a creature with exactly this noun
+  #   (see {.pickable}), e.g. a battle cry's target_enemy setting; nil turns
+  #   to any
   # @return [Array(Symbol, Integer), Array(Symbol, nil)] the outcome and the
   #   id turned to: [:faced, id] when the game says it turned; [:hidden, nil]
   #   when no creature is left to turn to and a hidden one is in the room
@@ -446,8 +429,8 @@ module CTTargets
   #   nothing to turn to, every send drew a gone or dead reply, or no reply
   #   it knows came within {FACE_REPLY_TIMEOUT} seconds
   # @note Sends game commands (FACE #<id>).
-  def self.face_live(ignored_npcs, skip_ids = [])
-    target, reply = at_live(ignored_npcs, 'face', skip_ids) do |creature|
+  def self.face_live(ignored_npcs, skip_ids = [], prefer: nil, noun: nil)
+    target, reply = at_live(ignored_npcs, 'face', skip_ids, prefer: prefer, noun: noun) do |creature|
       face_reply = DRC.bput(command_at('face', creature.id), { 'timeout' => FACE_REPLY_TIMEOUT }, FACE_TURNED_REPLY, FACE_GONE_REPLY, FACE_DEAD_REPLY)
       Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(face_reply)
       face_reply
@@ -5874,15 +5857,38 @@ class AbilityProcess
       end
   end
 
-  def check_battle_cries(game_state, retries = 0)
+  # Roars or screams the next ready battle cry at a live creature by id, `<command> at
+  # #<id>`, once more than battle_cry_cooldown seconds have passed since the cooldown last
+  # started, and only while the character can face something.
+  #
+  # A cry is ready when a creature it can go to is in the room: one with the cry's
+  # target_enemy noun when it sets one, any creature otherwise, as long as it is live, hostile,
+  # not ignored, not hidden and named (CTTargets.pickable); and when the creature count from
+  # game_state.npcs is within its min_threshold and max_threshold. Of the ready cries, the
+  # first in battle_cry_cycle is used. With roar_helm_noun set, the character screams into the
+  # helm once before the cry. The creature is picked again right before the cry goes out
+  # (CTTargets.at_live), since the scream takes time; when it is gone by then, nothing more
+  # is sent this tick.
+  #
+  # When the game answers "You are not facing an enemy", the character turns to that creature
+  # by id (CTTargets.face_live, that creature first) and sends the cry once more, without
+  # screaming into the helm again. When nothing can be faced, the creature turned to is gone
+  # before the second cry, or the second cry is not facing an enemy either, the cry is not
+  # used up, so the cycle stays where it was, but the cooldown starts, so the cry waits
+  # battle_cry_cooldown seconds rather than trying again every tick.
+  # A cry that lands starts the cooldown and moves the cycle past that cry.
+  #
+  # @param game_state [GameState] the shared combat state (cooldown_timers, can_face?, npcs)
+  # @return [void]
+  # @note Sends game commands (scream <roar helm>, the cry, face #<id>) and waits for
+  #   roundtime.
+  def check_battle_cries(game_state)
     timer = game_state.cooldown_timers['Battle Cry']
     return unless !timer || (Time.now - timer).to_i > @battle_cry_cooldown
     return unless game_state.can_face?
 
-    Flags.reset('ct-battle-cry-not-facing')
-
     battle_cries = @battle_cries
-                   .select { |battle_cry| battle_cry['target_enemy'] ? CTTargets.with_noun(@ignored_npcs, battle_cry['target_enemy']) : true }
+                   .select { |battle_cry| CTTargets.pickable(@ignored_npcs, noun: battle_cry['target_enemy']) }
                    .select { |battle_cry| battle_cry['min_threshold'] ? game_state.npcs.length >= battle_cry['min_threshold'] : true }
                    .select { |battle_cry| battle_cry['max_threshold'] ? game_state.npcs.length <= battle_cry['max_threshold'] : true }
 
@@ -5892,42 +5898,68 @@ class AbilityProcess
     # Get the details about the selected battle cry
     battle_cry_data = battle_cries.find { |battle_cry| battle_cry['name'] == battle_cry_name }
 
-    if battle_cry_data
-      echo "Selected battle cry: #{battle_cry_data}" if $debug_mode_ct
-      echo "Using roar helm: #{@roar_helm_noun}" if @roar_helm_noun && $debug_mode_ct
-
-      command = battle_cry_data['command']
-      if battle_cry_data['target_enemy']
-        bc_target = CTTargets.with_noun(@ignored_npcs, battle_cry_data['target_enemy'])
-        command += " at " + (bc_target ? "##{bc_target.id}" : battle_cry_data['target_enemy'])
-      end
-
-      # Use roar helm if specified
-      fput("scream #{@roar_helm_noun}") if @roar_helm_noun
-      waitrt?
-
-      fput(command)
-      waitrt?
-      if Flags['ct-battle-cry-not-facing']
-        # Oops, you're not actually facing an enemy to roar/scream at
-        case CTTargets.face_next('You turn', 'There is nothing else to face', 'Face what')
-        when 'You turn'
-          # Let's try that again... (bounded so a long face-next chain can't recurse unboundedly)
-          check_battle_cries(game_state, retries + 1) if retries < 5
-        else
-          # Nothing to roar/scream at, maybe next time
-          return
-        end
-      else
-        game_state.cooldown_timers['Battle Cry'] = Time.now
-        # Move past the cry just used, so the next one is the cry after it.
-        # A nameless cry picked with an empty cycle is not in it: nothing to move.
-        used_at = @battle_cry_cycle.index(battle_cry_name)
-        @battle_cry_cycle.rotate!(used_at + 1) if used_at
-      end
-    else
+    unless battle_cry_data
       echo "No battle cries met criteria" if $debug_mode_ct
+      return
     end
+
+    echo "Selected battle cry: #{battle_cry_data}" if $debug_mode_ct
+    if @roar_helm_noun
+      echo "Using roar helm: #{@roar_helm_noun}" if $debug_mode_ct
+      fput("scream #{@roar_helm_noun}")
+      waitrt?
+    end
+
+    target = battle_cry_at_live(battle_cry_data)
+    unless target
+      echo "battle cry: the creature to aim '#{battle_cry_data['command']}' at is gone" if $debug_mode_ct
+      return
+    end
+
+    if Flags['ct-battle-cry-not-facing']
+      outcome, faced_id = CTTargets.face_live(@ignored_npcs, prefer: target.id, noun: battle_cry_data['target_enemy'])
+      battle_cry_at_live(battle_cry_data, prefer: faced_id) if outcome == :faced
+    end
+
+    game_state.cooldown_timers['Battle Cry'] = Time.now
+    if Flags['ct-battle-cry-not-facing']
+      echo "battle cry: '#{battle_cry_data['command']}' found no enemy to face; trying again after battle_cry_cooldown" if $debug_mode_ct
+      return
+    end
+
+    # Move past the cry just used, so the next one is the cry after it.
+    # A nameless cry picked with an empty cycle is not in it: nothing to move.
+    used_at = @battle_cry_cycle.index(battle_cry_name)
+    @battle_cry_cycle.rotate!(used_at + 1) if used_at
+  end
+
+  # Sends a battle cry at a live creature by id, `<command> at #<id>`, through
+  # CTTargets.at_live: the creature with id +prefer+ when it can be picked, else the first
+  # live creature that is not ignored, hidden or nameless and, when the cry sets a
+  # target_enemy, has that noun. Resets the 'ct-battle-cry-not-facing' flag right before the
+  # send, so after it the flag says whether the game answered that the character faces no
+  # enemy. The line fput returns after the cry is read as CTTargets.target_reply reads replies
+  # for the cry's first word (roar or scream). No reply to a cry at a gone or dead id has been
+  # seen yet, so none is listed in CTTargets::TARGET_REPLIES and today the cry goes out once
+  # at most.
+  #
+  # @param battle_cry [Hash{String => Object}] a battle_cries entry ('command', and
+  #   optionally 'target_enemy')
+  # @param prefer [Integer, nil] the id to cry at first while it can be picked, e.g. the
+  #   creature just faced; nil cries at the first creature that can be picked
+  # @return [Lich::DragonRealms::CreatureInstance, nil] the creature the cry went to; nil when
+  #   no creature could be picked, so nothing was sent
+  # @note Sends a game command (the cry) through fput and waits for roundtime.
+  def battle_cry_at_live(battle_cry, prefer: nil)
+    command = battle_cry['command']
+    target, = CTTargets.at_live(@ignored_npcs, command.to_s.split.first.to_s, prefer: prefer, noun: battle_cry['target_enemy']) do |creature|
+      Flags.reset('ct-battle-cry-not-facing')
+      reply = fput(CTTargets.command_at("#{command} at", creature.id))
+      waitrt?
+      # fput can return false rather than a line.
+      reply.is_a?(String) ? reply : ''
+    end
+    target
   end
 end
 
