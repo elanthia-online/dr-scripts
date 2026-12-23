@@ -3611,7 +3611,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       attack_before_the_shot.send(:attack_aimed, nil, game_state)
 
-      expect(sent).to eq($tactics_actions.map { |action| "#{action} #46513978" })
+      expect(sent).to eq(['bob', 'weave #46513978', 'circle #46513978'])
     end
 
     it 'still picks up a whip after lobbing it, as it always has' do
@@ -7540,13 +7540,12 @@ RSpec.describe AttackProcess do
     end
 
     it 'engages when a creature line arrives before "You must be closer"' do
-      gs = gs_double(next_dance_action: 'bob')
+      gs = gs_double(next_dance_action: 'circle')
       sent = bput_replying(feint_at_other, out_of_range)
 
       build_attack.send(:dance, gs)
 
-      # The turn is tried first (CTTargets.tactics_at_live); FACE answered nothing it reads.
-      expect(sent).to eq(['bob #46513978', 'face #46513978'])
+      expect(sent).to eq(['circle #46513978'])
       expect(gs).to have_received(:engage).with(prefer: 46513978, skip_ids: [])
     end
 
@@ -7667,12 +7666,12 @@ RSpec.describe AttackProcess do
     it 'sends a dance verb at the first live creature by id, passing over an ignored one' do
       Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'warrior', 'alfar warrior'),
                                               moradu(46513978)])
-      gs = gs_double(next_dance_action: 'bob', ignored_npcs: ['warrior'])
+      gs = gs_double(next_dance_action: 'weave', ignored_npcs: ['warrior'])
       sent = bput_replying('Roundtime: 3 sec.')
 
       build_attack.send(:dance, gs)
 
-      expect(sent).to eq(['bob #46513978'])
+      expect(sent).to eq(['weave #46513978'])
     end
 
     it 'passes over a dead creature still in the roster' do
@@ -7697,9 +7696,9 @@ RSpec.describe AttackProcess do
       Lich::DragonRealms::Creature._set_room([moradu(46513978)])
       sent = bput_replying('Roundtime: 3 sec.')
 
-      %w[anal eng Bob].each { |action| build_attack.send(:dance, gs_double(next_dance_action: action)) }
+      %w[anal eng Circle].each { |action| build_attack.send(:dance, gs_double(next_dance_action: action)) }
 
-      expect(sent).to eq(['anal #46513978', 'eng #46513978', 'Bob #46513978'])
+      expect(sent).to eq(['anal #46513978', 'eng #46513978', 'Circle #46513978'])
     end
 
     it 'sends hide, stalk and perc mana as written, with no id' do
@@ -7735,40 +7734,31 @@ RSpec.describe AttackProcess do
       sent
     end
 
+    # Turning to the creature does not bring it into reach: in the canary logs WEAVE,
+    # CIRCLE and ANALYZE #<id> sent again right after FACE #<id> were refused again 45-88%
+    # of the time (2026-12-21). The dance engages instead, and sends no FACE.
     context 'when the game refuses a dance verb as out of reach' do
       let(:refused) { ['You must be closer to use tactical abilities on your opponent.'] }
-      let(:turned) { ['You turn to face a jeol moradu.'] }
 
-      it 'turns to the engaged creature and sends the verb once more, without engaging, when that lands' do
+      it 'engages that creature, with no FACE and no second send' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978)])
-        gs = gs_double(next_dance_action: 'bob')
-        sent = bput_in_turn('bob #46513978' => [refused, ['Roundtime: 3 sec.']], 'face #46513978' => [turned])
+        gs = gs_double(next_dance_action: 'circle')
+        sent = bput_in_turn('circle #46513978' => [refused, ['Roundtime: 3 sec.']])
 
         build_attack.send(:dance, gs)
 
-        expect(sent).to eq(['bob #46513978', 'face #46513978', 'bob #46513978'])
-        expect(gs).not_to have_received(:engage)
-      end
-
-      it 'engages that creature when the verb is still refused after the turn' do
-        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
-        gs = gs_double(next_dance_action: 'bob')
-        sent = bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [turned])
-
-        build_attack.send(:dance, gs)
-
-        expect(sent).to eq(['bob #46513978', 'face #46513978', 'bob #46513978'])
+        expect(sent).to eq(['circle #46513978'])
         expect(gs).to have_received(:engage).with(prefer: 46513978, skip_ids: [])
       end
 
-      it 'does not turn to, or engage by name, a creature not engaged with this character' do
+      it 'does not engage by name a creature not engaged with this character' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978, disengaged: true)])
-        gs = gs_double(next_dance_action: 'bob')
-        sent = bput_in_turn('bob #46513978' => [refused])
+        gs = gs_double(next_dance_action: 'circle')
+        sent = bput_in_turn('circle #46513978' => [refused])
 
         build_attack.send(:dance, gs)
 
-        expect(sent).to eq(['bob #46513978'])
+        expect(sent).to eq(['circle #46513978'])
         expect(gs).to have_received(:engage).with(prefer: nil, skip_ids: [])
       end
     end
@@ -7779,7 +7769,6 @@ RSpec.describe AttackProcess do
     # The creature the engage went to is held back like #attack_melee holds one.
     context 'when the engage answers that the character is at melee with another creature' do
       let(:refused) { ['You must be closer to use tactical abilities on your opponent.'] }
-      let(:no_turn) { ['You are too closely engaged and will have to retreat first.'] }
       let(:melee_lock) { ['You will have to retreat from your current melee first.'] }
 
       # A GameState whose engage sends ENGAGE #<id> as GameState#advance does.
@@ -7795,56 +7784,56 @@ RSpec.describe AttackProcess do
       it 'holds the creature the engage went to, and sends it nothing on the next dance' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978)])
         attack = build_attack
-        sent = bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [no_turn], 'engage #46513978' => [melee_lock])
+        sent = bput_in_turn('circle #46513978' => [refused], 'engage #46513978' => [melee_lock])
 
-        2.times { attack.send(:dance, engaging_state('bob')) }
+        2.times { attack.send(:dance, engaging_state('circle')) }
 
-        expect(sent).to eq(['bob #46513978', 'face #46513978', 'engage #46513978'])
+        expect(sent).to eq(['circle #46513978', 'engage #46513978'])
         expect(attack.send(:melee_locked_ids)).to eq([46513978])
       end
 
       it 'dances at another creature meanwhile' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513990)])
         attack = build_attack
-        sent = bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [no_turn], 'engage #46513978' => [melee_lock],
-                            'bob #46513990' => [['Roundtime: 3 sec.']])
+        sent = bput_in_turn('circle #46513978' => [refused], 'engage #46513978' => [melee_lock],
+                            'circle #46513990' => [['Roundtime: 3 sec.']])
 
-        2.times { attack.send(:dance, engaging_state('bob')) }
+        2.times { attack.send(:dance, engaging_state('circle')) }
 
-        expect(sent).to eq(['bob #46513978', 'face #46513978', 'engage #46513978', 'bob #46513990'])
+        expect(sent).to eq(['circle #46513978', 'engage #46513978', 'circle #46513990'])
       end
 
       it 'holds nothing when the engage advances' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978)])
         attack = build_attack
-        sent = bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [no_turn],
+        sent = bput_in_turn('circle #46513978' => [refused],
                             'engage #46513978' => [['You begin to advance on a jeol moradu.']])
 
-        2.times { attack.send(:dance, engaging_state('bob')) }
+        2.times { attack.send(:dance, engaging_state('circle')) }
 
-        expect(sent.count('bob #46513978')).to eq(2)
+        expect(sent.count('circle #46513978')).to eq(2)
         expect(attack.send(:melee_locked_ids)).to eq([])
       end
 
       it 'dances at the creature again once the hold is over' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978)])
         attack = build_attack
-        sent = bput_in_turn('bob #46513978' => [refused, ['Roundtime: 3 sec.']], 'face #46513978' => [no_turn],
+        sent = bput_in_turn('circle #46513978' => [refused, ['Roundtime: 3 sec.']],
                             'engage #46513978' => [melee_lock])
-        attack.send(:dance, engaging_state('bob'))
+        attack.send(:dance, engaging_state('circle'))
         attack.instance_variable_get(:@melee_locked)[46513978] = Time.now - AttackProcess::MELEE_LOCK_HOLD
 
-        attack.send(:dance, engaging_state('bob'))
+        attack.send(:dance, engaging_state('circle'))
 
-        expect(sent).to eq(['bob #46513978', 'face #46513978', 'engage #46513978', 'bob #46513978'])
+        expect(sent).to eq(['circle #46513978', 'engage #46513978', 'circle #46513978'])
       end
 
       it 'holds nothing on an earlier engage\'s answer when this one sends no ENGAGE (a stomp went instead)' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978)])
         attack = build_attack
-        gs = gs_double(next_dance_action: 'bob')
+        gs = gs_double(next_dance_action: 'circle')
         CTTargets.instance_variable_set(:@last_engage, [46513978, 'You will have to retreat from your current melee first'])
-        bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [no_turn])
+        bput_in_turn('circle #46513978' => [refused])
 
         attack.send(:dance, gs)
 
@@ -7857,13 +7846,13 @@ RSpec.describe AttackProcess do
       it 'holds the creature the engage went to after passing over a gone one' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513990), moradu(46513995)])
         attack = build_attack
-        sent = bput_in_turn('bob #46513978' => [refused], 'face #46513978' => [no_turn],
+        sent = bput_in_turn('circle #46513978' => [refused],
                             'engage #46513978' => [['I could not find what you were referring to.']],
                             'engage #46513990' => [melee_lock])
 
-        attack.send(:dance, engaging_state('bob'))
+        attack.send(:dance, engaging_state('circle'))
 
-        expect(sent).to eq(['bob #46513978', 'face #46513978', 'engage #46513978', 'engage #46513990'])
+        expect(sent).to eq(['circle #46513978', 'engage #46513978', 'engage #46513990'])
         expect(attack.send(:melee_locked_ids)).to eq([46513990])
       end
 
@@ -7888,11 +7877,11 @@ RSpec.describe AttackProcess do
         Lich::DragonRealms::Creature._set_room([moradu(46513978, disengaged: true), moradu(46513990, disengaged: true)])
         attack = build_attack
         attack.instance_variable_set(:@melee_locked, { 46513978 => Time.now })
-        sent = bput_in_turn('bob #46513990' => [refused], 'engage #46513990' => [['You begin to advance on a jeol moradu.']])
+        sent = bput_in_turn('circle #46513990' => [refused], 'engage #46513990' => [['You begin to advance on a jeol moradu.']])
 
-        attack.send(:dance, engaging_state('bob'))
+        attack.send(:dance, engaging_state('circle'))
 
-        expect(sent).to eq(['bob #46513990', 'engage #46513990'])
+        expect(sent).to eq(['circle #46513990', 'engage #46513990'])
       end
     end
 
@@ -7921,19 +7910,19 @@ RSpec.describe AttackProcess do
 
     it 'moves on to the next creature when the first answers "Face what?" (it died or left after the pick)' do
       Lich::DragonRealms::Creature._set_room([moradu(46513970), moradu(46513978)])
-      sent = bput_replying_to('bob #46513970' => ['Face what?'], 'bob #46513978' => ['Roundtime: 3 sec.'])
-      gs = gs_double(next_dance_action: 'bob')
+      sent = bput_replying_to('circle #46513970' => ['Face what?'], 'circle #46513978' => ['Roundtime: 3 sec.'])
+      gs = gs_double(next_dance_action: 'circle')
 
       build_attack.send(:dance, gs)
 
-      expect(sent).to eq(['bob #46513970', 'bob #46513978'])
+      expect(sent).to eq(['circle #46513970', 'circle #46513978'])
       expect(gs).not_to have_received(:engage)
     end
 
     it 'clears the ct-face-what flag a "Face what?" to an id set, so the next tick does not engage on it' do
       Lich::DragonRealms::Creature._set_room([moradu(46513970), moradu(46513978)])
       allow(DRC).to receive(:bput) do |command, *patterns|
-        if command == 'bob #46513970'
+        if command == 'circle #46513970'
           deliver('Face what?')
           game_reply(['Face what?'], patterns)
         else
@@ -7941,7 +7930,7 @@ RSpec.describe AttackProcess do
         end
       end
 
-      build_attack.send(:dance, gs_double(next_dance_action: 'bob'))
+      build_attack.send(:dance, gs_double(next_dance_action: 'circle'))
 
       expect(Flags['ct-face-what']).to be_falsey
     end
@@ -7961,9 +7950,9 @@ RSpec.describe AttackProcess do
       Lich::DragonRealms::Creature._set_room([moradu(1), moradu(2), moradu(3), moradu(4)])
       sent = bput_replying('Face what?')
 
-      build_attack.send(:dance, gs_double(next_dance_action: 'bob'))
+      build_attack.send(:dance, gs_double(next_dance_action: 'circle'))
 
-      expect(sent).to eq(['bob #1', 'bob #2', 'bob #3'])
+      expect(sent).to eq(['circle #1', 'circle #2', 'circle #3'])
     end
 
     it 'moves on when an analyze dance answers "Analyze what?"' do
@@ -7989,9 +7978,9 @@ RSpec.describe AttackProcess do
       Lich::DragonRealms::Creature._set_room([moradu(46513970), moradu(46513978)])
       sent = bput_replying('Evro says, "Face what?"')
 
-      build_attack.send(:dance, gs_double(next_dance_action: 'bob'))
+      build_attack.send(:dance, gs_double(next_dance_action: 'circle'))
 
-      expect(sent).to eq(['bob #46513970'])
+      expect(sent).to eq(['circle #46513970'])
     end
 
     it 'engages the creature that answered out of reach first' do
@@ -8001,8 +7990,7 @@ RSpec.describe AttackProcess do
 
       build_attack.send(:dance, gs)
 
-      # The turn is tried first (CTTargets.tactics_at_live); FACE answered nothing it reads.
-      expect(sent).to eq(['circle #46513970', 'face #46513970'])
+      expect(sent).to eq(['circle #46513970'])
       expect(gs).to have_received(:engage).with(prefer: 46513970, skip_ids: [])
     end
 
@@ -8014,6 +8002,126 @@ RSpec.describe AttackProcess do
       build_attack.send(:dance, gs)
 
       expect(gs).to have_received(:engage).with(prefer: nil, skip_ids: [])
+    end
+
+    # With the range watch running, as in a run: ANALYZE, WEAVE and CIRCLE go only to a
+    # creature at melee, and with none the dance engages instead of drawing "You must be
+    # closer" (canary logs, 2026-12-21: 72-89% refused at a creature of unknown range).
+    context 'with the range watch running' do
+      def closes_to_melee(id) = "<pushBold/>The <a exist=\"#{id}\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n"
+
+      before(:each) { CTTargets.watch_ranges }
+      after(:each) { CTTargets.stop_watching_ranges }
+
+      it 'engages the creature there, sending no reach action, when none is at melee' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        gs = gs_double(next_dance_action: 'circle')
+        sent = bput_replying('Roundtime: 3 sec.')
+
+        build_attack.send(:dance, gs)
+
+        expect(sent).to be_empty
+        expect(gs).to have_received(:engage).with(prefer: 46513978, skip_ids: [])
+      end
+
+      it 'sends the reach action at the creature at melee, passing over one of unknown range listed first' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513990)])
+        deliver(closes_to_melee(46513990))
+        gs = gs_double(next_dance_action: 'weave')
+        sent = bput_replying('Roundtime: 3 sec.')
+
+        build_attack.send(:dance, gs)
+
+        expect(sent).to eq(['weave #46513990'])
+        expect(gs).not_to have_received(:engage)
+      end
+
+      it 'gives up without engaging when every creature at melee answers "Face what?"' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513990)])
+        deliver(closes_to_melee(46513978))
+        deliver(closes_to_melee(46513990))
+        gs = gs_double(next_dance_action: 'circle')
+        sent = bput_replying('Face what?')
+
+        build_attack.send(:dance, gs)
+
+        expect(sent).to eq(['circle #46513978', 'circle #46513990'])
+        expect(gs).not_to have_received(:engage)
+      end
+
+      it 'sends BOB bare with no creature at melee, and does not engage' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        gs = gs_double(next_dance_action: 'bob')
+        sent = bput_replying('You bob suddenly, lowering yourself into a smaller target.', 'Roundtime: 3 sec.')
+
+        build_attack.send(:dance, gs)
+
+        expect(sent).to eq(['bob'])
+        expect(gs).not_to have_received(:engage)
+      end
+
+      # The engage the dance makes instead, at a creature already at melee it was not
+      # facing, answers 'You spin around to face ...' (CTTargets::ENGAGE_FACED_REPLY).
+      it 'sends the reach action on the next dance once the engage it made instead spins this character around to face the creature' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        gs = gs_double(next_dance_action: 'circle')
+        sent = bput_replying('Roundtime: 3 sec.')
+        attack = build_attack
+
+        attack.send(:dance, gs)
+        deliver("You spin around to face <pushBold/>a <a exist=\"46513978\" noun=\"moradu\">jeol moradu</a><popBold/>.\n")
+        attack.send(:dance, gs)
+
+        expect(sent).to eq(['circle #46513978'])
+        expect(gs).to have_received(:engage).once
+      end
+
+      # The legacy stream (lich-5 with --keep-fe-string) sends no links, so no range line
+      # marks a creature there.
+      it 'sends the reach action by id as before, and does not engage, on a stream without creature links' do
+        allow(XMLData).to receive(:stream_feature?).with(:links).and_return(false)
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        deliver("The jeol moradu closes to melee range on you!\n")
+        gs = gs_double(next_dance_action: 'circle')
+        sent = bput_replying('Roundtime: 3 sec.')
+
+        build_attack.send(:dance, gs)
+
+        expect(sent).to eq(['circle #46513978'])
+        expect(gs).not_to have_received(:engage)
+      end
+
+      it 'passes a held creature over for the engage it makes instead' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513990)])
+        attack = build_attack
+        attack.instance_variable_set(:@melee_locked, { 46513978 => Time.now })
+        gs = gs_double(next_dance_action: 'analyze')
+        sent = bput_replying('Roundtime: 3 sec.')
+
+        attack.send(:dance, gs)
+
+        expect(sent).to be_empty
+        expect(gs).to have_received(:engage).with(prefer: 46513990, skip_ids: [46513978])
+      end
+
+      # Emeshest's log, 2026-12-21 09:09:46-09:10:44: the blademaster was engaged with
+      # Emeshest, but every range line about it was about Holdigor, so nothing put it in
+      # Emeshest's reach. CIRCLE #93779044 then drew "You must be closer", and FACE
+      # answered "You are already facing the Adan'f blademaster."
+      it 'engages instead of sending CIRCLE at a creature only seen at melee with another character (replayed)' do
+        blademaster = Lich::DragonRealms::CreatureInstance.new(93779044, 'blademaster', "elder Adan'f blademaster")
+        Lich::DragonRealms::Creature._set_room([blademaster])
+        deliver(%(<popStream/><pushStream id="assess"/><d cmd='look #93779044'><pushBold/>An <a exist="93779044" noun="blademaster">elder Adan'f blademaster</a><popBold/></d> (1: cursed and slightly off balance) is facing <d cmd='look #-10592432'><a exist="-10592432" noun="Holdigor">Holdigor</a></d> at melee range.  | <d cmd='face #93779044'>F</d>\n))
+        deliver(%(<a exist="-10592432" noun="Holdigor">Holdigor</a> closes to melee range on <pushBold/>an <a exist="93779044" noun="blademaster">elder Adan'f blademaster</a><popBold/>.\n))
+        gs = gs_double(next_dance_action: 'circle')
+        sent = bput_replying('You must be closer to use tactical abilities on your opponent.')
+
+        build_attack.send(:dance, gs)
+
+        expect(CTTargets.range_of(blademaster)).to be_nil
+        expect(sent).to be_empty
+        expect(gs).to have_received(:engage).with(prefer: 93779044, skip_ids: [])
+      end
     end
   end
 
@@ -8041,7 +8149,6 @@ RSpec.describe AttackProcess do
     end
 
     let(:refused) { 'You must be closer to use tactical abilities on your opponent.' }
-    let(:turned) { 'You turn to face a jeol moradu.' }
 
     it 'sends the fatigue regen action at the first live creature by id, passing over an ignored one' do
       Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'warrior', 'alfar warrior'),
@@ -8057,101 +8164,91 @@ RSpec.describe AttackProcess do
 
     it 'moves on to the next creature when the reply is "Face what?"' do
       Lich::DragonRealms::Creature._set_room([moradu(46502830), moradu(46502818)])
-      attack = build_attack(fatigue_regen_action: 'bob')
-      sent = bput_replying_to('bob #46502830' => ['Face what?'], 'bob #46502818' => ['Roundtime: 3 sec.'])
+      attack = build_attack(fatigue_regen_action: 'circle')
+      sent = bput_replying_to('circle #46502830' => ['Face what?'], 'circle #46502818' => ['Roundtime: 3 sec.'])
 
       attack.execute(gs_double(fatigue_low?: true))
 
-      expect(sent).to eq(['bob #46502830', 'bob #46502818'])
+      expect(sent).to eq(['circle #46502830', 'circle #46502818'])
     end
 
     it 'waits for the reply to an id send ID_REPLY_TIMEOUT seconds, with the drop replies' do
       Lich::DragonRealms::Creature._set_room([moradu(46502818)])
-      attack = build_attack(fatigue_regen_action: 'bob')
-      calls = bput_calls('bob #46502818' => ['Roundtime: 3 sec.'])
+      attack = build_attack(fatigue_regen_action: 'circle')
+      calls = bput_calls('circle #46502818' => ['Roundtime: 3 sec.'])
 
       attack.execute(gs_double(fatigue_low?: true))
 
       command, args = calls.first
-      expect(command).to eq('bob #46502818')
+      expect(command).to eq('circle #46502818')
       expect(args.first).to eq({ 'timeout' => CTTargets::ID_REPLY_TIMEOUT })
       expect(args).to include(CTTargets::NOT_FOUND_REPLY, CTTargets::DEAD_REPLY)
     end
 
-    it 'turns to the engaged creature and sends once more when it is refused as out of reach' do
+    # BOB, the shipped fatigue_regen_action, goes to the creature faced: sent bare, the
+    # game never refused it in the canary logs, where BOB #<id> at a creature
+    # not faced was refused 22.8% of the time (2026-12-21).
+    it 'sends BOB bare, aimed by the game at the creature faced, while there is a creature to face' do
       Lich::DragonRealms::Creature._set_room([moradu(46502818)])
       attack = build_attack(fatigue_regen_action: 'bob')
-      replies = { 'bob #46502818' => [[refused], ['Roundtime: 3 sec.']], 'face #46502818' => [turned] }
-      sent = []
-      allow(DRC).to receive(:bput) do |command, *patterns|
-        sent << command
-        lines = replies.fetch(command, [])
-        lines = lines.size > 1 && lines.first.is_a?(Array) ? lines.shift : lines.flatten
-        game_reply(lines, patterns)
-      end
+      calls = bput_calls('bob' => ['You bob suddenly, lowering yourself into a smaller target.', 'Roundtime: 3 sec.'])
 
       attack.execute(gs_double(fatigue_low?: true))
 
-      expect(sent).to eq(['bob #46502818', 'face #46502818', 'bob #46502818'])
+      command, args = calls.first
+      expect(calls.map(&:first)).to eq(['bob'])
+      expect(args).to include('roundtime', 'There is nothing else')
+      expect(command).to eq('bob')
     end
 
-    it 'holds the action back FATIGUE_REGEN_REFUSAL_HOLD seconds when it is still refused, then sends it again' do
+    it 'sends no BOB when the only creatures are one ignored_npcs leaves alone and a hidden one' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'warrior', 'alfar warrior'),
+                                              moradu(46502818, statuses: ['hidden'])])
+      attack = build_attack(fatigue_regen_action: 'bob')
+      sent = bput_replying_to('bob' => ['Roundtime: 3 sec.'])
+
+      attack.execute(gs_double(fatigue_low?: true, ignored_npcs: ['warrior']))
+
+      expect(sent).to be_empty
+    end
+
+    it 'sends no FACE and no second send when the action is refused as out of reach' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+      attack = build_attack(fatigue_regen_action: 'circle')
+      sent = bput_replying_to('circle #46502818' => [refused], 'face #46502818' => ['You turn to face a jeol moradu.'])
+
+      attack.execute(gs_double(fatigue_low?: true))
+
+      expect(sent).to eq(['circle #46502818'])
+    end
+
+    it 'holds the action back FATIGUE_REGEN_REFUSAL_HOLD seconds when it is refused, then sends it again' do
       now = Time.now
       allow(Time).to receive(:now) { now }
       Lich::DragonRealms::Creature._set_room([moradu(46502818)])
-      attack = build_attack(fatigue_regen_action: 'bob')
-      sent = bput_replying_to('bob #46502818' => [refused], 'face #46502818' => [turned])
+      attack = build_attack(fatigue_regen_action: 'circle')
+      sent = bput_replying_to('circle #46502818' => [refused])
       gs = gs_double(fatigue_low?: true)
 
       attack.execute(gs)
       5.times { attack.execute(gs) }
-      expect(sent).to eq(['bob #46502818', 'face #46502818', 'bob #46502818'])
+      expect(sent).to eq(['circle #46502818'])
 
       now += AttackProcess::FATIGUE_REGEN_REFUSAL_HOLD
       attack.execute(gs)
 
-      expect(sent).to eq(['bob #46502818', 'face #46502818', 'bob #46502818'] * 2)
+      expect(sent).to eq(['circle #46502818'] * 2)
     end
 
-    it 'does not turn, and holds back, when the refused creature is not engaged with this character' do
+    it 'holds back too when the refused creature is not engaged with this character' do
       Lich::DragonRealms::Creature._set_room([moradu(46502818, disengaged: true)])
-      attack = build_attack(fatigue_regen_action: 'bob')
-      sent = bput_replying_to('bob #46502818' => [refused])
+      attack = build_attack(fatigue_regen_action: 'circle')
+      sent = bput_replying_to('circle #46502818' => [refused])
       gs = gs_double(fatigue_low?: true)
 
       3.times { attack.execute(gs) }
 
-      expect(sent).to eq(['bob #46502818'])
-    end
-
-    it 'does not resend when the creature was already faced' do
-      Lich::DragonRealms::Creature._set_room([moradu(46502818)])
-      attack = build_attack(fatigue_regen_action: 'bob')
-      sent = bput_replying_to('bob #46502818' => [refused], 'face #46502818' => ['You are already facing the jeol moradu.'])
-
-      attack.execute(gs_double(fatigue_low?: true))
-
-      expect(sent).to eq(['bob #46502818', 'face #46502818'])
-    end
-
-    it 'clears the ct-face-what flag when the resend after the turn gets "Face what?", so the next tick does not engage' do
-      Lich::DragonRealms::Creature._set_room([moradu(46502818)])
-      attack = build_attack(fatigue_regen_action: 'bob')
-      bob_replies = [[refused], ['Face what?']]
-      allow(DRC).to receive(:bput) do |command, *patterns|
-        if command == 'face #46502818'
-          game_reply([turned], patterns)
-        else
-          lines = bob_replies.shift
-          deliver('Face what?') if lines == ['Face what?']
-          game_reply(lines, patterns)
-        end
-      end
-
-      attack.execute(gs_double(fatigue_low?: true))
-
-      expect(bob_replies).to be_empty
-      expect(Flags['ct-face-what']).to be_falsey
+      expect(sent).to eq(['circle #46502818'])
     end
 
     it 'ends the wait on analyze\'s "You fail to find any holes", which has no roundtime' do
@@ -8931,7 +9028,7 @@ RSpec.describe AttackProcess do
 
         result = attack.execute(gs)
 
-        expect(sent).to eq(['bob #46502818'])
+        expect(sent).to eq(['bob'])
         expect(fputs).to be_empty
         expect(result).to be false
       end
@@ -10718,7 +10815,39 @@ RSpec.describe AttackProcess do
 
           $tactics_actions.each { |action| attack.send(:execute_aiming_action?, action, ready_sling) }
 
-          expect(sent).to eq(['aim #46502818', 'bob #46502818', 'weave #46502818', 'circle #46502818'])
+          expect(sent).to eq(['aim #46502818', 'bob', 'weave #46502818', 'circle #46502818'])
+        end
+
+        # The aimed creature is often out of reach: WEAVE and CIRCLE go only to a creature at
+        # melee, which a bare BOB does not need (canary logs, 2026-12-21).
+        it 'sends BOB bare, and no WEAVE or CIRCLE, while the aimed creature is not at melee' do
+          CTTargets.watch_ranges
+          Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+          attack = build_attack
+          sent = game_answers('aim #46502818' => 'You begin to target a jeol moradu.')
+          attack.send(:aim, ready_sling)
+
+          results = $tactics_actions.map { |action| attack.send(:execute_aiming_action?, action, ready_sling) }
+
+          expect(sent).to eq(['aim #46502818', 'bob'])
+          expect(results).to eq([true, false, false])
+        ensure
+          CTTargets.stop_watching_ranges
+        end
+
+        it 'sends WEAVE at the aimed creature once it has closed to melee' do
+          CTTargets.watch_ranges
+          Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+          attack = build_attack
+          sent = game_answers('aim #46502818' => 'You begin to target a jeol moradu.')
+          attack.send(:aim, ready_sling)
+          deliver("<pushBold/>The <a exist=\"46502818\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+
+          attack.send(:execute_aiming_action?, 'weave', ready_sling)
+
+          expect(sent).to eq(['aim #46502818', 'weave #46502818'])
+        ensure
+          CTTargets.stop_watching_ranges
         end
 
         it 'sends nothing and stops the actions when no creature can be picked' do
@@ -26645,7 +26774,7 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
     # "Face what?" is the reply it has always waited for after a bare action; its reply to
     # an id that is gone is not in a log yet, so it is read as the id being gone.
     describe 'Tactics by creature id' do
-      before { allow($tactics_actions).to receive(:sample).and_return('bob') }
+      before { allow($tactics_actions).to receive(:sample).and_return('circle') }
 
       def goblin(id, **flags)
         Lich::DragonRealms::CreatureInstance.new(id, 'goblin', 'goblin', **flags)
@@ -26657,46 +26786,47 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
 
         trainer_from(training_abilities: { 'Tactics' => 60 }, ignored_npcs: ['warrior']).execute(game_state(can_engage?: true))
 
-        expect(sent).to eq(['bob #901'])
+        expect(sent).to eq(['circle #901'])
       end
 
       it 'moves on to the next creature when the first answers "Face what?"' do
         Lich::DragonRealms::Creature._set_room([goblin(901), goblin(902)])
-        sent = bput_replying_to('bob #901' => ['Face what?'], 'bob #902' => ['Roundtime: 3 sec.'])
+        sent = bput_replying_to('circle #901' => ['Face what?'], 'circle #902' => ['Roundtime: 3 sec.'])
 
         trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
 
-        expect(sent).to eq(['bob #901', 'bob #902'])
+        expect(sent).to eq(['circle #901', 'circle #902'])
       end
 
       # Seen in game on 2026-12-18: any verb at an id that died between the
       # pick and the send draws 'is already quite dead'.
       it 'moves on to the next creature when the first is already quite dead' do
         Lich::DragonRealms::Creature._set_room([goblin(901), goblin(902)])
-        sent = bput_replying_to('bob #901' => ['The goblin is already quite dead.'], 'bob #902' => ['Roundtime: 3 sec.'])
+        sent = bput_replying_to('circle #901' => ['The goblin is already quite dead.'], 'circle #902' => ['Roundtime: 3 sec.'])
 
         trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
 
-        expect(sent).to eq(['bob #901', 'bob #902'])
+        expect(sent).to eq(['circle #901', 'circle #902'])
       end
 
-      it 'turns to the engaged creature and sends the action once more when it is refused as out of reach' do
+      it 'sends no FACE and no second send when the action is refused as out of reach' do
         Lich::DragonRealms::Creature._set_room([goblin(901)])
-        sent = []
-        seen = Hash.new(0)
-        replies = { 'bob #901'  => [['You must be closer to use tactical abilities on your opponent.'], ['Roundtime: 3 sec.']],
-                    'face #901' => [['You turn to face a goblin.']] }
-        allow(DRC).to receive(:bput) do |command, *patterns|
-          sent << command
-          entries = replies.fetch(command, [[]])
-          lines = entries[[seen[command], entries.size - 1].min]
-          seen[command] += 1
-          game_reply(lines, patterns)
-        end
+        sent = bput_replying_to('circle #901' => ['You must be closer to use tactical abilities on your opponent.'],
+                                'face #901'   => ['You turn to face a goblin.'])
 
         trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
 
-        expect(sent).to eq(['bob #901', 'face #901', 'bob #901'])
+        expect(sent).to eq(['circle #901'])
+      end
+
+      it 'sends BOB bare, aimed by the game at the creature faced' do
+        allow($tactics_actions).to receive(:sample).and_return('bob')
+        Lich::DragonRealms::Creature._set_room([goblin(901), goblin(902)])
+        sent = bput_replying('You bob suddenly, lowering yourself into a smaller target.', 'Roundtime: 3 sec.')
+
+        trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+        expect(sent).to eq(['bob'])
       end
 
       it 'does not move on when another player says the creature is already quite dead' do
@@ -26705,7 +26835,7 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
 
         trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
 
-        expect(sent).to eq(['bob #901'])
+        expect(sent).to eq(['circle #901'])
       end
 
       it 'does not move on when another player says "Face what?"' do
@@ -26714,7 +26844,7 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
 
         trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
 
-        expect(sent).to eq(['bob #901'])
+        expect(sent).to eq(['circle #901'])
       end
 
       it 'does not move on, or engage, when the creature is out of reach' do
@@ -26724,8 +26854,7 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
 
         trainer_from(training_abilities: { 'Tactics' => 60 }).execute(gs)
 
-        # The turn is tried first (CTTargets.tactics_at_live); FACE answered nothing it reads.
-        expect(sent).to eq(['bob #901', 'face #901'])
+        expect(sent).to eq(['circle #901'])
       end
 
       it 'sends nothing when it cannot engage, even with a creature to pick' do
@@ -26756,6 +26885,67 @@ RSpec.describe TrainerProcess, 'built by initialize and run through execute' do
         expect(displayed_messages).to include('tactics: no creature to aim the tactics action at')
       ensure
         $debug_mode_ct = false
+      end
+
+      # With the range watch running, as in a run: WEAVE and CIRCLE go only to a creature
+      # at melee.
+      context 'with the range watch running' do
+        def closes_to_melee(id) = "<pushBold/>The <a exist=\"#{id}\" noun=\"goblin\">goblin</a><popBold/> closes to melee range on you!\n"
+
+        before(:each) { CTTargets.watch_ranges }
+        after(:each) { CTTargets.stop_watching_ranges }
+
+        it 'sends the action by id to the creature at melee, passing over one of unknown range listed first' do
+          Lich::DragonRealms::Creature._set_room([goblin(901), goblin(902)])
+          deliver(closes_to_melee(902))
+          sent = bput_replying('Roundtime: 3 sec.')
+
+          trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+          expect(sent).to eq(['circle #902'])
+        end
+
+        # combat-trainer started mid-fight: the creature is at melee, but no line has said so.
+        it 'sends BOB bare instead of the drawn CIRCLE while no creature is marked at melee' do
+          Lich::DragonRealms::Creature._set_room([goblin(901)])
+          sent = bput_replying('You bob suddenly, lowering yourself into a smaller target.', 'Roundtime: 3 sec.')
+
+          trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+          expect(sent).to eq(['bob'])
+        end
+
+        it 'sends BOB bare instead of the drawn CIRCLE when the creature is at pole weapon range' do
+          Lich::DragonRealms::Creature._set_room([goblin(901)])
+          deliver("<pushBold/>The <a exist=\"901\" noun=\"goblin\">goblin</a><popBold/> closes to pole weapon range on you!\n")
+          sent = bput_replying('You bob suddenly, lowering yourself into a smaller target.', 'Roundtime: 3 sec.')
+
+          trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+          expect(sent).to eq(['bob'])
+        end
+
+        it 'sends nothing, BOB included, when there is no live creature' do
+          Lich::DragonRealms::Creature._set_room([goblin(901, dead: true)])
+          sent = bput_replying('Roundtime: 3 sec.')
+
+          trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+          expect(sent).to be_empty
+        end
+
+        # The legacy stream (lich-5 with --keep-fe-string) sends no links, so no range
+        # line marks a creature there.
+        it 'sends the action by id as before on a stream without creature links' do
+          allow(XMLData).to receive(:stream_feature?).with(:links).and_return(false)
+          Lich::DragonRealms::Creature._set_room([goblin(901)])
+          deliver("The goblin closes to melee range on you!\n")
+          sent = bput_replying('Roundtime: 3 sec.')
+
+          trainer_from(training_abilities: { 'Tactics' => 60 }).execute(game_state(can_engage?: true))
+
+          expect(sent).to eq(['circle #901'])
+        end
       end
     end
 
@@ -29313,9 +29503,23 @@ RSpec.describe 'CTTargets dance, Tactics and fatigue actions' do
       Flags.add('ct-face-what', "#{CTGameLine::LINE_START}Face what")
       deliver('Face what?')
 
-      CTTargets.action_at_live([], 'bob') { |_command, _verb| 'Face what?' }
+      CTTargets.action_at_live([], 'circle') { |_command, _verb| 'Face what?' }
 
       expect(Flags['ct-face-what']).to be_falsey
+    ensure
+      Flags.delete('ct-face-what')
+    end
+
+    # A bare BOB names no id, so "Face what?" to it means nothing was there to face:
+    # the flag stays, and AttackProcess engages on it.
+    it 'leaves the ct-face-what flag set when "Face what?" answers a bare BOB' do
+      Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+      Flags.add('ct-face-what', "#{CTGameLine::LINE_START}Face what")
+      deliver('Face what?')
+
+      CTTargets.action_at_live([], 'bob') { |_command, _verb| 'Face what?' }
+
+      expect(Flags['ct-face-what']).to be_truthy
     ensure
       Flags.delete('ct-face-what')
     end
@@ -29499,8 +29703,8 @@ RSpec.describe 'CTTargets picking a creature engaged with this character first' 
     end
 
     it 'aims a Tactics action at the creature engaged with this character' do
-      expect(sent_commands { CTTargets.action_at_live([], 'bob') { |command, _verb| DRC.bput(command, 'Roundtime') } })
-        .to eq(['bob #902'])
+      expect(sent_commands { CTTargets.action_at_live([], 'circle') { |command, _verb| DRC.bput(command, 'Roundtime') } })
+        .to eq(['circle #902'])
     end
   end
 end
@@ -29561,13 +29765,17 @@ RSpec.describe 'CTTargets.faced_id' do
     expect(CTTargets.faced_id).to be_nil
   end
 
-  it 'notes the creature the Tactics retry turned to' do
-    answers('bob #901'  => 'You must be closer to use tactical abilities on your opponent.',
-            'face #901' => 'You turn to face a jeol moradu.')
+  # Turning to a creature does not bring it into reach, so a refused Tactics action
+  # is not followed by FACE #<id> (2026-12-21) and notes no turn.
+  it 'notes no turn after a refused Tactics action, which sends no FACE' do
+    answers('circle #901' => 'You must be closer to use tactical abilities on your opponent.',
+            'face #901'   => 'You turn to face a jeol moradu.')
 
-    CTTargets.tactics_at_live(nil, 'bob') { |command, _verb| DRC.bput(command, 'You must be closer', 'Roundtime') }
+    CTTargets.action_at_live(nil, 'circle') { |command, _verb| DRC.bput(command, 'You must be closer', 'Roundtime') }
 
-    expect(CTTargets.faced_id).to eq(901)
+    expect(DRC).to have_received(:bput).with('circle #901', any_args).once
+    expect(DRC).not_to have_received(:bput).with('face #901', any_args)
+    expect(CTTargets.faced_id).to be_nil
   end
 
   it 'notes the creature a target_enemy spell turned to' do
@@ -29910,6 +30118,156 @@ RSpec.describe 'CTTargets preferring an engaged creature at melee' do
     end
 
     expect(CTTargets.instance_variable_get(:@ranges).keys).not_to include(1)
+  end
+end
+
+# Tactics aimed as the game aims them (canary logs, 2026-12-21). A bare BOB acts on the
+# creature faced, whatever its range, and was never refused; BOB #<id> was
+# refused at 22.8% when the id was not the creature faced. ANALYZE, WEAVE and CIRCLE are
+# refused at a creature out of reach whichever way it is faced: by id, 0.1-0.2% refused
+# at a creature the range marks put at melee, 72-89% at one of unknown range. The range
+# lines below are the game's.
+RSpec.describe 'CTTargets aiming Tactics as the game aims them' do
+  include GameLineFeed
+
+  def moradu(id, **flags)
+    Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+  end
+
+  def link(id) = "<pushBold/>a <a exist=\"#{id}\" noun=\"moradu\">jeol moradu</a><popBold/>"
+
+  def closes_to_melee(id) = "<pushBold/>The <a exist=\"#{id}\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n"
+
+  def sends(action)
+    sent = []
+    result = CTTargets.action_at_live([], action) { |command, _verb| (sent << command) && 'Roundtime' }
+    [sent, result]
+  end
+
+  before(:each) { CTTargets.watch_ranges }
+  after(:each) { CTTargets.stop_watching_ranges }
+
+  it 'sends ANALYZE, WEAVE and CIRCLE by id to the creature at melee, passing over an engaged one of unknown range listed first' do
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+    deliver(closes_to_melee(902))
+
+    expect(%w[analyze weave circle].map { |action| sends(action).first }).to eq([['analyze #902'], ['weave #902'], ['circle #902']])
+  end
+
+  it 'sends no ANALYZE, WEAVE or CIRCLE when no creature is at melee' do
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+    deliver("<pushBold/>The <a exist=\"901\" noun=\"moradu\">jeol moradu</a><popBold/> begins to advance on you!\n")
+
+    expect(%w[analyze weave circle].map { |action| sends(action) }).to eq([[[], nil]] * 3)
+  end
+
+  it 'sends no reach action to a creature at pole weapon range' do
+    Lich::DragonRealms::Creature._set_room([moradu(901)])
+    deliver("<pushBold/>The <a exist=\"901\" noun=\"moradu\">jeol moradu</a><popBold/> closes to pole weapon range on you!\n")
+
+    expect(sends('circle')).to eq([[], nil])
+  end
+
+  it 'picks as before, the first engaged creature, while the range watch is not running' do
+    CTTargets.stop_watching_ranges
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+
+    expect(sends('circle').first).to eq(['circle #901'])
+  end
+
+  # The legacy stream (lich-5 with --keep-fe-string) sends no links, so its range lines
+  # name no creature by id and no mark is ever made; lich-5 tells it by
+  # XMLData.stream_feature?(:links).
+  context 'on a stream without creature links' do
+    before(:each) { allow(XMLData).to receive(:stream_feature?).with(:links).and_return(false) }
+
+    it 'sends ANALYZE, WEAVE and CIRCLE by id as before, to the first engaged creature' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+      deliver("The jeol moradu closes to melee range on you!\n")
+      deliver("You are already at melee with a jeol moradu.\n")
+
+      expect(CTTargets.range_of(moradu(901))).to be_nil
+      expect(%w[analyze weave circle].map { |action| sends(action).first }).to eq([['analyze #901'], ['weave #901'], ['circle #901']])
+    end
+
+    it 'knows no ranges, though the range watch is running' do
+      expect(CTTargets.ranges_known?).to be(false)
+    end
+  end
+
+  it 'knows ranges with the range watch running on a stream with links, and not once the watch stops' do
+    expect(CTTargets.ranges_known?).to be(true)
+
+    CTTargets.stop_watching_ranges
+
+    expect(CTTargets.ranges_known?).to be(false)
+  end
+
+  it 'sends BOB bare with no creature at melee, since the game aims it at the creature faced' do
+    Lich::DragonRealms::Creature._set_room([moradu(901)])
+
+    sent, result = sends('bob')
+
+    expect(sent).to eq(['bob'])
+    expect(result).to eq([nil, 'Roundtime'])
+  end
+
+  it 'keeps the words of a BOB action, as written' do
+    Lich::DragonRealms::Creature._set_room([moradu(901)])
+
+    expect(sends('  Bob ').first).to eq(['Bob'])
+  end
+
+  it 'sends no BOB when every creature is dead, ignored or hidden' do
+    Lich::DragonRealms::Creature._set_room([moradu(901, dead: true), moradu(902, statuses: ['hidden']),
+                                            Lich::DragonRealms::CreatureInstance.new(801, 'warrior', 'alfar warrior')])
+    sent = []
+
+    result = CTTargets.action_at_live(['warrior'], 'bob') { |command, _verb| (sent << command) && 'Roundtime' }
+
+    expect(result).to be_nil
+    expect(sent).to be_empty
+  end
+
+  it 'sends BOB bare whoever the creature there is fighting' do
+    Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true)])
+
+    expect(sends('bob').first).to eq(['bob'])
+  end
+
+  # ENGAGE #<id> at a creature already at melee (canary logs, 2026-12-21): 'You are
+  # already at melee with a jeol moradu.'
+  it 'reads "You are already at melee with" as the creature it names being at melee' do
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+    deliver("You are already at melee with #{link(902)}.\n")
+
+    expect(CTTargets.range_of(moradu(902))).to eq('melee')
+    expect(sends('weave').first).to eq(['weave #902'])
+  end
+
+  it 'does not read "You are already at melee with" when another player says it' do
+    Lich::DragonRealms::Creature._set_room([moradu(901)])
+    deliver("Evro says, \"You are already at melee with #{link(901)}.\"\n")
+
+    expect(CTTargets.range_of(moradu(901))).to be_nil
+  end
+
+  # ENGAGE #<id> at a creature at melee this character was not facing (logs, 2026-12-18
+  # to 2026-12-21): 'You spin around to face a jeol moradu.', naming the creature ENGAGE
+  # went to; a reach action at it within 5 seconds was refused 0.7% of the time.
+  it 'reads "You spin around to face" as the creature it names being at melee' do
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+    deliver("You spin around to face #{link(902)}.\n")
+
+    expect(CTTargets.range_of(moradu(902))).to eq('melee')
+    expect(sends('weave').first).to eq(['weave #902'])
+  end
+
+  it 'does not read "You spin around to face" when another player says it' do
+    Lich::DragonRealms::Creature._set_room([moradu(901)])
+    deliver("Evro says, \"You spin around to face #{link(901)}.\"\n")
+
+    expect(CTTargets.range_of(moradu(901))).to be_nil
   end
 end
 
@@ -31825,10 +32183,16 @@ RSpec.describe 'CombatTrainer while #initialize is still building it' do
     $COMBAT_TRAINER = previous_run
   end
 
+  # CombatTrainer.new runs the real #setup, which starts the room, other-engagement
+  # and range watches; left running, they would reach later examples (an empty
+  # range watch keeps a Tactics action that needs a creature at melee waiting).
   after(:each) do
     CombatTrainer.registered_plugins.clear
     $debug_mode_ct = @debug_mode_ct
     $COMBAT_TRAINER = nil
+    CTTargets.stop_watching_room_refresh
+    CTTargets.stop_watching_other_engagement
+    CTTargets.stop_watching_ranges
   end
 
   # Runs the real start_combat on a built trainer, its pause bounded: a loop
@@ -36652,6 +37016,47 @@ RSpec.describe TrainerProcess, '#analyze by id' do
     sent, = analyze_with_lines('analyze #46511652' => [['Evro says, "Analyze what?"']])
 
     expect(sent).to eq(['analyze #46511652'])
+  end
+
+  # With the range watch running, as in a run: ANALYZE is refused at a creature out of
+  # reach whichever way it is faced (canary logs, 2026-12-21: 72% by id at a creature of
+  # unknown range, 0.2% at one the marks put at melee).
+  context 'with the range watch running' do
+    before(:each) { CTTargets.watch_ranges }
+    after(:each) { CTTargets.stop_watching_ranges }
+
+    it 'engages the creature there instead of analyzing it when none is at melee, and gives no warning' do
+      Lich::DragonRealms::Creature._set_room([moradu(46511648)])
+
+      sent, game_state = analyze_with_lines({})
+
+      expect(sent).to be_empty
+      expect(game_state).to have_received(:engage).with(prefer: 46511648)
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'analyzes the creature at melee, passing over one of unknown range listed first' do
+      Lich::DragonRealms::Creature._set_room([moradu(46511648), moradu(46511652)])
+      deliver("<pushBold/>The <a exist=\"46511652\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+
+      sent, game_state = analyze_with_lines('analyze #46511652' => [["Your analysis reveals a massive opening in the jeol moradu's defenses."]])
+
+      expect(sent).to eq(['analyze #46511652'])
+      expect(game_state).not_to have_received(:engage)
+    end
+
+    # The legacy stream (lich-5 with --keep-fe-string) sends no links, so no range line
+    # marks a creature there.
+    it 'analyzes the creature by id as before, and does not engage, on a stream without creature links' do
+      allow(XMLData).to receive(:stream_feature?).with(:links).and_return(false)
+      Lich::DragonRealms::Creature._set_room([moradu(46511648)])
+      deliver("You are already at melee with a jeol moradu.\n")
+
+      sent, game_state = analyze_with_lines('analyze #46511648' => [["Your analysis reveals a massive opening in the jeol moradu's defenses."]])
+
+      expect(sent).to eq(['analyze #46511648'])
+      expect(game_state).not_to have_received(:engage)
+    end
   end
 end
 
