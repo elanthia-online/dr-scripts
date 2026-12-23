@@ -1833,7 +1833,7 @@ class Forge
       end
 
       result = DRC.bput("assemble #{held_item_ref} with #{tool_ref(part)}", *ASSEMBLE_SUCCESS_PATTERNS, ASSEMBLE_NOT_REQUIRED_PATTERN)
-      DRCI.put_away_item?(held_name(part), @bag) if result == ASSEMBLE_NOT_REQUIRED_PATTERN
+      DRCI.put_away_item?(held_name(part), DRCI.worn_ref(@bag)) if result == ASSEMBLE_NOT_REQUIRED_PATTERN
       swap_tool(tool) if tool
     end
   end
@@ -1929,21 +1929,46 @@ class Forge
     ingot = @metal ? "#{@metal} ingot" : 'ingot'
     tool = DRC.right_hand
     DRCC.stow_crafting_item(tool, @bag, @forging_belt) if tool
-    if !DRCI.get_item?(ingot, container)
+    from = DRCI.worn_ref(container)
+    leftover = leftover_ingot_ref(ingot, from)
+    if !((leftover && DRCI.get_item?(leftover, from)) || DRCI.get_item?(ingot, from))
       error_log("Could not get the leftover #{ingot} from your #{container}, so it stays there.")
-    elsif !DRCI.put_away_item?(held_name(ingot), @bag)
+    elsif !DRCI.put_away_item?(held_name(ingot), DRCI.worn_ref(@bag))
       error_log("Failed to stow #{ingot} in #{@bag}.")
     end
     swap_tool(tool) if tool
   end
 
+  # The leftover ingot the split just put in the stow container, by id:
+  # the one "<metal> ingot" a fresh Inventory feed read shows directly in
+  # that container that the read before the split ({#reachable_items})
+  # didn't. 2026-12-22 player log (a bola): `get my steel ingot from my
+  # pack`, then `put #103268316 in my duffel bag`. Nil, so the get goes
+  # by name, when the container isn't named by its worn id, the feed
+  # doesn't answer, or not exactly one new ingot shows.
+  #
+  # @param ingot [String] e.g. "steel ingot"
+  # @param container_ref [String] the stow container, "#<id>" or "my <noun>"
+  # @return [String, nil] e.g. "#103268316"
+  def leftover_ingot_ref(ingot, container_ref)
+    container_id = container_ref.to_s[/\A#(\d+)\z/, 1]
+    return nil unless container_id
+
+    before = Array(reachable_items).select { |item| DRCI.item_named?(item, ingot) }.filter_map(&:id)
+    snapshot = Lich::Common::Inventory.refresh
+    return nil unless snapshot
+
+    fresh = DRCI.stored_ids(ingot, container_id, snapshot: snapshot) - before
+    fresh.size == 1 ? "##{fresh.first}" : nil
+  end
+
   # How a put-away names something just got into a hand (a leftover
   # ingot, an assembly part the game didn't need): "#<id>" when +name+
   # names exactly one held item, else +name+, for DRCI to add "my " to.
-  # The leftover ingot itself is got by name: it gets a new id when the
-  # game splits it off (2026-12-10 player log: #38751059 from ingot
-  # #38713971), seen only in the stow container's listing, where it can't
-  # be told from other ingots of the metal.
+  # The leftover ingot itself is got by id when a fresh feed read shows
+  # one new ingot in the stow container ({#leftover_ingot_ref}), else by
+  # name: the game gives it a new id when it splits it off (2026-12-10
+  # player log: #38751059 from ingot #38713971).
   #
   # @param name [String] e.g. "steel ingot", "leather strips"
   # @return [String] e.g. "#38751059", or "steel ingot"

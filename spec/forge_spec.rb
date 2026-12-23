@@ -582,8 +582,8 @@ RSpec.describe Forge do
         $right_hand = 'hammer'
         split_into('pack')
         expect(DRCC).to receive(:stow_crafting_item).with('hammer', 'duffel bag', nil).ordered
-        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'pack').ordered.and_return(true)
-        expect(DRCI).to receive(:put_away_item?).with('bronze ingot', 'duffel bag').ordered.and_return(true)
+        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'my pack').ordered.and_return(true)
+        expect(DRCI).to receive(:put_away_item?).with('bronze ingot', 'my duffel bag').ordered.and_return(true)
         expect(forge_instance).to receive(:swap_tool).with('hammer').ordered
         forge_instance.send(:restow_ingot)
         expect(Flags['ingot-restow']).to be(false)
@@ -594,9 +594,58 @@ RSpec.describe Forge do
         $right_hand = nil
         $hand_ids = { 'bronze ingot' => '38751059' }
         split_into('pack')
-        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'pack') { $left_hand = 'bronze ingot' }
-        expect(DRCI).to receive(:put_away_item?).with('#38751059', 'duffel bag').and_return(true)
+        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'my pack') { $left_hand = 'bronze ingot' }
+        expect(DRCI).to receive(:put_away_item?).with('#38751059', 'my duffel bag').and_return(true)
         forge_instance.send(:restow_ingot)
+      end
+
+      # 2026-12-22 player log (a bola): `get my steel ingot from my pack`,
+      # then `put #103268316 in my duffel bag`.
+      context 'with the containers worn and the feed answering' do
+        let(:pack) { OpenStruct.new(name: "scuffed traveler's pack", noun: 'pack', id: '102971500') }
+        let(:duffel) { OpenStruct.new(name: 'heavy silk duffel bag', noun: 'bag', id: '102971544') }
+
+        before do
+          forge_instance.instance_variable_set(:@bag, 'duffel bag')
+          $worn_items = [pack, duffel]
+          $right_hand = nil
+          forge_instance.instance_variable_set(:@reachable_items, [OpenStruct.new(id: '103263102', noun: 'ingot', name: 'bronze ingot')])
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(Object.new)
+          split_into('pack')
+        end
+
+        it 'gets the leftover from the pack by its new id and puts it in the duffel bag by id' do
+          allow(DRCI).to receive(:stored_ids).with('bronze ingot', '102971500', snapshot: anything).and_return(%w[103263102 103268316])
+          expect(DRCI).to receive(:get_item?).with('#103268316', '#102971500') do
+            $left_hand = 'bronze ingot'
+            $hand_ids = { 'bronze ingot' => '103268316' }
+            true
+          end
+          expect(DRCI).to receive(:put_away_item?).with('#103268316', '#102971544').and_return(true)
+          forge_instance.send(:restow_ingot)
+        end
+
+        it 'gets by name from the pack by id when the feed shows no single new ingot' do
+          allow(DRCI).to receive(:stored_ids).and_return(%w[1 2])
+          expect(DRCI).to receive(:get_item?).with('bronze ingot', '#102971500').and_return(true)
+          allow(DRCI).to receive(:put_away_item?).and_return(true)
+          forge_instance.send(:restow_ingot)
+        end
+
+        it 'gets by name when the get by the new id fails' do
+          allow(DRCI).to receive(:stored_ids).and_return(%w[103268316])
+          expect(DRCI).to receive(:get_item?).with('#103268316', '#102971500').ordered.and_return(false)
+          expect(DRCI).to receive(:get_item?).with('bronze ingot', '#102971500').ordered.and_return(true)
+          allow(DRCI).to receive(:put_away_item?).and_return(true)
+          forge_instance.send(:restow_ingot)
+        end
+
+        it 'gets by name when the feed does not answer' do
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+          expect(DRCI).to receive(:get_item?).with('bronze ingot', '#102971500').and_return(true)
+          allow(DRCI).to receive(:put_away_item?).and_return(true)
+          forge_instance.send(:restow_ingot)
+        end
       end
 
       it 'moves it when the crafting container merely contains the word, like a backpack or leather-pack and the pack' do
@@ -604,8 +653,8 @@ RSpec.describe Forge do
           forge_instance.instance_variable_set(:@bag, bag)
           $right_hand = 'hammer'
           split_into('pack')
-          expect(DRCI).to receive(:get_item?).with('bronze ingot', 'pack').and_return(true)
-          expect(DRCI).to receive(:put_away_item?).with('bronze ingot', bag).and_return(true)
+          expect(DRCI).to receive(:get_item?).with('bronze ingot', 'my pack').and_return(true)
+          expect(DRCI).to receive(:put_away_item?).with('bronze ingot', "my #{bag}").and_return(true)
           forge_instance.send(:restow_ingot)
         end
       end
@@ -619,8 +668,8 @@ RSpec.describe Forge do
         Flags['ingot-restow'] = Forge::INGOT_RESTOW_PATTERN.match(
           "You realize the waterproof case will not require as much metal as you have, and so you split the ingot and leave the portion you won't be using in your backpack."
         )
-        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'backpack').and_return(true)
-        expect(DRCI).to receive(:put_away_item?).with('bronze ingot', 'lootsack').and_return(true)
+        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'my backpack').and_return(true)
+        expect(DRCI).to receive(:put_away_item?).with('bronze ingot', 'my lootsack').and_return(true)
         forge_instance.send(:restow_ingot)
       end
 
@@ -629,8 +678,8 @@ RSpec.describe Forge do
         forge_instance.instance_variable_set(:@metal, nil)
         $right_hand = 'hammer'
         split_into('pack')
-        expect(DRCI).to receive(:get_item?).with('ingot', 'pack').and_return(true)
-        expect(DRCI).to receive(:put_away_item?).with('ingot', 'duffel bag').and_return(true)
+        expect(DRCI).to receive(:get_item?).with('ingot', 'my pack').and_return(true)
+        expect(DRCI).to receive(:put_away_item?).with('ingot', 'my duffel bag').and_return(true)
         forge_instance.send(:restow_ingot)
         expect(Flags['ingot-restow']).to be(false)
       end
@@ -665,8 +714,8 @@ RSpec.describe Forge do
           'Roundtime'
         end
         expect(forge_instance).to receive(:restow_ingot).ordered.and_call_original
-        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'pack').ordered.and_return(true)
-        expect(DRCI).to receive(:put_away_item?).with('bronze ingot', 'duffel bag').ordered.and_return(true)
+        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'my pack').ordered.and_return(true)
+        expect(DRCI).to receive(:put_away_item?).with('bronze ingot', 'my duffel bag').ordered.and_return(true)
         expect(forge_instance).to receive(:handle_work_result).with('Roundtime').ordered.and_raise(RuntimeError, 'end of work loop')
         expect { forge_instance.send(:work) }.to raise_error(RuntimeError, 'end of work loop')
       end
@@ -675,7 +724,7 @@ RSpec.describe Forge do
         forge_instance.instance_variable_set(:@bag, 'duffel bag')
         $right_hand = 'hammer'
         split_into('pack')
-        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'pack').and_return(false)
+        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'my pack').and_return(false)
         expect(DRCI).not_to receive(:put_away_item?)
         expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: Could not get the leftover bronze ingot from your pack, so it stays there.')
         expect(forge_instance).to receive(:swap_tool).with('hammer')
@@ -688,8 +737,8 @@ RSpec.describe Forge do
         split_into('pack')
         expect(DRCC).not_to receive(:stow_crafting_item)
         expect(forge_instance).not_to receive(:swap_tool)
-        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'pack').and_return(true)
-        expect(DRCI).to receive(:put_away_item?).with('bronze ingot', 'backpack').and_return(false)
+        expect(DRCI).to receive(:get_item?).with('bronze ingot', 'my pack').and_return(true)
+        expect(DRCI).to receive(:put_away_item?).with('bronze ingot', 'my backpack').and_return(false)
         expect(Lich::Messaging).to receive(:msg).with('bold', 'Forge: Failed to stow bronze ingot in backpack.')
         forge_instance.send(:restow_ingot)
       end
@@ -917,7 +966,7 @@ RSpec.describe Forge do
         $right_hand = nil
         allow(DRCC).to receive(:get_crafting_item).with('leather strips', 'backpack', nil, nil, true).and_return(true)
         expect(DRC).to receive(:bput).and_return('is not required to continue crafting')
-        expect(DRCI).to receive(:put_away_item?).with('leather strips', 'backpack')
+        expect(DRCI).to receive(:put_away_item?).with('leather strips', 'my backpack')
         forge_instance.send(:assemble_part)
       end
 
@@ -2640,7 +2689,7 @@ RSpec.describe Forge do
           Flags['forge-assembly'] = ['full match', 'leather strips']
           allow(DRCC).to receive(:get_crafting_item) { $right_hand = 'some leather strips' }
           allow(DRC).to receive(:bput).and_return('is not required to continue crafting')
-          expect(DRCI).to receive(:put_away_item?).with('#55', 'backpack')
+          expect(DRCI).to receive(:put_away_item?).with('#55', 'my backpack')
           forge_instance.send(:assemble_part)
         end
 
