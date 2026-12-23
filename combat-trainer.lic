@@ -450,15 +450,18 @@ module CTTargets
     !creature.crtr_flag?(:disengaged)
   end
 
-  # The creature {.at_live} would send to next, picked the way the game picks
-  # a target for a bare command: a creature engaged with this character comes
-  # first (the first such in {.unignored} order), else the first creature
-  # there. Only creatures that are not hidden, have the noun +noun+ when one is
-  # given, and whose id is not in +skip_ids+ count. The creature with id
-  # +prefer+ comes first while it is engaged with this character or nothing
-  # is, so a creature that went to fight someone else is not followed while
-  # one of this character's own is there. Reads the roster only; sends
-  # nothing.
+  # The creature {.at_live} would send to next: a creature engaged with this
+  # character comes first (the first such in {.unignored} order), as the game
+  # picks for a bare command. With none, the first creature that nothing ties
+  # to another player ({.engaged_with_another?}), and no creature at all when
+  # every one is fighting someone else: this character waits for one to
+  # engage it instead of taking another player's (the game's own fallback,
+  # the first creature there, took another player's creature 78% of the
+  # time). Only creatures that are not hidden, have the noun +noun+ when one
+  # is given, and whose id is not in +skip_ids+ count. The creature with id
+  # +prefer+ comes first while it is engaged with this character, or while
+  # nothing is and nothing ties it to another player. Reads the roster and
+  # the marks only; sends nothing.
   #
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
   # @param skip_ids [Array<Integer>] ids not to pick
@@ -479,9 +482,9 @@ module CTTargets
     end
     engaged = candidates.select { |creature| engaged?(creature) }
     preferred = candidates.find { |creature| creature.id == prefer }
-    return preferred if preferred && (engaged?(preferred) || engaged.empty?)
+    return preferred if preferred && (engaged?(preferred) || (engaged.empty? && !engaged_with_another?(preferred)))
 
-    engaged.first || candidates.first
+    engaged.first || candidates.find { |creature| !engaged_with_another?(creature) }
   end
 
   # Sends a command at a live creature by id, picking the creature right
@@ -681,6 +684,102 @@ module CTTargets
 
       pause ROOM_ROSTER_POLL
     end
+  end
+
+  # The DownstreamHook that notes creatures seen fighting another player
+  # ({.watch_other_engagement}).
+  OTHER_ENGAGEMENT_HOOK = 'combat-trainer-other-engagement'
+
+  # Seconds a line tying a creature to another player keeps it marked as
+  # engaged with that player ({.engaged_with_another?}). Tested offline on the
+  # fleet's logs against the other characters' own <crtrStatus>: 30 s caught
+  # 97-99% of the creatures engaged with another player; 10 s only 85-88%.
+  OTHER_ENGAGEMENT_WINDOW = 30
+
+  # Above this many marks, those older than {OTHER_ENGAGEMENT_WINDOW} are
+  # dropped, so the marks cannot grow past the creatures recently seen.
+  OTHER_ENGAGEMENT_PRUNE_AT = 64
+
+  # A line that names another player: a link with a negative exist id.
+  PLAYER_LINK = /exist="-\d+"/
+
+  # Creature links in a line: positive exist ids.
+  CREATURE_LINK = /exist="(\d+)"/
+
+  # A room display carries player and creature links together without either
+  # fighting the other, so its lines are not read: the room components, the
+  # one-line <room> block a Saga-handshake client gets (<exists> creature
+  # links, <players> player links, and the <crtrStatus> batch in one line, as
+  # DownstreamHooks see it before lich-5 rewrites it), and the copy of the
+  # room listing the server also sends in the main stream on arrival and on
+  # LOOK ("You also see ...", "Also here: ..."). That listing links room
+  # fixtures with negative ids too (<a exist="-37" noun="pond">), the same
+  # shape as a player link.
+  ROOM_COMPONENT = /<component id=['"]room (?:objs|players)|<room>|<exists>|<players>|<crtrStatus |You also see |Also here: /
+
+  # Starts noting creatures seen fighting another player: a line that names
+  # another player and a creature, such as "The jeol moradu closes to melee
+  # range on Mahe.", another player's hit, or an assess line (replacing a hook
+  # of that name left by an earlier run). Removed when the script dies
+  # (persist: false, and the before_dying block).
+  #
+  # @return [void]
+  def self.watch_other_engagement
+    @engaged_with_others = {}
+    DownstreamHook.add(OTHER_ENGAGEMENT_HOOK, proc { |server_string|
+      note_other_engagement(server_string)
+      server_string
+    }, persist: false)
+  end
+
+  # Stops noting creatures seen fighting another player and forgets the marks.
+  #
+  # @return [void]
+  def self.stop_watching_other_engagement
+    DownstreamHook.remove(OTHER_ENGAGEMENT_HOOK)
+    @engaged_with_others = nil
+  end
+
+  # Marks every creature named in a line that also names another player. The
+  # room components are skipped.
+  #
+  # @param server_string [String] raw XML from the game, as a DownstreamHook
+  #   receives it
+  # @return [void]
+  # @note Runs on the thread that reads the game, for every server string.
+  def self.note_other_engagement(server_string)
+    # A local reference: the watch can be stopped (the marks set to nil) on the
+    # script's thread while this runs on the thread that reads the game.
+    marks = @engaged_with_others
+    return unless marks && server_string.include?('exist="-')
+
+    now = Time.now
+    server_string.each_line do |line|
+      next unless PLAYER_LINK.match?(line) && !ROOM_COMPONENT.match?(line)
+
+      line.scan(CREATURE_LINK) { |(id)| marks[id.to_i] = now }
+    end
+    prune_other_engagement(marks, now) if marks.size > OTHER_ENGAGEMENT_PRUNE_AT
+  end
+
+  # Drops marks older than {OTHER_ENGAGEMENT_WINDOW}.
+  #
+  # @param marks [Hash{Integer => Time}] creature id => when a line last tied it
+  #   to another player
+  # @param now [Time]
+  # @return [void]
+  def self.prune_other_engagement(marks, now)
+    marks.delete_if { |_id, at| now - at > OTHER_ENGAGEMENT_WINDOW }
+  end
+
+  # Whether a line in the last {OTHER_ENGAGEMENT_WINDOW} seconds tied this
+  # creature to another player. False when the watch is not running.
+  #
+  # @param creature [Lich::DragonRealms::CreatureInstance]
+  # @return [Boolean]
+  def self.engaged_with_another?(creature)
+    at = @engaged_with_others&.[](creature.id.to_i)
+    !at.nil? && Time.now - at <= OTHER_ENGAGEMENT_WINDOW
   end
 end
 
@@ -7475,6 +7574,14 @@ class AttackProcess
       return false
     end
 
+    # Every creature here is fighting someone else and none is engaged with this character:
+    # send nothing (no load, aim or attack) until one engages it. Without this, a ranged
+    # weapon was loaded and unloaded every other tick while nothing could be picked.
+    if waiting_for_own_creature?(game_state)
+      echo('attack: every creature here is fighting another player, waiting for one to engage') if $debug_mode_ct
+      return false
+    end
+
     charged_maneuver = game_state.determine_charged_maneuver
 
     game_state.reset_barb_whirlwind_flags_if_needed
@@ -7500,6 +7607,16 @@ class AttackProcess
 
     game_state.engage
     Flags.reset('ct-face-what')
+  end
+
+  # Whether no creature can be picked because every one is fighting another player
+  # (CTTargets.pickable gives none while one is marked by CTTargets.engaged_with_another?).
+  #
+  # @param game_state [GameState] the shared combat state (ignored_npcs)
+  # @return [Boolean]
+  def waiting_for_own_creature?(game_state)
+    CTTargets.pickable(game_state.ignored_npcs).nil? &&
+      CTTargets.unignored(game_state.ignored_npcs).any? { |creature| CTTargets.engaged_with_another?(creature) }
   end
 
   # Seconds the fatigue_regen_action is held back after the game refused it as out of
@@ -8764,7 +8881,8 @@ class CombatTrainer
   end
 
   # Builds the rest of the run from the settings: starts the room watch creature picks wait
-  # on (CTTargets.watch_room_refresh), adds the ct-spellcast and last-stance
+  # on (CTTargets.watch_room_refresh) and the watch for creatures fighting another player
+  # (CTTargets.watch_other_engagement), adds the ct-spellcast and last-stance
   # flags, sets the default stance, reads the loop tick and debug mode, and builds the
   # GameState, the SafetyProcess and the combat processes (#make_processes). It leaves
   # #running and the stop flags alone: #initialize owns them, so a stop sent while this
@@ -8775,6 +8893,7 @@ class CombatTrainer
   # @note Sends a game command (stance set) and adds two Flags.
   def setup(settings)
     CTTargets.watch_room_refresh
+    CTTargets.watch_other_engagement
     Flags.add('ct-spellcast', '^Your formation of a targeting pattern around .+ has completed\.', CTGameLine.matcher('^Your target pattern has finished forming around the area'), '^You feel fully prepared to cast your spell\.', '^Your spell pattern snaps into shape with little preparation!')
 
     Flags.add('last-stance', /^Setting your Evasion stance to (?<evasion>\d+)%,.*your Parry stance to (?<parry>\d+)%,.*your Shield stance to (?<shield>\d+)%.*?You have (?<spare>\d+) stance points left/)
@@ -11784,6 +11903,7 @@ before_dying do
   DownstreamHook.remove(LootProcess::CORPSE_WATCH_HOOK)
   DownstreamHook.remove(SpellProcess::PATTERN_TARGET_HOOK)
   CTTargets.stop_watching_room_refresh
+  CTTargets.stop_watching_other_engagement
   Flags.delete('ct-pouch-full')
   Flags.delete('pouch-needs-tie')
   Flags.delete('container-full')
