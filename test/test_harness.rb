@@ -1797,6 +1797,10 @@ module Harness
         words.all? { |word| item_words.include?(word) }
       end
 
+      # lich-5's DRCI.stored_ids(name, container, snapshot:): the ids of the
+      # items directly in a container that a name means, from a feed
+      # snapshot. Specs stub the ids they need.
+      def stored_ids(*_args, **_opts); []; end
       def stow_hand(*_args); true; end
       def stow_hands(*_args); true; end
       def untie_item?(*_args); true; end
@@ -1915,6 +1919,15 @@ module Harness
     BOOK_STUDY_SUCCESS = /^Roundtime/
     PRIVATE_FORGE_ENTRY_BLOCKED = ["You don't have enough", 'The sentry blocks', 'cannot enter', 'You need to pay'].freeze
 
+    # lich-5's crucible replies (common-crafting.rb, DRCC::TAP_CRUCIBLE_* and
+    # DRCC::LOOK_CRUCIBLE_*), for scripts that check a crucible themselves
+    # (makesteel). Keep in sync with lich-5.
+    TAP_CRUCIBLE_NOT_FOUND = 'I could not'
+    TAP_CRUCIBLE_SUCCESS = /You tap.*crucible/
+    LOOK_CRUCIBLE_NOT_FOUND = '^I could not find'
+    LOOK_CRUCIBLE_EMPTY = '^There is nothing in there'
+    LOOK_CRUCIBLE_SEE_PATTERN = /^In the .* crucible you see (?<items>.*)\./
+
     # The game's bracketed private forge rental warning, mirroring lich-5's
     # DRCC::PRIVATE_FORGE_RENTAL_WARNING (v5.26.0). Scripts (forge, sew,
     # smelt) register their rental flag with it. Keep in sync with lich-5.
@@ -1963,6 +1976,9 @@ module Harness
       def find_recipe2(*_args); end
       def find_grindstone(*_args); end
       def find_empty_crucible(*_args); end
+      # lich-5's DRCC.empty_crucible?: whether the crucible here is empty
+      # (it tilts or clears it first). Specs stub the answer they need.
+      def empty_crucible?(*_args); true; end
       def find_enchanting_room(*_args); end
       def find_sewing_room(*_args); end
       # Station finders walk to a free room and say whether they found one
@@ -2042,6 +2058,9 @@ module Harness
       def sort_destinations(ids); ids; end
       def buy_item(*_args); end
       def order_item(*_args); end
+      # lich-5's DRCT.order_item_result: :bought, :no_coins, :hands_full,
+      # :unreachable or :timeout. Specs stub the outcome they need.
+      def order_item_result(*_args); end
       def order_from_npc_result(*_args); end
       def find_empty_room(*_args); true; end
       def dispose(*_args); end
