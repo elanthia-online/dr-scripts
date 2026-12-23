@@ -206,6 +206,28 @@ RSpec.describe MakeSteel do
         allow(DRCI).to receive(:exists?).with('flux').and_return(true)
       end
 
+      # Review on #8536, round 2: a refine's smelt that stopped early (a
+      # missing tool or flux) left the metal in the crucible, and the
+      # failed stow then said the ingot was in hand.
+      it "says the metal is still in the crucible when the refine's smelt leaves no ingot in hand" do
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRC).to receive(:bput).and_return('You put your ingot in the granite crucible.')
+        allow(DRC).to receive(:wait_for_script_to_complete)
+        allow(DRCI).to receive(:in_hands?).with('ingot').and_return(false)
+        expect(DRCI).not_to receive(:stow_item?).with('ingot')
+        expect(Lich::Messaging).to receive(:msg).with('bold', "makesteel: smelt didn't leave a steel ingot in hand, so it stopped early; the metal is still in the crucible.")
+        expect { instance.refine }.to raise_error(SystemExit)
+      end
+
+      it 'stows the refined ingot smelt left in hand' do
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRC).to receive(:bput).and_return('You put your ingot in the granite crucible.')
+        allow(DRC).to receive(:wait_for_script_to_complete)
+        allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+        expect(DRCI).to receive(:stow_item?).with('ingot').and_return(true)
+        instance.refine
+      end
+
       it 'stops when the steel ingot cannot be got' do
         allow(DRCI).to receive(:get_item?).with('steel ingot').and_return(false)
         expect(DRC).not_to receive(:bput)

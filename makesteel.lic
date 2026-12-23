@@ -41,6 +41,7 @@ class MakeSteel
     stop('Could not get the steel ingot to refine.') unless DRCI.get_item?('steel ingot')
     stop("The steel ingot didn't go in the crucible.") unless DRC.bput('put my steel ingot in crucible', PUT_IN_CRUCIBLE).match?(PUT_IN_CRUCIBLE)
     DRC.wait_for_script_to_complete('smelt', ['refine'])
+    stop_unless_ingot_in_hand
     put_away_steel_ingot
   end
 
@@ -84,8 +85,11 @@ class MakeSteel
   # smelt picks up the ingot it pours (2026-12-22 player log: "The metal
   # quickly cools and you pick up the steel ingot."). With none in hand,
   # smelt stopped before the pour (it exits when the rod or shovel is
-  # missing), so makesteel stops too: a refine would go on to clear the
-  # crucible, molten metal and all, and refine an older ingot instead.
+  # missing, or the refine's flux), so makesteel stops too, saying the
+  # metal is still in the crucible: after the first smelt a refine would
+  # go on to clear the crucible, molten metal and all, and refine an older
+  # ingot instead; after the refine, a failed stow would claim the ingot
+  # is in hand.
   #
   # @return [void]
   def stop_unless_ingot_in_hand
