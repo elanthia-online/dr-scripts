@@ -110,6 +110,8 @@ class Smith
   def smith(args, recipe)
     return unless recipe['instructions'] ? instructions_carried?(recipe) : book_carried?(recipe)
 
+    return unless args.buy || ingot_carried?(args.material, recipe)
+
     parts = parts_for(recipe, args)
     ingot = nil
     if args.buy
@@ -454,6 +456,23 @@ class Smith
     Lich::Messaging.msg('bold', "smith: The largest #{material} ingot sold holds #{largest} volume; this recipe needs #{volume}.")
     Lich::Messaging.msg('bold', "smith: Combine ingots by smelting, then run smith without 'buy'.")
     nil
+  end
+
+  # Without 'buy', whether the character carries a "<metal> ingot" for
+  # forge to use, checked before anything is bought, by the same rule as
+  # {#book_carried?}: only a reply that says none is carried counts.
+  # 2026-12-22 player log: with no steel ingot, smith started forge, which
+  # got the book, studied the mallet and untied the mallet before its get
+  # of the ingot failed.
+  #
+  # @param material [String] metal name as typed
+  # @param recipe [Hash] the base-recipes entry, for the message
+  # @return [Boolean] false (with a message) when no such ingot is carried
+  def ingot_carried?(material, recipe)
+    return true unless DRCI.tap("#{material} ingot").to_s.match?(BOOK_MISSING)
+
+    Lich::Messaging.msg('bold', "smith: You don't carry a #{material} ingot for #{recipe['name']}. Add 'buy' to buy one, or get one, then run smith again. Stopping before buying anything.")
+    false
   end
 
   # forge.lic takes the first "<metal> ingot" it finds, so with one already
