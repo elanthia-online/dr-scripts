@@ -445,7 +445,7 @@ class Forge
   # @return [void]
   def load_settings(args)
     settings = get_settings
-    @hometown = DRCC.crafting_hometown(settings)
+    @hometown = args.here ? town_here(settings) : DRCC.crafting_hometown(settings)
     @stamp = settings.mark_crafted_goods
     @cube = settings.cube_armor_piece
     @bag = settings.crafting_container
@@ -467,6 +467,64 @@ class Forge
     @private_forge_cost = DRCC.private_forge_cost(settings)
     @show_progress = settings.forge_show_progress
     @settings = settings
+  end
+
+  # The town forge restocks its oil and wire brush in, and finds an anvil,
+  # grindstone or forge in, when run with 'here': the town the character
+  # stands in ({#current_crafting_town}), or the crafting hometown, with a
+  # message, when neither the room's title nor its id says. 2026-12-22
+  # player log: smith ran in the Crossing private forge for a Shard-hometown character, and
+  # every errand went to Shard.
+  #
+  # @param settings [OpenStruct] the character's settings
+  # @return [String]
+  def town_here(settings)
+    town = current_crafting_town
+    return town if town
+
+    home = DRCC.crafting_hometown(settings)
+    info_log("Can't tell which town this room is in; using #{home}.")
+    home
+  end
+
+  # The blacksmithing town the character is in: the one the room's title
+  # names before its first comma ("[Crossing Forging Society, A Private
+  # Forge]" is Crossing, "[The Crossing, Trothfang Street]" too), else the
+  # one whose crafting rooms list this room ({#crafting_town_by_room}).
+  # Nil when neither says. Per-script for now (makesteel.lic and smith.lic
+  # have the same rule); a shared lich-5 rule is to replace it.
+  #
+  # @return [String, nil]
+  def current_crafting_town
+    place = XMLData.room_title.to_s.delete('[]').split(',').first.to_s
+    get_data('crafting')['blacksmithing'].keys.find { |town| place.match?(/\b#{Regexp.escape(town)}\b/i) } ||
+      crafting_town_by_room
+  end
+
+  # Where base-crafting lists a town's forging rooms.
+  # @return [Array<String>]
+  CRAFTING_ROOM_KEYS = %w[private_forge anvils grindstones crucibles].freeze
+
+  # The blacksmithing town whose crafting rooms (CRAFTING_ROOM_KEYS) list
+  # the room the character is in, for the titles that name no town:
+  # Ratha's "[Forging Society, Forge]", the Volcano's "[Lava Forge,
+  # Forge]", Shadow's Reach's "[Reach Forge, Eastern Smithy]", and the
+  # Volcano and Shadow's Reach private forges. Some rooms are listed by
+  # more than one town (the Lava Forge by Crossing and Leth Deriel too,
+  # the Reach Forge by Shard too), so the town that lists the fewest rooms
+  # wins, the one the room is in; a tie (Leth Deriel lists Crossing's
+  # rooms) goes to the first town in the data. Nil when the room isn't
+  # known or no town lists it.
+  #
+  # @return [String, nil]
+  def crafting_town_by_room
+    room = Room.current&.id
+    return nil unless room
+
+    rooms = get_data('crafting')['blacksmithing'].transform_values do |info|
+      CRAFTING_ROOM_KEYS.flat_map { |key| Array(info[key]) }.uniq
+    end
+    rooms.select { |_town, ids| ids.include?(room) }.min_by.with_index { |(_town, ids), index| [ids.size, index] }&.first
   end
 
   # Validate required settings and preconditions.
