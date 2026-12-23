@@ -685,11 +685,11 @@ class Forge
   # @param location [String] e.g. "from anvil", "on forge"
   # @return [String] the game's reply, GET_SUCCESS_PATTERN or GET_FAILURE_PATTERN
   def get_placed_item(location)
-    result = DRC.bput("get #{placed_item_ref} #{location}", GET_SUCCESS_PATTERN, GET_FAILURE_PATTERN)
+    result = fixture_bput("get #{placed_item_ref} #{location}", GET_SUCCESS_PATTERN, GET_FAILURE_PATTERN)
     return result unless get_failed?(result) && @item_id
 
     forget_item_id
-    DRC.bput("get #{@item} #{location}", GET_SUCCESS_PATTERN, GET_FAILURE_PATTERN)
+    fixture_bput("get #{@item} #{location}", GET_SUCCESS_PATTERN, GET_FAILURE_PATTERN)
   end
 
   # How a command names the item being forged while it is in a hand:
@@ -727,6 +727,113 @@ class Forge
   def tool_ref(tool)
     id = DRCI.held_id(tool)
     id ? "##{id}" : "my #{tool}"
+  end
+
+  # The room fixture with this noun, by id: "#<id>" when the room's object
+  # list (GameObj.loot) has exactly one object with the noun, else nil.
+  # The room gives every fixture of a private forge its id (2026-12-22
+  # player log: <a exist="102059138" noun="anvil">iron anvil</a>, and so
+  # on for the forge, grindstone, tub, fuel and notice). Same rule as
+  # alchemy.lic's machine_ref for the press and grinder; it belongs in
+  # lich-5's commons once a third script needs it.
+  #
+  # Nil for every fixture once the game has refused one by id
+  # ({#fixture_bput}).
+  #
+  # @param noun [String] e.g. "anvil", "grindstone"
+  # @return [String, nil] e.g. "#102059138"
+  def fixture_ref(noun)
+    return nil if @fixture_ids_off
+
+    found = Array(GameObj.loot).select { |obj| obj&.noun == noun }
+    found.size == 1 && found.first.id ? "##{found.first.id}" : nil
+  end
+
+  # A command as the game gets it: the room fixtures it names by noun
+  # ("on anvil", "on the forge", "from anvil", "push grindstone", "turn
+  # grind", "push tub", "push fuel") named by id ({#fixture_ref}) instead,
+  # each where the room shows exactly one. Commands keep their nouns until
+  # they are sent: work decides by them whether to spin the grindstone or
+  # find a forge, and forge can walk to another room (find_grindstone,
+  # find_anvil) between building a command and sending it, so the ids
+  # are read from the room it is in when it sends.
+  #
+  # @param command [String]
+  # @return [String]
+  def with_fixture_ids(command)
+    command = command.sub(/\A(push|turn) (grindstone|grind|tub|fuel)\b/) do
+      verb = Regexp.last_match(1)
+      noun = Regexp.last_match(2)
+      "#{verb} #{fixture_ref(noun == 'grind' ? 'grindstone' : noun) || noun}"
+    end
+    command.gsub(/\b(on|from) (?:the )?(anvil|forge)\b/) do
+      phrase = Regexp.last_match(0)
+      preposition = Regexp.last_match(1)
+      ref = fixture_ref(Regexp.last_match(2))
+      ref ? "#{preposition} #{ref}" : phrase
+    end
+  end
+
+  # Replies that mean the game found nothing by a reference. A bput that
+  # times out ('') counts too: the game may answer a refused id in words
+  # no pattern of the command lists. "I could not find" is the prefix,
+  # since bput gives back the text of the first pattern that matched, and
+  # forge_in_room? and analyze_progress wait for that prefix alone.
+  # @return [Array<String>]
+  FIXTURE_MISS_PATTERNS = ['I could not find', 'What were you referring to', 'Turn what'].freeze
+
+  # Sends a command with its room fixtures named by id ({#with_fixture_ids})
+  # and waits for +patterns+. The game takes a room machine by id as a
+  # container (2026-12-18 player log: `put #80098672 in #107064`, the dry
+  # press, got the press's usual reply), but no log yet shows these verbs
+  # with a fixture id, so when such a command gets a miss
+  # (FIXTURE_MISS_PATTERNS, or no reply) it is sent once more with the
+  # nouns. If the nouns work where the ids did not, the game is taken to
+  # refuse fixture ids, and every command after that names the fixtures by
+  # noun ({#fixture_ref} gives nil). A miss by noun too was about
+  # something else (the item, say) and changes nothing.
+  #
+  # A command that names no fixture by id is sent as it always was, with
+  # only +patterns+.
+  #
+  # @param command [String] the command, fixtures by noun
+  # @param patterns [Array<String, Regexp>] the replies to wait for
+  # @return [String] the matched reply, '' on a timeout
+  def fixture_bput(command, *patterns)
+    sent = with_fixture_ids(command)
+    return DRC.bput(command, *patterns) if sent == command
+
+    result = DRC.bput(sent, *patterns, *FIXTURE_MISS_PATTERNS)
+    return result unless fixture_miss?(result)
+
+    retried = DRC.bput(command, *patterns, *FIXTURE_MISS_PATTERNS)
+    refuse_fixture_ids(sent) unless fixture_miss?(retried)
+    retried
+  end
+
+  # Whether a reply is a miss for {#fixture_bput}.
+  #
+  # @param result [String, nil]
+  # @return [Boolean]
+  def fixture_miss?(result)
+    result.to_s.empty? || FIXTURE_MISS_PATTERNS.any? { |miss| result.match?(/#{miss}/i) }
+  end
+
+  # Names every room fixture by noun from here on.
+  #
+  # @param sent [String] the command the game refused, for the message
+  # @return [void]
+  def refuse_fixture_ids(sent)
+    @fixture_ids_off = true
+    info_log("The game did not take `#{sent}`, but took the fixtures by noun; naming them by noun from here on.")
+  end
+
+  # The notice as READ and MARK name it: its id ({#fixture_ref}), or
+  # "notice".
+  #
+  # @return [String]
+  def notice_ref
+    fixture_ref('notice') || 'notice'
   end
 
   # Stow whatever is in both hands.
@@ -895,7 +1002,11 @@ class Forge
   #
   # @return [void]
   def check_rental_status
-    minutes_remaining = DRCC.private_forge_rental_minutes_left('notice')
+    notice = notice_ref
+    minutes_remaining = DRCC.private_forge_rental_minutes_left(notice)
+    # A notice the game won't read by id is read by noun, so the rental
+    # check is never skipped for good.
+    minutes_remaining = DRCC.private_forge_rental_minutes_left('notice') if minutes_remaining.nil? && notice != 'notice'
     return unless minutes_remaining
 
     debug_log("Rental has #{minutes_remaining} minutes remaining")
@@ -917,7 +1028,10 @@ class Forge
   def renew_forge_rental
     error_log('FORGE RENTAL EXPIRING - AUTO-RENEWING')
     Flags.reset('forge-rental-warning')
-    case DRCC.renew_private_forge_rental('notice')
+    notice = notice_ref
+    result = DRCC.renew_private_forge_rental(notice)
+    result = DRCC.renew_private_forge_rental('notice') if result == :no_notice && notice != 'notice'
+    case result
     when :renewed
       info_log('RENTAL RENEWED')
     when :no_coin
@@ -1224,7 +1338,7 @@ class Forge
       cleanup_and_exit("Failed to get #{@metal} ingot.")
     end
     ingot_id = DRCI.held_id("#{@metal} ingot")
-    DRC.bput("put #{ingot_id ? "##{ingot_id}" : 'my ingot'} on anvil", PUT_SUCCESS_PATTERN)
+    fixture_bput("put #{ingot_id ? "##{ingot_id}" : 'my ingot'} on anvil", PUT_SUCCESS_PATTERN)
     # Unconditionally: an id seen before (a finished item of the same noun
     # that free_hand_for_ingot stowed) must never name this one.
     @item_id = ingot_id
@@ -1286,11 +1400,11 @@ class Forge
   #   - :quality [String, nil] current quality assessment
   def analyze_progress
     location = item_in_hand? ? held_item_ref : "#{placed_item_ref} #{@location}"
-    result = DRC.bput("analyze #{location}",
-                      ANALYZE_PROGRESS_PATTERN,
-                      ANALYZE_QUALITY_PATTERN,
-                      'I could not find',
-                      'Roundtime')
+    result = fixture_bput("analyze #{location}",
+                          ANALYZE_PROGRESS_PATTERN,
+                          ANALYZE_QUALITY_PATTERN,
+                          'I could not find',
+                          'Roundtime')
 
     progress = {}
 
@@ -1334,7 +1448,7 @@ class Forge
     waitrt?
     return if Time.now <= @next_spin
 
-    result = DRC.bput('turn grind', *SPIN_SUCCESS_PATTERNS, *SPIN_FAILURE_PATTERNS, SPIN_MISSING_PATTERN)
+    result = fixture_bput('turn grind', *SPIN_SUCCESS_PATTERNS, *SPIN_FAILURE_PATTERNS, SPIN_MISSING_PATTERN)
     case result
     when *SPIN_FAILURE_PATTERNS
       spin_grindstone(retries: retries - 1)
@@ -1367,7 +1481,7 @@ class Forge
   #
   # @return [Boolean] true if a forge is present (empty or holding an item)
   def forge_in_room?
-    result = DRC.bput('look on forge', FORGE_HAS_ITEM_PATTERN, FORGE_EMPTY_PATTERN, FORGE_MISSING_PATTERN)
+    result = fixture_bput('look on forge', FORGE_HAS_ITEM_PATTERN, FORGE_EMPTY_PATTERN, FORGE_MISSING_PATTERN)
     result == FORGE_HAS_ITEM_PATTERN || result == FORGE_EMPTY_PATTERN
   end
 
@@ -1440,7 +1554,7 @@ class Forge
   #
   # @return [Boolean] true if item found on anvil
   def check_anvil_for_item
-    result = DRC.bput('look on anvil', ANVIL_HAS_ITEM_PATTERN, ANVIL_EMPTY_PATTERN)
+    result = fixture_bput('look on anvil', ANVIL_HAS_ITEM_PATTERN, ANVIL_EMPTY_PATTERN)
     result == ANVIL_HAS_ITEM_PATTERN
   end
 
@@ -1459,7 +1573,7 @@ class Forge
   #
   # @return [Boolean] true if item found on forge
   def check_forge_for_item
-    result = DRC.bput('look on forge', FORGE_HAS_ITEM_PATTERN, FORGE_EMPTY_PATTERN)
+    result = fixture_bput('look on forge', FORGE_HAS_ITEM_PATTERN, FORGE_EMPTY_PATTERN)
     result == FORGE_HAS_ITEM_PATTERN
   end
 
@@ -1574,29 +1688,29 @@ class Forge
   #
   # @return [String] the matched pattern result
   def execute_work_command
-    DRC.bput(@command,
-             *TONGS_ERROR_PATTERNS,
-             TOOL_NOT_SUITABLE_PATTERN,
-             TEMPER_START_PATTERN,
-             TEMPER_CONTINUE_PATTERN,
-             TEMPER_ALREADY_DONE_PATTERN,
-             *FUEL_NEEDED_PATTERNS,
-             *BELLOWS_NEEDED_PATTERNS,
-             *TONGS_TURN_PATTERNS,
-             WIRE_BRUSH_PATTERN,
-             GRINDSTONE_SLOW_PATTERN,
-             *POUND_PATTERNS,
-             *GRINDSTONE_PATTERNS,
-             *COOLING_PATTERNS,
-             *PLIERS_PATTERNS,
-             *OIL_PATTERNS,
-             HANDLE_ASSEMBLY_PATTERN,
-             INGOT_TOO_SMALL_PATTERN,
-             ITEM_NOT_FOUND_PATTERN,
-             INGREDIENTS_PATTERN,
-             OIL_EMPTY_PATTERN,
-             FINAL_TOUCHES_PATTERN,
-             ROUNDTIME_PATTERN)
+    fixture_bput(@command,
+                 *TONGS_ERROR_PATTERNS,
+                 TOOL_NOT_SUITABLE_PATTERN,
+                 TEMPER_START_PATTERN,
+                 TEMPER_CONTINUE_PATTERN,
+                 TEMPER_ALREADY_DONE_PATTERN,
+                 *FUEL_NEEDED_PATTERNS,
+                 *BELLOWS_NEEDED_PATTERNS,
+                 *TONGS_TURN_PATTERNS,
+                 WIRE_BRUSH_PATTERN,
+                 GRINDSTONE_SLOW_PATTERN,
+                 *POUND_PATTERNS,
+                 *GRINDSTONE_PATTERNS,
+                 *COOLING_PATTERNS,
+                 *PLIERS_PATTERNS,
+                 *OIL_PATTERNS,
+                 HANDLE_ASSEMBLY_PATTERN,
+                 INGOT_TOO_SMALL_PATTERN,
+                 ITEM_NOT_FOUND_PATTERN,
+                 INGREDIENTS_PATTERN,
+                 OIL_EMPTY_PATTERN,
+                 FINAL_TOUCHES_PATTERN,
+                 ROUNDTIME_PATTERN)
   end
 
   # Dispatch work result to appropriate handler.
@@ -1756,7 +1870,7 @@ class Forge
   #
   # @return [void]
   def handle_pounding
-    DRC.bput("put #{held_item_ref} on anvil", PUT_SUCCESS_PATTERN) if item_in_hand?
+    fixture_bput("put #{held_item_ref} on anvil", PUT_SUCCESS_PATTERN) if item_in_hand?
     ready_hammer_with_tongs
     @command = pound_command
   end
@@ -1833,7 +1947,7 @@ class Forge
     end
     ensure_item_in_left_hand
     assemble_part
-    DRC.bput("put #{held_item_ref} on anvil", PUT_SUCCESS_PATTERN)
+    fixture_bput("put #{held_item_ref} on anvil", PUT_SUCCESS_PATTERN)
     ready_hammer_with_tongs
     @command = pound_command
   end
