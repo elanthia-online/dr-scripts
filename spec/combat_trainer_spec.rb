@@ -28265,6 +28265,88 @@ end
 # later from the room objects or assess. Until then no ignored_npcs entry can
 # match it, so an ignored summon (an Empath's Guardian Spirit 'alfar warrior'
 # carries hostile="1", like an ordinary creature) would pass the filter.
+# The game's own pick for a bare command, read from 3,872 auto-turns in the
+# fleet logs (2026-12-19): a creature engaged with you first, else the first
+# creature there. <crtrStatus disengaged="1"> marks a creature that is not
+# engaged with this character (per observer). Picking the first creature in
+# the room regardless sent attacks at creatures fighting someone else.
+RSpec.describe 'CTTargets picking a creature engaged with this character first' do
+  include GameLineFeed
+
+  def moradu(id, **flags)
+    Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+  end
+
+  describe '.pickable' do
+    it 'picks the first creature engaged with this character over a disengaged one listed first' do
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902), moradu(903)])
+
+      expect(CTTargets.pickable([]).id).to eq(902)
+    end
+
+    it 'picks the first creature when none is engaged with this character' do
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true)])
+
+      expect(CTTargets.pickable([]).id).to eq(901)
+    end
+
+    it 'still passes over a hidden, skipped or wrong-noun engaged creature' do
+      spawn = Lich::DragonRealms::CreatureInstance.new(904, 'spawn', 'plague spawn')
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, statuses: ['hidden']), moradu(903), spawn])
+
+      expect(CTTargets.pickable([], [903]).id).to eq(904)
+      expect(CTTargets.pickable([], [903], noun: 'moradu').id).to eq(901)
+    end
+
+    it 'keeps the preferred creature while it is engaged with this character, even when it is not first' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+
+      expect(CTTargets.pickable([], prefer: 902).id).to eq(902)
+    end
+
+    it 'leaves the preferred creature once it is disengaged and another is engaged with this character' do
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true), moradu(903)])
+
+      expect(CTTargets.pickable([], prefer: 902).id).to eq(903)
+    end
+
+    it 'keeps the preferred creature, though disengaged, while nothing is engaged with this character' do
+      Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902, disengaged: true)])
+
+      expect(CTTargets.pickable([], prefer: 902).id).to eq(902)
+    end
+  end
+
+  describe 'every send by id' do
+    before(:each) { Lich::DragonRealms::Creature._set_room([moradu(901, disengaged: true), moradu(902)]) }
+
+    def sent_commands
+      sent = []
+      allow(DRC).to receive(:bput) { |command, *_| sent << command; 'Roundtime' }
+      yield
+      sent
+    end
+
+    it 'attacks the creature engaged with this character' do
+      expect(sent_commands { CTTargets.at_live([], 'attack') { |creature| DRC.bput(CTTargets.command_at('attack', creature.id), 'Roundtime') } })
+        .to eq(['attack #902'])
+    end
+
+    it 'faces the creature engaged with this character' do
+      expect(sent_commands { CTTargets.face_live([]) }).to eq(['face #902'])
+    end
+
+    it 'engages the creature engaged with this character' do
+      expect(sent_commands { CTTargets.engage([]) }).to eq(['engage #902'])
+    end
+
+    it 'aims a Tactics action at the creature engaged with this character' do
+      expect(sent_commands { CTTargets.action_at_live([], 'bob') { |command, _verb| DRC.bput(command, 'Roundtime') } })
+        .to eq(['bob #902'])
+    end
+  end
+end
+
 RSpec.describe 'CTTargets.unignored with a name-less creature' do
   let(:warrior) { Lich::DragonRealms::CreatureInstance.new(41_853_452, nil, nil, noun_from_server: false) }
   let(:mob) { Lich::DragonRealms::CreatureInstance.new(902, 'moradu', 'jeol moradu') }
