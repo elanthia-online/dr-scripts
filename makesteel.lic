@@ -41,7 +41,7 @@ class MakeSteel
     stop('Could not get the steel ingot to refine.') unless DRCI.get_item?('steel ingot')
     stop("The steel ingot didn't go in the crucible.") unless DRC.bput('put my steel ingot in crucible', PUT_IN_CRUCIBLE).match?(PUT_IN_CRUCIBLE)
     DRC.wait_for_script_to_complete('smelt', ['refine'])
-    DRCI.stow_item?('ingot')
+    put_away_steel_ingot
   end
 
   # Buy a flask of flux for the refine, and stop when the purchase fails.
@@ -77,7 +77,30 @@ class MakeSteel
     count.times { |added| add_nugget('iron nugget', added, count) }
 
     DRC.wait_for_script_to_complete('smelt')
-    DRCI.stow_item?('ingot')
+    stop_unless_ingot_in_hand
+    put_away_steel_ingot
+  end
+
+  # smelt picks up the ingot it pours (2026-12-22 player log: "The metal
+  # quickly cools and you pick up the steel ingot."). With none in hand,
+  # smelt stopped before the pour (it exits when the rod or shovel is
+  # missing), so makesteel stops too: a refine would go on to clear the
+  # crucible, molten metal and all, and refine an older ingot instead.
+  #
+  # @return [void]
+  def stop_unless_ingot_in_hand
+    return if DRCI.in_hands?('ingot')
+
+    stop("smelt didn't leave a steel ingot in hand, so it stopped early; the metal is still in the crucible.")
+  end
+
+  # Stow the steel ingot in hand, saying so when it can't be put away.
+  #
+  # @return [void]
+  def put_away_steel_ingot
+    return if DRCI.stow_item?('ingot')
+
+    Lich::Messaging.msg('bold', 'makesteel: Could not put away the steel ingot; it is still in your hands.')
   end
 
   # Buy stock item +num+ and stow it. Stops when the purchase or the stow

@@ -148,6 +148,7 @@ RSpec.describe MakeSteel do
       it 'buys and adds three coal and one iron per ingot for high carbon' do
         allow(instance).to receive(:find_crucible)
         allow(DRC).to receive(:wait_for_script_to_complete)
+        allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
         allow(DRCI).to receive(:stow_item?).and_return(true)
         bought = []
         allow(DRCT).to receive(:order_item) { |_room, num| bought << num && 'takes some coins from you' }
@@ -159,6 +160,42 @@ RSpec.describe MakeSteel do
         expect(bought.tally).to eq(7 => 2, 2 => 6)
         expect(added.tally).to eq('coal nugget' => 6, 'iron nugget' => 2)
         expect(added.first(6)).to all(eq('coal nugget'))
+      end
+
+      # smelt exits early (no rod or shovel) with the nuggets in the
+      # crucible; a refine would then clear the crucible and refine an
+      # older ingot.
+      context 'after smelt' do
+        before do
+          allow(instance).to receive(:find_crucible)
+          allow(instance).to receive(:add_nugget)
+          allow(DRCT).to receive(:order_item).and_return('takes some coins from you')
+          allow(DRCI).to receive(:stow_item?).with('nugget').and_return(true)
+        end
+
+        it 'stops, before putting anything away, when smelt left no ingot in hand' do
+          allow(DRC).to receive(:wait_for_script_to_complete)
+          allow(DRCI).to receive(:in_hands?).with('ingot').and_return(false)
+          expect(DRCI).not_to receive(:stow_item?).with('ingot')
+          expect(Lich::Messaging).to receive(:msg).with('bold', "makesteel: smelt didn't leave a steel ingot in hand, so it stopped early; the metal is still in the crucible.")
+          expect { instance.smelt_ingot(1, 'l') }.to raise_error(SystemExit)
+        end
+
+        it 'stows the ingot smelt left in hand' do
+          allow(DRC).to receive(:wait_for_script_to_complete)
+          allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+          expect(DRCI).to receive(:stow_item?).with('ingot').and_return(true)
+          expect(Lich::Messaging).not_to receive(:msg)
+          instance.smelt_ingot(1, 'l')
+        end
+
+        it 'says so when the ingot cannot be put away, and goes on' do
+          allow(DRC).to receive(:wait_for_script_to_complete)
+          allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+          allow(DRCI).to receive(:stow_item?).with('ingot').and_return(false)
+          expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not put away the steel ingot; it is still in your hands.')
+          expect { instance.smelt_ingot(1, 'l') }.not_to raise_error
+        end
       end
     end
 
