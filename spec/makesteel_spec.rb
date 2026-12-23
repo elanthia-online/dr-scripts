@@ -652,11 +652,13 @@ RSpec.describe MakeSteel do
     end
   end
 
-  # Iron and coal nuggets are only used for steel: the ones already in the
-  # crafting container go in first, and only the rest are bought.
+  # The massive nuggets already in the crafting container go in first, and
+  # only the rest are bought: every iron one, and the coal ones makesteel
+  # bought itself (remedy and taskmaster keep a coal nugget as catalyst).
   describe 'using the nuggets already carried' do
     let(:instance) { build(settings: OpenStruct.new(crafting_container: 'duffel bag', forging_belt: nil)) }
-    let(:snapshot) { Object.new }
+    let(:bag_node) { double('duffel bag', closed?: false) }
+    let(:snapshot) { double('snapshot').tap { |snap| allow(snap).to receive(:[]).with('102971544').and_return(bag_node) } }
 
     before do
       $worn_items = [OpenStruct.new(name: 'heavy silk duffel bag', noun: 'bag', id: '102971544')]
@@ -671,9 +673,90 @@ RSpec.describe MakeSteel do
       allow(instance).to receive(:put_away_steel_ingot)
     end
 
-    def carrying(iron:, coal:)
+    # +own+: the coal ids makesteel remembers buying (all of +coal+ unless
+    # given).
+    def carrying(iron:, coal:, own: coal)
       allow(DRCI).to receive(:stored_ids).with('massive iron nugget', '102971544', snapshot: snapshot).and_return(iron)
       allow(DRCI).to receive(:stored_ids).with('massive coal nugget', '102971544', snapshot: snapshot).and_return(coal)
+      UserVars.makesteel_coal_ids = own
+    end
+
+    # Review on #8544: remedy.lic buys and uses a massive coal nugget as its
+    # catalyst, and taskmaster keeps one for Nezhiri's tasks.
+    context 'with coal makesteel did not buy' do
+      it 'leaves it in the container, and buys coal instead' do
+        carrying(iron: %w[i1], coal: %w[catalyst c1 c2], own: %w[c1 c2])
+        bought = []
+        allow(DRCT).to receive(:order_item_result) { |_room, num| bought << num && :bought }
+        allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+        instance.smelt_ingot(1, 'h')
+        expect(instance.nugget_ids('coal nugget').first(2)).to eq(%w[c1 c2])
+        expect(instance.nugget_ids('coal nugget')).not_to include('catalyst')
+        expect(bought.tally).to eq(2 => 1)
+      end
+
+      it 'forgets remembered coal that is no longer in the container' do
+        carrying(iron: [], coal: %w[c2], own: %w[c1 c2 c3])
+        allow(DRCT).to receive(:order_item_result).and_return(:bought)
+        allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+        instance.use_carried_nuggets
+        expect(UserVars.makesteel_coal_ids).to eq(%w[c2])
+      end
+
+      it 'remembers the coal it buys, and forgets each one once it is in the crucible' do
+        UserVars.makesteel_coal_ids = %w[c1]
+        allow(DRCT).to receive(:order_item_result) do
+          $right_hand = 'massive coal nugget'
+          $hand_ids = { 'massive coal nugget' => '103230001' }
+          :bought
+        end
+        allow(DRCI).to receive(:put_away_item?).and_return(true)
+        instance.order_stow(2)
+        expect(UserVars.makesteel_coal_ids).to eq(%w[c1 103230001])
+
+        allow(instance).to receive(:add_nugget).and_call_original
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRC).to receive(:bput).and_return('You put your nugget in the granite crucible.')
+        instance.add_nugget('coal nugget', 0, 1)
+        expect(UserVars.makesteel_coal_ids).to eq(%w[c1])
+      end
+    end
+
+    # Review on #8544: the feed lists a closed container's contents, but a
+    # get can't reach them, and with nothing to buy no put opens it.
+    context 'when the crafting container is closed' do
+      let(:bag_node) { double('duffel bag', closed?: true) }
+
+      it 'opens it before taking from it' do
+        carrying(iron: %w[i1], coal: %w[c1])
+        expect(DRCI).to receive(:open_container?).with('#102971544').and_return(true)
+        expect(DRCT).not_to receive(:order_item_result)
+        instance.smelt_ingot(1, 'l')
+        expect(instance.nugget_ids('iron nugget')).to eq(%w[i1])
+      end
+
+      it 'buys every nugget, saying why, when it will not open' do
+        carrying(iron: %w[i1], coal: %w[c1])
+        allow(DRCI).to receive(:open_container?).and_return(false)
+        allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+        expect(DRCT).to receive(:order_item_result).exactly(2).times.and_return(:bought)
+        instance.smelt_ingot(1, 'l')
+        expect(Lich::Messaging).to have_received(:msg).with('plain', "makesteel: Couldn't open your duffel bag; buying every nugget.")
+      end
+
+      it 'leaves it shut when it holds none of the nuggets' do
+        carrying(iron: [], coal: [])
+        expect(DRCI).not_to receive(:open_container?)
+        allow(DRCT).to receive(:order_item_result).and_return(:bought)
+        allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+        instance.smelt_ingot(1, 'l')
+      end
+    end
+
+    it 'does not open a crafting container that is already open' do
+      carrying(iron: %w[i1], coal: %w[c1])
+      expect(DRCI).not_to receive(:open_container?)
+      instance.smelt_ingot(1, 'l')
     end
 
     it 'buys nothing, and draws no coin, when the crafting container holds them all' do
