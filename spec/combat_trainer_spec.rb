@@ -12218,6 +12218,27 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
         expect(cries_sent).to eq(['roar a at #46513978', 'roar at #46513978', 'roar a at #46513978'])
       end
 
+      # #8482: two cries given only as commands share the name nil, so by name the first
+      # was picked every time (roar anger, roar anger, ...).
+      it 'takes two nameless cries in turn' do
+        ability = ability_from(battle_cries: [{ 'command' => 'roar anger' }, { 'command' => 'roar shriek' }],
+                               battle_cry_cycle: [])
+
+        4.times { ability.send(:check_battle_cries, game_state) }
+
+        expect(cries_sent).to eq(['roar anger at #46513978', 'roar shriek at #46513978'] * 2)
+      end
+
+      it 'takes named and nameless cries in their battle_cries order' do
+        ability = ability_from(battle_cries: [{ 'command' => 'roar anger' }, { 'name' => 'Roar A', 'command' => 'roar a' },
+                                              { 'command' => 'roar shriek' }],
+                               battle_cry_cycle: nil)
+
+        4.times { ability.send(:check_battle_cries, game_state) }
+
+        expect(cries_sent).to eq(['roar anger at #46513978', 'roar a at #46513978', 'roar shriek at #46513978', 'roar anger at #46513978'])
+      end
+
       it 'still uses a lone nameless cry every time' do
         ability = ability_from(battle_cries: [{ 'command' => 'roar' }], battle_cry_cycle: [])
 
@@ -12249,6 +12270,15 @@ RSpec.describe AbilityProcess, 'built by initialize from the settings' do
       3.times { ability.send(:check_battle_cries, game_state) }
 
       expect(cries_sent).to eq(['roar b at #46513978', 'roar a at #46513978', 'roar b at #46513978'])
+    end
+
+    it 'uses a nameless cry when no cry in a battle_cry_cycle the profile sets is ready' do
+      ability = ability_from(battle_cries: [{ 'name' => 'Roar A', 'command' => 'roar a', 'target_enemy' => 'orc' }, { 'command' => 'roar' }],
+                             battle_cry_cycle: ['Roar A'])
+
+      2.times { ability.send(:check_battle_cries, game_state) }
+
+      expect(cries_sent).to eq(['roar at #46513978'] * 2)
     end
 
     it 'takes a battle_cry_cycle written as one name as that one cry' do
@@ -15361,8 +15391,10 @@ RSpec.describe SafetyProcess do
 
   # A drop or snatch line names the lost item, and a name can also mean another
   # item of that name. SafetyProcess notes the hands every tick, so on the next
-  # tick the item that has left the hand since, with the noun the line names, is
-  # got back by id. These run whole SafetyProcess ticks; the ids are fixtures in
+  # tick the item that has left the hand since, whose full name (or noun alone) the
+  # line gives, is got back by id; a full-name line that only shares its noun with
+  # that item goes by name (the shared-noun and first-and-last-words examples below).
+  # These run whole SafetyProcess ticks; the ids are fixtures in
   # the shape lich-5 gives them, and the lines are the wordings the matchers expect
   # (no log has one of these lines).
   describe 'recovering a lost item by id' do
