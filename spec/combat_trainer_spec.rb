@@ -7804,9 +7804,14 @@ RSpec.describe AttackProcess do
     end
   end
 
-  # The fatigue regen action names its creature by id the same way, sent with fput (which
-  # returns the first line the game sends after it).
+  # The fatigue regen action names its creature by id the same way, sent with DRC.bput so
+  # the reply is read. Before, it went out through fput with the reply unread, and in the
+  # canary logs it drew "You must be closer to use tactical abilities on your opponent."
+  # on every tick while fatigue was low (bursts of 15 on average, 75 at most). An action
+  # that names no creature still goes out through fput.
   describe '#execute with low fatigue, by creature id' do
+    include GameLineFeed
+
     def moradu(id, **flags)
       Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
     end
@@ -7822,39 +7827,134 @@ RSpec.describe AttackProcess do
       fputs
     end
 
+    let(:refused) { 'You must be closer to use tactical abilities on your opponent.' }
+    let(:turned) { 'You turn to face a jeol moradu.' }
+
     it 'sends the fatigue regen action at the first live creature by id, passing over an ignored one' do
       Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'warrior', 'alfar warrior'),
                                               moradu(46502818)])
       attack = build_attack(fatigue_regen_action: 'analyze')
-      fputs = fput_answering(attack)
+      sent = bput_replying_to('analyze #46502818' => ['Roundtime: 1 sec.'])
 
       result = attack.execute(gs_double(fatigue_low?: true, ignored_npcs: ['warrior']))
 
-      expect(fputs).to eq(['analyze #46502818'])
+      expect(sent).to eq(['analyze #46502818'])
       expect(result).to be false
     end
 
-    it 'moves on to the next creature when the first line back is "Face what?"' do
+    it 'moves on to the next creature when the reply is "Face what?"' do
       Lich::DragonRealms::Creature._set_room([moradu(46502830), moradu(46502818)])
       attack = build_attack(fatigue_regen_action: 'bob')
-      fputs = fput_answering(attack, 'bob #46502830' => 'Face what?')
+      sent = bput_replying_to('bob #46502830' => ['Face what?'], 'bob #46502818' => ['Roundtime: 3 sec.'])
 
       attack.execute(gs_double(fatigue_low?: true))
 
-      expect(fputs).to eq(['bob #46502830', 'bob #46502818'])
+      expect(sent).to eq(['bob #46502830', 'bob #46502818'])
     end
 
-    it 'does not move on when fput gives up without a line (it returns false)' do
-      Lich::DragonRealms::Creature._set_room([moradu(46502830), moradu(46502818)])
+    it 'waits for the reply to an id send ID_REPLY_TIMEOUT seconds, with the drop replies' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502818)])
       attack = build_attack(fatigue_regen_action: 'bob')
-      fputs = fput_answering(attack, 'bob #46502830' => false)
+      calls = bput_calls('bob #46502818' => ['Roundtime: 3 sec.'])
 
       attack.execute(gs_double(fatigue_low?: true))
 
-      expect(fputs).to eq(['bob #46502830'])
+      command, args = calls.first
+      expect(command).to eq('bob #46502818')
+      expect(args.first).to eq({ 'timeout' => CTTargets::ID_REPLY_TIMEOUT })
+      expect(args).to include(CTTargets::NOT_FOUND_REPLY, CTTargets::DEAD_REPLY)
     end
 
-    it 'sends a fatigue regen action that names no creature as written' do
+    it 'turns to the engaged creature and sends once more when it is refused as out of reach' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+      attack = build_attack(fatigue_regen_action: 'bob')
+      replies = { 'bob #46502818' => [[refused], ['Roundtime: 3 sec.']], 'face #46502818' => [turned] }
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        lines = replies.fetch(command, [])
+        lines = lines.size > 1 && lines.first.is_a?(Array) ? lines.shift : lines.flatten
+        game_reply(lines, patterns)
+      end
+
+      attack.execute(gs_double(fatigue_low?: true))
+
+      expect(sent).to eq(['bob #46502818', 'face #46502818', 'bob #46502818'])
+    end
+
+    it 'holds the action back FATIGUE_REGEN_REFUSAL_HOLD seconds when it is still refused, then sends it again' do
+      now = Time.now
+      allow(Time).to receive(:now) { now }
+      Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+      attack = build_attack(fatigue_regen_action: 'bob')
+      sent = bput_replying_to('bob #46502818' => [refused], 'face #46502818' => [turned])
+      gs = gs_double(fatigue_low?: true)
+
+      attack.execute(gs)
+      5.times { attack.execute(gs) }
+      expect(sent).to eq(['bob #46502818', 'face #46502818', 'bob #46502818'])
+
+      now += AttackProcess::FATIGUE_REGEN_REFUSAL_HOLD
+      attack.execute(gs)
+
+      expect(sent).to eq(['bob #46502818', 'face #46502818', 'bob #46502818'] * 2)
+    end
+
+    it 'does not turn, and holds back, when the refused creature is not engaged with this character' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502818, disengaged: true)])
+      attack = build_attack(fatigue_regen_action: 'bob')
+      sent = bput_replying_to('bob #46502818' => [refused])
+      gs = gs_double(fatigue_low?: true)
+
+      3.times { attack.execute(gs) }
+
+      expect(sent).to eq(['bob #46502818'])
+    end
+
+    it 'does not resend when the creature was already faced' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+      attack = build_attack(fatigue_regen_action: 'bob')
+      sent = bput_replying_to('bob #46502818' => [refused], 'face #46502818' => ['You are already facing the jeol moradu.'])
+
+      attack.execute(gs_double(fatigue_low?: true))
+
+      expect(sent).to eq(['bob #46502818', 'face #46502818'])
+    end
+
+    it 'clears the ct-face-what flag when the resend after the turn gets "Face what?", so the next tick does not engage' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+      attack = build_attack(fatigue_regen_action: 'bob')
+      bob_replies = [[refused], ['Face what?']]
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        if command == 'face #46502818'
+          game_reply([turned], patterns)
+        else
+          lines = bob_replies.shift
+          deliver('Face what?') if lines == ['Face what?']
+          game_reply(lines, patterns)
+        end
+      end
+
+      attack.execute(gs_double(fatigue_low?: true))
+
+      expect(bob_replies).to be_empty
+      expect(Flags['ct-face-what']).to be_falsey
+    end
+
+    it 'ends the wait on analyze\'s "You fail to find any holes", which has no roundtime' do
+      Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+      attack = build_attack(fatigue_regen_action: 'analyze')
+      no_holes = "You fail to find any holes in the jeol moradu's defenses."
+      calls = bput_calls('analyze #46502818' => [no_holes])
+
+      attack.execute(gs_double(fatigue_low?: true))
+
+      command, args = calls.first
+      expect(command).to eq('analyze #46502818')
+      expect(game_reply([no_holes], args)).to eq('You fail to find any holes')
+    end
+
+    it 'sends a fatigue regen action that names no creature as written, through fput' do
       Lich::DragonRealms::Creature._set_room([moradu(46502818)])
       attack = build_attack(fatigue_regen_action: 'hide')
       fputs = fput_answering(attack)
@@ -8544,8 +8644,8 @@ RSpec.describe AttackProcess do
 
         result = attack.execute(gs)
 
-        expect(fputs).to eq(['bob #46502818'])
-        expect(sent).to be_empty
+        expect(sent).to eq(['bob #46502818'])
+        expect(fputs).to be_empty
         expect(result).to be false
       end
 
