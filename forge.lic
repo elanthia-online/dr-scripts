@@ -1575,13 +1575,55 @@ class Forge
   # @return [void]
   # @raise [SystemExit] if book cannot be found
   def prep_with_individual_book
-    DRCC.get_crafting_item("#{@book_type} book", @bag, @bag_items, @forging_belt, true)
+    get_recipe_book
     unless DRCI.in_hands?('book')
       cleanup_and_exit("Failed to get #{@book_type} book.")
     end
     warn_about_skill_cap
     study_recipe('book')
     DRCC.stow_crafting_item('book', @bag, @forging_belt)
+  end
+
+  # Book tiers, highest first: a higher tier lists every recipe a lower
+  # one does, and more.
+  # @return [Array<String>]
+  BOOK_TIERS = %w[master journeyman apprentice].freeze
+
+  # Get the highest-tier "<book type> book" within reach, by id
+  # ({#highest_tier_book_ref}), and by name when the feed can't tell or
+  # the get by id fails. With an apprentice and a master weaponsmithing
+  # book in the bag, `get my weaponsmithing book` took whichever the game
+  # found first, and an apprentice book lists none of the higher recipes.
+  #
+  # @return [void]
+  def get_recipe_book
+    name = "#{@book_type} book"
+    ref = highest_tier_book_ref(name)
+    return if ref != name && DRCC.get_crafting_item(ref, @bag, @bag_items, @forging_belt, true)
+
+    DRCC.get_crafting_item(name, @bag, @bag_items, @forging_belt, true)
+  end
+
+  # How to get the highest-tier book +name+ means among those a get may
+  # take ({#gettable_named}: only the crafting container's when
+  # crafting_items_in_container lists the book): "#<id>" of the one whose
+  # name has the highest BOOK_TIERS word (the first such, when two share a
+  # tier), else +name+ when the feed shows none or doesn't answer.
+  #
+  # @param name [String] e.g. "weaponsmithing book"
+  # @return [String] e.g. "#103206127", or +name+
+  def highest_tier_book_ref(name)
+    books = gettable_named(name).select(&:id)
+    best = books.min_by.with_index { |book, index| [book_tier_rank(book), index] }
+    best ? "##{best.id}" : name
+  end
+
+  # @param book [#name] a feed item
+  # @return [Integer] its BOOK_TIERS position; past the end for a name
+  #   with no tier word
+  def book_tier_rank(book)
+    words = book.name.to_s.downcase.split
+    BOOK_TIERS.index { |tier| words.include?(tier) } || BOOK_TIERS.size
   end
 
   # Turn the book to the recipe and study it, naming the book by the id
