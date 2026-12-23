@@ -22385,6 +22385,7 @@ RSpec.describe 'Spell and ability flags match only the game line' do
     after(:each) do
       CTTargets.stop_watching_room_refresh
       CTTargets.stop_watching_other_engagement
+      CTTargets.stop_watching_ranges
     end
 
     it 'fires on the game lines only' do
@@ -28691,6 +28692,105 @@ RSpec.describe 'CTTargets fallback when nothing is engaged with this character' 
 
     expect(CTTargets.instance_variable_get(:@engaged_with_others).keys).not_to include(1)
     expect(CTTargets.instance_variable_get(:@engaged_with_others).size).to be <= CTTargets::OTHER_ENGAGEMENT_PRUNE_AT + 1
+  end
+end
+
+# Among creatures engaged with this character, one at melee comes first: a
+# single-target attack by id at an engaged creature not at melee drew "You
+# aren't close enough to attack" 50-62% of the time in the canary logs, 8-15%
+# at melee. The range lines are the game's (fleet logs, 12-17/18).
+RSpec.describe 'CTTargets preferring an engaged creature at melee' do
+  include GameLineFeed
+
+  def moradu(id, **flags)
+    Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+  end
+
+  def link(id) = "<pushBold/>a <a exist=\"#{id}\" noun=\"moradu\">jeol moradu</a><popBold/>"
+
+  before(:each) { CTTargets.watch_ranges }
+  after(:each) { CTTargets.stop_watching_ranges }
+
+  it 'picks the engaged creature that closed to melee over one listed first that is only advancing' do
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+    deliver("<pushBold/>The <a exist=\"901\" noun=\"moradu\">jeol moradu</a><popBold/> begins to advance on you!\n")
+    deliver("<pushBold/>The <a exist=\"902\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+
+    expect(CTTargets.pickable([]).id).to eq(902)
+  end
+
+  it 'puts a creature of unknown range before one known to be farther away, and keeps room order otherwise' do
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902), moradu(903)])
+    deliver("<pushBold/>The <a exist=\"901\" noun=\"moradu\">jeol moradu</a><popBold/> closes to pole weapon range on you!\n")
+
+    expect(CTTargets.pickable([]).id).to eq(902)
+  end
+
+  it 'reads "You close to melee range on" for the creature it names' do
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+    deliver("<pushBold/>The <a exist=\"901\" noun=\"moradu\">jeol moradu</a><popBold/> closes to pole weapon range on you!\n")
+    deliver("You close to melee range on #{link(902)}.\n")
+
+    expect(CTTargets.range_of(moradu(902))).to eq('melee')
+    expect(CTTargets.pickable([]).id).to eq(902)
+  end
+
+  it 'reads assess lines about this character, not about another player' do
+    deliver("<popStream/><pushStream id=\"assess\"/><d cmd='look #901'>A <a exist=\"901\" noun=\"moradu\">jeol moradu</a></d> (1: balanced) is behind you at melee range.  | F\n")
+    deliver("<popStream/><pushStream id=\"assess\"/><d cmd='look #902'>A <a exist=\"902\" noun=\"moradu\">jeol moradu</a></d> (2: balanced) is facing <a exist=\"-10592168\" noun=\"Tenuk\">Tenuk</a> at melee range.  | F\n")
+    deliver("<popStream/><pushStream id=\"assess\"/>You (balanced) are facing <d cmd='look #903'>#{link(903)}</d> (3) at pole weapon range.\n")
+
+    expect(CTTargets.range_of(moradu(901))).to eq('melee')
+    expect(CTTargets.range_of(moradu(902))).to be_nil
+    expect(CTTargets.range_of(moradu(903))).to eq('pole weapon')
+  end
+
+  it 'does not read a range line another player quotes' do
+    deliver("<a exist=\"-10592168\" noun=\"Tenuk\">Tenuk</a> says, \"The <a exist=\"901\" noun=\"moradu\">jeol moradu</a> closes to melee range on you!\"\n")
+
+    expect(CTTargets.range_of(moradu(901))).to be_nil
+  end
+
+  it 'forgets every range when this character retreats out of combat' do
+    deliver("<pushBold/>The <a exist=\"901\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+    deliver("You retreat from combat.\n")
+
+    expect(CTTargets.range_of(moradu(901))).to be_nil
+  end
+
+  it 'takes the newest line for a creature' do
+    deliver("<pushBold/>The <a exist=\"901\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+    deliver("<pushBold/>The <a exist=\"901\" noun=\"moradu\">jeol moradu</a><popBold/> closes to pole weapon range on you!\n")
+
+    expect(CTTargets.range_of(moradu(901))).to eq('pole weapon')
+  end
+
+  it 'still keeps a preferred engaged creature first, whatever its range' do
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+    deliver("<pushBold/>The <a exist=\"902\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+
+    expect(CTTargets.pickable([], prefer: 901).id).to eq(901)
+  end
+
+  it 'knows no range once the watch is stopped, so room order decides' do
+    Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+    deliver("<pushBold/>The <a exist=\"902\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+    CTTargets.stop_watching_ranges
+
+    expect(DownstreamHook.list).not_to include(CTTargets::RANGE_HOOK)
+    expect(CTTargets.pickable([]).id).to eq(901)
+  end
+
+  it 'drops marks older than RANGE_KEEP once more than RANGE_PRUNE_AT are held' do
+    now = Time.now
+    allow(Time).to receive(:now) { now }
+    deliver("<pushBold/>The <a exist=\"1\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+    now += CTTargets::RANGE_KEEP + 1
+    (2..(CTTargets::RANGE_PRUNE_AT + 2)).each do |id|
+      deliver("<pushBold/>The <a exist=\"#{id}\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+    end
+
+    expect(CTTargets.instance_variable_get(:@ranges).keys).not_to include(1)
   end
 end
 
@@ -36546,6 +36646,7 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
   after(:each) do
     CTTargets.stop_watching_room_refresh
     CTTargets.stop_watching_other_engagement
+    CTTargets.stop_watching_ranges
   end
 
   # The room left behind holds #77250379; the first pause in the room wait
@@ -36570,7 +36671,7 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
       trainer.setup(OpenStruct.new(default_stance: 'custom'))
       deliver(arrival)
 
-      expect(DownstreamHook.list).to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK)
+      expect(DownstreamHook.list).to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK, CTTargets::RANGE_HOOK)
       expect(CTTargets.room_roster_ready?).to be(false)
     end
   end
@@ -36588,8 +36689,9 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
         .and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
       CTTargets.watch_room_refresh
       CTTargets.watch_other_engagement
+      CTTargets.watch_ranges
       deliver(arrival)
-      expect(DownstreamHook.list).to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK)
+      expect(DownstreamHook.list).to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK, CTTargets::RANGE_HOOK)
 
       begin
         run_lic_entry('combat-trainer.lic', 'GameState')
@@ -36599,7 +36701,7 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
         $COMBAT_TRAINER = nil
       end
 
-      expect(DownstreamHook.list).not_to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK)
+      expect(DownstreamHook.list).not_to include(CTTargets::ROOM_REFRESH_HOOK, CTTargets::OTHER_ENGAGEMENT_HOOK, CTTargets::RANGE_HOOK)
       expect(CTTargets.room_roster_ready?).to be(true)
     end
   end
