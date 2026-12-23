@@ -5659,6 +5659,118 @@ RSpec.describe GameState do
         expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470', 'stomp #46520464'])
         expect(Flags['war-stomp-ready']).to be false
       end
+
+      # With Heitak active the game re-arms War Stomp at once: "You feel ready to perform
+      # another War Stomp!" comes in the same packet as the line of the stomp that went off.
+      # The flag was reset after that reply, so it lost the line; when no second stomp then
+      # went off to start a cooldown, no ready line came again and War Stomp stayed off for
+      # the rest of the run (canary logs, 2026-12-21 to 2026-12-23, on both arms).
+      context 'with Heitak, when the ready line comes in the packet of the stomp that went off' do
+        let(:ready_line) { 'You feel ready to perform another War Stomp!' }
+        let(:sprint) do
+          'You begin sprinting forward, feeling as the wind, too fleet to be bound to earth.  ' \
+            'You whip through the air, vaulting over a jeol moradu and hurtling behind it with a double kick!'
+        end
+
+        # The ready line's flag as GameState registers it, armed.
+        def register_ready_line
+          Flags.add('war-stomp-ready', "#{CTGameLine::LINE_START}You feel ready to perform another War Stomp")
+          Flags['war-stomp-ready'] = true
+        end
+
+        # DRC.bput answering each command from +replies+ in turn (command => [packet lines,
+        # ...]); every line of a packet reaches the flags before the reply is read, as one
+        # packet from the game does.
+        def packets(replies)
+          sent = []
+          allow(DRC).to receive(:bput) do |command, *patterns|
+            sent << command
+            lines = replies.fetch(command, [['']]).then { |list| list.size > 1 ? list.shift : list.first }
+            lines.each { |line| deliver(line) }
+            game_reply(lines, patterns)
+          end
+          sent
+        end
+
+        # Mahe, 2026-12-23 10:51:03: the stomp killed the last moradu, so no second stomp
+        # went out; another moradu thundered in four seconds later.
+        it 'keeps War Stomp armed when the second stomp finds no creature, and a later pass uses it (replayed)' do
+          gs = ready_stomper(heitak: true)
+          register_ready_line
+          stomped = moradu(106301003)
+          Lich::DragonRealms::Creature._set_room([stomped])
+          allow(gs).to receive(:waitrt?) { stomped.instance_variable_set(:@dead, true) }
+          sent = packets('stomp #106301003' => [[sprint, ready_line]], 'stomp #106302467' => [[sprint]])
+
+          expect(gs.stomp).to be true
+          expect(sent).to eq(['stomp #106301003'])
+          expect(Flags['war-stomp-ready']).to be_truthy
+
+          DRSpells._set_active_spells({})
+          Lich::DragonRealms::Creature._set_room([moradu(106302467)])
+
+          expect(gs.stomp).to be true
+          expect(sent).to eq(['stomp #106301003', 'stomp #106302467'])
+        end
+
+        it 'sends two stomps per Heitak cycle, never three' do
+          gs = ready_stomper(heitak: true)
+          register_ready_line
+          Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+          allow(gs).to receive(:waitrt?)
+          sent = packets('stomp #46520464' => [[togpower_leap, ready_line]], 'face #46520470' => [[turned]],
+                         'stomp #46520470' => [[togpower_leap]])
+
+          expect(gs.stomp).to be true
+          expect(gs.stomp).to be false
+
+          expect(sent.grep(/^stomp/)).to eq(['stomp #46520464', 'stomp #46520470'])
+          expect(Flags['war-stomp-ready']).to be false
+        end
+
+        it 'uses the stomp Heitak re-armed on the next pass when Heitak is gone before the follow-up' do
+          gs = ready_stomper
+          register_ready_line
+          sent = packets('stomp #46520464' => [[togpower_leap, ready_line], [togpower_leap]])
+
+          expect(gs.stomp).to be true
+          expect(Flags['war-stomp-ready']).to be_truthy
+          expect(gs.stomp).to be true
+
+          expect(sent).to eq(['stomp #46520464', 'stomp #46520464'])
+          expect(Flags['war-stomp-ready']).to be false
+        end
+
+        it "keeps the stomp Heitak re-armed when every creature the second stomp names has just died" do
+          gs = ready_stomper(heitak: true)
+          register_ready_line
+          Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+          allow(gs).to receive(:waitrt?)
+          already_dead = 'The jeol moradu is already dead!'
+          sent = packets('stomp #46520464' => [[togpower_leap, ready_line], [already_dead]], 'face #46520470' => [[turned]],
+                         'stomp #46520470' => [[already_dead]])
+
+          expect(gs.stomp).to be true
+
+          expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470', 'stomp #46520464'])
+          expect(Flags['war-stomp-ready']).to be_truthy
+        end
+
+        # No ready line in the packet: the first stomp started the cooldown, so a second
+        # stomp that does not go off sets nothing back.
+        it 'leaves the flag reset when no ready line came and the second stomp does not go off' do
+          gs = ready_stomper(heitak: true)
+          register_ready_line
+          Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+          allow(gs).to receive(:waitrt?)
+          gone = 'What are you trying to attack?'
+          packets('stomp #46520464' => [[togpower_leap], [gone]], 'face #46520470' => [[turned]], 'stomp #46520470' => [[gone]])
+
+          expect(gs.stomp).to be true
+
+          expect(Flags['war-stomp-ready']).to be false
+        end
+      end
     end
 
     context 'when the game says War Stomp is not ready' do
