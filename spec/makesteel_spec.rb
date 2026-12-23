@@ -128,11 +128,48 @@ RSpec.describe MakeSteel do
         end
       end
 
-      it 'stops when the nugget cannot be put in the crafting container' do
-        allow(DRCT).to receive(:order_item_result) { $right_hand = 'massive coal nugget' and $hand_ids = { 'massive coal nugget' => '5' } and :bought }
-        allow(DRCI).to receive(:put_away_item?).and_return(false)
-        expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not put the coal nugget (#5) in your duffel bag.')
-        expect { instance.order_stow(2) }.to raise_error(SystemExit)
+      # Review on #8537: a crafting container that fills partway through
+      # 84 nuggets stopped the run with the coin spent; `stow my nugget`
+      # used to carry on.
+      context 'when the crafting container refuses a nugget' do
+        def buying(*ids)
+          queue = ids.dup
+          allow(DRCT).to receive(:order_item_result) do
+            id = queue.shift
+            $right_hand = 'massive coal nugget'
+            $hand_ids = { 'massive coal nugget' => id }
+            :bought
+          end
+        end
+
+        it 'stows it by id instead, keeps the id, and says so once' do
+          buying('5')
+          expect(DRCI).to receive(:put_away_item?).with('#5', '#102971544').and_return(false)
+          expect(DRCI).to receive(:stow_item?).with('#5').and_return(true)
+          expect(Lich::Messaging).to receive(:msg).with('plain', "makesteel: Your duffel bag didn't take the coal nugget; stowing it and the rest instead.")
+          instance.order_stow(2)
+          expect(instance.nugget_ids('coal nugget')).to eq(['5'])
+        end
+
+        it 'stows every later nugget straight away, without trying the container again' do
+          buying('5', '6', '7')
+          expect(DRCI).to receive(:put_away_item?).once.and_return(false)
+          expect(DRCI).to receive(:stow_item?).with('#5').ordered.and_return(true)
+          expect(DRCI).to receive(:stow_item?).with('#6').ordered.and_return(true)
+          expect(DRCI).to receive(:stow_item?).with('#7').ordered.and_return(true)
+          3.times { instance.order_stow(2) }
+          expect(Lich::Messaging).to have_received(:msg).once
+          expect(instance.nugget_ids('coal nugget')).to eq(%w[5 6 7])
+        end
+
+        it 'stops when the stow fails too' do
+          buying('5')
+          allow(DRCI).to receive(:put_away_item?).and_return(false)
+          allow(DRCI).to receive(:stow_item?).with('#5').and_return(false)
+          expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not put the coal nugget (#5) in your duffel bag or stow it.')
+          expect { instance.order_stow(2) }.to raise_error(SystemExit)
+          expect(instance.nugget_ids('coal nugget')).to eq([])
+        end
       end
 
       it 'puts it away by id with no crafting container set, leaving the container to DRCI' do
@@ -197,7 +234,7 @@ RSpec.describe MakeSteel do
         before do
           allow(instance).to receive(:find_crucible)
           allow(instance).to receive(:add_nugget)
-          allow(DRCT).to receive(:order_item).and_return('takes some coins from you')
+          allow(DRCT).to receive(:order_item_result).and_return(:bought)
           allow(DRCI).to receive(:stow_item?).with('nugget').and_return(true)
         end
 

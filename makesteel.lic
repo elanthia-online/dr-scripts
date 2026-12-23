@@ -134,11 +134,30 @@ class MakeSteel
     stop("Could not buy a #{name} (#{ORDER_FAILURES.fetch(result, 'no reply')}).") unless result == :bought
 
     if id
-      stop("Could not put the #{name} (##{id}) in your #{crafting_bag}.") unless DRCI.put_away_item?("##{id}", crafting_bag_ref)
+      stop("Could not put the #{name} (##{id}) in your #{crafting_bag} or stow it.") unless put_nugget_away?(name, id)
       nugget_ids(name) << id
     else
       stop('Could not put away the nugget just bought.') unless DRCI.stow_item?('nugget')
     end
+  end
+
+  # Put the nugget with +id+ in the crafting container, or stow it by id,
+  # as makesteel did before, once the container refuses one. A 21-ingot
+  # run holds 84 nuggets before the first goes in the crucible, so the
+  # container can fill partway; every later nugget then goes straight to
+  # the stow container rather than being refused first.
+  #
+  # @param name [String] "iron nugget" or "coal nugget"
+  # @param id [String] the nugget's id, without "#"
+  # @return [Boolean] whether it was put away
+  def put_nugget_away?(name, id)
+    unless @crafting_bag_refused
+      return true if DRCI.put_away_item?("##{id}", crafting_bag_ref)
+
+      @crafting_bag_refused = true
+      Lich::Messaging.msg('plain', "makesteel: Your #{crafting_bag} didn't take the #{name}; stowing it and the rest instead.")
+    end
+    DRCI.stow_item?("##{id}")
   end
 
   # The ids of the nuggets of +name+ bought this run and put in the
