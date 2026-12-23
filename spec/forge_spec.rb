@@ -2460,6 +2460,58 @@ RSpec.describe Forge do
         end
       end
 
+      # 2026-12-22 player log: forge sent `touch my pugilist armguard` while
+      # the worn list showed <a exist="99627778" noun="armguard">pugilist's
+      # armguard of layered black steel plates</a>.
+      describe 'the cube by its worn id' do
+        def worn(name, noun, id)
+          OpenStruct.new(name: name, noun: noun, id: id)
+        end
+
+        let(:armguard) { worn("pugilist's armguard of layered black steel plates", 'armguard', '99627778') }
+
+        before do
+          forge_instance.instance_variable_set(:@cube, 'pugilist armguard')
+          $worn_items = [worn('duffel bag', 'bag', '99628034'), armguard]
+        end
+
+        it 'touches the worn cube by id, the setting words starting words of its name' do
+          expect(DRC).to receive(:bput).with('touch #99627778', any_args)
+          forge_instance.send(:touch_cube)
+        end
+
+        it 'touches "my <setting>" when nothing worn matches' do
+          $worn_items = [worn('duffel bag', 'bag', '99628034')]
+          expect(DRC).to receive(:bput).with('touch my pugilist armguard', any_args)
+          forge_instance.send(:touch_cube)
+        end
+
+        it 'touches "my <setting>" when two worn items match' do
+          $worn_items << worn("pugilist's armguard of riveted bronze", 'armguard', '5')
+          expect(forge_instance.send(:cube_ref)).to eq('my pugilist armguard')
+        end
+
+        it 'touches "my <setting>" before the worn list has come' do
+          $worn_items = nil
+          expect(forge_instance.send(:cube_ref)).to eq('my pugilist armguard')
+        end
+
+        it 'does not take a worn item whose noun is another' do
+          $worn_items = [worn("pugilist's gloves", 'gloves', '6')]
+          expect(forge_instance.send(:cube_ref)).to eq('my pugilist armguard')
+        end
+
+        it 'does not take an armguard whose name has no word the adjective starts' do
+          $worn_items = [worn('bronze armguard', 'armguard', '7')]
+          expect(forge_instance.send(:cube_ref)).to eq('my pugilist armguard')
+        end
+
+        it 'takes a one-word setting by its noun alone' do
+          forge_instance.instance_variable_set(:@cube, 'armguard')
+          expect(forge_instance.send(:cube_ref)).to eq('#99627778')
+        end
+      end
+
       it 'tempers by id from the first put to the turns' do
         $left_hand = 'agonite ring hauberk'
         $hand_ids['agonite ring hauberk'] = '102091306'
