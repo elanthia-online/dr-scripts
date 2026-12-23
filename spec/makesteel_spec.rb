@@ -331,7 +331,7 @@ RSpec.describe MakeSteel do
 
     it 'gets the nugget by the id kept at purchase and puts it in the crucible by id' do
       instance.nugget_ids('coal nugget') << '103230001'
-      expect(DRCI).to receive(:get_item?).with('#103230001', '#102971544') do
+      expect(DRCI).to receive(:get_item?).with('#103230001') do
         $right_hand = 'massive coal nugget'
         $hand_ids = { 'massive coal nugget' => '103230001' }
         true
@@ -343,7 +343,7 @@ RSpec.describe MakeSteel do
 
     it 'gets by name when the game cannot find the id, and still puts by the id the hand shows' do
       instance.nugget_ids('iron nugget') << '9'
-      allow(DRCI).to receive(:get_item?).with('#9', '#102971544').and_return(false)
+      allow(DRCI).to receive(:get_item?).with('#9').and_return(false)
       expect(DRCI).to receive(:get_item?).with('iron nugget') do
         $right_hand = 'massive iron nugget'
         $hand_ids = { 'massive iron nugget' => '10' }
@@ -372,13 +372,48 @@ RSpec.describe MakeSteel do
       instance.put_away_steel_ingot
 
       $right_hand = nil
+      allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
       allow(instance).to receive(:find_crucible)
       allow(DRCI).to receive(:exists?).with('flux').and_return(true)
-      expect(DRCI).to receive(:get_item?).with('#103260000', '#102971544') { $right_hand = 'steel ingot' }
+      expect(DRCI).to receive(:get_item?).with('#103260000') { $right_hand = 'steel ingot' }
       expect(DRC).to receive(:bput).with('put #103260000 in #103206470', any_args).and_return('You put your ingot in the granite crucible.')
       allow(DRC).to receive(:wait_for_script_to_complete)
       allow(DRCI).to receive(:put_away_item?)
       instance.refine
+    end
+
+    # Review on #8538: a refused put left the ingot in hand with no word;
+    # `stow my ingot` used the stow container.
+    it 'gets a stowed ingot back for the refine by its id, wherever it is, never by name' do
+      instance.instance_variable_set(:@ingot_id, '103260000')
+      allow(DRCI).to receive(:in_hands?).with('ingot').and_return(true)
+      allow(instance).to receive(:find_crucible)
+      allow(DRCI).to receive(:exists?).with('flux').and_return(true)
+      expect(DRCI).to receive(:get_item?).with('#103260000') { $right_hand = 'steel ingot' }
+      expect(DRCI).not_to receive(:get_item?).with('steel ingot')
+      allow(DRC).to receive(:bput).and_return('You put your ingot in the granite crucible.')
+      allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(DRCI).to receive(:put_away_item?).and_return(true)
+      instance.refine
+    end
+
+    it 'stows the ingot by id when the crafting container refuses it' do
+      $right_hand = 'steel ingot'
+      $hand_ids = { 'steel ingot' => '103260000' }
+      allow(DRCI).to receive(:put_away_item?).with('#103260000', '#102971544').and_return(false)
+      expect(DRCI).to receive(:stow_item?).with('#103260000').and_return(true)
+      expect(Lich::Messaging).not_to receive(:msg)
+      instance.put_away_steel_ingot
+      expect(instance.instance_variable_get(:@ingot_id)).to eq('103260000')
+    end
+
+    it 'says so when neither the put nor the stow takes the ingot' do
+      $right_hand = 'steel ingot'
+      $hand_ids = { 'steel ingot' => '103260000' }
+      allow(DRCI).to receive(:put_away_item?).and_return(false)
+      allow(DRCI).to receive(:stow_item?).with('#103260000').and_return(false)
+      expect(Lich::Messaging).to receive(:msg).with('bold', 'makesteel: Could not put away the steel ingot; it is still in your hands.')
+      instance.put_away_steel_ingot
     end
 
     it 'stows the ingot by name, as before, when the hand shows no id' do

@@ -114,13 +114,16 @@ class MakeSteel
   # Put the steel ingot smelt left in hand in the crafting container by
   # the id the hand shows, and keep the id for a refine (2026-12-22 player
   # log: `stow my ingot`, then `get my steel ingot` for the refine). With
-  # no id in the hand it is stowed by name, as before. Says so when it
-  # can't be put away.
+  # no id in the hand it is stowed by name, as before. When the crafting
+  # container refuses it (a big run's combined ingot is the likeliest not
+  # to fit), it is stowed by id, as `stow my ingot` did; the refine still
+  # finds it by name. Says so when neither puts it away.
   #
   # @return [void]
   def put_away_steel_ingot
     @ingot_id = DRCI.held_id('steel ingot')
-    return if @ingot_id ? DRCI.put_away_item?("##{@ingot_id}", crafting_bag_ref) : DRCI.stow_item?('ingot')
+    return if @ingot_id && DRCI.put_away_item?("##{@ingot_id}", crafting_bag_ref)
+    return if DRCI.stow_item?(@ingot_id ? "##{@ingot_id}" : 'ingot')
 
     Lich::Messaging.msg('bold', 'makesteel: Could not put away the steel ingot; it is still in your hands.')
   end
@@ -217,16 +220,18 @@ class MakeSteel
     end
   end
 
-  # Get the item with +id+ from the crafting container, or by +name+ when
-  # no id is known or the game can't find that id (one put away in a
-  # different place, say). 2026-12-22 player log: every nugget was got
-  # `get my coal nugget` / `get my iron nugget`.
+  # Get the item with +id+, wherever it was put away (`get #<id>`, as
+  # DRCC.get_crafting_item does, so one the crafting container refused and
+  # makesteel stowed is found by id too, never by a name that could mean
+  # another coal nugget or an older ingot), or by +name+ when no id is
+  # known or the game can't find that id. 2026-12-22 player log: every
+  # nugget was got `get my coal nugget` / `get my iron nugget`.
   #
   # @param id [String, nil] the item's id, without "#"
   # @param name [String] e.g. "coal nugget"
   # @return [Boolean] whether it is in hand
   def get_by_id_or_name(id, name)
-    (id && DRCI.get_item?("##{id}", crafting_bag_ref)) || DRCI.get_item?(name)
+    (id && DRCI.get_item?("##{id}")) || DRCI.get_item?(name)
   end
 
   # How a command names what was just got: "#<id>" when +name+ names
