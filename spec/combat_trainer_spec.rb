@@ -5598,23 +5598,26 @@ RSpec.describe GameState do
         expect(sent_messages).to be_empty
       end
 
-      it 'with Heitak, when FACE draws no reply, stomps the creature the first stomp went to, as it is still faced' do
+      # Heitak's second stomp only goes to another creature: STOMP at the same one again
+      # drew "You are not ready to perform another War Stomp" 79% of the time in the canary
+      # logs (2026-12-21 to 2026-12-23).
+      it 'with Heitak, when FACE draws no reply, sends no second stomp' do
         gs = ready_stomper(heitak: true)
         Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
         sent = bput_replying_to('stomp #46520470' => [togpower_leap], 'stomp #46520464' => [togpower_leap])
 
         expect(gs.stomp(prefer: 46520470)).to be true
 
-        expect(sent).to eq(['stomp #46520470', 'face #46520464', 'stomp #46520470'])
+        expect(sent).to eq(['stomp #46520470', 'face #46520464'])
       end
 
-      it 'with Heitak and no other creature, stomps the same creature again, as FACE NEXT left it faced' do
+      it 'with Heitak and no other creature, sends no second stomp' do
         gs = ready_stomper(heitak: true)
         sent = bput_replying(togpower_leap)
 
         expect(gs.stomp).to be true
 
-        expect(sent).to eq(['stomp #46520464', 'stomp #46520464'])
+        expect(sent).to eq(['stomp #46520464'])
       end
 
       it 'with Heitak, passes over a creature that answers FACE as gone or dead for the next one' do
@@ -5647,17 +5650,66 @@ RSpec.describe GameState do
         expect(sent).to eq(['stomp #46520464'])
       end
 
-      it 'with Heitak, the follow-up stomp at a gone id goes to the next creature' do
+      it 'with Heitak, the follow-up stomp at a gone id goes to the next other creature, never back to the first' do
         gs = ready_stomper(heitak: true)
-        Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470), moradu(46520476)])
         sent = bput_replying_to('stomp #46520464' => [togpower_leap],
                                 'face #46520470'  => [turned],
-                                'stomp #46520470' => ['What are you trying to attack?'])
+                                'stomp #46520470' => ['What are you trying to attack?'],
+                                'stomp #46520476' => [togpower_leap])
 
         expect(gs.stomp).to be true
 
-        expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470', 'stomp #46520464'])
+        expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470', 'stomp #46520476'])
         expect(Flags['war-stomp-ready']).to be false
+      end
+
+      # CTTargets.pickable keeps +prefer+ only while that creature is engaged with this
+      # character or none is. Without passing over the first creature, still engaged, the
+      # follow-up went back to it after FACE had turned to another: half of the refused
+      # follow-ups in the canary logs (2026-12-22 to 2026-12-23).
+      it 'with Heitak, stomps the creature FACE turned to when that one is not engaged with this character' do
+        gs = ready_stomper(heitak: true)
+        other = Lich::DragonRealms::CreatureInstance.new(46520470, 'moradu', 'jeol moradu', disengaged: true)
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), other])
+        sent = bput_replying_to('stomp #46520464' => [togpower_leap],
+                                'face #46520470'  => [turned],
+                                'stomp #46520470' => [togpower_leap])
+
+        expect(gs.stomp).to be true
+
+        expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470'])
+      end
+
+      # The faced creature is preferred under CTTargets.pickable's rule, so a creature that
+      # engages this character between the FACE and the STOMP outranks a faced one that is
+      # not engaged. The stomp still never goes back to the first creature (OSXLich-Doug,
+      # #8561).
+      it 'with Heitak, stomps a creature that engages while FACE turns instead of a faced one that is not engaged' do
+        gs = ready_stomper(heitak: true)
+        faced = Lich::DragonRealms::CreatureInstance.new(46520470, 'moradu', 'jeol moradu', disengaged: true)
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), faced])
+        sent = []
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          Lich::DragonRealms::Creature._set_room([moradu(46520464), faced, moradu(46520480)]) if command == 'face #46520470'
+          game_reply(command.start_with?('face') ? [turned] : [togpower_leap], patterns)
+        end
+
+        expect(gs.stomp).to be true
+
+        expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520480'])
+      end
+
+      it 'with Heitak, sends no second stomp when FACE is refused as too closely engaged' do
+        gs = ready_stomper(heitak: true)
+        Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+        sent = bput_replying_to('stomp #46520464' => [togpower_leap],
+                                'face #46520470'  => ['You are too closely engaged and will have to retreat first.'])
+
+        expect(gs.stomp).to be true
+
+        expect(sent).to eq(['stomp #46520464', 'face #46520470'])
       end
 
       # With Heitak active the game re-arms War Stomp at once: "You feel ready to perform
@@ -5747,12 +5799,12 @@ RSpec.describe GameState do
           Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
           allow(gs).to receive(:waitrt?)
           already_dead = 'The jeol moradu is already dead!'
-          sent = packets('stomp #46520464' => [[togpower_leap, ready_line], [already_dead]], 'face #46520470' => [[turned]],
+          sent = packets('stomp #46520464' => [[togpower_leap, ready_line]], 'face #46520470' => [[turned]],
                          'stomp #46520470' => [[already_dead]])
 
           expect(gs.stomp).to be true
 
-          expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470', 'stomp #46520464'])
+          expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470'])
           expect(Flags['war-stomp-ready']).to be_truthy
         end
 
@@ -5775,6 +5827,138 @@ RSpec.describe GameState do
 
           expect(sent).to eq(['stomp #106301003', 'stomp #106302467', 'face #106302468', 'stomp #106302468'])
           expect(Flags['war-stomp-ready']).to be false
+        end
+
+        # With one creature left, Heitak's stomp waits for another instead of drawing "You
+        # are not ready to perform another War Stomp" at the same creature, which reset
+        # the flag Heitak's ready line had armed.
+        it 'keeps the stomp Heitak re-armed when no other creature is there, and a later pass uses it' do
+          gs = ready_stomper(heitak: true)
+          register_ready_line
+          allow(gs).to receive(:waitrt?)
+          sent = packets('stomp #46520464' => [[togpower_leap, ready_line], [not_ready]], 'stomp #46520480' => [[togpower_leap]])
+
+          expect(gs.stomp).to be true
+          expect(sent).to eq(['stomp #46520464'])
+          expect(Flags['war-stomp-ready']).to be_truthy
+
+          DRSpells._set_active_spells({})
+          Lich::DragonRealms::Creature._set_room([moradu(46520480)])
+
+          expect(gs.stomp).to be true
+          expect(sent).to eq(['stomp #46520464', 'stomp #46520480'])
+        end
+
+        # A later pass passes over the creature the first stomp went to as well, for
+        # GameState::HEITAK_HOLD_SECONDS or until the stomp Heitak re-armed is spent. With
+        # the id forgotten, a lone creature that lived drew the same STOMP one pass later,
+        # and another creature arriving behind it was not stomped (OSXLich-Doug and
+        # mrhoribu, #8561).
+        context 'when the creature the first stomp went to is still there on a later pass' do
+          let(:start) { Time.at(1_798_000_000) }
+
+          # The first pass at a lone creature that lives: the stomp goes off, Heitak's
+          # ready line re-arms War Stomp, and FACE finds no other creature.
+          def first_pass_at_a_lone_creature(gs)
+            allow(Time).to receive(:now).and_return(start)
+            allow(gs).to receive(:waitrt?)
+            sent = packets('stomp #46520464' => [[togpower_leap, ready_line], [togpower_leap]],
+                           'stomp #46520470' => [[togpower_leap]])
+            expect(gs.stomp).to be true
+            sent
+          end
+
+          it 'does not stomp it again while the hold lasts, and keeps the flag armed' do
+            gs = ready_stomper(heitak: true)
+            register_ready_line
+            sent = first_pass_at_a_lone_creature(gs)
+
+            allow(Time).to receive(:now).and_return(start + GameState::HEITAK_HOLD_SECONDS - 1)
+
+            expect(gs.stomp).to be false
+            expect(sent).to eq(['stomp #46520464'])
+            expect(Flags['war-stomp-ready']).to be_truthy
+          end
+
+          it 'stomps it once the hold ends' do
+            gs = ready_stomper(heitak: true)
+            register_ready_line
+            sent = first_pass_at_a_lone_creature(gs)
+
+            allow(Time).to receive(:now).and_return(start + GameState::HEITAK_HOLD_SECONDS)
+
+            expect(gs.stomp).to be true
+            expect(sent).to eq(['stomp #46520464', 'stomp #46520464'])
+          end
+
+          it 'stomps another creature that comes, even with the first preferred, and then the first is stompable again' do
+            gs = ready_stomper(heitak: true)
+            register_ready_line
+            sent = first_pass_at_a_lone_creature(gs)
+            DRSpells._set_active_spells({})
+            Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+
+            expect(gs.stomp(prefer: 46520464)).to be true
+            expect(sent).to eq(['stomp #46520464', 'stomp #46520470'])
+            expect(Flags['war-stomp-ready']).to be false
+
+            Flags['war-stomp-ready'] = true
+
+            expect(gs.stomp).to be true
+            expect(sent).to eq(['stomp #46520464', 'stomp #46520470', 'stomp #46520464'])
+          end
+
+          it 'does not stomp it again when every creature the second stomp named has just died' do
+            gs = ready_stomper(heitak: true)
+            register_ready_line
+            allow(Time).to receive(:now).and_return(start)
+            allow(gs).to receive(:waitrt?)
+            Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+            sent = packets('stomp #46520464' => [[togpower_leap, ready_line]], 'face #46520470' => [[turned]],
+                           'stomp #46520470' => [['The jeol moradu is already dead!']])
+
+            expect(gs.stomp).to be true
+            Lich::DragonRealms::Creature._set_room([moradu(46520464)])
+
+            expect(gs.stomp).to be false
+            expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470'])
+            expect(Flags['war-stomp-ready']).to be_truthy
+          end
+
+          # The second stomp went off, so Heitak's use is spent: a ready line in its packet
+          # (the Titan mastery's reset on a kill) frees War Stomp for any creature.
+          it 'holds nothing back when the second stomp went off' do
+            gs = ready_stomper(heitak: true)
+            register_ready_line
+            allow(gs).to receive(:waitrt?)
+            Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+            sent = packets('stomp #46520464' => [[togpower_leap, ready_line], [togpower_leap]], 'face #46520470' => [[turned]],
+                           'stomp #46520470' => [[togpower_leap, ready_line]])
+
+            expect(gs.stomp).to be true
+            expect(Flags['war-stomp-ready']).to be_truthy
+            DRSpells._set_active_spells({})
+
+            expect(gs.stomp).to be true
+            expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470', 'stomp #46520464'])
+          end
+
+          # No ready line in the stomp's packet: nothing is left to hold for, and the next
+          # ready line (the cooldown's, or the Titan mastery's reset) frees War Stomp for
+          # any creature, the first included.
+          it 'holds nothing back when Heitak did not re-arm War Stomp' do
+            gs = ready_stomper(heitak: true)
+            register_ready_line
+            allow(gs).to receive(:waitrt?)
+            sent = packets('stomp #46520464' => [[togpower_leap]])
+
+            expect(gs.stomp).to be true
+            expect(Flags['war-stomp-ready']).to be false
+            Flags['war-stomp-ready'] = true
+
+            expect(gs.stomp).to be true
+            expect(sent).to eq(['stomp #46520464', 'stomp #46520464'])
+          end
         end
 
         # A ready line can also come while CTTargets.at_live waits for roundtime and the room
@@ -5800,13 +5984,13 @@ RSpec.describe GameState do
             Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
             allow(gs).to receive(:waitrt?)
             already_dead = 'The jeol moradu is already dead!'
-            sent = packets('stomp #46520464' => [[togpower_leap], [already_dead]], 'face #46520470' => [[turned]],
+            sent = packets('stomp #46520464' => [[togpower_leap]], 'face #46520470' => [[turned]],
                            'stomp #46520470' => [[already_dead]])
             ready_line_before_second_stomp(sent)
 
             expect(gs.stomp).to be true
 
-            expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470', 'stomp #46520464'])
+            expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470'])
             expect(Flags['war-stomp-ready']).to be_truthy
           end
 
