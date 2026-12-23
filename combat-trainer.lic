@@ -108,6 +108,22 @@ module CTTargets
   # as :dead for TARGET, so {.at_live} moves on to the next creature.
   TARGET_DEAD_REPLY = /^[^"]*?There is no need to target .+?\.  It is already dead\./.freeze
 
+  # STOMP #<id> at a creature that has died: 'The jeol moradu is already
+  # dead!'. In the canary logs (2026-12-21 to 2026-12-23) every STOMP #<id> that
+  # drew none of the stomp's other replies drew this, a fraction of a second
+  # after the send, when another character's blow killed the creature between
+  # the pick and the send. {.target_reply} reads it as :dead for STOMP, so
+  # {.at_live} moves on to the next creature.
+  STOMP_DEAD_REPLY = /^[^"]*?The .+? is already dead!/.freeze
+
+  # WHIRLWIND #<id> at a creature that has died: 'What are you trying to do?'.
+  # In the canary logs (2026-12-21 to 2026-12-23) every WHIRLWIND #<id> that
+  # drew none of the attack's other replies drew this, when another
+  # character's blow killed the creature between the pick and the send.
+  # {.target_reply} reads it as :dead for WHIRLWIND only: other verbs have not
+  # been seen to draw it.
+  WHIRLWIND_DEAD_REPLY = /^[^"]*?What are you trying to do\?/.freeze
+
   # A command aimed at the id of a creature that has gone (melted away, or
   # left behind in another room): 'I could not find what you were referring
   # to.' Seen in game for STOMP, WEAVE and THRUST #<id>. {.target_reply}
@@ -124,8 +140,8 @@ module CTTargets
   # reply. The game answers such a command within a fraction of a second when
   # it answers at all (DRC.bput waits out roundtime before the send and
   # resends after a '...wait'), but some get no reply: an attack at a creature
-  # that dies as it lands, a STOMP at a dead one, and some empty-handed
-  # attacks. With DRC.bput's 15 second default, each of those
+  # that dies as it lands, and some empty-handed attacks. With DRC.bput's 15
+  # second default, each of those
   # held the combat tick, SafetyProcess included. Not 3: in a server lag spike
   # on 2026-12-18 three replies came 3.15 to 3.61 seconds after the send, and
   # a reply that comes after the wait can be read as the next command's.
@@ -188,30 +204,32 @@ module CTTargets
   # too far away). Only replies seen in game are listed; {SYNTAX_REPLY}
   # applies to every verb and is not repeated here.
   TARGET_REPLIES = {
-    'face'     => { FACE_GONE_REPLY => :gone, FACE_DEAD_REPLY => :dead }.freeze,
-    'engage'   => { ENGAGE_GONE_REPLY => :gone, ENGAGE_DEAD_REPLY => :dead }.freeze,
-    'analyze'  => { ANALYZE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
-    'smite'    => { SMITE_GONE_REPLY => :gone }.freeze,
+    'face'      => { FACE_GONE_REPLY => :gone, FACE_DEAD_REPLY => :dead }.freeze,
+    'engage'    => { ENGAGE_GONE_REPLY => :gone, ENGAGE_DEAD_REPLY => :dead }.freeze,
+    'analyze'   => { ANALYZE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'smite'     => { SMITE_GONE_REPLY => :gone }.freeze,
     # The game's answers to a bare MANEUVER with nothing faced. Its answer to
     # MANEUVER <name> #<id> at an id that is gone has not been seen yet;
     # until it has, both are read as the id being gone.
-    'maneuver' => { SMITE_GONE_REPLY => :gone, FACE_GONE_REPLY => :gone }.freeze,
-    'stalk'    => { STALK_GONE_REPLY => :gone }.freeze,
+    'maneuver'  => { SMITE_GONE_REPLY => :gone, FACE_GONE_REPLY => :gone }.freeze,
+    'stalk'     => { STALK_GONE_REPLY => :gone }.freeze,
     # 'What are you trying to attack?' is the game's answer to a bare STOMP
     # with nothing faced, and the one the script has always waited for after
     # a bare POUNCE. Their answers to STOMP or POUNCE #<id> at an id that is
     # gone have not been seen yet; until they have, it is read as the id
-    # being gone.
-    'stomp'    => { SMITE_GONE_REPLY => :gone }.freeze,
-    'pounce'   => { SMITE_GONE_REPLY => :gone }.freeze,
+    # being gone. STOMP #<id> at a creature that has just died draws
+    # {STOMP_DEAD_REPLY}.
+    'stomp'     => { SMITE_GONE_REPLY => :gone, STOMP_DEAD_REPLY => :dead }.freeze,
+    'pounce'    => { SMITE_GONE_REPLY => :gone }.freeze,
+    'whirlwind' => { WHIRLWIND_DEAD_REPLY => :dead }.freeze,
     # 'Face what?' is the reply the Tactics ability has always waited for
     # after a bare BOB, WEAVE or CIRCLE. Their answers to an id that is gone
     # or dead have not been seen yet; until they have, it is read as the id
     # being gone.
-    'bob'      => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
-    'weave'    => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
-    'circle'   => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
-    'target'   => { TARGET_DEAD_REPLY => :dead }.freeze
+    'bob'       => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'weave'     => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'circle'    => { FACE_GONE_REPLY => :gone, TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'target'    => { TARGET_DEAD_REPLY => :dead }.freeze
   }.freeze
 
   # The first words of a dance, Tactics or fatigue action (the dance_actions,
@@ -8249,7 +8267,7 @@ class AttackProcess
         next face_reply if face_reply
 
         reset_melee_reply_flags
-        DRC.bput(bare ? sent : CTTargets.command_at(sent, creature.id), CTTargets.id_reply_options, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, *CTTargets::ID_DROP_REPLIES)
+        DRC.bput(bare ? sent : CTTargets.command_at(sent, creature.id), CTTargets.id_reply_options, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, *(bare ? CTTargets::ID_DROP_REPLIES : CTTargets.drop_replies(command.split.first)))
       end
       unless target
         echo('attack_melee: the creature to attack is gone') if $debug_mode_ct
@@ -9778,14 +9796,19 @@ class GameState
     /^You advance toward/,
     /^You surge forward in a storm of destructive fury/
   ].freeze
+  # The reply to STOMP while War Stomp recovers: the game sends its ready line (the
+  # war-stomp-ready flag's) when it is ready again.
+  STOMP_COOLDOWN_REPLY = /^You are not ready to perform another War Stomp/.freeze
+  # The reply to STOMP when the character is too tired: no ready line follows.
+  STOMP_FATIGUED_REPLY = /^You are too fatigued to perform a War Stomp/.freeze
   # The replies to STOMP that mean the War Stomp is not ready yet (cooldown or fatigue).
-  STOMP_NOT_READY_REPLIES = [/^You are not ready to perform another War Stomp/, /^You are too fatigued to perform a War Stomp/].freeze
+  STOMP_NOT_READY_REPLIES = [STOMP_COOLDOWN_REPLY, STOMP_FATIGUED_REPLY].freeze
   # The replies to STOMP that mean the character does not know War Stomp.
   STOMP_NOT_KNOWN_REPLIES = [/^You have not yet been taught the proper techniques to perform a War Stomp/, /^Stomp where/].freeze
   # The game's answer to STOMP or POUNCE when there is nothing to attack.
   NOTHING_TO_ATTACK_REPLY = /^What are you trying to attack/
   # Every reply #stomp waits for after STOMP.
-  STOMP_REPLIES = (STOMP_SUCCESS_REPLIES + STOMP_NOT_READY_REPLIES + [NOTHING_TO_ATTACK_REPLY] + STOMP_NOT_KNOWN_REPLIES + CTTargets::ID_DROP_REPLIES).freeze
+  STOMP_REPLIES = (STOMP_SUCCESS_REPLIES + STOMP_NOT_READY_REPLIES + [NOTHING_TO_ATTACK_REPLY] + STOMP_NOT_KNOWN_REPLIES + CTTargets.drop_replies('stomp')).freeze
   # The replies to POUNCE that mean the pounce landed. No pounce success line has been
   # logged by the fleet; these are the shapes the script has always matched. Anchored
   # as STOMP_SUCCESS_REPLIES are.
@@ -10607,17 +10630,23 @@ class GameState
   # creature with id +prefer+ while it can be picked, else the first live, hostile creature
   # that is not ignored, hidden, nameless or in +skip_ids+. With none to pick nothing is
   # sent and the war-stomp-ready flag stays set. "What are you trying to attack?" to an id
-  # is read as the id being gone: it is dropped and the stomp goes to the next creature,
-  # CTTargets::RETARGET_LIMIT creatures at most.
+  # is read as the id being gone, and "The jeol moradu is already dead!" as the creature
+  # having died (CTTargets.drop_replies('stomp')): either way it is dropped and the stomp
+  # goes to the next creature, CTTargets::RETARGET_LIMIT creatures at most.
   #
   # Only a reply in STOMP_SUCCESS_REPLIES counts as a stomp. Then the war-stomp-ready
   # flag is reset until the game's ready line sets it again, and with Heitak active a
   # second stomp follows (see #stomp_again_with_heitak).
   #
-  # When the game sends none of STOMP_REPLIES (DRC.bput timed out, '') the stomp is not
-  # counted and no Heitak follow-up is sent, but the flag is still reset: in the logged
-  # timeouts the stomp had gone off and only its reply was missed, and a set flag would
-  # resend STOMP on every pass while it recovers.
+  # When no stomp went off the flag stays set, so the next pass stomps again: no reply in
+  # time (DRC.bput timed out, ''), "What are you trying to attack?", or every creature
+  # named had died or gone ("The jeol moradu is already dead!" is the answer to STOMP #<id>
+  # at a creature another character killed between the pick and the send,
+  # CTTargets::STOMP_DEAD_REPLY). The game sends its ready line only after a stomp, so
+  # resetting the flag there kept War Stomp off for the rest of the run. "You are not ready
+  # to perform another War Stomp" resets the flag, as the ready line will set it again:
+  # a stomp that went off with a reply missed costs one more STOMP, not one every pass.
+  # "You are too fatigued to perform a War Stomp" leaves it set, as no ready line follows.
   #
   # A reply that says War Stomp is not known turns it off for the rest of the run
   # (message printed).
@@ -10629,7 +10658,7 @@ class GameState
   #   high, which a melee attack passes over; not changed
   # @return [Boolean, nil] true when the stomp went off; false when it did not (not a
   #   barbarian of circle 100 or more, not elected, not ready, no creature to stomp,
-  #   every creature named was gone, not known, or no reply); nil while retreating
+  #   every creature named was gone or dead, not known, or no reply); nil while retreating
   # @note Sends game commands (STOMP #<id>; with Heitak also FACE #<id> and STOMP #<id>)
   #   and waits for roundtime before the Heitak follow-up.
   # @example
@@ -10652,14 +10681,16 @@ class GameState
       @stomp_to_engage, @stomp_on_cooldown = [false, false]
       Flags.delete('war-stomp-ready')
       false
-    when *STOMP_NOT_READY_REPLIES, NOTHING_TO_ATTACK_REPLY
+    when STOMP_COOLDOWN_REPLY
+      Flags.reset('war-stomp-ready')
+      false
+    when STOMP_FATIGUED_REPLY, NOTHING_TO_ATTACK_REPLY
       false
     when *STOMP_SUCCESS_REPLIES
       Flags.reset('war-stomp-ready')
       stomp_again_with_heitak(target.id) if DRSpells.active_spells.include?('Heitak')
       true
     else
-      Flags.reset('war-stomp-ready')
       false
     end
   end

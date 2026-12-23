@@ -5433,7 +5433,6 @@ RSpec.describe GameState do
     let(:turned) { 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!' }
 
     context 'when the game sends no listed reply (DRC.bput times out)' do
-      # Seen in game: STOMP at a creature that dies as the stomp lands gets no reply at all.
       it 'waits ID_REPLY_TIMEOUT seconds for the reply, not the bput default of 15' do
         gs = ready_stomper
         options = []
@@ -5445,15 +5444,17 @@ RSpec.describe GameState do
         expect(CTTargets::ID_REPLY_TIMEOUT).to eq(5)
       end
 
-      it 'does not count a stomp, but waits for the ready line before stomping again' do
+      # Before, the flag was reset here, and as the game sends its ready line only after
+      # a stomp, War Stomp stayed off for the rest of the run.
+      it 'does not count a stomp, and leaves war-stomp-ready set, so the next pass stomps again' do
         gs = ready_stomper
         sent = bput_replying
 
         expect(gs.stomp).to be false
 
-        expect(Flags['war-stomp-ready']).to be false
+        expect(Flags['war-stomp-ready']).to be true
         expect(gs.stomp).to be false
-        expect(sent).to eq(['stomp #46520464'])
+        expect(sent).to eq(['stomp #46520464', 'stomp #46520464'])
       end
 
       it 'sends no Heitak follow-up' do
@@ -5475,6 +5476,66 @@ RSpec.describe GameState do
         gs.engage
 
         expect(sent).to eq(['stomp #46509316', 'engage #46509316'])
+      end
+    end
+
+    # Canary logs, 2026-12-21 to 2026-12-23: STOMP #<id> at a jeol moradu another
+    # character's blow had just killed, between the pick and the send. The reply came a
+    # fraction of a second after the send; it was not in the reply list, so every such
+    # stomp waited out ID_REPLY_TIMEOUT and then reset war-stomp-ready, which kept War
+    # Stomp off for the rest of the run.
+    context 'when the stomped creature has just died' do
+      let(:already_dead) { 'The jeol moradu is already dead!' }
+
+      it 'stomps the next creature, and counts the stomp that goes off' do
+        gs = ready_stomper
+        Lich::DragonRealms::Creature._set_room([moradu(98302274), moradu(98302280)])
+        replies = { 'stomp #98302274' => already_dead, 'stomp #98302280' => togpower_leap }
+        sent = []
+        allow(DRC).to receive(:bput) { |command, *patterns| sent << command; game_reply([replies.fetch(command, '')], patterns) }
+
+        expect(gs.stomp).to be true
+        expect(sent).to eq(['stomp #98302274', 'stomp #98302280'])
+        expect(Flags['war-stomp-ready']).to be false
+      end
+
+      it 'leaves war-stomp-ready set when every creature named had died, so the next pass stomps again' do
+        gs = ready_stomper
+        Lich::DragonRealms::Creature._set_room([moradu(98302274), moradu(98302280)])
+        sent = bput_replying(already_dead)
+
+        expect(gs.stomp).to be false
+
+        expect(sent).to eq(['stomp #98302274', 'stomp #98302280'])
+        expect(Flags['war-stomp-ready']).to be true
+      end
+
+      # Gorkus, 2026-12-22 06:08:31: another Barbarian's stomp and a magma geyser killed
+      # the moradu as the STOMP went out.
+      it 'moves on at the reply, past the lines of the death that came first (replayed)' do
+        gs = ready_stomper
+        Lich::DragonRealms::Creature._set_room([moradu(98302274), moradu(98302280)])
+        death = ['A jeol moradu comes crashing down.  The impact of the giant causes the ground to tremble beneath you!',
+                 'Eylise manages to remain upright!', 'You manage to remain upright!',
+                 'A jeol moradu breathes his last, and the ground finally stops heaving.', already_dead]
+        sent = []
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          game_reply(command == 'stomp #98302274' ? death : [togpower_leap], patterns)
+        end
+
+        expect(gs.stomp).to be true
+        expect(sent).to eq(['stomp #98302274', 'stomp #98302280'])
+      end
+
+      it 'does not move on when another player says it' do
+        gs = ready_stomper
+        Lich::DragonRealms::Creature._set_room([moradu(98302274), moradu(98302280)])
+        sent = bput_replying("Mallory says, \"#{already_dead}\"")
+
+        gs.stomp
+
+        expect(sent).to eq(['stomp #98302274'])
       end
     end
 
@@ -5601,14 +5662,25 @@ RSpec.describe GameState do
     end
 
     context 'when the game says War Stomp is not ready' do
-      it 'returns false and leaves war-stomp-ready set' do
-        ['You are not ready to perform another War Stomp.', not_ready, 'You are too fatigued to perform a War Stomp.'].each do |line|
+      # The game's ready line sets the flag again when War Stomp has recovered. So a stomp
+      # that went off with its reply missed costs one more STOMP, not one on every pass.
+      it 'returns false and resets war-stomp-ready while War Stomp recovers' do
+        ['You are not ready to perform another War Stomp.', not_ready].each do |line|
           gs = ready_stomper
           bput_replying(line)
 
           expect(gs.stomp).to be(false), line
-          expect(Flags['war-stomp-ready']).to be(true), line
+          expect(Flags['war-stomp-ready']).to be(false), line
         end
+      end
+
+      # No ready line follows fatigue, so the flag stays set for a later try.
+      it 'returns false and leaves war-stomp-ready set when too fatigued' do
+        gs = ready_stomper
+        bput_replying('You are too fatigued to perform a War Stomp.')
+
+        expect(gs.stomp).to be false
+        expect(Flags['war-stomp-ready']).to be true
       end
     end
 
@@ -5650,7 +5722,7 @@ RSpec.describe GameState do
           sent = bput_replying(spoof, not_ready)
 
           expect(gs.stomp).to be(false), spoof
-          expect(Flags['war-stomp-ready']).to be(true), spoof
+          expect(Flags['war-stomp-ready']).to be(false), spoof
           expect(sent).to eq(['stomp #46520464']), spoof
         end
       end
@@ -5872,6 +5944,7 @@ RSpec.describe GameState do
         sent = bput_replying(not_ready)
 
         gs.stomp(prefer: 46520470)
+        Flags['war-stomp-ready'] = true # the game's ready line, after the not-ready reply reset it
         gs.stomp(skip_ids: [46520464])
 
         expect(sent).to eq(['stomp #46520470', 'stomp #46520470'])
@@ -6047,7 +6120,10 @@ RSpec.describe GameState do
 
       expect(gs.stomp).to be false
 
-      expect(Flags['war-stomp-ready']).to be true
+      # Not read as "War Stomp is not known", which deletes the flag: the real not-ready
+      # reply only resets it until the ready line.
+      expect(Flags.flags.key?('war-stomp-ready')).to be true
+      expect(Flags['war-stomp-ready']).to be false
       expect(gs.instance_variable_get(:@stomp_to_engage)).to be true
     end
   end
@@ -9874,6 +9950,27 @@ RSpec.describe AttackProcess do
         build_attack.send(:attack_melee, nil, gs_double)
 
         expect(sent).to eq(['attack #46502894'])
+      end
+
+      # Canary logs, 2026-12-21 to 2026-12-23: WHIRLWIND #<id> at a jeol moradu another
+      # character had just killed drew 'What are you trying to do?'. The attack did not
+      # wait for it, so each one held the attack for ID_REPLY_TIMEOUT seconds.
+      it 'whirlwinds at the next creature when WHIRLWIND #<id> draws "What are you trying to do?"' do
+        Lich::DragonRealms::Creature._set_room([moradu(97996821), moradu(97996830)])
+        sent = game_answers('whirlwind #97996821' => 'What are you trying to do?')
+
+        build_attack.send(:attack_melee, nil, gs_double(melee_attack_verb: 'whirlwind'))
+
+        expect(sent).to eq(['whirlwind #97996821', 'whirlwind #97996830'])
+      end
+
+      it 'sends once, to no other creature, when another verb draws "What are you trying to do?"' do
+        Lich::DragonRealms::Creature._set_room([moradu(97996821), moradu(97996830)])
+        sent = game_answers('jab #97996821' => 'What are you trying to do?')
+
+        build_attack.send(:attack_melee, nil, gs_double(melee_attack_verb: 'jab'))
+
+        expect(sent).to eq(['jab #97996821'])
       end
 
       it 'drops the space a blank ambush location leaves' do
@@ -28984,6 +29081,21 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
 
       expect(verbs.map { |verb| CTTargets.target_reply(verb, 'I could not find what you were referring to.') }).to all(eq(:gone))
       expect(CTTargets.target_reply('stomp', 'Mallory says, "I could not find what you were referring to."')).to be_nil
+    end
+
+    # Canary logs, 2026-12-21 to 2026-12-23: the answer to STOMP #<id> at a jeol moradu
+    # another character had just killed.
+    it 'reads "The jeol moradu is already dead!" as dead for STOMP, but not when another player quotes it' do
+      expect(CTTargets.target_reply('stomp', 'The jeol moradu is already dead!')).to eq(:dead)
+      expect(CTTargets.target_reply('stomp', 'Mallory says, "The jeol moradu is already dead!"')).to be_nil
+    end
+
+    # Canary logs, 2026-12-21 to 2026-12-23: the answer to WHIRLWIND #<id> at a jeol
+    # moradu another character had just killed.
+    it 'reads "What are you trying to do?" as dead for WHIRLWIND only, and not when another player quotes it' do
+      expect(CTTargets.target_reply('whirlwind', 'What are you trying to do?')).to eq(:dead)
+      expect(%w[attack jab maneuver stomp].map { |verb| CTTargets.target_reply(verb, 'What are you trying to do?') }).to all(be_nil)
+      expect(CTTargets.target_reply('whirlwind', 'Mallory says, "What are you trying to do?"')).to be_nil
     end
 
     it 'reads the out-of-reach reply for each tactical ability' do
