@@ -9825,6 +9825,14 @@ class GameState
   # seconds apart while pouncing on cooldown (2026-10-31); a retry that finds the ability
   # still recovering gets the not-ready reply and waits again.
   POUNCE_RETRY_SECONDS = 160
+  # Seconds a later pass passes over the creature a War Stomp went to, when Heitak
+  # re-armed War Stomp and no second stomp went off (see #hold_heitak_stomp). About
+  # War Stomp's own cooldown: its ready line came within 132.5 seconds of a stomp that
+  # went off at the 90th percentile for each of five Barbarians, 155 at most with
+  # roundtime (canary logs, 2026-12-21 to 2026-12-23). A STOMP at that creature after
+  # the hold that the game refuses ("You are not ready to perform another War Stomp")
+  # costs one command; the game's ready line followed every such reply.
+  HEITAK_HOLD_SECONDS = 135
 
   attr_accessor :action_count, :aim_queue, :analyze_combo_array, :blessed_room, :cast_timer,
                 :casting, :casting_cfb, :casting_cfw, :casting_nr, :casting_consume, :casting_cyclic, :casting_moonblade,
@@ -10636,10 +10644,13 @@ class GameState
   #
   # Only a reply in STOMP_SUCCESS_REPLIES counts as a stomp, and with Heitak active a
   # second stomp follows (see #stomp_again_with_heitak), so one call sends two stomps at
-  # most. When that second stomp finds no creature, the stomp Heitak re-armed is left for
-  # a later pass, and that pass, with Heitak still up, sends its own follow-up: three
-  # stomps across the two passes. When the game refuses the third ("You are not ready to
-  # perform another War Stomp", no roundtime), it costs one FACE and one STOMP.
+  # most. When that second stomp finds no other creature, the stomp Heitak re-armed is
+  # left for a later pass, which passes over the creature the first stomp went to for
+  # HEITAK_HOLD_SECONDS or until a STOMP spends that use (see #hold_heitak_stomp). With
+  # only that creature left, the later pass sends nothing and the flag stays set. That
+  # pass, with Heitak still up, sends its own follow-up: three stomps across the two
+  # passes. When the game refuses the third ("You are not ready to perform another War
+  # Stomp", no roundtime), it costs one FACE and one STOMP.
   #
   # The war-stomp-ready flag is used when STOMP goes out and set back when no stomp went
   # off (see #stomp_live). So the game's ready line arms it again whenever it comes after
@@ -10674,11 +10685,13 @@ class GameState
     return false unless DRStats.barbarian? && DRStats.circle >= 100 # basic qualifications for use
     return false unless (@stomp_to_engage || @stomp_on_cooldown) && Flags['war-stomp-ready'] # ability is off cooldown and we've elected to use it
 
-    target, reply = stomp_live(skip_ids, prefer)
+    held_id = heitak_held_id
+    target, reply = stomp_live(held_id ? skip_ids + [held_id] : skip_ids, prefer)
     unless target
       echo('stomp: no creature to stomp by id') if $debug_mode_ct
       return false
     end
+    @heitak_hold = nil if war_stomp_spent?(reply)
 
     case reply
     when *STOMP_NOT_KNOWN_REPLIES
@@ -12164,10 +12177,14 @@ class GameState
 
   # The second War Stomp Heitak allows right after one went off, which the game only
   # lets go to another creature. Waits for roundtime, turns to another live creature by
-  # id (CTTargets.face_live, passing over +stomped_id+) and stomps the creature it turned
-  # to (see #stomp_live), passing over +stomped_id+ there too. The creature is picked
-  # again right before the stomp, so when that one has died the stomp goes to the next
-  # other creature that can be picked, and with none no second stomp is sent.
+  # id (CTTargets.face_live, passing over +stomped_id+) and stomps (see #stomp_live),
+  # passing over +stomped_id+ there too, with the creature it turned to preferred under
+  # CTTargets.pickable's rule: while that creature is engaged with this character, or
+  # none is. So when another creature engages this character between the FACE and the
+  # STOMP, and the faced one is not engaged, the stomp goes to the engaged one. The
+  # creature is picked again right before the stomp, so when the faced one has died the
+  # stomp goes to the next other creature that can be picked, and with none no second
+  # stomp is sent.
   #
   # When FACE turns to no other creature (none to pick, "You are too closely engaged and
   # will have to retreat first", or no reply in time) no second stomp is sent. STOMP at
@@ -12182,7 +12199,7 @@ class GameState
   # The replies change nothing beyond dropping a gone id for the next creature. Its
   # STOMP uses the war-stomp-ready flag that Heitak's ready line armed (see
   # #stomp_live): with no creature to stomp, or no stomp going off, the flag stays armed
-  # and a later pass uses that stomp.
+  # and a later pass uses that stomp, passing over +stomped_id+ (see #hold_heitak_stomp).
   #
   # @param stomped_id [Integer] the id the first stomp went to
   # @return [void]
@@ -12191,9 +12208,39 @@ class GameState
   def stomp_again_with_heitak(stomped_id)
     waitrt?
     outcome, faced_id = CTTargets.face_live(@ignored_npcs, [stomped_id])
-    return unless outcome == :faced
+    _target, reply = stomp_live([stomped_id], faced_id) if outcome == :faced
+    hold_heitak_stomp(stomped_id) unless war_stomp_spent?(reply)
+  end
 
-    stomp_live([stomped_id], faced_id)
+  # Keeps the stomp Heitak re-armed off +stomped_id+ for later passes, when the follow-up
+  # sent no stomp that went off or was refused. Without it a later pass picked the first
+  # creature again: still engaged, it outranked another creature that came, and alone it
+  # drew the STOMP the follow-up had held back (OSXLich-Doug and mrhoribu, #8561). #stomp passes over the
+  # id until HEITAK_HOLD_SECONDS pass or a STOMP spends the use (#heitak_held_id): the game
+  # sends no further ready line while that use waits, so a hold with no end would never
+  # stomp a lone creature that lives again. Nothing is held when the flag is not set:
+  # Heitak's ready line did not come, and the next ready line frees War Stomp for any
+  # creature.
+  #
+  # @param stomped_id [Integer] the id the first stomp went to
+  # @return [void]
+  # @api private
+  def hold_heitak_stomp(stomped_id)
+    @heitak_hold = Flags['war-stomp-ready'] ? [stomped_id, Time.now + HEITAK_HOLD_SECONDS] : nil
+  end
+
+  # The id #hold_heitak_stomp keeps the stomp Heitak re-armed off, while its hold lasts;
+  # an ended hold is dropped.
+  #
+  # @return [Integer, nil] the held id; nil when nothing is held or the hold has ended
+  # @api private
+  def heitak_held_id
+    return unless @heitak_hold
+
+    held_id, hold_ends = @heitak_hold
+    return held_id if Time.now < hold_ends
+
+    @heitak_hold = nil
   end
 
   # The skills from an offhand picker's list it may still train this hunt:
