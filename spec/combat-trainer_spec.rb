@@ -9,6 +9,8 @@ require 'spec_helper'
 # the actual roundtime from XML.
 describe 'AttackProcess#attack_thrown' do
   before(:all) do
+    load_lic_module('combat-trainer.lic', 'CTGameLine')
+    load_lic_module('combat-trainer.lic', 'CTTargets')
     load_lic_class('combat-trainer.lic', 'AttackProcess')
     load_lic_module('combat-trainer.lic', 'CTItemNames')
   end
@@ -89,6 +91,8 @@ end
 # or no reply), and the old loop resent 'stow blade' on every one of those, forever.
 describe 'AttackProcess#attack_thrown with blades' do
   before(:all) do
+    load_lic_module('combat-trainer.lic', 'CTGameLine')
+    load_lic_module('combat-trainer.lic', 'CTTargets')
     load_lic_class('combat-trainer.lic', 'AttackProcess')
     load_lic_module('combat-trainer.lic', 'CTItemNames')
   end
@@ -244,6 +248,8 @@ end
 
 describe 'TrainerProcess#execute with Herbs' do
   before(:all) do
+    load_lic_module('combat-trainer.lic', 'CTGameLine')
+    load_lic_module('combat-trainer.lic', 'CTTargets')
     load_lic_class('combat-trainer.lic', 'TrainerProcess')
     load_lic_module('combat-trainer.lic', 'CTChildScript')
   end
