@@ -33255,6 +33255,86 @@ RSpec.describe LootProcess do
           expect(lp.instance_variable_get(:@dissected_corpse_ids)).to be_empty
         end
 
+        it 'records the corpse that decayed during the roundtime as gone, and only that one' do
+          Lich::DragonRealms::Creature._set_room([corpse, other_corpse])
+          answer_dissects(fumble, success)
+          lp = fumble_loot(dissect_retry_once: true)
+          allow(lp).to receive(:waitrt?) { Lich::DragonRealms::Creature._set_room([other_corpse]) }
+
+          lp.send(:dissected?, corpse, dissect_game_state)
+
+          expect(lp.instance_variable_get(:@gone_corpse_ids)).to eq([111])
+        end
+
+        it 'does not record a corpse still lying dead after the roundtime as gone' do
+          Lich::DragonRealms::Creature._set_room([corpse])
+          answer_dissects(fumble, fumble)
+          lp = fumble_loot(dissect_retry_once: true)
+
+          lp.send(:dissected?, corpse, dissect_game_state)
+
+          expect(lp.instance_variable_get(:@gone_corpse_ids)).to be_empty
+        end
+
+        # #8481: on main the sequence was 'dissect #111', 'dissect #111', 'loot #111'.
+        # With the retry skipped for a corpse that decayed, the loot of that corpse is
+        # skipped too, and the other corpse is left for its own pass.
+        context 'through dispose_body' do
+          def dispose_fumble_loot(**overrides)
+            lp = fumble_loot(dissect_retry_once: true, loot_bodies: true, loot_timer: Time.now - 100, loot_delay: 0,
+                             last_rites: false, last_rites_timer: Time.now, custom_loot_type: '', looted_corpse_ids: [], skinned_corpse_ids: [],
+                             corpses_in_use: {}, corpses_searched_by_others: {}, corpses_searched_by_us: {},
+                             corpses_in_use_lock: Mutex.new, **overrides)
+            allow(lp).to receive(:check_rituals?).and_return(true)
+            allow(lp).to receive(:skin_or_dissect) { |c, gs| lp.send(:dissected?, c, gs) }
+            lp
+          end
+
+          def dispose_game_state
+            gs = dissect_game_state
+            allow(gs).to receive(:mob_died=)
+            allow(gs).to receive(:blessed_room).and_return(false)
+            allow(gs).to receive(:necro_casting?).and_return(false)
+            allow(gs).to receive(:sheath_whirlwind_offhand)
+            allow(gs).to receive(:wield_whirlwind_offhand)
+            gs
+          end
+
+          def answer_commands(map)
+            sent = []
+            allow(DRC).to receive(:bput) do |command, *_patterns|
+              sent << command
+              map.fetch(command.split.first, 'You search')
+            end
+            sent
+          end
+
+          it 'sends no LOOT for the corpse that decayed during the roundtime' do
+            Lich::DragonRealms::Creature._set_room([corpse, other_corpse])
+            sent = answer_commands('dissect' => fumble)
+            lp = dispose_fumble_loot
+            waits = 0
+            allow(lp).to receive(:waitrt?) do
+              waits += 1
+              Lich::DragonRealms::Creature._set_room([other_corpse]) if waits == 2
+            end
+
+            lp.dispose_body(dispose_game_state)
+
+            expect(sent).to eq(['dissect #111'])
+          end
+
+          it 'still loots the corpse when it is lying dead after the roundtime' do
+            Lich::DragonRealms::Creature._set_room([corpse, other_corpse])
+            sent = answer_commands('dissect' => fumble)
+            lp = dispose_fumble_loot
+
+            lp.dispose_body(dispose_game_state)
+
+            expect(sent).to eq(['dissect #111', 'dissect #111', 'loot #111'])
+          end
+        end
+
         it 'retries the same corpse by id when it is still lying dead after the roundtime, beside another corpse' do
           Lich::DragonRealms::Creature._set_room([corpse, other_corpse])
           answer_dissects(fumble, success)
