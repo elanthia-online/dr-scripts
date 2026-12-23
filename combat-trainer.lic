@@ -10635,8 +10635,11 @@ class GameState
   # goes to the next creature, CTTargets::RETARGET_LIMIT creatures at most.
   #
   # Only a reply in STOMP_SUCCESS_REPLIES counts as a stomp, and with Heitak active a
-  # second stomp follows (see #stomp_again_with_heitak), so a Heitak cycle sends two
-  # stomps, never three.
+  # second stomp follows (see #stomp_again_with_heitak), so one call sends two stomps at
+  # most. When that second stomp finds no creature, the stomp Heitak re-armed is left for
+  # a later pass, and that pass, with Heitak still up, sends its own follow-up: three
+  # stomps across the two passes. When the game refuses the third ("You are not ready to
+  # perform another War Stomp", no roundtime), it costs one FACE and one STOMP.
   #
   # The war-stomp-ready flag is used when STOMP goes out and set back when no stomp went
   # off (see #stomp_live). So the game's ready line arms it again whenever it comes after
@@ -12120,8 +12123,11 @@ class GameState
   # to start a cooldown, no ready line came again and War Stomp stayed off for the rest of
   # the run. When no stomp went off (no reply in time, every creature named dead or gone,
   # "What are you trying to attack?", too fatigued) the flag is set back if it was set
-  # before the send (#war_stomp_spent?). "You are not ready to perform another War Stomp"
-  # leaves it reset: the cooldown's ready line arms it.
+  # right before any of the sends (#war_stomp_spent?). It is read there, after
+  # CTTargets.at_live's wait for roundtime and the room, so a ready line that comes during
+  # that wait or between two sends is kept too (the Titan mastery can reset War Stomp's
+  # cooldown on a kill). "You are not ready to perform another War Stomp" leaves it reset:
+  # the cooldown's ready line arms it.
   #
   # @param skip_ids [Array<Integer>] ids not to stomp; not changed
   # @param prefer [Integer, nil] the id to stomp first while it can be picked
@@ -12131,9 +12137,10 @@ class GameState
   # @note Sends game commands (STOMP #<id>).
   # @api private
   def stomp_live(skip_ids = [], prefer = nil)
-    armed = Flags['war-stomp-ready']
+    armed = false
     sent = false
     result = CTTargets.at_live(@ignored_npcs, 'stomp', skip_ids, prefer: prefer) do |creature|
+      armed ||= Flags['war-stomp-ready']
       Flags.reset('war-stomp-ready')
       sent = true
       DRC.bput(CTTargets.command_at('stomp', creature.id), CTTargets.id_reply_options, *STOMP_REPLIES)

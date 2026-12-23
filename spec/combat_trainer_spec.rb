@@ -5713,7 +5713,7 @@ RSpec.describe GameState do
           expect(sent).to eq(['stomp #106301003', 'stomp #106302467'])
         end
 
-        it 'sends two stomps per Heitak cycle, never three' do
+        it 'sends two stomps in one call, never three' do
           gs = ready_stomper(heitak: true)
           register_ready_line
           Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
@@ -5754,6 +5754,89 @@ RSpec.describe GameState do
 
           expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470', 'stomp #46520464'])
           expect(Flags['war-stomp-ready']).to be_truthy
+        end
+
+        # The later pass that uses the stomp Heitak re-armed sends its own follow-up while
+        # Heitak is still up (it is a form): three stomps across the two passes. The game
+        # refuses the third with no roundtime, so it costs one FACE and one STOMP, and the
+        # flag is left for the cooldown's ready line (mrhoribu and OSXLich-Doug, #8558).
+        it 'sends a third stomp on the later pass when Heitak is still up, and leaves the flag reset when it is refused' do
+          gs = ready_stomper(heitak: true)
+          register_ready_line
+          stomped = moradu(106301003)
+          Lich::DragonRealms::Creature._set_room([stomped])
+          allow(gs).to receive(:waitrt?) { stomped.instance_variable_set(:@dead, true) }
+          sent = packets('stomp #106301003' => [[sprint, ready_line]], 'stomp #106302467' => [[sprint]],
+                         'face #106302468' => [[turned]], 'stomp #106302468' => [[not_ready]])
+
+          expect(gs.stomp).to be true
+          Lich::DragonRealms::Creature._set_room([moradu(106302467), moradu(106302468)])
+          expect(gs.stomp).to be true
+
+          expect(sent).to eq(['stomp #106301003', 'stomp #106302467', 'face #106302468', 'stomp #106302468'])
+          expect(Flags['war-stomp-ready']).to be false
+        end
+
+        # A ready line can also come while CTTargets.at_live waits for roundtime and the room
+        # before the follow-up's send (the Titan mastery can reset War Stomp's cooldown on a
+        # kill). Read before that wait, the flag lost it to the reset at the send when the
+        # follow-up then did not go off (mrhoribu, #8558).
+        context 'when the ready line comes during the wait before the second stomp' do
+          # Delivers the ready line in the first room wait after the FACE, the one right
+          # before the follow-up's STOMP.
+          def ready_line_before_second_stomp(sent)
+            delivered = false
+            allow(CTTargets).to receive(:await_room_roster) do
+              if !delivered && sent.last&.start_with?('face ')
+                delivered = true
+                deliver(ready_line)
+              end
+            end
+          end
+
+          it 'keeps War Stomp armed when every creature the second stomp names has just died' do
+            gs = ready_stomper(heitak: true)
+            register_ready_line
+            Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+            allow(gs).to receive(:waitrt?)
+            already_dead = 'The jeol moradu is already dead!'
+            sent = packets('stomp #46520464' => [[togpower_leap], [already_dead]], 'face #46520470' => [[turned]],
+                           'stomp #46520470' => [[already_dead]])
+            ready_line_before_second_stomp(sent)
+
+            expect(gs.stomp).to be true
+
+            expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470', 'stomp #46520464'])
+            expect(Flags['war-stomp-ready']).to be_truthy
+          end
+
+          it 'keeps War Stomp armed when no reply to the second stomp comes in time' do
+            gs = ready_stomper(heitak: true)
+            register_ready_line
+            Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+            allow(gs).to receive(:waitrt?)
+            sent = packets('stomp #46520464' => [[togpower_leap]], 'face #46520470' => [[turned]], 'stomp #46520470' => [['']])
+            ready_line_before_second_stomp(sent)
+
+            expect(gs.stomp).to be true
+
+            expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470'])
+            expect(Flags['war-stomp-ready']).to be_truthy
+          end
+
+          it 'uses that ready line when the second stomp goes off' do
+            gs = ready_stomper(heitak: true)
+            register_ready_line
+            Lich::DragonRealms::Creature._set_room([moradu(46520464), moradu(46520470)])
+            allow(gs).to receive(:waitrt?)
+            sent = packets('stomp #46520464' => [[togpower_leap]], 'face #46520470' => [[turned]], 'stomp #46520470' => [[togpower_leap]])
+            ready_line_before_second_stomp(sent)
+
+            expect(gs.stomp).to be true
+
+            expect(sent).to eq(['stomp #46520464', 'face #46520470', 'stomp #46520470'])
+            expect(Flags['war-stomp-ready']).to be false
+          end
         end
 
         # No ready line in the packet: the first stomp started the cooldown, so a second
