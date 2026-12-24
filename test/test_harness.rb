@@ -328,11 +328,19 @@ module Harness
     @@_data_store = {}
     @@_xp_store = {}
     @@_modrank_store = {}
+    @@_gained_skills = []
 
     def self._reset
       @@_data_store = {}
       @@_xp_store = {}
       @@_modrank_store = {}
+      @@_gained_skills = []
+    end
+
+    # Lich's DRSkill.gained_skills: the { skill:, change: } entries recorded
+    # while UserVars.echo_exp is on. Callers clear it in place.
+    def self.gained_skills
+      @@_gained_skills
     end
 
     def self._set_rank(skillname, val)

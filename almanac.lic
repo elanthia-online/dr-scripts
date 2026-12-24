@@ -37,6 +37,9 @@ class Almanac
       # no skill is left to pick and use_almanac would return every second
       # without studying or starting the cooldown.
       exit_if_all_skills_capped
+      # Set by a refusal on this pass or on a combat-trainer handoff, after
+      # use_almanac has stowed the book and unpaused the other scripts.
+      exit_if_premium_only
       # should_not_use_almanac? has just found no no-use script running, so
       # any that is running after the pause started in between.
       result = use_almanac([]) unless should_not_use_almanac?
@@ -58,8 +61,15 @@ class Almanac
   #   combat-trainer is itself on the list, as is the hunting-buddy that
   #   started it, and neither must block the study it asked for.
   # @return [Symbol, nil] :not_found when the almanac is not on the
-  #   character; nil otherwise
+  #   character; :premium_only when the almanac refused a non-Premium account,
+  #   now or on an earlier call; nil otherwise. Never exits: it runs on the
+  #   caller's thread, so an exit here would end combat-trainer and skip the
+  #   unpause. The caller decides whether to stop.
   def use_almanac(already_running = running_no_use_scripts)
+    # Once refused, the book is never taken out again: it would only pause
+    # every script and get the same refusal.
+    return :premium_only if @premium_only
+
     unless @almanac_skills.empty?
       training_skill = almanac_sort_by_rate_then_rank(@priority_skills) || almanac_sort_by_rate_then_rank(@almanac_skills) || skill_with_lowest_mindstate
       unless training_skill
@@ -119,6 +129,7 @@ class Almanac
     DRCI.put_away_item?(@almanac)
 
     DRC.safe_unpause_list(scripts_to_unpause)
+    :premium_only if @premium_only
   end
 
   private
@@ -127,6 +138,13 @@ class Almanac
     return unless all_skills_capped?
 
     DRC.message('All skills are capped, exiting')
+    exit
+  end
+
+  def exit_if_premium_only
+    return unless @premium_only
+
+    DRC.message('Exiting')
     exit
   end
 
@@ -174,14 +192,10 @@ class Almanac
       end
       UserVars.almanac_last_use = Time.now
     when /is only usable by a character with a Premium subscription/
+      # No exit and no stow here: use_almanac stows the book once, unpauses
+      # and returns :premium_only, and the caller stops.
       DRC.message('Premium almanac detected in a non-premium account.')
-      DRC.message('Exiting')
-      DRCI.put_away_item?(@almanac)
-      if @report_usage_details
-        UserVars.echo_exp = false
-        DRSkill.gained_skills.clear
-      end
-      exit
+      @premium_only = true
     when /STUDY its contents\./
       DRC.bput("open my #{@almanac}", /^You open/)
       study_almanac

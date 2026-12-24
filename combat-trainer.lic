@@ -5380,6 +5380,8 @@ class TrainerProcess
   # them. The first two mean the orb still wants sacrifice; the last, FAVOR_ORB_FULL, that
   # it is full.
   FAVOR_ORB_RUB_REPLIES = ['not yet fully prepared', 'lacking in the type of sacrifice the orb requires', FAVOR_ORB_FULL].freeze
+  # The study reply when a Premium-only almanac is used on a non-Premium account.
+  ALMANAC_PREMIUM_ONLY = 'is only usable by a character with a Premium subscription'
 
   def initialize(settings, equipment_manager)
     @equipment_manager = equipment_manager
@@ -5737,9 +5739,12 @@ class TrainerProcess
 
     if Script.running?('almanac') && !$ALMANAC.nil?
       echo "Almanac process is already running as script, using it's exposed method to invoke almanac usage." if $debug_mode_ct
-      if $ALMANAC.use_almanac == :not_found
+      case $ALMANAC.use_almanac
+      when :not_found
         echo "Almanac not found, disabling almanac usage for this session."
         @almanac = nil
+      when :premium_only
+        disable_premium_only_almanac
       end
       game_state.wield_whirlwind_offhand if game_state.currently_whirlwinding
       return
@@ -5754,11 +5759,25 @@ class TrainerProcess
       return
     end
     DRC.bput("turn #{@almanac} to #{training_skill}", 'You turn', 'You attempt to turn') if training_skill
-    DRC.bput("study my #{@almanac}", 'You set about', 'gleaned all the insight you can', 'Study what')
+    study = DRC.bput("study my #{@almanac}", 'You set about', 'gleaned all the insight you can', 'Study what', ALMANAC_PREMIUM_ONLY)
     waitrt?
     DRCI.put_away_item?(@almanac)
-    UserVars.almanac_last_use = Time.now
+    # bput matches strings case-insensitively and returns the text as the game sent it.
+    if study.casecmp?(ALMANAC_PREMIUM_ONLY)
+      disable_premium_only_almanac
+    else
+      UserVars.almanac_last_use = Time.now
+    end
     game_state.wield_whirlwind_offhand if game_state.currently_whirlwinding
+  end
+
+  # A Premium-only almanac refuses every study on a non-Premium account, so stop
+  # trying it for the rest of this run instead of retreating for it every cooldown.
+  #
+  # @return [void]
+  def disable_premium_only_almanac
+    echo 'Premium almanac on a non-Premium account, disabling almanac usage for this session.'
+    @almanac = nil
   end
 
   def smite(game_state)
