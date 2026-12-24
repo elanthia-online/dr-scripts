@@ -20594,6 +20594,105 @@ RSpec.describe 'TrainerProcess Almanac ability on a Premium-only almanac' do
 end
 
 # ===================================================================
+# TrainerProcess Almanac ability -- the pause lock is busy
+#
+# While another script holds the pause lock, $ALMANAC.use_almanac used to wait
+# 30 seconds at a time on combat-trainer's thread, after combat-trainer had
+# retreated for the book. Now the tick goes on and the ability tries again
+# when it next comes due. These run the real Almanac class.
+# ===================================================================
+RSpec.describe 'TrainerProcess Almanac ability while another script holds the pause lock' do
+  before(:all) { load_lic_class('almanac.lic', 'Almanac') }
+
+  let(:timers) { {} }
+  let(:commands) { [] }
+  let(:game_state) do
+    state = instance_double(GameState, danger: false, casting: false, cooldown_timers: timers,
+                                       currently_whirlwinding: true, npcs: ['moth'])
+    allow(state).to receive(:sheath_whirlwind_offhand)
+    allow(state).to receive(:wield_whirlwind_offhand)
+    allow(state).to receive(:engage_slow)
+    state
+  end
+  let(:trainer) do
+    tp = TrainerProcess.allocate
+    {
+      training_abilities: { 'Almanac' => 30 },
+      skill_map: { 'Almanac' => 'Anything' },
+      combat_training_abilities_target: 32,
+      barb_buffs_inner_fire_threshold: 0,
+      always_use_maneuvers: false,
+      almanac: 'almanac',
+      almanac_skills: [],
+      almanac_priority_skills: []
+    }.each { |k, v| tp.instance_variable_set(:"@#{k}", v) }
+    allow(tp).to receive(:waitrt?)
+    tp
+  end
+  let(:almanac_script) do
+    instance = Almanac.allocate
+    instance.instance_variable_set(:@no_use_scripts, ['combat-trainer', 'hunting-buddy'])
+    instance.instance_variable_set(:@almanac_skills, [])
+    instance.instance_variable_set(:@almanac, 'almanac')
+    instance.instance_variable_set(:@report_usage_details, false)
+    allow(instance).to receive(:pause)
+    allow(instance).to receive(:echo)
+    instance
+  end
+
+  before(:each) do
+    ct_setup
+    $running_scripts = ['hunting-buddy', 'combat-trainer', 'almanac']
+    $ALMANAC = almanac_script
+    UserVars.almanac_last_use = Time.now - 700
+    allow(DRC).to receive(:retreat)
+    # Busy every time; raise rather than spin if use_almanac keeps waiting.
+    tries = 0
+    allow(DRC).to receive(:safe_pause_list) do
+      raise 'kept waiting for the pause lock' if (tries += 1) > 3
+
+      false
+    end
+    allow(DRC).to receive(:safe_unpause_list)
+    allow(DRC).to receive(:bput) do |command, *|
+      commands << command
+      command.start_with?('study') ? "You believe you've learned something significant about Bow!" : 'You turn'
+    end
+    allow(DRCI).to receive(:get_item_if_not_held?).and_return(true)
+    allow(DRCI).to receive(:in_hands?).and_return(true)
+    allow(DRCI).to receive(:put_away_item?).and_return(true)
+  end
+
+  after(:each) { $ALMANAC = nil }
+
+  it 'finishes the tick without waiting for the lock' do
+    expect(trainer.execute(game_state)).to be(false)
+
+    expect(almanac_script).not_to have_received(:pause)
+    expect(DRC).to have_received(:safe_pause_list).once
+  end
+
+  it 'restores the whirlwind offhand and keeps Almanac enabled' do
+    trainer.execute(game_state)
+
+    expect(game_state).to have_received(:wield_whirlwind_offhand).once
+    expect(trainer.instance_variable_get(:@almanac)).to eq('almanac')
+  end
+
+  it 'studies when the ability next comes due and the lock is free' do
+    trainer.execute(game_state)
+    allow(DRC).to receive(:safe_pause_list).and_return(['hunting-buddy', 'almanac'])
+    timers['Almanac'] = Time.now - 31
+
+    trainer.execute(game_state)
+
+    expect(commands.count { |command| command.start_with?('study') }).to eq(1)
+    expect(DRC).to have_received(:safe_unpause_list).with(['hunting-buddy', 'almanac']).once
+    expect(UserVars.almanac_last_use).to be_within(5).of(Time.now)
+  end
+end
+
+# ===================================================================
 # TrainerProcess#select_ability -- the idle tick
 #
 # Most ticks have no training ability due: every ability is on cooldown

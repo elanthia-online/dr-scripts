@@ -42,7 +42,8 @@ class Almanac
       exit_if_premium_only
       # should_not_use_almanac? has just found no no-use script running, so
       # any that is running after the pause started in between.
-      result = use_almanac([]) unless should_not_use_almanac?
+      # The run loop has nothing else to do, so it waits for the pause lock.
+      result = use_almanac([], wait_for_pause: true) unless should_not_use_almanac?
       if result == :not_found
         DRC.message('Almanac not found, exiting')
         exit
@@ -60,12 +61,17 @@ class Almanac
   #   has just checked. Any other caller gets the no-use scripts running now:
   #   combat-trainer is itself on the list, as is the hunting-buddy that
   #   started it, and neither must block the study it asked for.
+  # @param wait_for_pause [Boolean] when another script holds the pause lock,
+  #   wait for it 30 seconds at a time (the run loop) instead of skipping this
+  #   study. Any other caller skips: combat-trainer runs this on its own thread
+  #   in the middle of a fight, and each wait froze it for 30 seconds or more.
+  #   It tries again when the Almanac ability next comes due.
   # @return [Symbol, nil] :not_found when the almanac is not on the
   #   character; :premium_only when the almanac refused a non-Premium account,
   #   now or on an earlier call; nil otherwise. Never exits: it runs on the
   #   caller's thread, so an exit here would end combat-trainer and skip the
   #   unpause. The caller decides whether to stop.
-  def use_almanac(already_running = running_no_use_scripts)
+  def use_almanac(already_running = running_no_use_scripts, wait_for_pause: false)
     # Once refused, the book is never taken out again: it would only pause
     # every script and get the same refusal.
     return :premium_only if @premium_only
@@ -82,6 +88,10 @@ class Almanac
 
     # Pause scripts to prevent interference
     until (scripts_to_unpause = DRC.safe_pause_list)
+      unless wait_for_pause
+        echo('Another script is pausing scripts, skipping the almanac for now.')
+        return
+      end
       echo('Cannot pause, trying again in 30 seconds.')
       pause 30
     end
