@@ -74,6 +74,109 @@ RSpec.describe 'Almanac#use_almanac' do
       expect(DRC).to have_received(:safe_unpause_list).with(['t2', 'taskmaster']).once
     end
   end
+
+  # combat-trainer's Almanac training ability calls $ALMANAC.use_almanac with no
+  # arguments. combat-trainer is on almanac_no_use_scripts, as is the
+  # hunting-buddy that started it, so the check after the pause used to find
+  # one running every time and return without studying or starting the
+  # cooldown: combat-trainer retreated and engaged for nothing every 30 seconds
+  # for the whole hunt (Jazriel, 2026-12-24).
+  context 'when called by combat-trainer during a hunt' do
+    before do
+      almanac.instance_variable_set(:@no_use_scripts, ['combat-trainer', 'hunting-buddy', 'remedy'])
+      $running_scripts = ['t2', 'hunting-buddy', 'combat-trainer']
+      allow(DRC).to receive(:safe_pause_list).and_return(['t2', 'hunting-buddy'])
+    end
+
+    it 'studies the almanac and unpauses what it paused' do
+      almanac.use_almanac
+
+      expect(DRCI).to have_received(:get_item_if_not_held?).with('almanac')
+      expect(DRC).to have_received(:bput).with('study my almanac', any_args)
+      expect(DRC).to have_received(:safe_unpause_list).with(['t2', 'hunting-buddy']).once
+    end
+
+    it 'starts the cooldown' do
+      UserVars.almanac_last_use = Time.at(0)
+
+      almanac.use_almanac
+
+      expect(almanac.send(:almanac_on_cooldown?)).to be(true)
+    end
+
+    # safe_pause_list leaves out a script that is already paused, one with
+    # no_pause_all, and a child whose parent it paused first. hunting-buddy is
+    # still running then, and must not block the study either.
+    it 'studies when hunting-buddy is running but not in the pause list' do
+      allow(DRC).to receive(:safe_pause_list).and_return(['t2'])
+
+      almanac.use_almanac
+
+      expect(DRC).to have_received(:bput).with('study my almanac', any_args)
+    end
+
+    it 'still stops when another no-use script starts during the pause' do
+      allow(DRC).to receive(:safe_pause_list) do
+        $running_scripts << 'remedy'
+        ['t2', 'hunting-buddy']
+      end
+
+      almanac.use_almanac
+
+      expect(DRCI).not_to have_received(:get_item_if_not_held?)
+      expect(DRC).to have_received(:safe_unpause_list).with(['t2', 'hunting-buddy']).once
+    end
+  end
+
+  context 'when almanac_no_use_scripts is blank in the yaml' do
+    before do
+      almanac.instance_variable_set(:@no_use_scripts, nil)
+      $running_scripts = ['combat-trainer']
+    end
+
+    it 'studies the almanac' do
+      almanac.use_almanac
+
+      expect(DRC).to have_received(:bput).with('study my almanac', any_args)
+    end
+  end
+
+  # The run loop calls use_almanac only after should_not_use_almanac? found no
+  # no-use script running, so any that is running after the pause started in
+  # the gap, even one that was already running when use_almanac began.
+  context 'when called by the run loop' do
+    before do
+      almanac.instance_variable_set(:@no_use_scripts, ['combat-trainer', 'remedy'])
+      $running_scripts = ['t2', 'combat-trainer']
+    end
+
+    it 'stops for a no-use script that is running after the pause' do
+      almanac.use_almanac([])
+
+      expect(DRCI).not_to have_received(:get_item_if_not_held?)
+      expect(DRC).to have_received(:safe_unpause_list).with(['t2', 'taskmaster']).once
+    end
+  end
+end
+
+RSpec.describe 'Almanac#run calling use_almanac' do
+  before(:all) { load_lic_class('almanac.lic', 'Almanac') }
+
+  let(:almanac) { Almanac.allocate }
+
+  before do
+    reset_data
+    allow(almanac).to receive(:exit_if_all_skills_capped)
+    allow(almanac).to receive(:should_not_use_almanac?).and_return(false)
+    allow(almanac).to receive(:use_almanac)
+    allow(almanac).to receive(:pause).and_raise(StopIteration)
+  end
+
+  it 'passes no already-running scripts, since it has just checked for them' do
+    almanac.run
+
+    expect(almanac).to have_received(:use_almanac).with([])
+  end
 end
 
 # The capped check used to run only at startup. When the last skill capped while

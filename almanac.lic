@@ -37,7 +37,9 @@ class Almanac
       # no skill is left to pick and use_almanac would return every second
       # without studying or starting the cooldown.
       exit_if_all_skills_capped
-      result = use_almanac unless should_not_use_almanac?
+      # should_not_use_almanac? has just found no no-use script running, so
+      # any that is running after the pause started in between.
+      result = use_almanac([]) unless should_not_use_almanac?
       if result == :not_found
         DRC.message('Almanac not found, exiting')
         exit
@@ -46,7 +48,18 @@ class Almanac
     end
   end
 
-  def use_almanac
+  # Studies the almanac with the other scripts paused. Called by the run loop
+  # and, through $ALMANAC, by combat-trainer's Almanac training ability.
+  #
+  # @param already_running [Array<String>] almanac_no_use_scripts that were
+  #   already running when the caller decided to use the almanac, and so may
+  #   keep running. The run loop passes none, since should_not_use_almanac?
+  #   has just checked. Any other caller gets the no-use scripts running now:
+  #   combat-trainer is itself on the list, as is the hunting-buddy that
+  #   started it, and neither must block the study it asked for.
+  # @return [Symbol, nil] :not_found when the almanac is not on the
+  #   character; nil otherwise
+  def use_almanac(already_running = running_no_use_scripts)
     unless @almanac_skills.empty?
       training_skill = almanac_sort_by_rate_then_rank(@priority_skills) || almanac_sort_by_rate_then_rank(@almanac_skills) || skill_with_lowest_mindstate
       unless training_skill
@@ -75,10 +88,14 @@ class Almanac
     pause 1
     clear
 
-    # should_not_use_almanac? checked the no-use scripts before the pause, but a
-    # script can start in between (taskmaster starting remedy). It isn't in the
-    # pause list, so it keeps running and loses a hand to the almanac.
-    if running_no_use_scripts?
+    # A no-use script can start between the caller's check and the pause
+    # (taskmaster starting remedy). It isn't in the pause list, so it keeps
+    # running and loses a hand to the almanac. Only a script that started in
+    # that gap stops the study: one that was already running when the caller
+    # asked (combat-trainer, hunting-buddy) is not checked against the pause
+    # list, which leaves out a script that was already paused or whose parent
+    # was paused first.
+    if (running_no_use_scripts - already_running).any?
       DRC.safe_unpause_list(scripts_to_unpause)
       return
     end
@@ -181,7 +198,13 @@ class Almanac
   end
 
   def running_no_use_scripts?
-    @no_use_scripts.any? { |name| Script.running?(name) }
+    running_no_use_scripts.any?
+  end
+
+  # @return [Array<String>] the almanac_no_use_scripts that are running
+  def running_no_use_scripts
+    # Array(): a blank almanac_no_use_scripts: in a yaml reads as nil.
+    Array(@no_use_scripts).select { |name| Script.running?(name) }
   end
 
   def inside_no_use_room?
