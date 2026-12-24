@@ -305,3 +305,164 @@ RSpec.describe 'Almanac#use_almanac with nothing to train' do
     expect(DRC).not_to have_received(:safe_pause_list)
   end
 end
+
+# A Premium-only almanac on a non-Premium account answers every study with a
+# refusal. The handler used to call exit. On a combat-trainer handoff that exit
+# ran on combat-trainer's thread: it ended combat-trainer and skipped the
+# unpause, so hunting-buddy and almanac stayed paused (#8563). use_almanac now
+# stows the book once, unpauses and returns :premium_only, and the caller stops.
+RSpec.describe 'Almanac#use_almanac when the almanac refuses a non-Premium account' do
+  before(:all) { load_lic_class('almanac.lic', 'Almanac') }
+
+  let(:refusal) { '[This diamond-hide almanac is only usable by a character with a Premium subscription.]' }
+  let(:paused) { ['hunting-buddy', 'almanac'] }
+  let(:almanac) do
+    instance = Almanac.allocate
+    instance.instance_variable_set(:@no_use_scripts, ['combat-trainer', 'hunting-buddy'])
+    instance.instance_variable_set(:@almanac_skills, [])
+    instance.instance_variable_set(:@almanac, 'almanac')
+    instance.instance_variable_set(:@report_usage_details, false)
+    instance
+  end
+
+  before do
+    reset_data
+    $running_scripts = ['hunting-buddy', 'combat-trainer', 'almanac']
+    UserVars.almanac_last_use = Time.at(0)
+    allow(almanac).to receive(:pause)
+    allow(DRC).to receive(:safe_pause_list).and_return(paused)
+    allow(DRC).to receive(:safe_unpause_list)
+    allow(DRC).to receive(:message)
+    allow(DRCI).to receive(:get_item_if_not_held?).and_return(true)
+    allow(DRCI).to receive(:in_hands?).and_return(true)
+    allow(DRCI).to receive(:put_away_item?).and_return(true)
+  end
+
+  shared_examples 'a refused study' do
+    it 'returns :premium_only instead of exiting' do
+      expect(almanac.use_almanac).to eq(:premium_only)
+    end
+
+    it 'stows the book once and unpauses every script it paused' do
+      almanac.use_almanac
+
+      expect(DRCI).to have_received(:put_away_item?).with('almanac').once
+      expect(DRC).to have_received(:safe_unpause_list).with(paused).once
+    end
+
+    it 'leaves the use timer alone' do
+      almanac.use_almanac
+
+      expect(UserVars.almanac_last_use).to eq(Time.at(0))
+    end
+
+    it 'says why' do
+      almanac.use_almanac
+
+      expect(DRC).to have_received(:message).with('Premium almanac detected in a non-premium account.')
+    end
+
+    it 'never takes the book out again on a later call' do
+      almanac.use_almanac
+
+      expect(almanac.use_almanac).to eq(:premium_only)
+      expect(DRC).to have_received(:safe_pause_list).once
+      expect(DRCI).to have_received(:get_item_if_not_held?).once
+    end
+  end
+
+  context 'when the book is open' do
+    before do
+      allow(DRC).to receive(:bput) { |command, *| command.start_with?('study') ? refusal : 'You turn' }
+    end
+
+    it_behaves_like 'a refused study'
+  end
+
+  # A closed book answers the first study with "STUDY its contents.", and
+  # study_almanac opens it and studies again. The refusal comes on the retry.
+  context 'when the book is closed' do
+    before do
+      studies = ['You will need to open it first and then STUDY its contents.', refusal]
+      allow(DRC).to receive(:bput) do |command, *|
+        if command.start_with?('study') then studies.shift
+        elsif command.start_with?('open') then 'You open your almanac.'
+        else 'You turn'
+        end
+      end
+    end
+
+    it_behaves_like 'a refused study'
+
+    it 'opens the book once' do
+      almanac.use_almanac
+
+      expect(DRC).to have_received(:bput).with('open my almanac', any_args).once
+      expect(DRC).to have_received(:bput).with('study my almanac', any_args).twice
+    end
+  end
+
+  context 'with almanac_report_details on' do
+    before do
+      almanac.instance_variable_set(:@report_usage_details, true)
+      allow(DRC).to receive(:bput) { |command, *| command.start_with?('study') ? refusal : 'You turn' }
+    end
+
+    it 'turns the experience echo back off' do
+      almanac.use_almanac
+
+      expect(UserVars.echo_exp).to be(false)
+    end
+  end
+
+  context 'when the study succeeds' do
+    before do
+      allow(DRC).to receive(:bput) { |command, *| command.start_with?('study') ? "You believe you've learned something significant about Bow!" : 'You turn' }
+    end
+
+    it 'returns nil, which no caller reads as a refusal' do
+      expect(almanac.use_almanac).to be_nil
+    end
+  end
+end
+
+# Standalone almanac reports the refusal and exits, but only after use_almanac
+# has stowed the book and unpaused the other scripts.
+RSpec.describe 'Almanac#run when the almanac refuses a non-Premium account' do
+  before(:all) { load_lic_class('almanac.lic', 'Almanac') }
+
+  let(:almanac) { Almanac.allocate }
+
+  before do
+    reset_data
+    allow(almanac).to receive(:exit_if_all_skills_capped)
+    # Leave the loop on the second pause, so a run loop that never exits fails
+    # the example instead of spinning forever.
+    allow(almanac).to receive(:pause).and_invoke(->(*) {}, ->(*) { raise StopIteration })
+    allow(DRC).to receive(:message)
+  end
+
+  it 'exits on the pass after use_almanac returns :premium_only' do
+    allow(almanac).to receive(:should_not_use_almanac?).and_return(false)
+    allow(almanac).to receive(:use_almanac) do
+      almanac.instance_variable_set(:@premium_only, true)
+      :premium_only
+    end
+
+    expect { almanac.run }.to raise_error(SystemExit)
+    expect(almanac).to have_received(:use_almanac).once
+    expect(DRC).to have_received(:message).with('Exiting')
+  end
+
+  # combat-trainer's handoff found the refusal; the run loop must not take the
+  # book out again just to be refused.
+  it 'exits without trying the almanac when a handoff was already refused' do
+    almanac.instance_variable_set(:@premium_only, true)
+    allow(almanac).to receive(:should_not_use_almanac?)
+    allow(almanac).to receive(:use_almanac)
+
+    expect { almanac.run }.to raise_error(SystemExit)
+    expect(almanac).not_to have_received(:should_not_use_almanac?)
+    expect(almanac).not_to have_received(:use_almanac)
+  end
+end

@@ -20199,7 +20199,7 @@ RSpec.describe TrainerProcess do
 
         trainer.send(:use_almanac, game_state)
 
-        expect(DRC).to have_received(:bput).with('study my almanac', anything, anything, anything)
+        expect(DRC).to have_received(:bput).with('study my almanac', any_args)
         expect(DRCI).to have_received(:put_away_item?).with('almanac')
       end
 
@@ -20294,7 +20294,7 @@ RSpec.describe TrainerProcess do
 
         trainer.send(:use_almanac, game_state)
 
-        expect(DRC).not_to have_received(:bput).with(/study/, anything, anything, anything)
+        expect(DRC).not_to have_received(:bput).with(/study/, any_args)
         expect(DRCI).not_to have_received(:put_away_item?)
       end
 
@@ -20345,7 +20345,7 @@ RSpec.describe TrainerProcess do
 
         trainer.send(:use_almanac, game_state)
 
-        expect(DRC).not_to have_received(:bput).with(/study/, anything, anything, anything)
+        expect(DRC).not_to have_received(:bput).with(/study/, any_args)
         expect(DRCI).not_to have_received(:put_away_item?)
       end
     end
@@ -20371,6 +20371,224 @@ RSpec.describe TrainerProcess do
 
         expect(DRC).to have_received(:bput).with('turn almanac to Forging', 'You turn', 'You attempt to turn')
       end
+    end
+  end
+end
+
+# ===================================================================
+# TrainerProcess Almanac ability -- a Premium-only almanac (#8563)
+#
+# A Premium-only almanac answers every study on a non-Premium account with a
+# refusal. With almanac running, combat-trainer hands the study to
+# $ALMANAC.use_almanac, which runs on combat-trainer's thread. The refusal
+# handler used to call exit there: combat-trainer ended mid-hunt, the whirlwind
+# offhand was never restored, and hunting-buddy and almanac stayed paused.
+# These run the real Almanac class through TrainerProcess#execute.
+# ===================================================================
+RSpec.describe 'TrainerProcess Almanac ability on a Premium-only almanac' do
+  before(:all) { load_lic_class('almanac.lic', 'Almanac') }
+
+  let(:refusal) { '[This diamond-hide almanac is only usable by a character with a Premium subscription.]' }
+  let(:paused) { ['hunting-buddy', 'almanac'] }
+  let(:timers) { {} }
+  let(:game_state) do
+    state = instance_double(GameState, danger: false, casting: false, cooldown_timers: timers,
+                                       currently_whirlwinding: true, npcs: ['moth'])
+    allow(state).to receive(:sheath_whirlwind_offhand)
+    allow(state).to receive(:wield_whirlwind_offhand)
+    allow(state).to receive(:engage_slow)
+    state
+  end
+  let(:trainer) do
+    tp = TrainerProcess.allocate
+    {
+      training_abilities: { 'Almanac' => 30 },
+      skill_map: { 'Almanac' => 'Anything' },
+      combat_training_abilities_target: 32,
+      barb_buffs_inner_fire_threshold: 0,
+      always_use_maneuvers: false,
+      almanac: 'almanac',
+      almanac_skills: [],
+      almanac_priority_skills: []
+    }.each { |k, v| tp.instance_variable_set(:"@#{k}", v) }
+    allow(tp).to receive(:waitrt?)
+    tp
+  end
+  let(:almanac_script) do
+    instance = Almanac.allocate
+    instance.instance_variable_set(:@no_use_scripts, ['combat-trainer', 'hunting-buddy'])
+    instance.instance_variable_set(:@almanac_skills, [])
+    instance.instance_variable_set(:@almanac, 'almanac')
+    instance.instance_variable_set(:@report_usage_details, false)
+    allow(instance).to receive(:pause)
+    instance
+  end
+  let(:study_replies) { [refusal] }
+
+  # Runs the next tick on which the Almanac ability is due again.
+  def next_due_tick
+    timers['Almanac'] = Time.now - 31
+    trainer.execute(game_state)
+  end
+
+  # Every command sent with DRC.bput, in order.
+  let(:commands) { [] }
+
+  def studies
+    commands.count { |command| command.start_with?('study') }
+  end
+
+  before(:each) do
+    ct_setup
+    UserVars.almanac_last_use = Time.now - 700
+    allow(DRC).to receive(:retreat)
+    allow(DRC).to receive(:message)
+    allow(DRC).to receive(:safe_pause_list).and_return(paused)
+    allow(DRC).to receive(:safe_unpause_list)
+    allow(DRC).to receive(:bput) do |command, *|
+      commands << command
+      if command.start_with?('study') then study_replies.shift
+      elsif command.start_with?('open') then 'You open your almanac.'
+      else 'You turn'
+      end
+    end
+    allow(DRCI).to receive(:get_item_if_not_held?).and_return(true)
+    allow(DRCI).to receive(:in_hands?).and_return(true)
+    allow(DRCI).to receive(:exists?).and_return(true)
+    allow(DRCI).to receive(:put_away_item?).and_return(true)
+  end
+
+  after(:each) { $ALMANAC = nil }
+
+  shared_examples 'a refused handoff' do
+    it 'finishes the tick instead of ending combat-trainer' do
+      expect(trainer.execute(game_state)).to be(false)
+    end
+
+    it 'stows the book once and unpauses every script almanac paused' do
+      trainer.execute(game_state)
+
+      expect(DRCI).to have_received(:put_away_item?).with('almanac').once
+      expect(DRC).to have_received(:safe_unpause_list).with(paused).once
+    end
+
+    it 'restores the whirlwind offhand' do
+      trainer.execute(game_state)
+
+      expect(game_state).to have_received(:wield_whirlwind_offhand).once
+    end
+
+    it 'disables Almanac for the rest of the run without starting the cooldown' do
+      trainer.execute(game_state)
+
+      expect(trainer.instance_variable_get(:@almanac)).to be_nil
+      expect(Time.now - UserVars.almanac_last_use).to be >= 600
+    end
+
+    it 'does not retreat for the book again when the ability next comes due' do
+      trainer.execute(game_state)
+      studies_on_first_tick = studies
+
+      expect(next_due_tick).to be(false)
+
+      expect(studies).to eq(studies_on_first_tick)
+      expect(DRC).to have_received(:retreat).once
+      expect(DRC).to have_received(:safe_pause_list).once
+    end
+  end
+
+  context 'with almanac running' do
+    before(:each) do
+      $running_scripts = ['hunting-buddy', 'combat-trainer', 'almanac']
+      $ALMANAC = almanac_script
+    end
+
+    context 'when the book is open' do
+      it_behaves_like 'a refused handoff'
+    end
+
+    # A closed book answers "STUDY its contents." first; almanac opens it and
+    # the refusal comes on the second study.
+    context 'when the book is closed' do
+      let(:study_replies) { ['You will need to open it first and then STUDY its contents.', refusal] }
+
+      it_behaves_like 'a refused handoff'
+
+      it 'opens the book and studies twice' do
+        trainer.execute(game_state)
+
+        expect(DRC).to have_received(:bput).with('open my almanac', any_args).once
+        expect(studies).to eq(2)
+      end
+    end
+
+    it 'leaves almanac set to exit on its own next pass' do
+      trainer.execute(game_state)
+
+      expect(almanac_script.use_almanac).to eq(:premium_only)
+      expect(DRC).to have_received(:safe_pause_list).once
+    end
+  end
+
+  # Without the almanac script, combat-trainer studies the book itself. The
+  # refusal matched none of its study replies, so every cooldown it retreated
+  # and waited out a 15 second bput timeout.
+  context 'with almanac not running' do
+    let(:study_replies) { [TrainerProcess::ALMANAC_PREMIUM_ONLY] }
+
+    before(:each) do
+      $running_scripts = ['hunting-buddy', 'combat-trainer']
+    end
+
+    it 'listens for the refusal' do
+      trainer.execute(game_state)
+
+      expect(DRC).to have_received(:bput).with('study my almanac', 'You set about', 'gleaned all the insight you can', 'Study what', TrainerProcess::ALMANAC_PREMIUM_ONLY)
+    end
+
+    it 'stows the book, restores the offhand and disables Almanac without starting the cooldown' do
+      trainer.execute(game_state)
+
+      expect(DRCI).to have_received(:put_away_item?).with('almanac').once
+      expect(game_state).to have_received(:wield_whirlwind_offhand).once
+      expect(trainer.instance_variable_get(:@almanac)).to be_nil
+      expect(Time.now - UserVars.almanac_last_use).to be >= 600
+    end
+
+    it 'does not retreat for the book again when the ability next comes due' do
+      trainer.execute(game_state)
+      next_due_tick
+
+      expect(studies).to eq(1)
+      expect(DRC).to have_received(:retreat).once
+    end
+
+    # bput matches its string patterns case-insensitively and returns the text
+    # as the game sent it.
+    it 'recognises the refusal whatever its case' do
+      study_replies.replace([TrainerProcess::ALMANAC_PREMIUM_ONLY.downcase])
+
+      trainer.execute(game_state)
+
+      expect(trainer.instance_variable_get(:@almanac)).to be_nil
+    end
+
+    it 'keeps Almanac and starts the cooldown when the study times out' do
+      study_replies.replace([''])
+
+      trainer.execute(game_state)
+
+      expect(trainer.instance_variable_get(:@almanac)).to eq('almanac')
+      expect(UserVars.almanac_last_use).to be_within(5).of(Time.now)
+    end
+
+    it 'still starts the cooldown after a normal study' do
+      study_replies.replace(['You set about studying your almanac.'])
+
+      trainer.execute(game_state)
+
+      expect(UserVars.almanac_last_use).to be_within(5).of(Time.now)
+      expect(trainer.instance_variable_get(:@almanac)).to eq('almanac')
     end
   end
 end
