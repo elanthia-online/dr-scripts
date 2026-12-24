@@ -175,7 +175,13 @@ RSpec.describe 'Almanac#run calling use_almanac' do
   it 'passes no already-running scripts, since it has just checked for them' do
     almanac.run
 
-    expect(almanac).to have_received(:use_almanac).with([])
+    expect(almanac).to have_received(:use_almanac).with([], any_args)
+  end
+
+  it 'waits for the pause lock, since it has nothing else to do' do
+    almanac.run
+
+    expect(almanac).to have_received(:use_almanac).with(anything, wait_for_pause: true)
   end
 end
 
@@ -464,5 +470,100 @@ RSpec.describe 'Almanac#run when the almanac refuses a non-Premium account' do
     expect { almanac.run }.to raise_error(SystemExit)
     expect(almanac).not_to have_received(:should_not_use_almanac?)
     expect(almanac).not_to have_received(:use_almanac)
+  end
+end
+
+# DRC.safe_pause_list returns false while another script (buff-watcher,
+# smartlisten, wand-watcher, ...) holds the pause lock. use_almanac then waited
+# 30 seconds at a time. On a combat-trainer handoff that wait ran on
+# combat-trainer's thread, after it had retreated, and froze it in the fight
+# ("Cannot pause, trying again in 30 seconds." from combat-trainer).
+RSpec.describe 'Almanac#use_almanac when another script holds the pause lock' do
+  before(:all) { load_lic_class('almanac.lic', 'Almanac') }
+
+  let(:almanac) do
+    instance = Almanac.allocate
+    instance.instance_variable_set(:@no_use_scripts, ['combat-trainer', 'hunting-buddy'])
+    instance.instance_variable_set(:@almanac_skills, [])
+    instance.instance_variable_set(:@almanac, 'almanac')
+    instance.instance_variable_set(:@report_usage_details, false)
+    instance
+  end
+
+  before do
+    reset_data
+    $running_scripts = ['hunting-buddy', 'combat-trainer', 'almanac']
+    UserVars.almanac_last_use = Time.at(0)
+    allow(almanac).to receive(:pause)
+    allow(almanac).to receive(:echo)
+    allow(DRC).to receive(:safe_unpause_list)
+    allow(DRC).to receive(:bput) { |command, *| command.start_with?('study') ? "You believe you've learned something significant about Bow!" : 'You turn' }
+    allow(DRCI).to receive(:get_item_if_not_held?).and_return(true)
+    allow(DRCI).to receive(:in_hands?).and_return(true)
+    allow(DRCI).to receive(:put_away_item?).and_return(true)
+  end
+
+  context 'when called by combat-trainer' do
+    before do
+      # Busy every time; raise rather than spin if use_almanac keeps waiting.
+      tries = 0
+      allow(DRC).to receive(:safe_pause_list) do
+        raise 'kept waiting for the pause lock' if (tries += 1) > 3
+
+        false
+      end
+    end
+
+    it 'skips the study without waiting' do
+      expect(almanac.use_almanac).to be_nil
+
+      expect(almanac).not_to have_received(:pause)
+      expect(DRC).to have_received(:safe_pause_list).once
+      expect(DRCI).not_to have_received(:get_item_if_not_held?)
+    end
+
+    it 'unpauses nothing, since it paused nothing and holds no lock' do
+      almanac.use_almanac
+
+      expect(DRC).not_to have_received(:safe_unpause_list)
+    end
+
+    it 'leaves the use timer alone, so the next turn tries again' do
+      almanac.use_almanac
+
+      expect(UserVars.almanac_last_use).to eq(Time.at(0))
+    end
+
+    it 'says why' do
+      almanac.use_almanac
+
+      expect(almanac).to have_received(:echo).with('Another script is pausing scripts, skipping the almanac for now.')
+    end
+
+    it 'studies on a later call once the lock is free' do
+      almanac.use_almanac
+      allow(DRC).to receive(:safe_pause_list).and_return(['t2'])
+
+      almanac.use_almanac
+
+      expect(DRC).to have_received(:bput).with('study my almanac', any_args).once
+      expect(DRC).to have_received(:safe_unpause_list).with(['t2']).once
+    end
+  end
+
+  context 'when called by the run loop' do
+    before do
+      # The run loop only gets here when no no-use script is running.
+      $running_scripts = ['t2', 'almanac']
+      allow(DRC).to receive(:safe_pause_list).and_return(false, false, ['t2'])
+    end
+
+    it 'waits 30 seconds at a time until the lock is free, then studies' do
+      almanac.use_almanac([], wait_for_pause: true)
+
+      expect(almanac).to have_received(:pause).with(30).twice
+      expect(DRC).to have_received(:bput).with('study my almanac', any_args).once
+      expect(DRC).to have_received(:safe_unpause_list).with(['t2']).once
+    end
   end
 end
