@@ -483,4 +483,70 @@ RSpec.describe Alchemy do
       expect(alchemy_says).to eq(items.keys.to_h { |name| [name, name == 'open container'] })
     end
   end
+
+  # The argument handling: parse_args and get_settings stubbed, so the real
+  # initialize runs on an allocated instance.
+  describe '#initialize' do
+    let(:instance) { Alchemy.allocate }
+    let(:definitions) { [] }
+    let(:args) { OpenStruct.new(target: 'nemoih', forage: 'forage', herb_quantity_needed: nil) }
+
+    before do
+      allow(instance).to receive(:parse_args) do |defs|
+        definitions.concat(defs)
+        args
+      end
+      allow(instance).to receive(:get_settings).and_return(OpenStruct.new(hometown: 'Crossing'))
+      allow(instance).to receive(:get_data).with('ingredients').and_return(OpenStruct.new(ingredients: ingredients))
+      allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+      allow(instance).to receive(:forage_ingredient)
+      allow(instance).to receive(:prepare_ingredient)
+    end
+
+    it 'takes no craft argument: alchemy.lic never crafted, and craft crashed' do
+      instance.send(:initialize)
+
+      expect(definitions.flatten.map { |definition| definition[:name] }).not_to include('craft')
+    end
+
+    it 'forages the ingredient the target names part of' do
+      instance.send(:initialize)
+
+      expect(instance).to have_received(:forage_ingredient).with(hash_including('name' => 'nemoih root'))
+      expect(instance).not_to have_received(:prepare_ingredient)
+    end
+
+    it 'stops with a message, not a NoMethodError, when no ingredient matches' do
+      args.target = 'notaherb'
+
+      expect { instance.send(:initialize) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with("Alchemy: no ingredient matching 'notaherb' in data/base-ingredients.yaml.")
+      expect(instance).not_to have_received(:forage_ingredient)
+    end
+
+    it 'stops with a message when neither forage nor prepare is given, reading no settings' do
+      args.forage = nil
+
+      expect { instance.send(:initialize) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/\AAlchemy: say forage, prepare or both/)
+      expect(instance).not_to have_received(:get_settings)
+    end
+  end
+
+  describe '#find_ingredient' do
+    let(:instance) { Alchemy.allocate }
+
+    before do
+      allow(instance).to receive(:get_data).with('ingredients').and_return(OpenStruct.new(ingredients: ingredients))
+    end
+
+    it 'matches part of a name, ignoring case' do
+      expect(instance.find_ingredient('NEMOIH')['name']).to eq('nemoih root')
+    end
+
+    it 'matches regexp characters as text instead of raising' do
+      expect { instance.find_ingredient('nemoih(') }.not_to raise_error
+      expect(instance.find_ingredient('nemoih(')).to be_nil
+    end
+  end
 end
