@@ -725,23 +725,24 @@ module CTTargets
   end
 
   # Sends a bare ENGAGE, which the game aims itself, and waits for one of
-  # {ENGAGE_REPLIES}. For a Tactics fallback (AttackProcess#dance,
-  # TrainerProcess#analyze): with no creature marked at melee, ENGAGE #<id>
-  # at a creature farther off drew "You will have to retreat from your
-  # current melee first" whenever this character stood in melee with a
-  # creature no line had marked, typically one fighting another character
-  # (0.4% of the tip's ENGAGE #<id> in the canary logs, 2026-12-24 to
-  # 2026-12-26). A bare ENGAGE never drew it (15,324 on main), and in melee it
-  # answers "You are already at melee with <creature>", with the creature
-  # linked, which {.note_ranges} marks at melee, so the next reach action goes
-  # to it. Records the reply as {.last_engage} with no id.
+  # {ENGAGE_REPLIES}. Sent only after ENGAGE #<id> drew "You will have to
+  # retreat from your current melee first" (GameState#advance with
+  # bare_after_lock: true, for the Tactics fallbacks AttackProcess#dance and
+  # TrainerProcess#analyze): that line came when this character stood in melee
+  # with a creature no line had marked, typically one fighting another
+  # character (0.4% of the tip's ENGAGE #<id> in the canary logs, 2026-12-24
+  # to 2026-12-26). In melee the bare ENGAGE answers "You are already at melee
+  # with <creature>", with the creature linked, which {.note_ranges} marks at
+  # melee, so the next reach action can go to it. Never sent first: it leaves
+  # the choice of creature to the game, whose own fallback with nothing engaged
+  # is the first creature there, which {.pickable} passes over when another
+  # player is fighting it. Leaves {.last_engage} as it is, so it still names
+  # the creature that drew the lock line.
   #
   # @return [String] what DRC.bput matched ('' when no reply came in time)
   # @note Sends a game command (ENGAGE).
   def self.engage_bare
-    reply = DRC.bput('engage', id_reply_options, *ENGAGE_REPLIES)
-    @last_engage = [nil, reply]
-    reply
+    DRC.bput('engage', id_reply_options, *ENGAGE_REPLIES)
   end
 
   # Whether an {.engage} reply means the advance is under way.
@@ -7570,14 +7571,16 @@ class TrainerProcess
   # can be known, CTTargets.ranges_known?; never an ignored, hidden or nameless one), picked
   # right before each send: ANALYZE is one of
   # CTTargets::REACH_VERBS, refused at a creature out of reach whichever way it is faced.
-  # With a creature there but none at melee, it engages instead and sends no ANALYZE this
-  # tick. That engage is a bare ENGAGE (GameState#engage with bare: true): ENGAGE #<id> at
-  # a creature farther off drew "You will have to retreat from your current melee first"
-  # when this character stood in melee with a creature no line had marked, and the bare
-  # ENGAGE's answer marks that creature (CTTargets.engage_bare). After "You must be closer"
-  # the creature's melee mark is dropped (CTTargets.forget_range) and another creature at
-  # melee is analyzed (the first creature passed over in a call is progress, as with a gone
-  # one); only with none does it engage. A failed analyze is "You fail to find any holes",
+  # With a creature there but none at melee, it engages that creature instead and sends no
+  # ANALYZE this tick. When that ENGAGE #<id> draws "You will have to retreat from your
+  # current melee first" (this character stands in melee with a creature no line had
+  # marked), a bare ENGAGE follows, whose answer marks that creature (GameState#engage with
+  # bare_after_lock: true). After "You must be closer" the creature's melee mark is dropped
+  # (CTTargets.forget_range) and, while ranges can be known, another creature at melee is
+  # analyzed (the first creature passed over in a call is progress, as with a gone one);
+  # only with none does it engage the creature out of reach. A creature out of reach is not
+  # analyzed again in the call, but stays there to engage: when the creatures after it are
+  # gone, it is engaged, with no warning. A failed analyze is "You fail to find any holes",
   # or "Analyze what?" (CTTargets::ANALYZE_GONE_REPLY), which means the game no longer knows
   # the id: that id is dropped for the rest of the call and the next creature
   # is analyzed. Both kinds count against the same limit, so a reply that never changes
@@ -7597,9 +7600,13 @@ class TrainerProcess
   # @param fail_count [Integer] failed analyzes so far in this call; callers pass 0
   # @param gone_ids [Array<Integer>] creature ids that answered "Analyze what?" in this call,
   #   which are not analyzed again; callers leave the default
+  # @param far_ids [Array<Integer>] creature ids that answered "You must be closer" in this
+  #   call, which are not analyzed again but are engaged when no creature is left to
+  #   analyze; callers leave the default
   # @return [void]
-  # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
-  def analyze(game_state, fail_count, gone_ids: [])
+  # @note Sends game commands (analyze #<id>, engage #<id>, and engage after the lock line)
+  #   and waits for roundtime.
+  def analyze(game_state, fail_count, gone_ids: [], far_ids: [])
     return unless game_state.can_engage?
     if fail_count > @analyze_retry_count
       echo("analyze: no target or no holes after #{fail_count} tries, trying again next time") if $debug_mode_ct
@@ -7608,44 +7615,48 @@ class TrainerProcess
     return if DRSkill.getxp('Tactics') >= @combat_training_abilities_target
 
     CTTargets.await_room_roster
-    target = CTTargets.pickable(@ignored_npcs, gone_ids, melee: true)
+    passed_over = gone_ids + far_ids
+    target = CTTargets.pickable(@ignored_npcs, passed_over, melee: true)
     unless target
-      out_of_reach = CTTargets.pickable(@ignored_npcs, gone_ids)
+      # A creature that answered "You must be closer" is still there, so it is engaged first.
+      out_of_reach = CTTargets.pickable(@ignored_npcs, gone_ids, prefer: far_ids.first)
       if out_of_reach
-        game_state.engage(prefer: out_of_reach.id, bare: true)
+        game_state.engage(prefer: out_of_reach.id, bare_after_lock: true)
         return
       end
 
-      game_state.engage(bare: true) unless CTTargets.unignored(@ignored_npcs).any? { |creature| CTTargets.hidden?(creature) }
+      game_state.engage(bare_after_lock: true) unless CTTargets.unignored(@ignored_npcs).any? { |creature| CTTargets.hidden?(creature) }
       warn_nothing_to_analyze
       return
     end
 
     reply = DRC.bput(CTTargets.command_at('analyze', target.id), CTTargets.id_reply_options, 'roundtime', CTTargets::ANALYZE_GONE_REPLY, *CTTargets::ID_DROP_REPLIES, 'Your analysis reveals a massive opening', /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/, 'You fail to find any holes', 'There is nothing else', 'Face what', 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack', 'Bumbling, you slip')
     if CTTargets::DROP_TARGET.include?(CTTargets.target_reply('analyze', reply))
-      next_count = gone_ids.empty? ? fail_count : fail_count + 1
-      warn_nothing_to_analyze if next_count > @analyze_retry_count
-      analyze(game_state, next_count, gone_ids: gone_ids + [target.id])
+      next_count = passed_over.empty? ? fail_count : fail_count + 1
+      # With a creature out of reach still there, the next call engages it: nothing to warn.
+      warn_nothing_to_analyze if next_count > @analyze_retry_count && far_ids.empty?
+      analyze(game_state, next_count, gone_ids: gone_ids + [target.id], far_ids: far_ids)
     else
       case reply
       when 'You must be closer'
         # The game says this creature is out of reach, so its melee mark was stale: drop
-        # it and analyze another creature marked at melee, if any, before engaging.
+        # it and analyze another creature marked at melee, if any, before engaging. With no
+        # range known, "at melee" is any creature, so it engages at once, as before.
         CTTargets.forget_range(target.id)
-        if CTTargets.pickable(@ignored_npcs, gone_ids + [target.id], melee: true)
+        if CTTargets.ranges_known? && CTTargets.pickable(@ignored_npcs, passed_over + [target.id], melee: true)
           # As with a gone creature, the first creature passed over in a call is progress,
           # not a failed try, so the one at melee is analyzed even with a limit of 0.
-          analyze(game_state, gone_ids.empty? ? fail_count : fail_count + 1, gone_ids: gone_ids + [target.id])
+          analyze(game_state, passed_over.empty? ? fail_count : fail_count + 1, gone_ids: gone_ids, far_ids: far_ids + [target.id])
           return
         end
-        game_state.engage(prefer: target.id, bare: true)
+        game_state.engage(prefer: target.id, bare_after_lock: true)
       when 'Your analysis reveals a massive opening'
         waitrt?
         return
       when 'You fail to find any holes'
-        analyze(game_state, fail_count + 1, gone_ids: gone_ids)
+        analyze(game_state, fail_count + 1, gone_ids: gone_ids, far_ids: far_ids)
       when /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/
-        analyze(game_state, fail_count, gone_ids: gone_ids)
+        analyze(game_state, fail_count, gone_ids: gone_ids, far_ids: far_ids)
       end
     end
     waitrt?
@@ -9117,16 +9128,15 @@ class AttackProcess
     end
   end
 
-  # The dance's engage. War Stomp, pounce or a shield rush go to +target+ only while it is
-  # engaged with this character (one fighting someone else is left to them, and they then
-  # pick as CTTargets.pickable does), passing over the +held+ creatures; the advance itself
-  # is a bare ENGAGE (GameState#engage with bare: true), which the game aims: in the canary
-  # logs ENGAGE #<id> here drew "You will have to retreat from your current melee first"
-  # while this character stood in melee with a creature no line had marked, and the bare
-  # ENGAGE's answer marks that creature (CTTargets.engage_bare). When the engage draws
+  # The dance's engage: closes on +target+ only while it is engaged with this character
+  # (one fighting someone else is left to them, and the engage then picks as
+  # CTTargets.pickable does), passing over the +held+ creatures. When the engage draws
   # "You will have to retreat from your current melee first" (at melee with another
   # creature), the creature it went to is held back (#hold_melee_locked), as #attack_melee
-  # holds one, instead of being acted on and engaged again next dance.
+  # holds one, instead of being acted on and engaged again next dance. A bare ENGAGE then
+  # follows (GameState#engage with bare_after_lock: true, CTTargets.engage_bare): its
+  # answer marks the creature this character is at melee with, which no line had marked,
+  # so the next reach action can go to it.
   #
   # @param game_state [GameState] the shared combat state (engage)
   # @param target [Lich::DragonRealms::CreatureInstance, nil] the creature the dance
@@ -9136,7 +9146,7 @@ class AttackProcess
   # @note Sends a game command (ENGAGE).
   def engage_after_dance(game_state, target, held)
     CTTargets.forget_last_engage
-    game_state.engage(prefer: target && CTTargets.engaged?(target) ? target.id : nil, skip_ids: held, bare: true)
+    game_state.engage(prefer: target && CTTargets.engaged?(target) ? target.id : nil, skip_ids: held, bare_after_lock: true)
     engaged_id, engage_reply = CTTargets.last_engage
     hold_melee_locked(engaged_id) if engaged_id && CTTargets::ENGAGE_IN_MELEE_REPLY.match?(engage_reply.to_s)
   end
@@ -10635,21 +10645,23 @@ class GameState
   #   nameless
   # @param skip_ids [Array<Integer>] ids not to stomp, pounce, rush or
   #   advance on, e.g. the creatures that flew too high, which a melee attack passes over
-  # @param bare [Boolean] advance with a bare ENGAGE, which the game aims,
-  #   instead of ENGAGE #<id> (see {#advance}): for the Tactics fallbacks
+  # @param bare_after_lock [Boolean] follow an ENGAGE #<id> that draws "You
+  #   will have to retreat from your current melee first" with a bare ENGAGE,
+  #   whose answer marks the creature at melee (see {#advance}): for the
+  #   Tactics fallbacks
   # @return [Object, nil] nil when engaging is not allowed or an engage
   #   ability went off; else what the pause after an advancing reply
   #   returned, or nil when the reply was not an advance or no creature
   #   could be picked
-  # @note Sends game commands (STOMP #<id>, POUNCE #<id>, MANEUVER, and ENGAGE
-  #   #<id> or ENGAGE).
-  def engage(prefer: nil, skip_ids: [], bare: false)
+  # @note Sends game commands (STOMP #<id>, POUNCE #<id>, MANEUVER, ENGAGE
+  #   #<id>, and ENGAGE after the lock line).
+  def engage(prefer: nil, skip_ids: [], bare_after_lock: false)
     return unless can_engage?
     return if stomp(prefer: prefer, skip_ids: skip_ids)
     return if pounce(prefer: prefer, skip_ids: skip_ids)
     return if rush(prefer: prefer, skip_ids: skip_ids)
 
-    advance(prefer, skip_ids, bare: bare)
+    advance(prefer, skip_ids, bare_after_lock: bare_after_lock)
   end
 
   # ENGAGE #<id> at a live creature without trying War Stomp, pounce or a
@@ -12169,22 +12181,25 @@ class GameState
   # it short. A creature that answers gone or dead is passed over for the
   # next one; with none to pick nothing is sent.
   #
+  # With +bare_after_lock+, an ENGAGE #<id> answered "You will have to retreat
+  # from your current melee first" is followed by a bare ENGAGE
+  # ({CTTargets.engage_bare}), whose answer marks the creature this character
+  # is at melee with. The bare ENGAGE never goes first: ENGAGE #<id> keeps the
+  # choice of creature, so one another player is fighting is not taken
+  # (CTTargets.pickable).
+  #
   # @param prefer [Integer, nil] the id to advance on first while it can be
   #   picked; nil advances on the first creature CTTargets.pickable gives
-  # With +bare+ it sends a bare ENGAGE through {CTTargets.engage_bare}
-  # instead (+prefer+ and +skip_ids+ unused): the game aims it, so it cannot
-  # draw "You will have to retreat from your current melee first", and in
-  # melee its answer marks the creature this character is at melee with.
-  #
   # @param skip_ids [Array<Integer>] ids not to advance on
-  # @param bare [Boolean] send a bare ENGAGE instead of ENGAGE #<id>
+  # @param bare_after_lock [Boolean] send a bare ENGAGE after the lock line
   # @return [Object, nil] what the pause returned, or nil when the reply was
-  #   not an advance (nothing to advance on, a dead target, no reply) or no
-  #   creature could be picked
-  # @note Sends game commands (ENGAGE #<id>, or ENGAGE).
+  #   not an advance (nothing to advance on, a dead target, no reply, the
+  #   lock line) or no creature could be picked
+  # @note Sends game commands (ENGAGE #<id>, and ENGAGE after the lock line).
   # @api private
-  def advance(prefer = nil, skip_ids = [], bare: false)
-    reply = bare ? CTTargets.engage_bare : CTTargets.engage(@ignored_npcs, prefer: prefer, skip_ids: skip_ids)
+  def advance(prefer = nil, skip_ids = [], bare_after_lock: false)
+    reply = CTTargets.engage(@ignored_npcs, prefer: prefer, skip_ids: skip_ids)
+    CTTargets.engage_bare if bare_after_lock && CTTargets::ENGAGE_IN_MELEE_REPLY.match?(reply.to_s)
     pause 2 if CTTargets.advancing?(reply)
   end
 

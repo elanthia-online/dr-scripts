@@ -8001,7 +8001,7 @@ RSpec.describe AttackProcess do
       build_attack.send(:dance, gs)
 
       expect(sent).to eq(['circle #46513978'])
-      expect(gs).to have_received(:engage).with(prefer: 46513978, skip_ids: [], bare: true)
+      expect(gs).to have_received(:engage).with(prefer: 46513978, skip_ids: [], bare_after_lock: true)
     end
 
     it 'engages when a creature melts away before "There is nothing else to face!"' do
@@ -8203,7 +8203,7 @@ RSpec.describe AttackProcess do
         build_attack.send(:dance, gs)
 
         expect(sent).to eq(['circle #46513978'])
-        expect(gs).to have_received(:engage).with(prefer: 46513978, skip_ids: [], bare: true)
+        expect(gs).to have_received(:engage).with(prefer: 46513978, skip_ids: [], bare_after_lock: true)
       end
 
       it 'does not engage by name a creature not engaged with this character' do
@@ -8214,7 +8214,7 @@ RSpec.describe AttackProcess do
         build_attack.send(:dance, gs)
 
         expect(sent).to eq(['circle #46513978'])
-        expect(gs).to have_received(:engage).with(prefer: nil, skip_ids: [], bare: true)
+        expect(gs).to have_received(:engage).with(prefer: nil, skip_ids: [], bare_after_lock: true)
       end
     end
 
@@ -8222,21 +8222,22 @@ RSpec.describe AttackProcess do
     # current melee first." again and again at a creature out of reach while the character
     # was at melee with another (logs, 2026-12-18..20; mrhoribu's open question on #8507),
     # and still 0.4% of the time in the canary logs (2026-12-24 to 2026-12-26) with no
-    # creature marked at melee. The advance is now a bare ENGAGE, which the game aims: it
-    # never drew that line (15,324 on main), and in melee it answers "You are already at
-    # melee with <creature>", which marks that creature. A creature an 'eng' dance action
-    # finds out of reach, or #attack_melee holds, is still held back.
-    context 'when the character is at melee with another creature' do
+    # creature marked at melee. The creature the ENGAGE #<id> went to is held back like
+    # #attack_melee holds one, and a bare ENGAGE follows the lock line: its answer, "You are
+    # already at melee with <creature>", marks the creature this character is at melee with.
+    context 'when the engage answers that the character is at melee with another creature' do
       let(:refused) { ['You must be closer to use tactical abilities on your opponent.'] }
       let(:melee_lock) { ['You will have to retreat from your current melee first.'] }
       let(:at_melee) { ['You are already at melee with a jeol moradu.'] }
 
-      # A GameState whose engage advances as GameState#advance does: a bare ENGAGE with
-      # bare: true, else ENGAGE #<id>.
+      # A GameState whose engage advances through the real GameState#advance.
       def engaging_state(action)
         gs = gs_double(next_dance_action: action)
-        allow(gs).to receive(:engage) do |prefer: nil, skip_ids: [], bare: false|
-          bare ? CTTargets.engage_bare : CTTargets.engage(nil, prefer: prefer, skip_ids: skip_ids)
+        advancer = GameState.allocate
+        advancer.instance_variable_set(:@ignored_npcs, nil)
+        allow(advancer).to receive(:pause)
+        allow(gs).to receive(:engage) do |prefer: nil, skip_ids: [], bare_after_lock: false|
+          advancer.send(:advance, prefer, skip_ids, bare_after_lock: bare_after_lock)
         end
         gs
       end
@@ -8244,37 +8245,53 @@ RSpec.describe AttackProcess do
       before(:each) { CTTargets.forget_last_engage }
       after(:each) { CTTargets.forget_last_engage }
 
-      it 'advances with a bare ENGAGE, never ENGAGE #<id>, and holds nothing' do
+      it 'holds the creature the engage went to, sends a bare ENGAGE after the lock line, and sends it nothing on the next dance' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978)])
         attack = build_attack
-        sent = bput_in_turn('circle #46513978' => [refused], 'engage' => [at_melee])
+        sent = bput_in_turn('circle #46513978' => [refused], 'engage #46513978' => [melee_lock], 'engage' => [at_melee])
 
-        attack.send(:dance, engaging_state('circle'))
+        2.times { attack.send(:dance, engaging_state('circle')) }
 
-        expect(sent).to eq(['circle #46513978', 'engage'])
+        expect(sent).to eq(['circle #46513978', 'engage #46513978', 'engage'])
+        expect(attack.send(:melee_locked_ids)).to eq([46513978])
+        expect(CTTargets.last_engage).to eq([46513978, 'You will have to retreat from your current melee first'])
+      end
+
+      it 'dances at another creature meanwhile' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513990)])
+        attack = build_attack
+        sent = bput_in_turn('circle #46513978' => [refused], 'engage #46513978' => [melee_lock], 'engage' => [at_melee],
+                            'circle #46513990' => [['Roundtime: 3 sec.']])
+
+        2.times { attack.send(:dance, engaging_state('circle')) }
+
+        expect(sent).to eq(['circle #46513978', 'engage #46513978', 'engage', 'circle #46513990'])
+      end
+
+      it 'holds nothing, and sends no bare ENGAGE, when the engage advances' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
+        attack = build_attack
+        sent = bput_in_turn('circle #46513978' => [refused],
+                            'engage #46513978' => [['You begin to advance on a jeol moradu.']])
+
+        2.times { attack.send(:dance, engaging_state('circle')) }
+
+        expect(sent.count('circle #46513978')).to eq(2)
+        expect(sent).not_to include('engage')
         expect(attack.send(:melee_locked_ids)).to eq([])
       end
 
-      it 'holds nothing if a bare ENGAGE were answered with the lock line, as it names no creature' do
+      it 'dances at the creature again once the hold is over' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978)])
         attack = build_attack
-        bput_in_turn('circle #46513978' => [refused], 'engage' => [melee_lock])
+        sent = bput_in_turn('circle #46513978' => [refused, ['Roundtime: 3 sec.']],
+                            'engage #46513978' => [melee_lock], 'engage' => [at_melee])
+        attack.send(:dance, engaging_state('circle'))
+        attack.instance_variable_get(:@melee_locked)[46513978] = Time.now - AttackProcess::MELEE_LOCK_HOLD
 
         attack.send(:dance, engaging_state('circle'))
 
-        expect(CTTargets.last_engage).to eq([nil, 'You will have to retreat from your current melee first'])
-        expect(attack.send(:melee_locked_ids)).to eq([])
-      end
-
-      it 'dances at the creature again once a hold is over' do
-        Lich::DragonRealms::Creature._set_room([moradu(46513978)])
-        attack = build_attack
-        sent = bput_in_turn('circle #46513978' => [['Roundtime: 3 sec.']])
-        attack.instance_variable_set(:@melee_locked, { 46513978 => Time.now - AttackProcess::MELEE_LOCK_HOLD })
-
-        attack.send(:dance, engaging_state('circle'))
-
-        expect(sent).to eq(['circle #46513978'])
+        expect(sent).to eq(['circle #46513978', 'engage #46513978', 'engage', 'circle #46513978'])
       end
 
       it 'holds nothing on an earlier engage\'s answer when this one sends no ENGAGE (a stomp went instead)' do
@@ -8288,6 +8305,21 @@ RSpec.describe AttackProcess do
 
         expect(gs).to have_received(:engage)
         expect(attack.send(:melee_locked_ids)).to eq([])
+      end
+
+      # mrhoribu on #8513: no example sent more than one ENGAGE, so nothing showed that the
+      # creature held is the one that drew the lock line, not one passed over before it.
+      it 'holds the creature the engage went to after passing over a gone one' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513978), moradu(46513990), moradu(46513995)])
+        attack = build_attack
+        sent = bput_in_turn('circle #46513978' => [refused],
+                            'engage #46513978' => [['I could not find what you were referring to.']],
+                            'engage #46513990' => [melee_lock], 'engage' => [at_melee])
+
+        attack.send(:dance, engaging_state('circle'))
+
+        expect(sent).to eq(['circle #46513978', 'engage #46513978', 'engage #46513990', 'engage'])
+        expect(attack.send(:melee_locked_ids)).to eq([46513990])
       end
 
       # OSXLich-Doug on #8513: a sample profile ends its dance with 'eng'. Its lock answer
@@ -8307,45 +8339,79 @@ RSpec.describe AttackProcess do
         expect(attack.send(:melee_locked_ids)).to eq([46513978])
       end
 
-      it 'passes a held creature over for the dance action, and the bare ENGAGE names none' do
+      it 'passes a held creature over for the engage too' do
         Lich::DragonRealms::Creature._set_room([moradu(46513978, disengaged: true), moradu(46513990, disengaged: true)])
         attack = build_attack
         attack.instance_variable_set(:@melee_locked, { 46513978 => Time.now })
-        sent = bput_in_turn('circle #46513990' => [refused], 'engage' => [['You begin to advance on a jeol moradu.']])
+        sent = bput_in_turn('circle #46513990' => [refused], 'engage #46513990' => [['You begin to advance on a jeol moradu.']])
 
         attack.send(:dance, engaging_state('circle'))
 
-        expect(sent).to eq(['circle #46513990', 'engage'])
+        expect(sent).to eq(['circle #46513990', 'engage #46513990'])
       end
 
       # Promithius, 2026-12-24 12:11:38-42 (smoketest logs): standing in melee with moradu
       # no line had marked, WEAVE #111292561 at a moradu advancing on Gorkus drew "You must
       # be closer", and ENGAGE #111292561 drew "You will have to retreat from your current
-      # melee first". The bare ENGAGE's answer names the creature at melee instead, and the
-      # next reach action goes to it.
+      # melee first". The bare ENGAGE after it names the creature at melee, and the next
+      # reach action goes to it, unless that creature is fighting another player who is not
+      # an ally (CTTargets.pickable leaves it to them).
       context 'with the range watch running' do
-        before(:each) { CTTargets.watch_ranges }
-        after(:each) { CTTargets.stop_watching_ranges }
+        let(:at_melee_with_415) { ["You are already at melee with <pushBold/>a <a exist=\"111294415\" noun=\"moradu\">jeol moradu</a><popBold/>.\n"] }
+        let(:on_gorkus_415) { "<pushBold/>The <a exist=\"111294415\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on <a exist=\"-10592170\" noun=\"Gorkus\">Gorkus</a>.\n" }
 
-        it 'aims the next reach action at the creature the bare ENGAGE says is at melee (replayed)' do
+        before(:each) { CTTargets.watch_ranges }
+        after(:each) do
+          CTTargets.stop_watching_ranges
+          CTTargets.stop_watching_other_engagement
+        end
+
+        # Replays the room: 111292561 marked at melee, 111294415 the creature this
+        # character actually stands in melee with. Returns the commands sent.
+        def replay_dances(count)
           Lich::DragonRealms::Creature._set_room([moradu(111292561), moradu(111294415, disengaged: true)])
           deliver("<pushBold/>The <a exist=\"111292561\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
           attack = build_attack
           sent = []
           allow(DRC).to receive(:bput) do |command, *patterns|
             sent << command
-            lines = { 'weave #111292561' => refused,
-                      'engage'           => ["You are already at melee with <pushBold/>a <a exist=\"111294415\" noun=\"moradu\">jeol moradu</a><popBold/>.\n"],
-                      'weave #111294415' => ['Roundtime: 4 sec.'] }.fetch(command, [])
+            lines = { 'weave #111292561'  => refused,
+                      'engage #111292561' => melee_lock,
+                      'engage'            => at_melee_with_415,
+                      'weave #111294415'  => ['Roundtime: 4 sec.'] }.fetch(command, [])
             lines.each { |line| deliver(line) }
             game_reply(lines, patterns)
           end
+          count.times { attack.send(:dance, engaging_state('weave')) }
+          sent
+        end
 
-          2.times { attack.send(:dance, engaging_state('weave')) }
+        it 'aims the next reach action at the creature the bare ENGAGE says is at melee (replayed)' do
+          sent = replay_dances(2)
 
-          expect(sent).to eq(['weave #111292561', 'engage', 'weave #111294415'])
+          expect(sent).to eq(['weave #111292561', 'engage #111292561', 'engage', 'weave #111294415'])
           expect(CTTargets.range_of(moradu(111292561))).to be_nil
           expect(CTTargets.range_of(moradu(111294415))).to eq('melee')
+        end
+
+        # mrhoribu on #8572: with the bare ENGAGE first, beside a player who is not an ally the
+        # dance sent ENGAGE on every pass, each answered "You are already at melee".
+        it 'sends nothing more while the creature at melee is fighting a player who is not an ally' do
+          CTTargets.watch_other_engagement
+          deliver(on_gorkus_415)
+
+          sent = replay_dances(6)
+
+          expect(sent).to eq(['weave #111292561', 'engage #111292561', 'engage'])
+        end
+
+        it 'goes to the creature at melee when the player it fights is an ally' do
+          CTTargets.watch_other_engagement(%w[Gorkus])
+          deliver(on_gorkus_415)
+
+          sent = replay_dances(3)
+
+          expect(sent).to eq(['weave #111292561', 'engage #111292561', 'engage', 'weave #111294415', 'weave #111294415'])
         end
       end
     end
@@ -8456,7 +8522,7 @@ RSpec.describe AttackProcess do
       build_attack.send(:dance, gs)
 
       expect(sent).to eq(['circle #46513970'])
-      expect(gs).to have_received(:engage).with(prefer: 46513970, skip_ids: [], bare: true)
+      expect(gs).to have_received(:engage).with(prefer: 46513970, skip_ids: [], bare_after_lock: true)
     end
 
     it 'engages with no creature preferred when an action that names none is out of reach' do
@@ -8466,7 +8532,7 @@ RSpec.describe AttackProcess do
 
       build_attack.send(:dance, gs)
 
-      expect(gs).to have_received(:engage).with(prefer: nil, skip_ids: [], bare: true)
+      expect(gs).to have_received(:engage).with(prefer: nil, skip_ids: [], bare_after_lock: true)
     end
 
     # With the range watch running, as in a run: ANALYZE, WEAVE and CIRCLE go only to a
@@ -8486,7 +8552,7 @@ RSpec.describe AttackProcess do
         build_attack.send(:dance, gs)
 
         expect(sent).to be_empty
-        expect(gs).to have_received(:engage).with(prefer: 46513978, skip_ids: [], bare: true)
+        expect(gs).to have_received(:engage).with(prefer: 46513978, skip_ids: [], bare_after_lock: true)
       end
 
       it 'sends the reach action at the creature at melee, passing over one of unknown range listed first' do
@@ -8566,7 +8632,7 @@ RSpec.describe AttackProcess do
         attack.send(:dance, gs)
 
         expect(sent).to be_empty
-        expect(gs).to have_received(:engage).with(prefer: 46513990, skip_ids: [46513978], bare: true)
+        expect(gs).to have_received(:engage).with(prefer: 46513990, skip_ids: [46513978], bare_after_lock: true)
       end
 
       # Emeshest's log, 2026-12-21 09:09:46-09:10:44: the blademaster was engaged with
@@ -8585,7 +8651,7 @@ RSpec.describe AttackProcess do
 
         expect(CTTargets.range_of(blademaster)).to be_nil
         expect(sent).to be_empty
-        expect(gs).to have_received(:engage).with(prefer: 93779044, skip_ids: [], bare: true)
+        expect(gs).to have_received(:engage).with(prefer: 93779044, skip_ids: [], bare_after_lock: true)
       end
     end
   end
@@ -37446,15 +37512,18 @@ RSpec.describe TrainerProcess, '#analyze by id' do
   # Analyzes with +lines_by_command+ as the game's lines after each command (an
   # Array of Arrays gives one reply's lines per send, then repeats the last).
   # Returns the commands sent and the game state.
-  def analyze_with_lines(lines_by_command)
+  # +options+ (a positional Hash, so a braceless Hash of commands stays +lines_by_command+):
+  # :retry_count is combat_analyze_retry_count (default 0); :game_state replaces the double
+  # whose engage sends nothing.
+  def analyze_with_lines(lines_by_command, options = {})
     trainer = TrainerProcess.allocate
-    trainer.instance_variable_set(:@analyze_retry_count, 0)
+    trainer.instance_variable_set(:@analyze_retry_count, options.fetch(:retry_count, 0))
     trainer.instance_variable_set(:@combat_training_abilities_target, 32)
     trainer.instance_variable_set(:@ignored_npcs, [])
     allow(trainer).to receive(:waitrt?)
     allow(DRSkill).to receive(:getxp).with('Tactics').and_return(0)
     allow(DRC).to receive(:message)
-    game_state = instance_double(GameState, can_engage?: true, engage: nil)
+    game_state = options[:game_state] || instance_double(GameState, can_engage?: true, engage: nil)
     sent = []
     allow(DRC).to receive(:bput) do |command, *patterns|
       sent << command
@@ -37502,7 +37571,7 @@ RSpec.describe TrainerProcess, '#analyze by id' do
                                             'analyze #46511648' => [['You must be closer to use tactical abilities on your opponent.']])
 
       expect(sent).to eq(['analyze #46511640', 'analyze #46511648'])
-      expect(game_state).to have_received(:engage).with(prefer: 46511648, bare: true).once
+      expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true).once
     end
   end
 
@@ -37547,7 +37616,7 @@ RSpec.describe TrainerProcess, '#analyze by id' do
       sent, game_state = analyze_with_lines({})
 
       expect(sent).to be_empty
-      expect(game_state).to have_received(:engage).with(prefer: 46511648, bare: true)
+      expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true)
       expect(DRC).not_to have_received(:message)
     end
 
@@ -37579,14 +37648,103 @@ RSpec.describe TrainerProcess, '#analyze by id' do
       expect(CTTargets.range_of(moradu(46511648))).to be_nil
     end
 
-    it 'engages with a bare ENGAGE after "You must be closer" when no other creature is at melee' do
+    it 'engages that creature after "You must be closer" when no other creature is at melee' do
       Lich::DragonRealms::Creature._set_room([moradu(46511648)])
       deliver("<pushBold/>The <a exist=\"46511648\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
 
       sent, game_state = analyze_with_lines('analyze #46511648' => [['You must be closer to use tactical abilities on your opponent.']])
 
       expect(sent).to eq(['analyze #46511648'])
-      expect(game_state).to have_received(:engage).with(prefer: 46511648, bare: true)
+      expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true)
+    end
+
+    # mrhoribu's follow-up on #8572: "You must be closer" from the first creature and
+    # "Analyze what?" from the next left no creature to analyze, so the call warned about
+    # hidden creatures and engaged by the game's choice, though the first was still there.
+    context 'when one creature is out of reach and the next is gone' do
+      before(:each) do
+        Lich::DragonRealms::Creature._set_room([moradu(46511648), moradu(46511652)])
+        deliver("<pushBold/>The <a exist=\"46511648\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+        deliver("<pushBold/>The <a exist=\"46511652\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on you!\n")
+      end
+
+      let(:lines) do
+        { 'analyze #46511648' => [['You must be closer to use tactical abilities on your opponent.']],
+          'analyze #46511652' => [['Analyze what?']] }
+      end
+
+      it 'engages the creature out of reach, and gives no warning' do
+        sent, game_state = analyze_with_lines(lines, { retry_count: 3 })
+
+        expect(sent).to eq(['analyze #46511648', 'analyze #46511652'])
+        expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true).once
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'gives no warning when that uses up a limit of 0' do
+        sent, = analyze_with_lines(lines)
+
+        expect(sent).to eq(['analyze #46511648', 'analyze #46511652'])
+        expect(DRC).not_to have_received(:message)
+      end
+    end
+
+    # mrhoribu's Major 1 on #8572: a bare ENGAGE leaves the choice to the game, whose own
+    # fallback with nothing engaged is the first creature there, fighting another player 78%
+    # of the time (#8504). The advance goes by id, through CTTargets.pickable, and the bare
+    # ENGAGE follows only the lock line.
+    context 'with creatures fighting another player' do
+      before(:each) { CTTargets.watch_other_engagement }
+      after(:each) { CTTargets.stop_watching_other_engagement }
+
+      # A game state whose engage advances through the real GameState#advance.
+      def advancing_game_state
+        advancer = GameState.allocate
+        advancer.instance_variable_set(:@ignored_npcs, [])
+        allow(advancer).to receive(:pause)
+        game_state = instance_double(GameState, can_engage?: true)
+        allow(game_state).to receive(:engage) do |prefer: nil, skip_ids: [], bare_after_lock: false|
+          advancer.send(:advance, prefer, skip_ids, bare_after_lock: bare_after_lock)
+        end
+        game_state
+      end
+
+      def on_tenuk(id)
+        "<pushBold/>The <a exist=\"#{id}\" noun=\"moradu\">jeol moradu</a><popBold/> closes to melee range on <a exist=\"-10592168\" noun=\"Tenuk\">Tenuk</a>.\n"
+      end
+
+      def disengaged_moradu(id)
+        Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', disengaged: true)
+      end
+
+      it 'sends no ENGAGE while the only creature is fighting another player' do
+        Lich::DragonRealms::Creature._set_room([disengaged_moradu(901)])
+        deliver(on_tenuk(901))
+
+        sent, = analyze_with_lines({}, { game_state: advancing_game_state })
+
+        expect(sent).to be_empty
+      end
+
+      it 'advances on the creature nobody is fighting, by id' do
+        Lich::DragonRealms::Creature._set_room([disengaged_moradu(901), disengaged_moradu(902)])
+        deliver(on_tenuk(901))
+
+        sent, = analyze_with_lines({ 'engage #902' => [['You begin to advance on a jeol moradu.']] }, { game_state: advancing_game_state })
+
+        expect(sent).to eq(['engage #902'])
+      end
+
+      it 'sends a bare ENGAGE only after ENGAGE #<id> draws the lock line' do
+        Lich::DragonRealms::Creature._set_room([disengaged_moradu(901), disengaged_moradu(902)])
+        deliver(on_tenuk(901))
+
+        sent, = analyze_with_lines({ 'engage #902' => [['You will have to retreat from your current melee first.']],
+                                     'engage'      => [['You are already at melee with a jeol moradu.']] },
+                                   { game_state: advancing_game_state })
+
+        expect(sent).to eq(['engage #902', 'engage'])
+      end
     end
 
     # The legacy stream (lich-5 with --keep-fe-string) sends no links, so no range line
@@ -37600,6 +37758,20 @@ RSpec.describe TrainerProcess, '#analyze by id' do
 
       expect(sent).to eq(['analyze #46511648'])
       expect(game_state).not_to have_received(:engage)
+    end
+
+    # mrhoribu's Minor 2 on #8572: with no range known, "another creature at melee" is any
+    # creature, so after "You must be closer" each call analyzed the next one instead of
+    # engaging, and with enough creatures never engaged.
+    it 'engages after the first "You must be closer" on a stream without creature links, analyzing no other creature' do
+      allow(XMLData).to receive(:stream_feature?).with(:links).and_return(false)
+      Lich::DragonRealms::Creature._set_room([moradu(46511648), moradu(46511652), moradu(46511660)])
+      closer = [['You must be closer to use tactical abilities on your opponent.']]
+
+      sent, game_state = analyze_with_lines('analyze #46511648' => closer, 'analyze #46511652' => closer, 'analyze #46511660' => closer)
+
+      expect(sent).to eq(['analyze #46511648'])
+      expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true).once
     end
   end
 end
@@ -38912,11 +39084,13 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
   end
 end
 
-# GameState#advance closes to melee. ENGAGE #<id> by default; with bare: true a bare ENGAGE,
-# which the game aims, for the Tactics fallbacks (AttackProcess#dance, TrainerProcess#analyze):
-# in the canary logs (2026-12-24 to 2026-12-26) ENGAGE #<id> there drew "You will have to
-# retreat from your current melee first" 0.4% of the time while the character stood in melee
-# with a creature no line had marked; a bare ENGAGE never did (15,324 on main).
+# GameState#advance closes to melee with ENGAGE #<id>, picked by CTTargets.pickable. With
+# bare_after_lock: true, for the Tactics fallbacks (AttackProcess#dance, TrainerProcess#analyze),
+# a bare ENGAGE follows "You will have to retreat from your current melee first": in the canary
+# logs (2026-12-24 to 2026-12-26) ENGAGE #<id> there drew that line 0.4% of the time while the
+# character stood in melee with a creature no line had marked, and the bare ENGAGE's answer,
+# "You are already at melee with <creature>", marks that creature. A bare ENGAGE first would
+# leave the choice to the game (mrhoribu's Major 1 on #8572).
 RSpec.describe GameState, '#advance' do
   include GameLineFeed
 
@@ -38931,6 +39105,13 @@ RSpec.describe GameState, '#advance' do
     gs
   end
 
+  # Answers each command with its lines from +lines_by_command+; returns the commands sent.
+  def answering(lines_by_command)
+    sent = []
+    allow(DRC).to receive(:bput) { |command, *patterns| (sent << command) && game_reply(lines_by_command.fetch(command), patterns) }
+    sent
+  end
+
   before(:each) do
     Lich::DragonRealms::Creature._set_room([moradu(46509316)])
     CTTargets.forget_last_engage
@@ -38938,35 +39119,45 @@ RSpec.describe GameState, '#advance' do
 
   after(:each) { CTTargets.forget_last_engage }
 
-  it 'sends a bare ENGAGE with bare: true, pauses while the advance runs, and records the reply with no id' do
+  it 'sends a bare ENGAGE after the lock line, keeps the creature that drew it as the last engage, and does not pause' do
     gs = advancing_state
-    sent = []
-    allow(DRC).to receive(:bput) { |command, *patterns| (sent << command) && game_reply(['You begin to advance on a jeol moradu.'], patterns) }
+    sent = answering('engage #46509316' => ['You will have to retreat from your current melee first.'],
+                     'engage'           => ['You are already at melee with a jeol moradu.'])
 
-    gs.send(:advance, 46509316, [], bare: true)
+    gs.send(:advance, 46509316, [], bare_after_lock: true)
 
-    expect(sent).to eq(['engage'])
-    expect(gs).to have_received(:pause).with(2)
-    expect(CTTargets.last_engage).to eq([nil, 'You begin to advance'])
-  end
-
-  it 'does not pause when the bare ENGAGE says the character is already at melee' do
-    gs = advancing_state
-    allow(DRC).to receive(:bput) { |_command, *patterns| game_reply(['You are already at melee with a jeol moradu.'], patterns) }
-
-    gs.send(:advance, nil, [], bare: true)
-
+    expect(sent).to eq(['engage #46509316', 'engage'])
+    expect(CTTargets.last_engage).to eq([46509316, 'You will have to retreat from your current melee first'])
     expect(gs).not_to have_received(:pause)
   end
 
-  it 'still sends ENGAGE #<id> without bare' do
+  it 'sends only ENGAGE #<id>, and pauses, when it advances' do
     gs = advancing_state
-    sent = []
-    allow(DRC).to receive(:bput) { |command, *patterns| (sent << command) && game_reply(['You begin to advance on a jeol moradu.'], patterns) }
+    sent = answering('engage #46509316' => ['You begin to advance on a jeol moradu.'])
+
+    gs.send(:advance, 46509316, [], bare_after_lock: true)
+
+    expect(sent).to eq(['engage #46509316'])
+    expect(gs).to have_received(:pause).with(2)
+  end
+
+  it 'sends nothing when no creature can be picked' do
+    Lich::DragonRealms::Creature._set_room([])
+    sent = answering({})
+
+    gs = advancing_state
+    gs.send(:advance, nil, [], bare_after_lock: true)
+
+    expect(sent).to be_empty
+  end
+
+  it 'sends no bare ENGAGE after the lock line without bare_after_lock' do
+    gs = advancing_state
+    sent = answering('engage #46509316' => ['You will have to retreat from your current melee first.'])
 
     gs.send(:advance, 46509316, [])
 
     expect(sent).to eq(['engage #46509316'])
-    expect(CTTargets.last_engage).to eq([46509316, 'You begin to advance'])
+    expect(CTTargets.last_engage).to eq([46509316, 'You will have to retreat from your current melee first'])
   end
 end
