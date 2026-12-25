@@ -201,7 +201,7 @@ RSpec.describe WorkOrders do
 
     it 'defines VERSION as frozen string' do
       expect(described_class::VERSION).to be_frozen
-      expect(described_class::VERSION).to eq('1.1.0')
+      expect(described_class::VERSION).to eq('1.1.1')
     end
   end
 
@@ -3381,7 +3381,13 @@ RSpec.describe WorkOrders do
     let(:old_id_keeps_piece) { false }
     let(:stacks) { {} }
     let(:hands) { { right: nil, left: nil } }
+    # The crafting bag (crafting_container, 'backpack').
     let(:bag) { [] }
+    # What a plain STOW put away, wherever the game stows (a herb stacker
+    # there would merge a remedy into its stack).
+    let(:stowed) { [] }
+    # Whether a put into the crafting bag fails.
+    let(:bag_full) { false }
     let(:in_logbook) { [] }
     let(:trashed) { [] }
     # [id, container] of each put away into a named container.
@@ -3413,6 +3419,7 @@ RSpec.describe WorkOrders do
     def hold(id)
       hands[hands[:right] ? :left : :right] = id
       bag.delete(id)
+      stowed.delete(id)
       store.delete(id)
       show_hands
     end
@@ -3514,7 +3521,7 @@ RSpec.describe WorkOrders do
 
         id = item[/\A#(\d+)\z/, 1]
         if id
-          next false unless bag.include?(id) || store.include?(id)
+          next false unless bag.include?(id) || stowed.include?(id) || store.include?(id)
         else
           # By name from the store: "[ordinal ]<words>", each word the start
           # of a word of the item's name.
@@ -3531,12 +3538,15 @@ RSpec.describe WorkOrders do
       allow(DRCI).to receive(:put_away_item?) do |item, container = nil|
         id = item[/\A#(\d+)\z/, 1]
         next false if id && container == 'herb pouch' && store_full
+        next false if id && container == 'backpack' && bag_full
 
         if id
           let_go(id)
           if container == 'herb pouch'
             store.unshift(id)
             stored << [id, container]
+          elsif container.nil?
+            stowed << id
           else
             bag << id
           end
@@ -3553,7 +3563,7 @@ RSpec.describe WorkOrders do
           piece_get_failures[0] -= 1
           next false
         end
-        next false unless bag.include?(id) || store.include?(id)
+        next false unless bag.include?(id) || stowed.include?(id) || store.include?(id)
 
         hold(id)
         true
@@ -3561,7 +3571,7 @@ RSpec.describe WorkOrders do
       allow(DRCI).to receive(:stow_hands) do
         held.each do |id|
           let_go(id)
-          bag << id
+          stowed << id
         end
         true
       end
@@ -3572,6 +3582,7 @@ RSpec.describe WorkOrders do
         trashed << id
         let_go(id)
         bag.delete(id)
+        stowed.delete(id)
       end
       allow(DRCI).to receive(:exists?).and_return(false)
       allow(DRCM).to receive(:ensure_copper_on_hand)
@@ -3597,6 +3608,70 @@ RSpec.describe WorkOrders do
       expect(commands.grep(/\Amark /).size).to eq(1)
       expect(commands).not_to include(a_string_matching(/\Astow /))
       expect(workorders).to have_received(:count_combine_rem).once
+    end
+
+    # A plain STOW goes wherever the game stows; a herb stacker there merges
+    # the remedy into the one stack of it the stacker keeps (a player's
+    # mastercrafted sale stock, 2026-12-26 report). Every remedy stack the
+    # cutting puts away goes in the crafting bag by its id instead.
+    context 'when a remedy stack is put away while cutting' do
+      it 'puts the rest in the crafting bag by id while each piece is bundled' do
+        crafts << 15
+        expect { workorders.send(:remedy_items, info, {}, recipe, 3) }.not_to raise_error
+
+        expect(uses_of(in_logbook)).to eq([5, 5, 5])
+        expect(DRCI).to have_received(:put_away_item?).with(/\A#\d+\z/, 'backpack').twice
+        expect(DRCI).not_to have_received(:put_away_item?).with(/\A#\d+\z/)
+        expect(stowed).to be_empty
+      end
+
+      it 'puts the piece and the rest in the crafting bag when the order expires mid-cut' do
+        crafts << 15
+        bundle_replies << expired
+        expect { workorders.send(:remedy_items, info, {}, recipe, 3) }.not_to raise_error
+
+        expect(in_logbook).to be_empty
+        expect(uses_of(bag)).to contain_exactly(5, 10)
+        expect(stowed).to be_empty
+        expect(held).to be_empty
+      end
+
+      it 'puts the piece and the rest in the crafting bag when the logbook answers nothing known' do
+        crafts << 15
+        bundle_replies << 'You fumble about.'
+        expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+        expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).once
+
+        expect(uses_of(bag)).to contain_exactly(5, 10)
+        expect(stowed).to be_empty
+        expect(held).to be_empty
+      end
+
+      it 'puts a whole remedy in the crafting bag when the order has expired at the first bundle' do
+        crafts << 10
+        first_bundle_replies << expired
+        expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+        expect(uses_of(bag)).to eq([10])
+        expect(stowed).to be_empty
+        expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be(true)
+      end
+
+      context 'when the crafting bag is full' do
+        let(:bag_full) { true }
+
+        it 'says so and stows both stacks rather than leaving them in hand' do
+          crafts << 15
+          expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+          expect(in_logbook).to be_empty
+          expect(uses_of(stowed)).to contain_exactly(5, 10)
+          expect(held).to be_empty
+          expect(Lich::Messaging).to have_received(:msg).with('bold', /\AWorkOrders: Could not put the rest of the elixir \(#\d+\) in your backpack to bundle a stack; putting both stacks away\.\z/)
+          expect(Lich::Messaging).to have_received(:msg).with('bold', /\AWorkOrders: Could not put the elixir \(#\d+\) in your backpack; stowing it\.\z/).twice
+        end
+      end
     end
 
     context 'when BREAK leaves the 5-use piece under the old id' do
@@ -3733,6 +3808,7 @@ RSpec.describe WorkOrders do
         # the store, combined into one stack by the spare's store.
         expect(uses_of(store)).to eq([15])
         expect(bag).to be_empty
+        expect(stowed).to be_empty
         expect(trashed).to be_empty
         expect(uses_of(in_logbook)).to eq([5])
         expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: The logbook refused some of your stored refreshment elixir for quality; keeping it in your herb pouch for an easier order.')
@@ -3778,6 +3854,7 @@ RSpec.describe WorkOrders do
 
         expect(uses_of(in_logbook)).to eq([5])
         expect(uses_of(store)).to eq([10])
+        expect(stowed).to be_empty
         expect(trashed).to be_empty
       end
 
@@ -3976,6 +4053,7 @@ RSpec.describe WorkOrders do
 
       expect(trashed).to be_empty
       expect(uses_of(bag)).to eq([10])
+      expect(stowed).to be_empty
       expect(Lich::Messaging).to have_received(:msg).with('bold', /Could not count the elixir/)
     end
   end

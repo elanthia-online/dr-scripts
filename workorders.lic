@@ -5,7 +5,7 @@
 =end
 
 class WorkOrders
-  VERSION = '1.1.0'.freeze
+  VERSION = '1.1.1'.freeze
 
   # Pattern constants for game responses
   GIVE_LOGBOOK_SUCCESS_PATTERNS = [
@@ -1597,7 +1597,7 @@ class WorkOrders
         stow_tool(DRC.right_hand)
       when 'This work order has expired'
         status = :expired
-        DRCI.stow_hands
+        stow_remedy_hands(recipe['noun'])
       end
       bundled += stacks
       case status
@@ -1673,7 +1673,7 @@ class WorkOrders
     uses = count_remedy_uses(stack)
     if uses.zero?
       Lich::Messaging.msg('bold', "WorkOrders: Could not count the #{noun} (##{stack}) to cut it into stacks; putting it away.")
-      from_store ? return_to_store(stack, noun) : DRCI.stow_hands
+      from_store ? return_to_store(stack, noun) : stow_remedy_hands(noun)
       return [0, :failed, stack]
     end
 
@@ -1685,16 +1685,18 @@ class WorkOrders
       if uses > REMEDY_STACK_USES
         piece, rest = cut_remedy_stack(stack, noun)
         unless piece
-          DRCI.stow_hands
+          stow_remedy_hands(noun)
           return [bundled, :failed, nil]
         end
-        unless DRCI.put_away_item?("##{rest}")
-          Lich::Messaging.msg('bold', "WorkOrders: Could not put the rest of the #{noun} (##{rest}) away to bundle a stack; leaving both stacks in your bags.")
-          DRCI.stow_hands
+        # Into the crafting bag by id, never a plain STOW: a herb stacker
+        # the stow goes to would merge it into the stack kept there.
+        unless DRCI.put_away_item?("##{rest}", @bag)
+          Lich::Messaging.msg('bold', "WorkOrders: Could not put the rest of the #{noun} (##{rest}) in your #{@bag} to bundle a stack; putting both stacks away.")
+          stow_remedy_hands(noun)
           return [bundled, :failed, nil]
         end
       end
-      reply = bundle_item(noun, logbook, dispose_refused: !from_store)
+      reply = bundle_item(noun, logbook, dispose_refused: !from_store, remedy: true)
       reply = '' unless reply.is_a?(String)
       stack = rest
       uses -= REMEDY_STACK_USES
@@ -1706,8 +1708,9 @@ class WorkOrders
         stack = rejoin_remedy_stock(piece, stack, recipe['name']) if from_store
         break
       elsif reply.start_with?('This work order has expired')
-        # bundle_item has stowed the piece. Stock goes back to the store; a
-        # craft's uses are kept there when there is one, else left stowed.
+        # bundle_item has put the piece in the crafting bag. Stock goes back
+        # to the store; a craft's uses are kept there when there is one, else
+        # left in the crafting bag.
         if from_store
           put_remedy_in(piece, remedy_store, noun)
           put_remedy_in(stack, remedy_store, noun) if stack
@@ -1721,7 +1724,7 @@ class WorkOrders
           put_remedy_in(piece, remedy_store, noun)
           put_remedy_in(stack, remedy_store, noun) if stack
         else
-          DRCI.stow_hands
+          stow_remedy_hands(noun)
         end
         return [bundled, :failed, nil]
       end
@@ -1740,7 +1743,7 @@ class WorkOrders
   end
 
   # Puts a stored stack the logbook refused back together: the 5-use piece
-  # cut off it (bundle_item stowed it) and the rest (put away for the
+  # cut off it (bundle_item put it in the crafting bag) and the rest (put away for the
   # bundle) are combined, so one stack goes back to the store rather than
   # two pieces. They are from one stack, so they are of one quality.
   #
@@ -2112,6 +2115,25 @@ class WorkOrders
     ids << GameObj.right_hand&.id if DRCI.in_right_hand?(noun)
     ids << GameObj.left_hand&.id if DRCI.in_left_hand?(noun)
     ids.compact
+  end
+
+  # Empties the hands after a remedy step: each remedy stack (+noun+) goes
+  # in the crafting bag (crafting_container) by its id, and anything else
+  # is stowed. A plain STOW of a remedy goes wherever the game stows, and a
+  # herb stacker there merges it into the one stack of that remedy it keeps
+  # (a player's sale stock, say). A stack the bag won't take is stowed,
+  # saying so, rather than left in hand for the next craft to take for its
+  # product.
+  #
+  # @param noun [String] the remedy's noun
+  # @return [Boolean] whether the hands are empty
+  def stow_remedy_hands(noun)
+    held_remedy_ids(noun).each do |id|
+      next if DRCI.put_away_item?("##{id}", @bag)
+
+      Lich::Messaging.msg('bold', "WorkOrders: Could not put the #{noun} (##{id}) in your #{@bag}; stowing it.")
+    end
+    DRCI.stow_hands
   end
 
   # Uses in the remedy stack +id+, counted by its id ("You count out 10 uses
@@ -2549,14 +2571,17 @@ class WorkOrders
 
   # Bundles the held item +noun+ with the logbook, throwing it away when the
   # logbook refuses it (BUNDLE_FAILURE_PATTERN) unless +dispose_refused+ is
-  # false, then stows the hands.
+  # false, then stows the hands. With +remedy+, a remedy stack still in hand
+  # (refused and kept, or the order expired) goes in the crafting bag by its
+  # id instead ({#stow_remedy_hands}).
   #
   # @param noun [String] the item's noun
   # @param logbook [String] the logbook's discipline
   # @param dispose_refused [Boolean] whether to throw a refused item away
+  # @param remedy [Boolean] whether +noun+ is a remedy
   # @return [String, false] the bundle reply ('' when none matched), or
   #   false when the logbook can't be got
-  def bundle_item(noun, logbook, dispose_refused: true)
+  def bundle_item(noun, logbook, dispose_refused: true, remedy: false)
     noun = 'fount' if noun == 'small sphere'
     unless DRCI.get_item?("#{logbook} logbook")
       Lich::Messaging.msg('bold', "WorkOrders: Failed to get #{logbook} logbook for bundling")
@@ -2567,7 +2592,7 @@ class WorkOrders
       Lich::Messaging.msg('bold', "WorkOrders: Bundle failed - #{result}. Disposing item.")
       DRCI.dispose_trash(noun, @worn_trashcan, @worn_trashcan_verb)
     end
-    DRCI.stow_hands
+    remedy ? stow_remedy_hands(noun) : DRCI.stow_hands
     result
   end
 
