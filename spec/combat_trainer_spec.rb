@@ -3182,6 +3182,8 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
     before(:each) do
       Harness::DRSkill._set_xp('Small Edged', 0)
       Harness::DRSkill._set_xp('Small Blunt', 10)
+      # Each offhand action names this creature by id, last.
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46513978, 'moradu', 'jeol moradu')])
     end
 
     it 'sends no left-hand jab and puts nothing away when the knife cannot be wielded' do
@@ -3238,7 +3240,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       attack.send(:attack_aimed, nil, game_state)
 
-      expect(sent).to eq(['jab left', 'jab left', 'jab left'])
+      expect(sent).to eq(['jab left #46513978', 'jab left #46513978', 'jab left #46513978'])
       expect(equipment_manager).to have_received(:stow_weapon).with('knife').once
       expect(DRC).not_to have_received(:message)
     end
@@ -3268,7 +3270,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       attack.send(:attack_aimed, nil, game_state)
 
       expect(equipment_manager).to have_received(:wield_weapon_offhand?).with('mace', 'Small Blunt').once
-      expect(sent).to eq(['jab left', 'jab left', 'jab left'])
+      expect(sent).to eq(['jab left #46513978', 'jab left #46513978', 'jab left #46513978'])
       expect(equipment_manager).to have_received(:stow_weapon).with('mace').once
     end
 
@@ -3325,7 +3327,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       2.times { attack.send(:attack_aimed, nil, game_state) }
 
-      expect(sent).to eq(['gouge left'] * 6)
+      expect(sent).to eq(['gouge left #46513978'] * 6)
       expect(equipment_manager).not_to have_received(:wield_weapon_offhand?)
       expect(game_state.determine_aiming_skill).to eq('Brawling')
     end
@@ -3345,7 +3347,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       attack.send(:attack_aimed, nil, game_state)
 
       expect(DRC).not_to have_received(:message).with(/Suppressing/)
-      expect(sent).to eq(['jab left', 'jab left', 'jab left'])
+      expect(sent).to eq(['jab left #46513978', 'jab left #46513978', 'jab left #46513978'])
       expect(game_state.last_offhand_skill).to eq('Small Blunt')
     end
 
@@ -3376,7 +3378,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       aiming_attack(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
 
-      expect(sent).to eq(['throw left', 'throw left', 'throw left'])
+      expect(sent).to eq(['throw left #46513978', 'throw left #46513978', 'throw left #46513978'])
     end
   end
 
@@ -3417,6 +3419,11 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
       sent
     end
 
+    # Each offhand action names this creature by id, last.
+    before(:each) do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46513978, 'moradu', 'jeol moradu')])
+    end
+
     it 'lobs the dart and picks it up after each lob without an attack override' do
       game_state = loaded_with_offhand(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => 'dart' },
                                        aiming_trainables: ['Light Thrown'])
@@ -3424,7 +3431,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       attack_before_the_shot.send(:attack_aimed, nil, game_state)
 
-      expect(sent).to eq(['lob left', 'get my dart'] * 3)
+      expect(sent).to eq(['lob left #46513978', 'get my dart'] * 3)
       expect(equipment_manager).to have_received(:stow_weapon).with('dart')
     end
 
@@ -3435,7 +3442,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       attack_before_the_shot.send(:attack_aimed, nil, game_state)
 
-      expect(sent).to eq(['jab left'] * 3)
+      expect(sent).to eq(['jab left #46513978'] * 3)
     end
 
     it 'gouges with an empty left hand and picks nothing up for Brawling' do
@@ -3445,7 +3452,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       attack_before_the_shot.send(:attack_aimed, nil, game_state)
 
-      expect(sent).to eq(['gouge left'] * 3)
+      expect(sent).to eq(['gouge left #46513978'] * 3)
     end
 
     it 'runs the Tactics actions and picks nothing up' do
@@ -3454,7 +3461,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       attack_before_the_shot.send(:attack_aimed, nil, game_state)
 
-      expect(sent).to eq($tactics_actions)
+      expect(sent).to eq($tactics_actions.map { |action| "#{action} #46513978" })
     end
 
     it 'still picks up a whip after lobbing it, as it always has' do
@@ -3464,7 +3471,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       attack_before_the_shot.send(:attack_aimed, nil, game_state)
 
-      expect(sent).to eq(['lob left', 'get my leather whip'] * 3)
+      expect(sent).to eq(['lob left #46513978', 'get my leather whip'] * 3)
     end
 
     it 'picks nothing up after whipping with a whip attack override' do
@@ -3474,7 +3481,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       attack_before_the_shot(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
 
-      expect(sent).to eq(['whip left'] * 3)
+      expect(sent).to eq(['whip left #46513978'] * 3)
     end
 
     it 'picks up after each throw with a thrown attack override that is not a whip' do
@@ -3484,7 +3491,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       attack_before_the_shot(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
 
-      expect(sent).to eq(['throw left', 'get my dart'] * 3)
+      expect(sent).to eq(['throw left #46513978', 'get my dart'] * 3)
     end
 
     # The command strings of each offhand action's other replies and retrieves,
@@ -3512,7 +3519,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
         attack_before_the_shot(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
 
-        expect(sent).to eq(['hurl left', 'invoke'] * 3)
+        expect(sent).to eq(['hurl left #46513978', 'invoke'] * 3)
       end
 
       # The weapon lands on the ground rather than at your feet, where 'get my' does not reach.
@@ -3523,7 +3530,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
         attack_before_the_shot.send(:attack_aimed, nil, game_state)
 
-        expect(sent).to eq(['lob left', 'get my dart', 'get dart'] * 3)
+        expect(sent).to eq(['lob left #46513978', 'get my dart', 'get dart'] * 3)
       end
 
       it 'faces a live creature by id and stops the actions when a whip finds nothing to attack' do
@@ -3532,12 +3539,12 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
         Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502830, 'moradu', 'jeol moradu')])
         attack = attack_before_the_shot(use_overrides_for_aiming_trainables: true)
         allow(attack).to receive(:fput)
-        sent = answer_commands('whip left'      => 'What are you trying to attack?',
-                               'face #46502830' => 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!')
+        sent = answer_commands('whip left #46502830' => 'What are you trying to attack?',
+                               'face #46502830'      => 'You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!')
 
         attack.send(:attack_aimed, nil, game_state)
 
-        expect(sent).to eq(['whip left', 'face #46502830'])
+        expect(sent).to eq(['whip left #46502830', 'face #46502830'])
         expect(attack).not_to have_received(:fput)
       end
 
@@ -3547,12 +3554,12 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
                                          ignored_npcs: ['alfar warrior'])
         Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502829, 'warrior', 'alfar warrior'),
                                                 Lich::DragonRealms::CreatureInstance.new(46502830, 'moradu', 'jeol moradu')])
-        sent = answer_commands('whip left'      => 'What are you trying to attack?',
-                               'face #46502830' => 'You turn to face a jeol moradu.')
+        sent = answer_commands('whip left #46502830' => 'What are you trying to attack?',
+                               'face #46502830'      => 'You turn to face a jeol moradu.')
 
         attack_before_the_shot(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
 
-        expect(sent).to eq(['whip left', 'face #46502830'])
+        expect(sent).to eq(['whip left #46502830', 'face #46502830'])
       end
 
       it "stops the actions without 'face next' when a jab finds nothing to attack" do
@@ -3560,11 +3567,11 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
                                          aiming_trainables: ['Small Edged'])
         attack = attack_before_the_shot
         allow(attack).to receive(:fput)
-        sent = answer_commands('jab left' => 'What are you trying to attack?')
+        sent = answer_commands('jab left #46513978' => 'What are you trying to attack?')
 
         attack.send(:attack_aimed, nil, game_state)
 
-        expect(sent).to eq(['jab left'])
+        expect(sent).to eq(['jab left #46513978'])
         expect(attack).not_to have_received(:fput)
       end
 
@@ -3573,11 +3580,11 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
                                          aiming_trainables: ['Small Edged'])
         allow(game_state).to receive(:can_engage?).and_return(true)
         allow(game_state).to receive(:engage)
-        sent = answer_commands('jab left' => "You aren't close enough to attack.")
+        sent = answer_commands('jab left #46513978' => "You aren't close enough to attack.")
 
         attack_before_the_shot.send(:attack_aimed, nil, game_state)
 
-        expect(sent).to eq(['jab left'] * 3)
+        expect(sent).to eq(['jab left #46513978'] * 3)
         expect(game_state).to have_received(:engage).exactly(3).times
       end
 
@@ -3586,11 +3593,11 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
                                          aiming_trainables: ['Small Edged'])
         allow(game_state).to receive(:can_engage?).and_return(false)
         allow(game_state).to receive(:engage)
-        sent = answer_commands('jab left' => "You aren't close enough to attack.")
+        sent = answer_commands('jab left #46513978' => "You aren't close enough to attack.")
 
         attack_before_the_shot.send(:attack_aimed, nil, game_state)
 
-        expect(sent).to eq(['jab left'])
+        expect(sent).to eq(['jab left #46513978'])
         expect(game_state).not_to have_received(:engage)
       end
 
@@ -3610,7 +3617,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
           attack_before_the_shot.send(:attack_aimed, nil, game_state)
 
-          expect(sent).to eq(['lob left', 'get my dart', 'get #38901225'] * 3)
+          expect(sent).to eq(['lob left #46513978', 'get my dart', 'get #38901225'] * 3)
         end
 
         it 'picks the dart up by name, as before, when the ground holds no dart' do
@@ -3620,7 +3627,7 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
           attack_before_the_shot.send(:attack_aimed, nil, game_state)
 
-          expect(sent).to eq(['lob left', 'get my dart', 'get dart'] * 3)
+          expect(sent).to eq(['lob left #46513978', 'get my dart', 'get dart'] * 3)
         end
       end
     end
@@ -6571,10 +6578,11 @@ RSpec.describe AttackProcess do
         end
 
         it 'stows the fired bolt, not the star, when a line about your star arrives before the stow' do
+          Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
           sent = []
           allow(DRC).to receive(:bput) do |command, *_patterns|
             sent << command
-            if command == 'shoot'
+            if command == 'shoot #46502818'
               deliver('<pushStream id="combat" />&lt; You fire a blunt-tipped bolt with cornflower chevrons at a jeol moradu.  ' \
                       'A jeol moradu dodges.  ')
               deliver('Attempting to draw your enemies close, you feint back and then spin forward, your star swinging out at ' \
@@ -6588,7 +6596,7 @@ RSpec.describe AttackProcess do
 
           build_attack.send(:shoot_aimed, 'shoot', gs)
 
-          expect(sent).to eq(['shoot', 'stow my bolt'])
+          expect(sent).to eq(['shoot #46502818', 'stow my bolt'])
         end
       end
 
@@ -7650,6 +7658,11 @@ RSpec.describe AttackProcess do
     end
 
     describe '#attack_aimed firing' do
+      # The shot goes to a live creature by id, last in the command.
+      before(:each) do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
+      end
+
       let(:arrow_fired) do
         '<pushStream id="combat" />&lt; You fire a blunt-tipped arrow with maroon stripes at a jeol moradu.  A jeol moradu dodges.  '
       end
@@ -7662,11 +7675,11 @@ RSpec.describe AttackProcess do
 
       it "sends 'shoot', stows the arrow, clears the aim queue and marks the bow unloaded" do
         gs = ready_bow
-        sent = game_answers('shoot' => arrow_fired, 'stow my arrow' => 'You put your arrow in your quiver.')
+        sent = game_answers('shoot #46502818' => arrow_fired, 'stow my arrow' => 'You put your arrow in your quiver.')
 
         build_attack.send(:attack_aimed, nil, gs)
 
-        expect(sent).to eq(['shoot', 'stow my arrow'])
+        expect(sent).to eq(['shoot #46502818', 'stow my arrow'])
         expect(gs).to have_received(:action_taken)
         expect(gs).to have_received(:clear_aim_queue)
         expect(gs).to have_received(:loaded=).with(false)
@@ -7675,78 +7688,83 @@ RSpec.describe AttackProcess do
       it 'shoots before the firing timer when the game says the best shot is ready' do
         Flags['ct-ranged-ready'] = true
         gs = ready_bow
-        sent = game_answers('shoot' => arrow_fired, 'stow my arrow' => 'You put your arrow in your quiver.')
+        sent = game_answers('shoot #46502818' => arrow_fired, 'stow my arrow' => 'You put your arrow in your quiver.')
 
         build_attack(firing_timer: Time.now + 60).send(:attack_aimed, nil, gs)
 
-        expect(sent).to eq(['shoot', 'stow my arrow'])
+        expect(sent).to eq(['shoot #46502818', 'stow my arrow'])
       end
 
       # The snipe and poach lines are the fire line with the verb changed; no log line is quoted.
       it 'snipes with the stealth aimed action when ranged stealth is on and the hide works' do
         allow(DRC).to receive(:hide?).and_return(true)
         gs = ready_bow(use_stealth_ranged?: true)
-        sent = game_answers('snipe' => arrow_fired.sub('You fire', 'You snipe'), 'stow my arrow' => 'You put your arrow in your quiver.')
+        sent = game_answers('snipe #46502818' => arrow_fired.sub('You fire', 'You snipe'), 'stow my arrow' => 'You put your arrow in your quiver.')
 
         build_attack(stealth_attack_aimed_action: 'snipe').send(:attack_aimed, nil, gs)
 
-        expect(sent).to eq(['snipe', 'stow my arrow'])
+        expect(sent).to eq(['snipe #46502818', 'stow my arrow'])
       end
 
       it 'poaches with the stealth aimed action when stealth attacks are on and the hide works' do
         allow(DRC).to receive(:hide?).and_return(true)
         gs = ready_bow(use_stealth_attack?: true)
-        sent = game_answers('poach' => arrow_fired.sub('You fire', 'You poach'), 'stow my arrow' => 'You put your arrow in your quiver.')
+        sent = game_answers('poach #46502818' => arrow_fired.sub('You fire', 'You poach'), 'stow my arrow' => 'You put your arrow in your quiver.')
 
         build_attack(stealth_attack_aimed_action: 'poach').send(:attack_aimed, nil, gs)
 
-        expect(sent).to eq(['poach', 'stow my arrow'])
+        expect(sent).to eq(['poach #46502818', 'stow my arrow'])
       end
 
       it "sends a plain 'shoot' when the hide for a snipe fails" do
         allow(DRC).to receive(:hide?).and_return(false)
         gs = ready_bow(use_stealth_ranged?: true)
-        sent = game_answers('shoot' => arrow_fired, 'stow my arrow' => 'You put your arrow in your quiver.')
+        sent = game_answers('shoot #46502818' => arrow_fired, 'stow my arrow' => 'You put your arrow in your quiver.')
 
         build_attack(stealth_attack_aimed_action: 'snipe').send(:attack_aimed, nil, gs)
 
-        expect(sent).to eq(['shoot', 'stow my arrow'])
+        expect(sent).to eq(['shoot #46502818', 'stow my arrow'])
       end
 
       it 'counts a shot that passes through an incorporeal creature as an action, and stows the arrow from your feet' do
         gs = ready_bow
-        sent = game_answers('shoot'         => 'Your blunt-tipped arrow passes through the black zephyr with no effect and falls to your feet!',
-                            'stow my arrow' => 'You pick up a blunt-tipped arrow.')
+        sent = game_answers('shoot #46502818' => 'Your blunt-tipped arrow passes through the black zephyr with no effect and falls to your feet!',
+                            'stow my arrow'   => 'You pick up a blunt-tipped arrow.')
 
         build_attack.send(:attack_aimed, nil, gs)
 
-        expect(sent).to eq(['shoot', 'stow my arrow'])
+        expect(sent).to eq(['shoot #46502818', 'stow my arrow'])
         expect(gs).to have_received(:action_taken)
       end
 
       it 'stows both arrows of a dual load, one at a time' do
         gs = ready_bow(dual_load?: true)
-        sent = game_answers('shoot' => arrow_fired, 'stow my arrow' => 'You pick up a blunt-tipped arrow.')
+        sent = game_answers('shoot #46502818' => arrow_fired, 'stow my arrow' => 'You pick up a blunt-tipped arrow.')
 
         build_attack.send(:attack_aimed, nil, gs)
 
-        expect(sent).to eq(['shoot', 'stow my arrow', 'stow my arrow'])
+        expect(sent).to eq(['shoot #46502818', 'stow my arrow', 'stow my arrow'])
       end
 
       # Constructed fire line, after the script's own 'senci stone shard' note: the
       # ammo stowed is the first and last word of the noun the fire line named.
       it 'stows two-word ammo by both its words' do
         gs = ready_bow(weapon_skill: 'Slings', weapon_name: 'sling')
-        sent = game_answers('shoot'               => '<pushStream id="combat" />&lt; You fire a senci stone shard at a jeol moradu.',
+        sent = game_answers('shoot #46502818'     => '<pushStream id="combat" />&lt; You fire a senci stone shard at a jeol moradu.',
                             'stow my stone shard' => 'You put your stone shard in your pouch.')
 
         build_attack.send(:attack_aimed, nil, gs)
 
-        expect(sent).to eq(['shoot', 'stow my stone shard'])
+        expect(sent).to eq(['shoot #46502818', 'stow my stone shard'])
       end
     end
 
     describe '#attack_aimed after a powershot' do
+      # The shot goes to a live creature by id, last in the command.
+      before(:each) do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
+      end
+
       # An unloaded bow that loads at once; the charged maneuver stands in for the game.
       def bow_to_load(dual_load:)
         state = { loaded: false }
@@ -7770,13 +7788,13 @@ RSpec.describe AttackProcess do
         gs = bow_to_load(dual_load: true)
         powershot_firing(gs, 'powershot')
         # A real single-load reply stands in for the dual-load one: the load replies are read by their opening words.
-        sent = game_answers('load arrows'   => 'You reach down to your feet to load the Nisha shortbow with your last blunt-tipped arrow.',
-                            'stow my arrow' => 'You put your arrow in your quiver.',
-                            'shoot'         => '<pushStream id="combat" />&lt; You fire a blunt-tipped arrow with maroon stripes at a jeol moradu.')
+        sent = game_answers('load arrows'     => 'You reach down to your feet to load the Nisha shortbow with your last blunt-tipped arrow.',
+                            'stow my arrow'   => 'You put your arrow in your quiver.',
+                            'shoot #46502818' => '<pushStream id="combat" />&lt; You fire a blunt-tipped arrow with maroon stripes at a jeol moradu.')
 
         build_attack.send(:attack_aimed, 'powershot', gs)
 
-        expect(sent).to eq(['load arrows', 'stow my arrow', 'shoot', 'stow my arrow', 'stow my arrow'])
+        expect(sent).to eq(['load arrows', 'stow my arrow', 'shoot #46502818', 'stow my arrow', 'stow my arrow'])
         expect(gs.loaded).to be false
       end
 
@@ -7793,15 +7811,257 @@ RSpec.describe AttackProcess do
     end
 
     describe '#aim' do
-      it "sends 'aim' and clears the aim queue when nothing is there to aim at" do
+      # The aim goes to a live creature by id, last in the command.
+      before(:each) do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
+      end
+
+      it "sends 'aim #<id>' and clears the aim queue when the game answers there is nothing to aim at" do
         gs = gs_double(clear_aim_queue: nil, 'loaded=': nil)
-        sent = game_answers('aim' => 'Face what?')
+        sent = game_answers('aim #46502818' => 'Face what?')
 
         build_attack.send(:aim, gs)
 
-        expect(sent).to eq(['aim'])
+        expect(sent).to eq(['aim #46502818'])
         expect(gs).to have_received(:clear_aim_queue)
         expect(gs).not_to have_received(:loaded=)
+      end
+    end
+
+    # AIM, the shot and the actions between them name a live creature by id, last: the
+    # creature the last aim named while it can still be picked, else the first live one.
+    # The fire lines are the game's (hunt logs, 2026-12) and so is the out-of-reach line;
+    # the aim, 'isn't loaded' and 'How can you snipe' replies use the wording the script
+    # matches, not logged lines.
+    describe 'aiming and shooting at a creature by id' do
+      let(:stone_fired) do
+        '<pushStream id="combat" />&lt; You fire a blunt stone with saffron banding at a jeol moradu.  ' \
+          'A jeol moradu badly fails to block with its meaty flesh.'
+      end
+      let(:fired_at_another) { 'You were aiming at a different target, but you fire anyway.' }
+
+      def moradu(id, **flags)
+        Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+      end
+
+      # A sling whose shot is due, ready for #shoot_aimed.
+      def ready_sling(**attrs)
+        gs_double(weapon_skill: 'Slings', weapon_name: 'sling', dual_load?: false, clear_aim_queue: nil, 'loaded=': nil, **attrs)
+      end
+
+      describe '#aim' do
+        it 'aims at the first live creature, passing over an ignored and a hidden one' do
+          pet = Lich::DragonRealms::CreatureInstance.new(905, 'warrior', 'lean alfar warrior')
+          Lich::DragonRealms::Creature._set_room([pet, moradu(46502830, statuses: ['hidden']), moradu(46502818)])
+          sent = game_answers('aim #46502818' => 'You begin to target a jeol moradu.')
+
+          build_attack.send(:aim, ready_sling(ignored_npcs: ['alfar warrior']))
+
+          expect(sent).to eq(['aim #46502818'])
+        end
+
+        it 'sends nothing, clears the aim queue and leaves the weapon loaded when no creature can be picked' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502830, statuses: ['hidden'])])
+          gs = ready_sling
+          sent = game_answers
+
+          build_attack.send(:aim, gs)
+
+          expect(sent).to be_empty
+          expect(gs).to have_received(:clear_aim_queue)
+          expect(gs).not_to have_received(:loaded=)
+        end
+
+        it 'aims again at the next live creature when the first dies during the wait before a retry' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502818), moradu(46502830)])
+          attack = build_attack
+          allow(attack).to receive(:pause) do
+            Lich::DragonRealms::Creature._set_room([moradu(46502818, dead: true), moradu(46502830)])
+          end
+          sent = game_answers('aim #46502818' => "Strangely, you don't feel like fighting right now.",
+                              'aim #46502830' => 'You begin to target a jeol moradu.')
+
+          attack.send(:aim, ready_sling)
+
+          expect(sent).to eq(['aim #46502818', 'aim #46502830'])
+        end
+
+        it 'keeps aiming at the creature it aimed at when another comes first in the roster' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502830, statuses: ['hidden']), moradu(46502818)])
+          attack = build_attack
+          sent = game_answers('aim #46502818' => 'You begin to target a jeol moradu.')
+          attack.send(:aim, ready_sling)
+          Lich::DragonRealms::Creature._set_room([moradu(46502830), moradu(46502818)])
+
+          attack.send(:aim, ready_sling)
+
+          expect(sent).to eq(['aim #46502818', 'aim #46502818'])
+        end
+      end
+
+      describe '#shoot_aimed' do
+        it 'shoots the creature the aim named, not the first in the roster' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502830, statuses: ['hidden']), moradu(46502818)])
+          attack = build_attack
+          sent = game_answers('aim #46502818' => 'You begin to target a jeol moradu.', 'shoot #46502818' => stone_fired)
+          attack.send(:aim, ready_sling)
+          Lich::DragonRealms::Creature._set_room([moradu(46502830), moradu(46502818)])
+
+          attack.send(:shoot_aimed, 'shoot', ready_sling)
+
+          expect(sent).to eq(['aim #46502818', 'shoot #46502818', 'stow my stone'])
+        end
+
+        it 'does not take the creature of an aim the game refused as the aimed one' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502830, statuses: ['hidden']), moradu(46502818)])
+          attack = build_attack
+          sent = game_answers('aim #46502818' => "The sling isn't loaded!", 'shoot #46502830' => stone_fired)
+          attack.send(:aim, ready_sling)
+          Lich::DragonRealms::Creature._set_room([moradu(46502830), moradu(46502818)])
+
+          attack.send(:shoot_aimed, 'shoot', ready_sling)
+
+          expect(sent).to eq(['aim #46502818', 'shoot #46502830', 'stow my stone'])
+        end
+
+        it 'takes a snap shot at the next live creature when the aimed one died, and counts it' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502818), moradu(46502830)])
+          attack = build_attack
+          answers = game_answers('aim #46502818' => 'You begin to target a jeol moradu.', 'shoot #46502830' => fired_at_another)
+          attack.send(:aim, ready_sling)
+          Lich::DragonRealms::Creature._set_room([moradu(46502818, dead: true), moradu(46502830)])
+          gs = ready_sling
+
+          attack.send(:shoot_aimed, 'shoot', gs)
+
+          expect(answers).to eq(['aim #46502818', 'shoot #46502830'])
+          expect(gs).to have_received(:action_taken)
+        end
+
+        it 'sends nothing, counts nothing, stows nothing and waits for no roundtime when no creature can be picked' do
+          Lich::DragonRealms::Creature._set_room([])
+          attack = build_attack
+          gs = ready_sling
+          sent = game_answers
+
+          attack.send(:shoot_aimed, 'shoot', gs)
+
+          expect(sent).to be_empty
+          expect(gs).not_to have_received(:action_taken)
+          expect(attack).not_to have_received(:waitrt?)
+        end
+
+        it 'snipes by id, then falls back to a plain shoot by id when the snipe is refused' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+          gs = ready_sling
+          sent = game_answers('snipe #46502818' => 'How can you snipe', 'shoot #46502818' => stone_fired)
+
+          build_attack.send(:shoot_aimed, 'snipe', gs)
+
+          expect(sent).to eq(['snipe #46502818', 'shoot #46502818', 'stow my stone'])
+          expect(gs).to have_received(:action_taken).once
+        end
+
+        {
+          'the fire line'                => '<pushStream id="combat" />&lt; You fire a blunt stone with saffron banding at a jeol moradu.',
+          'the fire-at-another-creature' => 'You were aiming at a different target, but you fire anyway.'
+        }.each do |shape, line|
+          it "counts the shot on #{shape}" do
+            Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+            gs = ready_sling
+            game_answers('shoot #46502818' => line)
+
+            build_attack.send(:shoot_aimed, 'shoot', gs)
+
+            expect(gs).to have_received(:action_taken)
+          end
+        end
+
+        {
+          'say' => 'Mallory says, "You fire at the moradu!"',
+          'ESP' => '[General][Mallory] "you snipe it, I will poach the rest"'
+        }.each do |shape, line|
+          it "does not count another player's #{shape} quoting a shot as the shot" do
+            Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+            gs = ready_sling
+            game_answers('shoot #46502818' => line)
+
+            build_attack.send(:shoot_aimed, 'shoot', gs)
+
+            expect(gs).not_to have_received(:action_taken)
+          end
+        end
+      end
+
+      describe 'the actions while aiming' do
+        it 'sends the Tactics actions at the aimed creature by id' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502830, statuses: ['hidden']), moradu(46502818)])
+          attack = build_attack
+          sent = game_answers('aim #46502818' => 'You begin to target a jeol moradu.')
+          attack.send(:aim, ready_sling)
+          Lich::DragonRealms::Creature._set_room([moradu(46502830), moradu(46502818)])
+
+          $tactics_actions.each { |action| attack.send(:execute_aiming_action?, action, ready_sling) }
+
+          expect(sent).to eq(['aim #46502818', 'bob #46502818', 'weave #46502818', 'circle #46502818'])
+        end
+
+        it 'sends nothing and stops the actions when no creature can be picked' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502830, statuses: ['hidden'])])
+          sent = game_answers
+
+          result = build_attack.send(:execute_aiming_action?, 'lob left', ready_sling)
+
+          expect(result).to be false
+          expect(sent).to be_empty
+        end
+
+        # 'You must be closer to use tactical abilities on your opponent.' is the game's
+        # answer to bob #id at pole range (probe, 2026-12-12).
+        it 'engages and goes on when a Tactics action at an id is out of reach' do
+          Lich::DragonRealms::Creature._set_room([moradu(46511648)])
+          gs = ready_sling
+          sent = game_answers('weave #46511648' => 'You must be closer to use tactical abilities on your opponent.')
+
+          result = build_attack.send(:execute_aiming_action?, 'weave', gs)
+
+          expect(sent).to eq(['weave #46511648'])
+          expect(gs).to have_received(:engage)
+          expect(result).to be true
+        end
+
+        it 'gives an attack filler the aimed id and leaves the get and stow fillers bare' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+          gs = ready_sling(aiming_trainables: [], loaded: true, next_aim_action: 'get my rock;throw left;stow my rock')
+          sent = game_answers
+
+          build_attack(firing_timer: Time.now + 60).send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['get my rock', 'throw left #46502818', 'stow my rock'])
+        end
+
+        it 'sends an attack filler to the aimed creature when another comes first in the roster' do
+          Lich::DragonRealms::Creature._set_room([moradu(46502830, statuses: ['hidden']), moradu(46502818)])
+          # The aim starts the firing timer, a minute before the shot.
+          attack = build_attack(firing_delay: 60)
+          sent = game_answers('aim #46502818' => 'You begin to target a jeol moradu.')
+          attack.send(:aim, ready_sling)
+          Lich::DragonRealms::Creature._set_room([moradu(46502830), moradu(46502818)])
+
+          attack.send(:attack_aimed, nil, ready_sling(aiming_trainables: [], loaded: true, next_aim_action: 'jab'))
+
+          expect(sent).to eq(['aim #46502818', 'jab #46502818'])
+        end
+
+        it 'skips an attack filler, and sends the rest, when no creature can be picked' do
+          Lich::DragonRealms::Creature._set_room([])
+          gs = ready_sling(aiming_trainables: [], loaded: true, next_aim_action: 'get my rock;throw left;stow my rock')
+          sent = game_answers
+
+          build_attack(firing_timer: Time.now + 60).send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['get my rock', 'stow my rock'])
+        end
       end
     end
 
@@ -23412,6 +23672,64 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
   end
 end
 
+# CTTargets picking a preferred creature first: the creature an aim named, which
+# the shot and the actions while aiming keep to while it can still be picked.
+RSpec.describe 'CTTargets picking a preferred creature' do
+  include GameLineFeed
+
+  def moradu(id, **flags)
+    Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+  end
+
+  describe '.pickable with prefer:' do
+    it 'picks the preferred creature over the first one' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+
+      expect(CTTargets.pickable([], prefer: 902).id).to eq(902)
+    end
+
+    {
+      'dead'    => [{ dead: true }, []],
+      'hidden'  => [{ statuses: ['hidden'] }, []],
+      'skipped' => [{}, [902]],
+      'gone'    => [nil, []]
+    }.each do |shape, (flags, skip_ids)|
+      it "picks the first creature when the preferred one is #{shape}" do
+        Lich::DragonRealms::Creature._set_room([moradu(901), *(flags ? [moradu(902, **flags)] : [])])
+
+        expect(CTTargets.pickable([], skip_ids, prefer: 902).id).to eq(901)
+      end
+    end
+
+    it 'picks the first creature when an ignored_npcs entry names the preferred one' do
+      pet = Lich::DragonRealms::CreatureInstance.new(902, 'warrior', 'lean alfar warrior')
+      Lich::DragonRealms::Creature._set_room([moradu(901), pet])
+
+      expect(CTTargets.pickable(['alfar warrior'], prefer: 902).id).to eq(901)
+    end
+
+    it 'picks the first creature with no preference' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
+
+      expect(CTTargets.pickable([], prefer: nil).id).to eq(901)
+    end
+  end
+
+  describe '.at_live with prefer:' do
+    it 'sends to the preferred creature, then to the first other one once it answers gone, never back' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902), moradu(903)])
+      sent = []
+
+      CTTargets.at_live([], 'face', prefer: 902) do |creature|
+        sent << creature.id
+        'Face what?'
+      end
+
+      expect(sent).to eq([902, 901, 903])
+    end
+  end
+end
+
 # CTTargets and creatures whose name has not arrived yet. <crtrStatus>
 # registers a creature by id first, with no noun and no name; the name comes
 # later from the room objects or assess. Until then no ignored_npcs entry can
@@ -30268,17 +30586,19 @@ RSpec.describe 'Retry caps inside one tick' do
     before(:each) do
       Flags.add('ct-ranged-ammo', 'ammo')
       allow(DRC).to receive(:message)
+      # Each aim and shot names this creature by id, last.
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
     end
 
     describe '#aim' do
       it "gives up after 3 retries a second apart when the game keeps saying you can't move" do
         attack = build_attack
-        game_state = instance_double(GameState, 'loaded=': nil)
+        game_state = instance_double(GameState, 'loaded=': nil, ignored_npcs: [])
         sent = record_bput(default: "You don't seem to be able to move to do that")
 
         attack.send(:aim, game_state)
 
-        expect(sent).to eq(['aim'] * 4)
+        expect(sent).to eq(['aim #46502818'] * 4)
         expect(attack).to have_received(:pause).with(1).exactly(3).times
         expect(DRC).to have_received(:message).with(/Could not aim after 4 tries/)
       end
@@ -30286,7 +30606,7 @@ RSpec.describe 'Retry caps inside one tick' do
       it 'marks the weapon for a reload check on the next tick when it gives up' do
         attack = build_attack
         attack.instance_variable_set(:@firing_check, 2)
-        game_state = instance_double(GameState, 'loaded=': nil)
+        game_state = instance_double(GameState, 'loaded=': nil, ignored_npcs: [])
         record_bput(default: "Strangely, you don't feel like fighting right now")
 
         attack.send(:aim, game_state)
@@ -30297,9 +30617,9 @@ RSpec.describe 'Retry caps inside one tick' do
 
       it 'prints the give-up message once until an aim succeeds' do
         attack = build_attack
-        game_state = instance_double(GameState, 'loaded=': nil)
+        game_state = instance_double(GameState, 'loaded=': nil, ignored_npcs: [])
         stuck = "Strangely, you don't feel like fighting right now"
-        record_bput('aim' => [stuck, stuck, stuck, stuck, stuck, stuck, stuck, stuck, 'You begin to target', stuck])
+        record_bput('aim #46502818' => [stuck, stuck, stuck, stuck, stuck, stuck, stuck, stuck, 'You begin to target', stuck])
 
         2.times { attack.send(:aim, game_state) }
         expect(DRC).to have_received(:message).with(/Could not aim/).once
@@ -30310,12 +30630,12 @@ RSpec.describe 'Retry caps inside one tick' do
 
       it 'aims once the status clears within the retries' do
         attack = build_attack
-        game_state = instance_double(GameState, 'loaded=': nil)
-        sent = record_bput('aim' => ["Strangely, you don't feel like fighting right now", 'You begin to target'])
+        game_state = instance_double(GameState, 'loaded=': nil, ignored_npcs: [])
+        sent = record_bput('aim #46502818' => ["Strangely, you don't feel like fighting right now", 'You begin to target'])
 
         attack.send(:aim, game_state)
 
-        expect(sent).to eq(%w[aim aim])
+        expect(sent).to eq(['aim #46502818'] * 2)
         expect(game_state).to have_received(:loaded=).with(true)
         expect(DRC).not_to have_received(:message)
       end
@@ -30324,12 +30644,12 @@ RSpec.describe 'Retry caps inside one tick' do
     describe '#shoot_aimed' do
       it "gives up after 3 retries a second apart when the game keeps saying you don't feel like fighting" do
         attack = build_attack
-        game_state = instance_double(GameState, action_taken: nil)
+        game_state = instance_double(GameState, action_taken: nil, ignored_npcs: [])
         sent = record_bput(default: "Strangely, you don't feel like fighting right now")
 
         attack.send(:shoot_aimed, 'shoot', game_state)
 
-        expect(sent).to eq(['shoot'] * 4)
+        expect(sent).to eq(['shoot #46502818'] * 4)
         expect(attack).to have_received(:pause).with(1).exactly(3).times
         expect(DRC).to have_received(:message).with(/Could not shoot after 4 tries/)
         expect(game_state).not_to have_received(:action_taken)
@@ -30337,35 +30657,35 @@ RSpec.describe 'Retry caps inside one tick' do
 
       it 'stops swapping when the weapon keeps reporting it is not in the right hand' do
         attack = build_attack
-        game_state = instance_double(GameState, action_taken: nil)
+        game_state = instance_double(GameState, action_taken: nil, ignored_npcs: [])
         allow(attack).to receive(:fput).with('swap right').and_return('You swap')
         sent = record_bput(default: 'That weapon must be in your right hand to fire')
 
         attack.send(:shoot_aimed, 'shoot', game_state)
 
-        expect(sent).to eq(['shoot'] * 4)
+        expect(sent).to eq(['shoot #46502818'] * 4)
         expect(attack).to have_received(:fput).with('swap right').exactly(3).times
       end
 
       it 'counts the snipe-to-shoot fallback against the same retry budget' do
         attack = build_attack
-        game_state = instance_double(GameState, action_taken: nil)
-        sent = record_bput('snipe' => 'How can you snipe', 'shoot' => "Strangely, you don't feel like fighting right now")
+        game_state = instance_double(GameState, action_taken: nil, ignored_npcs: [])
+        sent = record_bput('snipe #46502818' => 'How can you snipe', 'shoot #46502818' => "Strangely, you don't feel like fighting right now")
 
         attack.send(:shoot_aimed, 'snipe', game_state)
 
-        expect(sent).to eq(%w[snipe shoot shoot shoot])
+        expect(sent).to eq(['snipe #46502818', 'shoot #46502818', 'shoot #46502818', 'shoot #46502818'])
         expect(DRC).to have_received(:message).with(/\A\*\*\* combat-trainer: Could not shoot after 4 tries/).once
       end
 
       it 'falls back to a plain shoot once when a snipe is refused' do
         attack = build_attack
-        game_state = instance_double(GameState, action_taken: nil)
-        sent = record_bput('snipe' => 'How can you snipe', 'shoot' => 'You fire')
+        game_state = instance_double(GameState, action_taken: nil, ignored_npcs: [])
+        sent = record_bput('snipe #46502818' => 'How can you snipe', 'shoot #46502818' => 'You fire')
 
         attack.send(:shoot_aimed, 'snipe', game_state)
 
-        expect(sent).to eq(%w[snipe shoot])
+        expect(sent).to eq(['snipe #46502818', 'shoot #46502818'])
         expect(game_state).to have_received(:action_taken).once
       end
     end
