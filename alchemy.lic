@@ -30,10 +30,9 @@ class Alchemy
   def initialize
     arg_definitions = [
       [
-        { name: 'target', regex: /\w+/, description: 'Ingredient or recipe.' },
+        { name: 'target', regex: /\w+/, description: 'Ingredient, as data/base-ingredients.yaml names it.' },
         { name: 'forage', regex: /forage/i, optional: true },
         { name: 'prepare', regex: /prepare/i, optional: true },
-        { name: 'craft', regex: /craft/i, optional: true },
         { name: 'herb_quantity_needed', regex: /\d+/, optional: true, description: 'Used to calculate required herbs to forage and process.' },
         { name: 'debug', regex: /debug/i, optional: true }
       ]
@@ -41,8 +40,10 @@ class Alchemy
 
     args = parse_args(arg_definitions)
 
-    echo "*** incorrect arguments ***" if args.craft && (args.forage || args.prepare)
-    exit if args.craft && (args.forage || args.prepare)
+    unless args.forage || args.prepare
+      DRC.message('Alchemy: say forage, prepare or both, e.g. ;alchemy nemoih forage prepare')
+      exit
+    end
 
     settings = get_settings
     hometown = settings.force_crafting_town || settings.hometown
@@ -56,7 +57,11 @@ class Alchemy
     @debug = args.debug
     @herb_quantity_needed = args.herb_quantity_needed.to_i
 
-    ingredient = get_data('ingredients').ingredients.find { |each_ingredient| each_ingredient['name'] =~ /#{args.target}/i } unless args.craft
+    ingredient = find_ingredient(args.target)
+    unless ingredient
+      DRC.message("Alchemy: no ingredient matching '#{args.target}' in data/base-ingredients.yaml.")
+      exit
+    end
     # One inventory feed snapshot for the whole run: every stack this run
     # makes or moves passes through a hand, where its id is read and kept
     # (the foraged stacks in @foraged, for a forage and prepare in one run).
@@ -72,6 +77,17 @@ class Alchemy
     forage_ingredient(ingredient) if args.forage
     # Prepare call section
     prepare_ingredient(ingredient) if args.prepare
+  end
+
+  # The first data/base-ingredients.yaml ingredient whose name contains
+  # +target+, ignoring case: "nemoih" finds "nemoih root". The target is
+  # matched as text, so a stray "(" or "[" can't raise a RegexpError.
+  #
+  # @param target [String] the name, or part of it, as typed
+  # @return [Hash, nil] the ingredient, or nil when none matches
+  def find_ingredient(target)
+    pattern = /#{Regexp.escape(target.to_s)}/i
+    get_data('ingredients').ingredients.find { |each_ingredient| each_ingredient['name'] =~ pattern }
   end
 
   def forage_ingredient(ingredient)
