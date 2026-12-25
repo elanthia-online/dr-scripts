@@ -24194,6 +24194,21 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
     end
   end
 
+  describe '.target_reply for ANALYZE at an id the game does not know' do
+    it 'reads "Analyze what?" as the id being gone' do
+      expect(CTTargets.target_reply('analyze', 'Analyze what?')).to eq(:gone)
+    end
+
+    it 'keeps "Analyze what?" to ANALYZE' do
+      expect(CTTargets.target_reply('face', 'Analyze what?')).to be_nil
+    end
+
+    it 'is nil when another player quotes "Analyze what?", by speech or ESP' do
+      expect(CTTargets.target_reply('analyze', 'Evro says, "Analyze what?"')).to be_nil
+      expect(CTTargets.target_reply('analyze', '[General][Evro] "Analyze what?"')).to be_nil
+    end
+  end
+
   describe '.at_live' do
     it 'sends to the first live creature and returns it with the reply' do
       Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
@@ -31069,47 +31084,146 @@ RSpec.describe TrainerProcess, '#observe' do
   end
 end
 
-# TrainerProcess#analyze turns to a live creature by id after "Analyze what?"
-# and reads FACE's reply from the game line, so the patterns it waits for
-# decide whether the turn counts.
-RSpec.describe TrainerProcess, '#analyze FACE reply' do
+# TrainerProcess#analyze names a live creature by id, `analyze #<id>`, and reads
+# the game's reply line, so the patterns it waits for decide what it does next.
+# The out-of-reach and weakness lines are the game's own (the id probe at the
+# jeol moradus); the massive opening, no holes and "Analyze what?" lines are the
+# script's own pattern text, as no log line is quoted for them.
+RSpec.describe TrainerProcess, '#analyze by id' do
   include GameLineFeed
 
   before(:each) { ct_setup }
 
-  def analyze_with_face_lines(face_lines)
+  # Analyzes with +lines_by_command+ as the game's lines after each command (an
+  # Array of Arrays gives one reply's lines per send, then repeats the last).
+  # Returns the commands sent and the game state.
+  def analyze_with_lines(lines_by_command)
     trainer = TrainerProcess.allocate
     trainer.instance_variable_set(:@analyze_retry_count, 0)
     trainer.instance_variable_set(:@combat_training_abilities_target, 32)
     trainer.instance_variable_set(:@ignored_npcs, [])
     allow(trainer).to receive(:waitrt?)
     allow(DRSkill).to receive(:getxp).with('Tactics').and_return(0)
+    allow(DRC).to receive(:message)
     game_state = instance_double(GameState, can_engage?: true, engage: nil)
-    lines = { 'analyze' => ['Analyze what?', 'Roundtime: 1 sec.'], 'face #46502830' => face_lines }
     sent = []
     allow(DRC).to receive(:bput) do |command, *patterns|
       sent << command
-      game_reply([lines[command].size > 1 ? lines[command].shift : lines[command].first], patterns)
+      replies = lines_by_command.fetch(command)
+      game_reply(replies.size > 1 ? replies.shift : replies.first, patterns)
     end
     trainer.send(:analyze, game_state, 0)
     [sent, game_state]
   end
 
-  it 'analyzes again when the game line says it turned to the creature' do
-    Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502830, 'moradu', 'jeol moradu')])
+  def moradu(id)
+    Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
+  end
 
-    sent, game_state = analyze_with_face_lines(['You turn to face a jeol moradu, leaving the jeol moradu on your flank at melee!'])
+  it 'engages, and sends nothing more, when the creature is out of reach' do
+    Lich::DragonRealms::Creature._set_room([moradu(46511648)])
 
-    expect(sent).to eq(['analyze', 'face #46502830', 'analyze'])
+    sent, game_state = analyze_with_lines('analyze #46511648' => [['You must be closer to use tactical abilities on your opponent.']])
+
+    expect(sent).to eq(['analyze #46511648'])
+    expect(game_state).to have_received(:engage).once
+  end
+
+  it 'analyzes the same creature again after a revealed weakness, until the massive opening' do
+    Lich::DragonRealms::Creature._set_room([moradu(46511652), moradu(46511660)])
+    weakness = ["You reveal a moderate weakness in a jeol moradu's defense.", 'Roundtime: 1 sec.']
+    opening = ['Your analysis reveals a massive opening', 'Roundtime: 1 sec.']
+
+    sent, = analyze_with_lines('analyze #46511652' => [weakness, opening])
+
+    expect(sent).to eq(['analyze #46511652', 'analyze #46511652'])
+  end
+
+  it 'analyzes the next creature by id after the game answers "Analyze what?"' do
+    Lich::DragonRealms::Creature._set_room([moradu(46511652), moradu(46511660)])
+
+    sent, game_state = analyze_with_lines('analyze #46511652' => [['Analyze what?']],
+                                          'analyze #46511660' => [['You fail to find any holes', 'Roundtime: 1 sec.']])
+
+    expect(sent).to eq(['analyze #46511652', 'analyze #46511660'])
     expect(game_state).not_to have_received(:engage)
   end
 
-  it 'does not count it as a turn when another player says the turn line' do
-    Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502830, 'moradu', 'jeol moradu')])
+  it 'does not drop the creature when another player says "Analyze what?"' do
+    Lich::DragonRealms::Creature._set_room([moradu(46511652), moradu(46511660)])
 
-    sent, = analyze_with_face_lines(['Evro says, "You turn to face a jeol moradu."'])
+    sent, = analyze_with_lines('analyze #46511652' => [['Evro says, "Analyze what?"']])
 
-    expect(sent).to eq(['analyze', 'face #46502830'])
+    expect(sent).to eq(['analyze #46511652'])
+  end
+end
+
+# TrainerProcess#analyze picks the creature to analyze right before each send,
+# from the live, hostile creatures, so a creature that died or left since the
+# last send is not named.
+RSpec.describe TrainerProcess, '#analyze picks a live creature before each send' do
+  before(:each) { ct_setup }
+
+  def build_trainer
+    trainer = TrainerProcess.allocate
+    trainer.instance_variable_set(:@analyze_retry_count, 3)
+    trainer.instance_variable_set(:@combat_training_abilities_target, 32)
+    trainer.instance_variable_set(:@ignored_npcs, [])
+    allow(trainer).to receive(:waitrt?)
+    allow(DRSkill).to receive(:getxp).with('Tactics').and_return(0)
+    allow(DRC).to receive(:message)
+    trainer
+  end
+
+  def moradu(id, dead: false)
+    Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', dead: dead)
+  end
+
+  it 'passes over a dead creature' do
+    trainer = build_trainer
+    game_state = instance_double(GameState, can_engage?: true, engage: nil)
+    Lich::DragonRealms::Creature._set_room([moradu(801, dead: true), moradu(802)])
+    sent = []
+    allow(DRC).to receive(:bput) { |command, *_patterns| sent << command; 'roundtime' }
+
+    trainer.send(:analyze, game_state, 0)
+
+    expect(sent).to eq(['analyze #802'])
+  end
+
+  it 'names the next creature when the one it found no holes in dies before the retry' do
+    trainer = build_trainer
+    game_state = instance_double(GameState, can_engage?: true, engage: nil)
+    Lich::DragonRealms::Creature._set_room([moradu(801), moradu(802)])
+    sent = []
+    allow(DRC).to receive(:bput) do |command, *_patterns|
+      sent << command
+      next 'roundtime' unless sent.size == 1
+
+      Lich::DragonRealms::Creature._set_room([moradu(801, dead: true), moradu(802)])
+      'You fail to find any holes'
+    end
+
+    trainer.send(:analyze, game_state, 0)
+
+    expect(sent).to eq(['analyze #801', 'analyze #802'])
+  end
+
+  it 'sends nothing more, and engages, when the creature it found no holes in dies and none is left' do
+    trainer = build_trainer
+    game_state = instance_double(GameState, can_engage?: true, engage: nil)
+    Lich::DragonRealms::Creature._set_room([moradu(801)])
+    sent = []
+    allow(DRC).to receive(:bput) do |command, *_patterns|
+      sent << command
+      Lich::DragonRealms::Creature._set_room([moradu(801, dead: true)])
+      'You fail to find any holes'
+    end
+
+    trainer.send(:analyze, game_state, 0)
+
+    expect(sent).to eq(['analyze #801'])
+    expect(game_state).to have_received(:engage).once
   end
 end
 
@@ -31144,6 +31258,7 @@ RSpec.describe 'Retry caps inside one tick' do
       trainer.instance_variable_set(:@ignored_npcs, [])
       allow(trainer).to receive(:waitrt?)
       allow(DRSkill).to receive(:getxp).with('Tactics').and_return(0)
+      allow(DRC).to receive(:message)
       trainer
     end
 
@@ -31154,185 +31269,163 @@ RSpec.describe 'Retry caps inside one tick' do
       Lich::DragonRealms::Creature._set_room(visible + hiding)
     end
 
-    # A real FACE reply (Mahe at the jeol moradus).
-    def turn_line
-      'You turn to face a jeol moradu.'
-    end
-
-    it 'stops after combat_analyze_retry_count retries, sending no FACE, when every creature is hidden' do
+    it 'sends nothing and does not engage when every creature is hidden' do
       trainer = build_trainer(analyze_retry_count: 3)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
       seed_moradus(hidden: [801])
-      sent = record_bput('analyze' => 'Analyze what')
+      sent = record_bput({})
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze'] * 4)
+      expect(sent).to eq([])
       expect(game_state).not_to have_received(:engage)
     end
 
-    it 'engages and stops after combat_analyze_retry_count retries when there is no creature to face' do
+    it 'sends nothing and engages once when there is no creature to analyze' do
       trainer = build_trainer(analyze_retry_count: 2)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      sent = record_bput('analyze' => 'Analyze what')
+      sent = record_bput({})
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze'] * 3)
-      expect(game_state).to have_received(:engage).exactly(3).times
+      expect(sent).to eq([])
+      expect(game_state).to have_received(:engage).once
     end
 
-    it 'analyzes the creature once FACE turns to it' do
+    it 'analyzes the next creature after "Analyze what?" drops the first id' do
       trainer = build_trainer(analyze_retry_count: 3)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      seed_moradus(801)
-      sent = record_bput('analyze' => ['Analyze what', 'roundtime'], 'face #801' => turn_line)
+      seed_moradus(801, 802)
+      sent = record_bput('analyze #801' => 'Analyze what?', 'analyze #802' => 'roundtime')
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face #801', 'analyze'])
+      expect(sent).to eq(['analyze #801', 'analyze #802'])
     end
 
-    it 'analyzes the creature FACE turns to even with combat_analyze_retry_count 0' do
+    it 'analyzes the next creature after "Analyze what?" even with combat_analyze_retry_count 0' do
       trainer = build_trainer(analyze_retry_count: 0)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      seed_moradus(801)
-      sent = record_bput('analyze' => ['Analyze what', 'roundtime'], 'face #801' => turn_line)
+      seed_moradus(801, 802)
+      sent = record_bput('analyze #801' => 'Analyze what?', 'analyze #802' => 'roundtime')
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face #801', 'analyze'])
+      expect(sent).to eq(['analyze #801', 'analyze #802'])
     end
 
-    it 'does not count the first turn to a creature as a failed try' do
+    it 'does not count the first dropped id as a failed try' do
+      trainer = build_trainer(analyze_retry_count: 1)
+      game_state = instance_double(GameState, can_engage?: true, engage: nil)
+      seed_moradus(801, 802)
+      sent = record_bput('analyze #801' => 'Analyze what?', 'analyze #802' => 'You fail to find any holes')
+
+      trainer.send(:analyze, game_state, 0)
+
+      expect(sent).to eq(['analyze #801', 'analyze #802', 'analyze #802'])
+    end
+
+    it 'counts "no holes" retries at one creature against the limit' do
       trainer = build_trainer(analyze_retry_count: 1)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
       seed_moradus(801)
-      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'], 'face #801' => turn_line)
+      sent = record_bput('analyze #801' => 'You fail to find any holes')
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face #801', 'analyze', 'analyze'])
+      expect(sent).to eq(['analyze #801', 'analyze #801'])
     end
 
-    it 'counts hidden-only misses and "no holes" retries against one shared limit' do
-      trainer = build_trainer(analyze_retry_count: 1)
-      game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      seed_moradus(hidden: [801])
-      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'])
-
-      trainer.send(:analyze, game_state, 0)
-
-      expect(sent).to eq(['analyze', 'analyze'])
-    end
-
-    it 'still stops when every turn lands on a creature that answers "Analyze what?", turning to each id once' do
+    it 'still stops when every creature answers "Analyze what?", analyzing each id once' do
       trainer = build_trainer(analyze_retry_count: 3)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
       seed_moradus(801, 802, 803, 804, 805, 806)
-      sent = record_bput('analyze' => 'Analyze what', :default => turn_line)
+      sent = record_bput(default: 'Analyze what?')
 
       trainer.send(:analyze, game_state, 0)
 
-      # The first turn is free; every later turn in the same call counts.
-      expect(sent).to eq(['analyze', 'face #801', 'analyze', 'face #802', 'analyze', 'face #803',
-                          'analyze', 'face #804', 'analyze', 'face #805'])
+      # The first drop is free; every later drop in the same call counts.
+      expect(sent).to eq(['analyze #801', 'analyze #802', 'analyze #803', 'analyze #804', 'analyze #805'])
     end
 
-    it 'never turns to a creature the ignored_npcs setting names, such as a Guardian Spirit warrior' do
+    it 'never analyzes a creature the ignored_npcs setting names, such as a Guardian Spirit warrior' do
       trainer = build_trainer(analyze_retry_count: 0)
       trainer.instance_variable_set(:@ignored_npcs, ['alfar warrior'])
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
       Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'warrior', 'alfar warrior'),
                                               Lich::DragonRealms::CreatureInstance.new(802, 'moradu', 'jeol moradu')])
-      sent = record_bput('analyze' => ['Analyze what', 'roundtime'], :default => turn_line)
+      sent = record_bput(default: 'roundtime')
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face #802', 'analyze'])
+      expect(sent).to eq(['analyze #802'])
     end
 
-    it 'engages rather than turning back to a creature it already turned to in this call' do
+    it 'engages and gives up rather than analyzing a dropped id again' do
       trainer = build_trainer(analyze_retry_count: 3)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
       seed_moradus(801)
-      sent = record_bput('analyze' => 'Analyze what', 'face #801' => turn_line)
+      sent = record_bput('analyze #801' => 'Analyze what?')
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face #801'] + (['analyze'] * 4))
-      expect(game_state).to have_received(:engage).exactly(4).times
+      expect(sent).to eq(['analyze #801'])
+      expect(game_state).to have_received(:engage).once
     end
 
-    it 'gives only one free turn per call, even when a miss comes between turns' do
+    it 'gives only one free drop per call, even when a "no holes" miss comes between drops' do
       trainer = build_trainer(analyze_retry_count: 1)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      seed_moradus(801, 802)
-      # The second FACE gets no reply in time (a miss); the third turns.
-      sent = record_bput('analyze' => 'Analyze what', 'face #801' => turn_line, 'face #802' => ['', turn_line])
+      seed_moradus(801, 802, 803)
+      sent = record_bput('analyze #801' => 'Analyze what?', 'analyze #802' => ['You fail to find any holes', 'Analyze what?'])
 
       trainer.send(:analyze, game_state, 0)
 
-      # Free turn (0), miss (1), counted turn (2): stop.
-      expect(sent).to eq(['analyze', 'face #801', 'analyze', 'face #802', 'analyze', 'face #802'])
+      # Free drop (0), no holes (1), counted drop (2): stop.
+      expect(sent).to eq(['analyze #801', 'analyze #802', 'analyze #802'])
     end
 
-    it 'counts later turns even when a weakness comes between them (no uncapped turn/weakness cycle)' do
+    it 'counts later drops even when a weakness comes between them (no uncapped drop/weakness cycle)' do
       trainer = build_trainer(analyze_retry_count: 3)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
       weakness = 'You reveal a slight weakness'
       seed_moradus(801, 802, 803, 804, 805, 806)
-      sent = record_bput('analyze' => ['Analyze what', weakness] * 20, :default => turn_line)
+      sent = record_bput('analyze #801' => 'Analyze what?', default: [weakness, 'Analyze what?'] * 20)
 
       trainer.send(:analyze, game_state, 0)
 
-      # The first turn is free; the weakness keeps the count, and each later turn adds one.
-      expect(sent).to eq(['analyze', 'face #801'] + [802, 803, 804, 805].flat_map { |id| ['analyze', 'analyze', "face ##{id}"] })
+      # The first drop is free; the weakness keeps the count, and each later drop adds one.
+      expect(sent).to eq(['analyze #801'] + [802, 803, 804, 805].flat_map { |id| ["analyze ##{id}", "analyze ##{id}"] })
     end
 
-    it 'counts later turns even when a "no holes" miss comes between them' do
-      trainer = build_trainer(analyze_retry_count: 3)
-      game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      seed_moradus(801, 802, 803, 804)
-      sent = record_bput('analyze' => ['Analyze what', 'You fail to find any holes'] * 20, :default => turn_line)
-
-      trainer.send(:analyze, game_state, 0)
-
-      # Free turn (0), no holes (1), counted turn (2), no holes (3), counted turn (4): stop.
-      expect(sent).to eq(['analyze', 'face #801', 'analyze', 'analyze', 'face #802', 'analyze', 'analyze', 'face #803'])
-    end
-
-    it 'tells the player once per run when it gives up with nothing to face' do
+    it 'tells the player once per run when it gives up with no creature to analyze' do
       trainer = build_trainer(analyze_retry_count: 1)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      allow(DRC).to receive(:message)
       seed_moradus(hidden: [801])
-      record_bput('analyze' => 'Analyze what')
+      record_bput({})
 
       2.times { trainer.send(:analyze, game_state, 0) }
 
-      expect(DRC).to have_received(:message).with(/\A\*\*\* combat-trainer: analyze: found no target it could analyze after 2 tries/).once
+      expect(DRC).to have_received(:message).with(/\A\*\*\* combat-trainer: analyze: found no creature it could analyze \(hidden creatures\?\)/).once
     end
 
-    it 'words the give-up message to fit when every creature it turned to answered "Analyze what?"' do
+    it 'tells the player when every creature it tried answered "Analyze what?"' do
       trainer = build_trainer(analyze_retry_count: 0)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      allow(DRC).to receive(:message)
-      seed_moradus(801, 802)
-      sent = record_bput('analyze' => 'Analyze what', :default => turn_line)
+      seed_moradus(801, 802, 803)
+      sent = record_bput(default: 'Analyze what?')
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze', 'face #801', 'analyze', 'face #802'])
-      expect(DRC).to have_received(:message).with(/found no target it could analyze/).once
-      expect(DRC).not_to have_received(:message).with(/nothing to face/)
+      expect(sent).to eq(['analyze #801', 'analyze #802'])
+      expect(DRC).to have_received(:message).with(/found no creature it could analyze/).once
     end
 
     it 'gives up quietly when the last try found no holes' do
       trainer = build_trainer(analyze_retry_count: 1)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
-      allow(DRC).to receive(:message)
-      record_bput('analyze' => 'You fail to find any holes')
+      seed_moradus(801)
+      record_bput('analyze #801' => 'You fail to find any holes')
 
       trainer.send(:analyze, game_state, 0)
 
@@ -31343,11 +31436,12 @@ RSpec.describe 'Retry caps inside one tick' do
       trainer = build_trainer(analyze_retry_count: 1)
       game_state = instance_double(GameState, can_engage?: true, engage: nil)
       weakness = 'You reveal a slight weakness'
-      sent = record_bput('analyze' => [weakness, weakness, weakness, weakness, 'Your analysis reveals a massive opening'])
+      seed_moradus(801)
+      sent = record_bput('analyze #801' => [weakness, weakness, weakness, weakness, 'Your analysis reveals a massive opening'])
 
       trainer.send(:analyze, game_state, 0)
 
-      expect(sent).to eq(['analyze'] * 5)
+      expect(sent).to eq(['analyze #801'] * 5)
     end
   end
 
@@ -31471,9 +31565,9 @@ RSpec.describe 'Retry caps inside one tick' do
   end
 end
 
-# GameState#perform_analyze? (the barbarian and plain "analyze <combo>" path)
-# retried "You fail to find any" and an "Analyze what?" -> FACE NEXT turn by
-# recursion with no cap, let "You must be closer", "You need to hold" and a bput
+# GameState#perform_analyze? (the barbarian and plain "analyze <combo>" path,
+# which names a live creature by id, "analyze <combo> #<id>") retried "You fail to
+# find any" and an "Analyze what?" by recursion with no cap, let "You must be closer", "You need to hold" and a bput
 # timeout ('') fall through to an empty combo reported as success, and threw away
 # the combo a successful "no holes" retry had found. Replies below are the game
 # line (or its start); the bput stub matches it against the patterns the code sent,
@@ -31502,8 +31596,16 @@ RSpec.describe GameState, 'analyze combos' do
     sent
   end
 
+  # Seeds jeol moradus with these ids: the creatures ANALYZE names by id.
+  def seed_moradus(*ids)
+    Lich::DragonRealms::Creature._set_room(ids.map { |id| Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu') })
+  end
+
+  # A GameState ready to analyze, with one jeol moradu (#801) in the room.
   def build_state(barbarian: false, combo: [])
+    seed_moradus(801)
     gs = GameState.allocate
+    gs.instance_variable_set(:@ignored_npcs, [])
     gs.instance_variable_set(:@analyze_combo_array, combo)
     gs.instance_variable_set(:@barb_analyzes, { 'accuracy' => 50, 'damage' => 125, 'balance' => 600, 'flame' => 0 })
     gs.instance_variable_set(:@currently_whirlwinding, false)
@@ -31518,77 +31620,79 @@ RSpec.describe GameState, 'analyze combos' do
   describe '#perform_analyze?' do
     it 'stops after 3 analyzes and returns false when the game keeps finding no holes' do
       gs = build_state
-      sent = record_bput('analyze ' => 'You fail to find any')
+      sent = record_bput('analyze #801' => 'You fail to find any')
 
       result = gs.send(:perform_analyze?, '', 0)
 
-      expect(sent).to eq(['analyze '] * 3)
+      expect(sent).to eq(['analyze #801'] * 3)
       expect(result).to be false
       expect(gs.analyze_combo_array).to eq([])
     end
 
     it 'keeps the combo a "no holes" retry found and returns true' do
       gs = build_state
-      sent = record_bput('analyze ' => ['You fail to find any', combo_reply])
+      sent = record_bput('analyze #801' => ['You fail to find any', combo_reply])
 
       result = gs.send(:perform_analyze?, '', 0)
 
-      expect(sent).to eq(['analyze '] * 2)
+      expect(sent).to eq(['analyze #801'] * 2)
       expect(result).to be true
       expect(gs.analyze_combo_array).to eq(%w[punch gouge gouge])
     end
 
     it 'keeps a combo found on the third and last analyze' do
       gs = build_state
-      sent = record_bput('analyze ' => ['You fail to find any', 'You fail to find any', combo_reply])
+      sent = record_bput('analyze #801' => ['You fail to find any', 'You fail to find any', combo_reply])
 
       result = gs.send(:perform_analyze?, '', 0)
 
-      expect(sent).to eq(['analyze '] * 3)
+      expect(sent).to eq(['analyze #801'] * 3)
       expect(result).to be true
       expect(gs.analyze_combo_array).to eq(%w[punch gouge gouge])
     end
 
-    it 'stops after 3 analyzes when every FACE NEXT turns to something that answers "Analyze what?"' do
+    it 'stops after 3 analyzes when every creature answers "Analyze what?"' do
       gs = build_state
-      sent = record_bput('analyze ' => 'Analyze what?', 'face next' => 'You turn')
+      seed_moradus(801, 802, 803, 804)
+      sent = record_bput('analyze #801' => 'Analyze what?', 'analyze #802' => 'Analyze what?', 'analyze #803' => 'Analyze what?')
 
       result = gs.send(:perform_analyze?, '', 0)
 
-      expect(sent).to eq(['analyze ', 'face next'] * 3)
+      expect(sent).to eq(['analyze #801', 'analyze #802', 'analyze #803'])
       expect(result).to be false
       expect(gs.analyze_combo_array).to eq([])
     end
 
-    it 'analyzes the target FACE NEXT turns to and keeps its combo' do
+    it 'analyzes the next creature after "Analyze what?" and keeps its combo' do
       gs = build_state
-      sent = record_bput('analyze ' => ['Analyze what?', combo_reply], 'face next' => 'You turn')
+      seed_moradus(801, 802)
+      sent = record_bput('analyze #801' => 'Analyze what?', 'analyze #802' => combo_reply)
 
       result = gs.send(:perform_analyze?, '', 0)
 
-      expect(sent).to eq(['analyze ', 'face next', 'analyze '])
+      expect(sent).to eq(['analyze #801', 'analyze #802'])
       expect(result).to be true
       expect(gs.analyze_combo_array).to eq(%w[punch gouge gouge])
     end
 
-    it 'returns false without another analyze when FACE NEXT finds nothing else to face' do
+    it 'returns false without another analyze when "Analyze what?" leaves no other creature' do
       gs = build_state(combo: %w[jab])
-      sent = record_bput('analyze ' => 'Analyze what?', 'face next' => 'There is nothing else')
+      sent = record_bput('analyze #801' => 'Analyze what?')
 
       result = gs.send(:perform_analyze?, '', 0)
 
-      expect(sent).to eq(['analyze ', 'face next'])
+      expect(sent).to eq(['analyze #801'])
       expect(result).to be false
       expect(gs.analyze_combo_array).to eq(%w[jab])
     end
 
     it 'engages once and returns false, leaving the combo alone, when it must be closer' do
       gs = build_state(combo: %w[jab])
-      sent = record_bput('analyze ' => 'You must be closer')
+      sent = record_bput('analyze #801' => 'You must be closer')
 
       result = gs.send(:perform_analyze?, '', 0)
 
-      expect(sent).to eq(['analyze '])
+      expect(sent).to eq(['analyze #801'])
       expect(gs).to have_received(:engage).once
       expect(result).to be false
       expect(gs.analyze_combo_array).to eq(%w[jab])
@@ -31596,44 +31700,44 @@ RSpec.describe GameState, 'analyze combos' do
 
     it 'returns false, leaving the combo alone, when it needs to hold a weapon' do
       gs = build_state(combo: %w[jab])
-      sent = record_bput('analyze ' => 'You need to hold')
+      sent = record_bput('analyze #801' => 'You need to hold')
 
       result = gs.send(:perform_analyze?, '', 0)
 
-      expect(sent).to eq(['analyze '])
+      expect(sent).to eq(['analyze #801'])
       expect(result).to be false
       expect(gs.analyze_combo_array).to eq(%w[jab])
     end
 
     it 'returns false, leaving the combo alone, when bput times out with no recognised reply' do
       gs = build_state(combo: %w[jab])
-      sent = record_bput('analyze ' => '')
+      sent = record_bput('analyze #801' => '')
 
       result = gs.send(:perform_analyze?, '', 0)
 
-      expect(sent).to eq(['analyze '])
+      expect(sent).to eq(['analyze #801'])
       expect(result).to be false
       expect(gs.analyze_combo_array).to eq(%w[jab])
     end
 
     it 'returns false, leaving the combo alone, when the combo reply names no moves it can read' do
       gs = build_state(combo: %w[jab])
-      sent = record_bput('analyze ' => 'by landing a punch, a gouge')
+      sent = record_bput('analyze #801' => 'by landing a punch, a gouge')
 
       result = gs.send(:perform_analyze?, '', 0)
 
-      expect(sent).to eq(['analyze '])
+      expect(sent).to eq(['analyze #801'])
       expect(result).to be false
       expect(gs.analyze_combo_array).to eq(%w[jab])
     end
 
     it 'returns false, leaving the combo alone, when there is nothing to attack' do
       gs = build_state(combo: %w[jab])
-      sent = record_bput('analyze ' => 'What are you trying to attack?')
+      sent = record_bput('analyze #801' => 'What are you trying to attack?')
 
       result = gs.send(:perform_analyze?, '', 0)
 
-      expect(sent).to eq(['analyze '])
+      expect(sent).to eq(['analyze #801'])
       expect(result).to be false
       expect(gs.analyze_combo_array).to eq(%w[jab])
     end
@@ -31641,11 +31745,11 @@ RSpec.describe GameState, 'analyze combos' do
     it 'resets the combo ready flag and returns false when the combo cannot repeat yet' do
       gs = build_state(barbarian: true)
       Flags['ct-accuracy-ready'] = true
-      sent = record_bput('analyze accuracy' => 'cannot repeat')
+      sent = record_bput('analyze accuracy #801' => 'cannot repeat')
 
       result = gs.send(:perform_analyze?, 'accuracy', 50)
 
-      expect(sent).to eq(['analyze accuracy'])
+      expect(sent).to eq(['analyze accuracy #801'])
       expect(result).to be false
       expect(Flags['ct-accuracy-ready']).to be_falsey
     end
@@ -31666,11 +31770,11 @@ RSpec.describe GameState, 'analyze combos' do
       gs = build_state(barbarian: true)
       Flags['ct-balance-ready'] = true
       allow(DRSkill).to receive(:getrank).with('Expertise').and_return(600)
-      sent = record_bput('analyze balance' => combo_reply)
+      sent = record_bput('analyze balance #801' => combo_reply)
 
       result = gs.send(:perform_analyze?, 'balance', 600)
 
-      expect(sent).to eq(['analyze balance'])
+      expect(sent).to eq(['analyze balance #801'])
       expect(result).to be true
     end
   end
@@ -31678,30 +31782,31 @@ RSpec.describe GameState, 'analyze combos' do
   describe '#analyze_for_combo' do
     # Pins each reply pattern the code waits for and the outcome it maps to.
     {
-      'a combo line'                               => [nil, :combo, ['analyze ']],
-      '"You must be closer"'                       => ['You must be closer', :too_far, ['analyze ']],
-      '"You need to hold"'                         => ['You need to hold', :no_weapon, ['analyze ']],
-      '"What are you trying to attack?"'           => ['What are you trying to attack?', :no_target, ['analyze ']],
-      '"You fail to find any holes" every time'    => ['You fail to find any holes', :no_holes, ['analyze '] * 3],
-      '"Analyze what?" with nothing else to face'  => ['Analyze what?', :no_target, ['analyze ', 'face next']],
-      'a combo line naming no moves it can read'   => ['by landing a punch, a gouge', :unreadable, ['analyze ']],
-      'a line no pattern matches (a bput timeout)' => ['(no pattern matches this line)', :timeout, ['analyze ']]
+      'a combo line'                               => [nil, :combo, ['analyze #801']],
+      '"You must be closer"'                       => ['You must be closer', :too_far, ['analyze #801']],
+      '"You need to hold"'                         => ['You need to hold', :no_weapon, ['analyze #801']],
+      '"What are you trying to attack?"'           => ['What are you trying to attack?', :no_target, ['analyze #801']],
+      '"You fail to find any holes" every time'    => ['You fail to find any holes', :no_holes, ['analyze #801'] * 3],
+      '"Analyze what?" with no other creature'     => ['Analyze what?', :no_target, ['analyze #801']],
+      'a combo line naming no moves it can read'   => ['by landing a punch, a gouge', :unreadable, ['analyze #801']],
+      'a line no pattern matches (a bput timeout)' => ['(no pattern matches this line)', :timeout, ['analyze #801']]
     }.each do |name, (line, outcome, commands)|
       it "returns #{outcome.inspect} for #{name}" do
         gs = build_state
-        sent = record_bput('analyze ' => line || combo_reply, 'face next' => 'There is nothing else')
+        sent = record_bput('analyze #801' => line || combo_reply)
 
         expect(gs.send(:analyze_for_combo, '', 0)).to eq(outcome)
         expect(sent).to eq(commands)
       end
     end
 
-    it 'returns :no_target (not :turned) when every FACE NEXT turns to something that answers "Analyze what?"' do
+    it 'returns :no_target (not :turned) when every creature tried answers "Analyze what?"' do
       gs = build_state
-      sent = record_bput('analyze ' => 'Analyze what?', 'face next' => 'You turn')
+      seed_moradus(801, 802, 803, 804)
+      sent = record_bput('analyze #801' => 'Analyze what?', 'analyze #802' => 'Analyze what?', 'analyze #803' => 'Analyze what?')
 
       expect(gs.send(:analyze_for_combo, '', 0)).to eq(:no_target)
-      expect(sent).to eq(['analyze ', 'face next'] * 3)
+      expect(sent).to eq(['analyze #801', 'analyze #802', 'analyze #803'])
     end
 
     it 'sends nothing and returns :unavailable when there is nothing to engage' do
@@ -31713,53 +31818,123 @@ RSpec.describe GameState, 'analyze combos' do
       expect(sent).to eq([])
     end
 
-    it 'does not analyze again when FACE NEXT turned but nothing is left to engage' do
+    it 'does not analyze the next creature when nothing is left to engage' do
       gs = build_state
+      seed_moradus(801, 802)
       allow(gs).to receive(:can_engage?).and_return(true, false)
-      sent = record_bput('analyze ' => 'Analyze what?', 'face next' => 'You turn')
+      sent = record_bput('analyze #801' => 'Analyze what?')
 
       expect(gs.send(:analyze_for_combo, '', 0)).to eq(:no_target)
-      expect(sent).to eq(['analyze ', 'face next'])
+      expect(sent).to eq(['analyze #801'])
     end
 
     it 'does not analyze again after "no holes" when nothing is left to engage' do
       gs = build_state
       allow(gs).to receive(:can_engage?).and_return(true, false)
-      sent = record_bput('analyze ' => 'You fail to find any holes')
+      sent = record_bput('analyze #801' => 'You fail to find any holes')
 
       expect(gs.send(:analyze_for_combo, '', 0)).to eq(:no_target)
-      expect(sent).to eq(['analyze '])
+      expect(sent).to eq(['analyze #801'])
     end
 
     it 'waits for roundtime after each analyze, before acting on the reply' do
       gs = build_state
       log = []
       allow(gs).to receive(:waitrt?) { log << :waitrt }
-      record_bput({ 'analyze ' => ['Analyze what?', 'You fail to find any holes', combo_reply], 'face next' => 'You turn' }, log)
+      seed_moradus(801, 802)
+      record_bput({ 'analyze #801' => 'Analyze what?', 'analyze #802' => ['You fail to find any holes', combo_reply] }, log)
 
       expect(gs.send(:analyze_for_combo, '', 0)).to eq(:combo)
-      expect(log).to eq(['analyze ', :waitrt, 'face next', 'analyze ', :waitrt, 'analyze ', :waitrt])
+      expect(log).to eq(['analyze #801', :waitrt, 'analyze #802', :waitrt, 'analyze #802', :waitrt])
+    end
+  end
+
+  describe '#analyze_for_combo by creature id' do
+    it 'names the combo, then the id last' do
+      gs = build_state(barbarian: true)
+      sent = record_bput('analyze flame #801' => combo_reply)
+
+      expect(gs.send(:analyze_for_combo, 'flame', 0)).to eq(:combo)
+      expect(sent).to eq(['analyze flame #801'])
+    end
+
+    it 'never names a creature the ignored_npcs setting names, such as a Guardian Spirit warrior' do
+      gs = build_state
+      gs.instance_variable_set(:@ignored_npcs, ['alfar warrior'])
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'warrior', 'alfar warrior'),
+                                              Lich::DragonRealms::CreatureInstance.new(802, 'moradu', 'jeol moradu')])
+      sent = record_bput('analyze #802' => combo_reply)
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:combo)
+      expect(sent).to eq(['analyze #802'])
+    end
+
+    it 'never names a dead or a hidden creature' do
+      gs = build_state
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'moradu', 'jeol moradu', dead: true),
+                                              Lich::DragonRealms::CreatureInstance.new(802, 'moradu', 'jeol moradu', statuses: ['hidden']),
+                                              Lich::DragonRealms::CreatureInstance.new(803, 'moradu', 'jeol moradu')])
+      sent = record_bput('analyze #803' => combo_reply)
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:combo)
+      expect(sent).to eq(['analyze #803'])
+    end
+
+    it 'sends nothing and returns :no_target when no creature can be named' do
+      gs = build_state(combo: %w[jab])
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'moradu', 'jeol moradu', statuses: ['hidden'])])
+      sent = record_bput({})
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:no_target)
+      expect(sent).to eq([])
+      expect(gs.analyze_combo_array).to eq(%w[jab])
+    end
+
+    it 'picks the creature again before each try, so a creature that died after "no holes" is not named' do
+      gs = build_state
+      seed_moradus(801, 802)
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        next 'by landing a punch, a gouge, and a gouge.' unless sent.size == 1
+
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'moradu', 'jeol moradu', dead: true),
+                                                Lich::DragonRealms::CreatureInstance.new(802, 'moradu', 'jeol moradu')])
+        'You fail to find any'
+      end
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:combo)
+      expect(sent).to eq(['analyze #801', 'analyze #802'])
+    end
+
+    it 'does not drop the creature when another player says "Analyze what?"' do
+      gs = build_state
+      seed_moradus(801, 802)
+      sent = record_bput('analyze #801' => 'Evro says, "Analyze what?"')
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:timeout)
+      expect(sent).to eq(['analyze #801'])
     end
   end
 
   describe '#update_analyze_array for a non-barbarian' do
     it 'sends one plain analyze and stores its combo' do
       gs = build_state(combo: %w[jab])
-      sent = record_bput('analyze ' => combo_reply)
+      sent = record_bput('analyze #801' => combo_reply)
 
       gs.send(:update_analyze_array)
 
-      expect(sent).to eq(['analyze '])
+      expect(sent).to eq(['analyze #801'])
       expect(gs.analyze_combo_array).to eq(%w[punch gouge gouge])
     end
 
     it 'sends one plain analyze and nothing else when it finds no combo' do
       gs = build_state(combo: %w[jab])
-      sent = record_bput('analyze ' => 'You must be closer')
+      sent = record_bput('analyze #801' => 'You must be closer')
 
       gs.send(:update_analyze_array, 'flame')
 
-      expect(sent).to eq(['analyze '])
+      expect(sent).to eq(['analyze #801'])
       expect(gs.analyze_combo_array).to eq(%w[jab])
     end
   end
@@ -31770,55 +31945,55 @@ RSpec.describe GameState, 'analyze combos' do
       Flags['ct-accuracy-ready'] = false
       Flags['ct-damage-ready'] = false
       Flags['ct-balance-ready'] = false
-      sent = record_bput('analyze flame' => 'cannot repeat')
+      sent = record_bput('analyze flame #801' => 'cannot repeat')
 
       gs.send(:update_analyze_array, 'flame')
 
-      expect(sent).to eq(['analyze flame'])
+      expect(sent).to eq(['analyze flame #801'])
     end
 
     it 'tries no other combo when the desired one must be closer (one analyze, one engage)' do
       gs = build_state(barbarian: true)
       Flags['ct-accuracy-ready'] = true
       Flags['ct-damage-ready'] = true
-      sent = record_bput('analyze flame' => 'You must be closer')
+      sent = record_bput('analyze flame #801' => 'You must be closer')
 
       gs.send(:update_analyze_array, 'flame')
 
-      expect(sent).to eq(['analyze flame'])
+      expect(sent).to eq(['analyze flame #801'])
       expect(gs).to have_received(:engage).once
     end
 
     it 'tries no other combo when the desired one times out' do
       gs = build_state(barbarian: true)
       Flags['ct-accuracy-ready'] = true
-      sent = record_bput('analyze flame' => '')
+      sent = record_bput('analyze flame #801' => '')
 
       gs.send(:update_analyze_array, 'flame')
 
-      expect(sent).to eq(['analyze flame'])
+      expect(sent).to eq(['analyze flame #801'])
     end
 
     it 'tries no other combo after 3 "no holes" analyzes' do
       gs = build_state(barbarian: true)
       Flags['ct-accuracy-ready'] = true
       Flags['ct-damage-ready'] = true
-      sent = record_bput('analyze accuracy' => 'You fail to find any')
+      sent = record_bput('analyze accuracy #801' => 'You fail to find any')
 
       gs.send(:update_analyze_array)
 
-      expect(sent).to eq(['analyze accuracy'] * 3)
+      expect(sent).to eq(['analyze accuracy #801'] * 3)
     end
 
     it 'tries no other combo while whirlwinding when the desired one cannot repeat yet' do
       gs = build_state(barbarian: true)
       gs.instance_variable_set(:@currently_whirlwinding, true)
       Flags['ct-accuracy-ready'] = true
-      sent = record_bput('analyze accuracy' => 'cannot repeat', 'analyze flame' => combo_reply)
+      sent = record_bput('analyze accuracy #801' => 'cannot repeat', 'analyze flame #801' => combo_reply)
 
       gs.send(:update_analyze_array, 'accuracy')
 
-      expect(sent).to eq(['analyze accuracy'])
+      expect(sent).to eq(['analyze accuracy #801'])
     end
 
     it 'moves on to the next ready combo when the desired one cannot repeat yet' do
@@ -31826,11 +32001,11 @@ RSpec.describe GameState, 'analyze combos' do
       Flags['ct-accuracy-ready'] = true
       Flags['ct-damage-ready'] = false
       Flags['ct-balance-ready'] = false
-      sent = record_bput('analyze accuracy' => 'cannot repeat', 'analyze flame' => combo_reply)
+      sent = record_bput('analyze accuracy #801' => 'cannot repeat', 'analyze flame #801' => combo_reply)
 
       gs.send(:update_analyze_array, 'accuracy')
 
-      expect(sent).to eq(['analyze accuracy', 'analyze flame'])
+      expect(sent).to eq(['analyze accuracy #801', 'analyze flame #801'])
       expect(gs.analyze_combo_array).to eq(%w[punch gouge gouge])
     end
   end
