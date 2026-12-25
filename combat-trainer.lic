@@ -241,26 +241,23 @@ module CTTargets
     creature.flag_active?('hidden')
   end
 
-  # Whether the creature's <crtrStatus> says it is flying, as a creature
-  # that is 'flying too high for you to attack' should be.
+  # The creature {.at_live} would send to next: the first in {.unignored}
+  # that is not hidden and whose id is not in +skip_ids+. Reads the roster
+  # only; sends nothing.
   #
-  # @param creature [Lich::DragonRealms::CreatureInstance]
-  # @return [Boolean]
-  def self.flying?(creature)
-    creature.flag_active?('flying')
-  end
-
-  # The ids of the live creatures that are flying, for a caller that must
-  # turn away from them (as skip_ids to {.face_live}).
-  #
-  # @return [Array<Integer>]
-  def self.flying_ids
-    Lich::DragonRealms::Creature.targets.select { |creature| flying?(creature) }.map(&:id)
+  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
+  # @param skip_ids [Array<Integer>] ids not to pick
+  # @return [Lich::DragonRealms::CreatureInstance, nil] nil when no creature
+  #   can be picked
+  # @example
+  #   CTTargets.pickable(@ignored_npcs, [46502818]) # => the first creature other than #46502818
+  def self.pickable(ignored_npcs, skip_ids = [])
+    unignored(ignored_npcs).find { |creature| !skip_ids.include?(creature.id) && !hidden?(creature) }
   end
 
   # Sends a command at a live creature by id, picking the creature right
-  # before each send: the first in {.unignored} that is not hidden and not
-  # in +skip_ids+. When {.target_reply} says the creature is gone or dead,
+  # before each send with {.pickable}: the first in {.unignored} that is not
+  # hidden and not in +skip_ids+. When {.target_reply} says the creature is gone or dead,
   # drops its id and sends to the next one, up to {RETARGET_LIMIT} sends.
   #
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
@@ -284,7 +281,7 @@ module CTTargets
   def self.at_live(ignored_npcs, verb, skip_ids = [])
     tried = Array(skip_ids).dup
     RETARGET_LIMIT.times do |send_number|
-      target = unignored(ignored_npcs).find { |creature| !tried.include?(creature.id) && !hidden?(creature) }
+      target = pickable(ignored_npcs, tried)
       return nil unless target
 
       reply = yield(target)
@@ -6500,6 +6497,11 @@ class AttackProcess
   # and no no-match dump when it runs out.
   DANCE_BPUT_OPTIONS = { 'timeout' => DANCE_REPLY_TIMEOUT, 'suppress_no_match' => true }.freeze
 
+  # The game's answer to a melee attack at a creature out of reach in the air, as
+  # '<creature> is flying too high for you to attack.' (the script's own wording; no log
+  # line is quoted for it).
+  MELEE_FLYING_TOO_HIGH = 'flying too high for you to attack'
+
   def initialize(settings)
     echo('New AttackProcess') if $debug_mode_ct
 
@@ -6624,6 +6626,43 @@ class AttackProcess
     Flags.reset('ct-face-what')
   end
 
+  # The ids of the creatures an attack this run drew 'flying too high for you to attack'
+  # from, each once, kept while they are still live, hostile creatures, so the list cannot
+  # grow past the room.
+  #
+  # @return [Array<Integer>] empty when no such creature is still there
+  def too_high_ids
+    live_ids = Lich::DragonRealms::Creature.targets.map(&:id)
+    @too_high_ids = (@too_high_ids || []) & live_ids
+  end
+
+  # The ids the melee attack passes over while another creature can be picked: those an
+  # attack drew 'flying too high' from (#too_high_ids). When every creature that can be
+  # picked is one of them, none is passed over, so they are still attacked. A creature whose
+  # <crtrStatus> says it is flying is not passed over for that: the game flags flying wyverns
+  # and blight bats that way, and they are attacked like any other.
+  #
+  # @param game_state [GameState] the shared combat state (ignored_npcs)
+  # @return [Array<Integer>] the ids to pass over; empty when nothing else can be picked
+  def melee_skip_ids(game_state)
+    skip_ids = too_high_ids
+    CTTargets.pickable(game_state.ignored_npcs, skip_ids) ? skip_ids : []
+  end
+
+  # Attacks in melee: the charged maneuver when one is given and it works, else the melee
+  # verb (backstab, ambush stun or an ambush location when hidden for them) at a live
+  # creature by id, `<verb>[ left][ <location>] #<id>`. The creature is picked with
+  # CTTargets.pickable, passing over the ignored and the hidden ones and, while another can
+  # be picked, those that flew too high (#melee_skip_ids), and picked again right before the send. With no creature to
+  # pick nothing is sent: no hide, no verb chosen, and the attack is not counted. Then reads
+  # the replies: turns away from a creature flying too high, marks a creature that cannot
+  # be backstabbed, engages when out of reach, and stows a hand when the weapon needs two.
+  #
+  # @param charged_maneuver [String, nil] the maneuver to try first, e.g. 'doublestrike'
+  # @param game_state [GameState] the shared combat state
+  # @return [void]
+  # @note Sends game commands (the maneuver, hide, the attack, face #<id>, engage, stow)
+  #   and waits for roundtime.
   def attack_melee(charged_maneuver, game_state)
     waitrt?
 
@@ -6651,6 +6690,12 @@ class AttackProcess
 
     # If we didn't try a maneuver, or we did but it wasn't successful, then fallback to normal attack.
     unless maneuver_success
+      skip_ids = melee_skip_ids(game_state)
+      unless CTTargets.pickable(game_state.ignored_npcs, skip_ids)
+        echo('attack_melee: no creature to attack by id') if $debug_mode_ct
+        return
+      end
+
       if game_state.backstab? || game_state.use_stealth_attack? || game_state.ambush? || game_state.ambush_stun_training?
         DRC.hide?(@hide_type)
       end
@@ -6669,7 +6714,15 @@ class AttackProcess
         end
       end
 
-      reply = DRC.bput(command, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', 'flying too high for you to attack', 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', 'You can\'t backstab that', 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY)
+      # The creature is picked again right before the send, with the id last: hiding and
+      # choosing the verb (which can analyze) take time, and it may have died meanwhile.
+      target, reply = CTTargets.at_live(game_state.ignored_npcs, command.split.first, skip_ids) do |creature|
+        DRC.bput(CTTargets.command_at(command, creature.id), 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', 'You can\'t backstab that', 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY)
+      end
+      unless target
+        echo('attack_melee: the creature to attack is gone') if $debug_mode_ct
+        return
+      end
       # Nothing in hand: the next weapon check gets the weapon out again.
       game_state.weapon_out_of_hand! if GameState::EMPTY_HANDED_REPLY.match?(reply)
     end
@@ -6677,10 +6730,12 @@ class AttackProcess
     waitrt?
 
     # reget patterns only match the game's own lines, not other players' speech/ESP.
-    # Out of reach in the air: turn to a live creature that is not flying, by id, and wait
-    # 5 seconds when there is none to turn to.
-    if reget(5, '^[^"]*?flying too high for you to attack')
-      outcome, = CTTargets.face_live(game_state.ignored_npcs, CTTargets.flying_ids)
+    # Out of reach in the air: the next melee attacks pass over that creature while another
+    # can be picked. Turn to a live creature that has not flown too high, by id, and wait 5
+    # seconds when there is none to turn to.
+    if reget(5, "^[^\"]*?#{MELEE_FLYING_TOO_HIGH}")
+      @too_high_ids = too_high_ids | [target.id] if target && MELEE_FLYING_TOO_HIGH.casecmp?(reply.to_s)
+      outcome, = CTTargets.face_live(game_state.ignored_npcs, too_high_ids)
       pause 5 unless outcome == :faced
     end
 
