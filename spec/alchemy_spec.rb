@@ -503,7 +503,7 @@ RSpec.describe Alchemy do
       allow(instance).to receive(:prepare_ingredient)
     end
 
-    it 'takes no craft argument: alchemy.lic never crafted, and craft crashed' do
+    it 'takes no craft argument: alchemy.lic never crafted, and craft was a silent no-op' do
       instance.send(:initialize)
 
       expect(definitions.flatten.map { |definition| definition[:name] }).not_to include('craft')
@@ -516,7 +516,7 @@ RSpec.describe Alchemy do
       expect(instance).not_to have_received(:prepare_ingredient)
     end
 
-    it 'stops with a message, not a NoMethodError, when no ingredient matches' do
+    it 'stops with a message, not a crash, when no ingredient matches' do
       args.target = 'notaherb'
 
       expect { instance.send(:initialize) }.to raise_error(SystemExit)
