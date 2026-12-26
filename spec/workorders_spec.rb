@@ -201,7 +201,7 @@ RSpec.describe WorkOrders do
 
     it 'defines VERSION as frozen string' do
       expect(described_class::VERSION).to be_frozen
-      expect(described_class::VERSION).to eq('1.1.0')
+      expect(described_class::VERSION).to eq('1.1.1')
     end
   end
 
@@ -925,24 +925,69 @@ RSpec.describe WorkOrders do
         expect(DRCT).to have_received(:order_item).with(100, 11).once
       end
 
-      # The stacks come from one inventory feed listing of the crafting
-      # container, matched by their exact full name and counted by id.
+      # The stacks come from an inventory feed listing of the crafting
+      # container, found by their exact full name (DRCI.stacks_named, the
+      # harness copy of lich-5 5.27.0's) and counted by id (DRCI.count_stack).
       context 'with an inventory feed listing' do
         let(:pack) { OpenStruct.new(name: 'mining pack', noun: 'pack', id: '72628683') }
         before do
           $worn_items = [pack]
           workorders.instance_variable_set(:@bag, 'mining pack')
           allow(workorders).to receive(:gather_process_herb)
+          @feed_listing = nil
+          allow(Lich::Common::Inventory).to receive(:current) { @feed_listing }
         end
 
-        # The feed answers, and GameObj holds the pack's contents as the
-        # feed mirrors them: the long name's article dropped (lich-5
-        # Inventory::Item#descriptive_parts).
+        # A feed container (lich-5 Inventory::Item) as stacks_named reads it:
+        # worn and open unless told otherwise.
         #
-        # @param stacks [Hash{String => String}] id => full name
+        # @return [OpenStruct]
+        def feed_bag(id, noun, closed: false)
+          bag = OpenStruct.new(id: id, noun: noun, long: "a #{noun}", name: "a #{noun}", relation: 'worn', parent_item: nil, in_selector: nil, kids: [])
+          bag.define_singleton_method(:container?) { true }
+          bag.define_singleton_method(:closed?) { closed }
+          bag.define_singleton_method(:held?) { false }
+          bag.define_singleton_method(:contents) { |relation = nil| kids.select { |kid| relation.nil? || kid.relation == relation.to_s } }
+          bag
+        end
+
+        # Puts a feed stack of long name +long+ directly in +bag+, or in a
+        # hand with +relation+ 'righthand'.
+        #
+        # @return [OpenStruct]
+        def feed_stack(bag, id, long, relation: 'in')
+          item = OpenStruct.new(id: id, long: long, name: long, noun: long.split.last, relation: relation,
+                                parent_item: relation == 'in' ? bag : nil, parent_id: relation == 'in' ? bag.id : 'player')
+          item.define_singleton_method(:held?) { %w[righthand lefthand].include?(relation) }
+          bag.kids << item if relation == 'in'
+          item
+        end
+
+        # A feed listing of these items (bags with their stacks), by id and
+        # in order.
+        def feed_snapshot(*bags, loose: [])
+          items = bags.flat_map { |bag| [bag, *bag.kids] } + loose
+          by_id = items.to_h { |item| [item.id, item] }
+          snapshot = double('feed snapshot', all: items)
+          allow(snapshot).to receive(:[]) { |id| by_id[id.to_s] }
+          snapshot
+        end
+
+        # The feed answers Inventory.refresh with +snapshot+, which is then
+        # Inventory.current, as lich-5 commits it.
+        def feed_lists(snapshot)
+          allow(Lich::Common::Inventory).to receive(:refresh) { @feed_listing = snapshot }
+        end
+
+        # The pack as the feed lists it.
+        #
+        # @param stacks [Hash{String => String}] id => long name
+        # @return [OpenStruct] the pack's feed item
         def pack_holds(stacks)
-          $containers = { pack.id => stacks.map { |id, long| OpenStruct.new(id: id, name: long.sub(/\Asome /, ''), noun: long.split.last) } }
-          allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot'))
+          bag = feed_bag(pack.id, 'pack')
+          stacks.each { |id, long| feed_stack(bag, id, long) }
+          feed_lists(feed_snapshot(bag))
+          bag
         end
 
         # 2026-12-17 player log: two stacks of 6 fresh blue flowers were
@@ -989,8 +1034,8 @@ RSpec.describe WorkOrders do
           expect(DRCT).to have_received(:order_item).with(100, 12).once
         end
 
-        # The feed is asked once a run; later counts read GameObj, which
-        # follows the stow events, and ids workorders tracks itself.
+        # The feed is asked once a run; later counts search the latest
+        # listing (Inventory.current) and the ids workorders tracks itself.
         it 'asks the inventory feed once a run, whatever the purchases' do
           pack_holds('20' => 'some crushed blue flowers', '30' => 'some crushed ojhenik')
           reply('count #20', ['You count out 75 pieces of material there.'])
@@ -1003,7 +1048,24 @@ RSpec.describe WorkOrders do
           expect(DRCT).not_to have_received(:order_item)
         end
 
-        it 'counts a stack it bought by the id read off the hand, though GameObj does not list it' do
+        # A stack gathered after workorders' listing is in the next listing
+        # another script asks for (remedy.lic, before its craft), which
+        # replaces Inventory.current; workorders does not ask again.
+        it 'counts a stack gathered since, from the listing another script asked for' do
+          pack_holds('20' => 'some crushed blue flowers')
+          reply('count #20', ['You count out 10 pieces of material there.'])
+          reply('count #21', ['You count out 25 pieces of material there.'])
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(workorders).to have_received(:gather_process_herb).with('blue flower', 15).once
+          later = feed_bag(pack.id, 'pack')
+          feed_stack(later, '21', 'some crushed blue flowers')
+          @feed_listing = feed_snapshot(later)
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(workorders).to have_received(:gather_process_herb).once
+          expect(Lich::Common::Inventory).to have_received(:refresh).once
+        end
+
+        it 'counts a stack it bought by the id read off the hand, though no listing has it' do
           pack_holds('30' => 'some crushed ojhenik')
           reply('count #30', ['I could not find what you were referring to.'])
           reply('count #31', ['You count out 25 pieces of material there.'])
@@ -1030,8 +1092,104 @@ RSpec.describe WorkOrders do
           expect(workorders.send(:prepared_herb_stacks, 'ojhenik')).to eq('20' => 1)
         end
 
-        # Review of #8404 (item 4): a stack of the herb's noun matching
-        # neither of its full names is reported, not skipped silently.
+        it 'counts 0 for a stack whose count reply gives no number, and drops it' do
+          pack_holds('20' => 'some crushed ojhenik')
+          reply('count #20', ['What were you referring to?'])
+          expect(workorders.send(:prepared_herb_stacks, 'ojhenik')).to eq({})
+        end
+
+        it 'never counts a stack of another full name, though its noun matches' do
+          pack_holds('20' => 'some crushed red flowers', '21' => 'a crushed blue flower')
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(sent?('count')).to be(false)
+          expect(workorders).to have_received(:gather_process_herb).with('blue flower', 25)
+        end
+
+        it 'never counts a stack DRCI recorded as thrown away' do
+          pack_holds('20' => 'some crushed blue flowers')
+          allow(DRCI).to receive(:thrown_away?) { |id| id.to_s == '20' }
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(sent?('count #20')).to be(false)
+          expect(workorders).to have_received(:gather_process_herb).with('blue flower', 25)
+        end
+
+        it 'never counts a stack of the full name outside the crafting container: a worn bucket, another bag, a hand' do
+          bag = feed_bag(pack.id, 'pack')
+          bucket = feed_bag('500', 'bucket')
+          satchel = feed_bag('600', 'satchel')
+          feed_stack(bucket, '20', 'some crushed blue flowers')
+          feed_stack(satchel, '21', 'some crushed blue flowers')
+          held = feed_stack(bag, '22', 'some crushed blue flowers', relation: 'righthand')
+          feed_lists(feed_snapshot(bag, bucket, satchel, loose: [held]))
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(sent?('count')).to be(false)
+          expect(workorders).to have_received(:gather_process_herb).with('blue flower', 25)
+        end
+
+        it 'never counts a stack in a closed crafting container: a get by id does not reach it' do
+          bag = feed_bag(pack.id, 'pack', closed: true)
+          feed_stack(bag, '20', 'some crushed blue flowers')
+          feed_lists(feed_snapshot(bag))
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(sent?('count #20')).to be(false)
+        end
+
+        # stacks_named never looks in a trash can, so a crafting container
+        # with a trash can's noun gets the by-name count instead of none.
+        it 'falls back to the count by name when the crafting container has a trash can\'s noun' do
+          basket = OpenStruct.new(name: 'wicker basket', noun: 'basket', id: '72628684')
+          $worn_items = [basket]
+          workorders.instance_variable_set(:@bag, 'wicker basket')
+          bag = feed_bag(basket.id, 'basket')
+          feed_stack(bag, '20', 'some crushed blue flowers')
+          feed_lists(feed_snapshot(bag))
+          reply('tap first flower', ['You tap some crushed blue flowers inside your wicker basket.'])
+          reply('tap second flower', ['I could not find what you were referring to.'])
+          reply('count first flower', ['You count out 25 pieces.'])
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(sent?('tap first flower in my wicker basket')).to be(true)
+          expect(sent?('count #20')).to be(false)
+          expect(workorders).not_to have_received(:gather_process_herb)
+        end
+
+        it 'falls back to the count by name with a custom trash noun the player set' do
+          allow(DRCI).to receive(:trash_storage).and_return(DRCI::TRASH_STORAGE + ['pack'])
+          pack_holds('20' => 'some crushed blue flowers')
+          reply('tap first flower', ['You tap some crushed blue flowers inside your mining pack.'])
+          reply('tap second flower', ['I could not find what you were referring to.'])
+          reply('count first flower', ['You count out 25 pieces.'])
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(sent?('tap first flower')).to be(true)
+          expect(sent?('count #20')).to be(false)
+        end
+
+        it 'falls back to the count by name when the feed gives no listing, and asks it once a run' do
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+          reply('tap first flower', ['You tap some crushed blue flowers inside your mining pack.'])
+          reply('tap second flower', ['I could not find what you were referring to.'])
+          reply('count first flower', ['You count out 25 pieces.'])
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(sent?('tap first flower')).to be(true)
+          expect(sent?('count #')).to be(false)
+          expect(Lich::Common::Inventory).to have_received(:refresh).once
+          expect(workorders).not_to have_received(:gather_process_herb)
+        end
+
+        it 'falls back to the count by name when the listing is gone since (a reconnect resets the feed)' do
+          pack_holds('20' => 'some crushed blue flowers')
+          reply('count #20', ['You count out 25 pieces of material there.'])
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(sent?('tap')).to be(false)
+          @feed_listing = nil
+          reply('tap first flower', ['You tap some crushed blue flowers inside your mining pack.'])
+          reply('tap second flower', ['I could not find what you were referring to.'])
+          reply('count first flower', ['You count out 25 pieces.'])
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(sent?('tap first flower')).to be(true)
+          expect(workorders).not_to have_received(:gather_process_herb)
+        end
+
         it 'reports a stack of the herb\'s noun that matches neither of its full names, once' do
           pack_holds('20' => 'some dried jadice flowers')
           workorders.send(:count_combine_rem, 100, 1, 'jadice', 11)
@@ -1043,6 +1201,16 @@ RSpec.describe WorkOrders do
           pack_holds('11' => 'some blue flowers')
           workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
           expect(Lich::Messaging).not_to have_received(:msg).with('bold', /matches neither/)
+        end
+
+        # feed_full_name takes an empty long name as the full name (no
+        # fallback to the short name, as the GameObj name had), so a stack
+        # listed with no long name is neither counted nor named in the report.
+        it 'neither counts nor names a stack of the herb\'s noun the feed lists with an empty long name' do
+          pack_holds('20' => 'some crushed blue flowers', '21' => 'some dried blue flowers').kids.first.long = ''
+          workorders.send(:count_combine_rem, 100, 1, 'blue flower', nil)
+          expect(Lich::Messaging).to have_received(:msg).with('bold', /holds dried blue flowers, which matches neither/).once
+          expect(sent?('count #20')).to be(false)
         end
 
         it 'names one prepared herb for every herb a remedy recipe uses' do
