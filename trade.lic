@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.16'.freeze
+  VERSION = '1.11.17'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -71,6 +71,11 @@ class Trade
   # A contract due within this many seconds is delivered first, and check
   # mode rides along rather than leave the caravan.
   DEADLINE_EMERGENCY = 3600
+  # A shipment clerk handing back a contract it won't take: one for another
+  # outpost ("this isn't our contract"), or one whose goods were never loaded
+  # ("Nope, not for us."), which still has to be shown to the clerk at the
+  # outpost that issued it.
+  CONTRACT_HANDED_BACK = /^The \w+ clerk accepts your contract and peruses it\..* hands (?:the contract|it) back\./
 
   def initialize
     arg_definitions = [
@@ -1866,16 +1871,33 @@ class Trade
     clerk_messages = [
       'What have you done with the goods',
       '^The \w+ clerk finds everything in order with your merchandise',
-      'The shipment clerk shakes his head'
+      'The shipment clerk shakes his head',
+      CONTRACT_HANDED_BACK
     ]
     current_town = find_town(Room.current.id).split.first
-    until DRC.bput("get my #{current_town} contract from my #{@contract_container}", '^You get', '^What were you') == 'What were you'
-      case DRC.bput('give my contract to clerk', clerk_messages)
-      when 'What have you done with the goods'
+    # A contract handed back goes back in the container, in front of the
+    # others, so the next one to try is the one after all those handed back.
+    handed_back = 0
+    while (ordinal = $ORDINALS[handed_back]) &&
+          DRC.bput("get my #{ordinal} #{current_town} contract from my #{@contract_container}", '^You get', '^What were you') == 'You get'
+      reply = DRC.bput('give my contract to clerk', clerk_messages)
+      if reply == 'What have you done with the goods'
         # Potential to do an immediate parse_contract and force_contract_from that town to 1 so you don't go back there for nothing.
         DRCI.dispose_trash('contract', @worn_trashcan, @worn_trashcan_verb)
+      elsif contract_handed_back?(reply)
+        DRC.bput("put my contract in my #{@contract_container}", '^You put')
+        handed_back += 1
       end
     end
+  end
+
+  # True when the clerk didn't take the contract: CONTRACT_HANDED_BACK, or a
+  # reply not known here that left it in your hand.
+  def contract_handed_back?(reply)
+    return true if reply.match?(CONTRACT_HANDED_BACK)
+    return false if reply.match?(/finds everything in order/)
+
+    DRCI.in_hands?('contract')
   end
 
   def pay_dues
