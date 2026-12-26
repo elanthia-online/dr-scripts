@@ -201,7 +201,7 @@ RSpec.describe WorkOrders do
 
     it 'defines VERSION as frozen string' do
       expect(described_class::VERSION).to be_frozen
-      expect(described_class::VERSION).to eq('1.1.1')
+      expect(described_class::VERSION).to eq('1.1.2')
     end
   end
 
@@ -532,6 +532,23 @@ RSpec.describe WorkOrders do
         expect(DRCI).to receive(:stow_hands)
 
         workorders.send(:bundle_item, 'shirt', 'outfitting')
+      end
+
+      it 'puts a remedy still in hand in put_back_in by its id, then stows the rest' do
+        workorders.instance_variable_set(:@bag, 'backpack')
+        allow(DRCI).to receive(:get_item?).with('alchemy logbook').and_return(true)
+        allow(DRC).to receive(:bput).and_return('This work order has expired')
+        allow(DRCI).to receive(:in_right_hand?).with('elixir').and_return(true)
+        allow(DRCI).to receive(:in_left_hand?).with('elixir').and_return(false)
+        allow(GameObj).to receive(:right_hand).and_return(double('elixir', id: '4242'))
+        allow(DRCI).to receive(:put_away_item?).and_return(true)
+        allow(DRCI).to receive(:stow_hands)
+
+        workorders.send(:bundle_item, 'elixir', 'alchemy', remedy: true, put_back_in: 'rucksack')
+
+        expect(DRCI).to have_received(:put_away_item?).with('#4242', 'rucksack')
+        expect(DRCI).not_to have_received(:put_away_item?).with('#4242', 'backpack')
+        expect(DRCI).to have_received(:stow_hands)
       end
     end
 
@@ -3085,7 +3102,23 @@ RSpec.describe WorkOrders do
       expect(workorders).not_to have_received(:bundle_stored_remedy)
       expect(workorders).to have_received(:request_work_order).with(anything, anything, anything, anything, 'remedies', 'alchemy', 'hard', limits: nil)
       expect(DRCI).to have_received(:get_item).with(elixir['noun'], nil)
-      expect(workorders).to have_received(:bundle_item).with(elixir['noun'], 'alchemy')
+      expect(workorders).to have_received(:bundle_item).with(elixir['noun'], 'alchemy', remedy: true, put_back_in: 'backpack')
+    end
+
+    # A remedy the logbook leaves in hand (the order expired) goes back by
+    # its id to default_container, where the next turnin gets it from;
+    # never a plain STOW, which a herb stacker there would merge.
+    it 'puts a remedy left after the old turnin back in default_container by id' do
+      settings = workorders.send(:get_settings)
+      settings.workorders_remedy_container = nil
+      settings.default_container = 'rucksack'
+      allow(workorders).to receive(:request_work_order).and_return([elixir['name'], 1])
+      allow(DRCI).to receive(:get_item)
+      allow(workorders).to receive(:bundle_item)
+      workorders.send(:work_order, 'remedies', nil, true)
+
+      expect(DRCI).to have_received(:get_item).with(elixir['noun'], 'rucksack')
+      expect(workorders).to have_received(:bundle_item).with(elixir['noun'], 'alchemy', remedy: true, put_back_in: 'rucksack')
     end
 
     it 'stops before asking when no stored remedy covers an order' do
@@ -3656,6 +3689,53 @@ RSpec.describe WorkOrders do
         expect(uses_of(bag)).to eq([10])
         expect(stowed).to be_empty
         expect(workorders.instance_variable_get(:@remedy_order_abandoned)).to be(true)
+      end
+
+      # Each exit of remedy_items below left the remedy in hand, and
+      # complete_work_order's plain STOW then put it away.
+      it 'puts a whole remedy in the crafting bag when the first bundle gets no known reply on the last try' do
+        crafts << 10
+        first_bundle_replies << 'You fumble about.'
+        expect { workorders.send(:remedy_items, info, {}, recipe, 1) }.not_to raise_error
+
+        expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).once
+        expect(uses_of(bag)).to eq([10])
+        expect(stowed).to be_empty
+        expect(held).to be_empty
+        expect(Lich::Messaging).to have_received(:msg).with('bold', 'WorkOrders: The logbook did not take the elixir; putting it away.')
+      end
+
+      it 'puts the remedy the first bundle got no known reply for in the crafting bag, then makes another' do
+        crafts << 10 << 10
+        first_bundle_replies << ''
+        expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+        expect(DRC).to have_received(:wait_for_script_to_complete).with('remedy', anything).twice
+        expect(uses_of(in_logbook)).to eq([5, 5])
+        expect(uses_of(bag)).to eq([10])
+        expect(stowed).to be_empty
+        expect(held).to be_empty
+      end
+
+      it 'puts a whole remedy in the crafting bag when the logbook cannot be got to bundle it' do
+        crafts << 10
+        allow(DRCI).to receive(:get_item?).with('alchemy logbook').and_return(false)
+        expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+        expect(uses_of(bag)).to eq([10])
+        expect(stowed).to be_empty
+        expect(held).to be_empty
+      end
+
+      it 'puts a whole remedy in the crafting bag when the logbook cannot be stowed to cut it' do
+        crafts << 10
+        allow(DRCI).to receive(:put_away_item?).with('logbook').and_return(false)
+        expect { workorders.send(:remedy_items, info, {}, recipe, 2) }.not_to raise_error
+
+        expect(commands).not_to include('mark my elixir at 5')
+        expect(uses_of(bag)).to eq([10])
+        expect(stowed).to be_empty
+        expect(held).to be_empty
       end
 
       context 'when the crafting bag is full' do
