@@ -1801,6 +1801,106 @@ RSpec.describe Trade do
     end
   end
 
+  # A Leth Deriel clerk refused a contract whose goods were never loaded
+  # ("Nope, not for us."), and the script handed it over again every half
+  # minute for two hours, never reaching the deliverable contracts behind it.
+  describe '#deliver_contract' do
+    let(:belt) { [] } # the Leth Deriel contracts in the toolbelt, front first
+    let(:hands) { [] }
+    let(:delivered) { [] }
+    let(:commands) { [] }
+    let(:refusal) { 'The shipment clerk accepts your contract and peruses it.  "Nope, not for us."  He smiles up at you and hands the contract back.' }
+    let(:clerk_replies) do
+      {
+        good: ['The shipment clerk accepts your contract and peruses it.  "Ah, yes," he smiles.  "We did order this, didn\'t we?"',
+               'The shipment clerk finds everything in order with your merchandise.  "Took you long enough." he says, handing you your payment of 43287 Kronars.'],
+        unloaded: [refusal],
+        elsewhere: ['The shipment clerk accepts your contract and peruses it.  "Hey!" he frowns.  "Asher, this isn\'t our contract.  You sure this is the right one?" he asks as he hands it back.'],
+        odd: ['The shipment clerk squints at the contract.']
+      }
+    end
+
+    before do
+      trade.instance_variable_set(:@contract_container, 'toolbelt')
+      allow(trade).to receive(:find_closest_id).and_return(1)
+      allow(trade).to receive(:find_town).and_return('Leth Deriel')
+      allow(trade).to receive(:echo)
+      allow(DRCT).to receive(:walk_to)
+      allow(Room).to receive(:current).and_return(double('room', id: 1))
+      allow(DRCI).to receive(:in_hands?) { hands.any? }
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        commands << command
+        raise 'deliver_contract is looping' if commands.size > 40
+
+        model_bput(game_reply(command), patterns)
+      end
+    end
+
+    # The game: GET takes the nth Leth contract (the first when no ordinal is
+    # given) into a free hand, a contract put away goes in front of the rest,
+    # and the clerk keeps a contract only when it delivers it.
+    def game_reply(command)
+      case command
+      when /^get my (?:(\w+) )?Leth contract from my toolbelt$/
+        return ['You need a free hand to pick that up.'] if hands.size == 2
+
+        contract = belt.delete_at($ORDINALS.index(Regexp.last_match(1) || 'first'))
+        return ['What were you referring to?'] unless contract
+
+        hands << contract
+        ["You get a Leth Deriel contract from inside your artisan's toolbelt."]
+      when 'give my contract to clerk'
+        contract = hands.first
+        delivered << hands.shift if contract == :good
+        clerk_replies.fetch(contract)
+      when 'put my contract in my toolbelt'
+        belt.unshift(hands.shift)
+        ["You put your contract in your artisan's toolbelt."]
+      else
+        []
+      end
+    end
+
+    it 'delivers the contracts behind one whose goods were never loaded' do
+      belt.push(:unloaded, :good, :good)
+      trade.deliver_contract
+      expect(delivered).to eq(%i[good good])
+      expect(belt).to eq(%i[unloaded])
+      expect(hands).to be_empty
+      expect(commands).to include('get my second Leth contract from my toolbelt')
+    end
+
+    it 'puts back a contract for another outpost the same way' do
+      belt.push(:elsewhere, :good)
+      trade.deliver_contract
+      expect(delivered).to eq(%i[good])
+      expect(belt).to eq(%i[elsewhere])
+    end
+
+    it 'puts back a contract still in hand after a reply it does not know' do
+      belt.push(:odd, :good)
+      trade.deliver_contract
+      expect(delivered).to eq(%i[good])
+      expect(belt).to eq(%i[odd])
+      expect(hands).to be_empty
+    end
+
+    it 'delivers every contract, then stops when none is left (unchanged)' do
+      belt.push(:good, :good)
+      trade.deliver_contract
+      expect(delivered).to eq(%i[good good])
+      expect(commands.last).to match(/\Aget my (?:first )?Leth contract from my toolbelt\z/)
+    end
+
+    it "does not take a player quoting the refusal for the clerk's reply" do
+      clerk_replies[:good] = player_lines(refusal) + clerk_replies[:good]
+      belt.push(:good)
+      trade.deliver_contract
+      expect(delivered).to eq(%i[good])
+      expect(commands).not_to include('put my contract in my toolbelt')
+    end
+  end
+
   describe '#give_clerk' do
     def give(*heard)
       allow(trade).to receive(:find_closest_id).and_return(1)
@@ -2745,8 +2845,8 @@ RSpec.describe Trade do
     let(:dropped) { [] }
     let(:messages) { [] }
 
-    def contract(from, to, expires_after: nil)
-      OpenStruct.new(origin_town: from, destination_town: to, expired: false, expires_after: expires_after)
+    def contract(from, to, expires_after: nil, presented: true)
+      OpenStruct.new(origin_town: from, destination_town: to, expired: false, expires_after: expires_after, presented: presented)
     end
 
     def destination_town
@@ -2884,6 +2984,37 @@ RSpec.describe Trade do
           held.each { |c| c.expires_after = 3600 }
           expect { plan_next_leg }.to raise_error(SystemExit)
           expect(trade.instance_variable_get(:@closeup)).to be(true)
+        end
+      end
+
+      # Its text says it "has yet to be presented" to the clerk that issued it,
+      # and the clerk it's for hands it back ("Nope, not for us."). Counted as
+      # a delivery there, it kept the caravan at that clerk's outpost.
+      context 'with a contract whose goods were never loaded' do
+        let(:unloaded) { contract('Riverhaven', 'Langenfirth', presented: false, expires_after: 3600) }
+
+        before { location[:id] = 3407 }
+
+        it 'leaves the town the contract is for' do
+          held.push(unloaded, contract('Langenfirth', 'Therenborough'))
+          plan_next_leg
+          expect(destination_town).to eq('Therenborough')
+        end
+
+        it 'still counts it against the minister that issued it' do
+          held.push(unloaded)
+          trade.mark_towns
+          towns = trade.instance_variable_get(:@trading_towns)
+          expect(towns['Riverhaven']['contracts_from']).to eq(1)
+          expect(towns['Langenfirth']['contracts_to']).to eq(0)
+        end
+
+        it 'when closing up, returns the caravan rather than wait for the contract to expire' do
+          held.push(unloaded)
+          trade.instance_variable_set(:@closeup, true)
+          expect { plan_next_leg }.to raise_error(SystemExit)
+          expect(trade).to have_received(:close_out)
+          expect(trade).not_to have_received(:pause)
         end
       end
 
