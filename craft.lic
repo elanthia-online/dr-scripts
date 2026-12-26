@@ -884,8 +884,8 @@ class Craft
   # it is in hand, or directly in an open container worn on the character
   # (DRCI.reachable_feed_item?, and the container worn). A nugget one
   # container deeper (in a box in a worn bag) is not reached, nor one in a
-  # container held in hand. The rule of remedy.lic's
-  # Remedy.supply_reachable?, which remedy's own supply check uses.
+  # container held in hand. The same rule remedy.lic's
+  # Remedy.supply_carried? applies on top of DRCI.carried_named.
   #
   # @param item [Lich::Common::Inventory::Item]
   # @return [Boolean]
