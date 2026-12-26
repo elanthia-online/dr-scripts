@@ -3,22 +3,6 @@
 =end
 
 class Alchemy
-  # A leading article on an item's full name: "some crushed blue flowers".
-  ARTICLE = /\A(?:an?|some|the)\s+/i
-
-  # The reply to `count #<id>` of a herb stack: "You count out 75 pieces of
-  # material there."
-  COUNT_PATTERN = /You count out (\d+) pieces/
-
-  # The reply to `count #<id>` of a stack of one piece, as DR words it for
-  # other stackables ("There is only one part left of the burnt incense.",
-  # 2022 logs); no log counts a one-piece herb stack.
-  ONE_PART = 'There is only one part'
-
-  # Replies to `count #<id>`: the count, one part, or the id names nothing
-  # in reach.
-  COUNT_REPLIES = [COUNT_PATTERN, /^#{ONE_PART}/, /^I could not find/, /^What were you/].freeze
-
   # Replies to `combine #<id> with #<id>`: "You combine the stacks of herbs
   # together.", "That stack of herbs is too large to add more to." (as in
   # remedy.lic) and "You must be holding both substances to combine them."
@@ -90,6 +74,13 @@ class Alchemy
     get_data('ingredients').ingredients.find { |each_ingredient| each_ingredient['name'] =~ pattern }
   end
 
+  # Forages the herb until alchemy_herb_storage holds the amount wanted
+  # (herb_quantity_needed, else alchemy_herb_quantity), counting the fresh
+  # stacks already there by id (DRCI.count_stack) when the feed listed
+  # them, else by name ({#count}).
+  #
+  # @param ingredient [Hash] the base-ingredients entry
+  # @return [void, false] false when the room has nothing left to forage
   def forage_ingredient(ingredient)
     # check for sufficient ranks
     echo "insufficient ranks to forage #{ingredient['name']}" if DRSkill.getrank('Outdoorsmanship') < ingredient['ranks']
@@ -103,7 +94,7 @@ class Alchemy
     # The fresh stacks already in alchemy_herb_storage, by their full name
     # and id, so prepared stacks of the same noun never count.
     fresh = stack_ids(fresh_name(ingredient), @alchemy_herb_storage, ingredient)
-    on_hand = fresh ? fresh.sum { |id| count_stack(id) } : count(ingredient['name'], @alchemy_herb_storage)
+    on_hand = fresh ? fresh.sum { |id| DRCI.count_stack(id) } : count(ingredient['name'], @alchemy_herb_storage)
     # Set this variable to help with counting past 120 = 20 * 6.
     quantity_needed = t_quantity - on_hand
     echo("on_hand = #{on_hand}") if @debug
@@ -151,6 +142,14 @@ class Alchemy
     :found
   end
 
+  # Dries or crushes the fresh stacks by id ({#prepare_stack}), counting
+  # the prepared stacks in herb_container by id (DRCI.count_stack) first and
+  # stopping once they reach alchemy_prep_quantity. Falls back to the old
+  # preparation by name ({#legacy_prepare_ingredient}) when the stacks of
+  # either container can't be listed ({#stack_ids} nil).
+  #
+  # @param ingredient [Hash] the base-ingredients entry
+  # @return [void]
   def prepare_ingredient(ingredient)
     # dry? crush?
     DRCI.stow_hands
@@ -160,7 +159,7 @@ class Alchemy
 
     fresh |= @foraged.to_a
 
-    counts = prepared.to_h { |id| [id, count_stack(id)] }
+    counts = prepared.to_h { |id| [id, DRCI.count_stack(id)] }
     exit if @alchemy_prep_quantity <= counts.values.sum
     return if fresh.empty?
 
@@ -196,7 +195,7 @@ class Alchemy
     end
 
     stack = merge_into_partial(made, counts)
-    size = count_stack(stack)
+    size = DRCI.count_stack(stack)
     if size >= FULL_STACK
       DRCI.put_away_item?("##{stack}", bag_ref(@herb_container))
       counts[stack] = size
@@ -237,17 +236,17 @@ class Alchemy
 
     # Too large to add to, or not combined: the stack taken out goes back.
     DRCI.put_away_item?("##{partial}", bag_ref(@herb_container))
-    counts[partial] = count_stack(partial)
+    counts[partial] = DRCI.count_stack(partial)
     made
   end
 
   # The stacks named +full_name+ directly in the worn container named
-  # +container+ (in any open container carried when the setting is unset,
-  # {#listed_items}), by id, from the snapshot taken at the start of the run.
-  # Reports a stack of the herb's noun that matches neither of its full
-  # names ({#report_near_misses}), so a wrong full name in
-  # base-ingredients.yaml shows up instead of the stack being skipped
-  # silently.
+  # +container+ (in any open container carried when the setting is unset:
+  # DRCI.stacks_named, Lich 5.27.0), by id, from the snapshot taken at the
+  # start of the run, so no lookup waits on the feed again. Reports a stack
+  # of the herb's noun that matches neither of its full names
+  # ({#report_near_misses}), so a wrong full name in base-ingredients.yaml
+  # shows up instead of the stack being skipped silently.
   #
   # @param full_name [String] e.g. "crushed blue flowers"
   # @param container [String, nil] a container setting, e.g. "mining pack"
@@ -259,7 +258,9 @@ class Alchemy
     return nil unless items
 
     report_near_misses(items, container, [fresh_name(ingredient), prepared_name(ingredient)])
-    items.select { |item| full_name(item) == full_name }.map(&:id)
+    return DRCI.stacks_named(full_name, snapshot: @snapshot)&.map(&:id) if unset?(container)
+
+    items.select { |item| DRCI.feed_full_name(item) == full_name }.map(&:id)
   end
 
   # The items the snapshot lists where a container setting keeps herbs.
@@ -267,12 +268,14 @@ class Alchemy
   # An unset setting (base.yaml leaves alchemy_herb_storage and
   # herb_container blank) means no one container: a stack is put away with
   # a plain stow and got with a plain get, so it can be in any container
-  # carried. Every open container the feed lists is searched then, as
-  # remedy's HerbStacks does. Before, an unset setting fell back to the
-  # by-name path, whose `count my first blue flower in my ` finds nothing:
-  # forage foraged the full amount every run and prepare ground nothing
-  # (2026-12-17 player report: two dozen stacks of fresh blue flowers in
-  # the pack, both settings nil).
+  # carried. Every item a get by id reaches is listed then
+  # (DRCI.reachable_feed_item?, Lich 5.27.0: directly in an open container,
+  # not in a trash can, the player's custom_trash_storage included, and not
+  # thrown away). Before, an unset setting fell back to the by-name path,
+  # whose `count my first blue flower in my ` finds nothing: forage foraged
+  # the full amount every run and prepare ground nothing (2026-12-17 player
+  # report: two dozen stacks of fresh blue flowers in the pack, both
+  # settings nil).
   #
   # @param container [String, nil] a container setting
   # @return [Array<Lich::Common::Inventory::Item>, nil] nil when the feed
@@ -280,7 +283,7 @@ class Alchemy
   #   feed lists
   def listed_items(container)
     return nil unless @snapshot
-    return @snapshot.all.select { |item| reachable?(item) } if unset?(container)
+    return @snapshot.all.select { |item| DRCI.reachable_feed_item?(item) } if unset?(container)
 
     ref = DRCI.worn_ref(container)
     bag = ref&.start_with?('#') && @snapshot[ref.delete_prefix('#')]
@@ -309,25 +312,10 @@ class Alchemy
     container.to_s.strip.empty?
   end
 
-  # Whether a feed item sits directly in an open container a get by id
-  # reaches: not in a closed one, nor in one reached another way (an eddy's
-  # in_selector), nor in a trash can (a worn bucket lists what was dropped
-  # in until it is flushed), nor recorded as thrown away. The rule
-  # remedy's HerbStacks.reachable? uses; spec/alchemy_spec.rb ("#reachable?")
-  # fails if the two copies differ.
-  #
-  # @param item [Lich::Common::Inventory::Item]
-  # @return [Boolean]
-  def reachable?(item)
-    bag = item.parent_item
-    return false unless item.relation == 'in' && !bag.nil? && bag.container? && !bag.closed? && bag.in_selector.nil?
-
-    !DRCI::TRASH_STORAGE.include?(bag.noun.to_s.downcase) && !DRCI.thrown_away?(item.id)
-  end
-
   # Says so when the container holds stacks with the noun (singular or
   # plural) of either of the herb's full names ({#fresh_name},
-  # {#prepared_name}), whose full name is neither of them: most likely the game names the herb other than
+  # {#prepared_name}), whose full name (DRCI.feed_full_name) is neither of
+  # them: most likely the game names the herb other than
   # base-ingredients.yaml does. Each container and set of names is reported
   # once a run.
   #
@@ -337,10 +325,10 @@ class Alchemy
   # @return [void]
   def report_near_misses(items, container, known)
     nouns = known.map { |name| singular(name.split.last) }
-    misses = items.select { |item| nouns.include?(singular(item.noun.to_s.downcase)) && !known.include?(full_name(item)) }
+    misses = items.select { |item| nouns.include?(singular(item.noun.to_s.downcase)) && !known.include?(DRCI.feed_full_name(item)) }
     return if misses.empty?
 
-    names = misses.map { |item| full_name(item) }.uniq.join(', ')
+    names = misses.map { |item| DRCI.feed_full_name(item) }.uniq.join(', ')
     @near_misses_reported ||= []
     return if @near_misses_reported.include?([container, names])
 
@@ -354,14 +342,6 @@ class Alchemy
   # @return [String] the noun without a trailing "s"
   def singular(noun)
     noun.to_s.sub(/s\z/, '')
-  end
-
-  # An item's full name, without its article, lowercased.
-  #
-  # @param item [Lich::Common::Inventory::Item]
-  # @return [String] e.g. "crushed blue flowers"
-  def full_name(item)
-    (item.long || item.name).to_s.sub(ARTICLE, '').strip.downcase
   end
 
   # @param ingredient [Hash] the base-ingredients entry
@@ -385,17 +365,6 @@ class Alchemy
 
     ref = DRCI.worn_ref(@alchemy_herb_storage)
     !ref.nil? && ref == DRCI.worn_ref(@herb_container)
-  end
-
-  # The pieces in one stack, by its id; 0 when it can't be counted.
-  #
-  # @param id [String] the stack's id
-  # @return [Integer]
-  def count_stack(id)
-    reply = DRC.bput("count ##{id}", *COUNT_REPLIES)
-    return 1 if reply.start_with?(ONE_PART)
-
-    reply[COUNT_PATTERN, 1].to_i
   end
 
   # The old preparation by name, for when the inventory feed didn't answer
