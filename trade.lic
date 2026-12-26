@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.16'.freeze
+  VERSION = '1.11.17'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -45,6 +45,11 @@ class Trade
   # How long track_caravan waits for the caravan to turn up in your room
   # before it stops the script.
   CARAVAN_FIND_WAIT = 120
+  # How long wait_for_caravan waits for the caravan to catch up with you
+  # before looking for it the way track_caravan does, which stops the script
+  # if it still isn't found. Something else walking you off, another script
+  # say, would otherwise leave it waiting for a caravan that never comes.
+  CARAVAN_CATCH_UP_WAIT = 120
   # How long to wait for a lead to arrive or fail before giving up on it:
   # LEAD_WAIT_FACTOR times its estimated length (caravan_trip_seconds), and
   # never less than LEAD_MIN_WAIT. A lead the map can't estimate gets
@@ -1738,6 +1743,10 @@ class Trade
     until Flags['caravan-arrived']
       pause 0.2
       break if Time.now - time_waiting > wait_time && caravan_check?
+      next if Time.now - time_waiting <= CARAVAN_CATCH_UP_WAIT
+
+      track_caravan
+      break
     end
     Flags.reset('caravan-arrived')
   end

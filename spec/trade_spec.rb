@@ -2635,6 +2635,53 @@ RSpec.describe Trade do
         expect(trade).not_to receive(:pause)
         trade.wait_for_caravan
       end
+
+      # Another script walked you off as you stepped out of the caravan at the
+      # Leth ferry dock, so its arrival never came and the script waited for it
+      # for over a day.
+      context 'when the caravan never catches up' do
+        let(:clock) { { now: Time.at(1_000_000) } }
+
+        def waited
+          clock[:now] - Time.at(1_000_000)
+        end
+
+        before do
+          location[:id] = 10
+          trade.instance_variable_set(:@last_seen_caravan, [11, Time.at(0)])
+          Flags['caravan-arrived'] = nil
+          allow(Time).to receive(:now) { clock[:now] }
+          allow(trade).to receive(:pause) do |secs|
+            clock[:now] += secs
+            raise 'wait_for_caravan never gave up' if waited > 1200
+          end
+          allow(trade).to receive(:caravan_check?).and_return(false)
+        end
+
+        it 'looks for it the way track_caravan does once CARAVAN_CATCH_UP_WAIT is up' do
+          looked_after = nil
+          allow(trade).to receive(:track_caravan) { looked_after = waited }
+          trade.wait_for_caravan
+          expect(looked_after).to be > Trade::CARAVAN_CATCH_UP_WAIT
+          expect(looked_after).to be < Trade::CARAVAN_CATCH_UP_WAIT + 1
+        end
+
+        it "stops the script with track_caravan's message when it still isn't found" do
+          allow(trade).to receive(:caravan_exists?).and_return(true)
+          allow(trade).to receive(:echo)
+          expect { trade.wait_for_caravan }.to raise_error(SystemExit)
+          expect(messages.last).to include("Your caravan still isn't here")
+        end
+
+        it 'does not look for a caravan that catches up within the wait (unchanged)' do
+          allow(trade).to receive(:pause) do |secs|
+            clock[:now] += secs
+            Flags['caravan-arrived'] = true if waited >= 30
+          end
+          expect(trade).not_to receive(:track_caravan)
+          trade.wait_for_caravan
+        end
+      end
     end
 
     describe '#return_to_caravan' do
