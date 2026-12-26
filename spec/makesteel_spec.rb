@@ -471,78 +471,29 @@ RSpec.describe MakeSteel do
       end
     end
 
-    describe '#current_crafting_town' do
-      {
-        '[Crossing Forging Society, A Private Forge]' => 'Crossing',
-        '[The Crossing, Trothfang Street]'            => 'Crossing',
-        '[Shard Forging Society, Supply Stand]'       => 'Shard',
-        '[Segoltha River, Midstream]'                 => nil,
-        ''                                            => nil
-      }.each do |title, town|
-        it "is #{town.inspect} in #{title.inspect}" do
-          XMLData.room_title = title
-          expect(instance.current_crafting_town).to eq(town)
-        end
+    describe '#work_town' do
+      it "asks lich-5's DRCC.crafting_town with 'here', and gives the town it gives" do
+        expect(DRCC).to receive(:crafting_town).with(instance.instance_variable_get(:@settings), here: 'here').and_return('Crossing')
+        expect(instance.work_town).to eq('Crossing')
       end
 
-      it 'does not take a town named only after the comma' do
-        XMLData.room_title = '[Riverbank Trail, near the Crossing]'
-        expect(instance.current_crafting_town).to be_nil
+      it 'is the town the character stands in with here' do
+        allow(DRCC).to receive(:current_crafting_town).and_return('Crossing')
+        expect(instance.work_town).to eq('Crossing')
+        expect(Lich::Messaging).not_to have_received(:msg)
       end
 
-      # Review on #8539: Ratha's, the Volcano's and Shadow's Reach's titles
-      # name no town, so the room id decides, from the real base-crafting
-      # tables (forge.lic's and smith.lic's rule).
-      context 'when the title names no town' do
-        before do
-          $test_data[:crafting] = YAML.unsafe_load_file(File.expand_path('../data/base-crafting.yaml', __dir__))
-        end
-
-        {
-          [52_505, '']                                 => 'Volcano',
-          [52_506, '']                                 => "Shadow's Reach",
-          [19_252, '[Lava Forge, Forge]']              => 'Volcano',
-          [16_406, '[Reach Forge, Eastern Smithy]']    => "Shadow's Reach",
-          [10_762, '[Forging Society, Grinding Room]'] => 'Ratha'
-        }.each do |(room, title), town|
-          it "is #{town} in room #{room} #{title.inspect}" do
-            XMLData.room_title = title
-            allow(Room).to receive(:current).and_return(OpenStruct.new(id: room))
-            expect(instance.current_crafting_town).to eq(town)
-          end
-        end
-
-        it 'still takes the town the title names over the room id' do
-          XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
-          allow(Room).to receive(:current).and_return(OpenStruct.new(id: 52_505))
-          expect(instance.current_crafting_town).to eq('Crossing')
-        end
-
-        it 'gives the first town in the data when two list the same rooms (Leth Deriel copies Crossing)' do
-          XMLData.room_title = '[Somewhere]'
-          allow(Room).to receive(:current).and_return(OpenStruct.new(id: 16_936))
-          expect(instance.current_crafting_town).to eq('Crossing')
-        end
-
-        it 'is nil for an unknown room' do
-          XMLData.room_title = '[Segoltha River, Midstream]'
-          allow(Room).to receive(:current).and_return(nil)
-          expect(instance.current_crafting_town).to be_nil
-        end
-      end
-    end
-
-    describe '#town_here' do
-      it 'is the town the room names' do
-        XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
-        expect(instance.town_here).to eq('Crossing')
-      end
-
-      it 'falls back to the crafting hometown, saying so, when the room names none' do
-        XMLData.room_title = '[Segoltha River, Midstream]'
-        expect(DRCC).to receive(:crafting_hometown).and_return('Shard')
+      it 'falls back to the crafting hometown, saying so, when no town is found for the room' do
+        allow(DRCC).to receive(:current_crafting_town).and_return(nil)
         expect(Lich::Messaging).to receive(:msg).with('bold', "makesteel: Can't tell which town this room is in; shopping in Shard.")
-        expect(instance.town_here).to eq('Shard')
+        expect(instance.work_town).to eq('Shard')
+      end
+
+      it 'is the crafting hometown without here, with no look at the room' do
+        instance.instance_variable_set(:@here, nil)
+        expect(DRCC).not_to receive(:current_crafting_town)
+        expect(instance.work_town).to eq('Shard')
+        expect(Lich::Messaging).not_to have_received(:msg)
       end
     end
 
@@ -626,7 +577,7 @@ RSpec.describe MakeSteel do
         $parse_args_model = true
         $script_vars = [line, *line.split]
         $test_settings = OpenStruct.new(crafting_container: 'duffel bag', hometown: 'Shard')
-        XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
+        allow(DRCC).to receive(:current_crafting_town).and_return('Crossing')
         $test_data[:crafting]['blacksmithing']['Crossing']['stock-room'] = 8775
         MakeSteel.new
       end

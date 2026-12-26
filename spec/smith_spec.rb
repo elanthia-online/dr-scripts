@@ -888,65 +888,40 @@ RSpec.describe Smith do
       $test_data[:crafting]['blacksmithing']['Crossing'] ||= {}
       allow(instance).to receive(:get_settings).and_return(settings)
       allow(DRCC).to receive(:use_private_forge?).and_return(false)
+      allow(DRCC).to receive(:crafting_hometown).with(settings).and_return('Shard')
     end
 
-    it 'uses the town the room names with here' do
-      XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
+    it "asks lich-5's DRCC.crafting_town with the 'here' argument, and shops in the town it gives" do
+      expect(DRCC).to receive(:crafting_town).with(settings, here: 'here').and_return('Crossing')
       instance.send(:load_settings, here: 'here')
       expect(instance.instance_variable_get(:@hometown)).to eq('Crossing')
       expect(instance.instance_variable_get(:@discipline)).to eq($test_data[:crafting]['blacksmithing']['Crossing'])
     end
 
-    it 'keeps the crafting hometown without here' do
-      XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
-      allow(DRCC).to receive(:crafting_hometown).and_return('Shard')
+    it 'uses the town the character stands in with here' do
+      allow(DRCC).to receive(:current_crafting_town).and_return('Crossing')
+      instance.send(:load_settings, here: 'here')
+      expect(instance.instance_variable_get(:@hometown)).to eq('Crossing')
+      expect(Lich::Messaging).not_to have_received(:msg)
+    end
+
+    it 'keeps the crafting hometown without here, and does not look for the town here' do
+      expect(DRCC).not_to receive(:current_crafting_town)
       instance.send(:load_settings)
       expect(instance.instance_variable_get(:@hometown)).to eq('Shard')
     end
 
-    it 'falls back to the crafting hometown, saying so, when the room names no town' do
-      XMLData.room_title = '[Segoltha River, Midstream]'
-      allow(DRCC).to receive(:crafting_hometown).and_return('Shard')
+    it 'falls back to the crafting hometown, saying so, when no town is found for the room' do
+      allow(DRCC).to receive(:current_crafting_town).and_return(nil)
       instance.send(:load_settings, here: 'here')
       expect(instance.instance_variable_get(:@hometown)).to eq('Shard')
       expect(Lich::Messaging).to have_received(:msg).with('bold', "smith: Can't tell which town this room is in; shopping in Shard.")
     end
 
-    it 'does not take a town named only after the comma' do
-      XMLData.room_title = '[Riverbank Trail, near the Crossing]'
-      expect(instance.send(:current_crafting_town)).to be_nil
-    end
-
-    # Titles that name no town (map titles); the room id decides, from the
-    # real base-crafting tables.
-    context 'when the title names no town' do
-      {
-        [52505, '']                                 => 'Volcano',
-        [52506, '']                                 => "Shadow's Reach",
-        [19252, '[Lava Forge, Forge]']              => 'Volcano',
-        [16406, '[Reach Forge, Eastern Smithy]']    => "Shadow's Reach",
-        [10762, '[Forging Society, Grinding Room]'] => 'Ratha'
-      }.each do |(room, title), town|
-        it "shops in #{town} from room #{room} #{title.inspect}" do
-          XMLData.room_title = title
-          allow(Room).to receive(:current).and_return(OpenStruct.new(id: room))
-          instance.send(:load_settings, here: 'here')
-          expect(instance.instance_variable_get(:@hometown)).to eq(town)
-          expect(instance.instance_variable_get(:@discipline)).to eq(SmithSpecData.crafting['blacksmithing'][town])
-        end
-      end
-
-      it 'gives the first town in the data when two list the same rooms (Leth Deriel copies Crossing)' do
-        XMLData.room_title = '[Somewhere]'
-        allow(Room).to receive(:current).and_return(OpenStruct.new(id: 16936))
-        expect(instance.send(:current_crafting_town)).to eq('Crossing')
-      end
-
-      it 'gives nil for an unknown room' do
-        XMLData.room_title = '[Segoltha River, Midstream]'
-        allow(Room).to receive(:current).and_return(nil)
-        expect(instance.send(:current_crafting_town)).to be_nil
-      end
+    it 'says nothing when the character stands in the hometown' do
+      allow(DRCC).to receive(:current_crafting_town).and_return('Shard')
+      instance.send(:load_settings, here: 'here')
+      expect(Lich::Messaging).not_to have_received(:msg)
     end
   end
 

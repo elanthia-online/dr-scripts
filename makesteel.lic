@@ -24,10 +24,6 @@ class MakeSteel
   # The game's refusal when the crucible already holds too much metal.
   TOO_MUCH_METAL = /You decide that smelting such a volume of metal at once would be dangerous/
 
-  # Where base-crafting lists a town's forging rooms, for the titles that
-  # name no town ({#crafting_town_by_room}). smith.lic has the same list.
-  CRAFTING_ROOM_KEYS = %w[private_forge anvils grindstones crucibles].freeze
-
   # parse_args definitions. 'here' comes before 'type': lich-5's ArgParser
   # matches optional arguments in this order, and an option by prefix, so
   # with 'type' first its option "h" took "here" as high carbon and 'here'
@@ -49,7 +45,7 @@ class MakeSteel
     @settings = get_settings
     @here = args.here
     @start_room = Room.current&.id if @here
-    @hometown = @here ? town_here : DRCC.crafting_hometown(@settings)
+    @hometown = work_town
     @stock_room = get_data('crafting')['blacksmithing'][@hometown]['stock-room']
     @private_forge = DRCC.private_forge_room(@hometown)
     @use_private_forge = DRCC.use_private_forge?(@settings)
@@ -399,57 +395,20 @@ class MakeSteel
     exit
   end
 
-  # The town to shop and bank in with 'here': the town the character
-  # stands in ({#current_crafting_town}), or the crafting hometown, with a
-  # message, when the room doesn't say. 2026-12-22 player log: started in
-  # the Crossing private forge, makesteel banked and bought in Shard (the
-  # hometown) and went to smelt there.
+  # The town makesteel shops, banks and smelts in: lich-5's
+  # DRCC.crafting_town, so with 'here' the town the character stands in
+  # (the map's location for the room, else the room title, else the town
+  # whose crafting data lists the room), and the crafting hometown
+  # without. 2026-12-22 player log: started in the Crossing private
+  # forge, makesteel banked and bought in Shard (the hometown) and went to
+  # smelt there. With 'here' in a room no town is found for, it says it
+  # shops in the hometown.
   #
   # @return [String]
-  def town_here
-    town = current_crafting_town
-    return town if town
-
-    home = DRCC.crafting_hometown(@settings)
-    Lich::Messaging.msg('bold', "makesteel: Can't tell which town this room is in; shopping in #{home}.")
-    home
-  end
-
-  # The blacksmithing town the character is in: the one the room's title
-  # names before its first comma ("[Crossing Forging Society, A Private
-  # Forge]" is Crossing, "[The Crossing, Trothfang Street]" too, "[Shard
-  # Forging Society, Supply Stand]" Shard), else the one whose crafting
-  # rooms list this room ({#crafting_town_by_room}). Nil when neither
-  # says. Per-script for now (forge.lic and smith.lic have the same rule);
-  # a shared lich-5 rule is to replace it.
-  #
-  # @return [String, nil]
-  def current_crafting_town
-    place = XMLData.room_title.to_s.delete('[]').split(',').first.to_s
-    get_data('crafting')['blacksmithing'].keys.find { |town| place.match?(/\b#{Regexp.escape(town)}\b/i) } ||
-      crafting_town_by_room
-  end
-
-  # The blacksmithing town whose crafting rooms (CRAFTING_ROOM_KEYS) list
-  # the room the character is in, for the titles that name no town:
-  # Ratha's "[Forging Society, Forge]", the Volcano's "[Lava Forge,
-  # Forge]", Shadow's Reach's "[Reach Forge, Eastern Smithy]", and the
-  # Volcano and Shadow's Reach private forges. Some rooms are listed by
-  # more than one town (the Lava Forge by Crossing and Leth Deriel too,
-  # the Reach Forge by Shard too), so the town that lists the fewest rooms
-  # wins, the one the room is in; a tie (Leth Deriel lists Crossing's
-  # rooms) goes to the first town in the data. Nil when the room isn't
-  # known or no town lists it. smith.lic and forge.lic have the same rule.
-  #
-  # @return [String, nil]
-  def crafting_town_by_room
-    room = Room.current&.id
-    return nil unless room
-
-    rooms = get_data('crafting')['blacksmithing'].transform_values do |info|
-      CRAFTING_ROOM_KEYS.flat_map { |key| Array(info[key]) }.uniq
-    end
-    rooms.select { |_town, ids| ids.include?(room) }.min_by.with_index { |(_town, ids), index| [ids.size, index] }&.first
+  def work_town
+    town = DRCC.crafting_town(@settings, here: @here)
+    Lich::Messaging.msg('bold', "makesteel: Can't tell which town this room is in; shopping in #{town}.") if @here && town == DRCC.crafting_hometown(@settings) && DRCC.current_crafting_town.nil?
+    town
   end
 
   # With 'here', makesteel walks off to bank and shop and comes back to
