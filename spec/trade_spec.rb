@@ -1821,6 +1821,68 @@ RSpec.describe Trade do
       give(*player_xml('Unfortunately, this load would kill your current animals.'))
       expect(trade).not_to have_received(:get_caravan)
     end
+
+    # The caravan followed the trader to the bank for dues money and was still
+    # catching up when the contract was shown, so the goods were never loaded
+    # and the receiving clerk handed the contract back.
+    context 'when the caravan is not outside the outpost yet' do
+      let(:walks) { [] }
+      let(:gives) { [] }
+      let(:messages) { [] }
+      let(:accepted) { 'The shipment clerk accepts your contract and peruses it.  "Okay," the clerk says.  "Let\'s see... that\'s 23 crates of grappling hooks, with a total weight of...46 pounds!"' }
+      let(:not_outside) { 'The clerk says, "We can\'t help you until your cherry-red caravan is out by the Foothills.  Sorry!"' }
+      let(:carried_out) { 'An assistant lifts the crate on his shoulder and carries it out the door, heading in the direction of your cherry-red caravan.' }
+
+      before do
+        allow(trade).to receive(:find_closest_id) { |entity| entity == 'trader_outpost' ? 1169 : 8996 }
+        allow(trade).to receive(:get_caravan)
+        allow(trade).to receive(:track_caravan)
+        allow(trade).to receive(:command_caravan?).and_return(true)
+        allow(DRCT).to receive(:walk_to) { |room| walks << room }
+        allow(DRC).to receive(:message) { |text| messages << text }
+      end
+
+      # Each argument is what the clerk says to one GIVE.
+      def clerk_says(*replies)
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          next 'You get' unless command == 'give my contract to clerk'
+
+          gives << command
+          model_bput(replies.shift || [], patterns)
+        end
+      end
+
+      it 'waits outside for the caravan, then shows the clerk the contract again' do
+        clerk_says([accepted, not_outside], [accepted, carried_out])
+        trade.give_clerk
+        expect(gives.size).to eq(2)
+        expect(walks).to eq([8996, 1169, 8996])
+        expect(trade).to have_received(:track_caravan)
+        expect(trade).to have_received(:command_caravan?).with('wait')
+        expect(messages).to be_empty
+      end
+
+      it 'shows it only once more, and says so if the clerk still refuses' do
+        clerk_says([accepted, not_outside], [accepted, not_outside])
+        trade.give_clerk
+        expect(gives.size).to eq(2)
+        expect(messages.last).to include("goods aren't loaded")
+      end
+
+      it 'loads at once when the caravan is outside (unchanged)' do
+        clerk_says([accepted, carried_out])
+        trade.give_clerk
+        expect(gives.size).to eq(1)
+        expect(walks).to eq([8996])
+        expect(trade).not_to have_received(:track_caravan)
+      end
+
+      it "does not go out for another player's line" do
+        clerk_says([accepted, *player_lines(not_outside), carried_out])
+        trade.give_clerk
+        expect(walks).to eq([8996])
+      end
+    end
   end
 
   describe '#locksmithing_routine' do

@@ -5,7 +5,7 @@
 class Trade
   # Semantic version, printed at startup so you can tell which build is
   # running. Bump it with every change: minor for a feature, patch for a fix.
-  VERSION = '1.11.16'.freeze
+  VERSION = '1.11.17'.freeze
 
   # Skills never trained while the caravan leads you. Forging needs a forge.
   NOT_TRAINED_WHILE_LEADING = %w[Forging].freeze
@@ -42,6 +42,12 @@ class Trade
   # The reply to any order given to a caravan that isn't in your room. Every
   # order waits for it, so none waits out a full bput timeout instead.
   WRONG_ROOM_REPLY = /^You have to be in the same room as your .* to command it/
+  # The shipment clerk's answer once it has read a new contract: the goods
+  # carried out to your caravan, the caravan not outside the outpost yet (it
+  # can still be following you back from the bank), or the load too heavy.
+  CONTRACT_LOADED = /^[^"]*heading in the direction of your /
+  CARAVAN_NOT_OUTSIDE = /^The clerk says, "We can't help you until your .+ is out by /
+  CARAVAN_TOO_SMALL = /^Unfortunately, this load would kill/
   # How long track_caravan waits for the caravan to turn up in your room
   # before it stops the script.
   CARAVAN_FIND_WAIT = 120
@@ -2059,10 +2065,28 @@ class Trade
     DRCT.walk_to(clerk_id)
     DRC.bput('get my contract', 'You get', 'You are already holding that')
     Flags.add('caravan-upgrade', /^(?:<[^>]+>)*Unfortunately, this load would kill/)
-    DRC.bput('give my contract to clerk', /The .* clerk accepts your contract and peruses it\./)
+    # Left unloaded, the contract would be handed back by the clerk it's for.
+    if present_contract.match?(CARAVAN_NOT_OUTSIDE)
+      bring_caravan_to_outpost
+      DRCT.walk_to(clerk_id)
+      DRC.message("The clerk still says your caravan isn't outside the outpost, so this contract's goods aren't loaded.") if present_contract.match?(CARAVAN_NOT_OUTSIDE)
+    end
     get_caravan if Flags['caravan-upgrade']
     DRC.bput("put my contract in my #{@contract_container}", 'You put')
     Flags.delete('caravan-upgrade')
+  end
+
+  def present_contract
+    DRC.bput('give my contract to clerk', CONTRACT_LOADED, CARAVAN_NOT_OUTSIDE, CARAVAN_TOO_SMALL)
+  end
+
+  # Waits outside the outpost for the caravan, which follows you there, or
+  # stops the script as track_caravan does when it doesn't come, then tells
+  # it to stay while you go back in to the clerk.
+  def bring_caravan_to_outpost
+    DRCT.walk_to(find_closest_id('trader_outpost'))
+    track_caravan
+    command_caravan?('wait')
   end
 
   def deposit_coins(withdraw_amt)
