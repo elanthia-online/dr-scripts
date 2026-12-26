@@ -197,6 +197,14 @@ class MakeSteel
   # crafting container named by its worn id, or a closed one that won't
   # open, nothing is taken and every nugget is bought, as before.
   #
+  # Read with DRCI.stored_ids, not lich-5's DRCI.carried_named: only the
+  # crafting container counts, which is where makesteel puts every nugget
+  # it buys ({#put_nugget_away?}) and the only place its count of its own
+  # coal ({#own_coal_left}) is about. carried_named would also count the
+  # massive nuggets held or in any other open container (a coal nugget
+  # kept for remedy or taskmaster elsewhere), and none in a closed
+  # crafting container, which makesteel opens.
+  #
   # @return [void]
   def use_carried_nuggets
     container_id = crafting_bag_ref.to_s[/\A#(\d+)\z/, 1]

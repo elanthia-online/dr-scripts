@@ -404,12 +404,17 @@ class Smith
     false
   end
 
-  # What 'get my <part>' can reach, from a fresh inventory feed snapshot:
-  # what is held, and what lies directly inside a worn container that is
-  # open. A container the feed gives an in_selector is reached another way
-  # (an eddy's is "my watery portal in #<id>", in Kurtus' and Saelia's feed),
-  # so its contents are left out, as are items deeper down: a part there is
-  # bought again rather than counted when forge.lic might not find it.
+  # What 'get my <part>' can reach, from a fresh inventory feed snapshot
+  # taken after the hands are emptied (a part stowed from a hand counts
+  # where it went): what is held, and what lies directly inside a worn
+  # container that a get by id reaches (lich-5's DRCI.reachable_feed_item?:
+  # open, not reached another way, not a trash can, not thrown away). A
+  # container the feed gives an in_selector is reached another way (an
+  # eddy's is "my watery portal in #<id>", in Kurtus' and Saelia's feed),
+  # so its contents are left out. So are items deeper down, which
+  # DRCI.carried_named would count: forge.lic gets a part by name (`get my
+  # large padding`), so a part there is bought again rather than counted
+  # when forge.lic might not find it.
   #
   # @return [Array<Lich::Common::Inventory::Item>, nil] nil when the feed
   #   didn't answer
@@ -418,8 +423,7 @@ class Smith
     return nil unless snapshot
 
     held = [snapshot.right_hand, snapshot.left_hand].compact
-    open = snapshot.worn.reject { |container| container.closed? || container.in_selector }
-    held + open.flat_map { |container| container.contents(:in) }
+    held + snapshot.worn.flat_map { |container| container.contents(:in) }.select { |item| DRCI.reachable_feed_item?(item) }
   end
 
   # Whether a feed item is this part: its noun is the part's noun, its words
@@ -480,18 +484,20 @@ class Smith
   end
 
   # Whether +name+ is carried: when the feed shows it within reach
-  # ({#reachable_items}, read once for the book and ingot checks), with no
-  # game command; otherwise by a TAP, which only a reply saying nothing by
-  # that name is carried answers no (BOOK_MISSING). 2026-12-22 player log
-  # (a bola): smith sent `tap my weaponsmithing book` and `tap my steel
-  # ingot` by name while both lay in the duffel bag. The TAP looks where
-  # forge's get will ({#tap_container}).
+  # (lich-5's DRCI.carried_named, on one feed read for the book and ingot
+  # checks), with no game command; otherwise by a TAP, which only a reply
+  # saying nothing by that name is carried answers no (BOOK_MISSING).
+  # 2026-12-22 player log (a bola): smith sent `tap my weaponsmithing
+  # book` and `tap my steel ingot` by name while both lay in the duffel
+  # bag. The TAP looks where forge's get will ({#tap_container}). Without
+  # a feed answer the read isn't retried: DRCI.carried_named given no
+  # snapshot would refresh the feed again, a wait of seconds.
   #
   # @param name [String] e.g. "weaponsmithing book", "steel ingot"
   # @return [Boolean]
   def carried?(name)
-    @check_items = reachable_items unless defined?(@check_items)
-    return true if Array(@check_items).any? { |item| DRCI.item_named?(item, name) }
+    @check_snapshot = Lich::Common::Inventory.refresh unless defined?(@check_snapshot)
+    return true if @check_snapshot && DRCI.carried_named(name, snapshot: @check_snapshot).any?
 
     !DRCI.tap(name, *tap_container(name)).to_s.match?(BOOK_MISSING)
   end

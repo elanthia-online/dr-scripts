@@ -261,6 +261,40 @@ RSpec.describe Forge do
       forge_instance.instance_variable_set(:@info, { 'finisher-room' => 1, 'finisher-number' => 1 })
     end
 
+    # An item as lich-5's inventory feed lists it (Lich::Common::Inventory::Item's
+    # readers). +long+ is its full name ("a steel ingot"); a held item's
+    # relation is its hand.
+    #
+    # @return [OpenStruct]
+    def feed_thing(id, noun, long, held: false)
+      OpenStruct.new(id: id, noun: noun, name: long, long: long, held?: held, relation: held ? 'righthand' : nil,
+                     parent_item: nil, container?: false, closed?: false, in_selector: nil)
+    end
+
+    # A container as the feed lists it, its contents linked to it ("in" it).
+    #
+    # @return [OpenStruct]
+    def feed_bag(id, noun, contents, closed: false, in_selector: nil, relation: 'worn')
+      bag = OpenStruct.new(id: id, noun: noun, name: noun, long: noun, held?: relation == 'righthand', relation: relation,
+                           parent_item: nil, container?: true, closed?: closed, in_selector: in_selector)
+      contents.each do |item|
+        item.relation = 'in'
+        item.parent_item = bag
+      end
+      bag.define_singleton_method(:contents) { |_where = nil| contents }
+      bag
+    end
+
+    # A feed snapshot: every item (Snapshot#all, nested contents too), the
+    # worn containers and the hands.
+    #
+    # @return [OpenStruct]
+    def feed_snapshot(*worn, right_hand: nil, left_hand: nil)
+      walk = ->(item) { [item, *(item.container? ? item.contents.flat_map(&walk) : [])] }
+      all = [*worn, right_hand, left_hand].compact.flat_map(&walk)
+      OpenStruct.new(all: all, worn: worn, right_hand: right_hand, left_hand: left_hand)
+    end
+
     describe '#resolve_recipe_name' do
       it 'converts hone to metal weapon honing' do
         result = forge_instance.send(:resolve_recipe_name, 'hone')
@@ -609,7 +643,8 @@ RSpec.describe Forge do
           forge_instance.instance_variable_set(:@bag, 'duffel bag')
           $worn_items = [pack, duffel]
           $right_hand = nil
-          forge_instance.instance_variable_set(:@reachable_items, [OpenStruct.new(id: '103263102', noun: 'ingot', name: 'bronze ingot')])
+          # The read before the split: the bronze ingot the run took was in the pack.
+          forge_instance.instance_variable_set(:@inventory_snapshot, feed_snapshot(feed_bag('102971500', 'pack', [feed_thing('103263102', 'ingot', 'a bronze ingot')])))
           allow(Lich::Common::Inventory).to receive(:refresh).and_return(Object.new)
           split_into('pack')
         end
@@ -1627,19 +1662,19 @@ RSpec.describe Forge do
       # `tap my steel ingot` by name while both lay in the duffel bag, then
       # `get my steel ingot`.
       describe 'the book and ingot from the feed' do
-        let(:book) { OpenStruct.new(id: '103206127', noun: 'book', name: 'book of master weaponsmithing instructions') }
-        let(:ingot) { OpenStruct.new(id: '103470001', noun: 'ingot', name: 'steel ingot') }
-        let(:duffel) do
-          contents = [book, ingot]
-          bag = OpenStruct.new(id: '102971544', noun: 'bag', name: 'heavy silk duffel bag', closed?: false, in_selector: nil)
-          bag.define_singleton_method(:contents) { |_where| contents }
-          bag
-        end
-        let(:snapshot) { OpenStruct.new(right_hand: nil, left_hand: nil, worn: [duffel]) }
+        let(:book) { feed_thing('103206127', 'book', 'a book of master weaponsmithing instructions') }
+        let(:ingot) { feed_thing('103470001', 'ingot', 'a steel ingot') }
+        let(:duffel) { feed_bag('102971544', 'bag', [book, ingot]) }
+        let(:snapshot) { feed_snapshot(duffel) }
 
         before do
           forge_instance.instance_variable_set(:@metal, 'steel')
           allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
+        end
+
+        # The feed answers with these worn containers, and +right_hand+ held.
+        def feed_shows(*bags, right_hand: nil)
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(feed_snapshot(*bags, right_hand: right_hand))
         end
 
         it 'checks both with no game command when the feed shows them in reach, reading the feed once' do
@@ -1649,24 +1684,65 @@ RSpec.describe Forge do
           forge_instance.send(:validate_ingot, args)
         end
 
+        it 'asks DRCI.carried_named of the one snapshot, never with none (which would read the feed again)' do
+          expect(DRCI).to receive(:carried_named).twice.with(anything, snapshot: snapshot).and_call_original
+          forge_instance.send(:validate_recipe_book, args)
+          forge_instance.send(:validate_ingot, args)
+        end
+
         it 'taps by name only when the feed does not show it' do
-          duffel.define_singleton_method(:contents) { |_where| [] }
+          feed_shows(feed_bag('102971544', 'bag', []))
           expect(DRCI).to receive(:tap).with('weaponsmithing book').and_return('You tap a book.')
           forge_instance.send(:validate_recipe_book, args)
         end
 
-        it 'taps by name when the feed does not answer' do
-          allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+        it 'taps by name when the feed does not answer, reading it only once for both checks' do
+          expect(Lich::Common::Inventory).to receive(:refresh).once.and_return(nil)
+          expect(DRCI).not_to receive(:carried_named)
+          expect(DRCI).to receive(:tap).with('weaponsmithing book').and_return('You tap a book.')
           expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+          forge_instance.send(:validate_recipe_book, args)
           forge_instance.send(:validate_ingot, args)
         end
 
         it 'does not count what lies in a closed container' do
-          closed = OpenStruct.new(closed?: true, in_selector: nil)
-          closed.define_singleton_method(:contents) { |_where| [OpenStruct.new(id: '9', noun: 'ingot', name: 'steel ingot')] }
-          allow(Lich::Common::Inventory).to receive(:refresh).and_return(OpenStruct.new(right_hand: nil, left_hand: nil, worn: [closed]))
+          feed_shows(feed_bag('9', 'bag', [feed_thing('9', 'ingot', 'a steel ingot')], closed: true))
           expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
           forge_instance.send(:validate_ingot, args)
+        end
+
+        it 'does not count what lies in a worn trash can (a bucket lists what went in until it is flushed)' do
+          feed_shows(feed_bag('9', 'bucket', [feed_thing('9', 'ingot', 'a steel ingot')]))
+          expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+          forge_instance.send(:validate_ingot, args)
+        end
+
+        it 'does not count an ingot that was thrown away, nor get it by its id' do
+          allow(DRCI).to receive(:thrown_away?) { |id| id == '103470001' }
+          expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+          forge_instance.send(:validate_ingot, args)
+          expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', 'backpack', [], nil, true).and_return(true)
+          forge_instance.send(:get_ingot)
+        end
+
+        it 'does not count what lies in a container reached another way (an eddy)' do
+          feed_shows(feed_bag('9', 'eddy', [feed_thing('9', 'ingot', 'a steel ingot')], in_selector: 'my watery portal in #9'))
+          expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+          forge_instance.send(:validate_ingot, args)
+        end
+
+        it 'counts an ingot in hand with no game command' do
+          feed_shows(right_hand: feed_thing('5', 'ingot', 'a steel ingot', held: true))
+          expect(DRCI).not_to receive(:tap)
+          forge_instance.send(:validate_ingot, args)
+        end
+
+        it 'does not take a bronze ingot for a steel one' do
+          feed_shows(feed_bag('9', 'bag', [feed_thing('5', 'ingot', 'a bronze ingot')]))
+          expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+          allow(forge_instance).to receive(:stow_both_hands)
+          allow(forge_instance).to receive(:magic_cleanup)
+          expect { forge_instance.send(:validate_ingot, args) }.to raise_error(SystemExit)
         end
 
         it 'gets the ingot by the id the feed shows' do
@@ -1681,40 +1757,27 @@ RSpec.describe Forge do
           forge_instance.send(:get_ingot)
         end
 
-        # 2026-12-22 player log: with more than one steel ingot in the duffel
-        # bag, forge fell back to `get my steel ingot`.
-        it 'gets the first of two steel ingots the feed lists, by id' do
-          duffel.define_singleton_method(:contents) { |_where| [OpenStruct.new(id: '1', noun: 'ingot', name: 'steel ingot'), OpenStruct.new(id: '2', noun: 'ingot', name: 'steel ingot')] }
-          expect(DRCC).to receive(:get_crafting_item).once.with('#1', 'backpack', [], nil, true).and_return(true)
+        it 'gets it by name when the feed does not answer' do
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+          expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', 'backpack', [], nil, true).and_return(true)
           forge_instance.send(:get_ingot)
         end
 
-        describe '#carried_named' do
-          it 'is the matching items within reach, in feed order, as DRCI.carried_named gives them' do
-            duffel.define_singleton_method(:contents) do |_where|
-              [OpenStruct.new(id: '2', noun: 'ingot', name: 'steel ingot'), OpenStruct.new(id: '5', noun: 'ingot', name: 'bronze ingot'), OpenStruct.new(id: '1', noun: 'ingot', name: 'steel ingot')]
-            end
-            expect(forge_instance.send(:carried_named, 'steel ingot').map(&:id)).to eq(%w[2 1])
-          end
-
-          it 'is empty when the feed does not answer' do
-            allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
-            expect(forge_instance.send(:carried_named, 'steel ingot')).to eq([])
-          end
+        # 2026-12-22 player log: with more than one steel ingot in the duffel
+        # bag, forge fell back to `get my steel ingot`.
+        it 'gets the first of two steel ingots the feed lists, by id, skipping a bronze one' do
+          feed_shows(feed_bag('9', 'bag', [feed_thing('5', 'ingot', 'a bronze ingot'), feed_thing('1', 'ingot', 'a steel ingot'), feed_thing('2', 'ingot', 'a steel ingot')]))
+          expect(DRCC).to receive(:get_crafting_item).once.with('#1', 'backpack', [], nil, true).and_return(true)
+          forge_instance.send(:get_ingot)
         end
 
         # Review on #8545: DRCC gets an item crafting_items_in_container lists
         # `from` the crafting container, so the get by id may only take one
         # from there.
         context 'when crafting_items_in_container lists the ingot' do
-          let(:pack_ingot) { OpenStruct.new(id: '103470009', noun: 'ingot', name: 'steel ingot') }
-          let(:pack) do
-            contents = [pack_ingot]
-            bag = OpenStruct.new(id: '102971500', noun: 'pack', name: "traveler's pack", closed?: false, in_selector: nil)
-            bag.define_singleton_method(:contents) { |_where| contents }
-            bag
-          end
-          let(:snapshot) { OpenStruct.new(right_hand: nil, left_hand: nil, worn: [pack, duffel]) }
+          let(:pack_ingot) { feed_thing('103470009', 'ingot', 'a steel ingot') }
+          let(:pack) { feed_bag('102971500', 'pack', [pack_ingot]) }
+          let(:snapshot) { feed_snapshot(pack, duffel) }
 
           before do
             forge_instance.instance_variable_set(:@bag, 'duffel bag')
@@ -1724,8 +1787,20 @@ RSpec.describe Forge do
           end
 
           it 'does not take one from another container' do
-            duffel.define_singleton_method(:contents) { |_where| [] }
+            feed_shows(pack, feed_bag('102971544', 'bag', []))
             expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', 'duffel bag', ['steel ingot'], nil, true).and_return(true)
+            forge_instance.send(:get_ingot)
+          end
+
+          it 'does not take one from a container inside the crafting container' do
+            feed_shows(feed_bag('102971544', 'bag', [feed_bag('7', 'pouch', [feed_thing('8', 'ingot', 'a steel ingot')])]))
+            expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', any_args).and_return(true)
+            forge_instance.send(:get_ingot)
+          end
+
+          it 'does not take the one in hand' do
+            feed_shows(feed_bag('102971544', 'bag', []), right_hand: feed_thing('8', 'ingot', 'a steel ingot', held: true))
+            expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', any_args).and_return(true)
             forge_instance.send(:get_ingot)
           end
 
@@ -1737,9 +1812,7 @@ RSpec.describe Forge do
           # Review on #8551: the feed's first is the pack's here, but `get my
           # steel ingot from my duffel bag` takes the duffel bag's first.
           it "takes the crafting container's first of several, not the feed's first" do
-            duffel.define_singleton_method(:contents) do |_where|
-              [OpenStruct.new(id: '103470002', noun: 'ingot', name: 'steel ingot'), OpenStruct.new(id: '103470003', noun: 'ingot', name: 'steel ingot')]
-            end
+            feed_shows(pack, feed_bag('102971544', 'bag', [feed_thing('103470002', 'ingot', 'a steel ingot'), feed_thing('103470003', 'ingot', 'a steel ingot')]))
             expect(DRCC).to receive(:get_crafting_item).once.with('#103470002', 'duffel bag', ['steel ingot'], nil, true).and_return(true)
             forge_instance.send(:get_ingot)
           end
@@ -1751,13 +1824,13 @@ RSpec.describe Forge do
           end
 
           it 'gets by name when the crafting container is closed' do
-            allow(duffel).to receive(:closed?).and_return(true)
+            feed_shows(pack, feed_bag('102971544', 'bag', [feed_thing('103470001', 'ingot', 'a steel ingot')], closed: true))
             expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', any_args).and_return(true)
             forge_instance.send(:get_ingot)
           end
 
           it 'still counts an ingot in another container as carried, as the TAP did' do
-            duffel.define_singleton_method(:contents) { |_where| [] }
+            feed_shows(pack, feed_bag('102971544', 'bag', []))
             expect(DRCI).not_to receive(:tap)
             forge_instance.send(:validate_ingot, args)
           end
@@ -1851,13 +1924,11 @@ RSpec.describe Forge do
       # weaponsmithing book` took whichever the game found first.
       describe 'the highest-tier book' do
         def book(id, tier)
-          OpenStruct.new(id: id, noun: 'book', name: "book of #{tier} weaponsmithing instructions")
+          feed_thing(id, 'book', "a book of #{tier} weaponsmithing instructions")
         end
 
         def bag_of(*items)
-          bag = OpenStruct.new(closed?: false, in_selector: nil)
-          bag.define_singleton_method(:contents) { |_where| items }
-          allow(Lich::Common::Inventory).to receive(:refresh).and_return(OpenStruct.new(right_hand: nil, left_hand: nil, worn: [bag]))
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(feed_snapshot(feed_bag('9', 'bag', items)))
         end
 
         before { forge_instance.instance_variable_set(:@book_type, 'weaponsmithing') }
@@ -1879,12 +1950,12 @@ RSpec.describe Forge do
         end
 
         it 'ranks a book with no tier word below the tiers' do
-          bag_of(OpenStruct.new(id: '9', noun: 'book', name: 'battered weaponsmithing book'), book('1', 'apprentice'))
+          bag_of(feed_thing('9', 'book', 'a battered weaponsmithing book'), book('1', 'apprentice'))
           expect(forge_instance.send(:highest_tier_book_ref, 'weaponsmithing book')).to eq('#1')
         end
 
         it "doesn't take another discipline's master book" do
-          bag_of(book('1', 'apprentice'), OpenStruct.new(id: '7', noun: 'book', name: 'book of master armorsmithing instructions'))
+          bag_of(book('1', 'apprentice'), feed_thing('7', 'book', 'a book of master armorsmithing instructions'))
           expect(forge_instance.send(:highest_tier_book_ref, 'weaponsmithing book')).to eq('#1')
         end
 
@@ -1892,9 +1963,9 @@ RSpec.describe Forge do
           it "gets the highest #{discipline} book, and no other discipline's" do
             forge_instance.instance_variable_set(:@book_type, discipline)
             others = %w[weaponsmithing armorsmithing blacksmithing] - [discipline]
-            bag_of(OpenStruct.new(id: '1', noun: 'book', name: "book of apprentice #{discipline} instructions"),
-                   *others.each_with_index.map { |other, i| OpenStruct.new(id: "8#{i}", noun: 'book', name: "book of master #{other} instructions") },
-                   OpenStruct.new(id: '2', noun: 'book', name: "book of journeyman #{discipline} instructions"))
+            bag_of(feed_thing('1', 'book', "a book of apprentice #{discipline} instructions"),
+                   *others.each_with_index.map { |other, i| feed_thing("8#{i}", 'book', "a book of master #{other} instructions") },
+                   feed_thing('2', 'book', "a book of journeyman #{discipline} instructions"))
             expect(DRCC).to receive(:get_crafting_item).with('#2', 'backpack', [], nil, true).and_return(true)
             forge_instance.send(:get_recipe_book)
           end
@@ -1904,8 +1975,8 @@ RSpec.describe Forge do
           forge_instance.instance_variable_set(:@recipe_name, 'metal armor lightening')
           allow(DRCI).to receive(:in_left_hand?).and_return(true)
           forge_instance.send(:set_defaults)
-          bag_of(OpenStruct.new(id: '1', noun: 'book', name: 'book of apprentice armorsmithing instructions'),
-                 OpenStruct.new(id: '3', noun: 'book', name: 'book of master armorsmithing instructions'))
+          bag_of(feed_thing('1', 'book', 'a book of apprentice armorsmithing instructions'),
+                 feed_thing('3', 'book', 'a book of master armorsmithing instructions'))
           expect(DRCC).to receive(:get_crafting_item).with('#3', any_args).and_return(true)
           forge_instance.send(:get_recipe_book)
         end
@@ -1926,11 +1997,9 @@ RSpec.describe Forge do
         # Review note on #8550 (raised for the ingot on #8545): with the book
         # in crafting_items_in_container, DRCC gets it `from` that container.
         it 'takes the best book in the crafting container when the setting lists it' do
-          duffel = OpenStruct.new(id: '102971544', closed?: false, in_selector: nil)
-          duffel.define_singleton_method(:contents) { |_where| [OpenStruct.new(id: '1', noun: 'book', name: 'book of apprentice weaponsmithing instructions')] }
-          pack = OpenStruct.new(id: '102971500', closed?: false, in_selector: nil)
-          pack.define_singleton_method(:contents) { |_where| [OpenStruct.new(id: '3', noun: 'book', name: 'book of master weaponsmithing instructions')] }
-          allow(Lich::Common::Inventory).to receive(:refresh).and_return(OpenStruct.new(right_hand: nil, left_hand: nil, worn: [pack, duffel]))
+          duffel = feed_bag('102971544', 'bag', [feed_thing('1', 'book', 'a book of apprentice weaponsmithing instructions')])
+          pack = feed_bag('102971500', 'pack', [feed_thing('3', 'book', 'a book of master weaponsmithing instructions')])
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(feed_snapshot(pack, duffel))
           allow(GameObj).to receive(:inv).and_return([OpenStruct.new(id: '102971544', noun: 'bag', name: 'heavy silk duffel bag')])
           forge_instance.instance_variable_set(:@bag, 'duffel bag')
           forge_instance.instance_variable_set(:@bag_items, ['weaponsmithing book'])
