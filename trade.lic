@@ -2067,8 +2067,13 @@ class Trade
     Flags.add('caravan-upgrade', /^(?:<[^>]+>)*Unfortunately, this load would kill/)
     # Left unloaded, the contract would be handed back by the clerk it's for.
     if present_contract.match?(CARAVAN_NOT_OUTSIDE)
+      # Put away while you fetch the caravan, since track_caravan stops the
+      # script if it never comes, and trade only sees contracts in the
+      # container. A contract put away goes in front, so the GET takes it back.
+      DRC.bput("put my contract in my #{@contract_container}", 'You put')
       bring_caravan_to_outpost
       DRCT.walk_to(clerk_id)
+      DRC.bput("get my contract from my #{@contract_container}", 'You get')
       DRC.message("The clerk still says your caravan isn't outside the outpost, so this contract's goods aren't loaded.") if present_contract.match?(CARAVAN_NOT_OUTSIDE)
     end
     get_caravan if Flags['caravan-upgrade']
