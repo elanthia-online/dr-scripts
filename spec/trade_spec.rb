@@ -2845,8 +2845,8 @@ RSpec.describe Trade do
     let(:dropped) { [] }
     let(:messages) { [] }
 
-    def contract(from, to, expires_after: nil)
-      OpenStruct.new(origin_town: from, destination_town: to, expired: false, expires_after: expires_after)
+    def contract(from, to, expires_after: nil, presented: true)
+      OpenStruct.new(origin_town: from, destination_town: to, expired: false, expires_after: expires_after, presented: presented)
     end
 
     def destination_town
@@ -2984,6 +2984,37 @@ RSpec.describe Trade do
           held.each { |c| c.expires_after = 3600 }
           expect { plan_next_leg }.to raise_error(SystemExit)
           expect(trade.instance_variable_get(:@closeup)).to be(true)
+        end
+      end
+
+      # Its text says it "has yet to be presented" to the clerk that issued it,
+      # and the clerk it's for hands it back ("Nope, not for us."). Counted as
+      # a delivery there, it kept the caravan at that clerk's outpost.
+      context 'with a contract whose goods were never loaded' do
+        let(:unloaded) { contract('Riverhaven', 'Langenfirth', presented: false, expires_after: 3600) }
+
+        before { location[:id] = 3407 }
+
+        it 'leaves the town the contract is for' do
+          held.push(unloaded, contract('Langenfirth', 'Therenborough'))
+          plan_next_leg
+          expect(destination_town).to eq('Therenborough')
+        end
+
+        it 'still counts it against the minister that issued it' do
+          held.push(unloaded)
+          trade.mark_towns
+          towns = trade.instance_variable_get(:@trading_towns)
+          expect(towns['Riverhaven']['contracts_from']).to eq(1)
+          expect(towns['Langenfirth']['contracts_to']).to eq(0)
+        end
+
+        it 'when closing up, returns the caravan rather than wait for the contract to expire' do
+          held.push(unloaded)
+          trade.instance_variable_set(:@closeup, true)
+          expect { plan_next_leg }.to raise_error(SystemExit)
+          expect(trade).to have_received(:close_out)
+          expect(trade).not_to have_received(:pause)
         end
       end
 

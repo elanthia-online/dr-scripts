@@ -809,7 +809,9 @@ class Trade
     gather_contracts
     @held_contracts.each do |contract|
       @trading_towns[contract.origin_town]['contracts_from'] += 1
-      @trading_towns[contract.destination_town]['contracts_to'] += 1
+      # One whose goods were never loaded has nothing to deliver: the clerk
+      # it's for hands it back ("Nope, not for us.").
+      @trading_towns[contract.destination_town]['contracts_to'] += 1 if contract.presented
     end
     @force_contract_from.each do |town|
       @trading_towns[town]['contracts_from'] += 1
@@ -833,6 +835,8 @@ class Trade
       # Therengia in two), and their ministers won't issue another until they
       # expire.
       break if @held_contracts.empty?
+      # Closing up, one whose goods were never loaded isn't worth waiting for.
+      break if @closeup && @held_contracts.none?(&:presented)
 
       wait_for_a_contract_to_expire
     end
