@@ -1218,6 +1218,60 @@ RSpec.describe Trade do
     end
   end
 
+  # Read in game on one trip. The first contract's goods were never loaded,
+  # and its "has yet to be presented" line comes before the estimate, where
+  # parse_contract stops reading.
+  describe '#parse_contract' do
+    let(:separator) { '~' * 62 }
+
+    before do
+      trade.instance_variable_set(:@contract_container, 'toolbelt')
+      trade.instance_variable_set(:@town_data, {
+        'Stone Clan'  => { 'trader_outpost' => { 'id' => 1 }, 'shipment_clerk' => { 'id' => 2 }, 'trade_minister' => { 'id' => 3 } },
+        'Leth Deriel' => { 'trader_outpost' => { 'id' => 4 }, 'shipment_clerk' => { 'id' => 5 }, 'trade_minister' => { 'id' => 6 } },
+        'Dirge'       => { 'trader_outpost' => { 'id' => 7 }, 'shipment_clerk' => { 'id' => 8 }, 'trade_minister' => { 'id' => 9 } },
+        'Arthe Dale'  => { 'trader_outpost' => { 'id' => 10 }, 'shipment_clerk' => { 'id' => 11 }, 'trade_minister' => { 'id' => 12 } }
+      })
+      allow(trade).to receive(:fput)
+    end
+
+    it 'reads a contract whose goods were never loaded as not presented' do
+      allow(trade).to receive(:get).and_return(
+        separator,
+        ' Trading Contract Issued by:  Stone Clan',
+        ' The guild office at Leth Deriel requires 23 crates of grappling hooks,',
+        ' to be delivered within about 4 anlaen.',
+        ' The bearer of the goods and this contract will receive,',
+        ' upon safe and timely delivery of the merchandise, a payment',
+        ' in the form of the local currency.',
+        ' This contract has yet to be presented to the Stone Clan guild',
+        ' clerk.',
+        separator,
+        'You estimate these goods are currently worth 33281 Kronars on delivery.'
+      )
+      contract = trade.parse_contract('first')
+      expect(contract.presented).to be(false)
+      expect([contract.origin_town, contract.destination_town, contract.payment]).to eq(['Stone Clan', 'Leth Deriel', '33281'])
+    end
+
+    it 'reads a loaded contract as presented' do
+      allow(trade).to receive(:get).and_return(
+        separator,
+        ' Trading Contract Issued by:  Dirge',
+        ' The guild office at Arthe Dale requires 45 crates of braziers,',
+        ' to be delivered within about 11 anlaen.',
+        ' The bearer of the goods and this contract will receive,',
+        ' upon safe and timely delivery of the merchandise, a payment',
+        ' in the form of the local currency.',
+        separator,
+        'You estimate these goods are currently worth 28890 Kronars on delivery.'
+      )
+      contract = trade.parse_contract('second')
+      expect(contract.presented).to be(true)
+      expect([contract.origin_town, contract.destination_town, contract.payment]).to eq(['Dirge', 'Arthe Dale', '28890'])
+    end
+  end
+
   describe '#feed_caravan' do
     let(:messages) { [] }
     let(:looks) { [] }
