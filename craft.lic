@@ -808,19 +808,6 @@ class Craft
   # when the herbs can't be counted by id ({#prepared_herb_count}).
   PREPARED_FLOWER_NAMES = { 'red flower' => 'dried flower', 'blue flower' => 'crushed flower' }.freeze
 
-  # A leading article on an item's full name.
-  HERB_ARTICLE = /\A(?:an?|some|the)\s+/i
-
-  # The reply to `count #<id>` of a herb stack, at the start of the line so
-  # someone's speech holding the words can't be taken for it.
-  HERB_COUNT_PATTERN = /^You count out (\d+) pieces/
-
-  # The reply to `count #<id>` of a stack of one piece.
-  HERB_ONE_PART = 'There is only one part'
-
-  # Replies to `count #<id>`: the count, one part, or nothing by that id.
-  HERB_COUNT_REPLIES = [HERB_COUNT_PATTERN, /^#{HERB_ONE_PART}/, /^I could not find/, /^What were you/].freeze
-
   # Herbs is a hash of Key/Value pairs (HerbName => Count). Each herb is
   # counted by id ({#prepared_herb_count}), as remedy.lic gathers it; by
   # name ({#named_herb_count}) only when the inventory feed doesn't answer
@@ -843,11 +830,14 @@ class Craft
 
   # The pieces of a recipe herb's prepared form carried, counted by id: the
   # stacks the inventory feed lists by the prepared full name ("dried red
-  # flowers") in a hand or directly in an open container. Those in an open
-  # container are the stacks remedy.lic then gathers (its HerbStacks.find);
-  # a held one counts too, as the old check by name counted it ("You are
-  # already holding"), and {#brew} stows both hands before it starts
-  # remedy, so remedy finds that stack in the crafting bag. By name the
+  # flowers") directly in an open container a get by id reaches
+  # (DRCI.stacks_named: not in a trash can, not thrown away), and those in a
+  # hand. Those in an open container are the stacks remedy.lic then gathers
+  # (its HerbStacks.find); a held one counts too, as the old check by name
+  # counted it ("You are already holding"), and {#brew} stows both hands
+  # before it starts remedy, so remedy finds that stack in the crafting bag.
+  # DRCI.stacks_named leaves held stacks out, so they are added here from
+  # the same listing. Each stack is counted by DRCI.count_stack. By name the
   # shop's dried red flowers can't be reached at all: `get my dried flower`
   # answered "What were you referring to?" with 25 of them just bought and
   # stowed, so craft bought more and skipped Alchemy (2026-12-18 Nelis log,
@@ -856,8 +846,6 @@ class Craft
   # @param herb [String] the recipe herb, e.g. "red flower"
   # @return [Integer, nil] the pieces; nil when the feed doesn't answer or
   #   base-ingredients.yaml names no single prepared form for the herb
-  # @todo Use the lich-5 helper once released; tracked with the other
-  #   copies of this lookup in remedy, workorders and alchemy.
   def prepared_herb_count(herb)
     ingredient = herb_ingredient(herb)
     return nil unless ingredient
@@ -866,40 +854,37 @@ class Craft
     return nil unless snapshot
 
     full_name = (ingredient['output_full_name'] || ingredient['output']).to_s.strip.downcase
-    ids = snapshot.all.select { |item| (item.held? || herb_reachable?(item)) && herb_full_name(item) == full_name }.map(&:id)
+    held = snapshot.all.select { |item| item.held? && DRCI.feed_full_name(item) == full_name }
+    ids = (DRCI.stacks_named(full_name, snapshot: snapshot) + held).map(&:id)
     echo("Craft: prepared_herb_count herb=#{herb} full_name=#{full_name} ids=#{ids}") if @debug
-    ids.sum { |id| count_herb_stack(id) }
+    ids.sum { |id| DRCI.count_stack(id) }
   end
 
   # Whether a supply (the catalyst) is carried where a plain get by name
   # reaches ({#supply_reachable?}), in one inventory feed listing, by its
-  # name: the name's last word is the item's noun (a
+  # name (DRCI.carried_named): the name's last word is the item's noun (a
   # trailing "s" aside) and each other word is a word of its full name
   # ("coal nugget" names "a massive coal nugget", and "water" no
-  # waterskin, as the game's TAP would). With no listing it is
+  # waterskin, as the game's TAP would). DRCI.carried_named also takes an
+  # item in a container that isn't worn, which a plain get by name doesn't
+  # reach, so {#supply_reachable?} narrows its items. With no listing it is
   # tapped (DRCI.exists?), as before. remedy.lic then looks for its supplies
   # the same way (Remedy.supply_carried?).
   #
   # @param name [String] e.g. "coal nugget"
   # @return [Boolean]
-  # @todo Use the lich-5 helper once released (lich-5#2688, issue #8498).
   def supply_carried?(name)
-    snapshot = Lich::Common::Inventory.refresh
-    return DRCI.exists?(name) unless snapshot
+    items = DRCI.carried_named(name)
+    return DRCI.exists?(name) if items.nil?
 
-    words = name.to_s.downcase.split
-    return false if words.empty?
-
-    snapshot.all.any? do |item|
-      item.noun.to_s.downcase.delete_suffix('s') == words.last.delete_suffix('s') && (words[0..-2] - herb_full_name(item).split).empty? &&
-        supply_reachable?(item)
-    end
+    items.any? { |item| supply_reachable?(item) }
   end
 
   # Whether a plain get by name (`get my coal nugget`) reaches a feed item:
-  # it is in hand, or directly in an open container worn on the character.
-  # A nugget one container deeper (in a box in a worn bag) is not reached,
-  # nor one in a container held in hand. The rule of remedy.lic's
+  # it is in hand, or directly in an open container worn on the character
+  # (DRCI.reachable_feed_item?, and the container worn). A nugget one
+  # container deeper (in a box in a worn bag) is not reached, nor one in a
+  # container held in hand. The rule of remedy.lic's
   # Remedy.supply_reachable?, which remedy's own supply check uses.
   #
   # @param item [Lich::Common::Inventory::Item]
@@ -907,7 +892,7 @@ class Craft
   def supply_reachable?(item)
     return true if item.held?
 
-    herb_reachable?(item) && item.parent_item.worn?
+    DRCI.reachable_feed_item?(item) && item.parent_item.worn?
   end
 
   # The base-ingredients.yaml entry a recipe herb names: the one ingredient
@@ -925,35 +910,6 @@ class Craft
       found = ingredients.select { |each| "#{each['name']} #{each['output']}".split.any? { |part| part.start_with?(word) } }
     end
     found.first if found.size == 1
-  end
-
-  # Whether a feed item sits directly in an open container a get by id
-  # reaches: the rule of remedy.lic's HerbStacks.reachable?.
-  #
-  # @param item [Lich::Common::Inventory::Item]
-  # @return [Boolean]
-  def herb_reachable?(item)
-    bag = item.parent_item
-    return false unless item.relation == 'in' && !bag.nil? && bag.container? && !bag.closed? && bag.in_selector.nil?
-
-    !DRCI::TRASH_STORAGE.include?(bag.noun.to_s.downcase) && !DRCI.thrown_away?(item.id)
-  end
-
-  # @param item [Lich::Common::Inventory::Item]
-  # @return [String] its full name, without its article, lowercased
-  def herb_full_name(item)
-    (item.long || item.name).to_s.sub(HERB_ARTICLE, '').strip.downcase
-  end
-
-  # The pieces in one stack, by its id; 0 when it can't be counted.
-  #
-  # @param id [String]
-  # @return [Integer]
-  def count_herb_stack(id)
-    reply = DRC.bput("count ##{id}", *HERB_COUNT_REPLIES)
-    return 1 if reply.start_with?(HERB_ONE_PART)
-
-    reply[HERB_COUNT_PATTERN, 1].to_i
   end
 
   # The old count by name, for when the herbs can't be counted by id: a
