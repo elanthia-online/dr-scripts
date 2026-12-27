@@ -37831,7 +37831,8 @@ RSpec.describe TrainerProcess, '#analyze by id' do
   # Returns the commands sent and the game state.
   # +options+ (a positional Hash, so a braceless Hash of commands stays +lines_by_command+):
   # :retry_count is combat_analyze_retry_count (default 0); :game_state replaces the double
-  # whose engage sends nothing.
+  # whose engage sends nothing; :on_send is called with each command after its reply, e.g.
+  # to change the room as the game would.
   def analyze_with_lines(lines_by_command, options = {})
     trainer = TrainerProcess.allocate
     trainer.instance_variable_set(:@analyze_retry_count, options.fetch(:retry_count, 0))
@@ -37845,7 +37846,9 @@ RSpec.describe TrainerProcess, '#analyze by id' do
     allow(DRC).to receive(:bput) do |command, *patterns|
       sent << command
       replies = lines_by_command.fetch(command)
-      game_reply(replies.size > 1 ? replies.shift : replies.first, patterns)
+      reply = game_reply(replies.size > 1 ? replies.shift : replies.first, patterns)
+      options[:on_send]&.call(command)
+      reply
     end
     trainer.send(:analyze, game_state, 0)
     [sent, game_state]
@@ -37998,11 +38001,54 @@ RSpec.describe TrainerProcess, '#analyze by id' do
         expect(DRC).not_to have_received(:message)
       end
 
-      it 'gives no warning when that uses up a limit of 0' do
-        sent, = analyze_with_lines(lines)
+      # OSXLich-Doug's review on #8572: when the gone creature used up the limit, the call
+      # stopped at the limit before engaging the creature out of reach, so its ENGAGE waited
+      # for the next training turn. No further ANALYZE goes out, but that one engage does.
+      it 'still engages the creature out of reach, once, when that uses up a limit of 0, and gives no warning' do
+        sent, game_state = analyze_with_lines(lines)
 
         expect(sent).to eq(['analyze #46511648', 'analyze #46511652'])
+        expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true).once
         expect(DRC).not_to have_received(:message)
+      end
+
+      it 'still engages the creature out of reach, once, when "no holes" and then a gone id use up the default limit' do
+        sent, game_state = analyze_with_lines(
+          { 'analyze #46511648' => [['You must be closer to use tactical abilities on your opponent.']],
+            'analyze #46511652' => [['You fail to find any holes', 'Roundtime: 1 sec.'],
+                                    ['You fail to find any holes', 'Roundtime: 1 sec.'],
+                                    ['You fail to find any holes', 'Roundtime: 1 sec.'],
+                                    ['Analyze what?']] },
+          { retry_count: 3 }
+        )
+
+        expect(sent).to eq(['analyze #46511648'] + ['analyze #46511652'] * 4)
+        expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true).once
+      end
+
+      it 'sends nothing more at the limit when the creature out of reach has left too, even with another creature there' do
+        leave = lambda do |command|
+          next unless command == 'analyze #46511652'
+
+          # The creature out of reach leaves, and one of unknown range arrives.
+          Lich::DragonRealms::Creature._set_room([moradu(46511652), moradu(46511660)])
+        end
+
+        sent, game_state = analyze_with_lines(lines, { on_send: leave })
+
+        expect(sent).to eq(['analyze #46511648', 'analyze #46511652'])
+        expect(game_state).not_to have_received(:engage)
+      end
+
+      it 'engages nothing at the limit while a creature is still at melee to analyze next time' do
+        sent, game_state = analyze_with_lines(
+          { 'analyze #46511648' => [['You must be closer to use tactical abilities on your opponent.']],
+            'analyze #46511652' => [['You fail to find any holes', 'Roundtime: 1 sec.']] },
+          { retry_count: 3 }
+        )
+
+        expect(sent).to eq(['analyze #46511648'] + ['analyze #46511652'] * 4)
+        expect(game_state).not_to have_received(:engage)
       end
     end
 
