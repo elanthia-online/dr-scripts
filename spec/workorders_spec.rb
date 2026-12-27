@@ -518,9 +518,31 @@ RSpec.describe WorkOrders do
         expect(DRCI).to receive(:get_item?).with('engineering logbook').and_return(false)
         expect(Lich::Messaging).to receive(:msg).with('bold', /Failed to get.*logbook for bundling/)
         expect(DRC).not_to receive(:bput)
+        expect(DRCI).not_to receive(:put_away_item?)
+        expect(DRCI).not_to receive(:stow_hands)
 
         result = workorders.send(:bundle_item, 'gloves', 'engineering')
         expect(result).to be false
+      end
+
+      # The old turnin's complete_work_order runs a plain STOW next, which
+      # a herb stacker would merge the remedy into.
+      it 'puts a remedy in hand in put_back_in by its id, then stows the rest' do
+        workorders.instance_variable_set(:@bag, 'backpack')
+        allow(DRCI).to receive(:get_item?).with('alchemy logbook').and_return(false)
+        allow(DRCI).to receive(:in_right_hand?).with('elixir').and_return(true)
+        allow(DRCI).to receive(:in_left_hand?).with('elixir').and_return(false)
+        allow(GameObj).to receive(:right_hand).and_return(double('elixir', id: '4242'))
+        allow(DRCI).to receive(:put_away_item?).and_return(true)
+        allow(DRCI).to receive(:stow_hands)
+        expect(DRC).not_to receive(:bput)
+
+        result = workorders.send(:bundle_item, 'elixir', 'alchemy', remedy: true, put_back_in: 'rucksack')
+
+        expect(result).to be false
+        expect(DRCI).to have_received(:put_away_item?).with('#4242', 'rucksack')
+        expect(DRCI).not_to have_received(:put_away_item?).with('#4242', 'backpack')
+        expect(DRCI).to have_received(:stow_hands)
       end
     end
 

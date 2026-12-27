@@ -2574,7 +2574,8 @@ class WorkOrders
   # Bundles the held item +noun+ with the logbook, throwing it away when the
   # logbook refuses it (BUNDLE_FAILURE_PATTERN) unless +dispose_refused+ is
   # false, then stows the hands. With +remedy+, a remedy stack still in hand
-  # (refused and kept, or the order expired) goes in +put_back_in+ (the
+  # (refused and kept, the order expired, or the logbook can't be got) goes
+  # in +put_back_in+ (the
   # crafting bag unless given) by its id instead ({#stow_remedy_hands}).
   #
   # @param noun [String] the item's noun
@@ -2588,6 +2589,9 @@ class WorkOrders
     noun = 'fount' if noun == 'small sphere'
     unless DRCI.get_item?("#{logbook} logbook")
       Lich::Messaging.msg('bold', "WorkOrders: Failed to get #{logbook} logbook for bundling")
+      # Still put a held remedy away by id: the caller's plain STOW would
+      # merge it into a herb stacker.
+      stow_remedy_hands(noun, put_back_in) if remedy
       return false
     end
     result = DRC.bput("bundle my #{noun} with my logbook", *BUNDLE_SUCCESS_PATTERNS)
