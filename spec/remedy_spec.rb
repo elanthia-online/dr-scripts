@@ -1211,6 +1211,102 @@ RSpec.describe Remedy do
           end
         end
 
+        # DRCI.count_stack (lich-5 5.27.0) waits for "I could not find" too:
+        # remedy's own count waited only for a count or the one-part reply,
+        # so a stack gone since the listing held it to bput's timeout.
+        context 'with a stack gone since the listing' do
+          let(:stacks) { [%w[201 crushed\ blue\ flowers], %w[202 crushed\ blue\ flowers]] }
+
+          it 'counts it as 0 from "I could not find" (25:13762) and gathers the other stack' do
+            game.script('count #201', log('25:13762'))
+            game.script('count #202', log('25:33679'))
+            game.script('put #202 in my large mortar', log('26:10749'), after: ->(_game) { commons.release('#202') })
+            run_remedy(blister_cream('blue flower')) { feed_lists_stacks }
+            expect(game.sent.first(3)).to eq(['count #201', 'count #202', 'put #202 in my large mortar'])
+            expect(commons.calls).not_to include(['DRCI.get_item?', '#201', "##{bag_id}"])
+          end
+        end
+
+        # DRCI.reachable_feed_item? reads the player's custom_trash_storage
+        # too (DRCI.trash_storage), where remedy's own rule read only the
+        # built-in DRCI::TRASH_STORAGE.
+        context 'with a prepared stack in a container the player lists in custom_trash_storage' do
+          let(:stacks) { [['301', 'crushed blue flowers', 'seasilk apron'], %w[201 crushed\ blue\ flowers]] }
+
+          it 'leaves that stack out and gathers the other' do
+            game.script('count #201', log('25:33679'))
+            game.script('put #201 in my large mortar', log('26:10749'), after: ->(_game) { commons.release('#201') })
+            run_remedy(blister_cream('blue flower')) do
+              feed_lists_stacks
+              allow(DRCI).to receive(:trash_storage).and_return(DRCI::TRASH_STORAGE + ['apron'])
+            end
+            expect(game.sent.first(2)).to eq(['count #201', 'put #201 in my large mortar'])
+            expect(game.sent.grep(/#301/)).to be_empty
+          end
+        end
+
+        context 'with a crushed stack in the toolbag' do
+          let(:stacks) { [%w[201 crushed\ blue\ flowers]] }
+
+          it 'hands DRCI.stacks_named the listing it already holds and the prepared full name' do
+            game.script('count #201', log('25:33679'))
+            game.script('put #201 in my large mortar', log('26:10749'), after: ->(_game) { commons.release('#201') })
+            run_remedy(blister_cream('blue flower')) do
+              feed_lists_stacks
+              allow(DRCI).to receive(:stacks_named).and_call_original
+            end
+            expect(DRCI).to have_received(:stacks_named).once.with('crushed blue flowers', snapshot: instance_of(RSpec::Mocks::Double))
+          end
+        end
+
+        context 'with a crushed stack in the toolbag and a listing DRCI.stacks_named gives nothing for' do
+          let(:stacks) { [%w[201 crushed\ flower]] }
+
+          it 'gathers by name, as with no feed' do
+            game.script('count my crushed flower', log('25:33679'))
+            run_remedy(blister_cream('blue flower')) do
+              feed_lists_stacks
+              allow(DRCI).to receive(:stacks_named).and_return(nil)
+            end
+            expect(game.sent.first).to eq('count my crushed flower')
+          end
+        end
+
+        # Units of HerbStacks.find against one listing.
+        describe 'Remedy::HerbStacks.find' do
+          let(:herb_settings) { OpenStruct.new(herb_container: nil, crafting_container: toolbag) }
+
+          # @param extra [Array<RSpec::Mocks::Double>] more feed items
+          # @return [void]
+          def list_with(*extra)
+            feed_lists_stacks
+            listed = Lich::Common::Inventory.refresh.all + extra
+            allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: listed))
+          end
+
+          it 'leaves out a stack held in hand, which no get from a container reaches' do
+            held = double('feed item held', id: '501', long: 'some crushed blue flowers', name: 'some crushed blue flowers', noun: 'flowers',
+                                            relation: 'righthand', parent_id: nil, parent_item: nil, held?: true)
+            list_with(held)
+            expect(Remedy::HerbStacks.find('blue flower', herb_settings).ids).to eq([])
+          end
+
+          context 'with stacks by a near name and by the exact name' do
+            let(:stacks) { [%w[201 crushed\ blue\ flower], %w[202 crushed\ blue\ flowers], %w[203 crushed\ red\ flowers]] }
+
+            it 'takes only the exact full name, singular and other colours aside' do
+              list_with
+              expect(Remedy::HerbStacks.find('blue flower', herb_settings).ids).to eq([['202', "##{bag_id}"]])
+            end
+          end
+
+          it 'is nil with no feed listing, so remedy gathers by name' do
+            allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+            $test_data[:ingredients] = OpenStruct.new(ingredients: YAML.unsafe_load_file(File.expand_path('../data/base-ingredients.yaml', __dir__))['ingredients'])
+            expect(Remedy::HerbStacks.find('blue flower', herb_settings)).to be_nil
+          end
+        end
+
         context 'with a crushed stack in the toolbag and no feed' do
           let(:stacks) { [%w[201 crushed\ flower]] }
 
@@ -9485,36 +9581,57 @@ RSpec.describe 'Remedy craft loop, liquids, herbs and finishing' do
     end
   end
 
-  # Layer 13: the shop town and the purchase, as units, against
-  # base-crafting.yaml's real remedies data.
-  describe 'Remedy.supply_named?' do
-    # @param long [String] a feed item's full name
-    def item(long)
-      double("feed item #{long}", long: long, name: long, noun: long.split.last)
-    end
-
-    it 'takes a name\'s last word as the noun and each other word as a word of the full name' do
-      expect(Remedy.supply_named?(item('a massive coal nugget'), 'coal nugget')).to be(true)
-      expect(Remedy.supply_named?(item('a massive coal nugget'), 'nugget')).to be(true)
-      expect(Remedy.supply_named?(item('some grain alcohol'), 'alcohol')).to be(true)
-      expect(Remedy.supply_named?(item('some water'), 'water')).to be(true)
-    end
-
-    it 'refuses an item of another noun, or one missing a word of the name' do
-      expect(Remedy.supply_named?(item('some coal dust'), 'coal nugget')).to be(false)
-      expect(Remedy.supply_named?(item('a large iron nugget'), 'coal nugget')).to be(false)
-      expect(Remedy.supply_named?(item('a waterskin'), 'water')).to be(false) # a TAP would take it
-      expect(Remedy.supply_named?(item('some water'), '')).to be(false)
-    end
-  end
-
-  # 2026-12-20 reported log: the listing counted holy water in a silver vial
-  # in the worn backpack as water, and `get my water` could not reach it.
+  # The supply check rides on DRCI.carried_named (lich-5 5.27.0), with the
+  # one listing Supplies#buy_missing holds, and keeps remedy's own rule on
+  # top: an item counts only in hand or loose in a worn container, where a
+  # plain `get my water` reaches.
   describe 'Remedy.supply_carried?' do
     let(:feed) { feed_from_log(reported_feed) }
 
+    # @param extra [Array<String>] more feed entries, after the reported ones
+    # @return [RSpec::Mocks::Double] the feed snapshot
+    def feed_with(*extra)
+      feed_from_log(reported_feed + extra)
+    end
+
+    describe 'by name' do
+      # @param name [String] the item's name, comma-separated as the feed gives it
+      # @return [RSpec::Mocks::Double] a snapshot of that item alone, in the right hand
+      def held(name)
+        feed_from_log([%(<i id='94200001' loc='righthand,player' name="#{name}" weight='1'/>)])
+      end
+
+      it 'takes a name\'s last word as the noun and each other word as a word of the full name' do
+        expect(Remedy.supply_carried?(held('a massive,coal,nugget'), 'coal nugget')).to be(true)
+        expect(Remedy.supply_carried?(held('a massive,coal,nugget'), 'nugget')).to be(true)
+        expect(Remedy.supply_carried?(held('some grain,alcohol'), 'alcohol')).to be(true)
+        expect(Remedy.supply_carried?(held('some,water'), 'water')).to be(true)
+      end
+
+      it 'refuses an item of another noun, or one missing a word of the name' do
+        expect(Remedy.supply_carried?(held('some coal,dust'), 'coal nugget')).to be(false)
+        expect(Remedy.supply_carried?(held('some coal,dust'), 'alcohol')).to be(false)
+        expect(Remedy.supply_carried?(held('a large iron,nugget'), 'coal nugget')).to be(false)
+        expect(Remedy.supply_carried?(held('a,waterskin'), 'water')).to be(false) # a TAP would take it
+      end
+
+      it 'counts nothing for a blank name, and taps nothing' do
+        allow(DRCI).to receive(:exists?)
+        expect(Remedy.supply_carried?(held('some,water'), '')).to be(false)
+        expect(DRCI).not_to have_received(:exists?)
+      end
+    end
+
+    # 2026-12-20 reported log: the listing counted holy water in a silver
+    # vial in the worn backpack as water, and `get my water` could not reach
+    # it. DRCI.carried_named reaches it, as a get by id would.
     it 'does not count the holy water in the vial in the backpack as water' do
+      expect(DRCI.carried_named('water', snapshot: feed).map(&:id)).to eq(['93660001'])
       expect(Remedy.supply_carried?(feed, 'water')).to be(false)
+    end
+
+    it 'does not count the water tarina in the lootsack in the satchel' do
+      expect(Remedy.supply_carried?(feed, 'tarina')).to be(false)
     end
 
     it 'counts the coal nugget loose in the worn backpack, by its whole name or its noun' do
@@ -9527,64 +9644,80 @@ RSpec.describe 'Remedy craft loop, liquids, herbs and finishing' do
     end
 
     it 'counts water loose in the worn backpack, beside the vial' do
-      loose = feed_from_log(reported_feed + [%(<i id='94100001' loc='in,93659966' name="some,water" weight='1'/>)])
-      expect(Remedy.supply_carried?(loose, 'water')).to be(true)
+      expect(Remedy.supply_carried?(feed_with(%(<i id='94100001' loc='in,93659966' name="some,water" weight='1'/>)), 'water')).to be(true)
     end
 
-    it 'taps instead when there is no listing' do
+    it 'counts water in either hand' do
+      expect(Remedy.supply_carried?(feed_with(%(<i id='94100002' loc='righthand,player' name="some,water" weight='1'/>)), 'water')).to be(true)
+      expect(Remedy.supply_carried?(feed_with(%(<i id='94100003' loc='lefthand,player' name="some,water" weight='1'/>)), 'water')).to be(true)
+    end
+
+    it 'does not count water in a container held in hand, so remedy buys rather than stop at the get' do
+      snapshot = feed_with(%(<i id='94100004' loc='righthand,player' name="a,leather,pouch" weight='1' in_max='20'/>),
+                           %(<i id='94100005' loc='in,94100004' name="some,water" weight='1'/>))
+      expect(Remedy.supply_carried?(snapshot, 'water')).to be(false)
+    end
+
+    it 'does not count water in a closed worn container' do
+      snapshot = feed_with(%(<i id='94100006' loc='worn,player' name="a,leather,haversack" weight='10' in_max='500' flags='closed'/>),
+                           %(<i id='94100007' loc='in,94100006' name="some,water" weight='1'/>))
+      expect(Remedy.supply_carried?(snapshot, 'water')).to be(false)
+    end
+
+    it 'does not count water in the worn eddy, which the feed reaches by its own phrase' do
+      expect(Remedy.supply_carried?(feed_with(%(<i id='94100008' loc='in,93660312' name="some,water" weight='1'/>)), 'water')).to be(false)
+    end
+
+    it 'does not count water at the feet' do
+      expect(Remedy.supply_carried?(feed_with(%(<i id='94100009' loc='atfeet,player' name="some,water" weight='1'/>)), 'water')).to be(false)
+    end
+
+    # A worn bucket lists what was dropped in until it is flushed.
+    it 'does not count water in a worn trash can, a built-in one or one of the player\'s custom_trash_storage' do
+      bucket = feed_with(%(<i id='94100010' loc='worn,player' name="a darkstone,bucket" weight='10' in_max='500'/>),
+                         %(<i id='94100011' loc='in,94100010' name="some,water" weight='1'/>))
+      expect(Remedy.supply_carried?(bucket, 'water')).to be(false)
+
+      pail = feed_with(%(<i id='94100012' loc='worn,player' name="a tin,pail" weight='10' in_max='500'/>),
+                       %(<i id='94100013' loc='in,94100012' name="some,water" weight='1'/>))
+      expect(Remedy.supply_carried?(pail, 'water')).to be(true)
+      allow(DRCI).to receive(:trash_storage).and_return(DRCI::TRASH_STORAGE + ['pail'])
+      expect(Remedy.supply_carried?(pail, 'water')).to be(false)
+    end
+
+    it 'does not count water recorded as thrown away' do
+      snapshot = feed_with(%(<i id='94100014' loc='in,93659966' name="some,water" weight='1'/>))
+      allow(DRCI).to receive(:thrown_away?) { |id| id == '94100014' }
+      expect(Remedy.supply_carried?(snapshot, 'water')).to be(false)
+    end
+
+    it 'taps instead when there is no listing, and never asks the feed for one' do
       allow(DRCI).to receive(:exists?).with('water').and_return(true)
+      allow(DRCI).to receive(:carried_named)
+      allow(Lich::Common::Inventory).to receive(:refresh)
       expect(Remedy.supply_carried?(nil, 'water')).to be(true)
+      expect(DRCI).not_to have_received(:carried_named)
+      expect(Lich::Common::Inventory).not_to have_received(:refresh)
+    end
+
+    it 'taps when DRCI.carried_named gives no list for the listing' do
+      allow(DRCI).to receive(:carried_named).and_return(nil)
+      allow(DRCI).to receive(:exists?).with('coal nugget').and_return(false)
+      expect(Remedy.supply_carried?(feed, 'coal nugget')).to be(false)
+      expect(DRCI).to have_received(:exists?).with('coal nugget')
+    end
+
+    it 'searches the listing it is given, without asking the feed again' do
+      allow(Lich::Common::Inventory).to receive(:refresh)
+      allow(DRCI).to receive(:carried_named).and_call_original
+      Remedy.supply_carried?(feed, 'coal nugget')
+      expect(DRCI).to have_received(:carried_named).with('coal nugget', snapshot: feed)
+      expect(Lich::Common::Inventory).not_to have_received(:refresh)
     end
   end
 
-  describe 'Remedy.supply_reachable?' do
-    # @param extra [Array<String>] more feed entries, after the reported ones
-    # @return [Hash{String => RSpec::Mocks::Double}] the feed items by id
-    def items_with(*extra)
-      feed_from_log(reported_feed + extra).all.to_h { |item| [item.id, item] }
-    end
-
-    it 'reaches an item loose in an open worn container' do
-      expect(Remedy.supply_reachable?(items_with['93660020'])).to be(true) # the coal nugget in the backpack
-    end
-
-    it 'does not reach an item in a container inside a worn container' do
-      items = items_with
-      expect(Remedy.supply_reachable?(items['93660001'])).to be(false) # holy water, in the vial, in the backpack
-      expect(Remedy.supply_reachable?(items['93660184'])).to be(false) # tarina, in the lootsack, in the satchel
-    end
-
-    it 'reaches an item in either hand' do
-      items = items_with(%(<i id='94100002' loc='righthand,player' name="some,water" weight='1'/>),
-                         %(<i id='94100003' loc='lefthand,player' name="a medium,coal,nugget" weight='3'/>))
-      expect(Remedy.supply_reachable?(items['94100002'])).to be(true)
-      expect(Remedy.supply_reachable?(items['94100003'])).to be(true)
-    end
-
-    it 'does not reach an item in a container held in hand, so remedy buys rather than stop at the get' do
-      items = items_with(%(<i id='94100004' loc='righthand,player' name="a,leather,pouch" weight='1' in_max='20'/>),
-                         %(<i id='94100005' loc='in,94100004' name="some,water" weight='1'/>))
-      expect(Remedy.supply_reachable?(items['94100005'])).to be(false)
-    end
-
-    it 'does not reach an item in a closed worn container' do
-      items = items_with(%(<i id='94100006' loc='worn,player' name="a,leather,haversack" weight='10' in_max='500' flags='closed'/>),
-                         %(<i id='94100007' loc='in,94100006' name="some,water" weight='1'/>))
-      expect(Remedy.supply_reachable?(items['94100007'])).to be(false)
-    end
-
-    it 'does not reach an item in the worn eddy, which the feed reaches by its own phrase' do
-      items = items_with(%(<i id='94100008' loc='in,93660312' name="some,water" weight='1'/>))
-      expect(Remedy.supply_reachable?(items['94100008'])).to be(false)
-    end
-
-    it 'does not take a worn item itself, or one at the feet, for one in a container' do
-      items = items_with(%(<i id='94100009' loc='atfeet,player' name="some,water" weight='1'/>))
-      expect(Remedy.supply_reachable?(items['93659966'])).to be(false) # the worn backpack
-      expect(Remedy.supply_reachable?(items['94100009'])).to be(false)
-    end
-  end
-
+  # Layer 13: the shop town and the purchase, as units, against
+  # base-crafting.yaml's real remedies data.
   describe 'Remedy::Supplies' do
     let(:remedies) { YAML.load_file(File.expand_path('../data/base-crafting.yaml', __dir__), aliases: true)['remedies'] }
 
