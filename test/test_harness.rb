@@ -2090,6 +2090,27 @@ module Harness
         settings.force_crafting_town || settings.hometown
       end
 
+      # lich-5's DRCC.current_crafting_town (5.27.0 common-crafting.rb:2385):
+      # the crafting town the character stands in, from the map, the room
+      # title and the crafting data. Nil here, as in a room no town is found
+      # for; a spec stubs the town it needs.
+      #
+      # @param _discipline [String]
+      # @return [String, nil]
+      def current_crafting_town(_discipline = 'blacksmithing'); end
+
+      # lich-5's DRCC.crafting_town (5.27.0 common-crafting.rb:2441-2445):
+      # the crafting hometown, or with +here+ the town the character stands
+      # in ({current_crafting_town}), else the hometown. Keep in sync with
+      # lich-5.
+      #
+      # @return [String]
+      def crafting_town(settings, here: false, discipline: 'blacksmithing')
+        return crafting_hometown(settings) unless here
+
+        current_crafting_town(discipline) || crafting_hometown(settings)
+      end
+
       def use_private_forge?(settings)
         settings.use_private_forge || settings.forge_use_private_forge || false
       end

@@ -3406,91 +3406,54 @@ RSpec.describe Forge do
   # for a Shard-hometown character, and every errand went to Shard.
   describe "'here' uses the town the character is in" do
     let(:forge_instance) { Forge.allocate }
+    let(:settings) { OpenStruct.new(forging_tools: ['forging hammer']) }
 
     before do
-      $test_data[:crafting] = { 'blacksmithing' => { 'Shard' => {}, 'Crossing' => {}, 'Riverhaven' => {} } }
+      $test_data[:crafting] = { 'blacksmithing' => { 'Shard' => { 'stock-room' => 1 }, 'Crossing' => { 'stock-room' => 2 } } }
       allow(Lich::Messaging).to receive(:msg)
-    end
-
-    {
-      '[Crossing Forging Society, A Private Forge]' => 'Crossing',
-      '[The Crossing, Trothfang Street]'            => 'Crossing',
-      '[Shard Forging Society, Supply Stand]'       => 'Shard',
-      '[Segoltha River, Midstream]'                 => nil
-    }.each do |title, town|
-      it "reads #{town.inspect} from #{title.inspect}" do
-        XMLData.room_title = title
-        expect(forge_instance.send(:current_crafting_town)).to eq(town)
-      end
-    end
-
-    it 'falls back to the crafting hometown, saying so, when the room names no town' do
-      XMLData.room_title = '[Segoltha River, Midstream]'
-      settings = OpenStruct.new
-      allow(DRCC).to receive(:crafting_hometown).with(settings).and_return('Shard')
-      expect(Lich::Messaging).to receive(:msg).with('plain', "Forge: Can't tell which town this room is in; using Shard.")
-      expect(forge_instance.send(:town_here, settings)).to eq('Shard')
-    end
-
-    # Titles that name no town (map titles); the room id decides, from the
-    # real base-crafting tables.
-    context 'when the title names no town' do
-      let(:crafting) { YAML.unsafe_load_file(File.expand_path('../data/base-crafting.yaml', __dir__)) }
-
-      before { $test_data[:crafting] = crafting }
-
-      {
-        [52505, '']                                      => 'Volcano',
-        [52506, '']                                      => "Shadow's Reach",
-        [19252, '[Lava Forge, Forge]']                   => 'Volcano',
-        [19255, '[Smelting and Grinding Area]']          => 'Volcano',
-        [16406, '[Reach Forge, Eastern Smithy]']         => "Shadow's Reach",
-        [16410, '[Reach Forge, Eastern Foundry]']        => "Shadow's Reach",
-        [10759, '[Forging Society, Forge]']              => 'Ratha',
-        [10762, '[Forging Society, Grinding Room]']      => 'Ratha',
-        [8888, '[Hibarnhvidar Forging Society, Smithy]'] => 'Hibarnhvidar'
-      }.each do |(room, title), town|
-        it "gives #{town} in room #{room} #{title.inspect}" do
-          XMLData.room_title = title
-          allow(Room).to receive(:current).and_return(OpenStruct.new(id: room))
-          expect(forge_instance.send(:current_crafting_town)).to eq(town)
-        end
-      end
-
-      it 'gives the first town in the data when two list the same rooms (Leth Deriel copies Crossing)' do
-        XMLData.room_title = '[Somewhere]'
-        allow(Room).to receive(:current).and_return(OpenStruct.new(id: 16936))
-        expect(forge_instance.send(:current_crafting_town)).to eq('Crossing')
-      end
-
-      it 'gives nil for a room no town lists, or an unknown room' do
-        XMLData.room_title = '[Segoltha River, Midstream]'
-        allow(Room).to receive(:current).and_return(OpenStruct.new(id: 1))
-        expect(forge_instance.send(:current_crafting_town)).to be_nil
-        allow(Room).to receive(:current).and_return(nil)
-        expect(forge_instance.send(:current_crafting_town)).to be_nil
-      end
-
-      it 'still takes the town the title names first' do
-        XMLData.room_title = '[Shard Forging Society, Forge]'
-        allow(Room).to receive(:current).and_return(OpenStruct.new(id: 52505))
-        expect(forge_instance.send(:current_crafting_town)).to eq('Shard')
-      end
-    end
-
-    it 'uses the town here for the crafting data with here, the hometown without' do
-      XMLData.room_title = '[Crossing Forging Society, A Private Forge]'
-      settings = OpenStruct.new(forging_tools: ['forging hammer'])
       allow(forge_instance).to receive(:get_settings).and_return(settings)
-      allow(DRCC).to receive(:crafting_hometown).and_return('Shard')
+      allow(DRCC).to receive(:crafting_hometown).with(settings).and_return('Shard')
       allow(DRCC).to receive(:use_private_forge?).and_return(false)
       allow(DRCC).to receive(:private_forge_cost).and_return(0)
+    end
 
-      forge_instance.send(:load_settings, OpenStruct.new(here: 'here', noun: 'mallet'))
+    def load(here)
+      forge_instance.send(:load_settings, OpenStruct.new(here: here, noun: 'mallet'))
+    end
+
+    it "asks lich-5's DRCC.crafting_town with the 'here' argument, and works in the town it gives" do
+      expect(DRCC).to receive(:crafting_town).with(settings, here: 'here').and_return('Crossing')
+      load('here')
       expect(forge_instance.instance_variable_get(:@hometown)).to eq('Crossing')
+      expect(forge_instance.instance_variable_get(:@info)).to eq({ 'stock-room' => 2 })
+    end
 
-      forge_instance.send(:load_settings, OpenStruct.new(noun: 'mallet'))
+    it 'uses the town the character stands in with here, the hometown without' do
+      allow(DRCC).to receive(:current_crafting_town).and_return('Crossing')
+      load('here')
+      expect(forge_instance.instance_variable_get(:@hometown)).to eq('Crossing')
+      load(nil)
       expect(forge_instance.instance_variable_get(:@hometown)).to eq('Shard')
+      expect(Lich::Messaging).not_to have_received(:msg)
+    end
+
+    it 'falls back to the crafting hometown, saying so, when no town is found for the room' do
+      allow(DRCC).to receive(:current_crafting_town).and_return(nil)
+      load('here')
+      expect(forge_instance.instance_variable_get(:@hometown)).to eq('Shard')
+      expect(Lich::Messaging).to have_received(:msg).with('plain', "Forge: Can't tell which town this room is in; using Shard.")
+    end
+
+    it 'says nothing when the character stands in the hometown' do
+      allow(DRCC).to receive(:current_crafting_town).and_return('Shard')
+      load('here')
+      expect(forge_instance.instance_variable_get(:@hometown)).to eq('Shard')
+      expect(Lich::Messaging).not_to have_received(:msg)
+    end
+
+    it "doesn't look for the town the character stands in without here" do
+      expect(DRCC).not_to receive(:current_crafting_town)
+      load(nil)
     end
   end
 
