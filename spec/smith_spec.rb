@@ -105,22 +105,36 @@ RSpec.describe Smith do
   # An item as lich-5's inventory feed reports it. The feed sends the name
   # as "article,adjective,noun" (Kurtus' feed, 2026-11-02:
   # name="a,short,pole" long="a short oak pole"); it is split here the way
-  # Inventory.parse_name splits it.
+  # Inventory.parse_name splits it. It is worn until put in a container
+  # (+contents+ links each item to the one holding it, "in" it) or a hand
+  # (feed_answers).
   #
   # @param wire_name [String] e.g. "some,large cloth,padding"
   # @param contents [Array] what is inside it
   # @param closed [Boolean]
   # @param in_selector [String, nil] the feed's verb hint for its interior
+  # @param id [String, nil] the item's id; a fresh one when nil
   # @return [RSpec::Mocks::Double]
-  def feed_item(wire_name, contents: [], closed: false, in_selector: nil)
+  def feed_item(wire_name, contents: [], closed: false, in_selector: nil, id: nil)
     fields = wire_name.split(',').map(&:strip)
+    @feed_ids = (@feed_ids || 90_000_000) + 1
     item = double("feed item #{wire_name}",
+                  id: id || @feed_ids.to_s,
                   article: fields.size > 1 ? fields.first : '',
                   adjective: fields[1..-2].to_a.reject(&:empty?).join(' '),
                   noun: fields.last,
+                  long: fields.reject(&:empty?).join(' '),
+                  name: fields.reject(&:empty?).join(' '),
                   closed?: closed,
-                  in_selector: in_selector)
+                  in_selector: in_selector,
+                  container?: !contents.empty? || wire_name.match?(/bag|pack|pouch|eddy|bucket/),
+                  relation: 'worn',
+                  parent_item: nil,
+                  held?: false)
     allow(item).to receive(:contents).with(:in).and_return(contents)
+    contents.each do |child|
+      allow(child).to receive_messages(relation: 'in', parent_item: item)
+    end
     item
   end
 
@@ -131,7 +145,12 @@ RSpec.describe Smith do
   # @param left_hand [RSpec::Mocks::Double, nil]
   # @return [void]
   def feed_answers(worn: [], right_hand: nil, left_hand: nil)
-    snapshot = double('feed snapshot', worn: worn, right_hand: right_hand, left_hand: left_hand)
+    { right_hand => 'righthand', left_hand => 'lefthand' }.each do |held, hand|
+      allow(held).to receive_messages(relation: hand, held?: true) if held
+    end
+    walk = ->(item) { [item, *item.contents(:in).flat_map(&walk)] }
+    all = [*worn, right_hand, left_hand].compact.flat_map(&walk)
+    snapshot = double('feed snapshot', worn: worn, right_hand: right_hand, left_hand: left_hand, all: all)
     allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
     snapshot
   end
@@ -812,6 +831,52 @@ RSpec.describe Smith do
       expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
       expect(instance.ingot_carried?('steel', morning_star)).to be true
     end
+
+    # Review on #8579: a get by id doesn't reach into a container inside an
+    # eddy (in game, 2026-12-01 and 2026-12-05: "What were you referring
+    # to?"), and only the eddy carries an in_selector in the feed.
+    context 'when the ingot lies in a pouch inside another container' do
+      def ingot_in_pouch_inside(wire_name, closed: false, in_selector: nil)
+        pouch = feed_item('a small,leather,pouch', contents: [feed_item('a,steel,ingot')])
+        feed_answers(worn: [feed_item(wire_name, contents: [pouch], closed: closed, in_selector: in_selector)])
+      end
+
+      it 'taps for it inside an eddy, and stops when the TAP finds none' do
+        ingot_in_pouch_inside('a,swirling,eddy', in_selector: 'my watery portal in #55074825')
+        expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+
+        expect(instance.ingot_carried?('steel', morning_star)).to be false
+      end
+
+      it 'taps for it inside a closed pack' do
+        ingot_in_pouch_inside("a scuffed,traveler's,pack", closed: true)
+        expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+
+        expect(instance.ingot_carried?('steel', morning_star)).to be false
+      end
+
+      it 'taps for it inside a worn trash can' do
+        ingot_in_pouch_inside('a wooden,bucket')
+        expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+
+        expect(instance.ingot_carried?('steel', morning_star)).to be false
+      end
+
+      it 'counts it with no game command inside an open worn pack' do
+        ingot_in_pouch_inside("a scuffed,traveler's,pack")
+        expect(DRCI).not_to receive(:tap)
+
+        expect(instance.ingot_carried?('steel', morning_star)).to be true
+      end
+
+      it 'taps for the recipe book inside an eddy' do
+        pouch = feed_item('a small,leather,pouch', contents: [feed_item('a,weaponsmithing,book')])
+        feed_answers(worn: [feed_item('a,swirling,eddy', contents: [pouch], in_selector: 'my watery portal in #55074825')])
+        expect(DRCI).to receive(:tap).with('weaponsmithing book').and_return('What were you referring to')
+
+        expect(instance.book_carried?(morning_star)).to be false
+      end
+    end
   end
 
   # 2026-12-22 player log: run with 'here' in the Crossing private forge,
@@ -889,32 +954,65 @@ RSpec.describe Smith do
   # my steel ingot` by name while both lay in the duffel bag.
   describe 'the book and ingot checks from the feed' do
     let(:instance) { build_smith }
-    let(:carried) do
-      [OpenStruct.new(id: '103206127', noun: 'book', name: 'book of master weaponsmithing instructions'),
-       OpenStruct.new(id: '103470001', noun: 'ingot', name: 'steel ingot')]
-    end
+    let(:book) { feed_item('a,book of master weaponsmithing instructions,book', id: '103206127') }
+    let(:ingot) { feed_item('a,steel,ingot', id: '103470001') }
 
     it 'checks both with no game command, reading the feed once, when it shows them' do
-      expect(instance).to receive(:reachable_items).once.and_return(carried)
+      snapshot = feed_answers(worn: [feed_item('a heavy silk,duffel,bag', contents: [book, ingot])])
+      expect(Lich::Common::Inventory).to receive(:refresh).once.and_return(snapshot)
       expect(DRCI).not_to receive(:tap)
       expect(instance.book_carried?(morning_star)).to be true
       expect(instance.ingot_carried?('steel', morning_star)).to be true
     end
 
+    it 'asks DRCI.carried_named of that one snapshot' do
+      snapshot = feed_answers(worn: [feed_item('a heavy silk,duffel,bag', contents: [book, ingot])])
+      expect(DRCI).to receive(:carried_named).with('weaponsmithing book', snapshot: snapshot).and_call_original
+      instance.book_carried?(morning_star)
+    end
+
     it 'taps by name when the feed shows neither, and stops on a miss' do
-      allow(instance).to receive(:reachable_items).and_return([])
+      feed_answers(worn: [feed_item('a heavy silk,duffel,bag')])
       expect(DRCI).to receive(:tap).with('weaponsmithing book').and_return('What were you referring to')
       expect(instance.book_carried?(morning_star)).to be false
     end
 
-    it 'taps by name when the feed does not answer' do
-      allow(instance).to receive(:reachable_items).and_return(nil)
+    it 'taps by name when the feed does not answer, reading it once and never asking carried_named with no snapshot' do
+      expect(Lich::Common::Inventory).to receive(:refresh).once.and_return(nil)
+      expect(DRCI).not_to receive(:carried_named)
+      allow(DRCI).to receive(:tap).with('weaponsmithing book').and_return('You tap a book.')
       expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+      expect(instance.book_carried?(morning_star)).to be true
       expect(instance.ingot_carried?('steel', morning_star)).to be true
     end
 
     it 'does not take a bronze ingot for a steel one' do
-      allow(instance).to receive(:reachable_items).and_return([OpenStruct.new(id: '5', noun: 'ingot', name: 'bronze ingot')])
+      feed_answers(worn: [feed_item('a heavy silk,duffel,bag', contents: [feed_item('a,bronze,ingot')])])
+      expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+      expect(instance.ingot_carried?('steel', morning_star)).to be false
+    end
+
+    it 'counts an ingot in hand' do
+      feed_answers(right_hand: ingot)
+      expect(DRCI).not_to receive(:tap)
+      expect(instance.ingot_carried?('steel', morning_star)).to be true
+    end
+
+    {
+      'a closed container'                  => -> { feed_item("a scuffed,traveler's,pack", contents: [ingot], closed: true) },
+      'a worn trash can (an unflushed one)' => -> { feed_item('a wooden,bucket', contents: [ingot]) },
+      'an eddy, reached another way'        => -> { feed_item('a,swirling,eddy', contents: [ingot], in_selector: 'my watery portal in #55074825') }
+    }.each do |where, bag|
+      it "taps for an ingot that lies only in #{where}" do
+        feed_answers(worn: [instance_exec(&bag)])
+        expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+        expect(instance.ingot_carried?('steel', morning_star)).to be false
+      end
+    end
+
+    it 'taps for an ingot that was thrown away' do
+      feed_answers(worn: [feed_item('a heavy silk,duffel,bag', contents: [ingot])])
+      allow(DRCI).to receive(:thrown_away?) { |id| id == '103470001' }
       expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
       expect(instance.ingot_carried?('steel', morning_star)).to be false
     end
@@ -1339,6 +1437,85 @@ RSpec.describe Smith do
       feed_answers(worn: [eddy])
 
       expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
+    end
+
+    # lich-5's DRCI.reachable_feed_item?: a worn bucket lists what went in
+    # until it is flushed, and a thrown-away part is gone.
+    it 'does not count a part in a worn trash can' do
+      feed_answers(worn: [feed_item('a wooden,bucket', contents: [feed_item('a simple,oak,hilt')])])
+
+      expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
+    end
+
+    it 'does not count a part that was thrown away' do
+      bag_holds('a simple,oak,hilt')
+      allow(DRCI).to receive(:thrown_away?).and_return(true)
+
+      expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
+    end
+
+    # Review on #8579: a crafting container with a trash can's noun (a
+    # basket, a barrel, or a noun in the player's custom_trash_storage) is
+    # where forge.lic gets its parts, so what lies in it counts. The feed
+    # and GameObj.inv give the worn container the same id.
+    context 'when the crafting container has a trash can noun' do
+      # The worn crafting container +noun+ ("a,wicker,basket"), holding
+      # +contents+, set as @bag and found by DRCI.worn_ref.
+      def crafting_container(wire_name, contents:, closed: false, in_selector: nil, id: '102971544')
+        noun = wire_name.split(',').last
+        name = wire_name.split(',')[1..].join(' ').strip
+        instance.instance_variable_set(:@bag, name)
+        allow(GameObj).to receive(:inv).and_return([OpenStruct.new(id: id, noun: noun, name: name)])
+        feed_item(wire_name, contents: contents, closed: closed, in_selector: in_selector, id: id)
+      end
+
+      it 'counts a part in a wicker basket' do
+        feed_answers(worn: [crafting_container('a,wicker,basket', contents: [feed_item('some,large cloth,padding')])])
+
+        expect(instance.parts_to_buy(['large padding'])).to be_empty
+      end
+
+      it 'counts a part in a barrel' do
+        feed_answers(worn: [crafting_container('an oak,,barrel', contents: [feed_item('some,large cloth,padding')])])
+
+        expect(instance.parts_to_buy(['large padding'])).to be_empty
+      end
+
+      it 'counts a part in a sack listed in custom_trash_storage' do
+        allow(DRCI).to receive(:trash_storage).and_return(DRCI::TRASH_STORAGE + ['sack'])
+        feed_answers(worn: [crafting_container('a burlap,,sack', contents: [feed_item('some,large cloth,padding')])])
+
+        expect(instance.parts_to_buy(['large padding'])).to be_empty
+      end
+
+      it 'still leaves out a part in another worn trash can' do
+        bucket = feed_item('a wooden,bucket', contents: [feed_item('a simple,oak,hilt')])
+        feed_answers(worn: [crafting_container('a,wicker,basket', contents: []), bucket])
+
+        expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
+      end
+
+      it 'does not count a part in it when it is closed' do
+        feed_answers(worn: [crafting_container('a,wicker,basket', contents: [feed_item('a simple,oak,hilt')], closed: true)])
+
+        expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
+      end
+
+      it 'does not count a part in it that was thrown away' do
+        feed_answers(worn: [crafting_container('a,wicker,basket', contents: [feed_item('a simple,oak,hilt')])])
+        allow(DRCI).to receive(:thrown_away?).and_return(true)
+
+        expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
+      end
+
+      it 'does not count a part in it when two worn items have its name' do
+        basket = crafting_container('a,wicker,basket', contents: [feed_item('a simple,oak,hilt')])
+        allow(GameObj).to receive(:inv).and_return([OpenStruct.new(id: '102971544', noun: 'basket', name: 'wicker basket'),
+                                                    OpenStruct.new(id: '102971545', noun: 'basket', name: 'wicker basket')])
+        feed_answers(worn: [basket])
+
+        expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
+      end
     end
 
     # The feed passes nouns through as the server sends them; one is
