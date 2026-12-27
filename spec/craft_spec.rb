@@ -58,14 +58,15 @@ RSpec.describe Craft do
     before { allow(craft).to receive(:check_alchemy_herbs).and_call_original }
 
     # The inventory feed lists these stacks, each directly in an open
-    # duffel bag.
+    # container (a duffel bag unless named).
     #
     # @param stacks [Hash{String => String}] id => full name
     # @param held [Hash{String => String}] id => full name, of stacks in a
     #   hand
+    # @param noun [String] the container's noun
     # @return [void]
-    def feed_lists(stacks, held = {})
-      bag = double('feed duffel bag', id: '77343474', noun: 'bag', container?: true, closed?: false, in_selector: nil)
+    def feed_lists(stacks, held = {}, noun = 'bag')
+      bag = double("feed #{noun}", id: '77343474', noun: noun, container?: true, closed?: false, in_selector: nil)
       items = stacks.map { |id, long| double("feed item #{long}", id: id, long: long, name: long, relation: 'in', parent_item: bag, held?: false) }
       items += held.map { |id, long| double("held item #{long}", id: id, long: long, name: long, relation: 'righthand', parent_item: nil, held?: true) }
       allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: items))
@@ -112,15 +113,65 @@ RSpec.describe Craft do
         expect(craft.check_alchemy_herbs('red flower' => 25)).to eq({})
         expect(sent).to eq(['count #12', 'count #21'])
       end
-    end
 
-    # Review on #8493: the count reply was unanchored, so speech holding the
-    # words during the count was taken as the stack's count.
-    it 'takes no count from speech that holds the count reply' do
-      speech = 'Tysong says, "You count out 25 pieces of material there."'
+      it 'counts a one-part stack as one piece' do
+        feed_lists('12' => 'some dried red flowers', '13' => 'a dried red flowers')
+        game_replies('count #12' => 'You count out 24 pieces of material there.', 'count #13' => 'There is only one part left of the dried red flowers.')
 
-      expect(described_class::HERB_COUNT_REPLIES.none? { |pattern| pattern.match?(speech) }).to be(true)
-      expect(described_class::HERB_COUNT_REPLIES.first.match?('You count out 25 pieces of material there.')).to be(true)
+        expect(craft.check_alchemy_herbs('red flower' => 25)).to eq({})
+        expect(sent).to eq(['count #12', 'count #13'])
+      end
+
+      it 'counts a stack the game no longer finds by its id as none' do
+        feed_lists('12' => 'some dried red flowers')
+        game_replies('count #12' => 'I could not find what you were referring to.')
+
+        expect(craft.check_alchemy_herbs('red flower' => 25)).to eq('red flower' => 25)
+        expect(sent).to eq(['count #12'])
+      end
+
+      it 'counts no stack whose full name is only close to the prepared one' do
+        feed_lists('12' => 'a dried red flower', '13' => 'some dried red flowers petals', '14' => 'some dried blue flowers')
+        game_replies({})
+
+        expect(craft.check_alchemy_herbs('red flower' => 25)).to eq('red flower' => 25)
+        expect(sent).to eq([])
+      end
+
+      # A worn bucket lists what was dropped in until it is flushed; that
+      # stack is on its way out, so it is no herb on hand.
+      it 'counts no stack in a trash can' do
+        feed_lists({ '12' => 'some dried red flowers' }, {}, 'bucket')
+        game_replies({})
+
+        expect(craft.check_alchemy_herbs('red flower' => 25)).to eq('red flower' => 25)
+        expect(sent).to eq([])
+      end
+
+      it 'counts no stack that was thrown away' do
+        feed_lists('12' => 'some dried red flowers', '13' => 'some dried red flowers')
+        allow(DRCI).to receive(:thrown_away?) { |id| id == '12' }
+        game_replies('count #13' => 'You count out 25 pieces of material there.')
+
+        expect(craft.check_alchemy_herbs('red flower' => 25)).to eq({})
+        expect(sent).to eq(['count #13'])
+      end
+
+      it 'counts by name, as before, when the feed gives no listing' do
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+        game_replies('get my dried flower' => 'You get', 'count my dried flower' => 'You count out 25 pieces of material there.')
+
+        expect(craft.check_alchemy_herbs('red flower' => 25)).to eq({})
+        expect(sent).to eq(['get my dried flower', 'count my dried flower'])
+      end
+
+      it 'asks the feed once per herb' do
+        feed_lists('12' => 'some dried red flowers', '13' => 'some dried red flowers')
+        game_replies('count #12' => 'You count out 25 pieces of material there.', 'count #13' => 'You count out 25 pieces of material there.')
+
+        craft.check_alchemy_herbs('red flower' => 25)
+        expect(Lich::Common::Inventory).to have_received(:refresh).once
+      end
     end
 
     it 'counts the crushed blue flowers, never asking for the fresh ones' do
@@ -220,6 +271,50 @@ RSpec.describe Craft do
         allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: [nugget]))
         expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error
         expect(craft).to have_received(:money_for_training?).with(4000, 'Alchemy')
+      end
+
+      it 'counts a catalyst held in hand as carried' do
+        nugget = double('held nugget', id: '79862047', long: 'a massive coal nugget', name: 'a massive coal nugget', noun: 'nugget',
+                                       relation: 'lefthand', parent_item: nil, held?: true)
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: [nugget]))
+        expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error
+        expect(craft).not_to have_received(:money_for_training?)
+      end
+
+      it 'counts no catalyst in a worn trash can' do
+        bucket = double('feed bucket', id: '77343477', noun: 'bucket', container?: true, closed?: false, in_selector: nil, worn?: true, held?: false)
+        nugget = double('feed nugget', id: '79862047', long: 'a massive coal nugget', name: 'a massive coal nugget', noun: 'nugget',
+                                       relation: 'in', parent_item: bucket, held?: false)
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: [nugget]))
+        expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error
+        expect(craft).to have_received(:money_for_training?).with(4000, 'Alchemy')
+      end
+
+      it 'counts no catalyst that was thrown away' do
+        bag = double('feed duffel bag', id: '77343474', noun: 'bag', container?: true, closed?: false, in_selector: nil, worn?: true, held?: false)
+        nugget = double('feed nugget', id: '79862047', long: 'a massive coal nugget', name: 'a massive coal nugget', noun: 'nugget',
+                                       relation: 'in', parent_item: bag, held?: false)
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: [nugget]))
+        allow(DRCI).to receive(:thrown_away?).with('79862047').and_return(true)
+        expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error
+        expect(craft).to have_received(:money_for_training?).with(4000, 'Alchemy')
+      end
+
+      it 'counts no other nugget as the catalyst' do
+        bag = double('feed duffel bag', id: '77343474', noun: 'bag', container?: true, closed?: false, in_selector: nil, worn?: true, held?: false)
+        nugget = double('feed nugget', id: '79862048', long: 'a massive iron nugget', name: 'a massive iron nugget', noun: 'nugget',
+                                       relation: 'in', parent_item: bag, held?: false)
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(double('feed snapshot', all: [nugget]))
+        expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error
+        expect(craft).to have_received(:money_for_training?).with(4000, 'Alchemy')
+      end
+
+      it 'taps for the catalyst, as before, when the feed gives no listing' do
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+        allow(DRCI).to receive(:exists?).with('coal nugget').and_return(true)
+        expect { craft.brew(chest_unguent, 4000, herb2: 'na') }.not_to raise_error
+        expect(DRCI).to have_received(:exists?).with('coal nugget')
+        expect(craft).not_to have_received(:money_for_training?)
       end
 
       it 'finds it in the right hand too' do

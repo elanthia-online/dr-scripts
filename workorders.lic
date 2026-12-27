@@ -115,16 +115,6 @@ class WorkOrders
   # hand, gathered anyway).
   HERB_COUNT_PATTERN = /You count out (?<count>\d+) pieces\b/.freeze
 
-  # The reply to `count #<id>` of a one-piece stack, as DR words it for
-  # other stackables ("There is only one part left of the burnt incense.").
-  HERB_ONE_PART = 'There is only one part'
-
-  # Replies to `count #<id>` of a herb stack.
-  HERB_ID_COUNT_REPLIES = [/^You count out \d+ pieces\b/, /^#{HERB_ONE_PART}/, /^I could not find/, /^What were you/].freeze
-
-  # A leading article on an item's full name: "some crushed blue flowers".
-  FULL_NAME_ARTICLE = /\A(?:an?|some|the)\s+/i
-
   REMEDY_COUNT_PATTERN = /You count out (?<count>\d+) uses remaining\./.freeze
 
   # Uses in each stack an alchemy work order asks for: "I need 2 stacks (5
@@ -1245,11 +1235,11 @@ class WorkOrders
   # Counts the prepared stacks of a recipe herb in the crafting container,
   # combines small ones, and buys or gathers what is short.
   #
-  # The stacks are found in one inventory feed listing by their exact full
+  # The stacks are found in an inventory feed listing by their exact full
   # name ({#prepared_herb_name}: "crushed blue flowers", never the fresh
-  # "blue flowers" a forage leaves) and counted and combined by id. With no
-  # feed listing, or a herb base-ingredients.yaml can't name, the old
-  # by-name count runs ({#legacy_count_combine_rem}).
+  # "blue flowers" a forage leaves; {#prepared_herb_stacks}) and counted and
+  # combined by id. With no feed listing, or a herb base-ingredients.yaml
+  # can't name, the old by-name count runs ({#legacy_count_combine_rem}).
   #
   # @param stock_room [Integer] the herb shop room
   # @param quantity [Integer] remedies to make
@@ -1278,34 +1268,52 @@ class WorkOrders
   # The prepared stacks of a recipe herb in the crafting container, by id
   # with their counts.
   #
-  # The inventory feed is asked once a run ({#herbs_listed?}); it mirrors
-  # every container's contents into GameObj, which then follows the stow
-  # events (the game re-sends the stow container's listing with each get
-  # and put on it), so each later count reads GameObj.containers with no
-  # feed exchange. The ids of stacks workorders bought and stowed itself
-  # are added, read off the hand ({#order_rem}), so a crafting container
-  # other than the stow container still shows them. Each id is counted: a
-  # stack used up since (remedy put it in a vessel) counts 0 and is dropped.
+  # The stacks are the ones DRCI.stacks_named finds by the herb's prepared
+  # full name that sit directly in the crafting container: a get by id
+  # reaches them, and {#combine_herb_stacks} gets them from there.
+  # stacks_named never looks in a trash can, so a crafting container with a
+  # trash can's noun (DRCI.trash_storage: basket, bucket, bin...) gets the
+  # by-name count, which does, rather than a count of none.
+  #
+  # The listing searched is the latest one the inventory feed gave
+  # (Lich::Common::Inventory.current), never a new one: workorders asks the
+  # feed once a run ({#herbs_listed?}), and each listing another script asks
+  # for replaces it (remedy.lic asks before each craft), so a later count
+  # sees the stacks gathered before that listing. The ids of stacks
+  # workorders bought and stowed itself are added, read off the hand
+  # ({#order_rem}), since no listing has them until the next one. Each id is
+  # counted (DRCI.count_stack): a stack used up since the listing (remedy
+  # put it in a vessel) counts 0 and is dropped.
   #
   # @param herb [String] the recipe's herb
   # @return [Hash{String => Integer}, nil] id => pieces; nil when the herb has
-  #   no known full name, crafting_container names no single worn container,
-  #   or the feed didn't answer
+  #   no known full name, crafting_container names no single worn container
+  #   or one with a trash can's noun, or the feed gave no listing
   def prepared_herb_stacks(herb)
     ingredient = herb_ingredient(herb)
     ref = ingredient && DRCI.worn_ref(@bag)
     return nil unless ref&.start_with?('#') && herbs_listed?
 
+    snapshot = Lich::Common::Inventory.current
+    return nil unless snapshot
+
+    bag_id = ref.delete_prefix('#')
+    return nil if DRCI.trash_storage.include?(snapshot[bag_id]&.noun.to_s.downcase)
+
     full_name = prepared_full_name(ingredient)
-    items = GameObj.containers[ref.delete_prefix('#')] || []
-    report_herb_near_misses(items, [fresh_full_name(ingredient), full_name])
-    ids = (items.select { |item| item_full_name(item) == full_name }.map { |item| item.id.to_s } + herb_ids_stowed(herb)).uniq
-    counts = ids.to_h { |id| [id, count_herb_stack(id)] }.select { |_id, pieces| pieces.positive? }
+    stacks = DRCI.stacks_named(full_name, snapshot: snapshot)
+    return nil unless stacks
+
+    report_herb_near_misses(snapshot[bag_id]&.contents(:in) || [], [fresh_full_name(ingredient), full_name])
+    ids = (stacks.select { |item| item.parent_id == bag_id }.map { |item| item.id.to_s } + herb_ids_stowed(herb)).uniq
+    counts = ids.to_h { |id| [id, DRCI.count_stack(id)] }.select { |_id, pieces| pieces.positive? }
     herb_ids_stowed(herb).select! { |id| counts.key?(id) }
     counts
   end
 
   # Whether the inventory feed answered the one listing this run asks for.
+  # Only the first call asks (Lich::Common::Inventory.refresh); later ones
+  # answer from that.
   #
   # @return [Boolean]
   def herbs_listed?
@@ -1326,13 +1334,15 @@ class WorkOrders
   # name is neither of them: most likely the game names the herb other than
   # base-ingredients.yaml does, and those stacks aren't counted.
   #
-  # @param items [Array<GameObj>] the container's contents
+  # @param items [Array<Lich::Common::Inventory::Item>] the container's
+  #   contents, from the inventory feed listing
   # @param known [Array<String>] the herb's fresh and prepared full names
   # @return [void]
   def report_herb_near_misses(items, known)
     nouns = known.map { |name| name.split.last.to_s.sub(/s\z/, '') }
-    misses = items.select { |item| nouns.include?(item.noun.to_s.downcase.sub(/s\z/, '')) && !known.include?(item_full_name(item)) }
-    names = misses.map { |item| item_full_name(item) }.uniq.join(', ')
+    misses = items.select { |item| nouns.include?(item.noun.to_s.downcase.sub(/s\z/, '')) }
+                  .map { |item| DRCI.feed_full_name(item) }
+    names = misses.reject { |name| name.empty? || known.include?(name) }.uniq.join(', ')
     @herb_near_misses_reported ||= []
     return if names.empty? || @herb_near_misses_reported.include?(names)
 
@@ -1379,30 +1389,6 @@ class WorkOrders
   # @return [String] its fresh full name: full_name, else name
   def fresh_full_name(ingredient)
     (ingredient['full_name'] || ingredient['name']).to_s.strip.downcase
-  end
-
-  # An item's full name, without its article, lowercased.
-  #
-  # @param item [GameObj] a GameObj: the feed mirrors an item's long name
-  #   into it as name (the core noun phrase, article dropped) and
-  #   after_name (any description after it), which full_name joins
-  # @return [String] e.g. "crushed blue flowers"
-  def item_full_name(item)
-    name = item.full_name if item.respond_to?(:full_name)
-    name = item.name if name.to_s.empty?
-    name.to_s.sub(FULL_NAME_ARTICLE, '').strip.downcase
-  end
-
-  # The pieces in one herb stack, by its id; 0 when it can't be counted.
-  #
-  # @param id [String]
-  # @return [Integer]
-  def count_herb_stack(id)
-    reply = DRC.bput("count ##{id}", *HERB_ID_COUNT_REPLIES)
-    return 1 if reply.start_with?(HERB_ONE_PART)
-
-    match = reply.match(HERB_COUNT_PATTERN)
-    match ? match[:count].to_i : 0
   end
 
   # Combines stacks whose pieces together fit in one stack (75), by id, as

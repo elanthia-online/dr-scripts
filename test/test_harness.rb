@@ -1768,10 +1768,96 @@ module Harness
     # lich-5's default trash-receptacle nouns (common-items.rb TRASH_STORAGE).
     TRASH_STORAGE = %w[arms barrel basin basket bin birdbath bucket chamberpot gloop hole log puddle statue stump tangle tree turtle urn gelapod].freeze unless const_defined?(:TRASH_STORAGE)
 
+    # lich-5's DRCI feed-name and stack-count constants (5.27.0
+    # common-items.rb).
+    FEED_NAME_ARTICLE = /\A(?:an?|some|the)\s+/i unless const_defined?(:FEED_NAME_ARTICLE)
+    STACK_COUNT_PATTERN = /^You count out (\d+) pieces/ unless const_defined?(:STACK_COUNT_PATTERN)
+    STACK_ONE_PART = 'There is only one part' unless const_defined?(:STACK_ONE_PART)
+    STACK_COUNT_REPLIES = [STACK_COUNT_PATTERN, /^#{STACK_ONE_PART}/, /^I could not find/, /^What were you/].freeze unless const_defined?(:STACK_COUNT_REPLIES)
+
     class << self
       # lich-5's DRCI.thrown_away? (5.24.2+): whether an id was recorded as
       # thrown away. Nothing is, here; a spec stubs it.
       def thrown_away?(_id); false; end
+
+      # lich-5's DRCI.trash_storage: the trash-receptacle nouns. The real one
+      # adds the player's custom_trash_storage; here it is the defaults.
+      #
+      # @return [Array<String>]
+      def trash_storage
+        TRASH_STORAGE
+      end
+
+      # lich-5's DRCI.feed_full_name (5.27.0): a feed item's long name, else
+      # its short name, without the leading article, lowercased.
+      #
+      # @param item [Lich::Common::Inventory::Item]
+      # @return [String]
+      def feed_full_name(item)
+        (item.long || item.name).to_s.sub(FEED_NAME_ARTICLE, '').strip.downcase
+      end
+
+      # lich-5's DRCI.reachable_feed_item? (5.27.0): the item sits directly
+      # in an open container, not one reached by an in_selector, not a trash
+      # can, and was not thrown away.
+      #
+      # @param item [Lich::Common::Inventory::Item]
+      # @return [Boolean]
+      def reachable_feed_item?(item)
+        bag = item.parent_item
+        return false unless item.relation == 'in' && !bag.nil? && bag.container? && !bag.closed? && bag.in_selector.nil?
+
+        !trash_storage.include?(bag.noun.to_s.downcase) && !thrown_away?(item.id)
+      end
+
+      # lich-5's DRCI.stacks_named (5.27.0): the reachable items whose full
+      # name is exactly the one given, in feed order.
+      #
+      # @param full_name [String]
+      # @param snapshot [#all, nil] nil asks Lich::Common::Inventory.refresh
+      # @return [Array, nil] nil when the feed gives no listing
+      def stacks_named(full_name, snapshot: nil)
+        snapshot ||= Lich::Common::Inventory.refresh
+        return nil unless snapshot
+
+        wanted = full_name.to_s.sub(FEED_NAME_ARTICLE, '').strip.downcase
+        snapshot.all.select { |item| reachable_feed_item?(item) && feed_full_name(item) == wanted }
+      end
+
+      # lich-5's DRCI.carried_named (5.27.0): the items in hand or reachable
+      # whose noun is the name's last word (a trailing "s" aside) and whose
+      # full name holds each other word, in feed order.
+      #
+      # @param name [String]
+      # @param snapshot [#all, nil] nil asks Lich::Common::Inventory.refresh
+      # @return [Array, nil] nil when the feed gives no listing; empty for a
+      #   blank name
+      def carried_named(name, snapshot: nil)
+        snapshot ||= Lich::Common::Inventory.refresh
+        return nil unless snapshot
+
+        words = name.to_s.strip.sub(FEED_NAME_ARTICLE, '').downcase.split
+        return [] if words.empty?
+
+        noun = words.last.delete_suffix('s')
+        snapshot.all.select do |item|
+          item.noun.to_s.downcase.delete_suffix('s') == noun && (words[0..-2] - feed_full_name(item).split).empty? &&
+            (item.held? || reachable_feed_item?(item))
+        end
+      end
+
+      # lich-5's DRCI.count_stack (5.27.0): the pieces in one stack by id; 1
+      # for a one-piece stack; 0 with no count.
+      #
+      # @param id [String, Integer]
+      # @return [Integer]
+      def count_stack(id)
+        reply = DRC.bput("count ##{id.to_s.delete_prefix('#')}", *STACK_COUNT_REPLIES).to_s
+        return 1 if reply.start_with?(STACK_ONE_PART)
+
+        reply[STACK_COUNT_PATTERN, 1].to_i
+      end
+
       def in_hands?(*_args); false; end
       def in_left_hand?(*_args); false; end
       def in_right_hand?(*_args); false; end
@@ -2002,6 +2088,27 @@ module Harness
       # crafting-data lookups. Keep in sync with lich-5.
       def crafting_hometown(settings)
         settings.force_crafting_town || settings.hometown
+      end
+
+      # lich-5's DRCC.current_crafting_town (5.27.0 common-crafting.rb:2385):
+      # the crafting town the character stands in, from the map, the room
+      # title and the crafting data. Nil here, as in a room no town is found
+      # for; a spec stubs the town it needs.
+      #
+      # @param _discipline [String]
+      # @return [String, nil]
+      def current_crafting_town(_discipline = 'blacksmithing'); end
+
+      # lich-5's DRCC.crafting_town (5.27.0 common-crafting.rb:2441-2445):
+      # the crafting hometown, or with +here+ the town the character stands
+      # in ({current_crafting_town}), else the hometown. Keep in sync with
+      # lich-5.
+      #
+      # @return [String]
+      def crafting_town(settings, here: false, discipline: 'blacksmithing')
+        return crafting_hometown(settings) unless here
+
+        current_crafting_town(discipline) || crafting_hometown(settings)
       end
 
       def use_private_forge?(settings)

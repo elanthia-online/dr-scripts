@@ -1821,6 +1821,93 @@ RSpec.describe Trade do
       give(*player_xml('Unfortunately, this load would kill your current animals.'))
       expect(trade).not_to have_received(:get_caravan)
     end
+
+    # The caravan followed the trader to the bank for dues money and was still
+    # catching up when the contract was shown, so the goods were never loaded
+    # and the receiving clerk handed the contract back.
+    context 'when the caravan is not outside the outpost yet' do
+      let(:walks) { [] }
+      let(:messages) { [] }
+      # The contract the minister just gave you, and the contract container,
+      # front first. A contract put away goes in front.
+      let(:hands) { ['new contract'] }
+      let(:container) { ['older contract'] }
+      # The contract in your hand at each GIVE.
+      let(:shown) { [] }
+      let(:accepted) { 'The shipment clerk accepts your contract and peruses it.  "Okay," the clerk says.  "Let\'s see... that\'s 23 crates of grappling hooks, with a total weight of...46 pounds!"' }
+      let(:not_outside) { 'The clerk says, "We can\'t help you until your cherry-red caravan is out by the Foothills.  Sorry!"' }
+      let(:carried_out) { 'An assistant lifts the crate on his shoulder and carries it out the door, heading in the direction of your cherry-red caravan.' }
+
+      before do
+        trade.instance_variable_set(:@contract_container, 'toolbelt')
+        allow(trade).to receive(:find_closest_id) { |entity| entity == 'trader_outpost' ? 1169 : 8996 }
+        allow(trade).to receive(:get_caravan)
+        allow(trade).to receive(:track_caravan)
+        allow(trade).to receive(:command_caravan?).and_return(true)
+        allow(DRCT).to receive(:walk_to) { |room| walks << room }
+        allow(DRC).to receive(:message) { |text| messages << text }
+      end
+
+      # Each argument is what the clerk says to one GIVE.
+      def clerk_says(*replies)
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          case command
+          when 'give my contract to clerk'
+            shown << hands.first
+            model_bput(replies.shift || [], patterns)
+          when 'put my contract in my toolbelt'
+            container.unshift(hands.shift)
+            'You put'
+          when 'get my contract from my toolbelt'
+            hands.unshift(container.shift)
+            'You get'
+          else
+            'You are already holding that'
+          end
+        end
+      end
+
+      it 'waits outside for the caravan, then shows the clerk the same contract again' do
+        clerk_says([accepted, not_outside], [accepted, carried_out])
+        trade.give_clerk
+        expect(shown).to eq(['new contract', 'new contract'])
+        expect(walks).to eq([8996, 1169, 8996])
+        expect(trade).to have_received(:track_caravan)
+        expect(trade).to have_received(:command_caravan?).with('wait')
+        expect(messages).to be_empty
+        expect(container).to eq(['new contract', 'older contract'])
+      end
+
+      it 'shows it only once more, and says so if the clerk still refuses' do
+        clerk_says([accepted, not_outside], [accepted, not_outside])
+        trade.give_clerk
+        expect(shown).to eq(['new contract', 'new contract'])
+        expect(messages.last).to include("goods aren't loaded")
+        expect(container).to eq(['new contract', 'older contract'])
+      end
+
+      it 'leaves the contract in the contract container when the caravan never comes' do
+        clerk_says([accepted, not_outside])
+        allow(trade).to receive(:track_caravan) { exit }
+        expect { trade.give_clerk }.to raise_error(SystemExit)
+        expect(hands).to be_empty
+        expect(container).to eq(['new contract', 'older contract'])
+      end
+
+      it 'loads at once when the caravan is outside (unchanged)' do
+        clerk_says([accepted, carried_out])
+        trade.give_clerk
+        expect(shown).to eq(['new contract'])
+        expect(walks).to eq([8996])
+        expect(trade).not_to have_received(:track_caravan)
+      end
+
+      it "does not go out for another player's line" do
+        clerk_says([accepted, *player_lines(not_outside), carried_out])
+        trade.give_clerk
+        expect(walks).to eq([8996])
+      end
+    end
   end
 
   describe '#locksmithing_routine' do
@@ -2634,6 +2721,53 @@ RSpec.describe Trade do
         trade.instance_variable_set(:@last_seen_caravan, [10, Time.now])
         expect(trade).not_to receive(:pause)
         trade.wait_for_caravan
+      end
+
+      # Another script walked you off as you stepped out of the caravan at the
+      # Leth ferry dock, so its arrival never came and the script waited for it
+      # for over a day.
+      context 'when the caravan never catches up' do
+        let(:clock) { { now: Time.at(1_000_000) } }
+
+        def waited
+          clock[:now] - Time.at(1_000_000)
+        end
+
+        before do
+          location[:id] = 10
+          trade.instance_variable_set(:@last_seen_caravan, [11, Time.at(0)])
+          Flags['caravan-arrived'] = nil
+          allow(Time).to receive(:now) { clock[:now] }
+          allow(trade).to receive(:pause) do |secs|
+            clock[:now] += secs
+            raise 'wait_for_caravan never gave up' if waited > 1200
+          end
+          allow(trade).to receive(:caravan_check?).and_return(false)
+        end
+
+        it 'looks for it the way track_caravan does once CARAVAN_CATCH_UP_WAIT is up' do
+          looked_after = nil
+          allow(trade).to receive(:track_caravan) { looked_after = waited }
+          trade.wait_for_caravan
+          expect(looked_after).to be > Trade::CARAVAN_CATCH_UP_WAIT
+          expect(looked_after).to be < Trade::CARAVAN_CATCH_UP_WAIT + 1
+        end
+
+        it "stops the script with track_caravan's message when it still isn't found" do
+          allow(trade).to receive(:caravan_exists?).and_return(true)
+          allow(trade).to receive(:echo)
+          expect { trade.wait_for_caravan }.to raise_error(SystemExit)
+          expect(messages.last).to include("Your caravan still isn't here")
+        end
+
+        it 'does not look for a caravan that catches up within the wait (unchanged)' do
+          allow(trade).to receive(:pause) do |secs|
+            clock[:now] += secs
+            Flags['caravan-arrived'] = true if waited >= 30
+          end
+          expect(trade).not_to receive(:track_caravan)
+          trade.wait_for_caravan
+        end
       end
     end
 

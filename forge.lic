@@ -445,7 +445,7 @@ class Forge
   # @return [void]
   def load_settings(args)
     settings = get_settings
-    @hometown = args.here ? town_here(settings) : DRCC.crafting_hometown(settings)
+    @hometown = work_town(settings, args.here)
     @stamp = settings.mark_crafted_goods
     @cube = settings.cube_armor_piece
     @bag = settings.crafting_container
@@ -470,61 +470,21 @@ class Forge
   end
 
   # The town forge restocks its oil and wire brush in, and finds an anvil,
-  # grindstone or forge in, when run with 'here': the town the character
-  # stands in ({#current_crafting_town}), or the crafting hometown, with a
-  # message, when neither the room's title nor its id says. 2026-12-22
-  # player log: smith ran in the Crossing private forge for a Shard-hometown character, and
-  # every errand went to Shard.
+  # grindstone or forge in: lich-5's DRCC.crafting_town, so with 'here'
+  # the town the character stands in (the map's location for the room,
+  # else the room title, else the town whose crafting data lists the
+  # room), and the crafting hometown without. 2026-12-22 player log: smith
+  # ran in the Crossing private forge for a Shard-hometown character, and
+  # every errand went to Shard. With 'here' in a room no town is found
+  # for, it says it uses the hometown.
   #
   # @param settings [OpenStruct] the character's settings
+  # @param here [String, nil] the 'here' argument
   # @return [String]
-  def town_here(settings)
-    town = current_crafting_town
-    return town if town
-
-    home = DRCC.crafting_hometown(settings)
-    info_log("Can't tell which town this room is in; using #{home}.")
-    home
-  end
-
-  # The blacksmithing town the character is in: the one the room's title
-  # names before its first comma ("[Crossing Forging Society, A Private
-  # Forge]" is Crossing, "[The Crossing, Trothfang Street]" too), else the
-  # one whose crafting rooms list this room ({#crafting_town_by_room}).
-  # Nil when neither says. Per-script for now (makesteel.lic and smith.lic
-  # have the same rule); a shared lich-5 rule is to replace it.
-  #
-  # @return [String, nil]
-  def current_crafting_town
-    place = XMLData.room_title.to_s.delete('[]').split(',').first.to_s
-    get_data('crafting')['blacksmithing'].keys.find { |town| place.match?(/\b#{Regexp.escape(town)}\b/i) } ||
-      crafting_town_by_room
-  end
-
-  # Where base-crafting lists a town's forging rooms.
-  # @return [Array<String>]
-  CRAFTING_ROOM_KEYS = %w[private_forge anvils grindstones crucibles].freeze
-
-  # The blacksmithing town whose crafting rooms (CRAFTING_ROOM_KEYS) list
-  # the room the character is in, for the titles that name no town:
-  # Ratha's "[Forging Society, Forge]", the Volcano's "[Lava Forge,
-  # Forge]", Shadow's Reach's "[Reach Forge, Eastern Smithy]", and the
-  # Volcano and Shadow's Reach private forges. Some rooms are listed by
-  # more than one town (the Lava Forge by Crossing and Leth Deriel too,
-  # the Reach Forge by Shard too), so the town that lists the fewest rooms
-  # wins, the one the room is in; a tie (Leth Deriel lists Crossing's
-  # rooms) goes to the first town in the data. Nil when the room isn't
-  # known or no town lists it.
-  #
-  # @return [String, nil]
-  def crafting_town_by_room
-    room = Room.current&.id
-    return nil unless room
-
-    rooms = get_data('crafting')['blacksmithing'].transform_values do |info|
-      CRAFTING_ROOM_KEYS.flat_map { |key| Array(info[key]) }.uniq
-    end
-    rooms.select { |_town, ids| ids.include?(room) }.min_by.with_index { |(_town, ids), index| [ids.size, index] }&.first
+  def work_town(settings, here)
+    town = DRCC.crafting_town(settings, here: here)
+    info_log("Can't tell which town this room is in; using #{town}.") if here && town == DRCC.crafting_hometown(settings) && DRCC.current_crafting_town.nil?
+    town
   end
 
   # Validate required settings and preconditions.
@@ -586,22 +546,11 @@ class Forge
     cleanup_and_exit("You don't carry a #{@metal} ingot, which forge needs for #{@recipe_name || @item}. Get one, then run forge again.")
   end
 
-  # What a plain get reaches, from one Inventory feed refresh per run:
-  # what is held, and what lies directly inside a worn container that is
-  # open (smith.lic's reachable_items rule). Nil when the feed doesn't
-  # answer.
-  #
-  # @return [Array<Lich::Common::Inventory::Item>, nil]
-  def reachable_items
-    return @reachable_items if defined?(@reachable_items)
-
-    snapshot = inventory_snapshot
-    @reachable_items = snapshot && ([snapshot.right_hand, snapshot.left_hand].compact +
-                                    open_worn_containers(snapshot).flat_map { |container| container.contents(:in) })
-  end
-
-  # The one Inventory feed refresh {#reachable_items} and {#gettable_named}
-  # read, taken on first use. Nil when the feed doesn't answer.
+  # The one Inventory feed refresh this run's carried checks and gets
+  # read ({#carried?}, {#gettable_named}, and {#leftover_ingot_ref} for
+  # what was carried before the split), taken on first use. Nil when the
+  # feed doesn't answer; the callers then skip DRCI.carried_named, which
+  # given no snapshot would refresh the feed again (a wait of seconds).
   #
   # @return [Lich::Common::Inventory::Snapshot, nil]
   def inventory_snapshot
@@ -610,50 +559,35 @@ class Forge
     @inventory_snapshot = Lich::Common::Inventory.refresh
   end
 
-  # The worn containers a plain get reaches into: open, and not a selector.
-  #
-  # @param snapshot [Lich::Common::Inventory::Snapshot]
-  # @return [Array<Lich::Common::Inventory::Item>]
-  def open_worn_containers(snapshot)
-    snapshot.worn.reject { |container| container.closed? || container.in_selector }
-  end
-
-  # The items a get of +name+ may take, in feed order. When
+  # The items a get of +name+ may take, in feed order, from lich-5's
+  # DRCI.carried_named (held, or directly in an open container a get by id
+  # reaches, never a trash can or a thrown-away item), less any whose outer
+  # containers a get by id doesn't reach through ({#reached_directly?}). When
   # crafting_items_in_container lists +name+, DRCC gets it `from` the
   # crafting container (crafting_bag_ref, the bag's worn id when one worn
   # item has its name), so only those directly in that container count:
-  # none when it isn't named by its worn id, or is closed. Else every one
-  # within reach ({#carried_named}). Review on #8545: with "steel ingot"
-  # listed and the only steel ingot in the pack, the get by id took it
-  # from the pack, where `get my steel ingot from my duffel bag` looks only
-  # in the duffel bag.
+  # none when it isn't named by its worn id, or is closed. Review on
+  # #8545: with "steel ingot" listed and the only steel ingot in the pack,
+  # the get by id took it from the pack, where `get my steel ingot from
+  # my duffel bag` looks only in the duffel bag.
   #
   # @param name [String] e.g. "steel ingot"
-  # @return [Array<Lich::Common::Inventory::Item>]
-  def gettable_named(name)
-    return carried_named(name) unless Array(@bag_items).include?(name)
-
-    snapshot = inventory_snapshot
-    bag_id = DRCI.worn_ref(@bag).to_s[/\A#(\d+)\z/, 1]
-    bag = snapshot && bag_id && open_worn_containers(snapshot).find { |container| container.id.to_s == bag_id }
-    bag ? bag.contents(:in).select { |item| DRCI.item_named?(item, name) } : []
-  end
-
-  # The items within reach ({#reachable_items}) that +name+ means, in
-  # feed order: the shape of lich-5's DRCI.carried_named(name) (#2688, in
-  # the 5.28.0 betas, not yet in the 5.26.0 dr-scripts requires). This is
-  # the temporary copy; once a stable release has it, this method becomes
-  # `DRCI.carried_named(name)` and {#reachable_items} goes.
-  #
-  # @param name [String] e.g. "steel ingot", "weaponsmithing book"
   # @return [Array<Lich::Common::Inventory::Item>] empty when the feed
   #   doesn't answer or shows none
-  def carried_named(name)
-    Array(reachable_items).select { |item| DRCI.item_named?(item, name) }
+  def gettable_named(name)
+    snapshot = inventory_snapshot
+    return [] unless snapshot
+
+    items = DRCI.carried_named(name, snapshot: snapshot).select { |item| reached_directly?(item) }
+    return items unless Array(@bag_items).include?(name)
+
+    bag_id = DRCI.worn_ref(@bag).to_s[/\A#(\d+)\z/, 1]
+    bag_id ? items.select { |item| item.parent_item&.id.to_s == bag_id } : []
   end
 
   # Whether +name+ is carried: when the feed shows it within reach
-  # ({#carried_named}), with no game command; otherwise by a TAP, which
+  # (lich-5's DRCI.carried_named, on {#inventory_snapshot}), with no game
+  # command; otherwise by a TAP, which
   # only a reply saying nothing by that name is carried answers no
   # (BOOK_MISSING_PATTERN). 2026-12-22 player log: the checks sent `tap my
   # weaponsmithing book` and `tap my steel ingot` by name while both lay
@@ -663,9 +597,30 @@ class Forge
   # @param name [String] e.g. "weaponsmithing book", "steel ingot"
   # @return [Boolean]
   def carried?(name)
-    return true if carried_named(name).any?
+    snapshot = inventory_snapshot
+    return true if snapshot && DRCI.carried_named(name, snapshot: snapshot).any? { |item| reached_directly?(item) }
 
     !DRCI.tap(name, *tap_container(name)).to_s.match?(BOOK_MISSING_PATTERN)
+  end
+
+  # Whether every container around +item+'s own one is open, not reached
+  # another way (an eddy's in_selector) and not a trash can. lich-5's
+  # DRCI.reachable_feed_item? checks only the item's own container, and
+  # the feed gives an in_selector only to the eddy itself, so an item in an
+  # open pouch inside an eddy passed it, though a get by id doesn't reach
+  # it (in game, 2026-12-01 and 2026-12-05: "What were you referring
+  # to?"). Review on #8579. Such an item goes to the TAP instead; the cost
+  # is one TAP. A copy in smith.lic; both go once the Lich floor has
+  # lich-5#2756.
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @return [Boolean] true for a held item or one directly in a worn container
+  def reached_directly?(item)
+    outer = item.parent_item
+    while (outer = outer&.parent_item)
+      return false if outer.closed? || outer.in_selector || DRCI.trash_storage.include?(outer.noun.to_s.downcase)
+    end
+    true
   end
 
   # Where the TAP in {#carried?} looks: the crafting container, as
@@ -2001,11 +1956,12 @@ class Forge
 
   # The leftover ingot the split just put in the stow container, by id:
   # the one "<metal> ingot" a fresh Inventory feed read shows directly in
-  # that container that the read before the split ({#reachable_items})
-  # didn't. 2026-12-22 player log (a bola): `get my steel ingot from my
-  # pack`, then `put #103268316 in my duffel bag`. Nil, so the get goes
-  # by name, when the container isn't named by its worn id, the feed
-  # doesn't answer, or not exactly one new ingot shows.
+  # that container that the read before the split ({#inventory_snapshot},
+  # through DRCI.carried_named) didn't. 2026-12-22 player log (a bola):
+  # `get my steel ingot from my pack`, then `put #103268316 in my duffel
+  # bag`. Nil, so the get goes by name, when the container isn't named by
+  # its worn id, the feed doesn't answer, or not exactly one new ingot
+  # shows.
   #
   # @param ingot [String] e.g. "steel ingot"
   # @param container_ref [String] the stow container, "#<id>" or "my <noun>"
@@ -2014,7 +1970,8 @@ class Forge
     container_id = container_ref.to_s[/\A#(\d+)\z/, 1]
     return nil unless container_id
 
-    before = carried_named(ingot).filter_map(&:id)
+    earlier = inventory_snapshot
+    before = earlier ? DRCI.carried_named(ingot, snapshot: earlier).filter_map(&:id) : []
     snapshot = Lich::Common::Inventory.refresh
     return nil unless snapshot
 

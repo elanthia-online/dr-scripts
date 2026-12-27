@@ -347,6 +347,23 @@ RSpec.describe Alchemy do
       expect { alchemy(prep_quantity: 1).prepare_ingredient(blue_flower) }.to raise_error(SystemExit)
     end
 
+    # DRCI.count_stack gives 0 for a reply with no count, such as a stack
+    # gone since the snapshot ("I could not find what you were referring
+    # to."), so it adds nothing toward alchemy_prep_quantity.
+    it 'counts a prepared stack the game no longer finds by its id as 0' do
+      pack_holds('11' => 'some blue flowers', '20' => 'some crushed blue flowers')
+      stack_sizes.merge!('11' => 6, '20' => 0)
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        command == 'count #20' ? 'I could not find' : reply_to(command)
+      end
+      grinder_makes('11' => '41')
+
+      alchemy(prep_quantity: 1).prepare_ingredient(blue_flower)
+
+      expect(sent.first(2)).to eq(['count #20', 'get #11 from #72628683'])
+    end
+
     # 2026-12-17 player report: both settings nil (base.yaml leaves them
     # blank) and two dozen stacks of fresh blue flowers in the pack. With an
     # unset setting alchemy fell back to the by-name path, whose `count my
@@ -389,6 +406,85 @@ RSpec.describe Alchemy do
 
         expect(sent).to eq(['count #11', 'count #12'])
         expect(DRCT).not_to have_received(:walk_to)
+      end
+
+      # DRCI.reachable_feed_item? (Lich 5.27.0) also leaves out what was
+      # thrown away and the player's own trash cans (custom_trash_storage),
+      # which alchemy's copy of the rule (DRCI::TRASH_STORAGE only) missed.
+      it 'leaves alone a stack recorded as thrown away' do
+        allow(DRCI).to receive(:thrown_away?) { |id| id == '11' }
+        containers_hold({ 'pack' => { '11' => 'some blue flowers', '12' => 'some blue flowers' } })
+        stack_sizes.merge!('11' => 6, '12' => 6)
+        grinder_makes('12' => '42')
+
+        alchemy(storage: nil, herb_container: nil).prepare_ingredient(blue_flower)
+
+        expect(sent).to eq(['get #12 from ', 'put #12 in grinder', 'count #42', 'put #42 in '])
+      end
+
+      it 'leaves alone a stack in a trash can named in custom_trash_storage' do
+        allow(DRCI).to receive(:trash_storage).and_return(DRCI::TRASH_STORAGE + ['crate'])
+        containers_hold({ 'crate' => { '11' => 'some blue flowers' }, 'pack' => { '20' => 'some crushed blue flowers' } })
+        stack_sizes['20'] = 30
+
+        alchemy(storage: nil, herb_container: nil).prepare_ingredient(blue_flower)
+
+        expect(sent).to eq(['count #20'])
+        expect(DRCC).not_to have_received(:find_press_grinder_room)
+      end
+
+      it 'counts no thrown-away stack toward a forage' do
+        allow(DRSkill).to receive(:getrank).and_return(1000)
+        allow(DRCT).to receive(:walk_to)
+        allow(DRCI).to receive(:thrown_away?) { |id| id == '12' }
+        containers_hold({ 'pack' => { '11' => 'some blue flowers', '12' => 'some blue flowers' } })
+        stack_sizes.merge!('11' => 12, '12' => 13)
+        instance = alchemy(storage: nil, herb_container: nil, herb_quantity_needed: 12)
+
+        instance.forage_ingredient(blue_flower)
+
+        expect(sent).to eq(['count #11'])
+        expect(DRCT).not_to have_received(:walk_to)
+      end
+
+      it 'skips a stack whose full name only shares the noun, and says so once for the carried containers' do
+        containers_hold({ 'pack' => { '11' => 'some blue flowers', '13' => 'some pale blue flowers' } })
+        stack_sizes.merge!('11' => 6, '13' => 6)
+        grinder_makes('11' => '41')
+
+        alchemy(storage: nil, herb_container: nil).prepare_ingredient(blue_flower)
+
+        expect(sent).not_to include('get #13 from ')
+        expect(sent.first(2)).to eq(['get #11 from ', 'put #11 in grinder'])
+        expect(DRC).to have_received(:message).with(/the carried containers hold pale blue flowers, which matches neither/).once
+      end
+
+      # Inventory.refresh waits on the feed (about 10 s): the stacks come
+      # from the snapshot taken once at the start of the run.
+      it 'looks the stacks up in the run\'s one snapshot, never asking the feed again' do
+        containers_hold({ 'pack' => { '20' => 'some crushed blue flowers' } })
+        stack_sizes['20'] = 30
+        instance = alchemy(storage: nil, herb_container: nil)
+        snapshot = instance.instance_variable_get(:@snapshot)
+        allow(DRCI).to receive(:stacks_named).and_call_original
+
+        instance.prepare_ingredient(blue_flower)
+
+        expect(DRCI).to have_received(:stacks_named).with('blue flowers', snapshot: snapshot)
+        expect(DRCI).to have_received(:stacks_named).with('crushed blue flowers', snapshot: snapshot)
+        expect(Lich::Common::Inventory).to have_received(:refresh).once
+      end
+
+      it 'falls back to finding herbs by name when DRCI.stacks_named gives no listing' do
+        containers_hold({ 'pack' => { '11' => 'some blue flowers' } })
+        allow(DRCI).to receive(:stacks_named).and_return(nil)
+        instance = alchemy(storage: nil, herb_container: nil)
+        allow(instance).to receive(:count).and_return(0)
+
+        instance.prepare_ingredient(blue_flower)
+
+        expect(DRC).to have_received(:message).with(/found by name/)
+        expect(sent).not_to include('get #11 from ')
       end
 
       it 'names no container in the by-name counts when the feed does not answer' do
@@ -443,44 +539,69 @@ RSpec.describe Alchemy do
     end
   end
 
-  # Review of #8423 (item 1): alchemy's prepared tally decides whether to
-  # prepare more, so it must count the stacks remedy can then gather. The
-  # two reachable? copies are kept in step here: if either changes, this
-  # fails until the other matches.
-  describe '#reachable?' do
-    before { load_lic_class('remedy.lic', 'Remedy') }
+  # The argument handling: parse_args and get_settings stubbed, so the real
+  # initialize runs on an allocated instance.
+  describe '#initialize' do
+    let(:instance) { Alchemy.allocate }
+    let(:definitions) { [] }
+    let(:args) { OpenStruct.new(target: 'nemoih', forage: 'forage', herb_quantity_needed: nil) }
 
-    # A feed item in a container, as Snapshot#all lists it.
-    #
-    # @param id [String]
-    # @param relation [String] where the item sits on its parent
-    # @param bag [Hash, nil] the parent's attributes, or nil for no parent
-    # @return [RSpec::Mocks::Double]
-    def placed_item(id, relation: 'in', bag: {})
-      parent = bag && double("container #{id}", { noun: 'pack', container?: true, closed?: false, in_selector: nil }.merge(bag))
-      double("feed item #{id}", id: id, relation: relation, parent_item: parent)
+    before do
+      allow(instance).to receive(:parse_args) do |defs|
+        definitions.concat(defs)
+        args
+      end
+      allow(instance).to receive(:get_settings).and_return(OpenStruct.new(hometown: 'Crossing'))
+      allow(instance).to receive(:get_data).with('ingredients').and_return(OpenStruct.new(ingredients: ingredients))
+      allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+      allow(instance).to receive(:forage_ingredient)
+      allow(instance).to receive(:prepare_ingredient)
     end
 
-    it 'answers as Remedy::HerbStacks.reachable? does for every kind of placement' do
-      allow(DRCI).to receive(:thrown_away?) { |id| id == 'thrown' }
-      items = {
-        'open container'                   => placed_item('1'),
-        'closed container'                 => placed_item('2', bag: { closed?: true }),
-        'trash can'                        => placed_item('3', bag: { noun: 'bucket' }),
-        'trash can, capitalised noun'      => placed_item('4', bag: { noun: 'Bucket' }),
-        'container reached by in_selector' => placed_item('5', bag: { in_selector: 'eddy' }),
-        'thrown away'                      => placed_item('thrown'),
-        'on, not in'                       => placed_item('6', relation: 'on'),
-        'no parent'                        => placed_item('7', bag: nil),
-        'parent not a container'           => placed_item('8', bag: { container?: false })
-      }
-      instance = Alchemy.allocate
+    it 'takes no craft argument: alchemy.lic never crafted, and craft was a silent no-op' do
+      instance.send(:initialize)
 
-      alchemy_says = items.transform_values { |item| instance.send(:reachable?, item) }
-      remedy_says = items.transform_values { |item| Remedy::HerbStacks.reachable?(item) }
+      expect(definitions.flatten.map { |definition| definition[:name] }).not_to include('craft')
+    end
 
-      expect(alchemy_says).to eq(remedy_says)
-      expect(alchemy_says).to eq(items.keys.to_h { |name| [name, name == 'open container'] })
+    it 'forages the ingredient the target names part of' do
+      instance.send(:initialize)
+
+      expect(instance).to have_received(:forage_ingredient).with(hash_including('name' => 'nemoih root'))
+      expect(instance).not_to have_received(:prepare_ingredient)
+    end
+
+    it 'stops with a message, not a crash, when no ingredient matches' do
+      args.target = 'notaherb'
+
+      expect { instance.send(:initialize) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with("Alchemy: no ingredient matching 'notaherb' in data/base-ingredients.yaml.")
+      expect(instance).not_to have_received(:forage_ingredient)
+    end
+
+    it 'stops with a message when neither forage nor prepare is given, reading no settings' do
+      args.forage = nil
+
+      expect { instance.send(:initialize) }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/\AAlchemy: say forage, prepare or both/)
+      expect(instance).not_to have_received(:get_settings)
+    end
+  end
+
+  describe '#find_ingredient' do
+    let(:instance) { Alchemy.allocate }
+
+    before do
+      allow(instance).to receive(:get_data).with('ingredients').and_return(OpenStruct.new(ingredients: ingredients))
+    end
+
+    it 'matches part of a name, ignoring case' do
+      expect(instance.find_ingredient('NEMOIH')['name']).to eq('nemoih root')
+    end
+
+    it 'matches regexp characters as text instead of raising' do
+      expect { instance.find_ingredient('nemoih(') }.not_to raise_error
+      expect(instance.find_ingredient('nemoih(')).to be_nil
     end
   end
 end
