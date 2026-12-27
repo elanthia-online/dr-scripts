@@ -1408,6 +1408,70 @@ RSpec.describe Smith do
       expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
     end
 
+    # Review on #8579: a crafting container with a trash can's noun (a
+    # basket, a barrel, or a noun in the player's custom_trash_storage) is
+    # where forge.lic gets its parts, so what lies in it counts. The feed
+    # and GameObj.inv give the worn container the same id.
+    context 'when the crafting container has a trash can noun' do
+      # The worn crafting container +noun+ ("a,wicker,basket"), holding
+      # +contents+, set as @bag and found by DRCI.worn_ref.
+      def crafting_container(wire_name, contents:, closed: false, in_selector: nil, id: '102971544')
+        noun = wire_name.split(',').last
+        name = wire_name.split(',')[1..].join(' ').strip
+        instance.instance_variable_set(:@bag, name)
+        allow(GameObj).to receive(:inv).and_return([OpenStruct.new(id: id, noun: noun, name: name)])
+        feed_item(wire_name, contents: contents, closed: closed, in_selector: in_selector, id: id)
+      end
+
+      it 'counts a part in a wicker basket' do
+        feed_answers(worn: [crafting_container('a,wicker,basket', contents: [feed_item('some,large cloth,padding')])])
+
+        expect(instance.parts_to_buy(['large padding'])).to be_empty
+      end
+
+      it 'counts a part in a barrel' do
+        feed_answers(worn: [crafting_container('an oak,,barrel', contents: [feed_item('some,large cloth,padding')])])
+
+        expect(instance.parts_to_buy(['large padding'])).to be_empty
+      end
+
+      it 'counts a part in a sack listed in custom_trash_storage' do
+        allow(DRCI).to receive(:trash_storage).and_return(DRCI::TRASH_STORAGE + ['sack'])
+        feed_answers(worn: [crafting_container('a burlap,,sack', contents: [feed_item('some,large cloth,padding')])])
+
+        expect(instance.parts_to_buy(['large padding'])).to be_empty
+      end
+
+      it 'still leaves out a part in another worn trash can' do
+        bucket = feed_item('a wooden,bucket', contents: [feed_item('a simple,oak,hilt')])
+        feed_answers(worn: [crafting_container('a,wicker,basket', contents: []), bucket])
+
+        expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
+      end
+
+      it 'does not count a part in it when it is closed' do
+        feed_answers(worn: [crafting_container('a,wicker,basket', contents: [feed_item('a simple,oak,hilt')], closed: true)])
+
+        expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
+      end
+
+      it 'does not count a part in it that was thrown away' do
+        feed_answers(worn: [crafting_container('a,wicker,basket', contents: [feed_item('a simple,oak,hilt')])])
+        allow(DRCI).to receive(:thrown_away?).and_return(true)
+
+        expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
+      end
+
+      it 'does not count a part in it when two worn items have its name' do
+        basket = crafting_container('a,wicker,basket', contents: [feed_item('a simple,oak,hilt')])
+        allow(GameObj).to receive(:inv).and_return([OpenStruct.new(id: '102971544', noun: 'basket', name: 'wicker basket'),
+                                                    OpenStruct.new(id: '102971545', noun: 'basket', name: 'wicker basket')])
+        feed_answers(worn: [basket])
+
+        expect(instance.parts_to_buy(%w[hilt])).to eq(%w[hilt])
+      end
+    end
+
     # The feed passes nouns through as the server sends them; one is
     # capitalized ("an elongated,finivire,Seed", Kurtus).
     it 'matches the noun whatever its case' do

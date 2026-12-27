@@ -408,13 +408,23 @@ class Smith
   # taken after the hands are emptied (a part stowed from a hand counts
   # where it went): what is held, and what lies directly inside a worn
   # container that a get by id reaches (lich-5's DRCI.reachable_feed_item?:
-  # open, not reached another way, not a trash can, not thrown away). A
+  # open, not reached another way, not a trash can, not thrown away; the
+  # crafting container is read without the trash can rule, below). A
   # container the feed gives an in_selector is reached another way (an
   # eddy's is "my watery portal in #<id>", in Kurtus' and Saelia's feed),
   # so its contents are left out. So are items deeper down, which
   # DRCI.carried_named would count: forge.lic gets a part by name (`get my
   # large padding`), so a part there is bought again rather than counted
   # when forge.lic might not find it.
+  #
+  # The crafting container itself, when DRCI.worn_ref names it by its worn
+  # id, is read without the trash can rule: forge.lic gets its parts from
+  # it whatever its noun, so a part in a crafting container that is a
+  # basket, a barrel or a noun in the player's custom_trash_storage counts
+  # (review on #8579: it was bought again on every run). It still has to
+  # be open and not reached another way, and a thrown-away part doesn't
+  # count. Something dropped in a trash can counts only when that trash
+  # can is also the crafting container.
   #
   # @return [Array<Lich::Common::Inventory::Item>, nil] nil when the feed
   #   didn't answer
@@ -423,7 +433,14 @@ class Smith
     return nil unless snapshot
 
     held = [snapshot.right_hand, snapshot.left_hand].compact
-    held + snapshot.worn.flat_map { |container| container.contents(:in) }.select { |item| DRCI.reachable_feed_item?(item) }
+    bag_id = DRCI.worn_ref(@bag).to_s[/\A#(\d+)\z/, 1]
+    held + snapshot.worn.flat_map do |container|
+      items = container.contents(:in)
+      next items.select { |item| DRCI.reachable_feed_item?(item) } unless bag_id && container.id.to_s == bag_id
+      next [] if container.closed? || container.in_selector
+
+      items.reject { |item| DRCI.thrown_away?(item.id) }
+    end
   end
 
   # Whether a feed item is this part: its noun is the part's noun, its words
