@@ -1731,6 +1731,52 @@ RSpec.describe Forge do
           forge_instance.send(:validate_ingot, args)
         end
 
+        # Review on #8579: a get by id doesn't reach into a container inside
+        # an eddy (in game, 2026-12-01 and 2026-12-05: "What were you
+        # referring to?"), and only the eddy carries an in_selector in the
+        # feed (lich-5's dr_full_inventory.xml: a barrel in an eddy has none).
+        context 'when the item lies in a pouch inside another container' do
+          def pouch_inside(noun, item, closed: false, in_selector: nil)
+            feed_bag('8', noun, [feed_bag('7', 'pouch', [item])], closed: closed, in_selector: in_selector)
+          end
+
+          it 'taps for an ingot inside an eddy' do
+            feed_shows(pouch_inside('eddy', feed_thing('6', 'ingot', 'a steel ingot'), in_selector: 'my watery portal in #8'))
+            expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+            forge_instance.send(:validate_ingot, args)
+          end
+
+          it 'taps for an ingot inside a closed pack' do
+            feed_shows(pouch_inside('pack', feed_thing('6', 'ingot', 'a steel ingot'), closed: true))
+            expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+            forge_instance.send(:validate_ingot, args)
+          end
+
+          it 'taps for an ingot inside a worn trash can' do
+            feed_shows(pouch_inside('bucket', feed_thing('6', 'ingot', 'a steel ingot')))
+            expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
+            forge_instance.send(:validate_ingot, args)
+          end
+
+          it 'counts an ingot inside an open worn pack with no game command' do
+            feed_shows(pouch_inside('pack', feed_thing('6', 'ingot', 'a steel ingot')))
+            expect(DRCI).not_to receive(:tap)
+            forge_instance.send(:validate_ingot, args)
+          end
+
+          it 'taps for the recipe book inside an eddy' do
+            feed_shows(pouch_inside('eddy', feed_thing('6', 'book', 'a weaponsmithing book'), in_selector: 'my watery portal in #8'))
+            expect(DRCI).to receive(:tap).with('weaponsmithing book').and_return('You tap a book.')
+            forge_instance.send(:validate_recipe_book, args)
+          end
+
+          it 'gets an ingot inside an eddy by name, not by its id' do
+            feed_shows(pouch_inside('eddy', feed_thing('6', 'ingot', 'a steel ingot'), in_selector: 'my watery portal in #8'))
+            expect(DRCC).to receive(:get_crafting_item).once.with('steel ingot', 'backpack', [], nil, true).and_return(true)
+            forge_instance.send(:get_ingot)
+          end
+        end
+
         it 'counts an ingot in hand with no game command' do
           feed_shows(right_hand: feed_thing('5', 'ingot', 'a steel ingot', held: true))
           expect(DRCI).not_to receive(:tap)

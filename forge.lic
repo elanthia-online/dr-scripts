@@ -601,7 +601,8 @@ class Forge
 
   # The items a get of +name+ may take, in feed order, from lich-5's
   # DRCI.carried_named (held, or directly in an open container a get by id
-  # reaches, never a trash can or a thrown-away item). When
+  # reaches, never a trash can or a thrown-away item), less any whose outer
+  # containers a get by id doesn't reach through ({#reached_directly?}). When
   # crafting_items_in_container lists +name+, DRCC gets it `from` the
   # crafting container (crafting_bag_ref, the bag's worn id when one worn
   # item has its name), so only those directly in that container count:
@@ -617,7 +618,7 @@ class Forge
     snapshot = inventory_snapshot
     return [] unless snapshot
 
-    items = DRCI.carried_named(name, snapshot: snapshot)
+    items = DRCI.carried_named(name, snapshot: snapshot).select { |item| reached_directly?(item) }
     return items unless Array(@bag_items).include?(name)
 
     bag_id = DRCI.worn_ref(@bag).to_s[/\A#(\d+)\z/, 1]
@@ -637,9 +638,29 @@ class Forge
   # @return [Boolean]
   def carried?(name)
     snapshot = inventory_snapshot
-    return true if snapshot && DRCI.carried_named(name, snapshot: snapshot).any?
+    return true if snapshot && DRCI.carried_named(name, snapshot: snapshot).any? { |item| reached_directly?(item) }
 
     !DRCI.tap(name, *tap_container(name)).to_s.match?(BOOK_MISSING_PATTERN)
+  end
+
+  # Whether every container around +item+'s own one is open, not reached
+  # another way (an eddy's in_selector) and not a trash can. lich-5's
+  # DRCI.reachable_feed_item? checks only the item's own container, and
+  # the feed gives an in_selector only to the eddy itself, so an item in an
+  # open pouch inside an eddy passed it, though a get by id doesn't reach
+  # it (in game, 2026-12-01 and 2026-12-05: "What were you referring
+  # to?"). Review on #8579. Such an item goes to the TAP instead; the cost
+  # is one TAP. A copy in smith.lic; both go once the Lich floor has
+  # lich-5#2756.
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @return [Boolean] true for a held item or one directly in a worn container
+  def reached_directly?(item)
+    outer = item.parent_item
+    while (outer = outer&.parent_item)
+      return false if outer.closed? || outer.in_selector || DRCI.trash_storage.include?(outer.noun.to_s.downcase)
+    end
+    true
   end
 
   # Where the TAP in {#carried?} looks: the crafting container, as

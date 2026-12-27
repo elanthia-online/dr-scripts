@@ -502,7 +502,8 @@ class Smith
 
   # Whether +name+ is carried: when the feed shows it within reach
   # (lich-5's DRCI.carried_named, on one feed read for the book and ingot
-  # checks), with no game command; otherwise by a TAP, which only a reply
+  # checks, through {#reached_directly?}), with no game command; otherwise
+  # by a TAP, which only a reply
   # saying nothing by that name is carried answers no (BOOK_MISSING).
   # 2026-12-22 player log (a bola): smith sent `tap my weaponsmithing
   # book` and `tap my steel ingot` by name while both lay in the duffel
@@ -514,9 +515,30 @@ class Smith
   # @return [Boolean]
   def carried?(name)
     @check_snapshot = Lich::Common::Inventory.refresh unless defined?(@check_snapshot)
-    return true if @check_snapshot && DRCI.carried_named(name, snapshot: @check_snapshot).any?
+    return true if @check_snapshot && DRCI.carried_named(name, snapshot: @check_snapshot).any? { |item| reached_directly?(item) }
 
     !DRCI.tap(name, *tap_container(name)).to_s.match?(BOOK_MISSING)
+  end
+
+  # Whether every container around +item+'s own one is open, not reached
+  # another way (an eddy's in_selector) and not a trash can. lich-5's
+  # DRCI.reachable_feed_item? checks only the item's own container, and
+  # the feed gives an in_selector only to the eddy itself, so an item in an
+  # open pouch inside an eddy passed it, though a get by id doesn't reach
+  # it (in game, 2026-12-01 and 2026-12-05: "What were you referring
+  # to?"). Review on #8579. Such an item goes to the TAP instead; the cost
+  # is one TAP (also for a book in a pouch inside a crafting container
+  # with a trash can's noun). A copy of forge.lic's; both go once the Lich
+  # floor has lich-5#2756.
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @return [Boolean] true for a held item or one directly in a worn container
+  def reached_directly?(item)
+    outer = item.parent_item
+    while (outer = outer&.parent_item)
+      return false if outer.closed? || outer.in_selector || DRCI.trash_storage.include?(outer.noun.to_s.downcase)
+    end
+    true
   end
 
   # Where the TAP in {#carried?} looks: the crafting container, as DRCC's

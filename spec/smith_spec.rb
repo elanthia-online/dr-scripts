@@ -831,6 +831,52 @@ RSpec.describe Smith do
       expect(DRCI).to receive(:tap).with('steel ingot').and_return('You tap a steel ingot.')
       expect(instance.ingot_carried?('steel', morning_star)).to be true
     end
+
+    # Review on #8579: a get by id doesn't reach into a container inside an
+    # eddy (in game, 2026-12-01 and 2026-12-05: "What were you referring
+    # to?"), and only the eddy carries an in_selector in the feed.
+    context 'when the ingot lies in a pouch inside another container' do
+      def ingot_in_pouch_inside(wire_name, closed: false, in_selector: nil)
+        pouch = feed_item('a small,leather,pouch', contents: [feed_item('a,steel,ingot')])
+        feed_answers(worn: [feed_item(wire_name, contents: [pouch], closed: closed, in_selector: in_selector)])
+      end
+
+      it 'taps for it inside an eddy, and stops when the TAP finds none' do
+        ingot_in_pouch_inside('a,swirling,eddy', in_selector: 'my watery portal in #55074825')
+        expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+
+        expect(instance.ingot_carried?('steel', morning_star)).to be false
+      end
+
+      it 'taps for it inside a closed pack' do
+        ingot_in_pouch_inside("a scuffed,traveler's,pack", closed: true)
+        expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+
+        expect(instance.ingot_carried?('steel', morning_star)).to be false
+      end
+
+      it 'taps for it inside a worn trash can' do
+        ingot_in_pouch_inside('a wooden,bucket')
+        expect(DRCI).to receive(:tap).with('steel ingot').and_return('I could not find what you were referring to.')
+
+        expect(instance.ingot_carried?('steel', morning_star)).to be false
+      end
+
+      it 'counts it with no game command inside an open worn pack' do
+        ingot_in_pouch_inside("a scuffed,traveler's,pack")
+        expect(DRCI).not_to receive(:tap)
+
+        expect(instance.ingot_carried?('steel', morning_star)).to be true
+      end
+
+      it 'taps for the recipe book inside an eddy' do
+        pouch = feed_item('a small,leather,pouch', contents: [feed_item('a,weaponsmithing,book')])
+        feed_answers(worn: [feed_item('a,swirling,eddy', contents: [pouch], in_selector: 'my watery portal in #55074825')])
+        expect(DRCI).to receive(:tap).with('weaponsmithing book').and_return('What were you referring to')
+
+        expect(instance.book_carried?(morning_star)).to be false
+      end
+    end
   end
 
   # 2026-12-22 player log: run with 'here' in the Crossing private forge,
