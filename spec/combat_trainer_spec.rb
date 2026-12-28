@@ -7873,7 +7873,7 @@ RSpec.describe AttackProcess do
       action_taken: nil, can_engage?: true, use_weak_attacks?: false,
       attack_override: 'attack', melee_attack_verb: 'attack',
       engage: nil, set_dance_queue: nil, next_dance_action: 'bob',
-      next_clean_up_step: nil, ignored_npcs: []
+      next_clean_up_step: nil, ignored_npcs: [], combo_move?: false
     }
     instance_double(GameState, defaults.merge(attrs))
   end
@@ -38982,11 +38982,20 @@ RSpec.describe GameState, 'analyze combos' do
       expect(CTTargets.pickable([], []).id).to eq(ally_first)
     end
 
-    it 'puts a creature whose range is not known before one known to be farther away' do
-      seed_room([ally_first, at_melee.first], [])
-      deliver("#{moradu_link(ally_first)} closes to pole weapon range on you!\n")
+    it 'puts a creature with any range mark on this character before one with no mark' do
+      seed_room([ally_first, at_melee.first, at_melee[1]], [])
+      deliver("#{moradu_link(at_melee.first)} begins to advance on you!\n")
+      deliver("#{moradu_link(at_melee[1])} closes to pole weapon range on you!\n")
 
       expect(CTTargets.pickable([], []).id).to eq(at_melee.first)
+      expect(CTTargets.pickable([], [at_melee.first]).id).to eq(at_melee[1])
+    end
+
+    it 'still puts a creature at melee before one advancing on this character' do
+      seed_room([ally_first, at_melee.first, at_melee[1]], [at_melee[1]])
+      deliver("#{moradu_link(at_melee.first)} begins to advance on you!\n")
+
+      expect(CTTargets.pickable([], []).id).to eq(at_melee[1])
     end
 
     it 'still prefers an engaged creature over one only marked at melee' do
@@ -39051,6 +39060,155 @@ RSpec.describe GameState, 'analyze combos' do
 
       expect(gs.send(:analyze_for_combo, '', 0)).to eq(:no_target)
       expect(sent).to eq(at_melee.first(GameState::ANALYZE_ATTEMPTS).map { |id| "analyze ##{id}" })
+    end
+
+    gone = 'Analyze what?'
+
+    it 'engages the creature out of reach once the others turn out gone, with a try left' do
+      gs = engaging_state
+      seed_room(at_melee.first(2), at_melee.first(2))
+      sent = play("analyze ##{at_melee[0]}" => closer, "analyze ##{at_melee[1]}" => gone,
+                  "engage ##{at_melee[0]}" => 'You begin to advance on a jeol moradu.')
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:too_far)
+      expect(sent).to eq(["analyze ##{at_melee[0]}", "analyze ##{at_melee[1]}", "engage ##{at_melee[0]}"])
+    end
+
+    it 'engages the creature out of reach, not an unmarked one, once the others turn out gone' do
+      gs = engaging_state
+      seed_room([others.first, *at_melee.first(2)], at_melee.first(2))
+      sent = play("analyze ##{at_melee[0]}" => closer, "analyze ##{at_melee[1]}" => gone,
+                  "engage ##{at_melee[0]}" => 'You begin to advance on a jeol moradu.')
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:too_far)
+      expect(sent).to eq(["analyze ##{at_melee[0]}", "analyze ##{at_melee[1]}", "engage ##{at_melee[0]}"])
+    end
+
+    it 'engages the creature out of reach once when the tries run out on gone creatures' do
+      gs = engaging_state
+      seed_room(at_melee.first(3), at_melee.first(3))
+      sent = play("analyze ##{at_melee[0]}" => closer, "analyze ##{at_melee[1]}" => gone, "analyze ##{at_melee[2]}" => gone,
+                  "engage ##{at_melee[0]}" => 'You begin to advance on a jeol moradu.')
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:too_far)
+      expect(sent).to eq([*at_melee.first(3).map { |id| "analyze ##{id}" }, "engage ##{at_melee[0]}"])
+    end
+
+    it 'engages nothing when the creature out of reach has left too' do
+      gs = engaging_state
+      seed_room(at_melee.first(2), at_melee.first(2))
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        raise "unexpected #{command}" if sent.size > 4
+
+        line = command == "analyze ##{at_melee[0]}" ? closer : gone
+        Lich::DragonRealms::Creature._set_room([moradu(at_melee[1], disengaged: true)]) if command == "analyze ##{at_melee[1]}"
+        game_reply([line], patterns)
+      end
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:no_target)
+      expect(sent).to eq(["analyze ##{at_melee[0]}", "analyze ##{at_melee[1]}"])
+    end
+
+    it 'sends no ENGAGE to a creature that answered "Analyze what?" while it still reads engaged' do
+      gs = engaging_state
+      Lich::DragonRealms::Creature._set_room([moradu(at_melee[1]), moradu(at_melee[0], disengaged: true)])
+      [at_melee[1], at_melee[0]].each { |id| deliver("#{moradu_link(id)} closes to melee range on you!\n") }
+      sent = play("analyze ##{at_melee[1]}" => gone, "analyze ##{at_melee[0]}" => closer,
+                  "engage ##{at_melee[0]}" => 'You begin to advance on a jeol moradu.')
+
+      expect(gs.send(:analyze_for_combo, '', 0)).to eq(:too_far)
+      expect(sent).to eq(["analyze ##{at_melee[1]}", "analyze ##{at_melee[0]}", "engage ##{at_melee[0]}"])
+    end
+
+    # The mixed room: one creature reads engaged at pole range, the other has just closed to
+    # melee and still reads disengaged. The attack is AttackProcess#attack_melee, choosing its
+    # verb through the real GameState#melee_attack_verb and analyze combo.
+    describe 'the attack that uses the combo' do
+      def pole = 128_590_001
+      def melee = 128_590_002
+      not_close = "You aren't close enough to attack."
+
+      def attack_process
+        Flags.add(AttackProcess::OUT_OF_REACH_FLAG, *AttackProcess::OUT_OF_REACH_PATTERNS)
+        Flags.add(AttackProcess::MELEE_LOCK_FLAG, AttackProcess::MELEE_LOCK_PATTERN)
+        ap = AttackProcess.allocate
+        { hide_type: 'hide', ambush_location: nil }.each { |k, v| ap.instance_variable_set(:"@#{k}", v) }
+        allow(ap).to receive(:waitrt?)
+        allow(ap).to receive(:pause)
+        ap
+      end
+
+      def combo_state(combo: [])
+        gs = engaging_state
+        gs.instance_variable_set(:@analyze_combo_array, combo)
+        gs.instance_variable_set(:@use_analyze_combos, true)
+        gs.instance_variable_set(:@combat_training_abilities_target, 34)
+        allow(DRSkill).to receive(:getxp).with('Tactics').and_return(0)
+        allow(gs).to receive_messages(currently_whirlwinding: false, lacking_inner_fire?: false, need_expertise?: false,
+                                      attack_override: nil, offhand?: false, brawling?: false, backstab?: false,
+                                      use_stealth_attack?: false, ambush?: false, ambush_stun_training?: false,
+                                      action_taken: nil, ignored_npcs: [], weapon_name: 'maul')
+        gs
+      end
+
+      def mixed_room(melee_present: true)
+        Lich::DragonRealms::Creature._set_room([moradu(pole), *(melee_present ? [moradu(melee, disengaged: true)] : [])])
+        deliver("#{moradu_link(pole)} closes to pole weapon range on you!\n")
+        deliver("#{moradu_link(melee)} closes to melee range on you!\n") if melee_present
+      end
+
+      def answers(replies)
+        sent = []
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          raise "runaway: #{sent.inspect}" if sent.size > 10
+
+          line = replies.fetch(command, 'Roundtime: 3 sec.')
+          deliver(line)
+          $server_buffer << line
+          game_reply([line], patterns)
+        end
+        sent
+      end
+
+      after { $server_buffer = [] }
+
+      it 'sends the first combo move to the creature it analyzed, not the engaged one at pole range' do
+        gs = combo_state
+        mixed_room
+        sent = answers("analyze ##{melee}" => combo_reply, "punch ##{pole}" => not_close)
+
+        attack_process.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(["analyze ##{melee}", "punch ##{melee}"])
+        expect(gs.analyze_combo_array).to eq(%w[gouge gouge])
+      end
+
+      it 'keeps sending the combo moves to that creature while it is at melee' do
+        gs = combo_state
+        mixed_room
+        sent = answers("analyze ##{melee}" => combo_reply, "punch ##{pole}" => not_close, "gouge ##{pole}" => not_close)
+
+        3.times { attack_process.send(:attack_melee, nil, gs) }
+
+        expect(sent).to eq(["analyze ##{melee}", "punch ##{melee}", "gouge ##{melee}", "gouge ##{melee}"])
+      end
+
+      it 'uses no combo move once the analyzed creature has left, and attacks instead' do
+        gs = combo_state
+        mixed_room
+        sent = answers("analyze ##{melee}" => combo_reply, "punch ##{pole}" => not_close)
+        attack_process.send(:attack_melee, nil, gs)
+        mixed_room(melee_present: false)
+        sent.clear
+
+        attack_process.send(:attack_melee, nil, gs)
+
+        expect(sent.grep(/^(?:punch|gouge) /)).to be_empty
+        expect(sent.first).to eq("attack ##{pole}")
+      end
     end
 
     it 'leaves the next attack on a creature at melee, not on the one fighting the ally' do
