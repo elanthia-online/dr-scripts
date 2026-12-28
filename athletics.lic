@@ -11,6 +11,9 @@ class Athletics
   # start with a speaker label. This prefix makes a Flags matcher accept only
   # the game's own line.
   LINE_START = '^(?:<[^>]+>)*'
+  # Climbing routes #train picks ahead of a climbing rope, by argument or
+  # climbing_target
+  ROPE_OVERRIDING_ROUTES = %w[wyvern undergondola xalas cliffs].freeze
 
   def initialize
     @settings = get_settings
@@ -22,8 +25,6 @@ class Athletics
     @swimming_target = get_data('athletics').swimming_options[@settings.swimming_target]
     have_climbing_rope = get_settings.have_climbing_rope
     @outdoorsmanship_rooms = get_settings.athletics_outdoorsmanship_rooms
-
-    get_athletics_items
 
     start_exp = DRSkill.getxp('Athletics')
     @end_exp = [start_exp + 15, 29].min
@@ -43,13 +44,27 @@ class Athletics
 
     args = parse_args(arg_definitions)
 
+    # The rope needs one hand to hold it and the other to climb, so held items
+    # only go with the climbing and swimming routines.
+    with_rope = trains_with_rope?(args, have_climbing_rope)
+    get_athletics_items unless with_rope
+
     @skip_magic = args.skip_magic
     @end_exp = 32 if args.max
     buff_args = args.force_buff ? ['athletics', 'force'] : ['athletics']
     DRC.wait_for_script_to_complete('buff', buff_args) unless @skip_magic
     catch(WALK_FAILED) { train(args, have_climbing_rope, athletics_location) }
 
-    stow_athletics_items
+    stow_athletics_items unless with_rope
+  end
+
+  # True when #train will pick the climbing rope: stationary with a rope, or a
+  # rope with no climbing route asked for by argument or climbing_target.
+  def trains_with_rope?(args, have_climbing_rope)
+    return false unless have_climbing_rope
+    return true if args.stationary
+
+    ROPE_OVERRIDING_ROUTES.none? { |route| args[route] || @settings.climbing_target == route }
   end
 
   # Runs the training routine picked by the arguments and settings. A routine

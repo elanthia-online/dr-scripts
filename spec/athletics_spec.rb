@@ -253,6 +253,109 @@ RSpec.describe Athletics do
     end
   end
 
+  # Held items (held_athletics_items) make a climb harder, but the rope needs
+  # both hands, so they are only taken out for routines #train picks over it.
+  describe '#trains_with_rope?' do
+    let(:athletics) do
+      described_class.allocate.tap do |a|
+        a.instance_variable_set(:@settings, OpenStruct.new(climbing_target: nil))
+      end
+    end
+
+    before do
+      %i[train_with_rope climb_cliffs climb_wyvern climb_branch climb_xalas swim_loop climb_practice
+         crossing_athletics riverhaven_athletics shard_athletics].each { |routine| allow(athletics).to receive(routine) }
+    end
+
+    it 'is true with a rope and no route asked for, matching what #train picks' do
+      athletics.train(OpenStruct.new, true, 'Shard')
+
+      expect(athletics.trains_with_rope?(OpenStruct.new, true)).to be true
+      expect(athletics).to have_received(:train_with_rope)
+    end
+
+    it 'is true for stationary with a rope, even with a climbing target set' do
+      athletics.instance_variable_get(:@settings).climbing_target = 'cliffs'
+
+      expect(athletics.trains_with_rope?(OpenStruct.new(stationary: true), true)).to be true
+    end
+
+    it 'is false without a rope' do
+      expect(athletics.trains_with_rope?(OpenStruct.new, false)).to be false
+      expect(athletics.trains_with_rope?(OpenStruct.new(stationary: true), false)).to be false
+    end
+
+    {
+      'wyvern' => :climb_wyvern, 'undergondola' => :climb_branch, 'xalas' => :climb_xalas, 'cliffs' => :climb_cliffs
+    }.each do |route, routine|
+      it "is false for the #{route} argument, matching what #train picks" do
+        args = OpenStruct.new(route => true)
+        athletics.train(args, true, 'Shard')
+
+        expect(athletics.trains_with_rope?(args, true)).to be false
+        expect(athletics).to have_received(routine)
+        expect(athletics).not_to have_received(:train_with_rope)
+      end
+
+      it "is false for climbing_target: #{route}, matching what #train picks" do
+        athletics.instance_variable_get(:@settings).climbing_target = route
+        athletics.train(OpenStruct.new, true, 'Shard')
+
+        expect(athletics.trains_with_rope?(OpenStruct.new, true)).to be false
+        expect(athletics).to have_received(routine)
+        expect(athletics).not_to have_received(:train_with_rope)
+      end
+    end
+  end
+
+  # Runs the real entry point (Athletics.new): held items must never be taken
+  # out only to be stowed again when the rope is picked.
+  describe 'held athletics items at startup' do
+    let(:commands) { [] }
+
+    before do
+      $test_settings = OpenStruct.new(
+        held_athletics_items: %w[arrows bolts],
+        athletics_outdoorsmanship_rooms: [],
+        performance_pause: 0,
+        hometown: 'Shard',
+        have_climbing_rope: true
+      )
+      $test_data[:athletics] = OpenStruct.new(YAML.load_file(File.expand_path('../data/base-athletics.yaml', __dir__)))
+      $parsed_args = OpenStruct.new(skip_magic: true, max: true)
+      allow(DRC).to receive(:bput) { |command, *_matches| commands << command }
+      %i[train_with_rope climb_cliffs].each { |routine| allow_any_instance_of(Athletics).to receive(routine) }
+    end
+
+    it 'leaves them put away when training with the rope' do
+      Athletics.new
+
+      expect(commands.grep(/arrows|bolts/)).to be_empty
+    end
+
+    it 'leaves them put away for stationary rope training' do
+      $parsed_args = OpenStruct.new(skip_magic: true, stationary: true)
+      Athletics.new
+
+      expect(commands.grep(/arrows|bolts/)).to be_empty
+    end
+
+    it 'still holds and then stows them for a climbing route picked over the rope' do
+      $test_settings.climbing_target = 'cliffs'
+      Athletics.new
+
+      expect(commands).to eq(['get my arrows', 'get my bolts', 'stow my arrows', 'stow my bolts'])
+    end
+
+    it 'still holds and then stows them without a rope' do
+      $test_settings.have_climbing_rope = false
+      allow_any_instance_of(Athletics).to receive(:shard_athletics)
+      Athletics.new
+
+      expect(commands).to eq(['get my arrows', 'get my bolts', 'stow my arrows', 'stow my bolts'])
+    end
+  end
+
   # Uses the real song ladder and rank table so the specs track data changes.
   describe 'climbing rope song' do
     let(:perform_data) { YAML.load_file(File.expand_path('../data/base-perform.yaml', __dir__)) }
