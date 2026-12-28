@@ -209,10 +209,8 @@ class Athletics
 
     DRCI.stow_hands
     DRCT.walk_to @settings.safe_room unless stationary
-    case DRC.bput("get #{@settings.climbing_rope_adjective} rope", 'You are already holding that', 'You get', 'What were you', 'But that is already')
-    when 'But that is already'
-      DRC.bput("remove my #{@settings.climbing_rope_adjective} rope", 'You remove')
-    end
+    return unless get_rope?
+
     Flags['climbing-dead-rope'] = !check_rope?
     until done_training? || Flags['climbing-dead-rope']
       DRC.fix_standing
@@ -262,7 +260,7 @@ class Athletics
         echo 'Waiting for rope to become climbable again'
         pause 20
       when /But you aren't holding/
-        DRC.bput("get #{@settings.climbing_rope_adjective} rope", 'You are already holding that', 'You get', 'What were you')
+        break unless get_rope?
       end
       break if stalled
 
@@ -274,7 +272,45 @@ class Athletics
     stop_climbing
     DRC.stop_playing
     DRC.fix_standing
+    put_away_rope
     DRCI.stow_hands
+  end
+
+  # The climbing rope's entry in the gear: list, or nil when it isn't listed.
+  # It is matched like any gear item, against "<climbing_rope_adjective> rope".
+  def rope_gear_item
+    return @rope_gear_item if defined?(@rope_gear_item)
+
+    @equipment_manager ||= EquipmentManager.new(@settings)
+    @rope_gear_item = @equipment_manager.item_by_desc("#{@settings.climbing_rope_adjective} rope")
+  end
+
+  # Takes the rope from where its gear: entry keeps it (tied, worn or in a
+  # container); a rope not in gear: is taken with a plain GET, as before.
+  def get_rope?
+    rope = rope_gear_item
+    if rope
+      return true if @equipment_manager.get_item?(rope)
+
+      DRC.message("Athletics: could not get your climbing rope from where your gear: entry keeps it.")
+      return false
+    end
+
+    case DRC.bput("get #{@settings.climbing_rope_adjective} rope", 'You are already holding that', 'You get', 'What were you', 'But that is already')
+    when 'But that is already'
+      DRC.bput("remove my #{@settings.climbing_rope_adjective} rope", 'You remove')
+    end
+    true
+  end
+
+  # Puts the rope back where its gear: entry keeps it. When that fails, or the
+  # rope isn't in gear:, the STOW of everything still in hand takes it.
+  def put_away_rope
+    rope = rope_gear_item
+    return unless rope && DRCI.in_hands?(rope)
+    return if @equipment_manager.stow_gear_item(rope)
+
+    DRC.message("Athletics: could not put your climbing rope where your gear: entry keeps it. Stowing it instead.")
   end
 
   # Sends STOP CLIMB only when a practice climb may still be running.

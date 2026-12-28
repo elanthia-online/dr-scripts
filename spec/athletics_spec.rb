@@ -18,6 +18,9 @@ RSpec.describe Athletics do
     allow(DRC).to receive(:bput)
     allow(DRC).to receive(:message)
     allow(DRCT).to receive(:walk_to).and_return(true)
+    # Other spec files define their own top-level EquipmentManager; always
+    # hand athletics the shared harness double, whatever loaded first.
+    allow(EquipmentManager).to receive(:new).and_return(Harness::EquipmentManager.new)
   end
 
   describe '#outdoorsmanship_waiting' do
@@ -530,6 +533,78 @@ RSpec.describe Athletics do
           # "You weren't practicing your climbing skills anyway."
           expect(DRC).not_to have_received(:bput).with('stop climb', any_args)
           expect(described_class.climbing).to be false
+        end
+      end
+
+      context 'when the rope is not in the gear list' do
+        let(:learn_on_climb) { -> { Harness::DRSkill._set_xp('Athletics', DRSkill.getxp('Athletics') + 10) } }
+
+        it 'gets it with a plain GET and leaves it to STOW, as before' do
+          equipment_manager = Harness::EquipmentManager.new
+          allow(EquipmentManager).to receive(:new).and_return(equipment_manager)
+          allow(equipment_manager).to receive(:stow_gear_item)
+          athletics.train_with_rope(true)
+
+          expect(DRC).to have_received(:bput).with('get climbing rope', any_args)
+          expect(equipment_manager).not_to have_received(:stow_gear_item)
+        end
+      end
+
+      context 'when the rope is in the gear list' do
+        let(:learn_on_climb) { -> { Harness::DRSkill._set_xp('Athletics', DRSkill.getxp('Athletics') + 10) } }
+        let(:rope) { OpenStruct.new(name: 'rope', adjective: 'climbing', container: "traveler's.pack") }
+        let(:equipment_manager) { Harness::EquipmentManager.new }
+        let(:order) { [] }
+
+        before do
+          allow(EquipmentManager).to receive(:new).and_return(equipment_manager)
+          allow(equipment_manager).to receive(:item_by_desc).with('climbing rope').and_return(rope)
+          allow(equipment_manager).to receive(:get_item?).with(rope).and_return(true)
+          allow(equipment_manager).to receive(:stow_gear_item).with(rope) { order << :gear }
+          allow(DRCI).to receive(:in_hands?).with(rope).and_return(true)
+          allow(DRCI).to receive(:stow_hands) { order << :stow }
+        end
+
+        it 'gets the rope from where its gear entry keeps it, not with a plain GET' do
+          athletics.train_with_rope(true)
+
+          expect(equipment_manager).to have_received(:get_item?).with(rope).once
+          expect(DRC).not_to have_received(:bput).with('get climbing rope', any_args)
+          expect(climb_commands.size).to eq(3)
+        end
+
+        it 'puts the rope back where its gear entry keeps it before stowing anything else' do
+          athletics.train_with_rope(true)
+
+          expect(equipment_manager).to have_received(:stow_gear_item).with(rope).once
+          expect(order.last(2)).to eq(%i[gear stow])
+          expect(DRC).not_to have_received(:message)
+        end
+
+        it 'stops and says why when the rope cannot be got from there' do
+          allow(equipment_manager).to receive(:get_item?).with(rope).and_return(false)
+          athletics.train_with_rope(true)
+
+          expect(climb_commands).to be_empty
+          expect(DRC).to have_received(:message).with(/could not get your climbing rope from where your gear: entry keeps it/)
+        end
+
+        it 'falls back to STOW and says why when the rope cannot be put back there' do
+          allow(equipment_manager).to receive(:stow_gear_item).with(rope) do
+            order << :gear
+            false
+          end
+          athletics.train_with_rope(true)
+
+          expect(DRC).to have_received(:message).with(/could not put your climbing rope where your gear: entry keeps it\. Stowing it instead/)
+          expect(order.last(2)).to eq(%i[gear stow])
+        end
+
+        it 'puts nothing back when the rope is no longer in hand' do
+          allow(DRCI).to receive(:in_hands?).with(rope).and_return(false)
+          athletics.train_with_rope(true)
+
+          expect(equipment_manager).not_to have_received(:stow_gear_item)
         end
       end
 

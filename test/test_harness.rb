@@ -884,7 +884,20 @@ module Harness
   end
 
   class EquipmentManager
+    def initialize(_settings = nil); end
+
     def empty_hands; end
+
+    # Gear lookups: nothing is in the gear list unless a spec stubs it.
+    def item_by_desc(_description); end
+
+    def get_item?(_item)
+      true
+    end
+
+    def stow_gear_item(_item, transform_depth: 3) # rubocop:disable Lint/UnusedMethodArgument
+      true
+    end
 
     def remove_gear_by; end
 
