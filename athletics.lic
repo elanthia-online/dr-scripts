@@ -191,6 +191,7 @@ class Athletics
 
       xp_before_climb = DRSkill.getxp('Athletics')
       stalled = false
+      too_hard_at_easiest = false
       case DRC.bput("climb practice #{@settings.climbing_rope_adjective} rope", 'You begin to practice ', 'you mime a convincing climb while pulling the rope hand over hand', 'Directing your attention toward your rope', 'Allows you to climb various things like a tree', 'But you aren\'t holding', 'You should stop practicing')
       when /you mime/
         break unless check_rope?
@@ -207,7 +208,8 @@ class Athletics
             Flags.reset('climbing-too-hard')
             UserVars.climbing_song_offset = true
             DRC.stop_playing
-            offset_climbing_song(-1)
+            too_hard_at_easiest = easiest_climbing_song?
+            offset_climbing_song(-1) unless too_hard_at_easiest
             break
           elsif Flags['climbing-too-easy']
             Flags.reset('climbing-too-easy')
@@ -227,6 +229,11 @@ class Athletics
         DRC.bput("get #{@settings.climbing_rope_adjective} rope", 'You are already holding that', 'You get', 'What were you')
       end
       break if stalled
+
+      if too_hard_at_easiest
+        report_rope_too_difficult
+        break
+      end
     end
     DRC.bput('stop climb', 'You stop practicing your climbing skills.', "You weren't practicing your climbing skills anyway.")
     DRC.stop_playing
@@ -267,6 +274,20 @@ class Athletics
   def climbing_song_for_rank(climbing_song_ranks)
     rank = DRSkill.getrank('Athletics').to_i
     climbing_song_ranks.select { |min_rank, _song| rank >= min_rank }.max_by(&:first).last
+  end
+
+  # True when the climbing song is the easiest one on the song list, so a
+  # too-hard climb has no easier song to step down to.
+  def easiest_climbing_song?
+    UserVars.climbing_song == @song_list.first.first
+  end
+
+  # Stops rope training when even the easiest song makes the climb too hard.
+  # Without this, stepping down from the easiest song falls back to that same
+  # song and the rope is climbed, and refused, forever.
+  def report_rope_too_difficult
+    DRC.message("Your climbing rope is too difficult for your Athletics even with the easiest song ('#{UserVars.climbing_song}') " \
+                "on your #{@settings.worn_instrument}. Train Athletics another way until your rank improves.")
   end
 
   # Counts consecutive finished climbs that taught no Athletics. Too-hard and

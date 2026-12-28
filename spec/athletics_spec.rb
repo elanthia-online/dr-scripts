@@ -270,8 +270,10 @@ RSpec.describe Athletics do
 
     describe '#seed_climbing_song' do
       {
-        0 => 'lament', 100 => 'lament', 101 => 'psalm', 250 => 'psalm', 251 => 'tarantella',
-        350 => 'tarantella', 351 => 'rondo', 450 => 'rondo', 451 => 'concerto masterful', 1750 => 'concerto masterful'
+        0 => 'scales off-key', 12 => 'scales off-key', 44 => 'scales off-key', 45 => 'lullaby', 89 => 'lullaby',
+        90 => 'lament', 108 => 'lament', 109 => 'hymn', 168 => 'hymn', 169 => 'polka', 219 => 'polka',
+        220 => 'reel', 298 => 'reel', 299 => 'tarantella', 318 => 'tarantella', 319 => 'bolero',
+        348 => 'bolero', 349 => 'nocturne', 1750 => 'nocturne'
       }.each do |rank, song|
         it "picks '#{song}' at Athletics rank #{rank}" do
           Harness::DRSkill._set_rank('Athletics', rank)
@@ -285,11 +287,24 @@ RSpec.describe Athletics do
         expect(climbing_song_ranks.values).to all(satisfy { |song| song_list.key?(song) })
       end
 
+      it 'starts the song ladder at off-key scales, one step below halting scales' do
+        expect(song_list.first).to eq(['scales off-key', 'scales halt'])
+        expect(song_list.key('scales halt')).to eq('scales off-key')
+      end
+
+      it 'never starts a higher rank on an easier song' do
+        songs = climbing_song_ranks.sort.map(&:last)
+        ladder = song_list.keys
+
+        expect(songs.map { |song| ladder.index(song) }).to eq(songs.map { |song| ladder.index(song) }.sort)
+      end
+
       it 'switches to rope difficulty adjustments when it picks a song' do
+        Harness::DRSkill._set_rank('Athletics', 12)
         athletics.seed_climbing_song(climbing_song_ranks)
 
         expect(UserVars.climbing_song_offset).to be true
-        expect(UserVars.climbing_song_seed).to eq('lament')
+        expect(UserVars.climbing_song_seed).to eq('scales off-key')
       end
 
       it 'keeps a song adjusted within the same rank band and instrument' do
@@ -314,14 +329,14 @@ RSpec.describe Athletics do
       end
 
       it 're-picks when Athletics rank moves into a new band' do
-        Harness::DRSkill._set_rank('Athletics', 351)
+        Harness::DRSkill._set_rank('Athletics', 319)
         UserVars.climbing_song_seed = 'tarantella'
         UserVars.climbing_song_instrument = 'zills'
         UserVars.climbing_song = 'gavotte halt'
         athletics.seed_climbing_song(climbing_song_ranks)
 
-        expect(UserVars.climbing_song).to eq('rondo')
-        expect(UserVars.climbing_song_seed).to eq('rondo')
+        expect(UserVars.climbing_song).to eq('bolero')
+        expect(UserVars.climbing_song_seed).to eq('bolero')
       end
 
       it 're-picks a song stored before rank picking was tracked' do
@@ -329,24 +344,26 @@ RSpec.describe Athletics do
         UserVars.climbing_song = 'lament'
         athletics.seed_climbing_song(climbing_song_ranks)
 
-        expect(UserVars.climbing_song).to eq('concerto masterful')
+        expect(UserVars.climbing_song).to eq('nocturne')
       end
 
       it 're-picks a stored song that is not on the song ladder' do
-        UserVars.climbing_song_seed = 'lament'
+        Harness::DRSkill._set_rank('Athletics', 12)
+        UserVars.climbing_song_seed = 'scales off-key'
         UserVars.climbing_song_instrument = 'zills'
-        UserVars.climbing_song = 'lament halt '
+        UserVars.climbing_song = 'scales offkey'
         athletics.seed_climbing_song(climbing_song_ranks)
 
-        expect(UserVars.climbing_song).to eq('lament')
+        expect(UserVars.climbing_song).to eq('scales off-key')
       end
 
       it 're-picks after performance checksong clears the stored song' do
+        Harness::DRSkill._set_rank('Athletics', 12)
         UserVars.climbing_song_seed = nil
         UserVars.climbing_song = nil
         athletics.seed_climbing_song(climbing_song_ranks)
 
-        expect(UserVars.climbing_song).to eq('lament')
+        expect(UserVars.climbing_song).to eq('scales off-key')
       end
     end
 
@@ -491,6 +508,40 @@ RSpec.describe Athletics do
           climb_hearing('<pushBold/>This climb is no challenge at all, so you stop practicing.')
 
           expect(UserVars.climbing_song).to eq('bolero halt')
+        end
+
+        context 'when the climber is at the bottom of the song ladder' do
+          # Verbatim: a 12-rank climber on zills, halting scales, 2026-12-28.
+          let(:too_hard_line) { 'This climb is too difficult, so you stop practicing.  Your climbing rope coils back up neatly in your hand.' }
+
+          before { Harness::DRSkill._set_rank('Athletics', 12) }
+
+          it 'starts on off-key scales' do
+            climb_hearing('Roundtime: 1 sec.')
+
+            expect(UserVars.climbing_song).to eq('scales off-key')
+            expect(climb_commands.size).to eq(3)
+          end
+
+          it 'steps down from halting scales to off-key scales and keeps training' do
+            UserVars.climbing_song_seed = 'scales off-key'
+            UserVars.climbing_song_instrument = 'zills'
+            UserVars.climbing_song = 'scales halt'
+            climb_hearing(too_hard_line)
+
+            expect(UserVars.climbing_song).to eq('scales off-key')
+            expect(climb_commands.size).to eq(3)
+            expect(DRC).not_to have_received(:message)
+          end
+
+          it 'stops and says why when even off-key scales is too difficult' do
+            climb_hearing(too_hard_line)
+
+            expect(climb_commands.size).to eq(1)
+            expect(UserVars.climbing_song).to eq('scales off-key')
+            expect(DRC).to have_received(:message).with(/too difficult for your Athletics even with the easiest song \('scales off-key'\) on your zills/).once
+            expect(DRC).to have_received(:bput).with('stop climb', any_args)
+          end
         end
 
         [
