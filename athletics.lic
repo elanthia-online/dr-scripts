@@ -14,6 +14,22 @@ class Athletics
   # Climbing routes #train picks ahead of a climbing rope, by argument or
   # climbing_target
   ROPE_OVERRIDING_ROUTES = %w[wyvern undergondola xalas cliffs].freeze
+  # Replies to CLIMB PRACTICE that mean a practice climb is running
+  CLIMB_STARTED = /You begin to practice |you mime a convincing climb|Directing your attention toward your rope|You should stop practicing/
+  STOP_CLIMB_REPLIES = ['You stop practicing your climbing skills.', "You weren't practicing your climbing skills anyway."].freeze
+
+  class << self
+    # True while a practice climb may still be running. Cleared when the game
+    # ends the climb or STOP CLIMB is sent, so STOP CLIMB is only sent, here or
+    # on exit, when there is a climb to stop.
+    attr_accessor :climbing
+  end
+
+  # Exit handler: stops a practice climb the script was killed in the middle of.
+  def self.stop_climb_on_exit
+    put('stop climb') if climbing
+    self.climbing = false
+  end
 
   def initialize
     @settings = get_settings
@@ -207,7 +223,9 @@ class Athletics
       xp_before_climb = DRSkill.getxp('Athletics')
       stalled = false
       too_hard_at_easiest = false
-      case DRC.bput("climb practice #{@settings.climbing_rope_adjective} rope", 'You begin to practice ', 'you mime a convincing climb while pulling the rope hand over hand', 'Directing your attention toward your rope', 'Allows you to climb various things like a tree', 'But you aren\'t holding', 'You should stop practicing')
+      result = DRC.bput("climb practice #{@settings.climbing_rope_adjective} rope", 'You begin to practice ', 'you mime a convincing climb while pulling the rope hand over hand', 'Directing your attention toward your rope', 'Allows you to climb various things like a tree', 'But you aren\'t holding', 'You should stop practicing')
+      Athletics.climbing = true if CLIMB_STARTED.match?(result.to_s)
+      case result
       when /you mime/
         break unless check_rope?
         break unless DRC.play_song?(@settings, @song_list, true, true, true)
@@ -215,12 +233,14 @@ class Athletics
         loop do
           pause 1
           if Flags['climbing-finished']
+            Athletics.climbing = false
             stalled = climbing_stalled?(xp_before_climb)
             break
           end
 
           if Flags['climbing-too-hard']
             Flags.reset('climbing-too-hard')
+            Athletics.climbing = false # "...so you stop practicing."
             UserVars.climbing_song_offset = true
             DRC.stop_playing
             too_hard_at_easiest = easiest_climbing_song?
@@ -228,6 +248,7 @@ class Athletics
             break
           elsif Flags['climbing-too-easy']
             Flags.reset('climbing-too-easy')
+            Athletics.climbing = false # "...so you stop practicing."
             UserVars.climbing_song_offset = true
             DRC.stop_playing
             offset_climbing_song(1)
@@ -250,10 +271,18 @@ class Athletics
         break
       end
     end
-    DRC.bput('stop climb', 'You stop practicing your climbing skills.', "You weren't practicing your climbing skills anyway.")
+    stop_climbing
     DRC.stop_playing
     DRC.fix_standing
     DRCI.stow_hands
+  end
+
+  # Sends STOP CLIMB only when a practice climb may still be running.
+  def stop_climbing
+    return unless Athletics.climbing
+
+    DRC.bput('stop climb', *STOP_CLIMB_REPLIES)
+    Athletics.climbing = false
   end
 
   def check_rope?
@@ -463,13 +492,17 @@ class Athletics
       Flags.add('ct-climbing-finished', "#{LINE_START}You finish practicing your climbing")
       Flags.add('ct-climbing-combat', "#{LINE_START}You are engaged in combat")
       DRC.bput("climb practice #{target}", 'You begin to practice ')
+      Athletics.climbing = true
       loop do
         pause
-        break if Flags['ct-climbing-finished']
+        if Flags['ct-climbing-finished']
+          Athletics.climbing = false
+          break
+        end
         return if Flags['ct-climbing-combat']
         break if done_training?
       end
-      DRC.bput('stop climb', 'You stop practicing your climbing skills.', "You weren't practicing your climbing skills anyway.")
+      stop_climbing
     end
 
     DRC.bput('unhide', 'You come out of hiding', 'You slip out of hiding', 'But you are not') if to_hide
@@ -550,7 +583,7 @@ end
 
 before_dying do
   stop_script('performance') if Script.running?('performance')
-  put('stop climb')
+  Athletics.stop_climb_on_exit
   Flags.delete('climbing-finished')
   Flags.delete('climbing-too-easy')
   Flags.delete('climbing-too-hard')

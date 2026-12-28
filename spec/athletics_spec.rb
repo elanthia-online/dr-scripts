@@ -8,8 +8,11 @@ require_relative 'spec_helper'
 load_lic_class('athletics.lic', 'Athletics')
 
 RSpec.describe Athletics do
+  after(:each) { described_class.climbing = false }
+
   before(:each) do
     reset_data
+    described_class.climbing = false
 
     allow(DRC).to receive(:wait_for_script_to_complete)
     allow(DRC).to receive(:bput)
@@ -523,7 +526,29 @@ RSpec.describe Athletics do
 
           expect(climb_commands.size).to eq(3)
           expect(DRC).to have_received(:message).with(/no Athletics in 3 climbs/)
-          expect(DRC).to have_received(:bput).with('stop climb', any_args)
+          # The game already ended the last climb; STOP CLIMB would only get
+          # "You weren't practicing your climbing skills anyway."
+          expect(DRC).not_to have_received(:bput).with('stop climb', any_args)
+          expect(described_class.climbing).to be false
+        end
+      end
+
+      context 'when the script is stopped in the middle of a rope climb' do
+        let(:learn_on_climb) { -> {} }
+
+        it 'leaves the climb for the exit handler to stop' do
+          climbing_started = false
+          allow(DRC).to receive(:bput) do |command, *_matches|
+            next "You're certain you can" unless command.start_with?('climb practice')
+
+            climbing_started = true
+            'Directing your attention toward your rope, the ends immediately begin twitching.'
+          end
+          # Killed while waiting for the climb to finish (after STUDY's pause).
+          allow(athletics).to receive(:pause) { raise Interrupt if climbing_started }
+
+          expect { athletics.train_with_rope(true) }.to raise_error(Interrupt)
+          expect(described_class.climbing).to be true
         end
       end
 
@@ -643,7 +668,9 @@ RSpec.describe Athletics do
             expect(climb_commands.size).to eq(1)
             expect(UserVars.climbing_song).to eq('scales off-key')
             expect(DRC).to have_received(:message).with(/too difficult for your Athletics even with the easiest song \('scales off-key'\) on your zills/).once
-            expect(DRC).to have_received(:bput).with('stop climb', any_args)
+            # "...so you stop practicing." The game ended the climb itself.
+            expect(DRC).not_to have_received(:bput).with('stop climb', any_args)
+            expect(described_class.climbing).to be false
           end
         end
 
@@ -674,6 +701,26 @@ RSpec.describe Athletics do
           end
         end
       end
+    end
+  end
+
+  # The exit handler runs whenever the script stops: at the end of a run, or
+  # when another script kills it mid-climb.
+  describe '.stop_climb_on_exit' do
+    before { allow(described_class).to receive(:put) }
+
+    it 'stops a practice climb that is still running' do
+      described_class.climbing = true
+      described_class.stop_climb_on_exit
+
+      expect(described_class).to have_received(:put).with('stop climb').once
+      expect(described_class.climbing).to be false
+    end
+
+    it 'sends nothing when no climb is running' do
+      described_class.stop_climb_on_exit
+
+      expect(described_class).not_to have_received(:put)
     end
   end
 
@@ -733,8 +780,28 @@ RSpec.describe Athletics do
       practice_hearing('Roundtime: 1 sec.')
 
       expect(climbs.size).to eq(1)
-      expect(DRC).to have_received(:bput).with('stop climb', any_args).once
+      expect(DRC).not_to have_received(:bput).with('stop climb', any_args)
+      expect(described_class.climbing).to be false
       expect(DRSkill.getxp('Athletics')).to eq(30)
+    end
+
+    it 'stops a climb still running when Athletics reaches the goal' do
+      allow(DRC).to receive(:bput) do |command, *_matches|
+        climbs << command if command.start_with?('climb practice')
+        'You begin to practice your climbing skills.'
+      end
+      allow(athletics).to receive(:pause) { Harness::DRSkill._set_xp('Athletics', 30) }
+      athletics.climb_practice(1, 'wall')
+
+      expect(climbs.size).to eq(1)
+      expect(DRC).to have_received(:bput).with('stop climb', any_args).once
+      expect(described_class.climbing).to be false
+    end
+
+    it 'leaves a climb interrupted by combat for the exit handler to stop' do
+      practice_hearing('You are engaged in combat!')
+
+      expect(described_class.climbing).to be true
     end
 
     [
@@ -749,7 +816,7 @@ RSpec.describe Athletics do
         practice_hearing(line)
 
         expect(climbs.size).to eq(1)
-        expect(DRC).to have_received(:bput).with('stop climb', any_args).once
+        expect(DRC).not_to have_received(:bput).with('stop climb', any_args)
         expect(DRSkill.getxp('Athletics')).to eq(30)
       end
     end
