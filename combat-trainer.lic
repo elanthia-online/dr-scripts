@@ -4950,6 +4950,26 @@ class SpellProcess
     CTTargets.unignored(@ignored_npcs).find { |creature| creature.id == @pattern_target_id }&.id
   end
 
+  # The melee verb a Warrior Mage's BARRAGE sends, from GameState#melee_attack_verb. A
+  # combo move goes only to the creature the combo was revealed on
+  # (GameState#analyze_combo_target_id): when the target pattern sits on another creature,
+  # or on none read live (#pattern_target_live_id), the move is put back for the next melee
+  # attack (GameState#put_back_combo_move) and the BARRAGE sends a plain 'attack' at the
+  # pattern's creature.
+  #
+  # @param game_state [GameState]
+  # @return [String] e.g. 'attack', 'jab' or a combo move
+  def barrage_verb(game_state)
+    verb = game_state.melee_attack_verb
+    return verb unless game_state.combo_move?(verb)
+
+    combo_id = game_state.analyze_combo_target_id
+    return verb if combo_id && combo_id == pattern_target_live_id
+
+    game_state.put_back_combo_move(verb)
+    'attack'
+  end
+
   # The command that casts the prepared spell. A plain CAST, or a Warrior
   # Mage's BARRAGE <verb>, names the creature the target pattern sits on by
   # id, last ('cast #<id>', 'barrage jab #<id>'), while that creature is live
@@ -5130,7 +5150,7 @@ class SpellProcess
 
     # Warrior Mage's "elemental barrage" attack
     barrage = @prep == 'target' && @barrage && game_state.can_use_barrage_attack?
-    @custom_cast = "barrage #{game_state.melee_attack_verb}" if barrage
+    @custom_cast = "barrage #{barrage_verb(game_state)}" if barrage
 
     if game_state.is_offense_allowed? || @prepared_spell['harmless']
       snapshot = DRSkill.getxp(@skill)
@@ -8306,22 +8326,49 @@ class AttackProcess
     CTTargets.pickable(game_state.ignored_npcs, skip_ids) ? skip_ids : locked
   end
 
-  # The ids #attack_melee passes over to send a combo move: every creature but the one the
-  # combo was revealed on (GameState#analyze_combo_target_id), on top of +skip_ids+; nil
-  # when that creature can't be picked at melee (CTTargets.pickable with melee: true): it
-  # has left, died, moved out of melee, is held back in +skip_ids+, or no combo creature is
-  # known. While no range can be known, "at melee" is any creature that can be picked.
+  # The creature #attack_melee sends a combo move to: the one the combo was revealed on
+  # (GameState#analyze_combo_target_id), checked right before the send (after the room's
+  # refresh, CTTargets.await_room_roster); nil when it can't be picked at melee
+  # (CTTargets.pickable with melee: true, every other creature passed over): it has left,
+  # died, moved out of melee, is held back in +skip_ids+, or no combo creature is known.
+  # While no range can be known, "at melee" is any creature that can be picked.
   #
   # @param game_state [GameState]
   # @param skip_ids [Array<Integer>] the ids the attack passes over anyway (#melee_skip_ids)
-  # @return [Array<Integer>, nil]
-  def combo_skip_ids(game_state, skip_ids)
+  # @return [Integer, nil]
+  def combo_target_id(game_state, skip_ids)
     id = game_state.analyze_combo_target_id
     return nil if id.nil? || skip_ids.include?(id)
 
+    CTTargets.await_room_roster
     others = CTTargets.unignored(game_state.ignored_npcs).map(&:id) - [id]
-    only = skip_ids | others
-    CTTargets.pickable(game_state.ignored_npcs, only, melee: true) ? only : nil
+    CTTargets.pickable(game_state.ignored_npcs, skip_ids | others, melee: true)&.id
+  end
+
+  # The command #attack_melee sends for +verb+: with "left" for the offhand, and while
+  # hidden the ambush, ambush stun or backstab form.
+  #
+  # @param game_state [GameState]
+  # @param verb [String] the attack verb, e.g. 'attack' or a combo move
+  # @return [Array(String, String, Boolean)] the command, the command aimed at
+  #   @ambush_location (sent instead of a backstab at a creature that can't be backstabbed),
+  #   and whether the command is a backstab
+  def melee_command(game_state, verb)
+    command = game_state.offhand? ? "#{verb} left" : verb
+    location_command = "#{command} #{@ambush_location}"
+    backstabbing = false
+
+    if (game_state.backstab? || game_state.ambush? || game_state.ambush_stun_training?) && hiding?
+      if (game_state.backstab? && game_state.no_stab_current_mob) || (game_state.ambush? && !game_state.backstab?)
+        command = location_command
+      elsif (game_state.ambush_stun_training?)
+        command = command.sub(verb, 'ambush stun')
+      else
+        command = command.sub(verb, 'backstab')
+        backstabbing = true
+      end
+    end
+    [command, location_command, backstabbing]
   end
 
   # Resets the Flags #attack_melee reads its attack's out-of-reach and lock answers from
@@ -8401,34 +8448,20 @@ class AttackProcess
         DRC.hide?(@hide_type)
       end
 
-      verb = game_state.melee_attack_verb
-      attack_skip_ids = skip_ids
+      verb = game_state.melee_attack_verb(skip_ids)
+      combo_id = nil
       if game_state.combo_move?(verb)
         # A combo move is for the creature the combo was revealed on: sent only to it, while
         # it can be picked at melee; else the combo is dropped and this attack is plain.
-        attack_skip_ids = combo_skip_ids(game_state, skip_ids)
-        unless attack_skip_ids
+        combo_id = combo_target_id(game_state, skip_ids)
+        unless combo_id
           echo("attack_melee: the creature the combo was revealed on can't be attacked at melee, dropping '#{verb}'") if $debug_mode_ct
           game_state.drop_combo
           verb = 'attack'
-          attack_skip_ids = skip_ids
         end
       end
 
-      command = game_state.offhand? ? "#{verb} left" : verb
-      location_command = "#{command} #{@ambush_location}"
-      backstabbing = false
-
-      if (game_state.backstab? || game_state.ambush? || game_state.ambush_stun_training?) && hiding?
-        if (game_state.backstab? && game_state.no_stab_current_mob) || (game_state.ambush? && !game_state.backstab?)
-          command = location_command
-        elsif (game_state.ambush_stun_training?)
-          command = command.sub(verb, 'ambush stun')
-        else
-          command = command.sub(verb, 'backstab')
-          backstabbing = true
-        end
-      end
+      command, location_command, backstabbing = melee_command(game_state, verb)
 
       # The creature is picked again right before the send, with the id last: hiding and
       # choosing the verb (which can analyze) take time, and it may have died meanwhile.
@@ -8436,13 +8469,36 @@ class AttackProcess
       # goes out without the id, after a turn to the creature (#bare_brawling_attack?);
       # its gone and dead FACE replies are then the ones that pass the creature over.
       bare = bare_brawling_attack?(game_state, command)
-      target, reply = CTTargets.at_live(game_state.ignored_npcs, bare ? 'face' : command.split.first, attack_skip_ids) do |creature|
+      attack_at = lambda do |creature|
         sent = backstabbing && !game_state.stabbable?(creature.noun) ? location_command : command
         face_reply = bare ? face_for_bare_attack(creature) : nil
         next face_reply if face_reply
 
         reset_melee_reply_flags
         DRC.bput(bare ? sent : CTTargets.command_at(sent, creature.id), CTTargets.id_reply_options, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, *(bare ? CTTargets::ID_DROP_REPLIES : CTTargets.drop_replies(command.split.first)))
+      end
+
+      target = reply = nil
+      if combo_id
+        # The combo move goes to its creature once. When that creature answers gone or dead,
+        # the combo is dropped and the attack goes out plain to a creature picked from the
+        # room as it is now, passing over that one: never the combo move at another creature.
+        combo_creature = CTTargets.unignored(game_state.ignored_npcs).find { |creature| creature.id == combo_id }
+        reply = combo_creature && attack_at.call(combo_creature)
+        if combo_creature && !CTTargets::DROP_TARGET.include?(CTTargets.target_reply(bare ? 'face' : command.split.first, reply))
+          target = combo_creature
+        else
+          echo("attack_melee: the creature the combo was revealed on is gone, dropping '#{verb}'") if $debug_mode_ct
+          game_state.drop_combo
+          command, location_command, backstabbing = melee_command(game_state, 'attack')
+          bare = bare_brawling_attack?(game_state, command)
+          skip_ids |= [combo_id]
+        end
+      end
+      unless target
+        target, reply = CTTargets.at_live(game_state.ignored_npcs, bare ? 'face' : command.split.first, skip_ids) do |creature|
+          attack_at.call(creature)
+        end
       end
       unless target
         echo('attack_melee: the creature to attack is gone') if $debug_mode_ct
@@ -11108,16 +11164,16 @@ class GameState
     weapon_name if @equipment_manager.wield_weapon_offhand?(weapon_name)
   end
 
-  def determine_whirlwind_action
+  def determine_whirlwind_action(skip_ids = [])
     if improved_whirlwind_open?
       echo "Performing improved whirlwind" if $debug_mode_ct
       reset_whirlwind_window
       'whirlwind'
     elsif lacking_inner_fire? || (@flame_for_ww_expertise && need_expertise?)
-      update_analyze_array('flame') if @analyze_combo_array.empty?
+      update_analyze_array('flame', skip_ids) if @analyze_combo_array.empty?
       @analyze_combo_array.empty? ? 'attack' : next_combo_move
     elsif Flags['ct-accuracy-ready']
-      update_analyze_array('accuracy') if @analyze_combo_array.empty?
+      update_analyze_array('accuracy', skip_ids) if @analyze_combo_array.empty?
       @analyze_combo_array.empty? ? 'attack' : next_combo_move
     elsif (npcs.length > 2) && !balance_low?
       'whirlwind'
@@ -12072,12 +12128,20 @@ class GameState
     true
   end
 
-  def melee_attack_verb
+  # The verb the next melee attack sends: a whirlwind move, the next move of a stored combo
+  # (analyzing for one first when none is stored), the attack override, a weak attack, or
+  # 'attack'.
+  #
+  # @param skip_ids [Array<Integer>] creatures the attack passes over, not analyzed for a
+  #   combo (AttackProcess#melee_skip_ids); empty from a BARRAGE
+  # @return [String]
+  # @note Can send game commands (analyze #<id>, engage) through #update_analyze_array.
+  def melee_attack_verb(skip_ids = [])
     @combo_move = nil
     if currently_whirlwinding
-      determine_whirlwind_action
+      determine_whirlwind_action(skip_ids)
     elsif (lacking_inner_fire? || need_expertise?) && !brawling?
-      update_analyze_array('flame') if @analyze_combo_array.empty?
+      update_analyze_array('flame', skip_ids) if @analyze_combo_array.empty?
       @analyze_combo_array.empty? ? 'attack' : next_combo_move
     elsif attack_override
       attack_override
@@ -12086,7 +12150,7 @@ class GameState
     # !offhand & !brawling are there because you can't use a weapon for brawling commands
     # This issue will cause problems with the combo array system
     elsif @use_analyze_combos && !offhand? && !brawling? && DRSkill.getxp('Tactics') <= @combat_training_abilities_target
-      update_analyze_array if @analyze_combo_array.empty?
+      update_analyze_array(nil, skip_ids) if @analyze_combo_array.empty?
       @analyze_combo_array.empty? ? 'attack' : next_combo_move
     else
       'attack'
@@ -12118,6 +12182,17 @@ class GameState
     @analyze_combo_array = []
     @combo_move = nil
     @analyze_combo_target_id = nil
+  end
+
+  # Puts back the combo move the last #melee_attack_verb took, so the next one takes it
+  # again: for SpellProcess#cast_spell when a BARRAGE would send it to a creature other
+  # than the one the combo was revealed on.
+  #
+  # @param move [String] the move #melee_attack_verb returned
+  # @return [void]
+  def put_back_combo_move(move)
+    @analyze_combo_array.unshift(move)
+    @combo_move = nil
   end
 
   def thrown_attack_verb
@@ -12668,11 +12743,13 @@ class GameState
   # @param combo_type [String] the barbarian combo ('accuracy', 'damage', 'balance',
   #   'flame'), or '' for a plain analyze
   # @param expertise_requirement [Integer] the Expertise rank the combo needs
+  # @param skip_ids [Array<Integer>] creatures not to analyze or engage (see
+  #   {#analyze_for_combo})
   # @return [Boolean] true only when a combo was found and stored; false otherwise (the
   #   reason is in {#analyze_for_combo}'s outcome, traced when $debug_mode_ct is on)
   # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
-  def perform_analyze?(combo_type, expertise_requirement)
-    analyze_for_combo(combo_type, expertise_requirement) == :combo
+  def perform_analyze?(combo_type, expertise_requirement, skip_ids = [])
+    analyze_for_combo(combo_type, expertise_requirement, skip_ids) == :combo
   end
 
   # Sends ANALYZE <combo_type> #<id> at a live creature (at most ANALYZE_ATTEMPTS times) and
@@ -12691,6 +12768,10 @@ class GameState
   # @param combo_type [String] the barbarian combo ('accuracy', 'damage', 'balance',
   #   'flame'), or '' for a plain analyze
   # @param expertise_requirement [Integer] the Expertise rank the combo needs
+  # @param skip_ids [Array<Integer>] creatures not to analyze or engage, treated like the
+  #   ones that answer "Analyze what?": those the melee attack passes over
+  #   (AttackProcess#melee_skip_ids, held back after a lock line or flown too high), since a
+  #   combo revealed on one of them could never be sent
   # @return [Symbol] one of
   #   - :combo - a combo was revealed and stored in @analyze_combo_array
   #   - :unavailable - nothing sent: a barbarian combo whose ready flag is not set,
@@ -12708,12 +12789,14 @@ class GameState
   #   - :unreadable - a combo reply whose moves could not be read
   #   - :timeout - no recognised reply (bput returned '' and printed what it saw)
   # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
-  def analyze_for_combo(combo_type, expertise_requirement)
+  def analyze_for_combo(combo_type, expertise_requirement, skip_ids = [])
     return :unavailable if combo_type != 'flame' && !Flags["ct-#{combo_type}-ready"] && DRStats.barbarian?
     return :unavailable if DRSkill.getrank('Expertise') < expertise_requirement
 
     outcome = nil
-    gone_ids = []
+    # Creatures the attack passes over (held back after a lock line, flown too high) are
+    # passed over here too: a combo revealed on one could never be sent.
+    gone_ids = skip_ids.dup
     far_ids = []
     ANALYZE_ATTEMPTS.times do |attempt|
       unless can_engage?
@@ -12896,6 +12979,13 @@ class GameState
     moves ? DRC.list_to_nouns(moves[1]) : []
   end
 
+  # Takes the next move of the stored combo and remembers it for #combo_move?.
+  #
+  # @return [String] the move, e.g. 'punch'
+  def next_combo_move
+    @combo_move = @analyze_combo_array.shift
+  end
+
   # Refills @analyze_combo_array by analyzing for a combo.
   #
   # A non-barbarian does one plain analyze. A barbarian tries +type+ first (when given),
@@ -12908,30 +12998,26 @@ class GameState
   #
   # @param type [String, nil] the barbarian combo wanted first ('flame', 'accuracy'), or
   #   nil to let the order in @barb_analyzes decide
+  # @param skip_ids [Array<Integer>] creatures not to analyze or engage: those the melee
+  #   attack passes over (AttackProcess#melee_skip_ids), since a combo revealed on one of
+  #   them could never be sent
   # @return [void]
   # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
-  # Takes the next move of the stored combo and remembers it for #combo_move?.
-  #
-  # @return [String] the move, e.g. 'punch'
-  def next_combo_move
-    @combo_move = @analyze_combo_array.shift
-  end
-
-  def update_analyze_array(type = nil)
+  def update_analyze_array(type = nil, skip_ids = [])
     unless DRStats.barbarian?
-      perform_analyze?('', 0)
+      perform_analyze?('', 0, skip_ids)
       return
     end
 
     if type
-      return unless ANALYZE_TRY_NEXT_COMBO.include?(analyze_for_combo(type, @barb_analyzes[type]))
+      return unless ANALYZE_TRY_NEXT_COMBO.include?(analyze_for_combo(type, @barb_analyzes[type], skip_ids))
       return if currently_whirlwinding
     end
 
     @barb_analyzes.each do |combo, expertise|
       next if combo == type
 
-      break unless ANALYZE_TRY_NEXT_COMBO.include?(analyze_for_combo(combo, expertise))
+      break unless ANALYZE_TRY_NEXT_COMBO.include?(analyze_for_combo(combo, expertise, skip_ids))
     end
   end
 

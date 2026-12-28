@@ -1191,7 +1191,7 @@ RSpec.describe GameState, 'settings it reads at start' do
 
       action = game_state.determine_whirlwind_action
 
-      expect(game_state).to have_received(:update_analyze_array).with('flame')
+      expect(game_state).to have_received(:update_analyze_array).with('flame', [])
       expect(action).to eq('attack')
     end
   end
@@ -23066,6 +23066,67 @@ RSpec.describe 'Spell and ability flags match only the game line' do
         expect(sent).to eq(['barrage jab #45813252'])
       end
 
+      # A combo move is for the creature the combo was revealed on: a BARRAGE at the pattern
+      # sends it only when the pattern sits on that creature.
+      context 'with a combo stored' do
+        def combo_game_state(target_id)
+          game_state = hunting_game_state
+          allow(game_state).to receive(:can_use_barrage_attack?).and_return(true)
+          game_state.instance_variable_set(:@analyze_combo_array, %w[gouge gouge])
+          game_state.instance_variable_set(:@analyze_combo_target_id, target_id)
+          game_state.instance_variable_set(:@use_analyze_combos, true)
+          game_state.instance_variable_set(:@combat_training_abilities_target, 34)
+          allow(DRSkill).to receive(:getxp).and_return(0)
+          allow(game_state).to receive_messages(currently_whirlwinding: false, lacking_inner_fire?: false, need_expertise?: false,
+                                                attack_override: nil, offhand?: false, brawling?: false)
+          game_state
+        end
+
+        it 'sends the combo move when the pattern sits on the creature the combo was revealed on' do
+          process = necromancer_spell_process
+          game_state = combo_game_state(45_813_252)
+          prepare_while_game_sends(process, game_state, siphon_vitality.merge('barrage' => true), moth_pattern_started)
+          creatures(moth(dead: false))
+          Flags['ct-spellcast'] = true
+
+          process.execute(game_state)
+
+          expect(sent).to eq(['barrage gouge #45813252'])
+          expect(game_state.analyze_combo_array).to eq(%w[gouge])
+        end
+
+        it 'keeps the combo move for its creature and sends a plain attack when the pattern sits on another' do
+          process = necromancer_spell_process
+          game_state = combo_game_state(45_813_999)
+          prepare_while_game_sends(process, game_state, siphon_vitality.merge('barrage' => true), moth_pattern_started)
+          creatures(moth(dead: false))
+          Flags['ct-spellcast'] = true
+
+          process.execute(game_state)
+
+          expect(sent).to eq(['barrage attack #45813252'])
+          expect(game_state.analyze_combo_array).to eq(%w[gouge gouge])
+          expect(game_state.combo_move?('gouge')).to be(false)
+        end
+
+        it 'keeps the combo move when no live creature was read for the pattern' do
+          process = necromancer_spell_process
+          game_state = combo_game_state(45_813_252)
+          allow(game_state).to receive(:melee_attack_verb).and_wrap_original do |original, *args|
+            creatures(moth(dead: true))
+            original.call(*args)
+          end
+          prepare_while_game_sends(process, game_state, siphon_vitality.merge('barrage' => true), moth_pattern_started)
+          creatures(moth(dead: false))
+          Flags['ct-spellcast'] = true
+
+          process.execute(game_state)
+
+          expect(sent).to eq(['barrage attack'])
+          expect(game_state.analyze_combo_array).to eq(%w[gouge gouge])
+        end
+      end
+
       it 'names no id when the pattern creature dies while the barrage verb is chosen' do
         process = necromancer_spell_process
         game_state = hunting_game_state
@@ -39194,6 +39255,93 @@ RSpec.describe GameState, 'analyze combos' do
         3.times { attack_process.send(:attack_melee, nil, gs) }
 
         expect(sent).to eq(["analyze ##{melee}", "punch ##{melee}", "gouge ##{melee}", "gouge ##{melee}"])
+      end
+
+      dead = 'The jeol moradu is already quite dead.'
+
+      def two_at_melee(first, second, **flags)
+        Lich::DragonRealms::Creature._set_room([moradu(first, **flags), moradu(second, **flags)])
+        [first, second].each { |id| deliver("#{moradu_link(id)} closes to melee range on you!\n") }
+      end
+
+      def stored_combo(gs, on:, moves: %w[gouge gouge])
+        gs.instance_variable_set(:@analyze_combo_array, moves.dup)
+        gs.instance_variable_set(:@analyze_combo_target_id, on)
+      end
+
+      it 'attacks the other creature in the same call when the analyzed one answers that it is already dead' do
+        gs = combo_state
+        two_at_melee(pole, melee)
+        stored_combo(gs, on: pole)
+        sent = answers("gouge ##{pole}" => dead)
+
+        attack_process.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(["gouge ##{pole}", "attack ##{melee}"])
+        expect(gs.analyze_combo_array).to eq([])
+      end
+
+      it 'analyzes the other creature on the next attack while the dead one is still listed' do
+        gs = combo_state
+        two_at_melee(pole, melee)
+        stored_combo(gs, on: pole)
+        sent = answers("gouge ##{pole}" => dead, "analyze ##{pole}" => dead, "analyze ##{melee}" => combo_reply)
+        attack_process.send(:attack_melee, nil, gs)
+        sent.clear
+
+        attack_process.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(["analyze ##{pole}", "analyze ##{melee}", "punch ##{melee}"])
+      end
+
+      it 'attacks a creature already at melee, not one that arrived during the dead reply' do
+        gs = combo_state
+        two_at_melee(pole, melee, disengaged: false)
+        stored_combo(gs, on: pole, moves: %w[punch gouge])
+        arrival = 128_590_003
+        sent = []
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          raise "runaway: #{sent.inspect}" if sent.size > 5
+
+          line = 'Roundtime: 3 sec.'
+          if command == "punch ##{pole}"
+            line = dead
+            Lich::DragonRealms::Creature._set_room([moradu(pole), moradu(melee), moradu(arrival)])
+            deliver("#{moradu_link(arrival)} begins to advance on you!\n")
+          end
+          $server_buffer << line
+          game_reply([line], patterns)
+        end
+
+        attack_process.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(["punch ##{pole}", "attack ##{melee}"])
+      end
+
+      it 'drops the combo and attacks another creature when the analyzed one has left before the send' do
+        gs = combo_state
+        two_at_melee(pole, melee)
+        stored_combo(gs, on: pole)
+        allow(CTTargets).to receive(:await_room_roster) { Lich::DragonRealms::Creature._set_room([moradu(melee, disengaged: true)]) }
+        sent = answers({})
+
+        attack_process.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(["attack ##{melee}"])
+        expect(gs.analyze_combo_array).to eq([])
+      end
+
+      it 'analyzes no creature the attack holds back after a lock line' do
+        gs = combo_state
+        two_at_melee(pole, melee)
+        ap = attack_process
+        ap.send(:hold_melee_locked, pole)
+        sent = answers("analyze ##{melee}" => combo_reply)
+
+        ap.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(["analyze ##{melee}", "punch ##{melee}"])
       end
 
       it 'uses no combo move once the analyzed creature has left, and attacks instead' do
