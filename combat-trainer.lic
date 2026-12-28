@@ -7675,11 +7675,11 @@ class TrainerProcess
       # A creature that answered "You must be closer" is still there, so it is engaged first.
       out_of_reach = CTTargets.pickable(@ignored_npcs, gone_ids, prefer: far_ids.first)
       if out_of_reach
-        game_state.engage(prefer: out_of_reach.id, bare_after_lock: true)
+        game_state.engage(prefer: out_of_reach.id, skip_ids: gone_ids, bare_after_lock: true)
         return
       end
 
-      game_state.engage(bare_after_lock: true) unless CTTargets.unignored(@ignored_npcs).any? { |creature| CTTargets.hidden?(creature) }
+      game_state.engage(skip_ids: gone_ids, bare_after_lock: true) unless CTTargets.unignored(@ignored_npcs).any? { |creature| CTTargets.hidden?(creature) }
       warn_nothing_to_analyze
       return
     end
@@ -7703,7 +7703,7 @@ class TrainerProcess
           analyze(game_state, passed_over.empty? ? fail_count : fail_count + 1, gone_ids: gone_ids, far_ids: far_ids + [target.id])
           return
         end
-        game_state.engage(prefer: target.id, bare_after_lock: true)
+        game_state.engage(prefer: target.id, skip_ids: gone_ids, bare_after_lock: true)
       when 'Your analysis reveals a massive opening'
         waitrt?
         return
@@ -7740,7 +7740,7 @@ class TrainerProcess
                           .find { |creature| creature && far_ids.include?(creature.id) }
     return false unless out_of_reach
 
-    game_state.engage(prefer: out_of_reach.id, bare_after_lock: true)
+    game_state.engage(prefer: out_of_reach.id, skip_ids: gone_ids, bare_after_lock: true)
     true
   end
 

@@ -37891,7 +37891,7 @@ RSpec.describe TrainerProcess, '#analyze by id' do
                                             'analyze #46511648' => [['You must be closer to use tactical abilities on your opponent.']])
 
       expect(sent).to eq(['analyze #46511640', 'analyze #46511648'])
-      expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true).once
+      expect(game_state).to have_received(:engage).with(prefer: 46511648, skip_ids: [46511640], bare_after_lock: true).once
     end
   end
 
@@ -37936,7 +37936,7 @@ RSpec.describe TrainerProcess, '#analyze by id' do
       sent, game_state = analyze_with_lines({})
 
       expect(sent).to be_empty
-      expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true)
+      expect(game_state).to have_received(:engage).with(prefer: 46511648, skip_ids: [], bare_after_lock: true)
       expect(DRC).not_to have_received(:message)
     end
 
@@ -37975,7 +37975,7 @@ RSpec.describe TrainerProcess, '#analyze by id' do
       sent, game_state = analyze_with_lines('analyze #46511648' => [['You must be closer to use tactical abilities on your opponent.']])
 
       expect(sent).to eq(['analyze #46511648'])
-      expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true)
+      expect(game_state).to have_received(:engage).with(prefer: 46511648, skip_ids: [], bare_after_lock: true)
     end
 
     # mrhoribu's follow-up on #8572: "You must be closer" from the first creature and
@@ -37997,7 +37997,7 @@ RSpec.describe TrainerProcess, '#analyze by id' do
         sent, game_state = analyze_with_lines(lines, { retry_count: 3 })
 
         expect(sent).to eq(['analyze #46511648', 'analyze #46511652'])
-        expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true).once
+        expect(game_state).to have_received(:engage).with(prefer: 46511648, skip_ids: [46511652], bare_after_lock: true).once
         expect(DRC).not_to have_received(:message)
       end
 
@@ -38008,7 +38008,7 @@ RSpec.describe TrainerProcess, '#analyze by id' do
         sent, game_state = analyze_with_lines(lines)
 
         expect(sent).to eq(['analyze #46511648', 'analyze #46511652'])
-        expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true).once
+        expect(game_state).to have_received(:engage).with(prefer: 46511648, skip_ids: [46511652], bare_after_lock: true).once
         expect(DRC).not_to have_received(:message)
       end
 
@@ -38023,7 +38023,7 @@ RSpec.describe TrainerProcess, '#analyze by id' do
         )
 
         expect(sent).to eq(['analyze #46511648'] + ['analyze #46511652'] * 4)
-        expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true).once
+        expect(game_state).to have_received(:engage).with(prefer: 46511648, skip_ids: [46511652], bare_after_lock: true).once
       end
 
       it 'sends nothing more at the limit when the creature out of reach has left too, even with another creature there' do
@@ -38134,7 +38134,7 @@ RSpec.describe TrainerProcess, '#analyze by id' do
       sent, game_state = analyze_with_lines('analyze #46511648' => closer, 'analyze #46511652' => closer, 'analyze #46511660' => closer)
 
       expect(sent).to eq(['analyze #46511648'])
-      expect(game_state).to have_received(:engage).with(prefer: 46511648, bare_after_lock: true).once
+      expect(game_state).to have_received(:engage).with(prefer: 46511648, skip_ids: [], bare_after_lock: true).once
     end
   end
 end
