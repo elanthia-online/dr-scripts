@@ -212,6 +212,39 @@ RSpec.describe Outdoorsmanship do
     it 'counts Outdoorsmanship with the setting off and no argument' do
       expect(tracker(outdoorsmanship_perception: false).skill_to_track(nil)).to eq('Outdoorsmanship')
     end
+
+    it 'counts Outdoorsmanship for the outdoorsmanship argument with the setting on' do
+      expect(tracker(outdoorsmanship_perception: true).skill_to_track(nil, 'outdoorsmanship')).to eq('Outdoorsmanship')
+    end
+
+    it 'counts Perception when both arguments are given' do
+      expect(tracker({}).skill_to_track('perception', 'outdoorsmanship')).to eq('Perception')
+    end
+  end
+
+  # Runs an argument list through the model of lich-5's parser, the way a caller's
+  # DRC.wait_for_script_to_complete('outdoorsmanship', args) reaches parse_args.
+  describe 'ARG_DEFINITIONS' do
+    def parsed(args)
+      ArgParserModel.parse(described_class::ARG_DEFINITIONS, ArgParserModel.caller_vars(args).drop(1))
+    end
+
+    it 'takes outdoorsmanship as the argument, not as an item to collect' do
+      args = parsed(['outdoorsmanship'])
+      expect(args.outdoorsmanship).to eq('outdoorsmanship')
+      expect(args.collect_item).to be_nil
+    end
+
+    it 'still takes another word as the item to collect' do
+      args = parsed(['outdoorsmanship', 'blue flower'])
+      expect(args.outdoorsmanship).to eq('outdoorsmanship')
+      expect(args.collect_item).to eq('blue flower')
+    end
+
+    it "parses athletics' arguments as before" do
+      args = parsed(['4', 'room=1234', 'rock', nil])
+      expect([args.mindstates, args.room, args.collect_item, args.outdoorsmanship]).to eq(['4', 'room=1234', 'rock', nil])
+    end
   end
 
   describe '#magic_cleanup' do

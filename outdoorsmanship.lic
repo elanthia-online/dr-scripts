@@ -18,7 +18,8 @@
 #   - `outdoorsmanship_mindstate_goal` [Integer] mindstates to gain (default 3)
 #   - `outdoorsmanship_skip_magic` [Boolean] skip all magic routines
 #   - `outdoorsmanship_perception` [Boolean] count the mindstate goal in
-#     Perception instead of Outdoorsmanship, as the `perception` argument does
+#     Perception instead of Outdoorsmanship, as the `perception` argument does;
+#     the `outdoorsmanship` argument overrides it for one run
 #   - `worn_trashcan` [String, nil] worn container for disposing foraged items
 #   - `worn_trashcan_verb` [String, nil] verb to use with worn trashcan
 #
@@ -27,6 +28,9 @@
 #
 # @example Train Perception instead
 #   ;outdoorsmanship perception
+#
+# @example Count Outdoorsmanship even with outdoorsmanship_perception set
+#   ;outdoorsmanship outdoorsmanship
 #
 # @example Collect a specific item
 #   ;outdoorsmanship "blue flower"
@@ -42,17 +46,22 @@ class Outdoorsmanship
   # Skill rank below which foraging rocks is used instead of collecting.
   FORAGE_RANK_THRESHOLD = 20
 
-  def initialize
-    arg_definitions = [
-      [
-        { name: 'perception', regex: /perception/, optional: true, description: 'Check Perception skill in place of Outdoorsmanship' },
-        { name: 'skip_magic', regex: /skip_magic/, optional: true, description: 'Skips magic routines, including buffing' },
-        { name: 'mindstates', regex: /^\d+/, optional: true, description: 'Number of mindstates or collection attempts to perform before exiting. Defaults to 3' },
-        { name: 'room', regex: /(room=(\d+))/, optional: true, description: 'Specific room to forage in - primarily used to locate a trash bin. Syntax:  room=1234' },
-        { name: 'collect_item', regex: /\w+/i, optional: true, description: 'Item to collect. Will use forage_item if not set. Wrap "multiple words" in double quotes.' }
-      ]
+  # Script arguments. parse_args gives each optional definition, in this
+  # order, the first argument its regex matches, so `outdoorsmanship` must come
+  # before `collect_item`, whose /\w+/ would take it as an item to collect.
+  ARG_DEFINITIONS = [
+    [
+      { name: 'perception', regex: /perception/, optional: true, description: 'Check Perception skill in place of Outdoorsmanship' },
+      { name: 'outdoorsmanship', regex: /^outdoorsmanship$/i, optional: true, description: 'Check Outdoorsmanship skill even when outdoorsmanship_perception is set' },
+      { name: 'skip_magic', regex: /skip_magic/, optional: true, description: 'Skips magic routines, including buffing' },
+      { name: 'mindstates', regex: /^\d+/, optional: true, description: 'Number of mindstates or collection attempts to perform before exiting. Defaults to 3' },
+      { name: 'room', regex: /(room=(\d+))/, optional: true, description: 'Specific room to forage in - primarily used to locate a trash bin. Syntax:  room=1234' },
+      { name: 'collect_item', regex: /\w+/i, optional: true, description: 'Item to collect. Will use forage_item if not set. Wrap "multiple words" in double quotes.' }
     ]
-    args = parse_args(arg_definitions)
+  ].freeze
+
+  def initialize
+    args = parse_args(ARG_DEFINITIONS)
     @settings = get_settings
     @training_spells = @settings.crafting_training_spells || []
     @targetxp = (args.mindstates || @settings.outdoorsmanship_mindstate_goal || 3).to_i
@@ -67,7 +76,7 @@ class Outdoorsmanship
     rank = DRSkill.getrank('Outdoorsmanship')
     @train_method = rank < FORAGE_RANK_THRESHOLD ? 'forage' : 'collect'
     @forage_item = rank < FORAGE_RANK_THRESHOLD ? 'rock' : (args.collect_item || @settings.forage_item)
-    @skill_name = skill_to_track(args.perception)
+    @skill_name = skill_to_track(args.perception, args.outdoorsmanship)
     start_exp = DRSkill.getxp(@skill_name)
     @end_exp = [start_exp + @targetxp, MINDSTATE_CAP].min
     validate_settings
@@ -80,14 +89,19 @@ class Outdoorsmanship
     train_outdoorsmanship
   end
 
-  # The skill the mindstate goal is counted in: Perception when the
-  # `perception` argument or the `outdoorsmanship_perception` setting asks for
-  # it, else Outdoorsmanship.
+  # The skill the mindstate goal is counted in. An argument decides first:
+  # `perception` counts Perception, `outdoorsmanship` counts Outdoorsmanship
+  # (crossing-training names the skill it picked). Without either, the
+  # `outdoorsmanship_perception` setting decides.
   #
   # @param perception_arg [String, nil] the `perception` argument, if given
+  # @param outdoorsmanship_arg [String, nil] the `outdoorsmanship` argument, if given
   # @return [String] the skill name
-  def skill_to_track(perception_arg)
-    perception_arg || @settings.outdoorsmanship_perception ? 'Perception' : 'Outdoorsmanship'
+  def skill_to_track(perception_arg, outdoorsmanship_arg = nil)
+    return 'Perception' if perception_arg
+    return 'Outdoorsmanship' if outdoorsmanship_arg
+
+    @settings.outdoorsmanship_perception ? 'Perception' : 'Outdoorsmanship'
   end
 
   # Validates that required settings are present and values are

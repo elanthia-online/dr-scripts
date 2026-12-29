@@ -513,3 +513,33 @@ RSpec.describe 'CrossingTraining#running however crossing-training ends' do
     end
   end
 end
+
+# ===========================================================================
+# Which skill outdoorsmanship counts for crossing-training. crossing-training
+# runs it for either skill, so each run names its skill: an Outdoorsmanship run
+# would otherwise count Perception for a character with outdoorsmanship_perception
+# set, and end at once while Perception is full.
+# ===========================================================================
+RSpec.describe 'CrossingTraining runs outdoorsmanship for the skill it picked' do
+  let(:trainer) do
+    CrossingTraining.allocate.tap do |t|
+      t.instance_variable_set(:@settings, OpenStruct.new)
+      t.instance_variable_set(:@training_room, 1234)
+    end
+  end
+
+  before(:each) do
+    allow(DRCT).to receive(:walk_to).and_return(true)
+    allow(DRC).to receive(:wait_for_script_to_complete)
+  end
+
+  it 'passes outdoorsmanship for an Outdoorsmanship run' do
+    trainer.train_outdoorsmanship
+    expect(DRC).to have_received(:wait_for_script_to_complete).with('outdoorsmanship', ['outdoorsmanship'])
+  end
+
+  it 'passes perception for a Perception run' do
+    trainer.train_perception
+    expect(DRC).to have_received(:wait_for_script_to_complete).with('outdoorsmanship', ['perception'])
+  end
+end
