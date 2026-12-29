@@ -31,7 +31,7 @@ training_list:
 - skill: Theurgy
   start: 12
   scripts:
-  #- checkfavors
+  #- favor check
   - burgle start
   #- om
   - buywine
@@ -43,7 +43,7 @@ training_list:
   #- Debilitation
   start: 12
   scripts:
-  #- checkfavors
+  #- favor check
   - burgle start
   - get2 
   # - buff buff_om

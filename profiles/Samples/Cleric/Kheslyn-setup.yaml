@@ -401,7 +401,7 @@ training_list:
   scripts:
   - buff om
   - burgle start
-  - checkfavors
+  - favor check
   - crosing-repair
   - hunting-buddy
   - safe-room

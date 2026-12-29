@@ -119,7 +119,7 @@ training_list:
 - skill: Small Edged
   start: 35
   scripts:
-  - checkfavors
+  - favor check
   - burgle start
   - get2 ####
   - buff prebuff

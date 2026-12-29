@@ -644,7 +644,7 @@ training_list:
   start: 15
   scripts:
   - steal
-  - checkfavors
+  - favor check
   - weararmor
   - crossing-repair shard
   - safe-room

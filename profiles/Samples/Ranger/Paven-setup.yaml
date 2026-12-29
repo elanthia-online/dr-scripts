@@ -31,7 +31,7 @@ training_list:
   start: 12
   scripts:
   - burgle start
-  - checkfavors
+  - favor check
   - get2 
   - athletics undergondola
   - attunement
@@ -41,7 +41,7 @@ training_list:
   start: 12
   scripts:
   - burgle start
-  - checkfavors
+  - favor check
   - get2 
   - buff pre
   - hunting-buddy setup
@@ -56,14 +56,14 @@ training_list:
   start: 15
   scripts:
   - burgle start
-  - checkfavors
+  - favor check
   - workorders shaping
   - sell-loot
 - skill: Outfitting
   start: 35
   scripts:
   - burgle start
-  - checkfavors
+  - favor check
   - craft outfitting
   - sell-loot
 

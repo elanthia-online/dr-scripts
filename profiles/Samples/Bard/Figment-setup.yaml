@@ -495,13 +495,13 @@ training_list:
   name: Main Hunt
   scripts:
   - burgle start
-  - checkfavors
+  - favor check
   - crossing-repair
   - hunting-buddy
   - safe-room
   - pick
   - sell-loot
-  - checkfavors
+  - favor check
 - skill: 
   - Outfitting
   - Forging
