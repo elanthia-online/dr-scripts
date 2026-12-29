@@ -360,6 +360,16 @@ RSpec.describe TrainingManager do
       expect(DRC).not_to have_received(:bput)
     end
 
+    # OSXLich-Doug on #8591: profiles/Samples/Bard/Karaleigh-setup.yaml sets
+    # favor_goal: .inf, which to_i can't convert.
+    it 'starts favor check once for an unlimited favor_goal (.inf, from the sample profile)' do
+      goal = YAML.unsafe_load_file(File.expand_path('../profiles/Samples/Bard/Karaleigh-setup.yaml', __dir__))['favor_goal']
+
+      favor_manager(favor_goal: goal, favor_god: 'Meraud').check_favors
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('favor', ['check']).once
+    end
+
     it 'does not start favor with favor_goal: 0, which turns favors off' do
       favor_manager(favor_goal: 0, favor_god: 'Kuniyo').check_favors
 
