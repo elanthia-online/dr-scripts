@@ -339,4 +339,31 @@ RSpec.describe TrainingManager do
       expect(repair_every_from_yaml('repair_every: .nan')).to be_nil
     end
   end
+
+  # Favors are kept by favor check (favor.lic), not a copy of its logic here.
+  describe '#check_favors' do
+    def favor_manager(settings)
+      tm = TrainingManager.allocate
+      tm.instance_variable_set(:@settings, OpenStruct.new(settings))
+      tm
+    end
+
+    before do
+      allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(DRC).to receive(:bput)
+    end
+
+    it 'runs favor check when favor_goal is set, and sends nothing itself' do
+      favor_manager(favor_goal: 50, favor_god: 'Kuniyo').check_favors
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('favor', ['check'])
+      expect(DRC).not_to have_received(:bput)
+    end
+
+    it 'does not start favor without a favor_goal' do
+      favor_manager(favor_god: 'Kuniyo').check_favors
+
+      expect(DRC).not_to have_received(:wait_for_script_to_complete)
+    end
+  end
 end

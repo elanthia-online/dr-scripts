@@ -322,36 +322,12 @@ class Coordinator
     end
   end
 
+  # Keeps favor_goal favors with favor check (favor.lic), which rubs the
+  # orb, places it when it is ready and gets a new one when needed.
   def check_favors(_task)
     return unless @settings.favor_goal
 
-    /(\d+)/ =~ DRC.bput('favor', 'You currently have \d+', 'You are not currently')
-    favor_count = Regexp.last_match(1).to_i
-    return if favor_count >= @settings.favor_goal
-
-    if /could not/ =~ DRC.bput("tap my #{@settings.favor_god} orb", 'The orb is delicate', 'I could not find')
-      DRC.wait_for_script_to_complete('favor')
-      fput('stow my orb')
-    elsif rub_orb?
-      DRCT.walk_to(5865)
-      fput("get my #{@settings.favor_god} orb")
-      fput('put my orb on altar')
-      if favor_count + 1 < @settings.favor_goal
-        DRC.wait_for_script_to_complete('favor')
-        fput('stow my orb')
-      end
-    end
-  end
-
-  def rub_orb?
-    case DRC.bput("rub my #{@settings.favor_god} orb", 'not yet fully prepared', 'lacking in the type of sacrifice the orb requires', 'your sacrifice is properly prepared')
-    when 'not yet fully prepared'
-      false
-    when 'lacking in the type of sacrifice the orb requires'
-      false
-    when 'your sacrifice is properly prepared'
-      true
-    end
+    DRC.wait_for_script_to_complete('favor', ['check'])
   end
 
   def train_performance(task)
