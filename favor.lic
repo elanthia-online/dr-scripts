@@ -766,7 +766,13 @@ class CrossingFavor
       exit
     when /rise and seek your favor/
       DRC.fix_standing
-      remember_orb if DRC.bput("get #{@settings.favor_god} orb from altar", 'You get', *ITEM_MISSING) == 'You get'
+      # A reply this script doesn't know only leaves the orb unremembered
+      # (no puzzle run in the logs shows the GET's reply); a reply that says
+      # there is no orb stops the run before the puzzle.
+      case DRC.bput("get #{@settings.favor_god} orb from altar", 'You get', *ITEM_MISSING)
+      when 'You get' then remember_orb
+      when *ITEM_MISSING then give_up("No #{@settings.favor_god} orb to take from the puzzle altar, exiting.")
+      end
     end
     DRC.bput("go arch", /^You step through/)
     do_puzzle

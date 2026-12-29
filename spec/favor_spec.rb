@@ -901,6 +901,32 @@ RSpec.describe CrossingFavor do
       expect(DRC).to have_received(:message).with(/Could not find your chalice \(water_holder\)/)
     end
 
+    # OSXLich-Doug on #8592: an explicit miss on the puzzle's orb GET went
+    # on to GO ARCH.
+    context 'when the puzzle voice accepts the god' do
+      let(:instance) { build_instance(settings: OpenStruct.new(favor_god: 'Hodierna')) }
+
+      before { allow(DRC).to receive(:fix_standing) }
+
+      it 'stops before the arch when the orb is not there to take' do
+        sent = bput_replying_to('say Hodierna' => ['rise and seek your favor'], 'get Hodierna orb from altar' => ['What were you referring to?'])
+
+        expect { instance.enter_puzzle }.to raise_error(SystemExit)
+        expect(sent).to eq(['say Hodierna', 'get Hodierna orb from altar'])
+        expect(DRC).to have_received(:message).with('No Hodierna orb to take from the puzzle altar, exiting.')
+      end
+
+      it 'goes on into the puzzle when the GET gets a reply it does not know' do
+        allow(instance).to receive(:do_puzzle)
+        sent = bput_replying_to('say Hodierna' => ['rise and seek your favor'])
+
+        instance.enter_puzzle
+
+        expect(sent).to eq(['say Hodierna', 'get Hodierna orb from altar', 'go arch'])
+        expect(instance).to have_received(:do_puzzle)
+      end
+    end
+
     it 'does not forget the remembered orb when the hands show no orb id' do
       UserVars.favor_orb_id = '131285072'
 
