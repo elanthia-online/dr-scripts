@@ -548,6 +548,16 @@ RSpec.describe CrossingFavor do
       expect(DRC).to have_received(:message).with(/No reply about your Kuniyo orb/)
     end
 
+    it 'says nothing and sends nothing with favor_goal: 0, which turns favors off (validate.lic)' do
+      instance = build_instance(settings: OpenStruct.new(favor_goal: 0, favor_god: 'Kuniyo'))
+      sent = bput_replying_to({})
+
+      instance.check_favors
+
+      expect(sent).to be_empty
+      expect(DRC).not_to have_received(:message)
+    end
+
     it 'says favor_goal is missing instead of doing nothing silently' do
       instance = build_instance(settings: OpenStruct.new(favor_god: 'Kuniyo'))
       sent = bput_replying_to({})
@@ -596,6 +606,21 @@ RSpec.describe CrossingFavor do
 
       expect { instance.place_orb }.to raise_error(SystemExit)
       expect(sent).to be_empty
+    end
+
+    it 'empties the hands before it walks to the altar for the orb' do
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      emptied = []
+      allow_any_instance_of(EquipmentManager).to receive(:empty_hands) { emptied << :empty_hands }
+      allow(DRCT).to receive(:walk_to) do
+        emptied << :walk
+        true
+      end
+      bput_replying('As you start to place your Kuniyo orb on the altar it leaps from your hand')
+
+      instance.place_orb
+
+      expect(emptied).to eq(%i[empty_hands walk])
     end
 
     it 'stows the orb and stops when the altar does not take it' do
