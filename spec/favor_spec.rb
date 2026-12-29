@@ -631,12 +631,13 @@ RSpec.describe CrossingFavor do
       expect(instance).not_to have_received(:use_puzzle)
     end
 
-    it 'uses the puzzle without use_favor_altars' do
+    it 'uses the puzzle without use_favor_altars, and stows the orb after it' do
       instance.instance_variable_set(:@settings, OpenStruct.new(favor_god: 'Hodierna'))
 
       instance.get_orb
 
-      expect(instance).to have_received(:use_puzzle)
+      expect(instance).to have_received(:use_puzzle).ordered
+      expect(DRCI).to have_received(:stow_hands).ordered
       expect(instance).not_to have_received(:use_altar)
     end
 

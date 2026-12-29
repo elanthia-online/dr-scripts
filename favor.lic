@@ -104,7 +104,9 @@ class CrossingFavor
   end
 
   # Gets an orb for one favor the way the settings say: from favor_god's
-  # altar with use_favor_altars, otherwise from the favor puzzle.
+  # altar with use_favor_altars, otherwise from the favor puzzle. Ends with
+  # empty hands, as checkfavors left them, so the script that runs next
+  # isn't left holding the orb.
   #
   # @return [void]
   def get_orb
@@ -115,6 +117,7 @@ class CrossingFavor
       use_altar
     else
       use_puzzle
+      DRCI.stow_hands
     end
   end
 
