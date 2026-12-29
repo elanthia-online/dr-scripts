@@ -1264,6 +1264,17 @@ RSpec.describe CrossingFavor do
       end
     end
 
+    it 'drops the "Run `favor`" advice once the unworthy replacement is spent' do
+      UserVars.favor_unworthy_replaced = true
+      bput_replying_to('favor' => ['You currently have 10 favors with the gods.'], 'tap my Kuniyo orb' => ['The orb is delicate.  Tapping it is not advised.'],
+                       'rub my Kuniyo orb' => ['You sense that this Kuniyo orb is not deemed worthy to hold your required sacrifice.  Perhaps another would work at this time?'])
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_stage).to eq('replace_spent')
+      expect(DRC).to have_received(:message).with(/\Afavor check will try again after \d\d:\d\d\.\z/)
+      expect(DRC).not_to have_received(:message).with(/Run `favor`/)
+    end
+
     it 'never holds off a run started by hand' do
       expect { instance.give_up('No orb to take from the wood altar, exiting.') }.to raise_error(SystemExit)
       expect(UserVars.favor_retry_after).to be_nil
@@ -1552,6 +1563,44 @@ RSpec.describe CrossingFavor do
 
         expect(run_with({})).to eq([])
         expect(DRC).to have_received(:message).with("Your Kuniyo orb isn't full yet; favor check will place it when it is.")
+      end
+    end
+
+    # OSXLich-Doug on #8594: following "Run `favor`" after a stopped
+    # replacement bought an orb without counting it, so a relogin later
+    # bought another.
+    context 'after favor check stopped while replacing an unworthy orb' do
+      let(:tapped) { 'The orb is delicate.  Tapping it is not advised.' }
+      let(:unworthy) do
+        'You sense that this Kuniyo orb is not deemed worthy to hold your required sacrifice.  Perhaps another would work at this time?'
+      end
+
+      before do
+        UserVars.favor_retry_after = Time.now.to_i + 600
+        UserVars.favor_retry_stage = 'replace'
+        allow_any_instance_of(CrossingFavor).to receive(:get_orb) do |favor|
+          called << [:get_orb]
+          $right_hand = 'glowing Kuniyo orb'
+          $hand_ids = { 'glowing Kuniyo orb' => '131300000' }
+          favor.remember_orb
+        end
+      end
+
+      it 'rechecks the orb, and counts the orb it gets as the replacement' do
+        bput_replying_to('tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [unworthy])
+
+        expect(run_with({})).to eq([[:get_orb]])
+        expect(UserVars.favor_unworthy_replaced).to be(true)
+        expect(UserVars.favor_retry_after).to be_nil
+      end
+
+      it 'buys nothing when the replacement is already spent' do
+        UserVars.favor_retry_stage = 'replace_spent'
+        UserVars.favor_unworthy_replaced = true
+        bput_replying_to('tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [unworthy])
+
+        expect { run_with({}) }.to raise_error(SystemExit)
+        expect(called).to be_empty
       end
     end
 

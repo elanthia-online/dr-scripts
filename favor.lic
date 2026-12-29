@@ -85,6 +85,11 @@ class CrossingFavor
   # every few minutes all morning (2026-12-28 log).
   RETRY_SECONDS = 3600
 
+  # The stops after which a run by hand finds the orb again before buying
+  # one ({#finish_held_up_run}): while placing a full orb, while replacing an
+  # unworthy one, and when the replacement was already spent.
+  HELD_UP_STAGES = %w[place replace replace_spent].freeze
+
   # The start of the reply when the favor altar takes a full orb ("As you
   # start to place your Kuniyo orb on the altar it leaps from your hand
   # ...").
@@ -118,8 +123,8 @@ class CrossingFavor
       elsif args.puzzle
         EquipmentManager.new.empty_hands
         use_puzzle
-      elsif UserVars.favor_retry_stage == 'place'
-        finish_held_up_placement
+      elsif HELD_UP_STAGES.include?(UserVars.favor_retry_stage)
+        finish_held_up_run
       else
         get_orb
       end
@@ -143,27 +148,35 @@ class CrossingFavor
       UserVars.favor_retry_after = Time.now.to_i + RETRY_SECONDS
       UserVars.favor_retry_reason = reason.to_s.sub(/,? exiting\.\z/, '.')
       UserVars.favor_retry_stage = @stage.to_s
-      DRC.message("favor check will try again after #{retry_time}. #{retry_hint}")
+      DRC.message(["favor check will try again after #{retry_time}.", retry_hint].compact.join(' '))
     end
     exit
   end
 
   # What a player can run to try at once instead of waiting: plain favor,
   # which places the remembered full orb when the stop came while placing
-  # it, and gets an orb otherwise.
+  # it, and gets an orb otherwise. Nothing when the stop came from the
+  # spent unworthy-orb replacement: running favor would stop the same way
+  # until the unworthy orb is gone, which the stop already said.
   #
-  # @return [String]
+  # @return [String, nil]
   def retry_hint
-    UserVars.favor_retry_stage == 'place' ? 'Run `favor` to place the orb now.' : 'Run `favor` to try now.'
+    case UserVars.favor_retry_stage
+    when 'place' then 'Run `favor` to place the orb now.'
+    when 'replace_spent' then nil
+    else 'Run `favor` to try now.'
+    end
   end
 
-  # A run by hand after favor check stopped while placing a full orb: finds
-  # the orb again as favor check does (the remembered id is gone after a
-  # relogin) and places it, gets a new one when there is no orb any more,
-  # and never buys a second orb while one is still filling.
+  # A run by hand after favor check stopped while placing a full orb or
+  # replacing an unworthy one: finds the orb again as favor check does (the
+  # remembered id is gone after a relogin). It places a full orb, gets a new
+  # one only when there is none, replaces an unworthy one under the same
+  # once-only limit as favor check, and never buys a second orb while one
+  # is still filling.
   #
   # @return [void]
-  def finish_held_up_placement
+  def finish_held_up_run
     give_up('Set favor_god to the Immortal whose favor you want, exiting.') unless @settings.favor_god
     case orb_state
     when :ready then place_orb
@@ -425,6 +438,7 @@ class CrossingFavor
       @stage = :get
       get_orb if count + 1 < goal
     when :unworthy
+      @stage = :replace
       replace_unworthy_orb
     end
     clear_retry
@@ -515,6 +529,7 @@ class CrossingFavor
   def replace_unworthy_orb
     old = remembered_orb_id ? " (##{remembered_orb_id})" : ''
     if UserVars.favor_unworthy_replaced
+      @stage = :replace_spent
       give_up("Your #{@settings.favor_god} orb#{old} is not deemed worthy to hold your sacrifice, and favor check has already got a new orb in place of an unworthy one. Get rid of the unworthy orb (it may be the one found first); favor check won't buy another orb for an unworthy one until an orb has been placed, exiting.")
     end
 
