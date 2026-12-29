@@ -188,6 +188,32 @@ RSpec.describe Outdoorsmanship do
     end
   end
 
+  describe '#skill_to_track' do
+    def tracker(settings)
+      described_class.allocate.tap { |o| o.instance_variable_set(:@settings, OpenStruct.new(settings)) }
+    end
+
+    it 'counts Outdoorsmanship by default' do
+      expect(tracker({}).skill_to_track(nil)).to eq('Outdoorsmanship')
+    end
+
+    it 'counts Perception when the perception argument is given' do
+      expect(tracker({}).skill_to_track('perception')).to eq('Perception')
+    end
+
+    it 'counts Perception when outdoorsmanship_perception is set' do
+      expect(tracker(outdoorsmanship_perception: true).skill_to_track(nil)).to eq('Perception')
+    end
+
+    it 'still counts Perception for the argument with the setting off' do
+      expect(tracker(outdoorsmanship_perception: false).skill_to_track('perception')).to eq('Perception')
+    end
+
+    it 'counts Outdoorsmanship with the setting off and no argument' do
+      expect(tracker(outdoorsmanship_perception: false).skill_to_track(nil)).to eq('Outdoorsmanship')
+    end
+  end
+
   describe '#magic_cleanup' do
     it 'skips releasing when skip_magic is true' do
       obj = build_outdoorsmanship(skip_magic: true, training_spells: ['spell'])

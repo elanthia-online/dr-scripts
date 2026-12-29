@@ -17,6 +17,8 @@
 #   - `crafting_training_spells` [Array<Hash>] spells to cycle during training
 #   - `outdoorsmanship_mindstate_goal` [Integer] mindstates to gain (default 3)
 #   - `outdoorsmanship_skip_magic` [Boolean] skip all magic routines
+#   - `outdoorsmanship_perception` [Boolean] count the mindstate goal in
+#     Perception instead of Outdoorsmanship, as the `perception` argument does
 #   - `worn_trashcan` [String, nil] worn container for disposing foraged items
 #   - `worn_trashcan_verb` [String, nil] verb to use with worn trashcan
 #
@@ -65,7 +67,7 @@ class Outdoorsmanship
     rank = DRSkill.getrank('Outdoorsmanship')
     @train_method = rank < FORAGE_RANK_THRESHOLD ? 'forage' : 'collect'
     @forage_item = rank < FORAGE_RANK_THRESHOLD ? 'rock' : (args.collect_item || @settings.forage_item)
-    @skill_name = args.perception ? 'Perception' : 'Outdoorsmanship'
+    @skill_name = skill_to_track(args.perception)
     start_exp = DRSkill.getxp(@skill_name)
     @end_exp = [start_exp + @targetxp, MINDSTATE_CAP].min
     validate_settings
@@ -76,6 +78,16 @@ class Outdoorsmanship
     end
     DRC.wait_for_script_to_complete('buff', ['outdoorsmanship']) unless @skip_magic
     train_outdoorsmanship
+  end
+
+  # The skill the mindstate goal is counted in: Perception when the
+  # `perception` argument or the `outdoorsmanship_perception` setting asks for
+  # it, else Outdoorsmanship.
+  #
+  # @param perception_arg [String, nil] the `perception` argument, if given
+  # @return [String] the skill name
+  def skill_to_track(perception_arg)
+    perception_arg || @settings.outdoorsmanship_perception ? 'Perception' : 'Outdoorsmanship'
   end
 
   # Validates that required settings are present and values are

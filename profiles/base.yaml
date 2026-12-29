@@ -1004,6 +1004,9 @@ outdoors_room:
 outdoorsmanship_mindstate_goal: 31
 # Whether or not to train magic whilst running outdoorsmanship.lic
 outdoorsmanship_skip_magic: false
+# Count outdoorsmanship.lic's mindstate goal in Perception instead of Outdoorsmanship
+# (the same as passing the perception argument, for every run of the script)
+outdoorsmanship_perception: false
 # If you choose forage method, you'll want to select a custom item for best learning rate.
 forage_item: rock
 # what item to braid in ;mech-lore
