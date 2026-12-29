@@ -575,6 +575,9 @@ RSpec.describe CrossingFavor do
       expect { instance.check_favors }.to raise_error(SystemExit)
       expect(UserVars.favor_unworthy_replaced).to be_nil
 
+      # The stop started the hour's wait; the next try comes after it.
+      later = Time.now + CrossingFavor::RETRY_SECONDS + 1
+      allow(Time).to receive(:now).and_return(later)
       allow(instance).to receive(:get_orb) do
         $right_hand = 'glowing Kuniyo orb'
         $hand_ids = { 'glowing Kuniyo orb' => '131300000' }
