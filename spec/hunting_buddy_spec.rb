@@ -5017,6 +5017,267 @@ RSpec.describe HuntingBuddy do
   end
 
   # ===========================================================================
+  # The combat gear set before walking out to a hunt
+  # ===========================================================================
+  #
+  # A repair run that stopped with items still at the repairer left the
+  # hauberk and shield off; combat-trainer's EquipmentManager said "MISSING
+  # EQUIPMENT" and the hunt went ahead. main now puts the set on, and ends all
+  # hunting when part of it can't be worn, before the room search walks out.
+  describe '#main and the combat gear set' do
+    let(:buddy) { HuntingBuddy.allocate }
+    let(:events) { [] }
+    let(:running) { [] }
+    let(:gear) { double('EquipmentManager') }
+
+    def hunt_info(overrides = {})
+      { :zone => 'rats', :duration => 30, 'args' => ['a'], 'before' => ['prep'], 'after' => ['wrapup x'], 'during' => ['tendme'] }.merge(overrides)
+    end
+
+    def run_main(*infos)
+      buddy.instance_variable_set(:@hunting_info, infos)
+      buddy.main
+    end
+
+    def without_messages = events.reject { |event| event.first == :message }
+
+    before do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [],
+                                                             gear_sets: { 'standard' => ['ka\'hurst hauberk', 'morgawr shield'] }))
+      allow(buddy).to receive(:check_bundling_rope)
+      allow(buddy).to receive(:check_prehunt_buffs)
+      allow(buddy).to receive_messages(need_boxes?: true, encumbered?: false, in_hunting_zone?: true)
+      allow(buddy).to receive(:find_hunting_room?) { |zones, *_| events << [:find_room, zones] && true }
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] }
+      allow(buddy).to receive(:start_script) { |name, _args| events << [:start, name] && running << name }
+      allow(buddy).to receive(:stop_script) { |name| events << [:stop, name] && running.delete(name) }
+      allow(Script).to receive(:running?) { |name| running.include?(name) }
+      allow(buddy).to receive(:run_blocking_script) { |name, args = []| events << [:run, name, args] }
+      allow(DRC).to receive(:message) { |message| events << [:message, message] }
+      allow(DRC).to receive(:retreat) { events << [:retreat] }
+      allow(DRC).to receive_messages(right_hand: nil, left_hand: nil)
+      allow(DRCA).to receive(:release_cyclics)
+      allow(DRCT).to receive(:walk_to) { |room| events << [:walk, room] }
+      allow(EquipmentManager).to receive(:new).and_return(gear)
+      # The settings for a hunt's args: hunting-buddy's own, unless an
+      # example gives that hunt's settings file its own.
+      allow(buddy).to receive(:get_settings) { |args| hunt_settings.fetch(Array(args), buddy.instance_variable_get(:@settings)) }
+    end
+
+    let(:hunt_settings) { {} }
+
+    it 'puts the set on before the room search, then hunts' do
+      allow(gear).to receive(:wear_equipment_set?) { |set| events << [:wear, set] && true }
+
+      run_main(hunt_info)
+
+      expect(without_messages.first(3)).to eq([[:run, 'prep', []], [:wear, 'standard'], [:find_room, ['rats']]])
+      expect(events).to include([:hunt, ['a']])
+    end
+
+    it 'ends all hunting without searching for a room or hunting when part of the set is not worn' do
+      allow(gear).to receive(:wear_equipment_set?) { |set| events << [:wear, set] && false }
+
+      run_main(hunt_info, hunt_info('args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because your combat gear set is not all worn'])
+      expect(events.map(&:first)).not_to include(:find_room, :hunt, :start)
+      # main's usual return to the safe room, which wears the set again, follows.
+      expect(without_messages).to eq([[:run, 'prep', []], [:wear, 'standard'], [:run, 'wrapup', ['x']], [:walk, 851], [:wear, 'standard']])
+    end
+
+    it 'reports the hunt as stopped for :missing_gear' do
+      allow(gear).to receive(:wear_equipment_set?).and_return(false)
+
+      run_main(hunt_info)
+
+      expect(buddy.send(:stop_hunting_reason)).to eq(:missing_gear)
+    end
+
+    it 'does not wear the set again for a later hunt in the zone it is already in' do
+      allow(gear).to receive(:wear_equipment_set?) { |set| events << [:wear, set] && true }
+
+      run_main(hunt_info, hunt_info('args' => ['b']))
+
+      before_return = events.take_while { |event| event != [:walk, 851] }
+      expect(before_return.count { |event| event.first == :wear }).to eq(1)
+      expect(events).to include([:hunt, ['b']])
+    end
+
+    it 'checks again before walking out to a later hunt in another zone, and stops there when gear went missing' do
+      worn = [true, false]
+      allow(gear).to receive(:wear_equipment_set?) { |set| events << [:wear, set] && worn.shift }
+      allow(buddy).to receive(:in_hunting_zone?) { |zones| zones != ['goblins'] }
+
+      run_main(hunt_info, hunt_info(:zone => 'goblins', 'args' => ['b'], 'after' => ['second-after']))
+
+      expect(events).to include([:hunt, ['a']])
+      expect(events).not_to include([:hunt, ['b']])
+      expect(events).not_to include([:find_room, ['goblins']])
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because your combat gear set is not all worn'])
+      expect(without_messages.take_while { |event| event != [:walk, 851] }.last).to eq([:run, 'second-after', []])
+    end
+
+    it 'treats a nil from wear_equipment_set? as gear not worn' do
+      allow(gear).to receive(:wear_equipment_set?).and_return(nil)
+
+      run_main(hunt_info)
+
+      expect(events.map(&:first)).not_to include(:find_room, :hunt)
+    end
+
+    it 'lets a stop that came in first be the reason given, not the gear' do
+      allow(gear).to receive(:wear_equipment_set?).and_return(false)
+      allow(buddy).to receive(:check_prehunt_buffs) { buddy.stop_hunting(:too_injured) }
+
+      run_main(hunt_info)
+
+      expect(events).to include([:message, '***STATUS*** Stopping all hunting because you are too injured to hunt'])
+      expect(events).not_to include([:message, '***STATUS*** Stopping all hunting because your combat gear set is not all worn'])
+      # Only main's return to the safe room wears the set; the gear check never ran.
+      expect(gear).to have_received(:wear_equipment_set?).once
+    end
+
+    context 'when the hunt comes from a hunting_file_list file that redefines the set' do
+      # Etreu-setup.yaml lists `hunting_file_list: setup, back`; Etreu-back.yaml
+      # redefines gear_sets.standard. initialize adds 'back' to that file's
+      # hunts' args, and combat-trainer reads get_settings(['back']).
+      let(:back_settings) do
+        OpenStruct.new(gear_sets: { 'standard' => ['steel sallet', 'morgawr shield'] })
+      end
+      let(:hunt_settings) { { ['back'] => back_settings } }
+      let(:managers) { [] }
+
+      before do
+        allow(EquipmentManager).to receive(:new) do |settings|
+          managers << settings
+          gear
+        end
+      end
+
+      it 'wears the set the hunt\'s own settings define, with an EquipmentManager built from them' do
+        allow(gear).to receive(:wear_equipment_set?) { |set| events << [:wear, set] && true }
+
+        run_main(hunt_info('args' => ['back']))
+
+        expect(buddy).to have_received(:get_settings).with(['back'])
+        expect(managers.first).to be(back_settings)
+        expect(events).to include([:hunt, ['back']])
+      end
+
+      it 'stops when an item only the hunt\'s set lists is missing' do
+        own_set_worn = ->(settings) { settings.equal?(buddy.instance_variable_get(:@settings)) }
+        allow(gear).to receive(:wear_equipment_set?) { own_set_worn.call(managers.last) }
+
+        run_main(hunt_info('args' => ['back']))
+
+        expect(events).to include([:message, '***STATUS*** Stopping all hunting because your combat gear set is not all worn'])
+        expect(events.map(&:first)).not_to include(:find_room, :hunt)
+      end
+
+      it 'hunts when only hunting-buddy\'s own set has an item missing' do
+        hunt_set_worn = ->(settings) { settings.equal?(back_settings) }
+        allow(gear).to receive(:wear_equipment_set?) { hunt_set_worn.call(managers.last) }
+
+        run_main(hunt_info('args' => ['back']))
+
+        expect(events).to include([:hunt, ['back']])
+      end
+
+      it 'reads a set defined only in the hunt\'s file when hunting-buddy\'s own settings define none' do
+        buddy.instance_variable_get(:@settings).gear_sets = nil
+        allow(gear).to receive(:wear_equipment_set?).and_return(false)
+
+        run_main(hunt_info('args' => ['back']))
+
+        expect(gear).to have_received(:wear_equipment_set?).with('standard').at_least(:once)
+        expect(events.map(&:first)).not_to include(:hunt)
+      end
+    end
+  end
+
+  describe '#combat_gear_on?' do
+    let(:buddy) { HuntingBuddy.allocate }
+    let(:gear) { double('EquipmentManager', wear_equipment_set?: true) }
+
+    let(:hunt_args) { ['a', 'd0'] }
+
+    # The settings get_settings returns for the hunt's args; hunting-buddy's
+    # own @settings are something else, so an example that read them would fail.
+    def settings(**values)
+      hunt = OpenStruct.new(values)
+      allow(buddy).to receive(:get_settings).with(hunt_args).and_return(hunt)
+      buddy.instance_variable_set(:@settings, OpenStruct.new(gear_sets: { 'standard' => ['wrong set'] }, combat_trainer_gear_set: 'wrong'))
+      hunt
+    end
+
+    def check = buddy.send(:combat_gear_on?, hunt_args)
+
+    before { allow(EquipmentManager).to receive(:new).and_return(gear) }
+
+    it 'is true, wearing nothing, when no gear sets are defined' do
+      settings
+
+      expect(check).to be true
+      expect(EquipmentManager).not_to have_received(:new)
+    end
+
+    it 'is true, wearing nothing, when the set it would wear is not defined' do
+      settings(gear_sets: { 'swimming' => ['fins'] })
+
+      expect(check).to be true
+      expect(EquipmentManager).not_to have_received(:new)
+    end
+
+    it 'is true, wearing nothing, when the set lists nothing' do
+      settings(gear_sets: { 'standard' => nil })
+
+      expect(check).to be true
+      expect(EquipmentManager).not_to have_received(:new)
+    end
+
+    it 'wears combat_trainer_gear_set when it is set, not standard' do
+      settings(combat_trainer_gear_set: 'hunting', gear_sets: { 'standard' => ['robe'], 'hunting' => ['hauberk'] })
+
+      check
+
+      expect(gear).to have_received(:wear_equipment_set?).with('hunting')
+    end
+
+    it 'reads the set from the settings for the hunt\'s args and builds the EquipmentManager from them' do
+      hunt = settings(gear_sets: { 'standard' => ['hauberk'] })
+
+      check
+
+      expect(EquipmentManager).to have_received(:new).with(hunt)
+      expect(gear).to have_received(:wear_equipment_set?).with('standard')
+    end
+
+    it 'is false when wear_equipment_set? reports an item it could not wear' do
+      settings(gear_sets: { 'standard' => ['hauberk'] })
+      allow(gear).to receive(:wear_equipment_set?).and_return(false)
+
+      expect(check).to be false
+    end
+
+    it 'skips the set, as combat-trainer does, while cycling regalia that is worn' do
+      settings(cycle_armors_regalia: ['Plate Armor'], gear_sets: { 'standard' => ['hauberk'] })
+      allow(DRCA).to receive(:parse_regalia).and_return(['gauntlets'])
+
+      expect(check).to be true
+      expect(EquipmentManager).not_to have_received(:new)
+    end
+
+    it 'checks the set when regalia cycling is set but no regalia is worn' do
+      settings(cycle_armors_regalia: ['Plate Armor'], gear_sets: { 'standard' => ['hauberk'] })
+      allow(DRCA).to receive(:parse_regalia).and_return(nil)
+      allow(gear).to receive(:wear_equipment_set?).and_return(false)
+
+      expect(check).to be false
+    end
+  end
+
+  # ===========================================================================
   # A stop during a hunt's setup
   # ===========================================================================
   #
