@@ -513,18 +513,26 @@ RSpec.describe Repair do
       walks = 0
       allow(DRCT).to receive(:walk_to) do |room|
         step("walk to #{room}")
-        # Only the first walk ends with the repairer: something keeps moving you.
-        location[:room] = room if (walks += 1) == 1
+        # Only the first walk ends with the repairer: something keeps moving
+        # you, a hunt that drew its weapon.
+        if (walks += 1) == 1
+          location[:room] = room
+        else
+          $left_hand = 'steel scimitar'
+        end
         true
       end
 
       expect { run_repair }.to raise_error(SystemExit)
+      expect($left_hand).to eq('steel scimitar')
       expect(steps).not_to include('get mail hauberk')
       expect(steps.grep(/\Agive my mail/)).to be_empty
-      # The hand-in walks back WALK_BACKS times; the last check then tries the
-      # mortar's ticket in each of its rounds, walking back each time, and
-      # still hands nothing in away from Catrox.
-      expect(steps.count('walk to 19093')).to eq((1 + Repair::WALK_BACKS) * (1 + Repair::COLLECT_ROUNDS))
+      # The hand-in walks back WALK_BACKS times. Something keeps moving you,
+      # so the last check only looks for the mortar's ticket: it walks back no
+      # more, puts nothing away and changes no gear.
+      expect(steps.count('walk to 19093')).to eq(1 + Repair::WALK_BACKS)
+      expect(steps.drop_while { |step| step != 'stow ticket' }.drop(1))
+        .to eq(['walk to 19093', 'walk to 19093', 'time', 'look at my first Catrox ticket'])
       expect(steps).not_to include('give my ticket to Catrox')
       expect(messages).to include('Could not stay with Catrox in room 19093 (now in room 2071); another script may be ' \
                                   'walking you elsewhere. Nothing more was handed in. Stopping repair.')
@@ -581,6 +589,29 @@ RSpec.describe Repair do
       expect(check.first(3)).to eq(['time', 'empty hands', 'get my Catrox ticket'])
       expect(messages).to include('No free hand to get your Catrox ticket (holding mixing stick and stone mortar). Stopping repair.')
       expect(messages.grep(/\AStill carrying/)).to be_empty
+    end
+
+    # Review of #8601 (item 2): a stop because something keeps moving you ends
+    # the rounds; walking back again would fight it.
+    it 'ends the rounds, without changing the gear, when a round cannot stay with the repairer' do
+      game['give my ticket to Catrox'] = ['']
+      walks = 0
+      allow(DRCT).to receive(:walk_to) do |room|
+        step("walk to #{room}")
+        # The hand-ins' walks reach Catrox; from the last check's first walk
+        # on, something keeps moving you.
+        location[:room] = (walks += 1) <= 2 ? room : 2071
+        true
+      end
+
+      expect { run_repair }.to raise_error(SystemExit)
+      check = steps.drop(steps.index('time'))
+      expect(check.count('walk to 19093')).to eq(1 + Repair::WALK_BACKS)
+      expect(check).not_to include('wear standard set')
+      expect(check.last).to eq('look at my first Catrox ticket')
+      expect(messages).to include('*** Could not stay with Catrox in room 19093 (now in room 2071); another script may be walking you ' \
+                                  'elsewhere. Nothing more was handed in. Leaving the tickets for later. ***')
+      expect(messages).to include('Could not hand in your Catrox ticket (holding Catrox ticket). Stopping repair.')
     end
 
     it 'hands nothing more in, and leaves the tickets named, when the game never answers' do
@@ -1273,6 +1304,42 @@ RSpec.describe Repair do
         carried.push('hammer', 'tongs')
       end
 
+      # Review of #8601 (item 1): a hand-in whose reply comes after it timed
+      # out brings its item back late. The game takes the ticket and puts the
+      # item in hand once it answers again (the last check's TIME here).
+      def late_first_hand_in
+        game['give my ticket to Catrox'] = ['']
+        late = true
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          step(command)
+          if command == 'time' && late
+            late = false
+            $right_hand = at_repairer['Catrox'].shift
+          end
+          answer(command, patterns)
+        end
+      end
+
+      it 'puts an item that came back late from the last ticket where it goes, not left in hand' do
+        late_first_hand_in
+
+        expect { run_repair('hammer') }.to raise_error(SystemExit)
+        expect(at_repairer['Catrox']).to be_empty
+        expect(steps.drop(steps.index('time'))).to eq(['time', 'put hammer in backpack', 'wear standard set', 'look at my first Catrox ticket'])
+        expect($right_hand).to be_nil
+      end
+
+      it 'puts an item that came back late, with a ticket still out, where an on-time one goes' do
+        late_first_hand_in
+
+        expect { run_repair('forging') }.to raise_error(SystemExit)
+        expect(at_repairer['Catrox']).to be_empty
+        check = steps.drop(steps.index('time'))
+        expect(check.first(2)).to eq(['time', 'put hammer in backpack'])
+        expect(check).to include('put tongs in backpack')
+        expect(check).not_to include('empty hands')
+      end
+
       # Review of #8293 (F3): the printed re-run looked for the tools, which were
       # at the repairer, and ended with "Nothing to repair"; the stop now names
       # the pick_up, and that pick_up collects them.
@@ -1308,11 +1375,13 @@ RSpec.describe Repair do
 
         expect { run_repair('forging') }.to raise_error(SystemExit)
         expect(at_repairer['Catrox']).to eq(['hammer'])
-        # The last check tries the walk to Catrox in each round, looks once
-        # more, then wears the set.
+        # The last check tries the walk to Catrox in each round, then puts
+        # away the ticket the last failed walk left in hand, looks once more,
+        # and wears the set.
         expect(steps.count('walk to 19093')).to eq(2 + Repair::COLLECT_ROUNDS)
         expect(steps.index('put tongs in backpack')).to be < steps.index('time')
-        expect(steps.last(4)).to eq(['walk to 19093', 'time', 'wear standard set', 'look at my first Catrox ticket'])
+        expect(steps.last(4)).to eq(['time', 'return held gear', 'wear standard set', 'look at my first Catrox ticket'])
+        expect($right_hand).to be_nil
         expect(messages.last).to eq('Once that is sorted out, run ;repair forging force to repair what is still on you, and ;repair Crossing pick_up to collect the tickets.')
       end
 
