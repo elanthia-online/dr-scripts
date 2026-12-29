@@ -1238,6 +1238,7 @@ RSpec.describe CrossingFavor do
 
       expect { instance.prepare_altar('Kuniyo') }.to raise_error(SystemExit)
       expect(UserVars.favor_retry_after).to eq(now.to_i + 3600)
+      expect(UserVars.favor_retry_reason).to eq('No usable Kuniyo altar in Fang Cove.')
     end
 
     context 'when the stop came while placing a full orb' do
@@ -1500,16 +1501,55 @@ RSpec.describe CrossingFavor do
       expect(run_with(immortal: 'chadatru')).to eq([[:prepare_altar, 'Chadatru'], [:use_altar]])
     end
 
-    it 'a run by hand places the remembered full orb when the wait came from placing it' do
-      UserVars.favor_retry_after = Time.now.to_i + 600
-      UserVars.favor_retry_stage = 'place'
-      UserVars.favor_orb_id = '131285072'
-      UserVars.favor_orb_god = 'Kuniyo'
-      allow_any_instance_of(CrossingFavor).to receive(:place_orb) { called << [:place_orb] }
+    # mrhoribu on #8594: ids change at each login, so a run by hand after a
+    # placement stop must find the orb again, not trust the remembered id.
+    context 'after favor check stopped while placing a full orb' do
+      let(:tapped) { 'The orb is delicate.  Tapping it is not advised.' }
+      let(:no_orb) { 'I could not find what you were referring to.' }
+      let(:ready) do
+        'The Kuniyo orb feels warm to your touch and has a strong, steady glow.  The strange tugging sensation is gone, ' \
+          'leading you to believe that your sacrifice is properly prepared.'
+      end
+      let(:not_ready) do
+        'As you rub the Kuniyo orb, it glows slightly more intensely and you feel a strange tugging, as if something has been ' \
+          'moved from you to the orb.  You sense, though, that your sacrifice is not yet fully prepared.'
+      end
 
-      expect(run_with({})).to eq([[:place_orb]])
-      expect(UserVars.favor_retry_after).to be_nil
-      expect(UserVars.favor_retry_stage).to be_nil
+      before do
+        UserVars.favor_retry_after = Time.now.to_i + 600
+        UserVars.favor_retry_stage = 'place'
+        allow_any_instance_of(CrossingFavor).to receive(:place_orb) { called << [:place_orb] }
+      end
+
+      it 'places the full orb found by name when no id is remembered, and buys none' do
+        bput_replying_to('tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [ready])
+
+        expect(run_with({})).to eq([[:place_orb]])
+        expect(UserVars.favor_retry_after).to be_nil
+        expect(UserVars.favor_retry_stage).to be_nil
+      end
+
+      it 'places the full orb when the remembered id went stale at a relogin' do
+        UserVars.favor_orb_id = '131285072'
+        UserVars.favor_orb_god = 'Kuniyo'
+        sent = bput_replying_to('tap #131285072' => [no_orb], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [ready])
+
+        expect(run_with({})).to eq([[:place_orb]])
+        expect(sent).to eq(['tap #131285072', 'tap my Kuniyo orb', 'rub my Kuniyo orb'])
+      end
+
+      it 'gets a new orb when the full one is gone (placed by hand)' do
+        bput_replying_to('tap my Kuniyo orb' => [no_orb])
+
+        expect(run_with({})).to eq([[:get_orb]])
+      end
+
+      it 'buys nothing while the orb it finds is still filling' do
+        bput_replying_to('tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [not_ready])
+
+        expect(run_with({})).to eq([])
+        expect(DRC).to have_received(:message).with("Your Kuniyo orb isn't full yet; favor check will place it when it is.")
+      end
     end
 
     it "a run by hand that gets its orb clears favor check's wait" do

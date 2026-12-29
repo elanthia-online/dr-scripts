@@ -118,8 +118,8 @@ class CrossingFavor
       elsif args.puzzle
         EquipmentManager.new.empty_hands
         use_puzzle
-      elsif UserVars.favor_retry_stage == 'place' && remembered_orb_id
-        place_orb
+      elsif UserVars.favor_retry_stage == 'place'
+        finish_held_up_placement
       else
         get_orb
       end
@@ -133,13 +133,15 @@ class CrossingFavor
   # water holder, a town without the altar) doesn't send the character back
   # and forth every few minutes.
   #
-  # @param message [String, nil] nil when the reason was already said
+  # @param message [String, nil] what to say; nil when it was already said
+  # @param reason [String, nil] the reason to keep for the wait; the
+  #   message by default
   # @return [void]
-  def give_up(message = nil)
+  def give_up(message = nil, reason: message)
     DRC.message(message) if message
     if @retry_on_failure
       UserVars.favor_retry_after = Time.now.to_i + RETRY_SECONDS
-      UserVars.favor_retry_reason = message.to_s.sub(/,? exiting\.\z/, '.')
+      UserVars.favor_retry_reason = reason.to_s.sub(/,? exiting\.\z/, '.')
       UserVars.favor_retry_stage = @stage.to_s
       DRC.message("favor check will try again after #{retry_time}. #{retry_hint}")
     end
@@ -153,6 +155,23 @@ class CrossingFavor
   # @return [String]
   def retry_hint
     UserVars.favor_retry_stage == 'place' ? 'Run `favor` to place the orb now.' : 'Run `favor` to try now.'
+  end
+
+  # A run by hand after favor check stopped while placing a full orb: finds
+  # the orb again as favor check does (the remembered id is gone after a
+  # relogin) and places it, gets a new one when there is no orb any more,
+  # and never buys a second orb while one is still filling.
+  #
+  # @return [void]
+  def finish_held_up_placement
+    give_up('Set favor_god to the Immortal whose favor you want, exiting.') unless @settings.favor_god
+    case orb_state
+    when :ready then place_orb
+    when :missing then get_orb
+    when :unworthy then replace_unworthy_orb
+    when :not_ready then DRC.message("Your #{@settings.favor_god} orb isn't full yet; favor check will place it when it is.")
+    else give_up("No reply about your #{@settings.favor_god} orb, exiting.")
+    end
   end
 
   # When favor check may walk again, as the clock shows it.
@@ -617,7 +636,7 @@ class CrossingFavor
       DRC.message('Exiting in 10.')
       pause 10
     end
-    give_up
+    give_up(nil, reason: "No usable #{@immortal} altar in #{@hometown}.")
   end
 
   # The towns whose base-theurgy data has a favor altar for the Immortal.
