@@ -190,6 +190,8 @@ RSpec.shared_context 'a ;repair run' do
       "Please don't lose this ticket!"
     when /\Aget my (\S+) ticket\z/
       next_ticket(Regexp.last_match(1))
+    when 'time'
+      'It is currently spring and it is night.'
     else
       ''
     end
@@ -219,6 +221,7 @@ RSpec.shared_context 'a ;repair run' do
       'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'empty hands',
       'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'empty hands',
       'get my Catrox ticket',
+      'wear standard set',
       'sort auto head'
     ]
   end
@@ -361,7 +364,7 @@ RSpec.describe Repair do
       game['give my mail.hauberk to Catrox'] = ["I will not repair something that isn't broken"]
 
       expect { run_repair }.not_to raise_error
-      expect(steps.last(3)).to eq(['deposit all but 3 copper in Crossing', 'get my Catrox ticket', 'sort auto head'])
+      expect(steps.last(4)).to eq(['deposit all but 3 copper in Crossing', 'get my Catrox ticket', 'wear standard set', 'sort auto head'])
       expect(UserVars.repair_timer_snap).to be_within(5).of(Time.now)
     end
 
@@ -398,7 +401,8 @@ RSpec.describe Repair do
 
       expect { run_repair }.to raise_error(SystemExit)
       expect(steps).to include('withdraw 243909 copper in Crossing', 'empty hands')
-      expect(steps.last(3)).to eq(['walk to 19093', 'empty hands', 'look at my first Catrox ticket'])
+      # The last check before it ends: the game answers, no ticket is out, the set is worn.
+      expect(steps.last(5)).to eq(['walk to 19093', 'empty hands', 'time', 'wear standard set', 'look at my first Catrox ticket'])
       expect(steps).not_to include('give my mail.hauberk to Catrox')
       expect(steps.grep(/\Adeposit/)).to be_empty
       expect(messages).to eq(['Fetched 243909 copper to repair your stone.mortar; going back to Catrox.',
@@ -432,7 +436,11 @@ RSpec.describe Repair do
       game['give my ticket to Catrox'] = ["That's not ready yet"] * 41
 
       expect { run_repair }.to raise_error(SystemExit)
-      expect(messages.first).to eq('Could not put away Catrox ticket. Your Catrox ticket was still not ready after 20 minutes. Stopping repair.')
+      # The last check collects the ticket the 20 minutes left out, once the
+      # repairer has it ready, before the stop is reported.
+      expect(messages.first).to eq('*** Still carrying Catrox tickets: collecting them before the run ends. ***')
+      expect(at_repairer['Catrox']).to be_empty
+      expect(messages).to include('Could not put away Catrox ticket. Your Catrox ticket was still not ready after 20 minutes. Stopping repair.')
       expect(messages.count { |line| line.end_with?('Stopping repair.') }).to eq(1)
       expect(UserVars.repair_timer_snap).to eq(last_repair)
     end
@@ -513,7 +521,11 @@ RSpec.describe Repair do
       expect { run_repair }.to raise_error(SystemExit)
       expect(steps).not_to include('get mail hauberk')
       expect(steps.grep(/\Agive my mail/)).to be_empty
-      expect(steps.count('walk to 19093')).to eq(1 + Repair::WALK_BACKS)
+      # The hand-in walks back WALK_BACKS times; the last check then tries the
+      # mortar's ticket in each of its rounds, walking back each time, and
+      # still hands nothing in away from Catrox.
+      expect(steps.count('walk to 19093')).to eq((1 + Repair::WALK_BACKS) * (1 + Repair::COLLECT_ROUNDS))
+      expect(steps).not_to include('give my ticket to Catrox')
       expect(messages).to include('Could not stay with Catrox in room 19093 (now in room 2071); another script may be ' \
                                   'walking you elsewhere. Nothing more was handed in. Stopping repair.')
     end
@@ -527,6 +539,85 @@ RSpec.describe Repair do
       expect { run_repair }.not_to raise_error
       expect(steps.count('give my ticket to Catrox')).to eq(2)
       expect(messages.grep(/Stopping repair/)).to be_empty
+    end
+  end
+
+  # Before any shop run or pick_up ends, stopped or not, it checks that no
+  # repairer's ticket is still carried and wears the standard set. Logged
+  # 2026-12-30: the game went quiet for every session for one and a half to
+  # three minutes; a ticket hand-in got no reply within 15 seconds and the run
+  # stopped with three tickets in the pack, a hauberk and a shield among them,
+  # and the character hunted without them.
+  describe 'checks before it ends' do
+    include_context 'a ;repair run'
+
+    it 'waits for a quiet game, then collects every ticket before a stop on a ticket hand-in with no reply' do
+      game['give my ticket to Catrox'] = ['']
+      game['time'] = ['', '']
+
+      expect { run_repair }.to raise_error(SystemExit)
+      expect(at_repairer['Catrox']).to be_empty
+      expect(steps.count('pause 15')).to eq(2)
+      expect(steps.count('give my ticket to Catrox')).to eq(3)
+      expect(steps.last(2)).to eq(['wear standard set', 'look at my first Catrox ticket'])
+      expect(messages).to include('*** The game is not answering; waiting for it before checking the tickets. ***')
+      expect(messages).to include('Could not hand in your Catrox ticket (holding Catrox ticket). Stopping repair.')
+      expect(messages.grep(/\AStill carrying/)).to be_empty
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
+    it 'puts away what came into both hands late, then collects the tickets, before a stop for no free hand' do
+      allow(DRCM).to receive(:deposit_coins) do |keep, settings|
+        step("deposit all but #{keep} copper in #{settings.hometown}")
+        # The tools a stalled get brought back after its timeout.
+        $right_hand = 'mixing stick'
+        $left_hand = 'stone mortar'
+      end
+      game['get my Catrox ticket'] = ['You need a free hand to pick that up.']
+
+      expect { run_repair }.to raise_error(SystemExit)
+      expect(at_repairer['Catrox']).to be_empty
+      check = steps.drop_while { |step| step != 'time' }
+      expect(check.first(3)).to eq(['time', 'empty hands', 'get my Catrox ticket'])
+      expect(messages).to include('No free hand to get your Catrox ticket (holding mixing stick and stone mortar). Stopping repair.')
+      expect(messages.grep(/\AStill carrying/)).to be_empty
+    end
+
+    it 'hands nothing more in, and leaves the tickets named, when the game never answers' do
+      game['give my ticket to Catrox'] = ['']
+      game['time'] = [''] * Repair::STALL_PROBES
+
+      expect { run_repair }.to raise_error(SystemExit)
+      expect(steps.count('time')).to eq(Repair::STALL_PROBES)
+      expect(steps.count('give my ticket to Catrox')).to eq(1)
+      expect(at_repairer['Catrox'].size).to eq(2)
+      expect(messages).to include('*** The game did not answer for 10 minutes. ***')
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
+    end
+
+    it 'does not collect the tickets of a drop_off, which keeps them' do
+      walks = 0
+      allow(DRCT).to receive(:walk_to) do |room|
+        step("walk to #{room}")
+        walked = (walks += 1) == 1
+        location[:room] = room if walked
+        walked
+      end
+      game['give Catrox'] = [%(Catrox mutters, "You will need more coin if I am to be repairing that!")]
+
+      expect { run_repair('drop_off') }.to raise_error(SystemExit)
+      expect(steps).not_to include('time')
+      expect(steps.grep(/\Aget my Catrox ticket/)).to be_empty
+    end
+
+    it 'stops instead of finishing, and keeps the timer, when a ticket is still out after collecting' do
+      allow(DRCI).to receive(:exists?) { |item| item == 'Catrox ticket' || carried.include?(item) }
+
+      expect { run_repair }.to raise_error(SystemExit)
+      expect(steps.count('time')).to eq(Repair::COLLECT_ROUNDS)
+      expect(messages).to include('A ticket is still out after collecting. Stopping repair.')
+      expect(steps).not_to include('sort auto head')
+      expect(UserVars.repair_timer_snap).to eq(last_repair)
     end
   end
 
@@ -736,6 +827,7 @@ RSpec.describe Repair do
                             'get my Ylono ticket', 'walk to 19270', 'give my ticket to Ylono', 'empty hands',
                             'get my Ylono ticket', 'walk to 19270', 'give my ticket to Ylono', 'empty hands',
                             'get my Ylono ticket',
+                            'wear standard set',
                             'sort auto head'
                           ])
       expect(UserVars.last_repair_town).to be_nil
@@ -760,7 +852,9 @@ RSpec.describe Repair do
 
       expect { run_repair('pick_up') }.to raise_error(SystemExit)
       expect(steps).not_to include('give my ticket to Catrox')
-      expect(messages.first).to eq('Could not walk to Catrox (room 19093) to hand in your Catrox ticket. Stopping repair.')
+      # The last check tries the walk again in each round before the stop.
+      expect(steps.count('walk to 19093')).to eq(1 + Repair::COLLECT_ROUNDS)
+      expect(messages).to include('Could not walk to Catrox (room 19093) to hand in your Catrox ticket. Stopping repair.')
     end
 
     it "goes to the hometown's repairer when no drop_off town is remembered, whatever repair_timer says" do
@@ -845,8 +939,12 @@ RSpec.describe Repair do
       game['give my ticket to Catrox'] = ['Catrox shrugs.']
 
       expect { run_repair('pick_up') }.to raise_error(SystemExit)
-      expect(steps.count('get my Catrox ticket')).to eq(1)
-      expect(messages.first).to eq('Could not hand in your Catrox ticket (holding Catrox ticket). Stopping repair.')
+      # The last check hands the ticket in again before the stop, and this
+      # time Catrox takes it: the mortar comes back.
+      expect(steps.count('give my ticket to Catrox')).to eq(2)
+      expect(at_repairer['Catrox']).to be_empty
+      expect(messages).to include('Could not hand in your Catrox ticket (holding Catrox ticket). Stopping repair.')
+      expect(messages.count { |line| line.end_with?('Stopping repair.') }).to eq(1)
     end
 
     # Bug A2: hands were never checked, so a bare GIVE could offer whatever
@@ -876,6 +974,7 @@ RSpec.describe Repair do
                             'empty hands',
                             'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'put hammer in backpack',
                             'get my Catrox ticket',
+                            'wear standard set',
                             'sort auto head'
                           ])
     end
@@ -925,8 +1024,11 @@ RSpec.describe Repair do
       game['give my ticket to Catrox'] = ["That's not ready yet"] * 41
 
       expect { run_repair('pick_up') }.to raise_error(SystemExit)
+      # The last check hands the ticket in again, and it is ready by then.
       expect(steps.count('pause 30')).to eq(40)
-      expect(messages.first).to eq('Your Catrox ticket was still not ready after 20 minutes. Stopping repair.')
+      expect(steps.count('give my ticket to Catrox')).to eq(42)
+      expect(at_repairer['Catrox']).to be_empty
+      expect(messages).to include('Your Catrox ticket was still not ready after 20 minutes. Stopping repair.')
       expect(UserVars.last_repair_town).to eq('Crossing')
     end
   end
@@ -1174,17 +1276,24 @@ RSpec.describe Repair do
       # Review of #8293 (F3): the printed re-run looked for the tools, which were
       # at the repairer, and ended with "Nothing to repair"; the stop now names
       # the pick_up, and that pick_up collects them.
-      it 'names the pick_up that collects the tickets when a ticket is lost after the hand-in, and that pick_up collects them' do
+      it 'collects the tickets before it ends when getting a ticket gets no answer, and names no pick_up then' do
         game['get my Catrox ticket'] = ['']
 
         expect { run_repair('forging') }.to raise_error(SystemExit)
-        expect(messages).to eq(['No response getting your Catrox ticket. Stopping repair.',
-                                'Once that is sorted out, run ;repair forging force to repair what is still on you, and ;repair Crossing pick_up to collect the tickets.'])
-
-        steps.clear
-        expect { run_repair('Crossing pick_up') }.not_to raise_error
         expect(steps.count('give my ticket to Catrox')).to eq(2)
         expect(steps).to include('put hammer in backpack', 'put tongs in backpack')
+        expect(at_repairer['Catrox']).to be_empty
+        expect(messages).to eq(['*** Still carrying Catrox tickets: collecting them before the run ends. ***',
+                                'No response getting your Catrox ticket. Stopping repair.',
+                                'Once that is sorted out, run ;repair forging force to finish repairing and collect any tickets.'])
+      end
+
+      it 'still names the pick_up when a ticket is left after the last check' do
+        game['get my Catrox ticket'] = [''] * 10
+
+        expect { run_repair('forging') }.to raise_error(SystemExit)
+        expect(at_repairer['Catrox']).not_to be_empty
+        expect(messages.last).to eq('Once that is sorted out, run ;repair forging force to repair what is still on you, and ;repair Crossing pick_up to collect the tickets.')
       end
 
       it 'names the pick_up too when the walk back from the bank fails after a tool was handed in' do
@@ -1199,7 +1308,11 @@ RSpec.describe Repair do
 
         expect { run_repair('forging') }.to raise_error(SystemExit)
         expect(at_repairer['Catrox']).to eq(['hammer'])
-        expect(steps.last(3)).to eq(['walk to 19093', 'put tongs in backpack', 'look at my first Catrox ticket'])
+        # The last check tries the walk to Catrox in each round, looks once
+        # more, then wears the set.
+        expect(steps.count('walk to 19093')).to eq(2 + Repair::COLLECT_ROUNDS)
+        expect(steps.index('put tongs in backpack')).to be < steps.index('time')
+        expect(steps.last(4)).to eq(['walk to 19093', 'time', 'wear standard set', 'look at my first Catrox ticket'])
         expect(messages.last).to eq('Once that is sorted out, run ;repair forging force to repair what is still on you, and ;repair Crossing pick_up to collect the tickets.')
       end
 
@@ -1216,6 +1329,7 @@ RSpec.describe Repair do
                               'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'put hammer in backpack',
                               'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'put tongs in backpack',
                               'get my Catrox ticket',
+                              'wear standard set',
                               'sort auto head'
                             ])
       end
@@ -1356,6 +1470,7 @@ RSpec.describe Repair do
                             'deposit all but 3 copper in Crossing',
                             'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'put steel pickaxe on backpack',
                             'get my Catrox ticket',
+                            'wear standard set',
                             'sort auto head'
                           ])
       expect(messages).to be_empty
@@ -1455,6 +1570,7 @@ RSpec.describe Repair do
                               'deposit all but 3 copper in Crossing',
                               'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'return held gear',
                               'get my Catrox ticket',
+                              'wear standard set',
                               'sort auto head'
                             ])
       end
@@ -2248,6 +2364,9 @@ RSpec.describe 'Repair hand-in engine' do
     # These examples are about the repairer's replies; being with the
     # repairer has its own examples ('Repair presence at the repairer').
     allow(repair).to receive(:in_room?).and_return(true)
+    # Each method on its own: the run's last check before it ends has its
+    # own examples ('Repair checks before it ends').
+    allow(repair).to receive(:settle_before_exit).and_return(true)
     $right_hand = nil
     $left_hand = nil
   end
@@ -3101,6 +3220,8 @@ RSpec.describe 'Repair hand-in engine' do
       repair.instance_variable_set(:@handed_in, true)
       repair.instance_variable_set(:@town, 'Leth Deriel')
       repair.instance_variable_set(:@settings_files, ['task'])
+      # The last check left a ticket out.
+      allow(repair).to receive(:settle_before_exit).and_return(false)
 
       expect { repair.stop_repair('No response getting your Catrox ticket.') }.to raise_error(SystemExit)
       expect(DRC).to have_received(:message)
@@ -3884,6 +4005,114 @@ RSpec.describe 'Repair presence at the repairer' do
 
       expect { repair.repair('Verrys', hauberk, held: true) }.to raise_error(SystemExit)
       expect(repair).to have_received(:put_away_item).with(hauberk)
+    end
+  end
+end
+
+RSpec.describe 'Repair checks before it ends (units)' do
+  let(:repair) { Repair.allocate }
+  let(:equipment_manager) { double('EquipmentManager', empty_hands: true, wear_equipment_set?: true) }
+  let(:catrox) { { 'name' => 'Catrox', 'id' => 19_093 } }
+
+  before do
+    repair.instance_variable_set(:@equipment_manager, equipment_manager)
+    allow(DRC).to receive(:message)
+    allow(repair).to receive(:pause)
+  end
+
+  describe '#game_answering?' do
+    it 'is true at the first answer to TIME, indoors or out' do
+      allow(DRC).to receive(:bput).with('time', anything).and_return("It is currently summer but from here you can't tell what time it is.")
+
+      expect(repair.game_answering?).to be true
+      expect(repair).not_to have_received(:pause)
+    end
+
+    it 'waits STALL_PROBE_WAIT seconds between TIMEs that get no answer, saying so once' do
+      replies = ['', '', 'It is currently spring and it is night.']
+      allow(DRC).to receive(:bput) { |*_| replies.shift.to_s }
+
+      expect(repair.game_answering?).to be true
+      expect(repair).to have_received(:pause).with(Repair::STALL_PROBE_WAIT).twice
+      expect(DRC).to have_received(:message).with('*** The game is not answering; waiting for it before checking the tickets. ***').once
+    end
+
+    it 'is false after STALL_PROBES TIMEs with no answer' do
+      allow(DRC).to receive(:bput).and_return('')
+
+      expect(repair.game_answering?).to be false
+      expect(DRC).to have_received(:bput).exactly(Repair::STALL_PROBES).times
+    end
+
+    it 'does not take room speech for the game answering' do
+      allow(DRC).to receive(:bput).and_return('')
+      allow(DRC).to receive(:bput).with('time', anything) { |_command, pattern| 'Bob says, "It is currently spring."'.match(pattern) ? 'x' : '' }
+
+      expect(repair.game_answering?).to be false
+    end
+  end
+
+  describe '#settle_before_exit' do
+    before { repair.instance_variable_set(:@repairers, [catrox]) }
+
+    it 'is true, sends nothing and wears nothing, for a run that reached no repairer' do
+      repair.instance_variable_set(:@repairers, nil)
+      allow(DRC).to receive(:bput)
+
+      expect(repair.settle_before_exit).to be true
+      expect(DRC).not_to have_received(:bput)
+      expect(equipment_manager).not_to have_received(:wear_equipment_set?)
+    end
+
+    it 'is true, collecting nothing, for a drop_off' do
+      repair.instance_variable_set(:@drop_off, true)
+      allow(repair).to receive(:collect_tickets)
+
+      expect(repair.settle_before_exit).to be true
+      expect(repair).not_to have_received(:collect_tickets)
+    end
+
+    it 'runs once a run: a second call gives the first answer without looking again' do
+      allow(repair).to receive_messages(game_answering?: true, repairers_with_tickets: [])
+
+      expect(repair.settle_before_exit).to be true
+      expect(repair.settle_before_exit).to be true
+      expect(repair).to have_received(:repairers_with_tickets).once
+      expect(equipment_manager).to have_received(:wear_equipment_set?).with('standard').once
+    end
+
+    it 'is true when the last round collected the tickets (it looks once more)' do
+      carrying = [[catrox], [catrox], [catrox], []]
+      allow(repair).to receive(:game_answering?).and_return(true)
+      allow(repair).to receive(:repairers_with_tickets) { carrying.shift }
+      allow(repair).to receive(:collect_tickets)
+
+      expect(repair.settle_before_exit).to be true
+      expect(repair).to have_received(:collect_tickets).exactly(Repair::COLLECT_ROUNDS).times
+    end
+
+    it 'turns a stop while collecting into another round, not an exit' do
+      allow(repair).to receive(:game_answering?).and_return(true)
+      carrying = [[catrox], []]
+      allow(repair).to receive(:repairers_with_tickets) { carrying.shift }
+      allow(repair).to receive(:collect_tickets) { repair.stop_repair('No response getting your Catrox ticket.') }
+
+      expect(repair.settle_before_exit).to be true
+      expect(DRC).to have_received(:message).with('*** No response getting your Catrox ticket. Looking again. ***')
+    end
+
+    it 'wears the set even when the game does not answer' do
+      allow(repair).to receive(:game_answering?).and_return(false)
+
+      expect(repair.settle_before_exit).to be false
+      expect(equipment_manager).to have_received(:wear_equipment_set?).with('standard')
+    end
+
+    it 'leaves no stop raising Unsettled once it has finished' do
+      allow(repair).to receive_messages(game_answering?: true, repairers_with_tickets: [], carried_tickets: [])
+      repair.settle_before_exit
+
+      expect { repair.stop_repair('Something.') }.to raise_error(SystemExit)
     end
   end
 end
