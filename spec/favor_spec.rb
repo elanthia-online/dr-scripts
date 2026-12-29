@@ -38,6 +38,7 @@ RSpec.describe CrossingFavor do
   let(:theurgy) do
     OpenStruct.new(
       'immortal_to_aspect' => { 'Kuniyo' => 'wolverine', 'Phelim' => 'raven' },
+      'neutral_immortals'  => ['Everild', 'Hodierna', 'Meraud', "Hav'roth"],
       'aspect_to_primer'   => { 'wolverine' => 205, 'raven' => 101 },
       'Shard'              => {
         'favor_altars' => {
@@ -830,6 +831,27 @@ RSpec.describe CrossingFavor do
       expect(problems_for('Shard', favor_goal: 50, favor_god: 'Kuniyo', use_favor_altars: true, water_holder: 'vial')).to be_empty
     end
 
+    # OSXLich-Doug on #8590: the report called Kuniyo (a light aspect) ready
+    # for the puzzle, which takes only neutral Immortals.
+    it 'calls a neutral favor_god ready for the puzzle and a light one not' do
+      expect(problems_for('Crossing', favor_goal: 5, favor_god: 'Hodierna')).to be_empty
+      expect(problems_for('Crossing', favor_goal: 5, favor_god: 'Kuniyo')).to eq(
+        ["Kuniyo is not a neutral Immortal, and the favor puzzle takes only neutral ones (Everild, Hodierna, Meraud, Hav'roth): " \
+         'set favor_god to one of them, or turn on use_favor_altars.']
+      )
+      expect(problems_for('Crossing', favor_goal: 5, favor_god: "hav'roth")).to be_empty
+    end
+
+    it 'asks nothing of favor_god for altars, whatever its aspect' do
+      expect(problems_for('Shard', favor_goal: 5, favor_god: 'Kuniyo', use_favor_altars: true, water_holder: 'vial')).to be_empty
+    end
+
+    it 'counts favor_goal: .inf as favors on, with nothing to fix' do
+      goal = YAML.unsafe_load_file(File.expand_path('../profiles/Samples/Bard/Karaleigh-setup.yaml', __dir__))['favor_goal']
+
+      expect(problems_for('Crossing', favor_goal: goal, favor_god: 'Meraud')).to be_empty
+    end
+
     it 'has none for the puzzle in a town with one' do
       expect(problems_for('Crossing', favor_goal: 30, favor_god: 'Hodierna')).to be_empty
     end
@@ -895,6 +917,14 @@ RSpec.describe CrossingFavor do
       expect(DRC).to have_received(:message).with(
         "Your favor settings are ready: favor check keeps 50 favors with Kuniyo, getting orbs from Kuniyo's altar in Shard and placing them on the Shard favor altar."
       ).ordered
+    end
+
+    it 'describes an unlimited goal (.inf) instead of failing on it' do
+      instance.instance_variable_set(:@settings, OpenStruct.new(favor_goal: Float::INFINITY, favor_god: 'Kuniyo', use_favor_altars: true, water_holder: 'vial'))
+
+      instance.report_checkfavors_move
+
+      expect(DRC).to have_received(:message).with(/favor check keeps as many favors as it can with Kuniyo/)
     end
 
     it 'says favor_goal: 0 needs nothing else instead of listing problems' do

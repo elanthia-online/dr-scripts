@@ -184,17 +184,24 @@ class CrossingFavor
   #
   # @return [Boolean]
   def favors_off?
-    !@settings.favor_goal.nil? && !@settings.favor_goal.to_i.positive?
+    !@settings.favor_goal.nil? && !@settings.favor_goal.to_f.positive?
+  end
+
+  # favor_goal as the report says it: "as many favors as it can" for .inf.
+  #
+  # @return [String]
+  def goal_text
+    @settings.favor_goal.to_f.infinite? ? 'as many favors as it can' : "#{@settings.favor_goal} favors"
   end
 
   # What favor check will do with these settings, in a sentence.
   #
   # @return [String]
   def favor_plan
-    return "favor check keeps #{@settings.favor_goal} favors with your favor saver (#{@settings.favor_saver}), on the #{@hometown} favor altar." if @settings.favor_saver
+    return "favor check keeps #{goal_text} with your favor saver (#{@settings.favor_saver}), on the #{@hometown} favor altar." if @settings.favor_saver
 
     source = @settings.use_favor_altars ? "#{favor_god}'s altar in #{@hometown}" : "the favor puzzle in #{@hometown}"
-    "favor check keeps #{@settings.favor_goal} favors with #{favor_god}, getting orbs from #{source} and placing them on the #{@hometown} favor altar."
+    "favor check keeps #{goal_text} with #{favor_god}, getting orbs from #{source} and placing them on the #{@hometown} favor altar."
   end
 
   # favor_god as the data names Immortals ("kuniyo" is "Kuniyo").
@@ -268,9 +275,13 @@ class CrossingFavor
   # @param town_data [Hash] base-town data
   # @return [Array<String>]
   def puzzle_problems(town_data)
-    return [] if @hometown_data.dig('favor_puzzle', 'id')
-
-    ["#{@hometown} has no favor puzzle: set favor_town to one of #{towns_with(town_data, 'favor_puzzle').join(', ')}, or turn on use_favor_altars."]
+    problems = []
+    problems << "#{@hometown} has no favor puzzle: set favor_town to one of #{towns_with(town_data, 'favor_puzzle').join(', ')}, or turn on use_favor_altars." unless @hometown_data.dig('favor_puzzle', 'id')
+    neutral = Array(get_data('theurgy')['neutral_immortals'])
+    unless neutral.empty? || neutral.any? { |name| name.to_s.casecmp?(favor_god) }
+      problems << "#{favor_god} is not a neutral Immortal, and the favor puzzle takes only neutral ones (#{neutral.join(', ')}): set favor_god to one of them, or turn on use_favor_altars."
+    end
+    problems
   end
 
   # Gets an orb for one favor the way the settings say: from favor_god's
