@@ -652,7 +652,7 @@ class CrossingTraining
     return if @researching && @settings.crafting_training_spells
 
     DRCT.walk_to(@training_room)
-    DRC.wait_for_script_to_complete('outdoorsmanship')
+    DRC.wait_for_script_to_complete('outdoorsmanship', ['outdoorsmanship'])
   end
 
   def train_perception
