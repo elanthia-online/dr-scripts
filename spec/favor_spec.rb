@@ -765,6 +765,119 @@ RSpec.describe CrossingFavor do
   end
 
   # ===========================================================================
+  # The orb run by id: primer, water holder and orb (ids from a 2026-12-28 log)
+  # ===========================================================================
+  describe 'the altar run by id' do
+    let(:primer_name) { 'parchment wolverine primer' }
+    let(:instance) do
+      build_instance(aspect: 'wolverine', primer_number: 205, npc_name: 'theurgist', altar_noun: 'wood', room: 2888, hometown: 'Shard')
+    end
+
+    before do
+      $hand_ids = { primer_name => '131205693', 'chalice' => '131281988', 'glowing Kuniyo orb' => '131285072' }
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+      allow(DRCT).to receive(:walk_to).and_return(true)
+      allow(DRC).to receive(:fix_standing)
+      allow(instance).to receive(:clean_altar)
+      allow(instance).to receive(:pray_for_orb)
+      allow(DRCI).to receive(:stow_hands) do
+        $right_hand = nil
+        $left_hand = nil
+      end
+    end
+
+    it 'keeps the id of the primer it buys' do
+      allow(DRCT).to receive(:order_from_npc_result) do
+        $right_hand = primer_name
+        :bought
+      end
+
+      instance.buy_primer
+
+      expect(instance.primer_ref).to eq('#131205693')
+    end
+
+    it 'names the bought primer, the water holder and nothing else by name at the altar, and remembers the orb' do
+      allow(DRCI).to receive(:exists?).and_return(false)
+      allow(DRCI).to receive(:inside?).and_return(true)
+      allow(DRCT).to receive(:order_from_npc_result) do
+        $right_hand = primer_name
+        :bought
+      end
+      allow(DRCI).to receive(:get_item?).with('chalice') { $left_hand = 'chalice' }
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        case command
+        when 'get #131205693'
+          $right_hand = primer_name
+          'You get'
+        when 'put #131205693 on wood altar'
+          $right_hand = nil
+          'You reverently'
+        when 'get orb from wood altar'
+          $right_hand = 'glowing Kuniyo orb'
+          'You get'
+        else ''
+        end
+      end
+
+      instance.use_altar
+
+      expect(sent).to eq(['get #131205693', 'put #131205693 on wood altar', 'get orb from wood altar'])
+      expect(instance.holder_ref).to eq('#131281988')
+      expect(UserVars.favor_orb_id).to eq('131285072')
+    end
+
+    it 'gets a primer it already carried by name, then puts it by the id in hand' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+      allow(DRCI).to receive(:inside?).and_return(true)
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        $right_hand = primer_name if command == 'get my wolverine primer'
+        command.start_with?('get') ? 'You get' : 'You reverently'
+      end
+
+      instance.use_altar
+
+      expect(sent.first(2)).to eq(['get my wolverine primer', 'put #131205693 on wood altar'])
+    end
+
+    it 'stops, and remembers no orb, when the orb is not there to take' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+      allow(DRCI).to receive(:inside?).and_return(true)
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      UserVars.favor_orb_id = '999'
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        command == 'get orb from wood altar' ? 'What were you referring to' : 'You get'
+      end
+
+      expect { instance.use_altar }.to raise_error(SystemExit)
+      expect(UserVars.favor_orb_id).to eq('999')
+      expect(DRC).to have_received(:message).with('No orb to take from the wood altar, exiting.')
+    end
+
+    it 'fills the water holder by the id it has in hand' do
+      allow(DRCI).to receive(:get_item?).with('chalice') { $right_hand = 'chalice' }
+      sent = bput_replying('You fill your chalice with some water.')
+
+      instance.get_water
+
+      expect(sent).to eq(['fill #131281988 with water from fountain'] * 3)
+    end
+
+    it 'does not forget the remembered orb when the hands show no orb id' do
+      UserVars.favor_orb_id = '131285072'
+
+      instance.remember_orb
+
+      expect(UserVars.favor_orb_id).to eq('131285072')
+    end
+  end
+
+  # ===========================================================================
   # checkfavors -> favor check: where to change it, and whether it will work
   # ===========================================================================
   describe '#checkfavors_references' do
