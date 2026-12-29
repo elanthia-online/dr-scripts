@@ -5059,7 +5059,12 @@ RSpec.describe HuntingBuddy do
       allow(DRCA).to receive(:release_cyclics)
       allow(DRCT).to receive(:walk_to) { |room| events << [:walk, room] }
       allow(EquipmentManager).to receive(:new).and_return(gear)
+      # The settings for a hunt's args: hunting-buddy's own, unless an
+      # example gives that hunt's settings file its own.
+      allow(buddy).to receive(:get_settings) { |args| hunt_settings.fetch(Array(args), buddy.instance_variable_get(:@settings)) }
     end
+
+    let(:hunt_settings) { {} }
 
     it 'puts the set on before the room search, then hunts' do
       allow(gear).to receive(:wear_equipment_set?) { |set| events << [:wear, set] && true }
@@ -5132,57 +5137,134 @@ RSpec.describe HuntingBuddy do
       # Only main's return to the safe room wears the set; the gear check never ran.
       expect(gear).to have_received(:wear_equipment_set?).once
     end
+
+    context 'when the hunt comes from a hunting_file_list file that redefines the set' do
+      # Etreu-setup.yaml lists `hunting_file_list: setup, back`; Etreu-back.yaml
+      # redefines gear_sets.standard. initialize adds 'back' to that file's
+      # hunts' args, and combat-trainer reads get_settings(['back']).
+      let(:back_settings) do
+        OpenStruct.new(gear_sets: { 'standard' => ['steel sallet', 'morgawr shield'] })
+      end
+      let(:hunt_settings) { { ['back'] => back_settings } }
+      let(:managers) { [] }
+
+      before do
+        allow(EquipmentManager).to receive(:new) do |settings|
+          managers << settings
+          gear
+        end
+      end
+
+      it 'wears the set the hunt\'s own settings define, with an EquipmentManager built from them' do
+        allow(gear).to receive(:wear_equipment_set?) { |set| events << [:wear, set] && true }
+
+        run_main(hunt_info('args' => ['back']))
+
+        expect(buddy).to have_received(:get_settings).with(['back'])
+        expect(managers.first).to be(back_settings)
+        expect(events).to include([:hunt, ['back']])
+      end
+
+      it 'stops when an item only the hunt\'s set lists is missing' do
+        own_set_worn = ->(settings) { settings.equal?(buddy.instance_variable_get(:@settings)) }
+        allow(gear).to receive(:wear_equipment_set?) { own_set_worn.call(managers.last) }
+
+        run_main(hunt_info('args' => ['back']))
+
+        expect(events).to include([:message, '***STATUS*** Stopping all hunting because your combat gear set is not all worn'])
+        expect(events.map(&:first)).not_to include(:find_room, :hunt)
+      end
+
+      it 'hunts when only hunting-buddy\'s own set has an item missing' do
+        hunt_set_worn = ->(settings) { settings.equal?(back_settings) }
+        allow(gear).to receive(:wear_equipment_set?) { hunt_set_worn.call(managers.last) }
+
+        run_main(hunt_info('args' => ['back']))
+
+        expect(events).to include([:hunt, ['back']])
+      end
+
+      it 'reads a set defined only in the hunt\'s file when hunting-buddy\'s own settings define none' do
+        buddy.instance_variable_get(:@settings).gear_sets = nil
+        allow(gear).to receive(:wear_equipment_set?).and_return(false)
+
+        run_main(hunt_info('args' => ['back']))
+
+        expect(gear).to have_received(:wear_equipment_set?).with('standard').at_least(:once)
+        expect(events.map(&:first)).not_to include(:hunt)
+      end
+    end
   end
 
   describe '#combat_gear_on?' do
     let(:buddy) { HuntingBuddy.allocate }
     let(:gear) { double('EquipmentManager', wear_equipment_set?: true) }
 
-    def settings(**values) = buddy.instance_variable_set(:@settings, OpenStruct.new(values))
+    let(:hunt_args) { ['a', 'd0'] }
+
+    # The settings get_settings returns for the hunt's args; hunting-buddy's
+    # own @settings are something else, so an example that read them would fail.
+    def settings(**values)
+      hunt = OpenStruct.new(values)
+      allow(buddy).to receive(:get_settings).with(hunt_args).and_return(hunt)
+      buddy.instance_variable_set(:@settings, OpenStruct.new(gear_sets: { 'standard' => ['wrong set'] }, combat_trainer_gear_set: 'wrong'))
+      hunt
+    end
+
+    def check = buddy.send(:combat_gear_on?, hunt_args)
 
     before { allow(EquipmentManager).to receive(:new).and_return(gear) }
 
     it 'is true, wearing nothing, when no gear sets are defined' do
       settings
 
-      expect(buddy.send(:combat_gear_on?)).to be true
+      expect(check).to be true
       expect(EquipmentManager).not_to have_received(:new)
     end
 
     it 'is true, wearing nothing, when the set it would wear is not defined' do
       settings(gear_sets: { 'swimming' => ['fins'] })
 
-      expect(buddy.send(:combat_gear_on?)).to be true
+      expect(check).to be true
       expect(EquipmentManager).not_to have_received(:new)
     end
 
     it 'is true, wearing nothing, when the set lists nothing' do
       settings(gear_sets: { 'standard' => nil })
 
-      expect(buddy.send(:combat_gear_on?)).to be true
+      expect(check).to be true
       expect(EquipmentManager).not_to have_received(:new)
     end
 
     it 'wears combat_trainer_gear_set when it is set, not standard' do
       settings(combat_trainer_gear_set: 'hunting', gear_sets: { 'standard' => ['robe'], 'hunting' => ['hauberk'] })
 
-      buddy.send(:combat_gear_on?)
+      check
 
       expect(gear).to have_received(:wear_equipment_set?).with('hunting')
+    end
+
+    it 'reads the set from the settings for the hunt\'s args and builds the EquipmentManager from them' do
+      hunt = settings(gear_sets: { 'standard' => ['hauberk'] })
+
+      check
+
+      expect(EquipmentManager).to have_received(:new).with(hunt)
+      expect(gear).to have_received(:wear_equipment_set?).with('standard')
     end
 
     it 'is false when wear_equipment_set? reports an item it could not wear' do
       settings(gear_sets: { 'standard' => ['hauberk'] })
       allow(gear).to receive(:wear_equipment_set?).and_return(false)
 
-      expect(buddy.send(:combat_gear_on?)).to be false
+      expect(check).to be false
     end
 
     it 'skips the set, as combat-trainer does, while cycling regalia that is worn' do
       settings(cycle_armors_regalia: ['Plate Armor'], gear_sets: { 'standard' => ['hauberk'] })
       allow(DRCA).to receive(:parse_regalia).and_return(['gauntlets'])
 
-      expect(buddy.send(:combat_gear_on?)).to be true
+      expect(check).to be true
       expect(EquipmentManager).not_to have_received(:new)
     end
 
@@ -5191,7 +5273,7 @@ RSpec.describe HuntingBuddy do
       allow(DRCA).to receive(:parse_regalia).and_return(nil)
       allow(gear).to receive(:wear_equipment_set?).and_return(false)
 
-      expect(buddy.send(:combat_gear_on?)).to be false
+      expect(check).to be false
     end
   end
 

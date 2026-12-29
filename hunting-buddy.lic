@@ -569,7 +569,7 @@ class HuntingBuddy
       # A later hunt in the zone you are already in keeps what you wear: the
       # gear went on before the first, and changing it would mean doing so
       # in a hunting room.
-      if needs_room && !combat_gear_on?
+      if needs_room && !combat_gear_on?(plan.args)
         stop_hunting(:missing_gear)
         break if end_all_hunting_if_stopped(plan)
       end
@@ -954,20 +954,29 @@ class HuntingBuddy
 
   # Whether the combat gear set is all worn, after putting on whatever of it
   # is not (EquipmentManager#wear_equipment_set?, which names what it could
-  # not find or wear). The set is the one combat-trainer wears:
-  # combat_trainer_gear_set, else "standard". There is nothing to check, so
-  # it is true, when that set is not defined or lists nothing, and for a
-  # character cycling regalia while wearing it, as combat-trainer skips the
-  # gear set then too.
+  # not find or wear). The set is the one this hunt's combat-trainer wears:
+  # combat_trainer_gear_set, else "standard", read with the hunt's args as
+  # combat-trainer reads them (get_settings(args.flex)). A hunt from a
+  # hunting_file_list file carries that file's suffix in its args, and the
+  # file can define its own gear_sets or combat_trainer_gear_set, so
+  # hunting-buddy's own @settings may name a different set. Other words in
+  # the args (d0, r3, construct) name no profile file, and get_settings
+  # skips a suffix with no file, so they change nothing.
   #
+  # There is nothing to check, so it is true, when that set is not defined
+  # or lists nothing, and for a character cycling regalia while wearing it,
+  # as combat-trainer skips the gear set then too.
+  #
+  # @param args [Array<String>] the args the hunt starts combat-trainer with
   # @return [Boolean] false when an item of the set is not on you: it is
   #   somewhere else (a repairer's, a lost item) or stuck in a hand
-  def combat_gear_on?
-    set_name = @settings.combat_trainer_gear_set || 'standard'
-    return true if Array((@settings.gear_sets || {})[set_name]).empty?
-    return true if @settings.cycle_armors_regalia && !Array(DRCA.parse_regalia).empty?
+  def combat_gear_on?(args)
+    settings = get_settings(args)
+    set_name = settings.combat_trainer_gear_set || 'standard'
+    return true if Array((settings.gear_sets || {})[set_name]).empty?
+    return true if settings.cycle_armors_regalia && !Array(DRCA.parse_regalia).empty?
 
-    EquipmentManager.new(@settings).wear_equipment_set?(set_name) ? true : false
+    EquipmentManager.new(settings).wear_equipment_set?(set_name) ? true : false
   end
   private :combat_gear_on?
 
