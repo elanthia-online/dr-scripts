@@ -2,8 +2,15 @@
   Documentation: https://elanthipedia.play.net/Lich_script_repository#favor
 =end
 
-# Gets an orb for one favor: from the favor puzzle, or, given an Immortal,
-# from that Immortal's favor altar with a primer and holy water.
+# Gets and keeps favors with the gods.
+#
+#   favor            gets an orb for one favor: from your favor_god's altar
+#                    with use_favor_altars, otherwise from the favor puzzle
+#   favor check      keeps favor_goal favors: rubs your orb, places it on the
+#                    favor altar when it is ready, and gets a new orb when you
+#                    need one (what checkfavors did)
+#   favor <Immortal> gets an orb from that Immortal's altar
+#   favor puzzle     gets an orb from the favor puzzle
 #
 # A step that can't succeed (no altar for the Immortal in the town, no coins
 # for the primer, no water holder, a walk that fails, an altar that won't come
@@ -43,10 +50,37 @@ class CrossingFavor
   # OPEN WINDOW commands to send at the puzzle's sealed window.
   WINDOW_ATTEMPTS = 10
 
+  # The FAVOR reply with a count ("You currently have 49 favors with the
+  # gods.") and the one without ("You are not currently favored by the
+  # gods!").
+  FAVOR_COUNT = /You currently have \d+/
+  NO_FAVORS = 'You are not currently favored'
+
+  # The reply to TAP on a carried favor orb ("The orb is delicate.  Tapping
+  # it is not advised.").
+  ORB_TAPPED = 'The orb is delicate'
+
+  # Replies to RUB on a favor orb. NOT_READY and LACKING mean the orb still
+  # wants sacrifice; READY that it is full and can be placed on the favor
+  # altar; UNWORTHY that this orb can't hold the sacrifice at all ("You sense
+  # that this Kuniyo orb is not deemed worthy to hold your required
+  # sacrifice.  Perhaps another would work at this time?").
+  RUB_NOT_READY = 'not yet fully prepared'
+  RUB_LACKING = 'lacking in the type of sacrifice the orb requires'
+  RUB_READY = 'your sacrifice is properly prepared'
+  RUB_UNWORTHY = 'not deemed worthy to hold your required sacrifice'
+
+  # The start of the reply when the favor altar takes a full orb ("As you
+  # start to place your Kuniyo orb on the altar it leaps from your hand
+  # ...").
+  ORB_PLACED = 'As you start to place your'
+
   def initialize
     arg_definitions = [
       [
-        { name: 'immortal', regex: /\w+/, optional: true, description: "Immortal who's orb to get from an altar, turns on altar favors instead of the puzzle" }
+        { name: 'check', regex: /^check$/i, optional: true, description: 'Keep favor_goal favors: rub your orb, place it when it is ready, and get a new orb when you need one' },
+        { name: 'puzzle', regex: /^puzzle$/i, optional: true, description: 'Get the orb from the favor puzzle, even with use_favor_altars' },
+        { name: 'immortal', regex: /\w+/, optional: true, description: "Immortal whose altar to get an orb from. Without one, favor uses your favor_god's altar with use_favor_altars, otherwise the puzzle" }
       ]
     ]
 
@@ -55,15 +89,147 @@ class CrossingFavor
     @hometown = @settings.favor_town || @settings.fang_cove_override_town || @settings.hometown
     @hometown_data = get_data('town')[@hometown]
 
-    prepare_altar(args.immortal.capitalize) if args.immortal
+    if args.check
+      check_favors
+    elsif args.immortal
+      prepare_altar(args.immortal.capitalize)
+      EquipmentManager.new.empty_hands
+      use_altar
+    elsif args.puzzle
+      EquipmentManager.new.empty_hands
+      use_puzzle
+    else
+      get_orb
+    end
+  end
 
+  # Gets an orb for one favor the way the settings say: from favor_god's
+  # altar with use_favor_altars, otherwise from the favor puzzle.
+  #
+  # @return [void]
+  def get_orb
     EquipmentManager.new.empty_hands
-
-    if args.immortal.is_a?(String)
+    if @settings.use_favor_altars
+      give_up('Set favor_god to the Immortal whose altar use_favor_altars should use, exiting.') unless @settings.favor_god
+      prepare_altar(@settings.favor_god.capitalize)
       use_altar
     else
       use_puzzle
     end
+  end
+
+  # Keeps favor_goal favors. Does nothing at the goal; the count comes from
+  # the experience window (DRStats.favors) first, so that costs no command.
+  # Below it, rubs the orb, places a full one on the favor altar, and gets a
+  # new orb when there is none or more favors are wanted after this one.
+  #
+  # @return [void]
+  def check_favors
+    goal = @settings.favor_goal.to_i
+    return DRC.message('favor_goal is not set, so favor check has no favors to keep. Set favor_goal to the favors you want.') unless goal.positive?
+    return if DRStats.favors.to_i >= goal
+
+    count = favor_count
+    give_up('No reply to FAVOR, so your favor count is unknown. Not getting favors, exiting.') unless count
+    return if count >= goal
+    return use_favor_saver if @settings.favor_saver
+
+    give_up('Set favor_god to the Immortal whose favor you want, exiting.') unless @settings.favor_god
+    case orb_state
+    when :missing
+      get_orb
+    when :ready
+      place_orb
+      get_orb if count + 1 < goal
+    when :unworthy
+      give_up("Your #{@settings.favor_god} orb is not deemed worthy to hold your sacrifice, so it can never give a favor. Get rid of it (it stays in your pack until you do), and favor check will get a new one, exiting.")
+    when :no_reply
+      DRC.message("No reply about your #{@settings.favor_god} orb; trying again next time.")
+    end
+  end
+
+  # The favor count from the FAVOR command.
+  #
+  # @return [Integer, nil] the count, 0 with no favors, nil when no reply came
+  def favor_count
+    reply = DRC.bput('favor', FAVOR_COUNT, NO_FAVORS)
+    return 0 if reply.start_with?(NO_FAVORS)
+
+    reply[/\d+/]&.to_i
+  end
+
+  # Finds the favor_god orb and rubs it.
+  #
+  # @return [Symbol] :missing (no orb carried), :ready (full, place it),
+  #   :not_ready (still wants sacrifice), :unworthy (can never give a
+  #   favor), or :no_reply
+  def orb_state
+    case DRC.bput("tap my #{@settings.favor_god} orb", ORB_TAPPED, *ITEM_MISSING)
+    when ORB_TAPPED
+      nil
+    when *ITEM_MISSING
+      return :missing
+    else
+      return :no_reply
+    end
+
+    case DRC.bput("rub my #{@settings.favor_god} orb", RUB_NOT_READY, RUB_LACKING, RUB_READY, RUB_UNWORTHY)
+    when RUB_READY then :ready
+    when RUB_UNWORTHY then :unworthy
+    when RUB_NOT_READY, RUB_LACKING then :not_ready
+    else :no_reply
+    end
+  end
+
+  # The town's favor altar, where full orbs (and a favor saver) are placed.
+  # Stops the run when the town has none.
+  #
+  # @return [Integer] the room id
+  def favor_altar_room
+    room = @hometown_data && @hometown_data.dig('favor_altar', 'id')
+    give_up("#{@hometown} has no favor altar in base-town to place favor orbs on. Set favor_town to another town, exiting.") unless room
+    room
+  end
+
+  # Places the full favor_god orb on the favor altar for a favor. Stops the
+  # run when the orb can't be had or the altar doesn't take it.
+  #
+  # @return [void]
+  def place_orb
+    walk_or_give_up(favor_altar_room, 'the favor altar')
+    orb = "#{@settings.favor_god} orb"
+    give_up("Could not get your #{orb} out, exiting.") unless DRCI.get_item?(orb)
+    return if DRC.bput("put my #{orb} on altar", ORB_PLACED, *ITEM_MISSING) == ORB_PLACED
+
+    DRCI.stow_hands
+    give_up("The favor altar did not take your #{orb}, exiting.")
+  end
+
+  # Keeps favors with a favor saver: makes sure its auto-sacrifice is on,
+  # then offers it on the favor altar once its glow is strong and steady.
+  #
+  # @return [void]
+  def use_favor_saver
+    saver = @settings.favor_saver
+    verify_sacrifice unless DRC.bput("look my #{saver}", /glows faintly/, /wavering slightly/, /strong and steady/, /glows a steady/) =~ /strong and steady/
+    walk_or_give_up(favor_altar_room, 'the favor altar')
+    DRCI.remove_item?(saver)
+    DRC.bput("put my #{saver} on altar", /^The .* dims and seems to resist slightly/, /^As you start to place your/)
+    DRC.bput("raise my #{saver}", /^Roundtime/)
+    DRCI.wear_item?(saver)
+  end
+
+  # Turns on the favor saver's auto-sacrifice when it is off, then stops the
+  # run: the saver isn't ready to offer yet.
+  #
+  # @return [void]
+  def verify_sacrifice
+    saver = @settings.favor_saver
+    exit unless /enable the auto-sacrifice option/ =~ DRC.bput("study my #{saver}", /(disable|enable) the auto-sacrifice option/, /^Study what/)
+    DRCI.remove_item?(saver) unless DRCI.in_hand?(saver)
+    DRC.bput("raise my #{saver}", /^Roundtime/)
+    DRCI.wear_item?(saver)
+    exit
   end
 
   # Reads what the run needs to know about the Immortal's altar in the town:

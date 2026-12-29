@@ -418,4 +418,270 @@ RSpec.describe CrossingFavor do
       expect(sent).to eq(['pray'] * CrossingFavor::PUZZLE_PRAYERS)
     end
   end
+
+  # ===========================================================================
+  # favor check -- what checkfavors did, with its replies from real logs
+  # ===========================================================================
+  describe '#check_favors' do
+    # Verbatim replies (Kurtus 2026-09-11/12, Alexzander 2023-12-11,
+    # Abalachre 2026-12-28).
+    let(:favors49) { 'You currently have 49 favors with the gods.' }
+    let(:favors10) { 'You currently have 10 favors with the gods.' }
+    let(:no_favors) { 'You are not currently favored by the gods!' }
+    let(:tapped) { 'The orb is delicate.  Tapping it is not advised.' }
+    let(:no_orb) { 'I could not find what you were referring to.' }
+    let(:ready) do
+      'The Kuniyo orb feels warm to your touch and has a strong, steady glow.  The strange tugging sensation is gone, ' \
+        'leading you to believe that your sacrifice is properly prepared.'
+    end
+    let(:not_ready) do
+      'As you rub the Kuniyo orb, it glows slightly more intensely and you feel a strange tugging, as if something has been ' \
+        'moved from you to the orb.  You sense, though, that your sacrifice is not yet fully prepared.'
+    end
+    let(:lacking) do
+      'You rub the Kuniyo orb and feel a strange tugging, but nothing really seems to happen.  You sense you are lacking in the ' \
+        'type of sacrifice the orb requires.'
+    end
+    let(:unworthy) do
+      'You sense that this Kuniyo orb is not deemed worthy to hold your required sacrifice.  Perhaps another would work at this time?'
+    end
+
+    let(:instance) { build_instance(settings: OpenStruct.new(favor_goal: 50, favor_god: 'Kuniyo'), hometown: 'Shard') }
+
+    before do
+      allow(instance).to receive(:get_orb)
+      allow(instance).to receive(:place_orb)
+    end
+
+    it 'sends nothing when the experience window already shows the goal' do
+      DRStats.favors = 50
+      sent = bput_replying_to({})
+
+      instance.check_favors
+
+      expect(sent).to be_empty
+    end
+
+    it 'asks FAVOR when the experience window shows fewer (it reads 0 before its first update)' do
+      DRStats.favors = 0
+      sent = bput_replying_to('favor' => ['You currently have 50 favors with the gods.', 'Your most recent favor was granted by Kuniyo.'])
+
+      instance.check_favors
+
+      expect(sent).to eq(['favor'])
+    end
+
+    # Saelia 2026-04-15 and Alexzander 2026-07-17: FAVOR got no reply, the
+    # count was read as 0 and the run went on as if there were no favors.
+    it 'does nothing at all when FAVOR gets no reply' do
+      sent = bput_replying_to({})
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(sent).to eq(['favor'])
+      expect(instance).not_to have_received(:get_orb)
+      expect(DRC).to have_received(:message).with(/favor count is unknown/)
+    end
+
+    it 'gets an orb when there are no favors and no orb (2026-12-28 log)' do
+      sent = bput_replying_to('favor' => [no_favors], 'tap my Kuniyo orb' => [no_orb])
+
+      instance.check_favors
+
+      expect(sent).to eq(['favor', 'tap my Kuniyo orb'])
+      expect(instance).to have_received(:get_orb)
+    end
+
+    it 'rubs the orb and leaves it while it still wants sacrifice' do
+      sent = bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [not_ready])
+
+      instance.check_favors
+
+      expect(sent).to eq(['favor', 'tap my Kuniyo orb', 'rub my Kuniyo orb'])
+      expect(instance).not_to have_received(:place_orb)
+      expect(instance).not_to have_received(:get_orb)
+    end
+
+    it 'leaves the orb when the character lacks the sacrifice it wants' do
+      bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [lacking])
+
+      instance.check_favors
+
+      expect(instance).not_to have_received(:place_orb)
+      expect(instance).not_to have_received(:get_orb)
+    end
+
+    it 'places a full orb and gets the next one while more favors are wanted' do
+      bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [ready])
+
+      instance.check_favors
+
+      expect(instance).to have_received(:place_orb).ordered
+      expect(instance).to have_received(:get_orb).ordered
+    end
+
+    it 'places the full orb that makes the goal and gets no other' do
+      bput_replying_to('favor' => [favors49], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [ready])
+
+      instance.check_favors
+
+      expect(instance).to have_received(:place_orb)
+      expect(instance).not_to have_received(:get_orb)
+    end
+
+    # Alexzander 2023-12-11: the reply matched nothing, the bput waited 15
+    # seconds every run, and the orb was never replaced.
+    it 'says an unworthy orb must go and does not buy a new one that the old one would hide' do
+      bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [unworthy])
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(instance).not_to have_received(:get_orb)
+      expect(instance).not_to have_received(:place_orb)
+      expect(DRC).to have_received(:message).with(/not deemed worthy to hold your sacrifice/)
+    end
+
+    it 'tries again next time when the orb gets no reply' do
+      bput_replying_to('favor' => [favors10])
+
+      instance.check_favors
+
+      expect(instance).not_to have_received(:get_orb)
+      expect(DRC).to have_received(:message).with(/No reply about your Kuniyo orb/)
+    end
+
+    it 'says favor_goal is missing instead of doing nothing silently' do
+      instance = build_instance(settings: OpenStruct.new(favor_god: 'Kuniyo'))
+      sent = bput_replying_to({})
+
+      instance.check_favors
+
+      expect(sent).to be_empty
+      expect(DRC).to have_received(:message).with(/favor_goal is not set/)
+    end
+
+    it 'uses the favor saver instead of an orb when one is set' do
+      instance = build_instance(settings: OpenStruct.new(favor_goal: 50, favor_god: 'Kuniyo', favor_saver: 'uthamar orb'))
+      allow(instance).to receive(:use_favor_saver)
+      sent = bput_replying_to('favor' => [favors10])
+
+      instance.check_favors
+
+      expect(instance).to have_received(:use_favor_saver)
+      expect(sent).to eq(['favor'])
+    end
+  end
+
+  describe '#place_orb' do
+    let(:instance) do
+      build_instance(settings: OpenStruct.new(favor_god: 'Kuniyo'), hometown: 'Shard', hometown_data: { 'favor_altar' => { 'id' => 11_381 } })
+    end
+
+    before { allow(DRCT).to receive(:walk_to).and_return(true) }
+
+    it 'walks to the favor altar and puts the orb on it (Kurtus 2026-09-12)' do
+      sent = bput_replying('As you start to place your Kuniyo orb on the altar it leaps from your hand and suddenly glows brightly, ' \
+                           'hovering just above the altar before it bursts into a flash of excruciatingly beautiful light')
+
+      allow(DRCI).to receive(:get_item?).and_return(true)
+
+      instance.place_orb
+
+      expect(DRCT).to have_received(:walk_to).with(11_381)
+      expect(DRCI).to have_received(:get_item?).with('Kuniyo orb')
+      expect(sent).to eq(['put my Kuniyo orb on altar'])
+    end
+
+    it 'stops without a put when the orb cannot be got out' do
+      allow(DRCI).to receive(:get_item?).and_return(false)
+      sent = bput_replying('As you start to place your Kuniyo orb on the altar it leaps from your hand')
+
+      expect { instance.place_orb }.to raise_error(SystemExit)
+      expect(sent).to be_empty
+    end
+
+    it 'stows the orb and stops when the altar does not take it' do
+      bput_replying('What were you referring to?')
+
+      expect { instance.place_orb }.to raise_error(SystemExit)
+      expect(DRCI).to have_received(:stow_hands)
+    end
+
+    it 'stops before walking when the town has no favor altar' do
+      instance = build_instance(settings: OpenStruct.new(favor_god: 'Kuniyo'), hometown: 'Fang Cove', hometown_data: {})
+
+      expect { instance.place_orb }.to raise_error(SystemExit)
+      expect(DRCT).not_to have_received(:walk_to)
+      expect(DRC).to have_received(:message).with(/Fang Cove has no favor altar/)
+    end
+  end
+
+  describe '#get_orb' do
+    before do
+      allow(instance).to receive(:use_altar)
+      allow(instance).to receive(:use_puzzle)
+      allow(instance).to receive(:prepare_altar)
+    end
+
+    it "uses favor_god's altar with use_favor_altars" do
+      instance.instance_variable_set(:@settings, OpenStruct.new(use_favor_altars: true, favor_god: 'kuniyo'))
+
+      instance.get_orb
+
+      expect(instance).to have_received(:prepare_altar).with('Kuniyo')
+      expect(instance).to have_received(:use_altar)
+      expect(instance).not_to have_received(:use_puzzle)
+    end
+
+    it 'uses the puzzle without use_favor_altars' do
+      instance.instance_variable_set(:@settings, OpenStruct.new(favor_god: 'Hodierna'))
+
+      instance.get_orb
+
+      expect(instance).to have_received(:use_puzzle)
+      expect(instance).not_to have_received(:use_altar)
+    end
+
+    it 'stops when use_favor_altars has no favor_god to use' do
+      instance.instance_variable_set(:@settings, OpenStruct.new(use_favor_altars: true))
+
+      expect { instance.get_orb }.to raise_error(SystemExit)
+      expect(instance).not_to have_received(:use_altar)
+    end
+  end
+
+  # ===========================================================================
+  # Which mode the arguments pick
+  # ===========================================================================
+  describe 'the arguments' do
+    let(:called) { [] }
+
+    before do
+      $test_settings = OpenStruct.new(hometown: 'Shard', favor_god: 'Kuniyo')
+      $test_data[:town] = { 'Shard' => {} }
+      %i[check_favors get_orb use_puzzle use_altar prepare_altar].each do |name|
+        allow_any_instance_of(CrossingFavor).to receive(name) { |_favor, *args| called << [name, *args] }
+      end
+    end
+
+    def run_with(args)
+      $parsed_args = OpenStruct.new(args)
+      CrossingFavor.new
+      called
+    end
+
+    it 'check keeps the favors and gets no orb itself' do
+      expect(run_with(check: 'check')).to eq([[:check_favors]])
+    end
+
+    it 'no argument gets one orb the way the settings say' do
+      expect(run_with({})).to eq([[:get_orb]])
+    end
+
+    it 'puzzle uses the puzzle' do
+      expect(run_with(puzzle: 'puzzle')).to eq([[:use_puzzle]])
+    end
+
+    it 'an Immortal uses that altar' do
+      expect(run_with(immortal: 'chadatru')).to eq([[:prepare_altar, 'Chadatru'], [:use_altar]])
+    end
+  end
 end
