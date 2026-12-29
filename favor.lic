@@ -130,8 +130,10 @@ class CrossingFavor
   def check_favors
     return DRC.message('favor_goal is not set, so favor check has no favors to keep. Set favor_goal to the favors you want.') if @settings.favor_goal.nil?
 
-    # favor_goal: 0 turns favors off, as validate.lic reads it.
-    goal = @settings.favor_goal.to_i
+    # favor_goal: 0 turns favors off, as validate.lic reads it. to_f, not
+    # to_i: a goal of .inf (no limit, as a sample profile sets it) loads as
+    # Infinity, which to_i can't convert.
+    goal = @settings.favor_goal.to_f
     return unless goal.positive?
     return if DRStats.favors.to_i >= goal
 

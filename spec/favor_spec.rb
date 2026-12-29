@@ -2,6 +2,7 @@
 
 require 'ostruct'
 require 'timeout'
+require 'yaml'
 
 require_relative 'spec_helper'
 
@@ -546,6 +547,37 @@ RSpec.describe CrossingFavor do
 
       expect(instance).not_to have_received(:get_orb)
       expect(DRC).to have_received(:message).with(/No reply about your Kuniyo orb/)
+    end
+
+    # OSXLich-Doug on #8589: profiles/Samples/Bard/Karaleigh-setup.yaml sets
+    # favor_goal: .inf, which to_i can't convert.
+    it 'keeps going with no limit for favor_goal: .inf, as loaded from the sample profile' do
+      goal = YAML.unsafe_load_file(File.expand_path('../profiles/Samples/Bard/Karaleigh-setup.yaml', __dir__))['favor_goal']
+      instance = build_instance(settings: OpenStruct.new(favor_goal: goal, favor_god: 'Meraud'))
+      allow(instance).to receive(:get_orb)
+      allow(instance).to receive(:place_orb)
+      DRStats.favors = 5000
+      # Verbatim Meraud rub reply (2022-06-28 to 2026-08-27 logs).
+      sent = bput_replying_to('favor' => ['You currently have 20 favors with the gods.'], 'tap my Meraud orb' => ['The orb is delicate.  Tapping it is not advised.'],
+                              'rub my Meraud orb' => ['As you rub the Meraud orb, it glows slightly more intensely and you feel a strange tugging, as if ' \
+                                                      'something has been moved from you to the orb.  You sense, though, that your sacrifice is not yet fully prepared.'])
+
+      instance.check_favors
+
+      expect(goal).to eq(Float::INFINITY)
+      expect(sent).to eq(['favor', 'tap my Meraud orb', 'rub my Meraud orb'])
+    end
+
+    it 'with favor_goal: .inf, gets the next orb after placing a full one' do
+      instance = build_instance(settings: OpenStruct.new(favor_goal: Float::INFINITY, favor_god: 'Kuniyo'))
+      allow(instance).to receive(:get_orb)
+      allow(instance).to receive(:place_orb)
+      bput_replying_to('favor' => [favors49], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [ready])
+
+      instance.check_favors
+
+      expect(instance).to have_received(:place_orb).ordered
+      expect(instance).to have_received(:get_orb).ordered
     end
 
     it 'says nothing and sends nothing with favor_goal: 0, which turns favors off (validate.lic)' do
