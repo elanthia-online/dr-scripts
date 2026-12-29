@@ -554,6 +554,30 @@ RSpec.describe CrossingFavor do
       expect(DRC).to have_received(:message).with(/Could not tell the new Kuniyo orb from the unworthy one/)
     end
 
+    # mrhoribu on #8593: ids change at each login, so the unworthy orb can be
+    # found by name again; and a character whose every orb is unworthy would
+    # buy one per run.
+    it 'does not buy a second orb for an unworthy one, and stops with the message' do
+      UserVars.favor_unworthy_replaced = true
+      bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [unworthy])
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(instance).not_to have_received(:get_orb)
+      expect(DRC).to have_received(:message).with(/has already got a new orb in place of an unworthy one\. Get rid of the unworthy orb/)
+    end
+
+    it 'after a relogin (the remembered id is gone) finds the unworthy orb by name and still buys no second orb' do
+      UserVars.favor_unworthy_replaced = true
+      UserVars.favor_orb_id = '131300000'
+      UserVars.favor_orb_god = 'Kuniyo'
+      sent = bput_replying_to('favor' => [favors10], 'tap #131300000' => [no_orb], 'tap my Kuniyo orb' => [tapped],
+                              'rub my Kuniyo orb' => [unworthy])
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(sent).to eq(['favor', 'tap #131300000', 'tap my Kuniyo orb', 'rub my Kuniyo orb'])
+      expect(instance).not_to have_received(:get_orb)
+    end
+
     context 'with the orb favor took remembered by id' do
       before do
         UserVars.favor_orb_id = '131285072'
@@ -776,6 +800,16 @@ RSpec.describe CrossingFavor do
 
       expect(sent).to eq(['put #131285072 on altar'])
       expect([UserVars.favor_orb_id, UserVars.favor_orb_god]).to eq([nil, nil])
+    end
+
+    it 'allows the next unworthy replacement once an orb has been placed' do
+      UserVars.favor_unworthy_replaced = true
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      bput_replying('As you start to place your Kuniyo orb on the altar it leaps from your hand')
+
+      instance.place_orb
+
+      expect(UserVars.favor_unworthy_replaced).to be_nil
     end
 
     it 'keeps the remembered orb when the altar does not take it' do
