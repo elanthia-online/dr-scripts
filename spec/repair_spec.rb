@@ -55,6 +55,9 @@ RSpec.shared_context 'a ;repair run' do
   let(:hand_names) { {} }
   # Replies per game command, in order; none left is the model's reply.
   let(:game) { {} }
+  # The room the last walk ended in; room 1 (the harness's Room.current)
+  # before any walk.
+  let(:location) { { room: 1 } }
 
   let(:equipment) do
     double('EquipmentManager', items: gear).tap do |manager|
@@ -107,8 +110,11 @@ RSpec.shared_context 'a ;repair run' do
     end
     allow(DRCT).to receive(:walk_to) do |room|
       step("walk to #{room}")
+      location[:room] = room
       true
     end
+    # Where the walks left you.
+    allow(Room).to receive(:current) { OpenStruct.new(id: location[:room]) }
     allow(DRCM).to receive(:ensure_copper_on_hand) do |copper, settings, town = nil|
       step("withdraw #{copper} copper in #{town || settings.hometown}")
       true
@@ -385,7 +391,9 @@ RSpec.describe Repair do
       walks = 0
       allow(DRCT).to receive(:walk_to) do |room|
         step("walk to #{room}")
-        (walks += 1) == 1
+        walked = (walks += 1) == 1
+        location[:room] = room if walked
+        walked
       end
 
       expect { run_repair }.to raise_error(SystemExit)
@@ -454,6 +462,71 @@ RSpec.describe Repair do
       expect { run_repair }.not_to raise_error
       expect(steps.grep(/^walk to/).uniq).to eq(['walk to 12218'])
       expect(steps.grep(/^give my (?!ticket ).* to /)).to eq(['give my stone.mortar to Dagul', 'give my mail.hauberk to Dagul', 'give my target.shield to Dagul'])
+    end
+  end
+
+  # Another script can walk you away from the repairer in the middle of a run.
+  # Logged 2026-12-30: ;repair was started while a t2 farm block ran; the
+  # block's restock walked the character from Verrys back to its safe room and
+  # then out to its hunting zone, and ;repair went on taking gear off and
+  # sending "give my greatsword to Verrys" there, each a 15-second timeout,
+  # its armour still at the repairer. Each give now first checks that you are
+  # in the repairer's room with the repairer there, walking back when you are not.
+  describe 'with the repairer before each give' do
+    include_context 'a ;repair run'
+
+    # After the first ticket is stowed, another script walks you to room 2071.
+    def walked_away_after_first_ticket
+      moved = false
+      allow(DRCI).to receive(:stow_item?) do |item|
+        step("stow #{item}")
+        $right_hand = nil
+        unless moved
+          moved = true
+          location[:room] = 2071
+        end
+        true
+      end
+    end
+
+    it 'walks back to the repairer before the next item comes off, then repairs the rest' do
+      walked_away_after_first_ticket
+
+      expect { run_repair }.not_to raise_error
+      first_ticket = steps.index('stow ticket')
+      expect(steps[first_ticket + 1, 3]).to eq(['walk to 19093', 'get mail hauberk', 'give my mail.hauberk to Catrox'])
+      expect(steps.count('give my ticket to Catrox')).to eq(2)
+      expect(at_repairer['Catrox']).to be_empty
+      expect(messages).to include('*** Not with Catrox (room 19093): walking back before handing anything in. ***')
+    end
+
+    it 'stops before taking the next item off when it cannot stay with the repairer' do
+      walked_away_after_first_ticket
+      walks = 0
+      allow(DRCT).to receive(:walk_to) do |room|
+        step("walk to #{room}")
+        # Only the first walk ends with the repairer: something keeps moving you.
+        location[:room] = room if (walks += 1) == 1
+        true
+      end
+
+      expect { run_repair }.to raise_error(SystemExit)
+      expect(steps).not_to include('get mail hauberk')
+      expect(steps.grep(/\Agive my mail/)).to be_empty
+      expect(steps.count('walk to 19093')).to eq(1 + Repair::WALK_BACKS)
+      expect(messages).to include('Could not stay with Catrox in room 19093 (now in room 2071); another script may be ' \
+                                  'walking you elsewhere. Nothing more was handed in. Stopping repair.')
+    end
+
+    # DRRoom.npcs keeps the last word of a bold name, so a repairer whose
+    # room text reads like "Unspiek the smith" is listed as "smith". Being in
+    # the room is the check, so such a run still hands everything in.
+    it 'hands in in the repairer\'s room whatever names the room lists' do
+      allow(DRRoom).to receive(:npcs).and_return(['smith'])
+
+      expect { run_repair }.not_to raise_error
+      expect(steps.count('give my ticket to Catrox')).to eq(2)
+      expect(messages.grep(/Stopping repair/)).to be_empty
     end
   end
 
@@ -1119,7 +1192,9 @@ RSpec.describe Repair do
         walks = 0
         allow(DRCT).to receive(:walk_to) do |room|
           step("walk to #{room}")
-          (walks += 1) == 1
+          walked = (walks += 1) == 1
+          location[:room] = room if walked
+          walked
         end
 
         expect { run_repair('forging') }.to raise_error(SystemExit)
@@ -1809,6 +1884,7 @@ RSpec.describe Repair do
       end
 
       it 'reports a tool it cannot get and goes on with the rest' do
+        allow(repair).to receive(:in_room?).and_return(true)
         expect(repair.repair_at('Catrox', 19_093, %w[bowl mortar])).to be true
         expect(DRC).to have_received(:message).with('Missing bowl, skipping')
         expect(DRC).to have_received(:bput).with('give my mortar to Catrox', any_args)
@@ -2169,6 +2245,9 @@ RSpec.describe 'Repair hand-in engine' do
     allow(DRC).to receive(:bput) { |command, *_matches| responses.fetch(command, '') }
     allow(DRC).to receive(:message)
     allow(DRCT).to receive(:walk_to).and_return(true)
+    # These examples are about the repairer's replies; being with the
+    # repairer has its own examples ('Repair presence at the repairer').
+    allow(repair).to receive(:in_room?).and_return(true)
     $right_hand = nil
     $left_hand = nil
   end
@@ -3642,6 +3721,170 @@ RSpec.describe 'Repair performance script' do
 
     expect { Repair.new }.to raise_error(SystemExit)
     expect($started_scripts).to be_empty
+  end
+end
+
+RSpec.describe 'Repair presence at the repairer' do
+  let(:repair) { Repair.allocate }
+  # Where you stand.
+  let(:location) { { room: 2071 } }
+  let(:walks) { [] }
+
+  before do
+    allow(Room).to receive(:current) { location[:room] && OpenStruct.new(id: location[:room]) }
+    allow(DRCT).to receive(:walk_to) do |room|
+      walks << room
+      location[:room] = room
+      true
+    end
+    allow(DRC).to receive(:message)
+  end
+
+  describe '#with_repairer?' do
+    it 'is true without walking when you are in the room' do
+      location[:room] = 51_797
+
+      expect(repair.with_repairer?('Verrys', 51_797)).to be true
+      expect(walks).to be_empty
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'is true in the room whatever NPC names the room lists (no last-word name match)' do
+      location[:room] = 51_797
+      allow(DRRoom).to receive(:npcs).and_return(['smith'])
+
+      expect(repair.with_repairer?('Unspiek', 51_797)).to be true
+      expect(walks).to be_empty
+    end
+
+    it 'walks back to the room, saying so, when you are somewhere else' do
+      expect(repair.with_repairer?('Verrys', 51_797)).to be true
+      expect(walks).to eq([51_797])
+      expect(DRC).to have_received(:message).with('*** Not with Verrys (room 51797): walking back before handing anything in. ***')
+    end
+
+    it 'walks back when the room is unknown (Room.current is nil)' do
+      location[:room] = nil
+
+      expect(repair.with_repairer?('Verrys', 51_797)).to be true
+      expect(walks).to eq([51_797])
+    end
+
+    it 'is false after one walk that fails' do
+      allow(DRCT).to receive(:walk_to) { |room| walks << room && false }
+
+      expect(repair.with_repairer?('Verrys', 51_797)).to be false
+      expect(walks).to eq([51_797])
+    end
+
+    it 'is false after WALK_BACKS walks that each end elsewhere (something keeps moving you)' do
+      allow(DRCT).to receive(:walk_to) { |room| walks << room && true }
+
+      expect(repair.with_repairer?('Verrys', 51_797)).to be false
+      expect(walks).to eq([51_797] * Repair::WALK_BACKS)
+    end
+  end
+
+  describe '#in_room?' do
+    it 'is false in another room' do
+      expect(repair.in_room?(51_797)).to be false
+    end
+
+    it 'is false when the room is unknown' do
+      location[:room] = nil
+
+      expect(repair.in_room?(51_797)).to be false
+    end
+  end
+
+  describe '#away_from_repairer' do
+    it 'names the room you are in' do
+      expect(repair.away_from_repairer('Verrys', 51_797))
+        .to eq('Could not stay with Verrys in room 51797 (now in room 2071); another script may be walking you elsewhere. ' \
+               'Nothing more was handed in.')
+    end
+
+    it 'says nil for the room when the room is unknown' do
+      location[:room] = nil
+
+      expect(repair.away_from_repairer('Verrys', 51_797)).to include('(now in room nil)')
+    end
+  end
+
+  describe '#turn_in_ticket with the repairer room' do
+    it 'walks back before the give when you are away, then hands the ticket in' do
+      commands = []
+      allow(DRC).to receive(:bput) do |command, *_matches|
+        commands << [command, location[:room]]
+        'takes your ticket'
+      end
+
+      expect(repair.turn_in_ticket('Verrys', room: 51_797)).to be true
+      expect(commands).to eq([['give my ticket to Verrys', 51_797]])
+      expect(walks).to eq([51_797])
+    end
+
+    it 'checks again before each give: walked away while waiting for a ticket that is not ready, it walks back' do
+      location[:room] = 51_797
+      replies = ["That's not ready yet", 'takes your ticket']
+      allow(DRC).to receive(:bput) { |_command, *_matches| replies.shift }
+      allow(repair).to receive(:pause) { location[:room] = 2071 }
+
+      expect(repair.turn_in_ticket('Verrys', room: 51_797)).to be true
+      expect(walks).to eq([51_797])
+    end
+
+    it 'stops without giving when it cannot get back to the repairer' do
+      allow(DRCT).to receive(:walk_to) { |room| walks << room && false }
+      allow(DRC).to receive(:bput)
+      allow(repair).to receive(:carried_tickets).and_return([])
+
+      expect { repair.turn_in_ticket('Verrys', room: 51_797) }.to raise_error(SystemExit)
+      expect(DRC).not_to have_received(:bput)
+      expect(DRC).to have_received(:message).with(/\ACould not stay with Verrys in room 51797 .* Stopping repair\.\z/)
+    end
+
+    it 'gives without checking when no room is passed' do
+      allow(DRC).to receive(:bput).and_return('takes your ticket')
+
+      expect(repair.turn_in_ticket('Verrys')).to be true
+      expect(walks).to be_empty
+    end
+  end
+
+  describe '#repair away from the repairer' do
+    let(:hauberk) { OpenStruct.new(short_name: "ka'hurst.hauberk", name: 'hauberk') }
+
+    before do
+      repair.instance_variable_set(:@repair_room, 51_797)
+      allow(DRCT).to receive(:walk_to) { |room| walks << room && false }
+      allow(DRC).to receive(:bput)
+      allow(repair).to receive(:carried_tickets).and_return([])
+    end
+
+    it 'takes nothing off and gives nothing for a new item' do
+      allow(repair).to receive(:get_item?)
+
+      expect { repair.repair('Verrys', hauberk) }.to raise_error(SystemExit)
+      expect(repair).not_to have_received(:get_item?)
+      expect(DRC).not_to have_received(:bput)
+    end
+
+    it 'puts back the item already in hand before stopping, for a give again' do
+      repair.instance_variable_set(:@gives, 1)
+      allow(repair).to receive(:put_away_item).and_return(true)
+
+      expect { repair.repair('Verrys', hauberk, true) }.to raise_error(SystemExit)
+      expect(repair).to have_received(:put_away_item).with(hauberk)
+      expect(DRC).not_to have_received(:bput)
+    end
+
+    it 'puts back an item brought back from the bank in hand before stopping' do
+      allow(repair).to receive(:put_away_item).and_return(true)
+
+      expect { repair.repair('Verrys', hauberk, held: true) }.to raise_error(SystemExit)
+      expect(repair).to have_received(:put_away_item).with(hauberk)
+    end
   end
 end
 

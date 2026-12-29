@@ -66,6 +66,9 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
   # Game replies per command, in order; a command with none left gets no
   # reply (DRC.bput's '' after its timeout).
   let(:game) { {} }
+  # The room the last walk ended in (nil before any walk), and the repairers
+  # base-town.yaml puts there: what repair.lic checks before each give.
+  let(:location) { { room: nil } }
   # What each ticket handed in brings back, in order; then the stone mortar.
   let(:returned_items) { [] }
 
@@ -106,8 +109,10 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
     end
     allow(DRCT).to receive(:walk_to) do |room|
       step("walk to #{room}")
+      location[:room] = room
       true
     end
+    allow(Room).to receive(:current) { OpenStruct.new(id: location[:room]) }
     allow(DRCM).to receive(:ensure_copper_on_hand) do |copper, settings, town = nil|
       step("withdraw #{copper} copper in #{town || settings.hometown}")
       true
@@ -470,7 +475,9 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
       def walks_succeed(*results)
         allow(DRCT).to receive(:walk_to) do |room|
           step("walk to #{room}")
-          results.empty? || results.shift
+          walked = results.empty? || results.shift
+          location[:room] = room if walked
+          walked
         end
       end
 
