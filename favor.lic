@@ -79,6 +79,12 @@ class CrossingFavor
   RUB_READY = /^[^"]*?your sacrifice is properly prepared/
   RUB_UNWORTHY = /^[^"]*?not deemed worthy to hold your required sacrifice/
 
+  # Seconds favor check waits, after a run that had to stop while getting or
+  # placing an orb, before it walks anywhere again. Without it, a character
+  # without the coins for a primer walked to the bank and the primer seller
+  # every few minutes all morning (2026-12-28 log).
+  RETRY_SECONDS = 3600
+
   # The start of the reply when the favor altar takes a full orb ("As you
   # start to place your Kuniyo orb on the altar it leaps from your hand
   # ...").
@@ -104,16 +110,59 @@ class CrossingFavor
       check_favors
     elsif args.check
       check_favors
-    elsif args.immortal
-      prepare_altar(args.immortal.capitalize)
-      EquipmentManager.new.empty_hands
-      use_altar
-    elsif args.puzzle
-      EquipmentManager.new.empty_hands
-      use_puzzle
     else
-      get_orb
+      if args.immortal
+        prepare_altar(args.immortal.capitalize)
+        EquipmentManager.new.empty_hands
+        use_altar
+      elsif args.puzzle
+        EquipmentManager.new.empty_hands
+        use_puzzle
+      else
+        get_orb
+      end
+      clear_retry
     end
+  end
+
+  # Says why the run stops, then stops it. In favor check, once it has
+  # started to get or place an orb, it also holds off favor check's next
+  # walks for RETRY_SECONDS, so a problem that won't fix itself (no coins, no
+  # water holder, a town without the altar) doesn't send the character back
+  # and forth every few minutes.
+  #
+  # @param message [String]
+  # @return [void]
+  def give_up(message)
+    DRC.message(message)
+    if @retry_on_failure
+      UserVars.favor_retry_after = Time.now.to_i + RETRY_SECONDS
+      UserVars.favor_retry_reason = message.sub(/,? exiting\.\z/, '.')
+      DRC.message("favor check will try again after #{retry_time}. Run `favor` to try now.")
+    end
+    exit
+  end
+
+  # When favor check may walk again, as the clock shows it.
+  #
+  # @return [String] e.g. "14:05"
+  def retry_time
+    Time.at(UserVars.favor_retry_after.to_i).strftime('%H:%M')
+  end
+
+  # Whether favor check is holding off its walks after a run that stopped.
+  #
+  # @return [Boolean]
+  def waiting_to_retry?
+    UserVars.favor_retry_after.to_i > Time.now.to_i
+  end
+
+  # Ends the hold-off after an orb was got or placed.
+  #
+  # @return [void]
+  def clear_retry
+    UserVars.favor_retry_after = nil
+    UserVars.favor_retry_reason = nil
   end
 
   # Says that checkfavors is going away, where the settings still name it,
@@ -130,6 +179,8 @@ class CrossingFavor
       DRC.message("Your settings name checkfavors in #{references.size == 1 ? 'one place' : "#{references.size} places"}. Change each to `favor check`:")
       references.each { |path| DRC.message("  #{path}") }
     end
+
+    DRC.message("favor check is waiting until #{retry_time} before it walks again, after: #{UserVars.favor_retry_reason}") if waiting_to_retry?
 
     if favors_off?
       DRC.message('favor_goal is 0, so favor check keeps no favors and needs no other favor settings.')
@@ -324,7 +375,16 @@ class CrossingFavor
     return use_favor_saver if @settings.favor_saver
 
     give_up('Set favor_god to the Immortal whose favor you want, exiting.') unless @settings.favor_god
-    case orb_state
+    state = orb_state
+    if state == :no_reply
+      DRC.message("No reply about your #{@settings.favor_god} orb; trying again next time.")
+      return
+    end
+    return if state == :not_ready
+    return DRC.message("favor check is waiting until #{retry_time} after: #{UserVars.favor_retry_reason} Run `favor` to try now.") if waiting_to_retry?
+
+    @retry_on_failure = true
+    case state
     when :missing
       get_orb
     when :ready
@@ -332,9 +392,8 @@ class CrossingFavor
       get_orb if count + 1 < goal
     when :unworthy
       replace_unworthy_orb
-    when :no_reply
-      DRC.message("No reply about your #{@settings.favor_god} orb; trying again next time.")
     end
+    clear_retry
   end
 
   # The favor count from the FAVOR command.
@@ -585,15 +644,6 @@ class CrossingFavor
     else
       250
     end
-  end
-
-  # Says why the run stops, then stops it.
-  #
-  # @param message [String]
-  # @return [void]
-  def give_up(message)
-    DRC.message(message)
-    exit
   end
 
   # Walks to a room, or stops the run when the walk fails.

@@ -1147,6 +1147,74 @@ RSpec.describe CrossingFavor do
   end
 
   # ===========================================================================
+  # favor check holds off its walks for an hour after a run that had to stop
+  # ===========================================================================
+  describe 'the hold-off after a failed run' do
+    let(:instance) { build_instance(settings: OpenStruct.new(favor_goal: 50, favor_god: 'Kuniyo'), hometown: 'Shard') }
+    let(:no_orb) { 'I could not find what you were referring to.' }
+    let(:not_ready) do
+      'As you rub the Kuniyo orb, it glows slightly more intensely and you feel a strange tugging, as if something has been ' \
+        'moved from you to the orb.  You sense, though, that your sacrifice is not yet fully prepared.'
+    end
+    let(:now) { Time.at(1_798_400_000) }
+
+    before { allow(Time).to receive(:now).and_return(now) }
+
+    # 2026-12-28: no coins, so the run stopped at the primer seller, every
+    # few minutes all morning.
+    it 'stops trying to get an orb for an hour after the run stopped while getting one' do
+      bput_replying_to('favor' => ['You are not currently favored by the gods!'], 'tap my Kuniyo orb' => [no_orb])
+      allow(instance).to receive(:get_orb) { instance.give_up('Could not get 500 coppers for a wolverine primer, neither on hand nor from the Shard bank, exiting.') }
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_after).to eq(now.to_i + 3600)
+      expect(UserVars.favor_retry_reason).to eq('Could not get 500 coppers for a wolverine primer, neither on hand nor from the Shard bank.')
+
+      instance.check_favors
+
+      expect(instance).to have_received(:get_orb).once
+      expect(DRC).to have_received(:message).with(/favor check is waiting until \d\d:\d\d after: Could not get 500 coppers/)
+    end
+
+    it 'still rubs the orb while it waits, and says nothing about the wait then' do
+      UserVars.favor_retry_after = now.to_i + 600
+      allow(instance).to receive(:get_orb)
+      sent = bput_replying_to('favor' => ['You currently have 10 favors with the gods.'], 'tap my Kuniyo orb' => ['The orb is delicate.  Tapping it is not advised.'],
+                              'rub my Kuniyo orb' => [not_ready])
+
+      instance.check_favors
+
+      expect(sent).to eq(['favor', 'tap my Kuniyo orb', 'rub my Kuniyo orb'])
+      expect(DRC).not_to have_received(:message).with(/waiting until/)
+    end
+
+    it 'tries again once the hour is over, and clears the wait when it gets the orb' do
+      UserVars.favor_retry_after = now.to_i - 1
+      UserVars.favor_retry_reason = 'old'
+      bput_replying_to('favor' => ['You are not currently favored by the gods!'], 'tap my Kuniyo orb' => [no_orb])
+      allow(instance).to receive(:get_orb)
+
+      instance.check_favors
+
+      expect(instance).to have_received(:get_orb)
+      expect(UserVars.favor_retry_after).to be_nil
+      expect(UserVars.favor_retry_reason).to be_nil
+    end
+
+    it 'does not hold off when only the FAVOR reply was missing' do
+      bput_replying_to({})
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_after).to be_nil
+    end
+
+    it 'never holds off a run started by hand' do
+      expect { instance.give_up('No orb to take from the wood altar, exiting.') }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_after).to be_nil
+    end
+  end
+
+  # ===========================================================================
   # checkfavors -> favor check: where to change it, and whether it will work
   # ===========================================================================
   describe '#checkfavors_references' do
@@ -1318,6 +1386,15 @@ RSpec.describe CrossingFavor do
       expect(DRC).not_to have_received(:message).with(/Fix these favor settings/)
     end
 
+    it 'says favor check is waiting, and why, when it is' do
+      UserVars.favor_retry_after = Time.now.to_i + 600
+      UserVars.favor_retry_reason = 'Could not find your vial (water_holder) to fill with holy water.'
+
+      instance.report_checkfavors_move
+
+      expect(DRC).to have_received(:message).with(/favor check is waiting until \d\d:\d\d before it walks again, after: Could not find your vial/)
+    end
+
     it 'says a script started it when no setting names checkfavors, and lists what to fix' do
       instance.instance_variable_set(:@settings, OpenStruct.new(favor_god: 'Kuniyo'))
 
@@ -1369,6 +1446,14 @@ RSpec.describe CrossingFavor do
 
     it 'an Immortal uses that altar' do
       expect(run_with(immortal: 'chadatru')).to eq([[:prepare_altar, 'Chadatru'], [:use_altar]])
+    end
+
+    it "a run by hand that gets its orb clears favor check's wait" do
+      UserVars.favor_retry_after = Time.now.to_i + 600
+
+      run_with({})
+
+      expect(UserVars.favor_retry_after).to be_nil
     end
   end
 end
