@@ -532,13 +532,55 @@ RSpec.describe CrossingFavor do
 
     # Alexzander 2023-12-11: the reply matched nothing, the bput waited 15
     # seconds every run, and the orb was never replaced.
-    it 'says an unworthy orb must go and does not buy a new one that the old one would hide' do
+    it 'gets a new orb in place of an unworthy one, and says to get rid of the old one' do
+      bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [unworthy])
+      allow(instance).to receive(:get_orb) { UserVars.favor_orb_id = '131285072' }
+
+      instance.check_favors
+
+      expect(instance).to have_received(:get_orb)
+      expect(instance).not_to have_received(:place_orb)
+      expect(DRC).to have_received(:message).with(/not deemed worthy to hold your sacrifice.*get rid of the old orb yourself/)
+    end
+
+    it 'stops when the new orb could not be told from the unworthy one, so no run buys another' do
       bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [unworthy])
 
       expect { instance.check_favors }.to raise_error(SystemExit)
-      expect(instance).not_to have_received(:get_orb)
-      expect(instance).not_to have_received(:place_orb)
-      expect(DRC).to have_received(:message).with(/not deemed worthy to hold your sacrifice/)
+      expect(instance).to have_received(:get_orb).once
+      expect(DRC).to have_received(:message).with(/Could not tell the new Kuniyo orb from the unworthy one/)
+    end
+
+    context 'with the orb favor took remembered by id' do
+      before { UserVars.favor_orb_id = '131285072' }
+
+      it 'taps and rubs that orb by id' do
+        sent = bput_replying_to('favor' => [favors10], 'tap #131285072' => [tapped], 'rub #131285072' => [not_ready])
+
+        instance.check_favors
+
+        expect(sent).to eq(['favor', 'tap #131285072', 'rub #131285072'])
+      end
+
+      it 'forgets an orb that is gone and looks for one by name' do
+        sent = bput_replying_to('favor' => [favors10], 'tap #131285072' => [no_orb], 'tap my Kuniyo orb' => [tapped],
+                                'rub my Kuniyo orb' => [not_ready])
+
+        instance.check_favors
+
+        expect(sent).to eq(['favor', 'tap #131285072', 'tap my Kuniyo orb', 'rub my Kuniyo orb'])
+        expect(UserVars.favor_orb_id).to be_nil
+      end
+
+      it 'names the unworthy orb by id when it says to get rid of it' do
+        bput_replying_to('favor' => [favors10], 'tap #131285072' => [tapped], 'rub #131285072' => [unworthy])
+        allow(instance).to receive(:get_orb) { UserVars.favor_orb_id = '131300000' }
+
+        instance.check_favors
+
+        expect(DRC).to have_received(:message).with(/Kuniyo orb \(#131285072\) is not deemed worthy/)
+        expect(UserVars.favor_orb_id).to eq('131300000')
+      end
     end
 
     # OSXLich-Doug's replay on #8589: a player's line quoting a reply came just
@@ -704,6 +746,27 @@ RSpec.describe CrossingFavor do
       expect(emptied).to eq(%i[empty_hands walk])
     end
 
+    it 'gets and puts the remembered orb by id, then forgets it' do
+      UserVars.favor_orb_id = '131285072'
+      $hand_ids = { 'glowing Kuniyo orb' => '131285072' }
+      allow(DRCI).to receive(:get_item?).with('#131285072') { $right_hand = 'glowing Kuniyo orb' }
+      sent = bput_replying('As you start to place your Kuniyo orb on the altar it leaps from your hand')
+
+      instance.place_orb
+
+      expect(sent).to eq(['put #131285072 on altar'])
+      expect(UserVars.favor_orb_id).to be_nil
+    end
+
+    it 'keeps the remembered orb when the altar does not take it' do
+      UserVars.favor_orb_id = '131285072'
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      bput_replying('What were you referring to?')
+
+      expect { instance.place_orb }.to raise_error(SystemExit)
+      expect(UserVars.favor_orb_id).to eq('131285072')
+    end
+
     it 'stows the orb and stops when the altar does not take it' do
       bput_replying('What were you referring to?')
 
@@ -726,6 +789,36 @@ RSpec.describe CrossingFavor do
       expect { instance.place_orb }.to raise_error(SystemExit)
       expect(DRCT).not_to have_received(:walk_to)
       expect(DRC).to have_received(:message).with(/Fang Cove has no favor altar/)
+    end
+  end
+
+  describe '#use_favor_saver' do
+    let(:instance) do
+      build_instance(settings: OpenStruct.new(favor_saver: 'uthamar orb'), hometown: 'Shard', hometown_data: { 'favor_altar' => { 'id' => 11_381 } })
+    end
+
+    before do
+      $worn_items = [OpenStruct.new(name: 'uthamar orb', noun: 'orb', id: '5551')]
+      $hand_ids = { 'uthamar orb' => '5551' }
+      allow(DRCT).to receive(:walk_to).and_return(true)
+      allow(DRCI).to receive(:remove_item?) { $right_hand = 'uthamar orb' }
+      allow(DRCI).to receive(:wear_item?)
+    end
+
+    # The logs hold no favor saver replies (no character uses one), so the
+    # replies here are the script's own pattern fragments, not game lines;
+    # the example checks only how the saver is named.
+    it 'looks at the worn saver, and puts and raises it, by id' do
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        command.start_with?('look') ? 'strong and steady' : ''
+      end
+
+      instance.use_favor_saver
+
+      expect(sent).to eq(['look #5551', 'put #5551 on altar', 'raise #5551'])
+      expect(DRCT).to have_received(:walk_to).with(11_381)
     end
   end
 

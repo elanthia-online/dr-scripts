@@ -331,7 +331,7 @@ class CrossingFavor
       place_orb
       get_orb if count + 1 < goal
     when :unworthy
-      give_up("Your #{@settings.favor_god} orb is not deemed worthy to hold your sacrifice, so it can never give a favor. Get rid of it (it stays in your pack until you do), and favor check will get a new one, exiting.")
+      replace_unworthy_orb
     when :no_reply
       DRC.message("No reply about your #{@settings.favor_god} orb; trying again next time.")
     end
@@ -347,27 +347,50 @@ class CrossingFavor
     reply[/\d+/]&.to_i
   end
 
-  # Finds the favor_god orb and rubs it.
+  # Finds the favor_god orb and rubs it: the orb favor last took, by its id,
+  # or by name when there is no such orb any more.
   #
   # @return [Symbol] :missing (no orb carried), :ready (full, place it),
   #   :not_ready (still wants sacrifice), :unworthy (can never give a
   #   favor), or :no_reply
   def orb_state
-    case DRC.bput("tap my #{@settings.favor_god} orb", ORB_TAPPED, *ITEM_MISSING)
-    when ORB_TAPPED
-      nil
-    when *ITEM_MISSING
-      return :missing
-    else
-      return :no_reply
+    tap = DRC.bput("tap #{orb_ref}", ORB_TAPPED, *ITEM_MISSING)
+    if ITEM_MISSING.include?(tap) && UserVars.favor_orb_id
+      UserVars.favor_orb_id = nil
+      tap = DRC.bput("tap #{orb_ref}", ORB_TAPPED, *ITEM_MISSING)
     end
+    return :missing if ITEM_MISSING.include?(tap)
+    return :no_reply unless tap == ORB_TAPPED
 
-    case DRC.bput("rub my #{@settings.favor_god} orb", RUB_NOT_READY, RUB_LACKING, RUB_READY, RUB_UNWORTHY)
+    case DRC.bput("rub #{orb_ref}", RUB_NOT_READY, RUB_LACKING, RUB_READY, RUB_UNWORTHY)
     when RUB_READY then :ready
     when RUB_UNWORTHY then :unworthy
     when RUB_NOT_READY, RUB_LACKING then :not_ready
     else :no_reply
     end
+  end
+
+  # The favor_god orb as commands name it: "#<id>" for the orb favor last
+  # took, else "my <god> orb".
+  #
+  # @return [String]
+  def orb_ref
+    UserVars.favor_orb_id ? "##{UserVars.favor_orb_id}" : "my #{@settings.favor_god} orb"
+  end
+
+  # Gets a new orb in place of one that can never give a favor. The old orb
+  # stays in the pack for the player to get rid of; the new one is
+  # remembered by id, so later runs rub it and never the old one.
+  #
+  # @return [void]
+  def replace_unworthy_orb
+    old = UserVars.favor_orb_id ? " (##{UserVars.favor_orb_id})" : ''
+    DRC.message("Your #{@settings.favor_god} orb#{old} is not deemed worthy to hold your sacrifice, so it can never give a favor. Getting a new one; get rid of the old orb yourself.")
+    UserVars.favor_orb_id = nil
+    get_orb
+    return if UserVars.favor_orb_id
+
+    give_up("Could not tell the new #{@settings.favor_god} orb from the unworthy one. Get rid of the unworthy orb before favor check runs again, exiting.")
   end
 
   # The town's favor altar, where full orbs (and a favor saver) are placed.
@@ -388,8 +411,12 @@ class CrossingFavor
     EquipmentManager.new.empty_hands
     walk_or_give_up(favor_altar_room, 'the favor altar')
     orb = "#{@settings.favor_god} orb"
-    give_up("Could not get your #{orb} out, exiting.") unless DRCI.get_item?(orb)
-    return if DRC.bput("put my #{orb} on altar", ORB_PLACED, *ITEM_MISSING).match?(ORB_PLACED)
+    give_up("Could not get your #{orb} out, exiting.") unless DRCI.get_item?(UserVars.favor_orb_id ? "##{UserVars.favor_orb_id}" : orb)
+    held = DRCI.held_id('orb')
+    if DRC.bput("put #{held ? "##{held}" : "my #{orb}"} on altar", ORB_PLACED, *ITEM_MISSING).match?(ORB_PLACED)
+      UserVars.favor_orb_id = nil
+      return
+    end
 
     DRCI.stow_hands
     give_up("The favor altar did not take your #{orb}, exiting.")
@@ -401,12 +428,22 @@ class CrossingFavor
   # @return [void]
   def use_favor_saver
     saver = @settings.favor_saver
-    verify_sacrifice unless DRC.bput("look my #{saver}", /glows faintly/, /wavering slightly/, /strong and steady/, /glows a steady/) =~ /strong and steady/
+    verify_sacrifice unless DRC.bput("look #{DRCI.worn_ref(saver)}", /glows faintly/, /wavering slightly/, /strong and steady/, /glows a steady/) =~ /strong and steady/
     walk_or_give_up(favor_altar_room, 'the favor altar')
     DRCI.remove_item?(saver)
-    DRC.bput("put my #{saver} on altar", /^The .* dims and seems to resist slightly/, /^As you start to place your/)
-    DRC.bput("raise my #{saver}", /^Roundtime/)
+    held = saver_in_hand_ref
+    DRC.bput("put #{held} on altar", /^The .* dims and seems to resist slightly/, /^As you start to place your/)
+    DRC.bput("raise #{held}", /^Roundtime/)
     DRCI.wear_item?(saver)
+  end
+
+  # The favor saver in hand as commands name it: "#<id>", or "my <saver>"
+  # when the hands don't show its id.
+  #
+  # @return [String]
+  def saver_in_hand_ref
+    id = DRCI.held_id(@settings.favor_saver)
+    id ? "##{id}" : "my #{@settings.favor_saver}"
   end
 
   # Turns on the favor saver's auto-sacrifice when it is off, then stops the
@@ -415,9 +452,9 @@ class CrossingFavor
   # @return [void]
   def verify_sacrifice
     saver = @settings.favor_saver
-    exit unless /enable the auto-sacrifice option/ =~ DRC.bput("study my #{saver}", /(disable|enable) the auto-sacrifice option/, /^Study what/)
-    DRCI.remove_item?(saver) unless DRCI.in_hand?(saver)
-    DRC.bput("raise my #{saver}", /^Roundtime/)
+    exit unless /enable the auto-sacrifice option/ =~ DRC.bput("study #{DRCI.worn_ref(saver)}", /(disable|enable) the auto-sacrifice option/, /^Study what/)
+    DRCI.remove_item?(saver) unless DRCI.held_id(saver)
+    DRC.bput("raise #{saver_in_hand_ref}", /^Roundtime/)
     DRCI.wear_item?(saver)
     exit
   end
