@@ -1208,6 +1208,58 @@ RSpec.describe CrossingFavor do
       expect(UserVars.favor_retry_after).to be_nil
     end
 
+    it 'holds off after a primer seller that could not be found, not just after give_up messages' do
+      instance.instance_variable_set(:@retry_on_failure, true)
+      allow(DRCT).to receive(:order_from_npc_result).and_return(:not_found)
+
+      expect { instance.buy_primer }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_after).to eq(now.to_i + 3600)
+      expect(UserVars.favor_retry_reason).to eq('Could not find the shaman to buy a wolf primer.')
+    end
+
+    it 'holds off after the puzzle refuses a god that is not neutral' do
+      instance = build_instance(settings: OpenStruct.new(favor_god: 'Kuniyo'), hometown_data: { 'favor_puzzle' => { 'id' => 1420 } })
+      instance.instance_variable_set(:@retry_on_failure, true)
+      allow(DRCT).to receive(:walk_to).and_return(true)
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        command == 'pray' ? 'if you have come seeking the favor of your god, declare that name now' : 'The voice speaks to you again saying, "You have indicated an unknown god with the name'
+      end
+
+      expect { instance.use_puzzle }.to raise_error(SystemExit)
+      expect(DRCT).to have_received(:walk_to).with(1420)
+      expect(UserVars.favor_retry_after).to eq(now.to_i + 3600)
+    end
+
+    it 'holds off after a town with no altar for favor_god, rather than pausing every run' do
+      instance = build_instance(hometown: 'Fang Cove')
+      instance.instance_variable_set(:@retry_on_failure, true)
+      allow(instance).to receive(:get_data).with('theurgy').and_return(theurgy)
+      allow(instance).to receive(:running?).and_return(false)
+
+      expect { instance.prepare_altar('Kuniyo') }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_after).to eq(now.to_i + 3600)
+    end
+
+    context 'when the stop came while placing a full orb' do
+      before do
+        UserVars.favor_orb_id = '131285072'
+        UserVars.favor_orb_god = 'Kuniyo'
+        bput_replying_to('favor'          => ['You currently have 10 favors with the gods.'],
+                         'tap #131285072' => ['The orb is delicate.  Tapping it is not advised.'],
+                         'rub #131285072' => ['The Kuniyo orb feels warm to your touch and has a strong, steady glow.  The strange tugging ' \
+                                              'sensation is gone, leading you to believe that your sacrifice is properly prepared.'])
+        allow(instance).to receive(:place_orb) { instance.give_up('Could not walk to the favor altar (room 11381), exiting.') }
+        allow(instance).to receive(:get_orb)
+      end
+
+      it 'says that favor places the orb now' do
+        expect { instance.check_favors }.to raise_error(SystemExit)
+        expect(UserVars.favor_retry_stage).to eq('place')
+        expect(DRC).to have_received(:message).with(/try again after \d\d:\d\d\. Run `favor` to place the orb now\./)
+        expect(instance).not_to have_received(:get_orb)
+      end
+    end
+
     it 'never holds off a run started by hand' do
       expect { instance.give_up('No orb to take from the wood altar, exiting.') }.to raise_error(SystemExit)
       expect(UserVars.favor_retry_after).to be_nil
@@ -1446,6 +1498,18 @@ RSpec.describe CrossingFavor do
 
     it 'an Immortal uses that altar' do
       expect(run_with(immortal: 'chadatru')).to eq([[:prepare_altar, 'Chadatru'], [:use_altar]])
+    end
+
+    it 'a run by hand places the remembered full orb when the wait came from placing it' do
+      UserVars.favor_retry_after = Time.now.to_i + 600
+      UserVars.favor_retry_stage = 'place'
+      UserVars.favor_orb_id = '131285072'
+      UserVars.favor_orb_god = 'Kuniyo'
+      allow_any_instance_of(CrossingFavor).to receive(:place_orb) { called << [:place_orb] }
+
+      expect(run_with({})).to eq([[:place_orb]])
+      expect(UserVars.favor_retry_after).to be_nil
+      expect(UserVars.favor_retry_stage).to be_nil
     end
 
     it "a run by hand that gets its orb clears favor check's wait" do
