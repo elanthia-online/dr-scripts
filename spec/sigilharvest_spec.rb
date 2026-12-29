@@ -1523,4 +1523,114 @@ RSpec.describe SigilHarvest do
       end
     end
   end
+
+  # ===========================================================================
+  # sigil_info: replies that end the attempt, and the bput timeout
+  # ===========================================================================
+  describe 'ending an improvement attempt' do
+    # Verbatim game lines, from sigilharvest runs on 2026-01-31 .. 2026-02-05.
+    unaware = 'You are unaware of any sigils in the area.  First identify one before attempting to improve its detail.'
+    terminal_replies = [
+      unaware,
+      'Chills creep down your spine as you prepare for further sigil analysis. Disoriented for a moment, you quickly discover that something transpired beyond your senses, removing all traces of the sigil representation here!',
+      'About the area you wander, deep in thought.  Suddenly you stumble, crashing face-first into the ground.  Your momentary embarrassment is interrupted by a realization that the sigil is nowhere to be found now!',
+      'A sudden sneeze and sinus pain assault your senses.  After dealing with the unfortunately-timed distraction, you find yourself unable to locate the sigil anywhere.',
+      'You prepare yourself for continued exertion, only to realize that all traces of the sigil have vanished.  With dismay you ponder your next steps.',
+      # Follows "Your resolve collapses ..." and "The world dissolves to chaos ..."
+      'You lose track of your surroundings.'
+    ]
+    # Lines that come before the "You have perceived" line of a normal reply.
+    ongoing_replies = [
+      'You stop for a moment, certain your efforts have begun to rouse the attention of some other-planar entity.  After a moment you decide it is safe, but have failed at the action you were taking.',
+      "Your mind survives a chaotic break induced by the formidable FORM, and you improve the sigil's precision.",
+      "Your focus successfully weathers a challenging METHOD for improving the sigil's precision.",
+      'The strain of perceiving sigils bears down upon your mind, pushing you closer to the edge of insanity.',
+      'You successfully resolve a challenging FORM for improving the sigil precision.',
+      'You have perceived a flawless (Clarity:91) congruence sigil comprised of thick strands (Precision:34) in the area.  '
+    ]
+
+    describe 'MISHAPS' do
+      terminal_replies.each do |line|
+        it "matches #{line[0, 40].inspect}" do
+          expect(SigilHarvest::MISHAPS).to match(line)
+        end
+      end
+
+      ongoing_replies.each do |line|
+        it "does not match #{line[0, 40].inspect}" do
+          expect(SigilHarvest::MISHAPS).not_to match(line)
+        end
+      end
+
+      it 'does not match the unaware text when it is not the start of the line' do
+        expect(SigilHarvest::MISHAPS).not_to match("Someone says, \"#{unaware}\"")
+      end
+    end
+
+    describe '#sigil_info' do
+      let(:messages) { [] }
+      let(:waitfor_calls) { [] }
+      # Refia, 2026-01-31 12:45:32, after "perc sigil FORM"
+      let(:minigame_lines) do
+        [
+          '...a challenging, resolve taxing PROCESS for recovering your focus.',
+          'You also take the opportunity to take stock of your mental health.',
+          'Danger:  --------------------',
+          'Sanity:  *************-------',
+          'Resolve: ******--------------',
+          'Focus:   ***************-----'
+        ]
+      end
+
+      before(:each) do
+        harvester.instance_variable_set(:@mishaps, SigilHarvest::MISHAPS)
+        harvester.instance_variable_set(:@num_iterations, 1)
+        allow(DRC).to receive(:message) { |msg| messages << msg }
+        lines = minigame_lines.dup
+        allow(harvester).to receive(:waitfor) do |*args|
+          waitfor_calls << args
+          raise 'waitfor called with no minigame lines left; the run would hang here' if lines.empty?
+
+          lines.shift
+        end
+      end
+
+      def reply_with(line)
+        allow(DRC).to receive(:bput).and_return(line)
+      end
+
+      [90, 60, 30].each do |target|
+        context "with target precision #{target}" do
+          before(:each) do
+            harvester.instance_variable_set(:@args, OpenStruct.new(precision: target.to_s))
+          end
+
+          it 'gives up on "You are unaware of any sigils" without reading minigame lines' do
+            reply_with(unaware)
+
+            expect(harvester.sigil_info('improve')).to be false
+            expect(waitfor_calls).to be_empty
+          end
+
+          it 'gives up when bput times out, without reading minigame lines' do
+            reply_with('')
+
+            expect(harvester.sigil_info('improve')).to be false
+            expect(waitfor_calls).to be_empty
+            expect(messages).to include("SigilHarvest: no known reply to 'perc sigil improve'. Giving up on this sigil.")
+          end
+        end
+      end
+
+      it 'still reads the minigame lines after a normal reply' do
+        harvester.instance_variable_set(:@args, OpenStruct.new(precision: '60'))
+        reply_with(ongoing_replies.last)
+
+        expect(harvester.sigil_info('FORM')).to be true
+        expect(harvester.instance_variable_get(:@sigil_precision)).to eq(34)
+        expect(harvester.instance_variable_get(:@sigil_improvement).first['verb']).to eq('PROCESS')
+        expect(harvester.instance_variable_get(:@focus_lvl)).to eq(15)
+      end
+    end
+  end
 end

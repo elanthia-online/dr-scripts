@@ -3,7 +3,12 @@
 =end
 
 class SigilHarvest
-  VERSION = '2.0.1'
+  VERSION = '2.0.2'
+  # Replies to PERCEIVE SIGIL <action> that end the improvement attempt.
+  # "You are unaware of any sigils" comes when the sigil is gone (the character
+  # was moved out of the room, for example); without it the reply matched
+  # nothing and the run could wait forever for minigame lines.
+  MISHAPS = /Chills creep down your spine|About the area you wander|A sudden sneeze|You lose track|You prepare yourself for continued exertion|You are too distracted|^You are unaware of any sigils in the area/
   # Failed walks in a row before the harvest stops. Walks that keep failing
   # (a lost character, or a current room the map can't identify) end the run
   # instead of moving on to the next room again and again.
@@ -70,7 +75,7 @@ class SigilHarvest
     @sigil_patterns = /(abolition|congruence|induction|permutation|rarefaction|antipode|ascension|clarification|decay|evolution|integration|metamorphosis|nurture|paradox|unity) sigil/
 
     # patterns that detect when sigil improvement has failed
-    @mishaps = /Chills creep down your spine|About the area you wander|A sudden sneeze|You lose track|You prepare yourself for continued exertion|You are too distracted/
+    @mishaps = MISHAPS
 
     # Resource cost descriptors: taxing=resolve, disrupting=focus, destroying=sanity.
     # Each action costs ~4.2 stars of exactly one resource (100% correlation, 2416 actions).
@@ -426,6 +431,12 @@ class SigilHarvest
     when @mishaps
       DRC.message("Final precision: #{@sigil_precision}")
       DRC.message('Sigil harvesting failed') if @debug
+      return false
+    when ''
+      # bput timed out on a reply it didn't know. Reading on would wait,
+      # with no time limit, for minigame lines that are never coming.
+      DRC.message("SigilHarvest: no known reply to 'perc sigil #{command}'. Giving up on this sigil.")
+      DRC.message("Final precision: #{@sigil_precision}")
       return false
     else
       /\(Clarity:(\d+)\).*\(Precision:(\d+)\).*/ =~ results
