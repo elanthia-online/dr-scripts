@@ -861,6 +861,10 @@ RSpec.describe CrossingFavor do
       expect(problems).to eq(["base-theurgy gives no aspect or primer for Alduath, so favor can't use the Alduath altar: change favor_god."])
     end
 
+    it 'lists nothing with favor_goal: 0, which turns favors off' do
+      expect(problems_for('Fang Cove', favor_goal: 0)).to be_empty
+    end
+
     it 'says an unknown favor town is unknown' do
       expect(problems_for('Atlantis', favor_goal: 50, favor_god: 'Kuniyo').last).to match(/Atlantis .* is not a town favor knows/)
     end
@@ -891,6 +895,15 @@ RSpec.describe CrossingFavor do
       expect(DRC).to have_received(:message).with(
         "Your favor settings are ready: favor check keeps 50 favors with Kuniyo, getting orbs from Kuniyo's altar in Shard and placing them on the Shard favor altar."
       ).ordered
+    end
+
+    it 'says favor_goal: 0 needs nothing else instead of listing problems' do
+      instance.instance_variable_set(:@settings, OpenStruct.new(favor_goal: 0))
+
+      instance.report_checkfavors_move
+
+      expect(DRC).to have_received(:message).with('favor_goal is 0, so favor check keeps no favors and needs no other favor settings.')
+      expect(DRC).not_to have_received(:message).with(/Fix these favor settings/)
     end
 
     it 'says a script started it when no setting names checkfavors, and lists what to fix' do

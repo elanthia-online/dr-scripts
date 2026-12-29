@@ -131,6 +131,11 @@ class CrossingFavor
       references.each { |path| DRC.message("  #{path}") }
     end
 
+    if favors_off?
+      DRC.message('favor_goal is 0, so favor check keeps no favors and needs no other favor settings.')
+      return
+    end
+
     problems = favor_setting_problems
     if problems.empty?
       DRC.message("Your favor settings are ready: #{favor_plan}")
@@ -174,6 +179,14 @@ class CrossingFavor
     name.to_s.empty? ? label : "#{label} (#{name})"
   end
 
+  # Whether favor_goal is set to 0 or less, which turns favors off (as
+  # validate.lic reads it); a missing favor_goal is not this.
+  #
+  # @return [Boolean]
+  def favors_off?
+    !@settings.favor_goal.nil? && !@settings.favor_goal.to_i.positive?
+  end
+
   # What favor check will do with these settings, in a sentence.
   #
   # @return [String]
@@ -198,7 +211,9 @@ class CrossingFavor
   def favor_setting_problems
     town_data = get_data('town')
     problems = []
-    problems << 'favor_goal is not set: set it to the number of favors to keep.' unless @settings.favor_goal.to_i.positive?
+    return problems if favors_off?
+
+    problems << 'favor_goal is not set: set it to the number of favors to keep.' if @settings.favor_goal.nil?
     unless @hometown_data
       problems << "#{@hometown} (favor_town, fang_cove_override_town or hometown) is not a town favor knows: set favor_town to a town in base-town."
       return problems
