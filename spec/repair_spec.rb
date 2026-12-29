@@ -58,8 +58,6 @@ RSpec.shared_context 'a ;repair run' do
   # The room the last walk ended in; room 1 (the harness's Room.current)
   # before any walk.
   let(:location) { { room: 1 } }
-  # Repairers not in their room.
-  let(:away_repairers) { [] }
 
   let(:equipment) do
     double('EquipmentManager', items: gear).tap do |manager|
@@ -115,10 +113,8 @@ RSpec.shared_context 'a ;repair run' do
       location[:room] = room
       true
     end
-    # Where the walks left you, and the repairers base-town.yaml puts in that
-    # room, less any the example sent away (away_repairers).
+    # Where the walks left you.
     allow(Room).to receive(:current) { OpenStruct.new(id: location[:room]) }
-    allow(DRRoom).to receive(:npcs) { repairers_in(location[:room]) - away_repairers }
     allow(DRCM).to receive(:ensure_copper_on_hand) do |copper, settings, town = nil|
       step("withdraw #{copper} copper in #{town || settings.hometown}")
       true
@@ -197,13 +193,6 @@ RSpec.shared_context 'a ;repair run' do
     else
       ''
     end
-  end
-
-  # The names of the repairers base-town.yaml puts in the room.
-  def repairers_in(room)
-    town_data.values.grep(Hash).flat_map do |data|
-      [data['repairers'], data['metal_repair'], data['leather_repair']].flatten.compact
-    end.select { |entry| entry.is_a?(Hash) && entry['id'] == room }.map { |entry| entry['name'] }.uniq
   end
 
   def next_ticket(repairer)
@@ -529,21 +518,15 @@ RSpec.describe Repair do
                                   'walking you elsewhere. Nothing more was handed in. Stopping repair.')
     end
 
-    it 'takes nothing off and gives nothing when the repairer is not in its room' do
-      away_repairers << 'Catrox'
-
-      expect { run_repair }.to raise_error(SystemExit)
-      expect(steps).not_to include('get stone mortar', 'get mail hauberk')
-      expect(steps.grep(/\Agive /)).to be_empty
-      expect(steps.count('walk to 19093')).to eq(1)
-      expect(messages.first).to eq('Catrox is not in room 19093; nothing more was handed in. Stopping repair.')
-    end
-
-    it 'matches the repairer whatever the case the room gives its name in' do
-      allow(DRRoom).to receive(:npcs) { location[:room] == 19_093 ? ['catrox'] : [] }
+    # DRRoom.npcs keeps the last word of a bold name, so a repairer whose
+    # room text reads like "Unspiek the smith" is listed as "smith". Being in
+    # the room is the check, so such a run still hands everything in.
+    it 'hands in in the repairer\'s room whatever names the room lists' do
+      allow(DRRoom).to receive(:npcs).and_return(['smith'])
 
       expect { run_repair }.not_to raise_error
       expect(steps.count('give my ticket to Catrox')).to eq(2)
+      expect(messages.grep(/Stopping repair/)).to be_empty
     end
   end
 
@@ -1901,7 +1884,7 @@ RSpec.describe Repair do
       end
 
       it 'reports a tool it cannot get and goes on with the rest' do
-        allow(repair).to receive(:repairer_here?).and_return(true)
+        allow(repair).to receive(:in_room?).and_return(true)
         expect(repair.repair_at('Catrox', 19_093, %w[bowl mortar])).to be true
         expect(DRC).to have_received(:message).with('Missing bowl, skipping')
         expect(DRC).to have_received(:bput).with('give my mortar to Catrox', any_args)
@@ -2264,7 +2247,7 @@ RSpec.describe 'Repair hand-in engine' do
     allow(DRCT).to receive(:walk_to).and_return(true)
     # These examples are about the repairer's replies; being with the
     # repairer has its own examples ('Repair presence at the repairer').
-    allow(repair).to receive(:repairer_here?).and_return(true)
+    allow(repair).to receive(:in_room?).and_return(true)
     $right_hand = nil
     $left_hand = nil
   end
@@ -3743,14 +3726,12 @@ end
 
 RSpec.describe 'Repair presence at the repairer' do
   let(:repair) { Repair.allocate }
-  # Where you stand, and the NPCs the room lists there.
+  # Where you stand.
   let(:location) { { room: 2071 } }
-  let(:npcs_by_room) { { 51_797 => ['Verrys'] } }
   let(:walks) { [] }
 
   before do
     allow(Room).to receive(:current) { location[:room] && OpenStruct.new(id: location[:room]) }
-    allow(DRRoom).to receive(:npcs) { npcs_by_room.fetch(location[:room], []) }
     allow(DRCT).to receive(:walk_to) do |room|
       walks << room
       location[:room] = room
@@ -3760,12 +3741,20 @@ RSpec.describe 'Repair presence at the repairer' do
   end
 
   describe '#with_repairer?' do
-    it 'is true without walking when you are in the room and the repairer is listed' do
+    it 'is true without walking when you are in the room' do
       location[:room] = 51_797
 
       expect(repair.with_repairer?('Verrys', 51_797)).to be true
       expect(walks).to be_empty
       expect(DRC).not_to have_received(:message)
+    end
+
+    it 'is true in the room whatever NPC names the room lists (no last-word name match)' do
+      location[:room] = 51_797
+      allow(DRRoom).to receive(:npcs).and_return(['smith'])
+
+      expect(repair.with_repairer?('Unspiek', 51_797)).to be true
+      expect(walks).to be_empty
     end
 
     it 'walks back to the room, saying so, when you are somewhere else' do
@@ -3794,37 +3783,22 @@ RSpec.describe 'Repair presence at the repairer' do
       expect(repair.with_repairer?('Verrys', 51_797)).to be false
       expect(walks).to eq([51_797] * Repair::WALK_BACKS)
     end
+  end
 
-    it 'is false in the right room when the repairer is not listed there' do
-      location[:room] = 51_797
-      npcs_by_room[51_797] = ['Warden']
-
-      expect(repair.with_repairer?('Verrys', 51_797)).to be false
-      expect(walks).to be_empty
+  describe '#in_room?' do
+    it 'is false in another room' do
+      expect(repair.in_room?(51_797)).to be false
     end
 
-    it 'does not take a longer name that starts with the repairer for the repairer' do
-      location[:room] = 51_797
-      npcs_by_room[51_797] = %w[Verryson Verrysa]
+    it 'is false when the room is unknown' do
+      location[:room] = nil
 
-      expect(repair.repairer_here?('Verrys', 51_797)).to be false
-    end
-
-    it 'does not take the repairer in another room for the repairer in its own' do
-      npcs_by_room[2071] = ['Verrys']
-
-      expect(repair.repairer_here?('Verrys', 51_797)).to be false
+      expect(repair.in_room?(51_797)).to be false
     end
   end
 
   describe '#away_from_repairer' do
-    it 'says the repairer is missing when you are in its room' do
-      location[:room] = 51_797
-
-      expect(repair.away_from_repairer('Verrys', 51_797)).to eq('Verrys is not in room 51797; nothing more was handed in.')
-    end
-
-    it 'names the room you are in when you are somewhere else' do
+    it 'names the room you are in' do
       expect(repair.away_from_repairer('Verrys', 51_797))
         .to eq('Could not stay with Verrys in room 51797 (now in room 2071); another script may be walking you elsewhere. ' \
                'Nothing more was handed in.')

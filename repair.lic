@@ -1704,54 +1704,52 @@ class Repair
   # wherever you are. Logged 2026-12-30: "give my greatsword to Verrys" with
   # the character in a hunting zone, its armour still at the repairer.
   module Presence
-    # Walks back to the repairer one check makes before it stops. A walk that
-    # does not end with the repairer there twice running means something keeps
-    # moving you, or the repairer is not there: the run stops rather than
-    # hand anything in.
+    # Walks back to the repairer's room one check makes before it stops. A
+    # walk that does not end in the room twice running means something keeps
+    # moving you: the run stops rather than hand anything in.
     WALK_BACKS = 2
 
     # Whether you are with the repairer, walking back to its room first when
-    # you are somewhere else (up to WALK_BACKS times; in its room without the
-    # repairer there, it does not walk). "With" is in its room and the
-    # repairer listed among the room's NPCs (DRRoom.npcs, from the room
-    # objects the game sends, e.g. "You also see Crafty Lady Verrys ..."
-    # read as "Verrys").
+    # you are somewhere else (up to WALK_BACKS times). "With" is in the
+    # repairer's room (base-town.yaml's id, against Room.current.id).
     #
-    # @param name [String] the repairer's name, as base-town.yaml gives it
+    # The room is the whole check. The repairer's name is not looked for among
+    # the room's NPCs: DRRoom.npcs keeps the last word of each bold name
+    # ("Crafty Lady Verrys" reads as "Verrys"), and base-town.yaml's name is
+    # that word only for the repairers whose room text is on record. A
+    # repairer named like "Unspiek the smith" would read as "smith", and every
+    # run there would stop before handing anything in. A give in the right
+    # room with the repairer away gets the game's reply, which the give
+    # already handles.
+    #
+    # @param name [String] the repairer's name, as base-town.yaml gives it,
+    #   for the message
     # @param room [Integer] the repairer's room
     # @return [Boolean] false when a walk back fails or still leaves you away
     def with_repairer?(name, room)
       WALK_BACKS.times do
-        return true if repairer_here?(name, room)
-        # In its room without it: no walk brings the repairer back.
-        return false if Room.current&.id == room
+        return true if in_room?(room)
 
         DRC.message("*** Not with #{name} (room #{room}): walking back before handing anything in. ***")
         return false unless DRCT.walk_to(room)
       end
-      repairer_here?(name, room)
+      in_room?(room)
     end
 
-    # @param name [String] the repairer's name
     # @param room [Integer] the repairer's room
-    # @return [Boolean] whether you are in its room with the repairer listed there
-    def repairer_here?(name, room)
-      Room.current&.id == room && DRRoom.npcs.any? { |npc| npc.to_s.casecmp?(name) }
+    # @return [Boolean] whether you are in it
+    def in_room?(room)
+      Room.current&.id == room
     end
 
-    # The problem a stop names when with_repairer? is false: you are somewhere
-    # else, or in the room without the repairer.
+    # The problem a stop names when with_repairer? is false.
     #
     # @param name [String] the repairer's name
     # @param room [Integer] the repairer's room
     # @return [String]
     def away_from_repairer(name, room)
-      if Room.current&.id == room
-        "#{name} is not in room #{room}; nothing more was handed in."
-      else
-        "Could not stay with #{name} in room #{room} (now in room #{Room.current&.id.inspect}); " \
-          'another script may be walking you elsewhere. Nothing more was handed in.'
-      end
+      "Could not stay with #{name} in room #{room} (now in room #{Room.current&.id.inspect}); " \
+        'another script may be walking you elsewhere. Nothing more was handed in.'
     end
   end
 
