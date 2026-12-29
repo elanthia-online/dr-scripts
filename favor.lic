@@ -405,17 +405,21 @@ class CrossingFavor
   # login, so after a relogin the old orb can be the one found by name
   # again; and if the game calls every orb unworthy for this character, a
   # new one would be unworthy too. A second unworthy orb therefore stops
-  # with the message instead of buying another.
+  # with the message instead of buying another. The replacement counts as
+  # used once an orb is taken ({#remember_orb}), not when the attempt
+  # starts, so a run that stops before it gets an orb (no coins, a failed
+  # walk) leaves it for the next run.
   #
+  # @return [void]
   def replace_unworthy_orb
     old = remembered_orb_id ? " (##{remembered_orb_id})" : ''
     if UserVars.favor_unworthy_replaced
       give_up("Your #{@settings.favor_god} orb#{old} is not deemed worthy to hold your sacrifice, and favor check has already got a new orb in place of an unworthy one. Get rid of the unworthy orb (it may be the one found first); favor check won't buy another orb for an unworthy one until an orb has been placed, exiting.")
     end
 
-    UserVars.favor_unworthy_replaced = true
     DRC.message("Your #{@settings.favor_god} orb#{old} is not deemed worthy to hold your sacrifice, so it can never give a favor. Getting a new one; get rid of the old orb yourself.")
     forget_orb
+    @replacing_unworthy = true
     get_orb
     return if remembered_orb_id
 
@@ -671,6 +675,7 @@ class CrossingFavor
   #
   # @return [void]
   def remember_orb
+    UserVars.favor_unworthy_replaced = true if @replacing_unworthy
     id = DRCI.held_id('orb')
     return unless id
 

@@ -566,6 +566,40 @@ RSpec.describe CrossingFavor do
       expect(DRC).to have_received(:message).with(/has already got a new orb in place of an unworthy one\. Get rid of the unworthy orb/)
     end
 
+    # mrhoribu, round 2 on #8593: the flag was set before get_orb, so a run
+    # that stopped before getting an orb used up the replacement.
+    it 'leaves the replacement for the next run when it stops before it gets an orb' do
+      bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [unworthy])
+      allow(instance).to receive(:get_orb) { instance.give_up('Could not get 500 coppers for a wolverine primer, neither on hand nor from the Shard bank, exiting.') }
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(UserVars.favor_unworthy_replaced).to be_nil
+
+      allow(instance).to receive(:get_orb) do
+        $right_hand = 'glowing Kuniyo orb'
+        $hand_ids = { 'glowing Kuniyo orb' => '131300000' }
+        instance.remember_orb
+      end
+
+      instance.check_favors
+
+      expect(instance).to have_received(:get_orb).twice
+      expect(UserVars.favor_unworthy_replaced).to be(true)
+    end
+
+    it 'counts the replacement as used once an orb is taken, even if the run stops after that (the puzzle)' do
+      bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [unworthy])
+      allow(instance).to receive(:get_orb) do
+        $right_hand = 'glowing Kuniyo orb'
+        $hand_ids = { 'glowing Kuniyo orb' => '131300000' }
+        instance.remember_orb
+        instance.give_up("The puzzle's window still isn't open after 10 tries, exiting.")
+      end
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(UserVars.favor_unworthy_replaced).to be(true)
+    end
+
     it 'after a relogin (the remembered id is gone) finds the unworthy orb by name and still buys no second orb' do
       UserVars.favor_unworthy_replaced = true
       UserVars.favor_orb_id = '131300000'
