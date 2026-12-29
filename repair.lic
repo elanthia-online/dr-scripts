@@ -67,6 +67,8 @@
   a collection that stops too names both problems), names any still carried, does not reset
   repair_timer, and says what to run once it is sorted out:
     Once that is sorted out, run ;repair force to finish repairing and collect any tickets.
+  When another script keeps walking you away from the repairer, it hands nothing more in and only
+  names the tickets: it does not walk back for them, put away what you hold or change your gear set.
   A run of named items or disciplines that handed something in also names a pick_up, as the
   re-run looks for the items named and does not find those at the repairer:
     Once that is sorted out, run ;repair mortar force to repair what is still on you, and
@@ -1285,7 +1287,7 @@ class Repair
       # (#with_repairer?): what is already in hand goes back first.
       if @repair_room && !with_repairer?(repairer, @repair_room)
         put_away_item(item) if repeat || held
-        stop_repair(away_from_repairer(repairer, @repair_room))
+        stop_away(repairer, @repair_room)
       end
 
       DRC.release_invisibility
@@ -1480,6 +1482,10 @@ class Repair
     # TICKET_WAIT seconds, 20 minutes.
     TICKET_WAIT_TRIES = 40
 
+    # Waits for a ticket that is not ready while the run's last check
+    # collects tickets (#settle_before_exit), after the first TICKET_WAIT_TRIES.
+    SETTLE_WAIT_TRIES = 2
+
     # What a repairer's tickets are called ("Catrox ticket").
     #
     # @param repairer [String] the repairer's name
@@ -1552,7 +1558,7 @@ class Repair
     def turn_in_ticket(repairer, failed = false, room: nil)
       waits = 0
       loop do
-        stop_repair(away_from_repairer(repairer, room)) if room && !with_repairer?(repairer, room)
+        stop_away(repairer, room) if room && !with_repairer?(repairer, room)
         if failed
           command = bare_give(repairer, DRC.right_hand_noun == 'ticket')
         else
@@ -1568,7 +1574,12 @@ class Repair
 
           failed = true
         when *TICKET_NOT_READY
-          stop_repair("Your #{ticket_of(repairer)} was still not ready after #{TICKET_WAIT * TICKET_WAIT_TRIES / 60} minutes.") if waits >= TICKET_WAIT_TRIES
+          # The run's last check (#settle_before_exit) has already waited out
+          # TICKET_WAIT_TRIES once: it gives a ticket that is still not ready
+          # only SETTLE_WAIT_TRIES more.
+          tries = @settling ? SETTLE_WAIT_TRIES : TICKET_WAIT_TRIES
+          waited = tries == TICKET_WAIT_TRIES ? "#{TICKET_WAIT * tries / 60} minutes" : "#{TICKET_WAIT * tries} more seconds"
+          stop_repair("Your #{ticket_of(repairer)} was still not ready after #{waited}.") if waits >= tries
           waits += 1
           pause TICKET_WAIT
           failed = false
@@ -1750,6 +1761,142 @@ class Repair
     def away_from_repairer(name, room)
       "Could not stay with #{name} in room #{room} (now in room #{Room.current&.id.inspect}); " \
         'another script may be walking you elsewhere. Nothing more was handed in.'
+    end
+
+    # Stops the run because you can't stay with the repairer
+    # (#away_from_repairer). The run's last check (#settle_before_exit) then
+    # only looks for the tickets: something keeps moving you, so it neither
+    # walks back to collect them nor changes what you hold or wear.
+    #
+    # @param name [String] the repairer's name
+    # @param room [Integer] the repairer's room
+    # @raise [SystemExit] (#stop_repair), or Settle::Displaced while the last
+    #   check is collecting
+    def stop_away(name, room)
+      stop_repair(away_from_repairer(name, room), displaced: true)
+    end
+  end
+
+  # The check every shop run and pick_up makes before it ends, stopped or not:
+  # no repairer's ticket still carried, and the standard gear set worn.
+  # Logged 2026-12-30: the game went quiet for every session for one and a
+  # half to three minutes; a ticket hand-in got no reply within DRC.bput's 15
+  # seconds and the run stopped, its reply ("The Crafty Lady Verrys takes your
+  # ticket ...") coming three minutes later. Three tickets were left in the
+  # pack, a hauberk and a shield among them, and the character hunted without
+  # them. Both signs were there to read before it ended.
+  module Settle
+    # Raised in place of the stop while the check collects tickets, so one
+    # more problem (another quiet spell) is retried rather than ending the run.
+    class Unsettled < StandardError; end
+
+    # Raised in place of the stop while the check collects tickets when you
+    # can't stay with the repairer (Presence#stop_away): the rounds end there,
+    # as more walks back would only fight whatever keeps moving you.
+    class Displaced < Unsettled; end
+
+    # TIME's reply, outdoors ("It is currently spring and it is night.") and
+    # in ("It is currently summer but from here you can't tell what time it
+    # is."), both logged. Any reply at all means the game is answering.
+    GAME_ANSWERS = /^It is currently /
+
+    # TIMEs sent, STALL_PROBE_WAIT seconds apart, before the game counts as
+    # not answering: with bput's 15-second wait each, about ten minutes.
+    STALL_PROBES = 20
+    STALL_PROBE_WAIT = 15
+
+    # Rounds of collecting tickets: each stops at the first problem, waits for
+    # the game, and looks for tickets again.
+    COLLECT_ROUNDS = 3
+
+    # Collects the tickets still carried and wears the standard set, once the
+    # game answers, before a run ends. Does nothing for a run that never
+    # reached a repairer, and leaves a drop_off's tickets out, as drop_off means
+    # to. EquipmentManager names a gear item still missing after it, and the
+    # stop that follows names a ticket still carried.
+    #
+    # When you can't stay with the repairer (@displaced: the stop that called
+    # it, or a round, was Presence#stop_away), it only looks for the tickets.
+    # Something else is moving you, often a hunt that took the character
+    # over, so it walks nowhere, puts nothing away and leaves the gear set as
+    # it is; the stop names the tickets, and hunting-buddy's gear check keeps
+    # the next hunt from walking out without the gear.
+    #
+    # @param probe [Boolean] send TIME first to see the game answers; false
+    #   at the end of a run whose every hand-in the game has just answered
+    # Runs once a run; a later call gives the first one's answer.
+    #
+    # @return [Boolean] true when it ended with no ticket carried (read while
+    #   the game answered), or had none to look for; false when a ticket is
+    #   still carried or the game did not answer
+    def settle_before_exit(probe: true)
+      return @settled unless @settled.nil?
+      return @settled = true if @drop_off || Array(@repairers).empty?
+
+      @settling = true
+      @settled = settle_tickets(probe)
+      @equipment_manager.wear_equipment_set?('standard') unless @displaced
+      @settled
+    ensure
+      @settling = false
+    end
+
+    # Looks for the tickets still carried while the game answers and collects
+    # them, COLLECT_ROUNDS times at most, then looks once more: true once none
+    # is left. Before each look, whatever is in hand is put away as an item
+    # back from a ticket is (#put_away_returned?): a hand-in whose reply came
+    # late leaves its item in hand, also when that was the last ticket. A
+    # problem collecting (#stop_repair raises Unsettled here) ends that round
+    # only; not being able to stay with the repairer (Displaced) ends them all.
+    #
+    # @param probe [Boolean] send TIME before the first look too
+    # @return [Boolean] false when the game does not answer, a ticket is
+    #   still carried after the last round, or a ticket is carried while
+    #   @displaced
+    def settle_tickets(probe)
+      (COLLECT_ROUNDS + 1).times do |round|
+        return false unless (round.zero? && !probe) || game_answering?
+
+        put_away_returned?([]) unless @displaced || hands_empty?
+        carrying = repairers_with_tickets
+        return true if carrying.empty?
+        return false if @displaced || round == COLLECT_ROUNDS
+
+        DRC.message("*** Still carrying #{carrying.map { |repairer| ticket_of(repairer['name']) }.join(' and ')}s: collecting them before the run ends. ***")
+        begin
+          # A ticket left in hand by a round that stopped.
+          @equipment_manager.empty_hands unless hands_empty?
+          collect_tickets(carrying.to_h { |repairer| [repairer, []] })
+        rescue Displaced => e
+          @displaced = true
+          DRC.message("*** #{e.message} Leaving the tickets for later. ***")
+          return false
+        rescue Unsettled => e
+          DRC.message("*** #{e.message} Looking again. ***")
+        end
+      end
+    end
+
+    # Whether the game answers TIME, sending it up to STALL_PROBES times while
+    # it does not (a stall, when commands time out with no reply at all).
+    #
+    # @return [Boolean]
+    def game_answering?
+      STALL_PROBES.times do |probe|
+        return true if DRC.bput('time', GAME_ANSWERS).match?(GAME_ANSWERS)
+
+        DRC.message("*** The game is not answering; waiting for it before checking the tickets. ***") if probe.zero?
+        pause STALL_PROBE_WAIT
+      end
+      DRC.message("*** The game did not answer for #{STALL_PROBES * (STALL_PROBE_WAIT + 15) / 60} minutes. ***")
+      false
+    end
+
+    # The run's repairers whose ticket you carry (DRCI.exists?).
+    #
+    # @return [Array<Hash>]
+    def repairers_with_tickets
+      Array(@repairers).select { |repairer| DRCI.exists?(ticket_of(repairer['name'])) }
     end
   end
 
@@ -1977,7 +2124,7 @@ class Repair
   PERFORMANCE_SCRIPT = 'performance'
 
   # The units above, mixed in so their methods are Repair's own.
-  UNITS = [Words, Tools, Town, Repairers, Schedule, Money, HandIn, Tickets, Hands, Presence, SelfRepair].freeze
+  UNITS = [Words, Tools, Town, Repairers, Schedule, Money, HandIn, Tickets, Hands, Presence, Settle, SelfRepair].freeze
   UNITS.each { |unit| include unit }
 
   # Lich keeps Repair between runs and runs this body again on each start, so
@@ -2161,6 +2308,7 @@ class Repair
 
     # Handle turning in tickets to get repaired items back.
     collect_tickets(repair_info)
+    stop_repair('A ticket is still out after collecting.') unless settle_before_exit(probe: false)
     finish_run
     sort_auto_head(settings)
   ensure
@@ -2194,6 +2342,7 @@ class Repair
     end
 
     collect_tickets(@repairers.to_h { |repairer| [repairer, []] })
+    stop_repair('A ticket is still out after collecting.') unless settle_before_exit(probe: false)
     forget_drop_off_town(town)
     sort_auto_head(settings)
   end
@@ -2258,10 +2407,26 @@ class Repair
   # "Nothing to repair" and never gets to the tickets. This hangs on a hand-in
   # this run made, not on the ticket LOOK, which can time out.
   #
+  # Before it says anything, the run's last check (#settle_before_exit) waits
+  # for the game to answer, collects any ticket still carried and wears the
+  # standard set: a stop is no reason to leave gear at the repairer. A stop
+  # because you can't stay with the repairer (displaced) has it only look
+  # for the tickets (#settle_before_exit).
+  #
   # @param problem [String] what went wrong, ending with a full stop
+  # @param displaced [Boolean] the stop is because you can't stay with the
+  #   repairer (Presence#stop_away)
   # @return [void] never returns
-  # @raise [SystemExit] always
-  def stop_repair(problem)
+  # @raise [SystemExit] always, after the last check
+  # @raise [Settle::Unsettled] instead, when the last check is running
+  #   (Settle::Displaced for a displaced stop)
+  def stop_repair(problem, displaced: false)
+    # While the run's last check is collecting tickets, a problem is retried
+    # there (#settle_before_exit), not a stop.
+    raise(displaced ? Displaced : Unsettled, problem) if @settling
+
+    @displaced ||= displaced
+    settled = settle_before_exit
     DRC.message("#{[@stop_problem, problem].compact.uniq.join(' ')} Stopping repair.")
     carried = carried_tickets
     DRC.message("Still carrying #{carried.join('; ')}.") unless carried.empty?
@@ -2270,7 +2435,8 @@ class Repair
     then_what =
       if @drop_off
         "to hand in the rest, and ;repair #{quoted(@town)} pick_up to collect the tickets"
-      elsif @named_items && @handed_in
+      elsif @named_items && @handed_in && !settled
+        # No pick_up to name once the last check found no ticket left.
         collect = ['repair', @town, 'pick_up', *@settings_files].map { |word| quoted(word) }.join(' ')
         "to repair what is still on you, and ;#{collect} to collect the tickets"
       else

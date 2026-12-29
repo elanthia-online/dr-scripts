@@ -69,6 +69,9 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
   # The room the last walk ended in (nil before any walk), and the repairers
   # base-town.yaml puts there: what repair.lic checks before each give.
   let(:location) { { room: nil } }
+  # Tickets the repairers have given and not yet taken back: what
+  # DRCI.exists? finds for "<repairer> ticket" (crossing-repair never asks).
+  let(:tickets_out) { [0] }
   # What each ticket handed in brings back, in order; then the stone mortar.
   let(:returned_items) { [] }
 
@@ -113,6 +116,7 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
       true
     end
     allow(Room).to receive(:current) { OpenStruct.new(id: location[:room]) }
+    allow(DRCI).to receive(:exists?) { |name| name.end_with?(' ticket') && tickets_out[0].positive? }
     allow(DRCM).to receive(:ensure_copper_on_hand) do |copper, settings, town = nil|
       step("withdraw #{copper} copper in #{town || settings.hometown}")
       true
@@ -176,11 +180,27 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
   # goes into the right hand, and a ticket handed in brings the item back.
   def answer(command, patterns)
     line = Array(game[command]).shift.to_s
+    line = 'It is currently spring and it is night.' if line.empty? && command == 'time'
+    tickets_out[0] += 1 if command.start_with?('give ') && line.include?("Please don't lose this ticket")
+    tickets_out[0] -= 1 if command.start_with?('give my ticket') && line.include?('takes your ticket')
     $right_hand = 'Catrox ticket' if command.start_with?('get my') && line.start_with?('You get')
     $right_hand = returned_items.shift || 'stone mortar' if command.start_with?('give my ticket') && line.include?('takes your ticket')
     hit = patterns.flatten.lazy.map { |pattern| line.match(pattern.is_a?(Regexp) ? pattern : /#{pattern}/i) }.find(&:itself)
     hit ? hit[0] : ''
   end
+
+  # The run's last check repair.lic adds before the sort: it wears the
+  # standard set again (crossing-repair has none).
+  let(:last_check) { script_name == 'repair' ? ['wear standard set'] : [] }
+  # repair.lic's last check before a stop (crossing-repair has none): it sends
+  # TIME, collects any ticket it finds, and wears the standard set. Its own
+  # notes start with "*** ".
+  let(:repair_checks) { script_name == 'repair' }
+  let(:stop_check) { repair_checks ? ['time', 'wear standard set'] : [] }
+
+  # The steps before the last check, and the messages without its notes.
+  def before_check = steps.take_while { |step| !(repair_checks && step == 'time') && !step.start_with?('look at my') }
+  def stop_messages = messages.reject { |message| message.start_with?('*** ') }
 
   # Starts the script with the words given, as `;<script> <words>` or
   # training-manager's call does.
@@ -216,6 +236,7 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
       'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'empty hands',
       'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'empty hands',
       'get my Catrox ticket',
+      *last_check,
       'sort auto head'
     ]
   end
@@ -365,6 +386,7 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
                             'deposit all but 3 copper in Shard',
                             'get my Ylono ticket', 'walk to 19270', 'give my ticket to Ylono', 'empty hands',
                             'get my Ylono ticket',
+                            *last_check,
                             'sort auto head'
                           ])
     end
@@ -448,6 +470,7 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
                             'deposit all but 3 copper in Crossing',
                             'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'empty hands',
                             'get my Catrox ticket',
+                            *last_check,
                             'sort auto head'
                           ])
       expect(messages).to eq(['Fetched 243909 copper to repair your mail.hauberk; going back to Catrox.'])
@@ -467,9 +490,15 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
         game['give my stone.mortar to Catrox'] = [mortar_quote]
         game['give my iron.bracer to Catrox'] = ["I will not repair something that isn't broken"]
         game['give Catrox'] = [catrox_ticket, catrox_no_coin]
-        game['look at my first Catrox ticket'] = [hauberk_ticket]
+        # repair.lic's last check collects the hauberk's ticket before the stop
+        # looks, so no ticket is left for the LOOK to find.
+        game['look at my first Catrox ticket'] = [repair_checks ? 'I could not find what you were referring to.' : hauberk_ticket]
         game['look at my second Catrox ticket'] = ['I could not find what you were referring to.']
       end
+
+      # What the stop says is still carried: nothing once repair.lic's last
+      # check has collected the hauberk's ticket.
+      let(:still_carrying) { repair_checks ? [] : ['Still carrying Catrox ticket for mail hauberk.'] }
 
       # Walks succeed or fail in turn: the first is to Catrox, the second the walk back.
       def walks_succeed(*results)
@@ -493,15 +522,20 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
         bank_covers(true)
 
         expect { run_script }.to raise_error(SystemExit)
-        expect(steps.last(5)).to eq(['withdraw 1250 copper in Crossing', 'walk to 19093', 'empty hands',
-                                     'look at my first Catrox ticket', 'look at my second Catrox ticket'])
-        expect(steps).not_to include('give my iron.bracer to Catrox', 'get my Catrox ticket')
+        expect(before_check.last(3)).to eq(['withdraw 1250 copper in Crossing', 'walk to 19093', 'empty hands'])
+        # With no ticket left, the stop's first LOOK finds none and it looks no further.
+        looks = ['look at my first Catrox ticket', 'look at my second Catrox ticket'].first(repair_checks ? 1 : 2)
+        expect(steps.last(looks.size)).to eq(looks)
+        expect(before_check).not_to include('give my iron.bracer to Catrox', 'get my Catrox ticket')
+        # repair.lic's last check hands in the hauberk's ticket and finds no more.
+        expect(steps.count('give my ticket to Catrox')).to eq(repair_checks ? 1 : 0)
+        expect(steps).not_to include('give my iron.bracer to Catrox')
         expect(steps.count('give my stone.mortar to Catrox')).to eq(1)
         expect(steps.grep(/\Adeposit/)).to be_empty
-        expect(messages).to eq(['Fetched 1250 copper to repair your stone.mortar; going back to Catrox.',
-                                'Could not walk back to Catrox to repair your stone.mortar. Stopping repair.',
-                                'Still carrying Catrox ticket for mail hauberk.',
-                                "Once that is sorted out, run ;#{script_name} force to finish repairing and collect any tickets."])
+        expect(stop_messages).to eq(['Fetched 1250 copper to repair your stone.mortar; going back to Catrox.',
+                                     'Could not walk back to Catrox to repair your stone.mortar. Stopping repair.',
+                                     *still_carrying,
+                                     "Once that is sorted out, run ;#{script_name} force to finish repairing and collect any tickets."])
         expect(UserVars.repair_timer_snap).to eq(last_repair)
       end
 
@@ -523,11 +557,14 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
         bank_covers(false)
 
         expect { run_script }.to raise_error(SystemExit)
-        expect(steps).not_to include('give my iron.bracer to Catrox', 'get my Catrox ticket')
+        expect(before_check).not_to include('give my iron.bracer to Catrox', 'get my Catrox ticket')
+        expect(steps).not_to include('give my iron.bracer to Catrox')
+        expect(steps.count('give my ticket to Catrox')).to eq(repair_checks ? 1 : 0)
         expect(steps.grep(/\Adeposit/)).to be_empty
         expect(messages).to eq(["*** Could not repair your stone.mortar: Catrox asks 1250 copper and the bank couldn't cover it. Putting it back, unrepaired. ***",
+                                *(repair_checks ? ['*** Still carrying Catrox tickets: collecting them before the run ends. ***'] : []),
                                 'Could not walk back to Catrox for the rest of your gear. Stopping repair.',
-                                'Still carrying Catrox ticket for mail hauberk.',
+                                *still_carrying,
                                 "Once that is sorted out, run ;#{script_name} force to finish repairing and collect any tickets."])
         expect(UserVars.repair_timer_snap).to eq(last_repair)
       end
@@ -587,11 +624,11 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
       game['give my ticket to Catrox'] = ["That's not ready yet", 'takes your ticket']
 
       expect { run_script }.not_to raise_error
-      expect(steps.last(8)).to eq([
-                                    'get my Catrox ticket', 'walk to 19093',
-                                    'give my ticket to Catrox', 'pause 30', 'give my ticket to Catrox', 'empty hands',
-                                    'get my Catrox ticket', 'sort auto head'
-                                  ])
+      expect(steps.last(8 + last_check.size)).to eq([
+                                                      'get my Catrox ticket', 'walk to 19093',
+                                                      'give my ticket to Catrox', 'pause 30', 'give my ticket to Catrox', 'empty hands',
+                                                      'get my Catrox ticket', *last_check, 'sort auto head'
+                                                    ])
       expect(messages).to be_empty
       expect(UserVars.repair_timer_snap).to be_within(5).of(Time.now)
     end
@@ -606,11 +643,11 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
       expect(steps).to include('deposit all but 3 copper in Crossing')
       expect(steps.last(2)).to eq(['look at my first Catrox ticket', 'look at my second Catrox ticket'])
       expect(steps).not_to include('sort auto head')
-      expect(messages).to eq([
-                               'Your Catrox ticket was still not ready after 20 minutes. Stopping repair.',
-                               'Still carrying Catrox ticket for stone mortar.',
-                               "Once that is sorted out, run ;#{script_name} force to finish repairing and collect any tickets."
-                             ])
+      expect(stop_messages).to eq([
+                                    'Your Catrox ticket was still not ready after 20 minutes. Stopping repair.',
+                                    'Still carrying Catrox ticket for stone mortar.',
+                                    "Once that is sorted out, run ;#{script_name} force to finish repairing and collect any tickets."
+                                  ])
       expect(UserVars.repair_timer_snap).to eq(last_repair)
     end
   end
@@ -635,6 +672,7 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
                             'wear standard set', 'empty hands',
                             'withdraw 20000 copper in Crossing',
                             'walk to 19093',
+                            *stop_check,
                             'look at my first Catrox ticket'
                           ])
       expect(messages).to eq([
@@ -691,7 +729,7 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
     it 'puts each in the crafting container by its forging_tools entry, with no belt set' do
       expect { run_script('force') }.not_to raise_error
 
-      expect(after_first_ticket).to eq(collected + ['sort auto head'])
+      expect(after_first_ticket).to eq(collected + [*last_check, 'sort auto head'])
     end
 
     it 'ties each to the forging belt whose entry names it' do
@@ -703,7 +741,7 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
         [
           'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'tie tong to tool belt',
           'get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'tie bellow to tool belt',
-          'get my Catrox ticket', 'sort auto head'
+          'get my Catrox ticket', *last_check, 'sort auto head'
         ]
       )
     end
@@ -719,7 +757,7 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
 
       expect { run_script('force') }.not_to raise_error
 
-      expect(after_first_ticket).to eq(['get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'crafting-stow pickaxe in duffel bag', 'get my Catrox ticket', 'sort auto head'])
+      expect(after_first_ticket).to eq(['get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'crafting-stow pickaxe in duffel bag', 'get my Catrox ticket', *last_check, 'sort auto head'])
     end
 
     # The stone mortar is gear, and alchemy_tools names a mortar too: gear wins.
@@ -733,7 +771,7 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
 
       expect { run_script('force') }.not_to raise_error
 
-      expect(after_first_ticket).to eq(['get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'empty hands', 'get my Catrox ticket', 'sort auto head'])
+      expect(after_first_ticket).to eq(['get my Catrox ticket', 'walk to 19093', 'give my ticket to Catrox', 'empty hands', 'get my Catrox ticket', *last_check, 'sort auto head'])
     end
   end
 end
