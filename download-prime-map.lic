@@ -66,7 +66,7 @@ download_mapdb = proc {
   failed = true
   downloaded = false
   if XMLData.game =~ /^GS/i
-    if XMLData.game =~ /^GSF$|^GSPlat$/i
+    if XMLData.game =~ /^GSF$/i
       game = XMLData.game.downcase
     else
       game = 'gsiv'
