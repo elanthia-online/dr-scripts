@@ -221,7 +221,7 @@ class CrossingFavor
   # @param key [String] e.g. "favor_altar"
   # @return [Array<String>]
   def towns_with(data, key)
-    data.select { |_town, town| town.is_a?(Hash) && town.dig(key, 'id') }.keys
+    towns_where(data) { |town| town.dig(key, 'id') }
   end
 
   # {#favor_setting_problems} for orbs from favor_god's altar.
@@ -237,8 +237,13 @@ class CrossingFavor
       problems << "#{@hometown} has no #{favor_god} altar. #{where}"
       return problems
     end
+    aspect = theurgy['immortal_to_aspect'][favor_god]
+    unless aspect && theurgy['aspect_to_primer'][aspect]
+      problems << "base-theurgy gives no aspect or primer for #{favor_god}, so favor can't use the #{favor_god} altar: change favor_god."
+      return problems
+    end
     problems << 'water_holder is not set: set it to the container you carry holy water in (a vial or chalice), and carry one.' unless @settings.water_holder
-    problems << "#{@hometown} has no primer seller, so keep a #{theurgy['immortal_to_aspect'][favor_god]} primer on you or set favor_town to another town." unless town['primer_npc']
+    problems << "#{@hometown} has no primer seller, so keep a #{aspect} primer on you or set favor_town to another town." unless town['primer_npc']
     problems << "#{@hometown} has no holy water source, so fill your water holder yourself or set favor_town to another town." unless town['holy_water']
     problems
   end

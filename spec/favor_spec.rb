@@ -809,12 +809,14 @@ RSpec.describe CrossingFavor do
   end
 
   describe '#favor_setting_problems' do
+    # As get_data gives it: an OpenStruct.
     let(:towns) do
-      {
-        'Shard'     => { 'favor_altar' => { 'id' => 11_381 }, 'favor_puzzle' => { 'id' => 12_413 } },
-        'Crossing'  => { 'favor_altar' => { 'id' => 5865 }, 'favor_puzzle' => { 'id' => 1420 } },
-        'Fang Cove' => { 'bank' => {} }
-      }
+      OpenStruct.new(
+        'Shard'      => { 'favor_altar' => { 'id' => 11_381 }, 'favor_puzzle' => { 'id' => 12_413 } },
+        'Crossing'   => { 'favor_altar' => { 'id' => 5865 }, 'favor_puzzle' => { 'id' => 1420 } },
+        'Fang Cove'  => { 'bank' => {} },
+        'Riverhaven' => { 'favor_altar' => { 'id' => 445 } }
+      )
     end
 
     def problems_for(town, **settings)
@@ -842,7 +844,7 @@ RSpec.describe CrossingFavor do
 
     it 'points a Fang Cove character at towns with a favor altar and a puzzle' do
       expect(problems_for('Fang Cove', favor_goal: 50, favor_god: 'Hodierna')).to eq(
-        ['Fang Cove has no favor altar to place orbs on: set favor_town to one of Shard, Crossing.',
+        ['Fang Cove has no favor altar to place orbs on: set favor_town to one of Shard, Crossing, Riverhaven.',
          'Fang Cove has no favor puzzle: set favor_town to one of Shard, Crossing, or turn on use_favor_altars.']
       )
     end
@@ -851,6 +853,12 @@ RSpec.describe CrossingFavor do
       problems = problems_for('Crossing', favor_goal: 50, favor_god: 'kuniyo', use_favor_altars: true, water_holder: 'vial')
 
       expect(problems).to eq(["Crossing has no Kuniyo altar. Kuniyo's altars are in Shard: set favor_town to one, or change favor_god."])
+    end
+
+    it 'does not call a set-up ready whose Immortal has no aspect for the primer (Alduath in Riverhaven)' do
+      problems = problems_for('Riverhaven', favor_goal: 50, favor_god: 'Alduath', use_favor_altars: true, water_holder: 'vial')
+
+      expect(problems).to eq(["base-theurgy gives no aspect or primer for Alduath, so favor can't use the Alduath altar: change favor_god."])
     end
 
     it 'says an unknown favor town is unknown' do
