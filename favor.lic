@@ -624,14 +624,23 @@ class CrossingFavor
   end
 
   # Gets the water holder into hand, unless it is there, and keeps its id.
+  # A holder that won't come into hand but is worn (a waterskin, say) is
+  # used where it is, by its worn id, as the run used it before it checked
+  # the GET.
   #
-  # @return [Boolean] false when it could not be got
+  # @return [Boolean] false when it is neither got nor worn
   def hold_water_holder
     @holder_id = DRCI.held_id(@water_holder)
     return true if @holder_id
-    return false unless DRCI.get_item?(@water_holder)
 
-    @holder_id = DRCI.held_id(@water_holder)
+    if DRCI.get_item?(@water_holder)
+      @holder_id = DRCI.held_id(@water_holder)
+      return true
+    end
+    return false unless DRCI.wearing?(@water_holder)
+
+    worn = DRCI.worn_ref(@water_holder)
+    @holder_id = worn.delete_prefix('#') if worn.start_with?('#')
     true
   end
 

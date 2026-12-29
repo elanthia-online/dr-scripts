@@ -881,6 +881,26 @@ RSpec.describe CrossingFavor do
       expect([UserVars.favor_orb_id, UserVars.favor_orb_god]).to eq(%w[4242 Hodierna])
     end
 
+    it 'uses a worn water holder by its worn id when it will not come into hand' do
+      instance = build_instance(water_holder: 'waterskin')
+      $worn_items = [OpenStruct.new(name: 'leather waterskin', noun: 'waterskin', id: '777')]
+      allow(DRCI).to receive(:get_item?).with('waterskin').and_return(false)
+      allow(DRCI).to receive(:wearing?).with('waterskin').and_return(true)
+      sent = bput_replying('You fill your waterskin with some water.')
+
+      instance.get_water
+
+      expect(sent).to eq(['fill #777 with water from fountain'] * 3)
+    end
+
+    it 'still stops when the water holder is neither got nor worn' do
+      allow(DRCI).to receive(:get_item?).and_return(false)
+      allow(DRCI).to receive(:wearing?).and_return(false)
+
+      expect { instance.get_water }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/Could not find your chalice \(water_holder\)/)
+    end
+
     it 'does not forget the remembered orb when the hands show no orb id' do
       UserVars.favor_orb_id = '131285072'
 
