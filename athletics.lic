@@ -221,7 +221,7 @@ class Athletics
       xp_before_climb = DRSkill.getxp('Athletics')
       stalled = false
       too_hard_at_easiest = false
-      result = DRC.bput("climb practice #{@settings.climbing_rope_adjective} rope", 'You begin to practice ', 'you mime a convincing climb while pulling the rope hand over hand', 'Directing your attention toward your rope', 'Allows you to climb various things like a tree', 'But you aren\'t holding', 'You should stop practicing')
+      result = DRC.bput("climb practice #{rope_ref}", 'You begin to practice ', 'you mime a convincing climb while pulling the rope hand over hand', 'Directing your attention toward your rope', 'Allows you to climb various things like a tree', 'But you aren\'t holding', 'You should stop practicing')
       Athletics.climbing = true if CLIMB_STARTED.match?(result.to_s)
       case result
       when /you mime/
@@ -276,6 +276,21 @@ class Athletics
     DRCI.stow_hands
   end
 
+  # The held rope as "#<id>", or nil when no hand holds a rope with an id.
+  # Every command for a rope in hand names it by id: its name changes while it
+  # is animated ("You recall that music activates the enchantment on your
+  # knotted rope", STUDY #<id>, 2026-12-29).
+  def held_rope_ref
+    rope = [GameObj.right_hand, GameObj.left_hand].find { |hand| hand&.noun == 'rope' && hand.id }
+    rope && "##{rope.id}"
+  end
+
+  # What a rope command names: the held rope by id, else the adjective and noun
+  # (the first GET from storage, before the rope is in hand).
+  def rope_ref
+    held_rope_ref || "#{@settings.climbing_rope_adjective} rope"
+  end
+
   # The climbing rope's entry in the gear: list, or nil when it isn't listed.
   # It is matched like any gear item, against "<climbing_rope_adjective> rope".
   def rope_gear_item
@@ -298,19 +313,43 @@ class Athletics
 
     case DRC.bput("get #{@settings.climbing_rope_adjective} rope", 'You are already holding that', 'You get', 'What were you', 'But that is already')
     when 'But that is already'
-      DRC.bput("remove my #{@settings.climbing_rope_adjective} rope", 'You remove')
+      DRC.bput("remove #{worn_rope_ref}", 'You remove')
     end
     true
   end
 
-  # Puts the rope back where its gear: entry keeps it. When that fails, or the
-  # rope isn't in gear:, the STOW of everything still in hand takes it.
+  # A worn rope by id from the worn-item list, else "my <adjective> rope".
+  def worn_rope_ref
+    adjective = @settings.climbing_rope_adjective
+    rope = Array(GameObj.inv).find { |item| item.noun == 'rope' && item.name.to_s.include?(adjective.to_s) && item.id }
+    rope ? "##{rope.id}" : "my #{adjective} rope"
+  end
+
+  # Puts the held rope away by id: where its gear: entry keeps it (worn, tied
+  # or in a container), else with STOW. When a gear: put-away fails, the STOW
+  # of everything still in hand takes it.
   def put_away_rope
+    ref = held_rope_ref
+    return unless ref
+
     rope = rope_gear_item
-    return unless rope && DRCI.in_hands?(rope)
-    return if @equipment_manager.stow_gear_item(rope)
+    return DRCI.stow_item?(ref) unless rope
+    return if put_rope_where_gear_keeps?(rope, ref)
 
     DRC.message("Athletics: could not put your climbing rope where your gear: entry keeps it. Stowing it instead.")
+  end
+
+  # Same order as EquipmentManager puts gear away: wear, tie, container, stow.
+  def put_rope_where_gear_keeps?(rope, ref)
+    if rope.worn
+      DRCI.wear_item?(ref)
+    elsif rope.tie_to
+      DRCI.tie_item?(ref, rope.tie_to)
+    elsif rope.container
+      DRCI.put_away_item?(ref, rope.container)
+    else
+      DRCI.stow_item?(ref)
+    end
   end
 
   # Sends STOP CLIMB only when a practice climb may still be running.
@@ -322,7 +361,7 @@ class Athletics
   end
 
   def check_rope?
-    DRC.bput("study #{@settings.climbing_rope_adjective} rope", 'You\'re certain you can')
+    DRC.bput("study #{rope_ref}", 'You\'re certain you can')
     pause 1
     if Flags['climbing-dead-rope'] && !Flags['climbing-live-rope']
       DRC.message('Your rope is dead tired! Get a better one, you poor slob!')

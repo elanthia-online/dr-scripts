@@ -259,6 +259,66 @@ RSpec.describe Athletics do
     end
   end
 
+  # The rope's name changes while it is animated, so every command for a rope
+  # in hand names it by id. Verbatim, 2026-12-29: "CLIMB PRACTICE #136694032"
+  # -> "Directing your attention toward your rope, the ends immediately begin
+  # twitching."; "STUDY #136694032" -> "You recall that music activates the
+  # enchantment on your knotted rope ...".
+  describe 'rope references' do
+    let(:athletics) do
+      described_class.allocate.tap do |a|
+        a.instance_variable_set(:@settings, OpenStruct.new(climbing_rope_adjective: 'climbing'))
+      end
+    end
+
+    it 'names the rope in the right hand by its id' do
+      $hand_ids = { 'climbing rope' => '136694032' }
+      $right_hand = 'climbing rope'
+
+      expect(athletics.rope_ref).to eq('#136694032')
+    end
+
+    it 'names the rope in the left hand by its id' do
+      $hand_ids = { 'climbing rope' => '136694032' }
+      $left_hand = 'climbing rope'
+
+      expect(athletics.rope_ref).to eq('#136694032')
+    end
+
+    it 'keeps the id when the rope shows as a knotted rope' do
+      $hand_ids = { 'knotted rope' => '136694032' }
+      $right_hand = 'knotted rope'
+
+      expect(athletics.rope_ref).to eq('#136694032')
+    end
+
+    it 'falls back to the adjective and noun when no hand holds a rope' do
+      $hand_ids = { 'copper zills' => '555' }
+      $right_hand = 'copper zills'
+
+      expect(athletics.held_rope_ref).to be_nil
+      expect(athletics.rope_ref).to eq('climbing rope')
+    end
+
+    it 'falls back to the adjective and noun when the held rope has no id' do
+      $right_hand = 'climbing rope'
+
+      expect(athletics.rope_ref).to eq('climbing rope')
+    end
+
+    it 'removes a worn rope by its id' do
+      $worn_items = [OpenStruct.new(name: 'thickly woven stoneskin tweed climbing rope', noun: 'rope', id: '136694032')]
+
+      expect(athletics.worn_rope_ref).to eq('#136694032')
+    end
+
+    it 'removes a worn rope by name when the worn list does not have it' do
+      $worn_items = [OpenStruct.new(name: 'heavy rope', noun: 'rope', id: '42')]
+
+      expect(athletics.worn_rope_ref).to eq('my climbing rope')
+    end
+  end
+
   # Held items (held_athletics_items) make a climb harder, but the rope needs
   # both hands, so they are only taken out for routines #train picks over it.
   describe '#trains_with_rope?' do
@@ -536,17 +596,41 @@ RSpec.describe Athletics do
         end
       end
 
-      context 'when the rope is not in the gear list' do
+      # Every command for the rope in hand names it by id (see 'rope references').
+      context 'when the rope is in hand' do
         let(:learn_on_climb) { -> { Harness::DRSkill._set_xp('Athletics', DRSkill.getxp('Athletics') + 10) } }
 
-        it 'gets it with a plain GET and leaves it to STOW, as before' do
-          equipment_manager = Harness::EquipmentManager.new
-          allow(EquipmentManager).to receive(:new).and_return(equipment_manager)
-          allow(equipment_manager).to receive(:stow_gear_item)
+        before do
+          $hand_ids = { 'climbing rope' => '136694032' }
+          $right_hand = 'climbing rope'
+          allow(DRCI).to receive(:stow_item?).and_return(true)
+        end
+
+        it 'studies and climbs it by id' do
+          athletics.train_with_rope(true)
+
+          expect(DRC).to have_received(:bput).with('study #136694032', any_args).at_least(:once)
+          expect(DRC).not_to have_received(:bput).with('study climbing rope', any_args)
+          expect(climb_commands).to all(eq('climb practice #136694032'))
+          expect(climb_commands.size).to eq(3)
+        end
+
+        it 'stows it by id when it is not in the gear list' do
+          athletics.train_with_rope(true)
+
+          expect(DRCI).to have_received(:stow_item?).with('#136694032').once
+        end
+      end
+
+      context 'when no hand holds the rope at the end' do
+        let(:learn_on_climb) { -> { Harness::DRSkill._set_xp('Athletics', DRSkill.getxp('Athletics') + 10) } }
+
+        it 'gets it by name and puts nothing away by id' do
+          allow(DRCI).to receive(:stow_item?)
           athletics.train_with_rope(true)
 
           expect(DRC).to have_received(:bput).with('get climbing rope', any_args)
-          expect(equipment_manager).not_to have_received(:stow_gear_item)
+          expect(DRCI).not_to have_received(:stow_item?)
         end
       end
 
@@ -557,11 +641,14 @@ RSpec.describe Athletics do
         let(:order) { [] }
 
         before do
+          $hand_ids = { 'climbing rope' => '136694032' }
+          $right_hand = 'climbing rope'
           allow(EquipmentManager).to receive(:new).and_return(equipment_manager)
           allow(equipment_manager).to receive(:item_by_desc).with('climbing rope').and_return(rope)
           allow(equipment_manager).to receive(:get_item?).with(rope).and_return(true)
-          allow(equipment_manager).to receive(:stow_gear_item).with(rope) { order << :gear }
-          allow(DRCI).to receive(:in_hands?).with(rope).and_return(true)
+          allow(DRCI).to receive(:put_away_item?) { order << :gear }
+          allow(DRCI).to receive(:tie_item?) { order << :gear }
+          allow(DRCI).to receive(:wear_item?) { order << :gear }
           allow(DRCI).to receive(:stow_hands) { order << :stow }
         end
 
@@ -573,12 +660,38 @@ RSpec.describe Athletics do
           expect(climb_commands.size).to eq(3)
         end
 
-        it 'puts the rope back where its gear entry keeps it before stowing anything else' do
+        it 'puts the rope in its container by id before stowing anything else' do
           athletics.train_with_rope(true)
 
-          expect(equipment_manager).to have_received(:stow_gear_item).with(rope).once
+          expect(DRCI).to have_received(:put_away_item?).with('#136694032', "traveler's.pack").once
           expect(order.last(2)).to eq(%i[gear stow])
           expect(DRC).not_to have_received(:message)
+        end
+
+        it 'ties the rope by id when its gear entry has tie_to' do
+          rope.container = nil
+          rope.tie_to = 'toolbelt'
+          athletics.train_with_rope(true)
+
+          expect(DRCI).to have_received(:tie_item?).with('#136694032', 'toolbelt').once
+          expect(DRCI).not_to have_received(:put_away_item?)
+        end
+
+        it 'wears the rope by id when its gear entry is worn' do
+          rope.worn = true
+          athletics.train_with_rope(true)
+
+          expect(DRCI).to have_received(:wear_item?).with('#136694032').once
+          expect(DRCI).not_to have_received(:put_away_item?)
+        end
+
+        it 'wears the rope rather than tying it when its gear entry is worn and has tie_to, as EquipmentManager does' do
+          rope.worn = true
+          rope.tie_to = 'toolbelt'
+          athletics.train_with_rope(true)
+
+          expect(DRCI).to have_received(:wear_item?).with('#136694032').once
+          expect(DRCI).not_to have_received(:tie_item?)
         end
 
         it 'stops and says why when the rope cannot be got from there' do
@@ -590,7 +703,7 @@ RSpec.describe Athletics do
         end
 
         it 'falls back to STOW and says why when the rope cannot be put back there' do
-          allow(equipment_manager).to receive(:stow_gear_item).with(rope) do
+          allow(DRCI).to receive(:put_away_item?) do
             order << :gear
             false
           end
@@ -601,10 +714,10 @@ RSpec.describe Athletics do
         end
 
         it 'puts nothing back when the rope is no longer in hand' do
-          allow(DRCI).to receive(:in_hands?).with(rope).and_return(false)
+          $right_hand = nil
           athletics.train_with_rope(true)
 
-          expect(equipment_manager).not_to have_received(:stow_gear_item)
+          expect(DRCI).not_to have_received(:put_away_item?)
         end
       end
 
