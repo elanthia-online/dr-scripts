@@ -85,6 +85,7 @@ class CrossingFavor
     @altar_noun = altar['adjective']
     @aspect = theurgy['immortal_to_aspect'][immortal]
     @primer_number = theurgy['aspect_to_primer'][@aspect]
+    give_up("base-theurgy gives no aspect or primer for #{immortal}, so favor can't use the #{immortal} altar, exiting.") unless @aspect && @primer_number
     @npc_name = @data['primer_npc']
     @water_source = @data['holy_water']
     @water_holder = @settings.water_holder
@@ -116,7 +117,18 @@ class CrossingFavor
   # @param immortal [String] e.g. "Kuniyo"
   # @return [Array<String>]
   def towns_with_altar(theurgy, immortal)
-    theurgy.select { |_town, data| data.is_a?(Hash) && data['favor_altars'].is_a?(Hash) && data['favor_altars'].dig(immortal, 'id') }.keys
+    towns_where(theurgy) { |town| town['favor_altars'].is_a?(Hash) && town['favor_altars'].dig(immortal, 'id') }
+  end
+
+  # The towns in town or theurgy data whose entry passes the block.
+  # get_data gives an OpenStruct, whose keys come back as symbols; YAML
+  # anchor entries such as "_P5 Shared" are not towns.
+  #
+  # @param data [OpenStruct, Hash] get_data('town') or get_data('theurgy')
+  # @yieldparam town [Hash] a town's entry
+  # @return [Array<String>]
+  def towns_where(data)
+    data.to_h.filter_map { |name, town| name.to_s if !name.to_s.start_with?('_') && town.is_a?(Hash) && yield(town) }
   end
 
   # The altar as commands name it: "wood altar", or just "altar" when the
@@ -301,7 +313,7 @@ class CrossingFavor
     give_up('Set favor_god to the neutral Immortal whose favor you want from the favor puzzle, exiting.') unless @settings.favor_god
     puzzle = @hometown_data && @hometown_data['favor_puzzle']
     unless puzzle && puzzle['id']
-      towns = get_data('town').select { |_town, data| data.is_a?(Hash) && data.dig('favor_puzzle', 'id') }.keys
+      towns = towns_where(get_data('town')) { |town| town.dig('favor_puzzle', 'id') }
       give_up("#{@hometown} has no favor puzzle. Set favor_town to a town that has one (#{towns.join(', ')}), exiting.")
     end
     walk_or_give_up(puzzle['id'], 'the favor puzzle')

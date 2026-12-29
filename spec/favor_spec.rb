@@ -32,9 +32,10 @@ RSpec.describe CrossingFavor do
 
   let(:instance) { build_instance }
 
-  # base-theurgy, cut down to what the altar lookups read.
+  # base-theurgy, cut down to what the altar lookups read, as get_data
+  # gives it: an OpenStruct, whose select and keys are not a Hash's.
   let(:theurgy) do
-    {
+    OpenStruct.new(
       'immortal_to_aspect' => { 'Kuniyo' => 'wolverine', 'Phelim' => 'raven' },
       'aspect_to_primer'   => { 'wolverine' => 205, 'raven' => 101 },
       'Shard'              => {
@@ -45,8 +46,12 @@ RSpec.describe CrossingFavor do
         'primer_npc'   => 'theurgist',
         'holy_water'   => { 'id' => 8183, 'noun' => 'fountain' }
       },
-      'Rossman\'s Landing' => { 'favor_altars' => { 'Hodierna' => { 'id' => 1, 'adjective' => 'oak' } } }
-    }
+      'Rossman\'s Landing' => { 'favor_altars' => { 'Hodierna' => { 'id' => 1, 'adjective' => 'oak' } } },
+      # A YAML anchor entry, not a town (base-theurgy's "_P5 Shared").
+      '_P5 Shared'         => { 'favor_altars' => { 'Kuniyo' => { 'id' => 9, 'adjective' => 'stone' } } },
+      # An altar for an Immortal with no aspect (Riverhaven's Alduath).
+      'Riverhaven'         => { 'favor_altars' => { 'Alduath' => { 'id' => 12_057, 'adjective' => 'yew' } }, 'primer_npc' => 'shaman' }
+    )
   end
 
   before do
@@ -93,6 +98,14 @@ RSpec.describe CrossingFavor do
       expect { instance.prepare_altar('Kuniyo') }.to raise_error(SystemExit)
       expect(DRC).to have_received(:message).with('Valid Immortals in Rossman\'s Landing: Hodierna')
       expect(DRC).to have_received(:message).with('Kuniyo has favor altars in: Shard. Set favor_town to one of them.')
+    end
+
+    it 'stops with a message, not a crash, for an altar whose Immortal has no aspect in the data' do
+      instance = build_instance(hometown: 'Riverhaven')
+      allow(instance).to receive(:get_data).with('theurgy').and_return(theurgy)
+
+      expect { instance.prepare_altar('Alduath') }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/no aspect or primer for Alduath/)
     end
 
     it 'stops with a message, not a crash, in a town with no altar data at all (Fang Cove)' do
@@ -377,7 +390,7 @@ RSpec.describe CrossingFavor do
   # #use_puzzle -- missing settings or puzzle stop with a message
   # ===========================================================================
   describe '#use_puzzle' do
-    let(:towns) { { 'Crossing' => { 'favor_puzzle' => { 'id' => 1420 } }, 'Fang Cove' => {} } }
+    let(:towns) { OpenStruct.new('Crossing' => { 'favor_puzzle' => { 'id' => 1420 } }, 'Fang Cove' => {}) }
 
     before { allow(instance).to receive(:get_data).with('town').and_return(towns) }
 
