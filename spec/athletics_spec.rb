@@ -814,16 +814,49 @@ RSpec.describe Athletics do
           expect(climb_commands.size).to eq(3)
         end
 
-        it 'plays an easier song after the game says the climb is too difficult' do
-          climb_hearing('This climb is too difficult for you.')
+        # One climb reaches the goal, so later finished climbs can't move the song.
+        context 'within a single climb' do
+          let(:learn_on_climb) { -> { Harness::DRSkill._set_xp('Athletics', DRSkill.getxp('Athletics') + 30) } }
 
-          expect(UserVars.climbing_song).to eq('tarantella halt')
-        end
+          before { allow(athletics).to receive(:climbing_stalled?).and_call_original }
 
-        it 'plays a harder song after the game says the climb is no challenge' do
-          climb_hearing('<pushBold/>This climb is no challenge at all, so you stop practicing.')
+          it 'plays an easier song after the game says the climb is too difficult' do
+            climb_hearing('This climb is too difficult for you.')
 
-          expect(UserVars.climbing_song).to eq('bolero halt')
+            expect(UserVars.climbing_song).to eq('tarantella halt')
+          end
+
+          it 'plays a harder song after the game says the climb is no challenge' do
+            climb_hearing('<pushBold/>This climb is no challenge at all, so you stop practicing.')
+
+            expect(UserVars.climbing_song).to eq('bolero halt')
+            expect(athletics).not_to have_received(:climbing_stalled?)
+          end
+
+          it 'tries one song harder after a climb that finished' do
+            climb_hearing('Roundtime: 1 sec.')
+
+            expect(UserVars.climbing_song).to eq('bolero halt')
+            expect(athletics).to have_received(:climbing_stalled?).once
+          end
+
+          [
+            '[General][Mallory] "This climb is too difficult"',
+            '<pushStream id="thoughts"/>[General][Mallory] "This climb is too difficult"<popStream/>',
+            'Mallory says, "This climb is no challenge at all, so you stop practicing"',
+            %(<preset id='speech'>Mallory says</preset>, "This climb is no challenge at all, so you stop practicing"),
+            'Mallory whispers, "This climb is too difficult"',
+            '<pushStream id="whispers"/><preset id="whisper">Mallory whispers,</preset> "This climb is no challenge at all, so you stop practicing"<popStream/>'
+          ].each do |line|
+            # Ignored: the climb ends on the game's own finish line (the stall
+            # check runs), and only the after-finish probe moves the song.
+            it "ignores the line when another player sends: #{line}" do
+              climb_hearing(line)
+
+              expect(athletics).to have_received(:climbing_stalled?).once
+              expect(UserVars.climbing_song).to eq('bolero halt')
+            end
+          end
         end
 
         context 'when the climber is at the bottom of the song ladder' do
@@ -832,11 +865,36 @@ RSpec.describe Athletics do
 
           before { Harness::DRSkill._set_rank('Athletics', 12) }
 
-          it 'starts on off-key scales' do
+          it 'starts on off-key scales and tries one song harder after each finished climb' do
+            played = []
+            allow(DRC).to receive(:play_song?) { played << UserVars.climbing_song }
             climb_hearing('Roundtime: 1 sec.')
 
-            expect(UserVars.climbing_song).to eq('scales off-key')
+            expect(played).to eq(['scales off-key', 'scales halt', 'scales'])
             expect(climb_commands.size).to eq(3)
+          end
+
+          # Verbatim 2026-12-29: at 28 ranks, off-key scales climbs finished for
+          # two minutes each and never said "no challenge".
+          it 'goes back to the last song that worked after a too-difficult probe and stops probing' do
+            played = []
+            allow(DRC).to receive(:play_song?) { played << UserVars.climbing_song }
+            lines = [finish_line, too_hard_line, finish_line, finish_line]
+            allow(DRC).to receive(:bput) do |command, *_matches|
+              next "You're certain you can" unless command.start_with?('climb practice')
+
+              climb_commands << command
+              raise 'kept climbing past the goal' if climb_commands.size > 10
+
+              Harness::DRSkill._set_xp('Athletics', DRSkill.getxp('Athletics') + 10) unless lines[climb_commands.size - 1] == too_hard_line
+              incoming << lines[climb_commands.size - 1]
+              'Directing your attention toward your rope'
+            end
+            allow(athletics).to receive(:pause) { deliver(incoming.shift) unless incoming.empty? }
+            athletics.train_with_rope(true)
+
+            expect(played).to eq(['scales off-key', 'scales halt', 'scales off-key', 'scales off-key'])
+            expect(UserVars.climbing_song).to eq('scales off-key')
           end
 
           it 'steps down from halting scales to off-key scales and keeps training' do
@@ -859,21 +917,6 @@ RSpec.describe Athletics do
             # "...so you stop practicing." The game ended the climb itself.
             expect(DRC).not_to have_received(:bput).with('stop climb', any_args)
             expect(described_class.climbing).to be false
-          end
-        end
-
-        [
-          '[General][Mallory] "This climb is too difficult"',
-          '<pushStream id="thoughts"/>[General][Mallory] "This climb is too difficult"<popStream/>',
-          'Mallory says, "This climb is no challenge at all, so you stop practicing"',
-          %(<preset id='speech'>Mallory says</preset>, "This climb is no challenge at all, so you stop practicing"),
-          'Mallory whispers, "This climb is too difficult"',
-          '<pushStream id="whispers"/><preset id="whisper">Mallory whispers,</preset> "This climb is no challenge at all, so you stop practicing"<popStream/>'
-        ].each do |line|
-          it "keeps the song when another player sends: #{line}" do
-            climb_hearing(line)
-
-            expect(UserVars.climbing_song).to eq('tarantella')
           end
         end
 

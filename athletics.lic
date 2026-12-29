@@ -200,6 +200,7 @@ class Athletics
     seed_climbing_song(perform_data.climbing_song_ranks)
     echo "UserVars.climbing_song: #{UserVars.climbing_song}" if UserVars.athletics_debug
     @climbs_without_progress = 0
+    @probe_harder_song = true
 
     Flags.add('climbing-finished', "#{LINE_START}You finish practicing your climbing", "#{LINE_START}The rope's will quickly fades away", "#{LINE_START}Your focus diverts away from the rope")
     Flags.add('climbing-too-hard', "#{LINE_START}This climb is too difficult")
@@ -233,6 +234,7 @@ class Athletics
           if Flags['climbing-finished']
             Athletics.climbing = false
             stalled = climbing_stalled?(xp_before_climb)
+            probe_harder_song unless stalled
             break
           end
 
@@ -243,6 +245,7 @@ class Athletics
             DRC.stop_playing
             too_hard_at_easiest = easiest_climbing_song?
             offset_climbing_song(-1) unless too_hard_at_easiest
+            @probe_harder_song = false
             break
           elsif Flags['climbing-too-easy']
             Flags.reset('climbing-too-easy')
@@ -393,6 +396,19 @@ class Athletics
   def climbing_song_for_rank(climbing_song_ranks)
     rank = DRSkill.getrank('Athletics').to_i
     climbing_song_ranks.select { |min_rank, _song| rank >= min_rank }.max_by(&:first).last
+  end
+
+  # Tries one song harder after a climb that finished. The game doesn't say a
+  # finished climb was too easy ("This climb is no challenge at all" appears in
+  # no recorded log), so without this the song never rises with rank: a 28-rank
+  # climber stayed on off-key scales, the easiest song. Once a climb is too
+  # difficult the song steps back down and stays there for the rest of the run,
+  # so each run costs at most one too-difficult climb (about 15 seconds).
+  def probe_harder_song
+    return unless @probe_harder_song
+
+    UserVars.climbing_song_offset = true
+    offset_climbing_song(1)
   end
 
   # True when the climbing song is the easiest one on the song list, so a
