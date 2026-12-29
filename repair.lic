@@ -1275,10 +1275,18 @@ class Repair
     # @param held [Boolean] the item is already in hand (back from the bank): give
     #   it by name without getting it first
     # @return [Boolean]
-    # @raise [SystemExit] when the walk back from the bank fails (#repair_short_of_coin)
+    # @raise [SystemExit] when the walk back from the bank fails (#repair_short_of_coin),
+    #   or you are not with the repairer and cannot get back to it (#with_repairer?)
     def repair(repairer, item, repeat = false, coin_fetched: false, held: false)
       return true unless repairer
       return true unless item
+
+      # Nothing comes off, and nothing is given, away from the repairer
+      # (#with_repairer?): what is already in hand goes back first.
+      if @repair_room && !with_repairer?(repairer, @repair_room)
+        put_away_item(item) if repeat || held
+        stop_repair(away_from_repairer(repairer, @repair_room))
+      end
 
       DRC.release_invisibility
       if repeat
@@ -1511,7 +1519,7 @@ class Repair
         stop_repair("Could not walk to #{name} (room #{repairer['id']}) to hand in your #{ticket_of(name)}.") unless DRCT.walk_to(repairer['id'])
         # pick_up reaches here without #repair, which releases it before each hand-in.
         DRC.release_invisibility
-        stop_repair("Could not hand in your #{ticket_of(name)} (holding #{held_items}).") unless turn_in_ticket(name)
+        stop_repair("Could not hand in your #{ticket_of(name)} (holding #{held_items}).") unless turn_in_ticket(name, room: repairer['id'])
         stop_repair(put_away_problem) unless put_away_returned?(held_before)
         true
       when *TICKET_GONE
@@ -1530,15 +1538,21 @@ class Repair
     # not ready after TICKET_WAIT_TRIES waits, stops the run (stop_repair), so the timer is
     # not reset and the ticket is named among those still carried.
     #
+    # Each give is made with the repairer (#with_repairer?): a run walked away
+    # between gives (another script moving you, or the wait for a ticket that is
+    # not ready) goes back first, and stops if it can't.
+    #
     # @param repairer [String] the repairer's name
     # @param failed [Boolean] give with a bare GIVE (the game asked not to name the object)
+    # @param room [Integer, nil] the repairer's room; nil gives without checking
     # @return [Boolean] true when the ticket was taken; false on a reply it
     #   does not know (or none), or a second request for a bare GIVE
     # @raise [SystemExit] when the ticket is still not ready after
-    #   TICKET_WAIT_TRIES waits
-    def turn_in_ticket(repairer, failed = false)
+    #   TICKET_WAIT_TRIES waits, or you can't stay with the repairer
+    def turn_in_ticket(repairer, failed = false, room: nil)
       waits = 0
       loop do
+        stop_repair(away_from_repairer(repairer, room)) if room && !with_repairer?(repairer, room)
         if failed
           command = bare_give(repairer, DRC.right_hand_noun == 'ticket')
         else
@@ -1680,6 +1694,64 @@ class Repair
     def bare_give(repairer, in_right_hand)
       fput('swap') unless in_right_hand
       "give #{repairer}"
+    end
+  end
+
+  # Being with the repairer before anything is handed in. Another script can
+  # walk you away in the middle of a run (a t2 block's restock or hunting run,
+  # started while ;repair was running), and a GIVE then reaches no one: the
+  # item taken off for it is put away unrepaired, and the next one comes off
+  # wherever you are. Logged 2026-12-30: "give my greatsword to Verrys" with
+  # the character in a hunting zone, its armour still at the repairer.
+  module Presence
+    # Walks back to the repairer one check makes before it stops. A walk that
+    # does not end with the repairer there twice running means something keeps
+    # moving you, or the repairer is not there: the run stops rather than
+    # hand anything in.
+    WALK_BACKS = 2
+
+    # Whether you are with the repairer, walking back to its room first when
+    # you are somewhere else (up to WALK_BACKS times; in its room without the
+    # repairer there, it does not walk). "With" is in its room and the
+    # repairer listed among the room's NPCs (DRRoom.npcs, from the room
+    # objects the game sends, e.g. "You also see Crafty Lady Verrys ..."
+    # read as "Verrys").
+    #
+    # @param name [String] the repairer's name, as base-town.yaml gives it
+    # @param room [Integer] the repairer's room
+    # @return [Boolean] false when a walk back fails or still leaves you away
+    def with_repairer?(name, room)
+      WALK_BACKS.times do
+        return true if repairer_here?(name, room)
+        # In its room without it: no walk brings the repairer back.
+        return false if Room.current&.id == room
+
+        DRC.message("*** Not with #{name} (room #{room}): walking back before handing anything in. ***")
+        return false unless DRCT.walk_to(room)
+      end
+      repairer_here?(name, room)
+    end
+
+    # @param name [String] the repairer's name
+    # @param room [Integer] the repairer's room
+    # @return [Boolean] whether you are in its room with the repairer listed there
+    def repairer_here?(name, room)
+      Room.current&.id == room && DRRoom.npcs.any? { |npc| npc.to_s.casecmp?(name) }
+    end
+
+    # The problem a stop names when with_repairer? is false: you are somewhere
+    # else, or in the room without the repairer.
+    #
+    # @param name [String] the repairer's name
+    # @param room [Integer] the repairer's room
+    # @return [String]
+    def away_from_repairer(name, room)
+      if Room.current&.id == room
+        "#{name} is not in room #{room}; nothing more was handed in."
+      else
+        "Could not stay with #{name} in room #{room} (now in room #{Room.current&.id.inspect}); " \
+          'another script may be walking you elsewhere. Nothing more was handed in.'
+      end
     end
   end
 
@@ -1907,7 +1979,7 @@ class Repair
   PERFORMANCE_SCRIPT = 'performance'
 
   # The units above, mixed in so their methods are Repair's own.
-  UNITS = [Words, Tools, Town, Repairers, Schedule, Money, HandIn, Tickets, Hands, SelfRepair].freeze
+  UNITS = [Words, Tools, Town, Repairers, Schedule, Money, HandIn, Tickets, Hands, Presence, SelfRepair].freeze
   UNITS.each { |unit| include unit }
 
   # Lich keeps Repair between runs and runs this body again on each start, so

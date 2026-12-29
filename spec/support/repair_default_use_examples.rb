@@ -66,6 +66,9 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
   # Game replies per command, in order; a command with none left gets no
   # reply (DRC.bput's '' after its timeout).
   let(:game) { {} }
+  # The room the last walk ended in (nil before any walk), and the repairers
+  # base-town.yaml puts there: what repair.lic checks before each give.
+  let(:location) { { room: nil } }
   # What each ticket handed in brings back, in order; then the stone mortar.
   let(:returned_items) { [] }
 
@@ -106,8 +109,11 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
     end
     allow(DRCT).to receive(:walk_to) do |room|
       step("walk to #{room}")
+      location[:room] = room
       true
     end
+    allow(Room).to receive(:current) { OpenStruct.new(id: location[:room]) }
+    allow(DRRoom).to receive(:npcs) { repairers_in(location[:room]) }
     allow(DRCM).to receive(:ensure_copper_on_hand) do |copper, settings, town = nil|
       step("withdraw #{copper} copper in #{town || settings.hometown}")
       true
@@ -169,6 +175,13 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
   # waits for the way DRC.bput does: the first pattern that matches gives
   # back the text it matched, nothing that matches gives ''. A ticket got
   # goes into the right hand, and a ticket handed in brings the item back.
+  # The names of the repairers base-town.yaml puts in the room.
+  def repairers_in(room)
+    town_data.values.grep(Hash).flat_map do |data|
+      [data['repairers'], data['metal_repair'], data['leather_repair']].flatten.compact
+    end.select { |entry| entry.is_a?(Hash) && entry['id'] == room }.map { |entry| entry['name'] }.uniq
+  end
+
   def answer(command, patterns)
     line = Array(game[command]).shift.to_s
     $right_hand = 'Catrox ticket' if command.start_with?('get my') && line.start_with?('You get')
@@ -470,7 +483,9 @@ RSpec.shared_examples 'the repair default use' do |script_class, script_name|
       def walks_succeed(*results)
         allow(DRCT).to receive(:walk_to) do |room|
           step("walk to #{room}")
-          results.empty? || results.shift
+          walked = results.empty? || results.shift
+          location[:room] = room if walked
+          walked
         end
       end
 
