@@ -534,7 +534,10 @@ RSpec.describe CrossingFavor do
     # seconds every run, and the orb was never replaced.
     it 'gets a new orb in place of an unworthy one, and says to get rid of the old one' do
       bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [unworthy])
-      allow(instance).to receive(:get_orb) { UserVars.favor_orb_id = '131285072' }
+      allow(instance).to receive(:get_orb) do
+        UserVars.favor_orb_id = '131285072'
+        UserVars.favor_orb_god = 'Kuniyo'
+      end
 
       instance.check_favors
 
@@ -552,7 +555,20 @@ RSpec.describe CrossingFavor do
     end
 
     context 'with the orb favor took remembered by id' do
-      before { UserVars.favor_orb_id = '131285072' }
+      before do
+        UserVars.favor_orb_id = '131285072'
+        UserVars.favor_orb_god = 'Kuniyo'
+      end
+
+      it "leaves another Immortal's remembered orb alone and looks by name" do
+        UserVars.favor_orb_god = 'Meraud'
+        sent = bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [not_ready])
+
+        instance.check_favors
+
+        expect(sent).to eq(['favor', 'tap my Kuniyo orb', 'rub my Kuniyo orb'])
+        expect(UserVars.favor_orb_id).to eq('131285072')
+      end
 
       it 'taps and rubs that orb by id' do
         sent = bput_replying_to('favor' => [favors10], 'tap #131285072' => [tapped], 'rub #131285072' => [not_ready])
@@ -574,7 +590,10 @@ RSpec.describe CrossingFavor do
 
       it 'names the unworthy orb by id when it says to get rid of it' do
         bput_replying_to('favor' => [favors10], 'tap #131285072' => [tapped], 'rub #131285072' => [unworthy])
-        allow(instance).to receive(:get_orb) { UserVars.favor_orb_id = '131300000' }
+        allow(instance).to receive(:get_orb) do
+          UserVars.favor_orb_id = '131300000'
+          UserVars.favor_orb_god = 'Kuniyo'
+        end
 
         instance.check_favors
 
@@ -748,6 +767,7 @@ RSpec.describe CrossingFavor do
 
     it 'gets and puts the remembered orb by id, then forgets it' do
       UserVars.favor_orb_id = '131285072'
+      UserVars.favor_orb_god = 'Kuniyo'
       $hand_ids = { 'glowing Kuniyo orb' => '131285072' }
       allow(DRCI).to receive(:get_item?).with('#131285072') { $right_hand = 'glowing Kuniyo orb' }
       sent = bput_replying('As you start to place your Kuniyo orb on the altar it leaps from your hand')
@@ -755,11 +775,12 @@ RSpec.describe CrossingFavor do
       instance.place_orb
 
       expect(sent).to eq(['put #131285072 on altar'])
-      expect(UserVars.favor_orb_id).to be_nil
+      expect([UserVars.favor_orb_id, UserVars.favor_orb_god]).to eq([nil, nil])
     end
 
     it 'keeps the remembered orb when the altar does not take it' do
       UserVars.favor_orb_id = '131285072'
+      UserVars.favor_orb_god = 'Kuniyo'
       allow(DRCI).to receive(:get_item?).and_return(true)
       bput_replying('What were you referring to?')
 

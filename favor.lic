@@ -355,8 +355,8 @@ class CrossingFavor
   #   favor), or :no_reply
   def orb_state
     tap = DRC.bput("tap #{orb_ref}", ORB_TAPPED, *ITEM_MISSING)
-    if ITEM_MISSING.include?(tap) && UserVars.favor_orb_id
-      UserVars.favor_orb_id = nil
+    if ITEM_MISSING.include?(tap) && remembered_orb_id
+      forget_orb
       tap = DRC.bput("tap #{orb_ref}", ORB_TAPPED, *ITEM_MISSING)
     end
     return :missing if ITEM_MISSING.include?(tap)
@@ -375,7 +375,26 @@ class CrossingFavor
   #
   # @return [String]
   def orb_ref
-    UserVars.favor_orb_id ? "##{UserVars.favor_orb_id}" : "my #{@settings.favor_god} orb"
+    remembered_orb_id ? "##{remembered_orb_id}" : "my #{@settings.favor_god} orb"
+  end
+
+  # The id of the orb favor last took, when it is favor_god's orb: an orb
+  # taken for another Immortal (favor <Immortal>, or before favor_god
+  # changed) is never rubbed or placed for this one.
+  #
+  # @return [String, nil]
+  def remembered_orb_id
+    return nil unless UserVars.favor_orb_id && UserVars.favor_orb_god.to_s.casecmp?(@settings.favor_god.to_s)
+
+    UserVars.favor_orb_id
+  end
+
+  # Forgets the remembered orb.
+  #
+  # @return [void]
+  def forget_orb
+    UserVars.favor_orb_id = nil
+    UserVars.favor_orb_god = nil
   end
 
   # Gets a new orb in place of one that can never give a favor. The old orb
@@ -384,11 +403,11 @@ class CrossingFavor
   #
   # @return [void]
   def replace_unworthy_orb
-    old = UserVars.favor_orb_id ? " (##{UserVars.favor_orb_id})" : ''
+    old = remembered_orb_id ? " (##{remembered_orb_id})" : ''
     DRC.message("Your #{@settings.favor_god} orb#{old} is not deemed worthy to hold your sacrifice, so it can never give a favor. Getting a new one; get rid of the old orb yourself.")
-    UserVars.favor_orb_id = nil
+    forget_orb
     get_orb
-    return if UserVars.favor_orb_id
+    return if remembered_orb_id
 
     give_up("Could not tell the new #{@settings.favor_god} orb from the unworthy one. Get rid of the unworthy orb before favor check runs again, exiting.")
   end
@@ -411,10 +430,10 @@ class CrossingFavor
     EquipmentManager.new.empty_hands
     walk_or_give_up(favor_altar_room, 'the favor altar')
     orb = "#{@settings.favor_god} orb"
-    give_up("Could not get your #{orb} out, exiting.") unless DRCI.get_item?(UserVars.favor_orb_id ? "##{UserVars.favor_orb_id}" : orb)
+    give_up("Could not get your #{orb} out, exiting.") unless DRCI.get_item?(remembered_orb_id ? "##{remembered_orb_id}" : orb)
     held = DRCI.held_id('orb')
     if DRC.bput("put #{held ? "##{held}" : "my #{orb}"} on altar", ORB_PLACED, *ITEM_MISSING).match?(ORB_PLACED)
-      UserVars.favor_orb_id = nil
+      forget_orb
       return
     end
 
