@@ -594,13 +594,17 @@ class CrossingFavor
     DRCI.stow_hands
   end
 
-  # Keeps the id of the orb just taken, so favor check can rub and place
-  # that orb by id, never an older orb of the same name.
+  # Keeps the id of the orb just taken, and whose orb it is, so favor check
+  # can rub and place that orb by id, never an older orb of the same name or
+  # another Immortal's orb.
   #
   # @return [void]
   def remember_orb
     id = DRCI.held_id('orb')
-    UserVars.favor_orb_id = id if id
+    return unless id
+
+    UserVars.favor_orb_id = id
+    UserVars.favor_orb_god = @immortal || @settings.favor_god&.capitalize
   end
 
   # The primer as commands name it: "#<id>" when it was bought this run,

@@ -822,11 +822,14 @@ RSpec.describe CrossingFavor do
         end
       end
 
+      instance.instance_variable_set(:@immortal, 'Kuniyo')
+
       instance.use_altar
 
       expect(sent).to eq(['get #131205693', 'put #131205693 on wood altar', 'get orb from wood altar'])
       expect(instance.holder_ref).to eq('#131281988')
       expect(UserVars.favor_orb_id).to eq('131285072')
+      expect(UserVars.favor_orb_god).to eq('Kuniyo')
     end
 
     it 'gets a primer it already carried by name, then puts it by the id in hand' do
@@ -866,6 +869,16 @@ RSpec.describe CrossingFavor do
       instance.get_water
 
       expect(sent).to eq(['fill #131281988 with water from fountain'] * 3)
+    end
+
+    it "remembers a puzzle orb as favor_god's" do
+      instance.instance_variable_set(:@settings, OpenStruct.new(favor_god: 'hodierna'))
+      $right_hand = 'glowing Hodierna orb'
+      $hand_ids = { 'glowing Hodierna orb' => '4242' }
+
+      instance.remember_orb
+
+      expect([UserVars.favor_orb_id, UserVars.favor_orb_god]).to eq(%w[4242 Hodierna])
     end
 
     it 'does not forget the remembered orb when the hands show no orb id' do
