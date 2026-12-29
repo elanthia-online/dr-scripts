@@ -29,6 +29,12 @@ RSpec.describe Coordinator do
       expect(DRCT).not_to have_received(:walk_to)
     end
 
+    it 'does not start favor with favor_goal: 0, which turns favors off' do
+      coordinator(favor_goal: 0, favor_god: 'Kuniyo').check_favors({})
+
+      expect(DRC).not_to have_received(:wait_for_script_to_complete)
+    end
+
     it 'does not start favor without a favor_goal' do
       coordinator(favor_god: 'Kuniyo').check_favors({})
 

@@ -138,7 +138,7 @@ class TrainingManager
   # Keeps favor_goal favors with favor check (favor.lic), which rubs the
   # orb, places it when it is ready and gets a new one when needed.
   def check_favors
-    return unless @settings.favor_goal
+    return unless @settings.favor_goal.to_i.positive?
 
     DRC.wait_for_script_to_complete('favor', ['check'])
   end

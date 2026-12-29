@@ -360,6 +360,12 @@ RSpec.describe TrainingManager do
       expect(DRC).not_to have_received(:bput)
     end
 
+    it 'does not start favor with favor_goal: 0, which turns favors off' do
+      favor_manager(favor_goal: 0, favor_god: 'Kuniyo').check_favors
+
+      expect(DRC).not_to have_received(:wait_for_script_to_complete)
+    end
+
     it 'does not start favor without a favor_goal' do
       favor_manager(favor_god: 'Kuniyo').check_favors
 
