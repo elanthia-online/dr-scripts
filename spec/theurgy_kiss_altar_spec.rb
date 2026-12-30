@@ -1,0 +1,83 @@
+# frozen_string_literal: true
+
+load_lic_class('theurgy.lic', 'TheurgyActions')
+
+# TheurgyActions#kiss_altar's KNEEL and KISS patterns against verbatim game
+# lines (R-17 puts kiss_altar in the default theurgy_whitelist, so every
+# default run now sends them).
+#
+# Replayed against the game logs (2026-12-29):
+# - KISS on a mat: every reply to `kiss prayer mat|tapestry|cloth` and `kiss rug`
+#   in the game logs is "You bend forward to kiss <the mat>, a gesture of your humble
+#   devotions to the gods."; no other form of that line exists.
+# - KISS at an altar: no `kiss altar` command exists anywhere in the game logs, so
+#   the altar KISS reply is unverified and has no example here.
+# - Bare KNEEL: "You kneel down upon the ground." when standing; "Subservient
+#   type, eh?  (You are already kneeling.)" when already kneeling; "You kneel."
+#   when sitting (player log, 2026-12-09, after `sit`),
+#   which the altar KNEEL patterns do not match (left for the stack's kiss_altar
+#   layers; theurgy.lic is not changed here).
+RSpec.describe TheurgyActions, '#kiss_altar' do
+  # lich-5 DRC.bput: Strings become /x/i; the first line that matches any
+  # pattern ends the wait and bput returns the matched text.
+  def lich_bput(patterns, line)
+    patterns.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }.each do |regex|
+      match = line.match(regex)
+      return match.to_a.first if match
+    end
+    nil
+  end
+
+  # Player log, 2025-08-01
+  mat_kneel = 'You humbly kneel in the center of the prayer tapestry.'
+  mat_kiss = 'You bend forward to kiss a rainbow silk prayer tapestry appliqued with a dizzying myriad ' \
+             'of fabrics and colors, a gesture of your humble devotions to the gods.'
+  # player log, 2026-12-29 (KNEEL with no mat laid out)
+  ground_kneel = 'You kneel down upon the ground.'
+  # Player log, 2026-03-02
+  already_kneeling = 'Subservient type, eh?  (You are already kneeling.)'
+
+  let(:sent) { [] }
+
+  # Each command's first word => the game's reply to it.
+  def run_kiss_altar(prayer_mat:, replies:)
+    actions = described_class.allocate
+    actions.instance_variable_set(:@data, { 'altar' => { 'id' => 1 } })
+    actions.instance_variable_set(:@prayer_mat, prayer_mat)
+    actions.instance_variable_set(:@mat_unrolled, !prayer_mat.nil?)
+    allow(actions).to receive(:walk_to_altar_or_prayer_mat).and_return(true)
+    allow(DRC).to receive(:fix_standing)
+    allow(DRC).to receive(:bput) do |command, *patterns|
+      line = replies.fetch(command.split.first)
+      sent << { command: command, line: line, matched: lich_bput(patterns, line) }
+      sent.last[:matched]
+    end
+    actions.kiss_altar
+  end
+
+  def sent_for(verb)
+    sent.find { |call| call[:command].split.first == verb }
+  end
+
+  context 'at the altar (no prayer mat)' do
+    it 'kneels and kisses the altar when KNEEL kneels down upon the ground' do
+      expect(run_kiss_altar(prayer_mat: nil, replies: { 'kneel' => ground_kneel, 'kiss' => '' })).to be(true)
+      expect(sent_for('kneel')).to include(command: 'kneel', matched: 'You kneel down')
+      expect(sent_for('kiss')).to include(command: 'kiss altar')
+    end
+
+    it 'matches the already-kneeling reply to KNEEL' do
+      run_kiss_altar(prayer_mat: nil, replies: { 'kneel' => already_kneeling, 'kiss' => '' })
+      expect(sent_for('kneel')).to include(command: 'kneel', matched: 'Subservient type')
+    end
+  end
+
+  context 'on a laid-out prayer mat' do
+    it 'kneels on the mat and matches the KISS reply' do
+      expect(run_kiss_altar(prayer_mat: 'prayer tapestry',
+                            replies: { 'kneel' => mat_kneel, 'kiss' => mat_kiss })).to be(true)
+      expect(sent_for('kneel')).to include(command: 'kneel prayer tapestry', matched: 'You humbly kneel')
+      expect(sent_for('kiss')).to include(command: 'kiss prayer tapestry', matched: 'You bend forward to kiss')
+    end
+  end
+end
