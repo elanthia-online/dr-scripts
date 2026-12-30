@@ -22,12 +22,25 @@ class TheurgyActions
   # Inventory::MAX_TREE_DEPTH, so a malformed tree can't loop.
   MAX_TREE_DEPTH = 64
 
-  # How long, in seconds, the meditate_bead and embarass_myself rituals wait
-  # for the line that ends them before giving up. No log holds either line
-  # (the game logs were searched in full), so how long they take is unknown:
-  # this is a generous ceiling, so a reply theurgy doesn't know can't hang
-  # the run.
+  # How long, in seconds, a ritual waits for the game line that ends a step
+  # before giving up ({#game_line_within_timeout}): the bead and parchment
+  # lines (meditate_bead, embarass_myself; no log holds either, so how long
+  # they take is unknown), the clean_altar job (player log, 2022-03-20: two
+  # 10 s roundtimes), and the room lines study_wall waits for after a stair.
+  # A generous ceiling, so a reply theurgy doesn't know can't hang the run.
   RITUAL_LINE_TIMEOUT = 120
+
+  # The same for the two long rituals, the bath's wake line and the wall
+  # study's closing line: the only log of each (player log, 2022-03-20) has
+  # no timestamps, and shows several paragraphs of ritual text before the
+  # line, so how long they take is unknown.
+  LONG_RITUAL_LINE_TIMEOUT = 300
+
+  # RUB MY <herb>'s reply in the bath (player log, 2022-03-20, Kaerna bath):
+  # "You rub the sage into your skin, splashing some of the water from the
+  # pool onto your body to further the work of the herbs." Anchored, so
+  # another player's speech can't pass for it.
+  HERB_RUBBED = /^You rub the /
 
   # The rituals done on the prayer mat when theurgy_use_prayer_mat is on:
   # none can run when the mat is missing, and none falls back to the altar
@@ -98,6 +111,29 @@ class TheurgyActions
   # the altar. ..."), so a pour on the altar ends on a refusal or the
   # timeout ({#poured?}).
   POUR_REPLIES = [POURED, *POUR_REFUSALS].freeze
+
+  # DANCE's closing lines, which end the dance ritual. "Your dance reaches
+  # its conclusion flawlessly, ..." and "Your dance reaches its conclusion;
+  # a perfect, beautiful creation that ends with deft grace." are logged
+  # (2022-01-04 mat run, 21:45:13 and 21:47:18); no log holds the other two
+  # (kept from the old pattern list).
+  DANCE_ENDS = ['flawless performance to those on high',
+                'In your condition',
+                'Your dance reaches its conclusion'].freeze
+
+  # DANCE's replies while the dance goes on, so it goes again: "You begin to
+  # dance, ..." and "Your actions grow in intensity as you dance, ..."
+  # (2022-01-04 mat run, 21:44:53 and 21:45:03); no log holds the others
+  # (kept from the old pattern list).
+  DANCE_STEPS = ['You begin to dance',
+                 'Your actions grow',
+                 'Your dance',
+                 'but you falt'].freeze
+
+  # How many times the dance ritual sends DANCE before giving up without a
+  # closing line ({DANCE_ENDS}). The logged dances close on the third; the
+  # cap leaves room for a slower one, and ends a dance that never closes.
+  DANCE_ATTEMPTS = 10
 
   # The setting that names the metal item flint is struck on to light the
   # incense.
@@ -1713,7 +1749,8 @@ class TheurgyActions
   # With no water_holder set (blank by default in profiles/base.yaml) there
   # is nothing to fill: does nothing and says nothing. When the town names
   # no holy water (a town with no entry, or one like Aesry whose entry has
-  # none), says so and walks nowhere.
+  # none), says so and walks nowhere. When the walk to the basin fails,
+  # says so and fills nothing.
   #
   # @return [void]
   def refill_holy_water
@@ -1726,7 +1763,12 @@ class TheurgyActions
       return
     end
 
-    DRCT.walk_to(basin['id'])
+    unless DRCT.walk_to(basin['id'])
+      say("not refilling your #{@water_holder} (#{WATER_HOLDER_SETTING}) with holy water: " \
+          "couldn't walk to the #{basin['noun']} in room #{basin['id']}.")
+      return
+    end
+
     with_water_holder('the holy water refill') do
       pause 0.1 while DRC.bput("fill #{@water_holder} with water from #{basin['noun']}", 'You fill', 'There is no more room') == 'You fill'
     end
@@ -1832,28 +1874,48 @@ class TheurgyActions
   # it, or getting the mat off the ground by id, is left to the exit-cleanup
   # layer.
   #
-  # @param id [Integer, String] the room
-  # @return [Boolean, nil] what DRCT.walk_to returned
+  # @param id [Integer, String, nil] the room
+  # @return [Boolean] what DRCT.walk_to returned: true when there; false
+  #   when the walk failed (callers say so, see {#walked_to?})
   def safe_walk_to(id)
     roll_prayer_mat
     DRCT.walk_to id
   end
 
+  # Walks to a step's room ({#safe_walk_to}); when the walk fails
+  # (DRCT.walk_to false: no room given, a room it can't reach, or the
+  # character's own room unknown), says the step can't go on there.
+  #
+  # @param room [Integer, String, nil] the room
+  # @param lead [String] how the message starts, naming the step, e.g.
+  #   "skipping the bathe ritual" or "ending the sirese_seed ritual"
+  # @return [Boolean] true when there; false otherwise (message printed)
+  # @note Rolls up a laid-out prayer mat first, then sends the walk.
+  def walked_to?(room, lead)
+    return true if safe_walk_to(room)
+
+    say("#{lead}: #{room ? "couldn't walk to room #{room}" : 'no room to walk to is set for it'}.")
+    false
+  end
+
   # Gets to where a worship ritual is done. With a prayer mat
   # (theurgy_use_prayer_mat), lays the mat out ({#lay_out_prayer_mat})
-  # unless it already is; else walks to the hometown altar (that walk's
-  # result is not checked here).
+  # unless it already is; else walks to the hometown altar, and says so
+  # when that walk fails.
   #
   # @param ritual [Symbol] the ritual about to run, for messages, e.g. :dance
-  # @return [Boolean] true when the ritual can go ahead: the walk to the
-  #   altar was sent (its result unchecked), or the mat lies unrolled; false
-  #   when the mat couldn't be laid out (message printed)
+  # @return [Boolean] true when the ritual can go ahead: at the altar, or
+  #   the mat lies unrolled; false when the walk to the altar failed or the
+  #   mat couldn't be laid out (message printed)
   def walk_to_altar_or_prayer_mat(ritual)
     return true if @mat_unrolled
     return lay_out_prayer_mat(ritual) if @prayer_mat
 
-    DRCT.walk_to @data['altar']['id']
-    true
+    altar = @data['altar']['id']
+    return true if DRCT.walk_to(altar)
+
+    say("skipping the #{ritual} ritual: couldn't walk to the altar (room #{altar}).")
+    false
   end
 
   # Walks to the mat room, gets the prayer mat from its container (by the id
@@ -2189,12 +2251,14 @@ class TheurgyActions
   # water_holder in hand when one is set. A holder that can't be got is
   # named and the commune goes ahead without it, as before (whether Eluned
   # needs it is unverified); one got is put back ({#put_water_holder}).
-  # Drops any dirt left over.
+  # Drops any dirt left over. A walk to the foraging room that fails
+  # ({#walked_to?}) skips the commune with a message.
   #
-  # @return [Boolean] true when Eluned answered; false when no dirt was
-  #   foraged or the commune failed
+  # @return [Boolean] true when Eluned answered; false when the walk
+  #   failed (message printed), no dirt was foraged or the commune failed
   def commune_eluned
-    safe_walk_to @data['dirt_foraging']['id']
+    return false unless walked_to?(@data['dirt_foraging']['id'], 'skipping the Eluned commune')
+
     if DRC.forage?('dirt', 5)
       holder = water_holder_set? && fetch_water_holder_for_eluned
       match = DRC.bput('commune eluned',
@@ -2413,6 +2477,22 @@ class TheurgyActions
     DRC.wait_for_script_to_complete('carve-bead')
   end
 
+  # Studies the sigils in the Crossing temple's warding chamber: up the
+  # stair at 5872, PULL CANDLE at 5846 to open the hatch, STUDY WALL, out
+  # through the hatch, then up the stair at 5756. A walk that fails
+  # ({#walked_to?}) ends the ritual. Each stair is checked ({#moved?})
+  # before waiting, at most {RITUAL_LINE_TIMEOUT} seconds, for its room line
+  # ({#arrived?}); either failing ends the ritual. The study
+  # waits at most {LONG_RITUAL_LINE_TIMEOUT} seconds for its closing line;
+  # past that it says so and still leaves the chamber and walks on.
+  #
+  # @return [Boolean] true when done, or when the candle or the study was
+  #   refused (as before); false when a walk, a stair or its room line
+  #   failed, or the study didn't end in time (message printed). The
+  #   cyclic-spell guard at the top never runs: OpenStruct's spell_data
+  #   reader ignores the block (R-18, layer 16).
+  # @note Sends walks, GO STAIR (twice), PULL CANDLE, STUDY WALL and GO
+  #   SMALL HATCH.
   def study_wall
     get_data('spells').spell_data do |name, properties|
       if properties['cyclic'] && DRSpells.active_spells.keys.include?(name)
@@ -2420,10 +2500,12 @@ class TheurgyActions
       end
     end
 
-    safe_walk_to '5872'
-    move 'go stair'
-    waitfor_game_line 'Four beautifully detailed figures'
-    safe_walk_to '5846'
+    step = 'the study_wall ritual'
+    return false unless walked_to?('5872', "skipping #{step}")
+    return false unless moved?('go stair', step) && arrived?('Four beautifully detailed figures', 'go stair', step)
+    return false unless walked_to?('5846', "ending #{step}")
+
+    studied = true
     case DRC.bput('pull candle',
                   'You tug at the silver candlestick but it',
                   'You grasp hold of the silver candlestick and pull it back')
@@ -2432,21 +2514,58 @@ class TheurgyActions
                     'Turning your attention to the sigils',
                     'interrupt your research')
       when 'Turning your attention to the sigils'
-        waitfor_game_line 'as your understanding of the sigils gradually slips away.'
+        studied = game_line_within_timeout('as your understanding of the sigils gradually slips away.', LONG_RITUAL_LINE_TIMEOUT)
+        say("ending #{step}: the study of the sigils didn't end within #{LONG_RITUAL_LINE_TIMEOUT} seconds.") unless studied
       when 'interrupt your research'
         echo 'Researching - skipping Study'
       end
       pause
       move 'go small hatch'
     end
-    safe_walk_to '5756'
-    move 'go stair'
-    waitfor_game_line 'A low relief has been carefully carved'
-    true
+    return false unless walked_to?('5756', "ending #{step}")
+    return false unless moved?('go stair', step) && arrived?('A low relief has been carefully carved', 'go stair', step)
+
+    studied ? true : false
   end
 
+  # Goes one way with Lich's move; says why the step ends when it doesn't
+  # move (false or nil: the exit is wrong or blocked for now).
+  #
+  # @param dir [String] the exit, e.g. "go stair"
+  # @param step [String] the step, for the message, e.g. "the bathe ritual"
+  # @return [Boolean] true when moved; false otherwise (message printed)
+  # @note Sends the move (Lich's move retries some obstacles itself).
+  def moved?(dir, step)
+    return true if move(dir)
+
+    say("ending #{step}: going '#{dir}' did not work.")
+    false
+  end
+
+  # Waits, at most {RITUAL_LINE_TIMEOUT} seconds, for the game line that
+  # shows where a move arrived ({#game_line_within_timeout}); says why the
+  # step ends when it doesn't come.
+  #
+  # @param text [String] the text the room's line carries
+  # @param dir [String] the move it follows, for the message
+  # @param step [String] the step, for the message
+  # @return [Boolean] true when the line came; false otherwise (message
+  #   printed)
+  def arrived?(text, dir, step)
+    return true if game_line_within_timeout(text)
+
+    say("ending #{step}: going '#{dir}' did not show '#{text}' within #{RITUAL_LINE_TIMEOUT} seconds.")
+    false
+  end
+
+  # Meditates in the Crossing temple refectory (room 5988).
+  #
+  # @return [Boolean] true when it meditated (its reply is not judged);
+  #   false when the walk failed (message printed)
+  # @note Sends a walk and MEDITATE.
   def refectory
-    safe_walk_to '5988'
+    return false unless walked_to?('5988', 'skipping the refectory ritual')
+
     DRC.bput('meditate', 'You bow your head and contemplate')
     waitrt?
     true
@@ -2456,30 +2575,30 @@ class TheurgyActions
     DRCC.get_crafting_item(name, @bag, @bag_items, @belt)
   end
 
-  # waitfor that only returns on the game's own line: the text must not
-  # follow a quote, so other players' speech, whispers and ESP don't end
-  # the wait.
-  def waitfor_game_line(text)
-    waitfor("^[^\"]*?#{text}")
-  end
-
-  # {#waitfor_game_line} that gives up after RITUAL_LINE_TIMEOUT seconds
-  # (Lich matchtimeout), so a ritual whose closing line never comes ends
-  # instead of hanging the run.
+  # Waits for the game's own line carrying +text+, and gives up after
+  # +seconds+ (Lich matchtimeout; Lich's waitfor has no time limit), so a
+  # ritual whose closing line never comes ends instead of hanging the run.
+  # The text must not follow a quote, so other players' speech, whispers
+  # and ESP don't end the wait.
   #
-  # @param text [String] the text the game's line carries
+  # @param text [String] the text the game's line carries (a regex source;
+  #   matched ignoring case)
+  # @param seconds [Integer] how long to wait, {RITUAL_LINE_TIMEOUT} by
+  #   default
   # @return [String, false] the line; false when none came in time
-  def game_line_within_timeout(text)
-    matchtimeout(RITUAL_LINE_TIMEOUT, "^[^\"]*?#{text}")
+  def game_line_within_timeout(text, seconds = RITUAL_LINE_TIMEOUT)
+    matchtimeout(seconds, "^[^\"]*?#{text}")
   end
 
   # Kneels at the altar and meditates on the prayer chain until a bead
   # detaches, then stands and puts the chain back. No log holds the
   # meditate or look replies, so any reply theurgy doesn't know, or no
   # detached bead within RITUAL_LINE_TIMEOUT seconds, ends the ritual with a
-  # message (the chain still goes back).
+  # message (the chain still goes back). A walk to the altar that fails
+  # ({#walked_to?}) puts the chain back, says so and sends no KNEEL.
   #
-  # @return [Boolean] true when a bead detached
+  # @return [Boolean] true when a bead detached; false otherwise (message
+  #   printed when the chain, its beads, the walk or the meditation failed)
   def meditate_bead
     return false unless get_prayer_chain?
 
@@ -2489,7 +2608,11 @@ class TheurgyActions
       replace_prayer_chain
       return false
     end
-    safe_walk_to @data['altar']['id']
+    unless walked_to?(@data['altar']['id'], 'skipping the meditate_bead ritual')
+      replace_prayer_chain
+      return false
+    end
+
     fput 'kneel'
     detached = meditated_on_chain?
     DRC.fix_standing
@@ -2591,16 +2714,17 @@ class TheurgyActions
   # empty ({GATHER_EMPTY}); any other reply than a seed ({SEED_GATHERED}),
   # a PLANT that doesn't say so ({SEED_PLANTED}), or a sprinkle that
   # doesn't ({SPRINKLED_SEED}) ends it with a message: no seed means no
-  # plant and no holy water.
+  # plant and no holy water. A walk to the gathering or planting spot that
+  # fails ({#walked_to?}) ends it with a message too.
   #
   # @return [Boolean] true when sprinkled; false when the holder can't be
-  #   got or has no holy water, no seed was gathered, the plant or the
-  #   sprinkle didn't work (message printed)
+  #   got or has no holy water, a walk failed, no seed was gathered, the
+  #   plant or the sprinkle didn't work (message printed)
   def sirese_seed
     step = 'the sirese_seed ritual'
     return false unless holy_water_ready?(step)
 
-    safe_walk_to @data['gather_sirese']['id']
+    return false unless walked_to?(@data['gather_sirese']['id'], "skipping #{step}")
 
     exit unless DRRoom.unignored_npcs(@settings.ignored_npcs).empty? # Invasion check
     waitrt? while GATHER_EMPTY.match?(reply = DRC.bput('gather seed', *GATHER_REPLIES).to_s)
@@ -2610,7 +2734,8 @@ class TheurgyActions
       return false
     end
 
-    safe_walk_to @data['plant_sirese']['id']
+    return false unless walked_to?(@data['plant_sirese']['id'], "ending #{step}")
+
     reply = DRC.bput('plant seed', SEED_PLANTED)
     unless SEED_PLANTED.match?(reply.to_s)
       say("ending #{step}: planting the seed did not work (#{game_said(reply)}).")
@@ -2624,27 +2749,58 @@ class TheurgyActions
   end
 
   # Walks into the bath and rubs each herb (got by id, see {#get_supply}),
-  # then waits to wake. A herb that can't be got is named, and theurgy
-  # stows what it holds and walks back out without waiting.
+  # then waits, at most {LONG_RITUAL_LINE_TIMEOUT} seconds, to wake, and
+  # walks back out either way. A walk to the bath that fails
+  # ({#walked_to?}) skips the ritual. A step into the bath that doesn't move
+  # ({#moved?}) ends the ritual where it stopped. A herb that can't be got
+  # is named, and a RUB that doesn't say so ({#rubbed?}) puts the herb back;
+  # either way theurgy stows what it holds and walks back out without
+  # waiting.
   #
-  # @return [Boolean] true when bathed; false when a herb was missing
+  # @return [Boolean] true when bathed and woke; false when the walk, a
+  #   step into the bath, a herb or a rub failed, or no wake line came in
+  #   time (message printed)
+  # @note Sends a walk, the moves in and out, GET and RUB per herb (PUT
+  #   when a rub fails), STOW and STAND when needed.
   def bathe
-    safe_walk_to @data['bath']['id']
-    (@data['bath']['path_in'] || []).each { |dir| move(dir) }
+    step = 'the bathe ritual'
+    return false unless walked_to?(@data['bath']['id'], "skipping #{step}")
+    return false unless (@data['bath']['path_in'] || []).all? { |dir| moved?(dir, step) }
+
     (@data['herbs'] || %w[sage lavender]).each do |herb|
-      unless get_supply(herb, 'the bathe ritual')
-        DRCI.stow_hands
-        (@data['bath']['path_out'] || []).each { |dir| move(dir) }
-        return false
-      end
-      fput "rub my #{herb}"
-      pause 1
+      next if rubbed?(herb, step)
+
+      DRCI.stow_hands
+      (@data['bath']['path_out'] || []).each { |dir| move(dir) }
+      return false
     end
-    waitfor_game_line 'You wake up once more, blinking dazedly.'
+    woke = game_line_within_timeout('You wake up once more, blinking dazedly.', LONG_RITUAL_LINE_TIMEOUT)
+    say("ending #{step}: you didn't wake from the bath within #{LONG_RITUAL_LINE_TIMEOUT} seconds.") unless woke
     # waitfor @data['bath']['room_name']
     DRC.fix_standing
     (@data['bath']['path_out'] || []).each { |dir| move(dir) }
-    true
+    woke ? true : false
+  end
+
+  # Gets a herb ({#get_supply}, which names one that can't be got) and rubs
+  # it. Counts only RUB's own reply ({HERB_RUBBED}); on any other, or none,
+  # puts the herb back and says why.
+  #
+  # @param herb [String] e.g. "sage"
+  # @param step [String] the step, for messages, e.g. "the bathe ritual"
+  # @return [Boolean] true when rubbed; false otherwise (message printed)
+  # @note Sends GET and RUB, then PUT when the rub fails.
+  def rubbed?(herb, step)
+    ref = get_supply(herb, step)
+    return false unless ref
+
+    reply = DRC.bput("rub my #{herb}", HERB_RUBBED)
+    pause 1
+    return true if HERB_RUBBED.match?(reply.to_s)
+
+    say("ending #{step}: rubbing your #{herb} did not work (#{game_said(reply)}).")
+    put_supply(ref)
+    false
   end
 
   # Prays with the pilgrim badge: the worn one, or one got by id
@@ -2727,26 +2883,38 @@ class TheurgyActions
     "you carry no #{name}."
   end
 
-  # Dances at the altar or on the prayer mat until a closing line.
+  # Dances at the altar or on the prayer mat until a closing line
+  # ({DANCE_ENDS}). DANCE goes again only on a reply that says the dance
+  # goes on ({DANCE_STEPS}; bput gives the game's text, so both lists are
+  # compared ignoring case), and at most {DANCE_ATTEMPTS} times; any other
+  # reply, or none (a refusal such as "Maybe you should unroll your prayer
+  # mat.", player log, 2022-03-28), ends the ritual with a
+  # message.
   #
-  # @return [Boolean] true when danced; false when the prayer mat couldn't
-  #   be laid out ({#walk_to_altar_or_prayer_mat}, message printed)
+  # @return [Boolean] true when the dance closed; false when the altar or
+  #   prayer mat couldn't be reached ({#walk_to_altar_or_prayer_mat}), DANCE
+  #   got a reply theurgy doesn't know, or no closing line came within
+  #   {DANCE_ATTEMPTS} DANCEs (message printed)
+  # @note Sends DANCE (up to {DANCE_ATTEMPTS} times) and STAND when needed
+  #   between them (DRC.fix_standing).
   def dance
     return false unless walk_to_altar_or_prayer_mat(:dance)
 
-    end_conds =  ['flawless performance to those on high',
-                  'In your condition',
-                  'Your dance reaches its conclusion']
-    all_messages = end_conds + ['You begin to dance',
-                                'Your actions grow',
-                                'Your dance',
-                                'but you falt']
-    until end_conds.include? DRC.bput("dance #{@prayer_mat}", *all_messages)
+    DANCE_ATTEMPTS.times do
+      reply = DRC.bput("dance #{@prayer_mat}", *DANCE_ENDS, *DANCE_STEPS)
+      return true if DANCE_ENDS.any? { |line| line.casecmp?(reply) }
+
+      unless DANCE_STEPS.any? { |line| line.casecmp?(reply) }
+        say("ending the dance ritual: dancing #{@prayer_mat ? "on your #{@prayer_mat}" : 'at the altar'} did not work (#{game_said(reply)}).")
+        return false
+      end
+
       pause 1
       waitrt?
       DRC.fix_standing
     end
-    true
+    say("ending the dance ritual: no closing line after #{DANCE_ATTEMPTS} DANCEs.")
+    false
   end
 
   # Lights incense (got by id, see {#get_incense}) at the altar or prayer
@@ -2763,8 +2931,8 @@ class TheurgyActions
   #
   # @return [Boolean] true when waved; false when the lighter, incense or
   #   flint is missing, the incense doesn't light or can't be picked up, the
-  #   wave doesn't work, or the prayer mat can't be laid out
-  #   ({#walk_to_altar_or_prayer_mat}) (message printed)
+  #   wave doesn't work, or the walk to the altar failed or the prayer mat
+  #   can't be laid out ({#walk_to_altar_or_prayer_mat}) (message printed)
   def incense
     return false unless walk_to_altar_or_prayer_mat(:incense)
 
@@ -3018,9 +3186,9 @@ class TheurgyActions
   # unpoured (unblessed wine on a mat does nothing).
   #
   # @return [Boolean] true when poured ({#poured?}); false when Bless is
-  #   unknown or fails, the wine can't be got, the prayer mat can't be laid
-  #   out, the kneel misses the mat, or the pour does not work (message
-  #   printed)
+  #   unknown or fails, the wine can't be got, the walk to the altar fails
+  #   or the prayer mat can't be laid out ({#walk_to_altar_or_prayer_mat}),
+  #   the kneel misses the mat, or the pour does not work (message printed)
   def wine
     unless spell_known?('Bless')
       say(WINE_WITHOUT_BLESS)
@@ -3073,29 +3241,52 @@ class TheurgyActions
     POUR_REFUSALS.none? { |refusal| refusal.match?(reply.to_s) }
   end
 
+  # Recites the paladins' prayer at the hometown altar.
+  #
+  # @return [Boolean] true when recited (no reply is judged); false when the
+  #   walk failed (message printed)
+  # @note Sends a walk and RECITE.
   def recite_prayer
-    safe_walk_to @data['altar']['id']
+    return false unless walked_to?(@data['altar']['id'], 'skipping the recite_prayer ritual')
+
     fput "recite Meraud, power the holy fires that unleash my righteous vengeance;Chadatru, guide my sword to swing in justice;Everild, give me the power to conquer my enemies;Truffenyi, let me not lose sight of compassion and mercy;Else, I will become like those I despise;Urrem'tier, receive into your fetid grasp these wicked souls;May the Tamsine's realms never know their evil ways again;May all the Immortals guide your faithful soldier #{checkname}."
     pause 1
     waitrt?
+    true
   end
 
   # Cleans the altar with holy water from the water_holder, got and put
-  # back ({#with_water_holder}). No log holds CLEAN's reply, so the clean
-  # itself is not checked. A holder that can't be got or has no holy water
-  # ({#holy_water_ready?}) skips the ritual, before the walk.
+  # back ({#with_water_holder}). A holder that can't be got or has no holy
+  # water ({#holy_water_ready?}) skips the ritual, before the walk; a walk
+  # that fails ({#walked_to?}) skips it before the holder is got. CLEAN
+  # counts as started on its roundtime (player log, 2022-03-20: "You begin
+  # to wash a black obsidian altar with your holy water." then "Roundtime:
+  # 10 sec."); with no roundtime theurgy says so and waits for nothing.
+  # The job's closing line ("You finish your job, pleased to see that the
+  # obsidian altar all but sparkles from your gentle care.") is waited for
+  # at most {RITUAL_LINE_TIMEOUT} seconds.
   #
   # @return [Boolean] true when cleaned; false when the holder can't be got
-  #   or has no holy water (message printed)
+  #   or has no holy water, the walk failed, CLEAN got no roundtime, or the
+  #   job didn't finish in time (message printed)
+  # @note Sends GET, TAP and PUT (the check), a walk, then GET, CLEAN and
+  #   PUT.
   def clean_altar
     step = 'the clean_altar ritual'
     return false unless holy_water_ready?(step)
+    return false unless walked_to?(@data['altar']['id'], "skipping #{step}")
 
-    safe_walk_to @data['altar']['id']
     cleaned = with_water_holder(step) do
-      DRC.bput('clean altar with holy water', 'Roundtime')
-      waitfor_game_line 'You finish your job'
-      true
+      reply = DRC.bput('clean altar with holy water', 'Roundtime')
+      if !reply.to_s.casecmp?('Roundtime')
+        say("ending #{step}: cleaning the altar did not work (#{game_said(reply)}).")
+        false
+      elsif game_line_within_timeout('You finish your job')
+        true
+      else
+        say("ending #{step}: the cleaning didn't finish within #{RITUAL_LINE_TIMEOUT} seconds.")
+        false
+      end
     end
     return false unless cleaned
 
@@ -3106,8 +3297,10 @@ class TheurgyActions
   # Kneels (on the prayer mat, {#kneel_on_mat?}, or on the ground at the
   # altar) and kisses the altar or mat.
   #
-  # @return [Boolean] true when kissed; false when the mat couldn't be laid
-  #   out or the kneel missed it (message printed)
+  # @return [Boolean] true when kissed; false when the walk to the altar
+  #   failed or the mat couldn't be laid out
+  #   ({#walk_to_altar_or_prayer_mat}), or the kneel missed the mat
+  #   ({#kneel_on_mat?}) (message printed)
   def kiss_altar
     return false unless walk_to_altar_or_prayer_mat(:kiss_altar)
 
@@ -3188,18 +3381,20 @@ class TheurgyActions
   # parchment that isn't there or can't be got is named, with no invoke and
   # no wait. No log holds the invoke reply, so the wait for 'You conclude'
   # gives up after RITUAL_LINE_TIMEOUT seconds with a message, and the
-  # parchment still goes back.
+  # parchment still goes back. A walk to the safe room that fails
+  # ({#walked_to?}) skips the ritual with a message, before the GET.
   #
   # @return [Boolean] whether the invoke concluded and the parchment went
-  #   back in the supply container; false when it couldn't be got or the
-  #   invoke didn't conclude in time (message printed)
+  #   back in the supply container; false when the walk failed, it couldn't
+  #   be got or the invoke didn't conclude in time (message printed)
   def embarass_myself
     unless supply_ids('golden parchment')&.any? || DRCI.inside?('golden parchment', supply_ref)
       say("skipping the embarass_myself ritual: #{missing_item_reason('golden parchment')}")
       return false
     end
 
-    safe_walk_to @safe_room
+    return false unless walked_to?(@safe_room, 'skipping the embarass_myself ritual')
+
     parchment = get_supply('golden parchment', 'the embarass_myself ritual')
     return false unless parchment
 
@@ -3242,7 +3437,7 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.5'
+  VERSION = '1.0.6'
 
   def pray
     waitrt?

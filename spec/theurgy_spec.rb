@@ -160,27 +160,20 @@ RSpec.describe TheurgyActions do
       end
     end
 
-    # lich-5 waitfor joins its strings into /x/i and returns the first line
-    # that matches. Here each wait gets player lines carrying the text first,
-    # then the game line; the wait must end on the game line.
+    # lich-5 matchtimeout joins its strings into /x/i and returns the first
+    # line that matches. Here each wait gets player lines carrying the text
+    # first, then the game line; the wait must end on the game line.
     describe 'waits for ritual messages' do
       let(:waited) { [] }
 
-      def wait_through(text, game_line)
-        feed = player_lines(text) + [game_line]
-        allow(actions).to receive(:waitfor) do |*strings|
-          regex = /#{strings.flatten.join('|')}/i
-          waited << feed.find { |line| line =~ regex }
-        end
-      end
-
       before do
-        allow(actions).to receive(:safe_walk_to)
+        allow(actions).to receive(:safe_walk_to).and_return(true)
         allow(actions).to receive(:pause)
       end
 
-      it 'waits for the game line on the stairway, the sigil study and the relief' do
+      it 'waits, with time limits, for the game line on the stairway, the sigil study and the relief' do
         allow(actions).to receive(:get_data).and_return(OpenStruct.new(spell_data: {}))
+        allow(actions).to receive(:move).and_return(true)
         allow(DRC).to receive(:bput).with('pull candle', any_args).and_return('You grasp hold of the silver candlestick and pull it back')
         allow(DRC).to receive(:bput).with('study wall', any_args).and_return('Turning your attention to the sigils')
         feed = {}
@@ -188,23 +181,27 @@ RSpec.describe TheurgyActions do
          'A low relief has been carefully carved'].each do |text|
           feed[text] = player_lines(text) + ["#{text} (game line)"]
         end
-        allow(actions).to receive(:waitfor) do |*strings|
+        limits = []
+        allow(actions).to receive(:matchtimeout) do |seconds, *strings|
+          limits << seconds
           regex = /#{strings.flatten.join('|')}/i
           waited << feed.values.flatten.find { |line| line =~ regex }
+          waited.last
         end
         expect(actions.study_wall).to be(true)
         expect(waited).to eq(['Four beautifully detailed figures (game line)',
                               'as your understanding of the sigils gradually slips away. (game line)',
                               'A low relief has been carefully carved (game line)'])
+        expect(limits).to eq([120, 300, 120])
       end
 
       # lich-5 matchtimeout: the same /x/i as waitfor, but it gives up
-      # (false) after the seconds given. No log holds the bead or parchment
-      # line, so the game line here is the matched text, marked as such.
-      def bounded_wait_through(text)
-        feed = player_lines(text) + ["#{text} (game line)"]
-        allow(actions).to receive(:matchtimeout) do |seconds, *strings|
-          expect(seconds).to eq(TheurgyActions::RITUAL_LINE_TIMEOUT)
+      # (false) after the seconds given. Where no log holds the line, the
+      # game line here is the matched text, marked as such.
+      def bounded_wait_through(text, game_line = "#{text} (game line)", seconds: TheurgyActions::RITUAL_LINE_TIMEOUT)
+        feed = player_lines(text) + [game_line]
+        allow(actions).to receive(:matchtimeout) do |limit, *strings|
+          expect(limit).to eq(seconds)
           regex = /#{strings.flatten.join('|')}/i
           waited << feed.find { |line| line =~ regex }
           waited.last
@@ -221,17 +218,21 @@ RSpec.describe TheurgyActions do
         expect(waited).to eq(['suddenly detaches from your prayer bead chain (game line)'])
       end
 
-      it 'waits for the game line after the bath' do
-        wait_through('You wake up once more, blinking dazedly.', 'You wake up once more, blinking dazedly.')
+      it 'waits, with a time limit, for the game line after the bath' do
+        allow(actions).to receive(:get_supply).and_return('#80001')
+        allow(DRC).to receive(:bput).with(/^rub my/, any_args).and_return('You rub the ')
+        bounded_wait_through('You wake up once more, blinking dazedly.', 'You wake up once more, blinking dazedly.', seconds: 300)
         actions.bathe
         expect(waited).to eq(['You wake up once more, blinking dazedly.'])
       end
 
-      it 'waits for the game line when cleaning the altar' do
+      it 'waits, with a time limit, for the game line when cleaning the altar' do
         allow(actions).to receive(:holy_water?).and_return(true)
-        wait_through('You finish your job', 'You finish your job.')
+        allow(DRC).to receive(:bput).with('clean altar with holy water', any_args).and_return('Roundtime')
+        bounded_wait_through('You finish your job',
+                             'You finish your job, pleased to see that the obsidian altar all but sparkles from your gentle care.')
         actions.clean_altar
-        expect(waited).to eq(['You finish your job.'])
+        expect(waited).to eq(['You finish your job, pleased to see that the obsidian altar all but sparkles from your gentle care.'])
       end
 
       it 'waits, with a time limit, for the game line when invoking the parchment' do
@@ -332,7 +333,7 @@ RSpec.describe TheurgyActions do
 
     before do
       allow(actions).to receive(:holy_water?).and_return(true)
-      allow(actions).to receive(:safe_walk_to)
+      allow(actions).to receive(:safe_walk_to).and_return(true)
       # Each command gets its line from the 2022-01-04 mat run (21:44:25-34);
       # bput gives the matched text.
       lines = { 'gather seed'              => 'You find a tiny sirese seed and carefully collect it.',
@@ -509,7 +510,7 @@ RSpec.describe TheurgyActions do
       allow(DRCI).to receive(:inside?).with('golden parchment', 'vruna rugursora').and_return(true)
       allow(DRCI).to receive(:get_item?).and_return(true)
       allow(DRCI).to receive(:put_away_item?)
-      allow(actions).to receive(:safe_walk_to)
+      allow(actions).to receive(:safe_walk_to).and_return(true)
       allow(actions).to receive(:fput)
       allow(actions).to receive(:matchtimeout).and_return('You conclude (game line)')
       actions.instance_variable_set(:@safe_room, 1)
@@ -1090,7 +1091,7 @@ RSpec.describe TheurgyActions do
     before do
       allow(DRC).to receive(:message)
       allow(DRC).to receive(:fix_standing)
-      allow(actions).to receive(:safe_walk_to)
+      allow(actions).to receive(:safe_walk_to).and_return(true)
       allow(actions).to receive(:fput)
       allow(actions).to receive(:waitrt?)
       allow(actions).to receive(:matchtimeout).and_return(false)
@@ -2061,12 +2062,11 @@ RSpec.describe TheurgyActions do
         allow(DRC).to receive(:bput).and_return('')
         allow(DRC).to receive(:fix_standing)
         allow(actions).to receive(:walk_to_altar_or_prayer_mat).and_return(true)
-        allow(actions).to receive(:safe_walk_to)
+        allow(actions).to receive(:safe_walk_to).and_return(true)
         allow(actions).to receive(:complete_or_interrupt_research)
         allow(actions).to receive(:continue_research)
         allow(actions).to receive(:pause)
         allow(actions).to receive(:waitrt?)
-        allow(actions).to receive(:waitfor_game_line)
         allow(actions).to receive(:matchtimeout).and_return('You conclude (game line)')
         allow(DRCA).to receive(:cast_spell).and_return(true)
       end
@@ -3132,7 +3132,7 @@ RSpec.describe TheurgyActions do
             "Theurgy: skipping the bathe ritual: you have no sage in your traveler's pack (theurgy_supply_container)."
           )
           expect(actions).to have_received(:move).with('out')
-          expect(actions).not_to have_received(:waitfor_game_line)
+          expect(actions).not_to have_received(:matchtimeout)
           expect(DRCI).to have_received(:stow_hands)
         end
       end
@@ -3158,6 +3158,7 @@ RSpec.describe TheurgyActions do
           actions.instance_variable_set(:@water_holder, 'chalice')
           actions.instance_variable_set(:@data, { 'altar' => { 'id' => 1 } })
           allow(actions).to receive(:holy_water?).and_return(true)
+          allow(DRC).to receive(:bput).with('clean altar with holy water', any_args).and_return('Roundtime')
           feed_shows(feed_item('80040', 'a silver chalice', parent: pack))
 
           expect(actions.clean_altar).to be(true)
@@ -3286,11 +3287,13 @@ RSpec.describe TheurgyActions do
             expect(actions.clean_altar).to be(false)
 
             expect(DRC).not_to have_received(:bput).with('clean altar with holy water', any_args)
-            expect(actions).not_to have_received(:waitfor_game_line)
+            expect(actions).not_to have_received(:matchtimeout)
           end
 
           it 'says so when the holder does not go back after clean_altar, and still counts the clean' do
             allow(DRCI).to receive(:put_away_item?).with('#80040', '#70001').and_return(true, false)
+            # Player log, 2022-03-20: CLEAN's roundtime line.
+            game_replies('clean altar with holy water', 'Roundtime: 10 sec.')
 
             expect(actions.clean_altar).to be(true)
 
@@ -4343,8 +4346,7 @@ RSpec.describe TheurgyActions do
         allow(DRCI).to receive(:put_away_item?).and_return(true)
         allow(DRCI).to receive(:exists?).and_return(false)
         allow(DRC).to receive(:bput).and_return('')
-        # Ends the dance loop at once, so a dance that should not happen
-        # can't spin (R-04 bounds it in its own layer).
+        # Ends a dance at its first DANCE.
         allow(DRC).to receive(:bput).with(/^dance/, any_args).and_return('Your dance reaches its conclusion')
         allow(DRC).to receive(:fix_standing)
       end
@@ -5220,6 +5222,475 @@ RSpec.describe TheurgyActions do
       end
     end
   end
+
+  # Layer 07: every wait ends. DANCE goes again only on a reply that says
+  # the dance goes on, and at most DANCE_ATTEMPTS times; each closing-line
+  # wait has a time limit; a ritual whose walk fails ends with a message.
+  describe 'bounded waits and failed walks' do
+    let(:actions) do
+      described_class.allocate.tap do |a|
+        a.instance_variable_set(:@data, { 'altar' => { 'id' => 1 } })
+        a.instance_variable_set(:@theurgy_supply_container, "traveler's pack")
+        a.instance_variable_set(:@communes, [])
+      end
+    end
+
+    before do
+      allow(DRC).to receive(:message)
+      allow(DRC).to receive(:fix_standing)
+      allow(actions).to receive(:pause)
+      allow(actions).to receive(:waitrt?)
+    end
+
+    # lich-5 DRC.bput: Strings become /x/i, the first pattern a line matches
+    # gives the matched text, and a line none matches leaves bput to time
+    # out with ''. Each DANCE gets the next line; one DANCE more than there
+    # are lines raises, so a loop with no bound fails instead of hanging.
+    def dance_replies(*lines)
+      sent = 0
+      allow(DRC).to receive(:bput).with(/^dance/, any_args) do |_command, *patterns|
+        line = lines.fetch(sent) { raise "DANCE sent #{sent + 1} times for #{lines.size} replies: the loop has no bound" }
+        sent += 1
+        regex = patterns.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }.find { |r| r.match?(line) }
+        regex ? line[regex] : ''
+      end
+    end
+
+    describe '#dance' do
+      before { allow(actions).to receive(:walk_to_altar_or_prayer_mat).and_return(true) }
+
+      it 'dances until the closing line, three DANCEs in the logged run, and says nothing' do
+        # 2022-01-04 mat run, 21:44:53-21:45:13, verbatim.
+        dance_replies('You begin to dance, your eyes shut tightly and your head thrown back...',
+                      'Your actions grow in intensity as you dance, seeking to gain the attention of your deity.',
+                      'Your dance reaches its conclusion flawlessly, finishing with a graceful flourish and a triumphant smile on your face.')
+
+        expect(actions.dance).to be(true)
+
+        expect(DRC).to have_received(:bput).with(/^dance/, any_args).exactly(3).times
+        expect(DRC).to have_received(:fix_standing).twice
+        expect(DRC).not_to have_received(:message)
+      end
+
+      # No log holds these two lines: each carries its pattern in lower
+      # case, as the game's text may, and bput returns the game's case.
+      it 'ends the dance on a closing line that carries its pattern in another case' do
+        dance_replies('You cannot dance properly in your condition.')
+
+        expect(actions.dance).to be(true)
+
+        expect(DRC).to have_received(:bput).with(/^dance/, any_args).once
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'dances again on a step line that carries its pattern in another case' do
+        dance_replies('Slowly, you begin to dance, your eyes shut tightly.',
+                      'Your dance reaches its conclusion flawlessly, finishing with a graceful flourish and a triumphant smile on your face.')
+
+        expect(actions.dance).to be(true)
+
+        expect(DRC).to have_received(:bput).with(/^dance/, any_args).twice
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it "ends after one DANCE, and says so, on the refusal 'Maybe you should unroll your prayer mat.'" do
+        actions.instance_variable_set(:@prayer_mat, 'prayer mat')
+        actions.instance_variable_set(:@mat_unrolled, true)
+        # Player log, 2022-03-28: the old loop sent DANCE every 16 s for 9 minutes.
+        dance_replies('Maybe you should unroll your prayer mat.')
+
+        expect(actions.dance).to be(false)
+
+        expect(DRC).to have_received(:bput).with('dance prayer mat', any_args).once
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: ending the dance ritual: dancing on your prayer mat did not work (no reply theurgy knows).'
+        )
+      end
+
+      it "ends after one DANCE at the altar on the reply 'Somehow, I think that might be a bit difficult to do.'" do
+        # Player log, 2023-11-29, after "[Assuming you mean the mat.]".
+        dance_replies('Somehow, I think that might be a bit difficult to do.')
+
+        expect(actions.dance).to be(false)
+
+        expect(DRC).to have_received(:bput).with('dance ', any_args).once
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: ending the dance ritual: dancing at the altar did not work (no reply theurgy knows).'
+        )
+      end
+
+      it 'stops after 10 DANCEs, and says so, when the dance goes on and never closes' do
+        dance_replies(*Array.new(30, 'Your actions grow in intensity as you dance, seeking to gain the attention of your deity.'))
+
+        expect(actions.dance).to be(false)
+
+        expect(DRC).to have_received(:bput).with(/^dance/, any_args).exactly(10).times
+        expect(DRC).to have_received(:message).with('Theurgy: ending the dance ritual: no closing line after 10 DANCEs.')
+      end
+
+      it 'does not dance when the altar or prayer mat cannot be reached' do
+        allow(actions).to receive(:walk_to_altar_or_prayer_mat).and_return(false)
+        dance_replies
+
+        expect(actions.dance).to be(false)
+
+        expect(DRC).not_to have_received(:bput).with(/^dance/, any_args)
+      end
+    end
+
+    # Each closing-line wait gives up (lich-5 matchtimeout), and runs only
+    # after the command it waits on worked. lich-5 waitfor has no time limit:
+    # it is stubbed to raise, so a wait that could hang fails here.
+    describe 'closing-line waits' do
+      before do
+        allow(actions).to receive(:waitfor).and_raise('waitfor has no time limit: this wait would never end')
+        allow(actions).to receive(:matchtimeout).and_return(false)
+        allow(actions).to receive(:safe_walk_to).and_return(true)
+        allow(actions).to receive(:move).and_return(true)
+        allow(DRCI).to receive(:stow_hands)
+      end
+
+      describe '#bathe' do
+        before do
+          actions.instance_variable_set(:@data, { 'bath' => { 'id' => 11_690, 'path_in' => ['go pool'], 'path_out' => ['out'] } })
+          allow(actions).to receive(:get_supply).and_return('#80001')
+          allow(actions).to receive(:put_supply).and_return(true)
+          allow(DRC).to receive(:bput).with(/^rub my/, any_args) do |_command, *patterns|
+            # Player log, 2022-03-20 (Kaerna bath, 13215), verbatim.
+            line = 'You rub the sage into your skin, splashing some of the water from the pool onto your body to further the work of the herbs.'
+            patterns.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }.find { |r| r.match?(line) }.then { |r| r ? line[r] : '' }
+          end
+        end
+
+        it 'rubs both herbs, waits at most 300 seconds to wake, stands and walks out' do
+          allow(actions).to receive(:matchtimeout).and_return('You wake up once more, blinking dazedly.')
+
+          expect(actions.bathe).to be(true)
+
+          expect(DRC).to have_received(:bput).with('rub my sage', any_args)
+          expect(DRC).to have_received(:bput).with('rub my lavender', any_args)
+          expect(actions).to have_received(:matchtimeout).with(300, '^[^"]*?You wake up once more, blinking dazedly.')
+          expect(DRC).to have_received(:fix_standing)
+          expect(actions).to have_received(:move).with('out')
+          expect(DRC).not_to have_received(:message)
+        end
+
+        it 'gives up after 300 seconds, says so, and still stands and walks out' do
+          expect(actions.bathe).to be(false)
+
+          expect(DRC).to have_received(:message).with("Theurgy: ending the bathe ritual: you didn't wake from the bath within 300 seconds.")
+          expect(DRC).to have_received(:fix_standing)
+          expect(actions).to have_received(:move).with('out')
+        end
+
+        it 'rubs nothing, waits for nothing and says so when going into the pool does not work' do
+          allow(actions).to receive(:move).with('go pool').and_return(nil)
+
+          expect(actions.bathe).to be(false)
+
+          expect(DRC).to have_received(:message).with("Theurgy: ending the bathe ritual: going 'go pool' did not work.")
+          expect(actions).not_to have_received(:get_supply)
+          expect(actions).not_to have_received(:matchtimeout)
+          expect(actions).not_to have_received(:move).with('out')
+        end
+
+        it 'puts the herb back, walks out and waits for nothing when RUB gets no reply theurgy knows' do
+          allow(DRC).to receive(:bput).with('rub my sage', any_args).and_return('')
+
+          expect(actions.bathe).to be(false)
+
+          expect(DRC).to have_received(:message).with('Theurgy: ending the bathe ritual: rubbing your sage did not work (no reply theurgy knows).')
+          expect(actions).to have_received(:put_supply).with('#80001')
+          expect(DRC).not_to have_received(:bput).with('rub my lavender', any_args)
+          expect(actions).not_to have_received(:matchtimeout)
+          expect(actions).to have_received(:move).with('out')
+        end
+      end
+
+      describe '#clean_altar' do
+        before do
+          actions.instance_variable_set(:@water_holder, 'chalice')
+          allow(actions).to receive(:holy_water_ready?).and_return(true)
+          allow(actions).to receive(:get_supply).and_return('#80040')
+          allow(actions).to receive(:put_supply).and_return(true)
+        end
+
+        it 'waits at most 120 seconds for the job to finish after the CLEAN roundtime' do
+          # Player log, 2022-03-20: "You begin to wash a black obsidian altar with your holy water." then "Roundtime: 10 sec."
+          allow(DRC).to receive(:bput).with('clean altar with holy water', any_args).and_return('Roundtime')
+          allow(actions).to receive(:matchtimeout)
+            .and_return('You finish your job, pleased to see that the obsidian altar all but sparkles from your gentle care.')
+
+          expect(actions.clean_altar).to be(true)
+
+          expect(actions).to have_received(:matchtimeout).with(120, '^[^"]*?You finish your job')
+          expect(actions).to have_received(:put_supply).with('#80040')
+        end
+
+        it 'waits for nothing, puts the holder back and says so when CLEAN gets no reply theurgy knows' do
+          allow(DRC).to receive(:bput).with('clean altar with holy water', any_args).and_return('')
+
+          expect(actions.clean_altar).to be(false)
+
+          expect(actions).not_to have_received(:matchtimeout)
+          expect(actions).to have_received(:put_supply).with('#80040')
+          expect(DRC).to have_received(:message).with('Theurgy: ending the clean_altar ritual: cleaning the altar did not work (no reply theurgy knows).')
+        end
+
+        it 'gives up after 120 seconds, puts the holder back and says so when the job never finishes' do
+          allow(DRC).to receive(:bput).with('clean altar with holy water', any_args).and_return('Roundtime')
+
+          expect(actions.clean_altar).to be(false)
+
+          expect(actions).to have_received(:put_supply).with('#80040')
+          expect(DRC).to have_received(:message).with("Theurgy: ending the clean_altar ritual: the cleaning didn't finish within 120 seconds.")
+        end
+      end
+
+      describe '#study_wall' do
+        before do
+          allow(actions).to receive(:get_data).and_return(OpenStruct.new(spell_data: {}))
+          allow(DRC).to receive(:bput).with('pull candle', any_args).and_return('You grasp hold of the silver candlestick and pull it back')
+          allow(DRC).to receive(:bput).with('study wall', any_args).and_return('Turning your attention to the sigils')
+        end
+
+        it 'walks no further, waits for nothing and says so when the first stair does not work' do
+          allow(actions).to receive(:move).with('go stair').and_return(false)
+
+          expect(actions.study_wall).to be(false)
+
+          expect(DRC).to have_received(:message).with("Theurgy: ending the study_wall ritual: going 'go stair' did not work.")
+          expect(actions).not_to have_received(:matchtimeout)
+          expect(actions).not_to have_received(:safe_walk_to).with('5846')
+        end
+
+        it 'gives up after 120 seconds, and says so, when the stairway line never shows' do
+          expect(actions.study_wall).to be(false)
+
+          expect(actions).to have_received(:matchtimeout).with(120, '^[^"]*?Four beautifully detailed figures').once
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: ending the study_wall ritual: going 'go stair' did not show 'Four beautifully detailed figures' within 120 seconds."
+          )
+          expect(actions).not_to have_received(:safe_walk_to).with('5846')
+        end
+
+        it 'leaves the chamber and walks on, but says so and gives false, when the study does not end within 300 seconds' do
+          allow(actions).to receive(:matchtimeout).and_return('(game line)')
+          allow(actions).to receive(:matchtimeout).with(300, any_args).and_return(false)
+
+          expect(actions.study_wall).to be(false)
+
+          expect(DRC).to have_received(:message).with("Theurgy: ending the study_wall ritual: the study of the sigils didn't end within 300 seconds.")
+          expect(actions).to have_received(:move).with('go small hatch')
+          expect(actions).to have_received(:safe_walk_to).with('5756')
+          expect(actions).to have_received(:matchtimeout).with(120, '^[^"]*?A low relief has been carefully carved')
+        end
+
+        it 'goes up no second stair, and says so, when the walk to room 5756 fails' do
+          allow(actions).to receive(:matchtimeout).and_return('(game line)')
+          allow(actions).to receive(:safe_walk_to).with('5756').and_return(false)
+
+          expect(actions.study_wall).to be(false)
+
+          expect(actions).to have_received(:move).with('go stair').once
+          expect(actions).not_to have_received(:matchtimeout).with(120, '^[^"]*?A low relief has been carefully carved')
+          expect(DRC).to have_received(:message).with("Theurgy: ending the study_wall ritual: couldn't walk to room 5756.")
+        end
+
+        it 'waits for no relief line, and says so, when the second stair does not work' do
+          allow(actions).to receive(:matchtimeout).and_return('(game line)')
+          allow(actions).to receive(:move).with('go stair').and_return(true, false)
+
+          expect(actions.study_wall).to be(false)
+
+          expect(actions).to have_received(:move).with('go stair').twice
+          expect(actions).not_to have_received(:matchtimeout).with(120, '^[^"]*?A low relief has been carefully carved')
+          expect(DRC).to have_received(:message).with("Theurgy: ending the study_wall ritual: going 'go stair' did not work.")
+        end
+
+        it 'waits for no study line and still gives true when STUDY WALL says it would interrupt research' do
+          allow(actions).to receive(:matchtimeout).and_return('(game line)')
+          allow(actions).to receive(:echo)
+          allow(DRC).to receive(:bput).with('study wall', any_args).and_return('interrupt your research')
+
+          expect(actions.study_wall).to be(true)
+
+          expect(actions).not_to have_received(:matchtimeout).with(300, any_args)
+          expect(actions).to have_received(:move).with('go small hatch')
+          expect(actions).to have_received(:matchtimeout).with(120, '^[^"]*?A low relief has been carefully carved')
+          expect(DRC).not_to have_received(:message)
+        end
+      end
+    end
+
+    # DRCT.walk_to returns false when it can't get there (no room, a room it
+    # can't reach, or the character's room unknown). Every ritual and commune
+    # that walks ends there with a message, instead of going on in the wrong
+    # room.
+    describe 'a walk that fails' do
+      before do
+        actions.instance_variable_set(:@data, { 'altar' => { 'id' => 1 }, 'dirt_foraging' => { 'id' => 5 },
+                                                'gather_sirese' => { 'id' => 6 }, 'plant_sirese' => { 'id' => 7 },
+                                                'bath' => { 'id' => 11_690, 'path_in' => ['go pool'], 'path_out' => ['out'] },
+                                                'holy_water' => { 'id' => 8, 'noun' => 'basin' } })
+        actions.instance_variable_set(:@safe_room, 3)
+        actions.instance_variable_set(:@water_holder, 'chalice')
+        actions.instance_variable_set(:@settings, OpenStruct.new(ignored_npcs: []))
+        allow(actions).to receive(:safe_walk_to).and_return(false)
+        allow(DRCT).to receive(:walk_to).and_return(false)
+        allow(DRC).to receive(:bput).and_return('')
+        allow(actions).to receive(:fput)
+        allow(actions).to receive(:move).and_return(true)
+        allow(actions).to receive(:matchtimeout).and_return(false)
+        allow(actions).to receive(:holy_water_ready?).and_return(true)
+        allow(actions).to receive(:get_supply).and_return('#80001')
+        allow(actions).to receive(:put_supply).and_return(true)
+        allow(actions).to receive(:supply_ids).and_return(['80008'])
+      end
+
+      it 'ends refectory without meditating' do
+        expect(actions.refectory).to be(false)
+
+        expect(DRC).not_to have_received(:bput).with('meditate', any_args)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the refectory ritual: couldn't walk to room 5988.")
+      end
+
+      it 'ends kiss_altar at no altar without kneeling or kissing' do
+        expect(actions.kiss_altar).to be(false)
+
+        expect(DRCT).to have_received(:walk_to).with(1)
+        expect(DRC).not_to have_received(:bput).with('kneel', any_args)
+        expect(DRC).not_to have_received(:bput).with('kiss altar', any_args)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the kiss_altar ritual: couldn't walk to the altar (room 1).")
+      end
+
+      it 'ends recite_prayer without reciting' do
+        expect(actions.recite_prayer).to be(false)
+
+        expect(actions).not_to have_received(:fput)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the recite_prayer ritual: couldn't walk to room 1.")
+      end
+
+      it 'recites and gives true when the walk to the altar works' do
+        allow(actions).to receive(:safe_walk_to).with(1).and_return(true)
+        allow(actions).to receive(:checkname).and_return('Tester')
+
+        expect(actions.recite_prayer).to be(true)
+
+        expect(actions).to have_received(:fput).with(/\Arecite Meraud, .*faithful soldier Tester\.\z/)
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'ends clean_altar without getting the holder or cleaning' do
+        expect(actions.clean_altar).to be(false)
+
+        expect(actions).not_to have_received(:get_supply)
+        expect(DRC).not_to have_received(:bput).with('clean altar with holy water', any_args)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the clean_altar ritual: couldn't walk to room 1.")
+      end
+
+      it 'ends meditate_bead with the chain put back and no kneel' do
+        allow(actions).to receive(:get_prayer_chain?).and_return(true)
+        allow(actions).to receive(:count_prayer_beads).and_return(3)
+        allow(actions).to receive(:replace_prayer_chain)
+
+        expect(actions.meditate_bead).to be(false)
+
+        expect(actions).to have_received(:replace_prayer_chain)
+        expect(actions).not_to have_received(:fput).with('kneel')
+        expect(DRC).not_to have_received(:bput).with('meditate my prayer chain', any_args)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the meditate_bead ritual: couldn't walk to room 1.")
+      end
+
+      it 'ends bathe without stepping into the pool or getting a herb' do
+        expect(actions.bathe).to be(false)
+
+        expect(actions).not_to have_received(:move)
+        expect(actions).not_to have_received(:get_supply)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the bathe ritual: couldn't walk to room 11690.")
+      end
+
+      it 'ends embarass_myself without getting or invoking the parchment' do
+        expect(actions.embarass_myself).to be(false)
+
+        expect(actions).not_to have_received(:get_supply)
+        expect(actions).not_to have_received(:fput).with('invoke my parchment')
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the embarass_myself ritual: couldn't walk to room 3.")
+      end
+
+      it 'says no room is set when safe_room is blank' do
+        actions.instance_variable_set(:@safe_room, nil)
+
+        expect(actions.embarass_myself).to be(false)
+
+        expect(DRC).to have_received(:message).with('Theurgy: skipping the embarass_myself ritual: no room to walk to is set for it.')
+      end
+
+      it 'ends sirese_seed without gathering when the walk to the gathering spot fails' do
+        allow(DRRoom).to receive(:unignored_npcs).and_return([])
+
+        expect(actions.sirese_seed).to be(false)
+
+        expect(DRC).not_to have_received(:bput).with('gather seed', any_args)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the sirese_seed ritual: couldn't walk to room 6.")
+      end
+
+      it 'ends sirese_seed without planting when the walk to the planting spot fails' do
+        allow(DRRoom).to receive(:unignored_npcs).and_return([])
+        allow(actions).to receive(:safe_walk_to).with(6).and_return(true)
+        # 2022-01-04 mat run, 21:44:25.
+        allow(DRC).to receive(:bput).with('gather seed', any_args).and_return('You find a tiny')
+
+        expect(actions.sirese_seed).to be(false)
+
+        expect(DRC).not_to have_received(:bput).with('plant seed', any_args)
+        expect(DRC).to have_received(:message).with("Theurgy: ending the sirese_seed ritual: couldn't walk to room 7.")
+      end
+
+      it 'ends study_wall without going up the stair' do
+        allow(actions).to receive(:get_data).and_return(OpenStruct.new(spell_data: {}))
+
+        expect(actions.study_wall).to be(false)
+
+        expect(actions).not_to have_received(:move)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the study_wall ritual: couldn't walk to room 5872.")
+      end
+
+      it 'ends study_wall without pulling the candle when the walk to the chamber fails' do
+        allow(actions).to receive(:get_data).and_return(OpenStruct.new(spell_data: {}))
+        allow(actions).to receive(:safe_walk_to).with('5872').and_return(true)
+        allow(actions).to receive(:matchtimeout).and_return('Four beautifully detailed figures (game line)')
+
+        expect(actions.study_wall).to be(false)
+
+        expect(DRC).not_to have_received(:bput).with('pull candle', any_args)
+        expect(DRC).to have_received(:message).with("Theurgy: ending the study_wall ritual: couldn't walk to room 5846.")
+      end
+
+      it 'skips the Eluned commune without foraging' do
+        allow(DRC).to receive(:forage?)
+
+        expect(actions.commune_eluned).to be(false)
+
+        expect(DRC).not_to have_received(:forage?)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the Eluned commune: couldn't walk to room 5.")
+      end
+
+      it 'does not fill the water holder away from the basin' do
+        actions.instance_variable_set(:@communes, [])
+        allow(actions).to receive(:water_holder_set?).and_return(true)
+
+        actions.refill_holy_water
+
+        expect(DRCT).to have_received(:walk_to).with(8)
+        expect(actions).not_to have_received(:get_supply)
+        expect(DRC).not_to have_received(:bput).with(/^fill/, any_args)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: not refilling your chalice (water_holder) with holy water: couldn't walk to the basin in room 8."
+        )
+      end
+    end
+  end
 end
 
 RSpec.describe Theurgy do
@@ -5233,6 +5704,6 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.5 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.6 ==')
   end
 end
