@@ -5,6 +5,11 @@
 class TheurgyActions
   WINE_WITHOUT_BLESS = "skipping the wine ritual: it needs Bless, which you don't know.".freeze
 
+  # Every ritual {#all_rituals} can plan, by its method: the names
+  # theurgy_whitelist and theurgy_blacklist take.
+  RITUALS = %i[tithe study_wall refectory carve_bead sirese_seed bathe pray_badge meditate_bead clean_altar
+               recite_prayer kiss_altar dance incense wine clean_anloral embarass_myself].freeze
+
   # Said once at startup when Lich::Common::Inventory.refresh gives no read.
   FEED_SILENT = "the inventory feed didn't answer; looking for supplies by name instead.".freeze
 
@@ -115,19 +120,24 @@ class TheurgyActions
   # DANCE's closing lines, which end the dance ritual. "Your dance reaches
   # its conclusion flawlessly, ..." and "Your dance reaches its conclusion;
   # a perfect, beautiful creation that ends with deft grace." are logged
-  # (2022-01-04 mat run, 21:45:13 and 21:47:18); no log holds the other two
-  # (kept from the old pattern list).
-  DANCE_ENDS = ['flawless performance to those on high',
-                'In your condition',
-                'Your dance reaches its conclusion'].freeze
+  # (2022-01-04 mat run, 21:45:13 and 21:47:18), as are "Your dance
+  # reaches its conclusion at last, a flawless performance to those on
+  # high." (player log, 2022-03-20) and "In YOUR condition?  You
+  # must be joking." (game logs, 2023). Each is anchored to the game's own line:
+  # it starts the line, or ('flawless performance', which follows other
+  # text) no quote comes before it; \K keeps the matched text the phrase.
+  DANCE_ENDS = ['^[^"]*?\Kflawless performance to those on high',
+                '^In your condition',
+                '^Your dance reaches its conclusion'].freeze
 
   # DANCE's replies while the dance goes on, so it goes again: "You begin to
   # dance, ..." and "Your actions grow in intensity as you dance, ..."
-  # (2022-01-04 mat run, 21:44:53 and 21:45:03); no log holds the others
-  # (kept from the old pattern list).
-  DANCE_STEPS = ['You begin to dance',
-                 'Your actions grow',
-                 'Your dance',
+  # (2022-01-04 mat run, 21:44:53 and 21:45:03); every "Your dance" line
+  # logged starts the line. No log holds 'but you falt' (kept from the old
+  # pattern list, unanchored, as where it falls in its line is unknown).
+  DANCE_STEPS = ['^You begin to dance',
+                 '^Your actions grow',
+                 '^Your dance',
                  'but you falt'].freeze
 
   # How many times the dance ritual sends DANCE before giving up without a
@@ -221,13 +231,32 @@ class TheurgyActions
 
   # GATHER SEED's replies: a seed, none this time, then the refusals: "There
   # is nothing you can gather here." in a room that is no gathering spot
-  # (player log, 2026-12-29, Tamsine's Rest North Lawn); 'This is not a
-  # good' is the old pattern, which no log holds.
-  GATHER_REPLIES = [SEED_GATHERED, GATHER_EMPTY, /^There is nothing you can gather here\./, 'This is not a good'].freeze
+  # (player log, 2026-12-29, Tamsine's Rest North Lawn), and "This is not
+  # a good time to do this." (player logs, 2023-11-29 and
+  # 2025-12-08 15:33:10) or "This is not a good place for that."
+  # (player log, 2022-03-20), each starting the line.
+  GATHER_REPLIES = [SEED_GATHERED, GATHER_EMPTY, /^There is nothing you can gather here\./, /^This is not a good/].freeze
 
   # PLANT SEED's reply (2022-01-04 mat run, 21:44:33: "You carefully dig a
   # hole and cover your seed gently.").
   SEED_PLANTED = /^You carefully dig a hole/
+
+  # FAVOR's line naming the god of the last favor, e.g. "Your most recent
+  # favor was granted by Urrem'tier." (player log, 2025-12-08; in the game logs
+  # every logged line of it starts the line). Anchored,
+  # so another player's speech can't name the god.
+  FAVOR_GRANTED = /^Your most recent favor was granted by (?<god>.*)\./
+
+  # FAVOR's reply with no favor: "You are not currently favored by the
+  # gods!" (game logs, 2023, starting the line).
+  NOT_FAVORED = /^You are not currently favored/
+
+  # DROP's replies for the Glythtide's Gift drink: dropped ("You drop a
+  # tankard of Gor'Tog bloodgrog.", player log, 2023-11-29), or
+  # not held: "What do you want to drop?" (19:20:44, after `drop ale`),
+  # "What were you referring to?", "But you aren't holding that." (game logs,
+  # 2023). Each starts the line.
+  DRINK_DROP_REPLIES = [/^You drop/, /^What do you want to drop\?/, /^What were you referring/, /^But you aren't holding/].freeze
 
   # Copper asked for beyond the shop prices before shopping, the margin
   # theurgy has always added: base-theurgy.yaml's prices are not kept in
@@ -1074,13 +1103,56 @@ class TheurgyActions
     id ? "##{id}" : name
   end
 
+  # The rituals the run may plan: every one {#all_rituals} offers here,
+  # less those theurgy_blacklist names, and only those theurgy_whitelist
+  # names when it names any ({#ritual_names}). A blank whitelist (YAML
+  # null or '') is no whitelist, so every ritual stays.
+  #
+  # @return [Array<Hash>] the rituals, each with its :method
+  # @note Says a line at startup for each name either setting holds that is
+  #   no ritual theurgy knows ({RITUALS}), and when the whitelist keeps no
+  #   ritual theurgy can do here.
   def get_rituals
     rituals = all_rituals
-    blacklist = @settings.theurgy_blacklist
+    blacklist = ritual_names(@settings.theurgy_blacklist)
     rituals.reject! { |r| blacklist.include? r[:method].to_s }
-    whitelist = @settings.theurgy_whitelist
-    rituals.select! { |r| whitelist.include? r[:method].to_s } unless whitelist.empty?
+    whitelist = ritual_names(@settings.theurgy_whitelist)
+    say_unknown_ritual_names('theurgy_blacklist', blacklist)
+    say_unknown_ritual_names('theurgy_whitelist', whitelist)
+    return rituals if whitelist.empty?
+
+    rituals.select! { |r| whitelist.include? r[:method].to_s }
+    say("theurgy_whitelist (#{whitelist.join(', ')}) keeps no ritual theurgy can do here, so no ritual runs.") if rituals.empty?
     rituals
+  end
+
+  # The ritual method names a theurgy_whitelist or theurgy_blacklist setting
+  # holds. A blank setting (YAML null, '' or blank entries) holds none. A
+  # String instead of a list counts as a list of the names in it, split at
+  # commas and spaces ("pray_badge, sirese_seed"), as the old
+  # String#include? test kept every name in it. Lich makes nil answer any
+  # method with nil, so a nil list would otherwise read as a whitelist that
+  # keeps nothing.
+  #
+  # @param setting [Array<String>, String, nil] the setting's value
+  # @return [Array<String>] the names, e.g. ["pray_badge", "sirese_seed"]
+  def ritual_names(setting)
+    Array(setting).flat_map { |name| name.to_s.split(/[\s,]+/) }.reject(&:empty?)
+  end
+
+  # Says which names a ritual setting holds that are no ritual theurgy
+  # knows ({RITUALS}), a misspelling most likely: the whitelist would keep,
+  # and the blacklist drop, nothing for them.
+  #
+  # @param setting_name [String] e.g. "theurgy_whitelist"
+  # @param names [Array<String>] the setting's names ({#ritual_names})
+  # @return [void]
+  def say_unknown_ritual_names(setting_name, names)
+    unknown = names - RITUALS.map(&:to_s)
+    return if unknown.empty?
+
+    say("#{setting_name} names #{unknown.join(', ')}, which is no ritual theurgy knows; " \
+        "the rituals are #{RITUALS.join(', ')}.")
   end
 
   def all_rituals
@@ -1308,13 +1380,18 @@ class TheurgyActions
     "theurgy buys no supply by that name; its supplies are #{names[0..-2].join(', ')} and #{names.last}"
   end
 
+  # The aspect of the god that granted the last favor, from FAVOR's game
+  # line ({FAVOR_GRANTED}), for the anloral pin to clean.
+  #
+  # @return [String, nil] e.g. "ox"; nil when not favored, when FAVOR got
+  #   no reply theurgy knows, or for a god base-theurgy.yaml has no aspect
+  #   for
+  # @note Sends FAVOR.
   def last_favor_aspect
-    favor_re = /Your most recent favor was granted by (.*)\./
-    match = DRC.bput('favor', 'You are not currently favored', favor_re)
-    return unless favor_re.match(match)
+    match = FAVOR_GRANTED.match(DRC.bput('favor', NOT_FAVORED, FAVOR_GRANTED).to_s)
+    return unless match
 
-    last_favor_god = Regexp.last_match[1]
-    @immortal_to_aspect[last_favor_god]
+    @immortal_to_aspect[match[:god]]
   end
 
   # The supplies the planned steps need, and those theurgy_supply_levels
@@ -1755,7 +1832,11 @@ class TheurgyActions
     stack = fetch_stack(item)
     ref = bought
     if stack
-      DRC.bput("combine #{name} with #{name}", 'You combine', 'You can\'t combine', 'You must be holding')
+      # "You combine the stacks of lumber together." and "You must be
+      # holding both substances to combine them. ..." start their lines
+      # (every logged "You combine" game line starts the line). No log
+      # holds 'You can't combine' (left unanchored).
+      DRC.bput("combine #{name} with #{name}", '^You combine', 'You can\'t combine', '^You must be holding')
       if hands_full?
         say("couldn't combine the #{name} you bought with the #{name} from your #{@theurgy_supply_container} " \
             "(#{SUPPLY_SETTING}); both go back as stacks of their own.")
@@ -2016,7 +2097,9 @@ class TheurgyActions
     end
 
     with_water_holder('the holy water refill') do
-      pause 0.1 while DRC.bput("fill #{@water_holder} with water from #{basin['noun']}", 'You fill', 'There is no more room') == 'You fill'
+      # "You fill your chalice with some water." / "There is no more room
+      # in the chalice for some water." (game logs, 2023), each starting the line.
+      pause 0.1 while DRC.bput("fill #{@water_holder} with water from #{basin['noun']}", '^You fill', '^There is no more room') == 'You fill'
     end
     DRCI.stow_hands
   end
@@ -2092,8 +2175,14 @@ class TheurgyActions
     fput 'get taffelberries'
   end
 
+  # Reads the Crossing parchment placard, orders golden parchment and
+  # unrolls it.
+  #
+  # @return [void]
+  # @note Sends READ PLACARD, ORDER 4 FROM MONK (not resent) and UNROLL;
+  #   whether the order went through is not checked here.
   def buy_parchment
-    DRC.bput('read placard', 'The placard reads')
+    DRC.bput('read placard', '^The placard reads')
     pause 1
     DRC.bput('order 4 from monk', { 'no_resend' => true }, 'You decide to purchase the parchment',
              'You realize you don\'t have enough')
@@ -2101,10 +2190,15 @@ class TheurgyActions
              'I could not find', 'What were you referring to')
   end
 
+  # Orders the Shard wine and gets it off the bar.
+  #
+  # @return [void]
+  # @note Sends ORDER 10 (not resent) and GET WINE ON BAR; whether the order
+  #   went through is not checked here.
   def buy_wine_shard
-    DRC.bput('order 10', { 'no_resend' => true }, 'The publican places a flute',
+    DRC.bput('order 10', { 'no_resend' => true }, '^The publican places a flute',
              'You don\'t have enough money to afford that')
-    DRC.bput('get wine on bar', 'You get a flute', 'What were you referring')
+    DRC.bput('get wine on bar', '^You get a flute', '^What were you referring')
   end
 
   def buy_oil_hib
@@ -2611,13 +2705,15 @@ class TheurgyActions
   #
   # @param name [Symbol] the commune, e.g. :eluned
   # @param answer [String] the start of the immortal's answer, e.g. "You
-  #   grind some dirt in your fist"
+  #   grind some dirt in your fist"; it must start the line, so another
+  #   player's speech or ESP can't pass for it (each answer starts its line
+  #   in the logs: player logs, 2023-11-29 and 2025-12-08)
   # @return [Boolean, Symbol] true when the immortal answered; :conduit_shut
   #   when the conduit is shut; false otherwise (message printed for both)
   # @note Sends COMMUNE.
   def communed?(name, answer)
     settle_conduit_flag
-    reply = DRC.bput("commune #{name}", *COMMUNE_REFUSALS, answer).to_s
+    reply = DRC.bput("commune #{name}", *COMMUNE_REFUSALS, "^#{answer}").to_s
     return true if reply.casecmp?(answer)
 
     if COMMUNE_CONDUIT_SHUT.match?(reply)
@@ -2657,9 +2753,9 @@ class TheurgyActions
     answered = communed?(:eluned, 'You grind some dirt in your fist')
     put_water_holder('the Eluned commune') if holder
     if [DRC.left_hand, DRC.right_hand].include?('dirt')
-      DRC.bput('drop dirt', 'You drop some',
-               'But you aren\'t holding',
-               'What were you referring')
+      DRC.bput('drop dirt', '^You drop some',
+               '^But you aren\'t holding',
+               '^What were you referring')
     end
     answered
   end
@@ -2741,14 +2837,15 @@ class TheurgyActions
   # run with a message. Taffelberries that can't be got with the spell
   # unknown, a cast that conjures no drink, a COMMUNE Truffenyi doesn't
   # answer ({#communed?}), or an answer with no orb in the right hand fail
-  # the attempt with a message.
+  # the attempt with a message; a failed attempt drops the drink
+  # ({#drop_drink}, which says so when the game refuses the drop).
   #
   # @return [Boolean, Symbol] true when Truffenyi answered (an orb was
   #   received); :conduit_shut when the COMMUNE was refused for the shared
   #   conduit ({#communed?}); false otherwise (message printed)
   def commune_truffenyi
     DRCI.stow_hands
-    offered_item = nil
+    drink = nil
     gg = spell_known?("Glythtide's Gift")
     if in_supply_container?('taffelberries', without: "Glythtide's Gift")
       berries = gg ? fetch_supply('taffelberries') : get_supply('taffelberries', 'the Truffenyi commune')
@@ -2757,30 +2854,30 @@ class TheurgyActions
       return drop_commune_for_run(:truffenyi, missing_item_reason('taffelberries', "Glythtide's Gift"))
     end
 
-    if berries
-      offered_item = 'taffelberries'
-    else
-      offered_item = with_research_paused do
+    unless berries
+      drink = with_research_paused do
         # Only the game's own lines, not other players' speech or ESP: no
         # quote before the chuckle, and the hands-full reply starts the
         # line. \K keeps the matched text equal to the phrase checked below.
-        # The flag is deleted on every way out of the cast, an exception or
-        # a kill included, so its matcher never outlives it.
+        # The chuckle keeps the drink's name and the hand it is in, for the
+        # drop ({#drink_ref}). The flag is deleted on every way out of the
+        # cast, an exception or a kill included, so its matcher never
+        # outlives it.
         begin
           Flags.add('theurgy-gg-drink',
-                    /^(?:<[^>]*>|[^"<])*?hearty chuckle as .*?(\w+) appears in your (?:right|left) hand!/,
+                    /^(?:<[^>]*>|[^"<])*?hearty chuckle as (?<drink>.+?) appears in your (?<hand>right|left) hand!/,
                     '^(?:<[^>]+>)*\KBoth your hands are full!')
           DRCA.cast_spell({ 'abbrev'    => 'gg',
                             'mana'      => 5,
                             'prep_time' => 2,
                             'cast'      => 'cast drink' }, @settings)
-          drink = Flags['theurgy-gg-drink']
+          chuckle = Flags['theurgy-gg-drink']
         ensure
           Flags.delete('theurgy-gg-drink')
         end
-        drink[1] if drink && !drink.to_a.include?('Both your hands are full!')
+        chuckle if chuckle && !chuckle.to_a.include?('Both your hands are full!')
       end
-      unless offered_item
+      unless drink
         say(commune_skip_message(:truffenyi, "Glythtide's Gift gave you no drink to offer."))
         return false
       end
@@ -2793,14 +2890,46 @@ class TheurgyActions
     end
 
     say(commune_skip_message(:truffenyi, 'Truffenyi answered, but no orb is in your right hand.')) if answered == true
-    if offered_item == 'taffelberries'
+    if berries
       fput(berries.start_with?('#') ? "get #{berries}" : 'get taffelberries')
       put_supply(berries)
     else
-      DRC.bput("drop #{offered_item}", 'You drop',
-               'What were you referring', 'But you aren\'t holding')
+      drop_drink(drink)
     end
     answered == :conduit_shut ? answered : false
+  end
+
+  # Drops the drink Glythtide's Gift conjured ({#drink_ref}). A drop the
+  # game refuses ("What do you want to drop?") leaves it in hand, which is
+  # said, so a full hand later is not a mystery.
+  #
+  # @param drink [MatchData] the chuckle line's match (see {#drink_ref})
+  # @return [Boolean] true when the game says it was dropped
+  def drop_drink(drink)
+    return true if DRC.bput("drop #{drink_ref(drink)}", *DRINK_DROP_REPLIES).to_s.start_with?('You drop')
+
+    say("couldn't drop #{drink[:drink].gsub(/<[^>]*>/, '')}; it is still in your #{drink[:hand]} hand.")
+    false
+  end
+
+  # How DROP names the drink Glythtide's Gift conjured: "#<id>" when the
+  # hand the chuckle line names shows an id (GameObj); else the noun that
+  # hand shows; else, with no GameObj for the hand, the noun lich-5's
+  # DRC.get_noun takes from the drink's name.
+  #
+  # @param drink [MatchData] the chuckle line's match: :drink, the drink's
+  #   name (e.g. "a pint of Grek's ale"), and :hand, "right" or "left"
+  # @return [String] e.g. "#12345", or "bloodgrog" when the hand shows no id
+  # @note The last fallback can miss: get_noun takes the name's last word,
+  #   which is not always its noun. `drop ale` for "a pint of Grek's ale"
+  #   got "What do you want to drop?" (player log, 2023-11-29),
+  #   and the drink stayed in hand. Only the id is sure.
+  def drink_ref(drink)
+    held = drink[:hand] == 'left' ? GameObj.left_hand : GameObj.right_hand
+    return "##{held.id}" if held&.id
+    return held.noun if held&.noun && held.name != 'Empty'
+
+    DRC.get_noun(drink[:drink].gsub(/<[^>]*>/, ''))
   end
 
   # Sprinkles holy oil (from the supply container, or plain oil blessed on
@@ -2906,11 +3035,14 @@ class TheurgyActions
     studied = true
     case DRC.bput('pull candle',
                   'You tug at the silver candlestick but it',
-                  'You grasp hold of the silver candlestick and pull it back')
+                  '^You grasp hold of the silver candlestick and pull it back')
     when 'You grasp hold of the silver candlestick and pull it back'
+      # "Are you sure you want to do that?  You'll interrupt your
+      # research!": the phrase follows other text, so only a quote before
+      # it is refused; \K keeps the matched text the phrase.
       case DRC.bput('study wall',
-                    'Turning your attention to the sigils',
-                    'interrupt your research')
+                    '^Turning your attention to the sigils',
+                    '^[^"]*?\Kinterrupt your research')
       when 'Turning your attention to the sigils'
         studied = game_line_within_timeout('as your understanding of the sigils gradually slips away.', LONG_RITUAL_LINE_TIMEOUT)
         say("ending #{step}: the study of the sigils didn't end within #{LONG_RITUAL_LINE_TIMEOUT} seconds.") unless studied
@@ -2964,7 +3096,7 @@ class TheurgyActions
   def refectory
     return false unless walked_to?('5988', 'skipping the refectory ritual')
 
-    DRC.bput('meditate', 'You bow your head and contemplate')
+    DRC.bput('meditate', '^You bow your head and contemplate')
     waitrt?
     true
   end
@@ -3097,8 +3229,10 @@ class TheurgyActions
   def replace_prayer_chain
     chain = @prayer_chain || 'prayer chain'
     if @worn_chain
-      DRC.bput("wear #{chain}", 'You attach',
-               'You are already wearing that', 'Wear what?')
+      # WEAR's "You attach ..." starts every line logged (game logs,
+      # e.g. "You attach a lumpy bundle to your belt."), none for a chain.
+      DRC.bput("wear #{chain}", '^You attach',
+               '^You are already wearing that', '^Wear what\?')
     else
       put_supply(chain)
     end
@@ -3206,12 +3340,12 @@ class TheurgyActions
   #
   # @return [Boolean] true when prayed; false when no badge (message printed)
   def pray_badge
-    case DRC.bput('remove pilgrim badge', 'You take off', 'Remove what')
+    case DRC.bput('remove pilgrim badge', '^You take off', '^Remove what')
     when 'You take off'
       fput 'pray pilgrim badge'
       pause 2
       waitrt?
-      DRC.bput 'wear pilgrim badge', 'You put on a', 'You are already'
+      DRC.bput 'wear pilgrim badge', '^You put on a', '^You are already'
     when 'Remove what'
       badge = get_badge
       unless badge
@@ -3281,13 +3415,26 @@ class TheurgyActions
     "you carry no #{name}."
   end
 
+  # Whether +reply+, the text DRC.bput gave, is one of +patterns+: each
+  # pattern is matched against it as bput matches it (a String becomes
+  # /pattern/i), so an anchored pattern still matches the text it gave.
+  #
+  # @param patterns [Array<String>] bput patterns, e.g. {DANCE_ENDS}
+  # @param reply [String] what bput returned
+  # @return [Boolean]
+  def replied?(patterns, reply)
+    return false if reply.empty?
+
+    patterns.any? { |pattern| /#{pattern}/i.match?(reply) }
+  end
+
   # Dances at the altar or on the prayer mat until a closing line
   # ({DANCE_ENDS}). DANCE goes again only on a reply that says the dance
-  # goes on ({DANCE_STEPS}; bput gives the game's text, so both lists are
-  # compared ignoring case), and at most {DANCE_ATTEMPTS} times; any other
-  # reply, or none (a refusal such as "Maybe you should unroll your prayer
-  # mat.", player log, 2022-03-28), ends the ritual with a
-  # message.
+  # goes on ({DANCE_STEPS}; bput gives the game's text, so the reply is
+  # matched against each list, {#replied?}), and at most {DANCE_ATTEMPTS}
+  # times; any other reply, or none (a refusal such as "Maybe you should
+  # unroll your prayer mat.", player log, 2022-03-28), ends the
+  # ritual with a message.
   #
   # @return [Boolean] true when the dance closed; false when the altar or
   #   prayer mat couldn't be reached ({#walk_to_altar_or_prayer_mat}), DANCE
@@ -3299,10 +3446,10 @@ class TheurgyActions
     return false unless walk_to_altar_or_prayer_mat(:dance)
 
     DANCE_ATTEMPTS.times do
-      reply = DRC.bput("dance #{@prayer_mat}", *DANCE_ENDS, *DANCE_STEPS)
-      return true if DANCE_ENDS.any? { |line| line.casecmp?(reply) }
+      reply = DRC.bput("dance #{@prayer_mat}", *DANCE_ENDS, *DANCE_STEPS).to_s
+      return true if replied?(DANCE_ENDS, reply)
 
-      unless DANCE_STEPS.any? { |line| line.casecmp?(reply) }
+      unless replied?(DANCE_STEPS, reply)
         say("ending the dance ritual: dancing #{@prayer_mat ? "on your #{@prayer_mat}" : 'at the altar'} did not work (#{game_said(reply)}).")
         return false
       end
@@ -3675,7 +3822,7 @@ class TheurgyActions
     return false unless walked_to?(@data['altar']['id'], "skipping #{step}")
 
     cleaned = with_water_holder(step) do
-      reply = DRC.bput('clean altar with holy water', 'Roundtime')
+      reply = DRC.bput('clean altar with holy water', '^Roundtime')
       if !reply.to_s.casecmp?('Roundtime')
         say("ending #{step}: cleaning the altar did not work (#{game_said(reply)}).")
         false
@@ -3705,9 +3852,9 @@ class TheurgyActions
     if @prayer_mat
       return false unless kneel_on_mat?(:kiss_altar)
     else
-      DRC.bput('kneel', 'You kneel down', 'Subservient type')
+      DRC.bput('kneel', '^You kneel down', '^Subservient type')
     end
-    DRC.bput("kiss #{worship_target}", 'You bend forward to kiss')
+    DRC.bput("kiss #{worship_target}", '^You bend forward to kiss')
     DRC.fix_standing
     true
   end
@@ -3922,7 +4069,7 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.9'
+  VERSION = '1.0.10'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).

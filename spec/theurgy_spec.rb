@@ -142,6 +142,96 @@ RSpec.describe TheurgyActions do
         expect(DRC).to have_received(:bput).with('drop stout', any_args)
       end
 
+      # R-28: the drink's last word is not always its noun. Player log,
+      # 2023-11-29 19:20:43: "You hear a distant but hearty chuckle as a pint
+      # of Grek's ale appears in your right hand!"; Truffenyi did not answer,
+      # theurgy sent `drop ale` and the game said "What do you want to
+      # drop?" (19:20:44), so the drink stayed in hand. The hand the line
+      # names holds it, by id.
+      context "when the drink's last word is not its noun" do
+        before do
+          allow(DRC).to receive(:right_hand).and_call_original
+          allow(DRC).to receive(:bput).and_return('')
+          allow(actions).to receive(:say)
+        end
+
+        it 'drops the drink by the id of the hand the game line names' do
+          heard << "You hear a distant but hearty chuckle as a pint of Grek's ale appears in your right hand!"
+          $right_hand = "pint of Grek's ale"
+          $hand_ids = { "pint of Grek's ale" => '91001' }
+
+          actions.commune_truffenyi
+
+          expect(DRC).to have_received(:bput).with('drop #91001', any_args)
+          expect(DRC).not_to have_received(:bput).with('drop ale', any_args)
+        end
+
+        it 'drops from the left hand when the game line names the left hand' do
+          heard << "You hear a distant but hearty chuckle as a pint of Grek's ale appears in your left hand!"
+          $right_hand = 'steel sword'
+          $hand_ids = { 'steel sword' => '91002' }
+          $left_hand = "pint of Grek's ale"
+          $hand_item_ids = { left: ["pint of Grek's ale", '91003'] }
+
+          actions.commune_truffenyi
+
+          expect(DRC).to have_received(:bput).with('drop #91003', any_args)
+          expect(DRC).not_to have_received(:bput).with('drop #91002', any_args)
+        end
+
+        # With no id, the noun GameObj shows for the hand wins over the
+        # name's last word ('pint' stands in for the game's noun here).
+        it 'drops the drink by the noun the hand shows when it shows no id' do
+          heard << "You hear a distant but hearty chuckle as a pint of Grek's ale appears in your right hand!"
+          $right_hand = "pint of Grek's ale"
+          $hand_nouns = { "pint of Grek's ale" => 'pint' }
+
+          actions.commune_truffenyi
+
+          expect(DRC).to have_received(:bput).with('drop pint', any_args)
+          expect(DRC).not_to have_received(:bput).with('drop ale', any_args)
+        end
+
+        # R-28's failure: player log, 2023-11-29, `drop ale` got
+        # "What do you want to drop?" and the drink stayed in hand, unsaid.
+        it 'says the drink is still in hand when the game refuses the drop' do
+          heard << "You hear a distant but hearty chuckle as a pint of Grek's ale appears in your right hand!"
+          $right_hand = "pint of Grek's ale"
+          allow(DRC).to receive(:bput).with(/^drop /, any_args).and_return('What do you want to drop?')
+
+          actions.commune_truffenyi
+
+          expect(actions).to have_received(:say).with("couldn't drop a pint of Grek's ale; it is still in your right hand.")
+        end
+
+        it 'says nothing of the drink when the game drops it' do
+          heard << "You hear a distant but hearty chuckle as a tankard of Gor'Tog bloodgrog appears in your left hand!"
+          $right_hand = 'steel sword'
+          $left_hand = "tankard of Gor'Tog bloodgrog"
+          allow(DRC).to receive(:bput).with(/^drop /, any_args).and_return('You drop')
+
+          actions.commune_truffenyi
+
+          expect(DRC).to have_received(:bput).with('drop bloodgrog', any_args)
+          expect(actions).not_to have_received(:say).with(/couldn't drop/)
+        end
+      end
+
+      # With no id for the hand, the drink's noun comes from its name the way
+      # lich-5 DRC.get_noun takes it. Player log, 2023-11-29
+      # "...as a tankard of Gor'Tog bloodgrog appears in your right hand!";
+      # `drop bloodgrog` got "You drop a tankard of Gor'Tog bloodgrog."
+      # (19:22:09).
+      it 'drops the drink by the noun of its name when the hand shows no id' do
+        allow(DRC).to receive(:bput).and_return('')
+        allow(actions).to receive(:say)
+        heard << "You hear a distant but hearty chuckle as a tankard of Gor'Tog bloodgrog appears in your right hand!"
+
+        actions.commune_truffenyi
+
+        expect(DRC).to have_received(:bput).with('drop bloodgrog', any_args)
+      end
+
       it 'does not commune when the game says both hands are full' do
         heard << 'Both your hands are full!'
         expect(actions.commune_truffenyi).to be(false)
@@ -323,6 +413,323 @@ RSpec.describe TheurgyActions do
         end
       end
     end
+
+    # R-26: the remaining replies theurgy waits on with DRC.bput only end the
+    # wait on the game's own line. Each game line is verbatim from the logs
+    # and each starts the line wherever it is logged, unless noted.
+    # Another player saying, thinking or whispering the same words must not
+    # end the wait.
+    describe 'more replies anchored to the game line' do
+      # DRC.bput answers each command once with its lines, picked as lich-5
+      # picks the reply, and keeps the patterns each command was sent with
+      # (bput's options Hash dropped).
+      def record_patterns(lines_for)
+        left = lines_for.dup
+        seen = {}
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          seen[command] = patterns.grep_v(Hash)
+          lich_bput(seen[command], Array(left.delete(command))) || ''
+        end
+        seen
+      end
+
+      # The game line ends the wait with +text+; the same line in another
+      # player's ESP, speech or whisper does not.
+      def expect_game_line_only(patterns, game_line, text)
+        expect(lich_bput(patterns, [game_line])).to eq(text)
+        player_lines(game_line).each { |line| expect(lich_bput(patterns, [line])).to be_nil, line }
+      end
+
+      before do
+        allow(actions).to receive(:pause)
+        allow(actions).to receive(:waitrt?)
+        allow(actions).to receive(:say)
+        allow(actions).to receive(:walked_to?).and_return(true)
+        allow(actions).to receive(:walk_to_altar_or_prayer_mat).and_return(true)
+        allow(DRC).to receive(:fix_standing)
+      end
+
+      # FAVOR: player log, 2025-12-08 (in the game logs, every such
+      # line is at the start); also a 2023 player log.
+      it "reads the last favor off the game's line, not a player's" do
+        actions.instance_variable_set(:@immortal_to_aspect, { 'Kuniyo' => 'ox', 'Meraud' => 'raven' })
+        seen = record_patterns('favor' => ['Mallory says, "Your most recent favor was granted by Meraud."',
+                                           'Your most recent favor was granted by Kuniyo.'])
+
+        expect(actions.last_favor_aspect).to eq('ox')
+
+        expect_game_line_only(seen['favor'], 'You are not currently favored by the gods!', 'You are not currently favored')
+      end
+
+      # REMOVE/WEAR PILGRIM BADGE: 2022-01-04 mat run 21:44:36 and 21:44:46;
+      # "Remove what?" 2026-12-29 14:54:07; "You are already wearing that."
+      # (game logs from the run days, all at the start).
+      it 'removes and wears the badge on the game lines only' do
+        seen = record_patterns('remove pilgrim badge' => "You take off a pilgrim's badge.",
+                               'wear pilgrim badge'   => "You put on a pilgrim's badge.")
+
+        expect(actions.pray_badge).to be(true)
+
+        expect_game_line_only(seen['remove pilgrim badge'], "You take off a pilgrim's badge.", 'You take off')
+        expect_game_line_only(seen['remove pilgrim badge'], 'Remove what?', 'Remove what')
+        expect_game_line_only(seen['wear pilgrim badge'], "You put on a pilgrim's badge.", 'You put on a')
+        expect_game_line_only(seen['wear pilgrim badge'], 'You are already wearing that.', 'You are already')
+      end
+
+      # COMMUNE answers: Eluned (player log, 2023-11-29) and Tamsine the
+      # 2022-01-04 mat run 21:46:14; Truffenyi in a player log, 2025-12-08;
+      # Kertigen in the run days' logs.
+      {
+        eluned: ['You grind some dirt in your fist',
+                 'You grind some dirt in your fist, allowing the particles to slowly trickle out over your chalice.  ' \
+                 'The grains seem to melt into water, which pours into your chalice.'],
+        tamsine: ['You feel warmth spread throughout your body',
+                  'You feel warmth spread throughout your body, making the very ends of your hair tingle.  ' \
+                  'A vibrant blue nimbus encloses you before fading away.'],
+        truffenyi: ['The power of Truffenyi has answered your prayer', 'The power of Truffenyi has answered your prayer.'],
+        kertigen: ['The thick smell of ozone fills your nostrils',
+                   'The thick smell of ozone fills your nostrils as the air around you crackles and pops for a moment.']
+      }.each do |name, (answer, game_line)|
+        it "counts #{name.to_s.capitalize}'s answer only on the game line" do
+          seen = record_patterns("commune #{name}" => [player_lines(game_line).first, game_line])
+
+          expect(actions.communed?(name, answer)).to be(true)
+
+          expect_game_line_only(seen["commune #{name}"], game_line, answer)
+        end
+      end
+
+      # DROP DIRT: 2022-01-04 mat run 21:46:11. "But you aren't holding
+      # that." (game logs, 2023, all at the start; an ESP line in the
+      # same year quotes it).
+      it 'drops the leftover dirt on the game lines only' do
+        allow(DRC).to receive(:forage?).and_return(true)
+        allow(actions).to receive(:communed?).and_return(true)
+        $left_hand = 'dirt'
+        seen = record_patterns('drop dirt' => 'You drop some dirt.')
+        actions.instance_variable_set(:@data, { 'dirt_foraging' => { 'id' => 3 } })
+        actions.instance_variable_set(:@water_holder, nil)
+
+        actions.commune_eluned
+
+        expect_game_line_only(seen['drop dirt'], 'You drop some dirt.', 'You drop some')
+        expect_game_line_only(seen['drop dirt'], "But you aren't holding that.", "But you aren't holding")
+        expect_game_line_only(seen['drop dirt'], 'What were you referring to?', 'What were you referring')
+      end
+
+      # DROP <drink>: player log, 2023-11-29, and, for a drop the
+      # game refuses, 19:20:44 ("What do you want to drop?"), which no
+      # pattern matched before, so the bput waited out its timeout.
+      it 'drops the drink on the game lines only, and stops waiting when the game refuses the drop' do
+        DRSpells._set_known_spells({ "Glythtide's Gift" => true })
+        allow(DRCI).to receive(:inside?).and_return(false)
+        allow(actions).to receive(:with_research_paused) do
+          "You hear a distant but hearty chuckle as a tankard of Gor'Tog bloodgrog appears in your right hand!"
+            .match(/hearty chuckle as (?<drink>.+?) appears in your (?<hand>right|left) hand!/)
+        end
+        allow(actions).to receive(:communed?).and_return(false)
+        allow(DRCI).to receive(:stow_hands)
+        $right_hand = "tankard of Gor'Tog bloodgrog"
+        seen = record_patterns({})
+
+        actions.commune_truffenyi
+
+        expect_game_line_only(seen['drop bloodgrog'], "You drop a tankard of Gor'Tog bloodgrog.", 'You drop')
+        expect_game_line_only(seen['drop bloodgrog'], 'What do you want to drop?', 'What do you want to drop?')
+        expect_game_line_only(seen['drop bloodgrog'], 'What were you referring to?', 'What were you referring')
+        expect_game_line_only(seen['drop bloodgrog'], "But you aren't holding that.", "But you aren't holding")
+      end
+
+      # COMBINE: "You must be holding both substances to combine them.  For
+      # more information, see HELP VERB COMBINE." (logged); "You
+      # combine the stacks of lumber together." (player log, 2022-01-04;
+      # every logged "You combine" game line starts the line,
+      # none for incense).
+      it "reads COMBINE's replies only off the game line" do
+        allow(actions).to receive(:fetch_stack).and_return('#80001')
+        allow(actions).to receive(:hands_full?).and_return(true)
+        allow(actions).to receive(:put_back).and_return(true)
+        seen = record_patterns({})
+
+        actions.stow_bought({ name: 'incense', stackable: true }, '#80002')
+
+        expect_game_line_only(seen['combine incense with incense'],
+                              'You must be holding both substances to combine them.  For more information, see HELP VERB COMBINE.',
+                              'You must be holding')
+        expect_game_line_only(seen['combine incense with incense'], 'You combine the stacks of lumber together.', 'You combine')
+      end
+
+      # FILL: "You fill your chalice with some water." and "There is no more
+      # room in the chalice for some water." (game logs, 2023, all
+      # at the start).
+      it 'fills the water holder on the game lines only' do
+        actions.instance_variable_set(:@data, { 'holy_water' => { 'id' => 4, 'noun' => 'basin' } })
+        allow(actions).to receive(:water_holder_set?).and_return(true)
+        allow(actions).to receive(:get_water_holder).and_return('#80003')
+        allow(actions).to receive(:put_water_holder)
+        allow(DRCT).to receive(:walk_to).and_return(true)
+        allow(DRCI).to receive(:stow_hands)
+        seen = record_patterns({})
+
+        actions.refill_holy_water
+
+        command = 'fill chalice with water from basin'
+        expect_game_line_only(seen[command], 'You fill your chalice with some water.', 'You fill')
+        expect_game_line_only(seen[command], 'There is no more room in the chalice for some water.', 'There is no more room')
+      end
+
+      # ORDER 10 / GET WINE ON BAR: 2022-01-04 mat run 21:46:01-02.
+      it 'buys the Shard wine on the game lines only' do
+        seen = record_patterns({})
+
+        actions.buy_wine_shard
+
+        expect_game_line_only(seen['order 10'], 'The publican places a flute of silver wine on the bar.  You pay him 35 dokoras for it.',
+                              'The publican places a flute')
+        expect_game_line_only(seen['get wine on bar'], 'You get a flute of silver wine from atop a bar.', 'You get a flute')
+        expect_game_line_only(seen['get wine on bar'], 'What were you referring to?', 'What were you referring')
+      end
+
+      # READ PLACARD: "The placard reads..." (game logs, 2023, all at the
+      # start).
+      it 'reads the parchment placard on the game line only' do
+        seen = record_patterns({})
+
+        actions.buy_parchment
+
+        expect_game_line_only(seen['read placard'], 'The placard reads...', 'The placard reads')
+      end
+
+      # PULL CANDLE / STUDY WALL: the logged runs; research
+      # in progress: "Are you sure you want to do that?  You'll interrupt
+      # your research!" (the phrase follows other text, so only a
+      # quote before it is refused).
+      it 'pulls the candle and studies the wall on the game lines only' do
+        allow(actions).to receive(:get_data).and_return(OpenStruct.new(spell_data: {}))
+        allow(actions).to receive(:moved?).and_return(true)
+        allow(actions).to receive(:arrived?).and_return(true)
+        allow(actions).to receive(:game_line_within_timeout).and_return(true)
+        allow(actions).to receive(:move)
+        allow(actions).to receive(:echo)
+        seen = record_patterns('pull candle' => 'You grasp hold of the silver candlestick and pull it back, and hear a faint *click* nearby.')
+
+        actions.study_wall
+
+        expect_game_line_only(seen['pull candle'], 'You grasp hold of the silver candlestick and pull it back, and hear a faint *click* nearby.',
+                              'You grasp hold of the silver candlestick and pull it back')
+        expect_game_line_only(seen['study wall'], 'Turning your attention to the sigils etched into the surface of the wall, ' \
+                                                  'you meditate on their curves and form without attempting to force the meaning from them.',
+                              'Turning your attention to the sigils')
+        expect_game_line_only(seen['study wall'], "Are you sure you want to do that?  You'll interrupt your research!", 'interrupt your research')
+      end
+
+      # MEDITATE at the refectory: the logged runs.
+      it 'meditates at the refectory on the game line only' do
+        seen = record_patterns({})
+
+        actions.refectory
+
+        expect_game_line_only(seen['meditate'], 'You bow your head and contemplate your day, the hours before you and those behind, ' \
+                                                'and ready yourself for what lies ahead.',
+                              'You bow your head and contemplate')
+      end
+
+      # WEAR <chain>: "You are already wearing that." (player log, 2026-03-02
+      # 19:45:33) and "Wear what?" (logged, all at the start).
+      # No log holds WEAR's line for a prayer chain; "You attach" starts
+      # every WEAR line logged, as here.
+      it 'wears the prayer chain again on the game lines only' do
+        actions.instance_variable_set(:@worn_chain, true)
+        seen = record_patterns({})
+
+        actions.replace_prayer_chain
+
+        expect_game_line_only(seen['wear prayer chain'], 'You are already wearing that.', 'You are already wearing that')
+        expect_game_line_only(seen['wear prayer chain'], 'Wear what?', 'Wear what?')
+        expect_game_line_only(seen['wear prayer chain'], 'You attach a lumpy bundle to your belt.', 'You attach')
+      end
+
+      # CLEAN ALTAR: "Roundtime: 5 sec." starts the line.
+      it "reads CLEAN ALTAR's roundtime off the game line only" do
+        allow(actions).to receive(:holy_water_ready?).and_return(true)
+        allow(actions).to receive(:with_water_holder) { |_step, &block| block.call }
+        allow(actions).to receive(:game_line_within_timeout).and_return(true)
+        seen = record_patterns({})
+
+        actions.clean_altar
+
+        expect_game_line_only(seen['clean altar with holy water'], 'Roundtime: 5 sec.', 'Roundtime')
+      end
+
+      # KNEEL / KISS at the altar: "You kneel down upon the ground."
+      # (2026-12-29 14:54:32), "Subservient type, eh?  (You are already
+      # kneeling.)" (player log, 2026-03-02); "You bend forward to kiss"
+      # starts every KISS line logged (all on a mat, as
+      # a player log, 2023-11-29, here; no log holds the altar's).
+      it 'kneels and kisses at the altar on the game lines only' do
+        actions.instance_variable_set(:@prayer_mat, nil)
+        seen = record_patterns({})
+
+        actions.kiss_altar
+
+        expect_game_line_only(seen['kneel'], 'You kneel down upon the ground.', 'You kneel down')
+        expect_game_line_only(seen['kneel'], 'Subservient type, eh?  (You are already kneeling.)', 'Subservient type')
+        expect_game_line_only(seen['kiss altar'], 'You bend forward to kiss a rainbow silk prayer tapestry appliqued with a dizzying ' \
+                                                  'myriad of fabrics and colors, a gesture of your humble devotions to the gods.',
+                              'You bend forward to kiss')
+      end
+
+      # DANCE: "Your dance reaches its conclusion flawlessly, ..." (2022-01-04
+      # mat run), "Your dance reaches its conclusion at last, a flawless
+      # performance to those on high." (player log, 2022-03-20),
+      # "In YOUR condition?  You must be joking." (game logs, 2023), "You
+      # begin to dance, ..." and "Your actions grow in intensity as you
+      # dance, ..." (2022-01-04 mat run).
+      {
+        'Your dance reaches its conclusion flawlessly, finishing with a graceful flourish and a triumphant smile on your face.' => 'Your dance reaches its conclusion',
+        'In YOUR condition?  You must be joking.'                                                                               => 'In YOUR condition'
+      }.each do |game_line, text|
+        it "ends the dance on '#{game_line[0, 40]}...' from the game only" do
+          actions.instance_variable_set(:@prayer_mat, 'prayer mat')
+          seen = record_patterns('dance prayer mat' => game_line)
+
+          expect(actions.dance).to be(true)
+
+          expect_game_line_only(seen['dance prayer mat'], game_line, text)
+        end
+      end
+
+      it 'ends the dance on the flawless performance line, which follows other text' do
+        game_line = 'Your dance reaches its conclusion at last, a flawless performance to those on high.'
+        actions.instance_variable_set(:@prayer_mat, 'prayer mat')
+        seen = record_patterns('dance prayer mat' => game_line)
+
+        expect(actions.dance).to be(true)
+
+        player_lines(game_line).each { |line| expect(lich_bput(seen['dance prayer mat'], [line])).to be_nil, line }
+      end
+
+      it 'dances on after the game says the dance goes on, not after a player says so' do
+        actions.instance_variable_set(:@prayer_mat, 'prayer mat')
+        seen = record_patterns('dance prayer mat' => [player_lines('Your dance reaches its conclusion').first,
+                                                      'You begin to dance, your eyes shut tightly and your head thrown back...'])
+
+        expect(actions.dance).to be(false)
+
+        expect_game_line_only(seen['dance prayer mat'], 'Your actions grow in intensity as you dance, seeking to gain the attention of your deity.',
+                              'Your actions grow')
+        expect_game_line_only(seen['dance prayer mat'], 'You begin to dance, your eyes shut tightly and your head thrown back...',
+                              'You begin to dance')
+      end
+
+      # GATHER SEED where seeds can't be gathered now: "This is not a good
+      # time to do this." (player logs, 2023-11-29 and
+      # 2025-12-08 15:33:10) and "This is not a good place for that."
+      # (player log, 2022-03-20).
+      it "takes GATHER's refusal only from the game line" do
+        expect_game_line_only(described_class::GATHER_REPLIES, 'This is not a good time to do this.', 'This is not a good')
+      end
+    end
   end
 
   describe '#sirese_seed invasion check' do
@@ -460,7 +867,7 @@ RSpec.describe TheurgyActions do
 
     it 'leaves the free commands around them resendable' do
       actions.buy_parchment
-      expect(DRC).to have_received(:bput).with('read placard', 'The placard reads')
+      expect(DRC).to have_received(:bput).with('read placard', '^The placard reads')
       expect(DRC).to have_received(:bput).with('unroll my parchment', 'You reverently unroll', 'I could not find', 'What were you referring to')
     end
   end
@@ -554,6 +961,148 @@ RSpec.describe TheurgyActions do
 
     def planned_communes(actions)
       actions.instance_variable_get(:@communes).map { |c| c[:name] }
+    end
+
+    # R-27: a blank theurgy_whitelist (YAML null) is no whitelist. Before,
+    # `whitelist.empty?` on nil was nil in game (lich-5 nilclass.rb: nil
+    # answers any method it lacks with nil), so the select ran, nil.include?
+    # was nil for every ritual, and the plan kept none, silently: the run
+    # only communed. These examples run under that NilClass behaviour, so
+    # the parent shows the in-game symptom (no rituals), not a NoMethodError.
+    describe 'a blank theurgy_whitelist or theurgy_blacklist' do
+      shard_rituals = %i[pray_badge recite_prayer kiss_altar dance incense wine clean_anloral sirese_seed clean_altar]
+
+      # lich-5 v5.27.0 lib/common/class_exts/nilclass.rb's method_missing,
+      # for this example only.
+      around do |example|
+        added = !NilClass.private_method_defined?(:method_missing, false)
+        NilClass.class_eval { def method_missing(*_args) = nil } if added
+        example.run
+      ensure
+        NilClass.send(:remove_method, :method_missing) if added
+      end
+
+      it 'plans every ritual when theurgy_whitelist is left blank (YAML null)' do
+        settings.water_holder = 'chalice'
+        settings.theurgy_whitelist = nil
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).to match_array(shard_rituals)
+      end
+
+      it 'plans every ritual when theurgy_whitelist is an empty string' do
+        settings.water_holder = 'chalice'
+        settings.theurgy_whitelist = ''
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).to match_array(shard_rituals)
+      end
+
+      # Pins, not a fix: under Lich, nil.include? is nil, so the parent's
+      # reject! dropped nothing either. Only outside Lich did it raise.
+      it 'drops nothing when theurgy_blacklist is left blank (YAML null)' do
+        settings.water_holder = 'chalice'
+        settings.theurgy_blacklist = nil
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).to match_array(shard_rituals)
+      end
+
+      it 'reads a whitelist given as one name, not a list, as a list of that name' do
+        settings.theurgy_whitelist = 'pray_badge'
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).to eq(%i[pray_badge])
+      end
+    end
+
+    # A whitelist or blacklist written as one String of names: the parent
+    # tested each ritual with String#include?, so every name in it counted.
+    # Read as a list of that one String, it named nothing: the whitelist
+    # kept no ritual and the blacklist dropped none.
+    describe 'a theurgy_whitelist or theurgy_blacklist written as one string' do
+      before { settings.water_holder = 'chalice' }
+
+      ['pray_badge, sirese_seed', 'pray_badge sirese_seed', 'pray_badge,sirese_seed'].each do |whitelist|
+        it "keeps both rituals for the whitelist #{whitelist.inspect}" do
+          settings.theurgy_whitelist = whitelist
+
+          actions = described_class.new(settings)
+
+          expect(planned_rituals(actions)).to match_array(%i[pray_badge sirese_seed])
+        end
+      end
+
+      it "drops both rituals for the blacklist 'wine, incense'" do
+        settings.theurgy_blacklist = 'wine, incense'
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).not_to include(:wine, :incense)
+        expect(planned_rituals(actions)).to include(:pray_badge, :dance)
+      end
+    end
+
+    # A name that is no ritual (a typo) would keep, or drop, nothing for
+    # it, silently. Each is said at startup.
+    describe 'a ritual setting naming no ritual theurgy knows' do
+      before { settings.water_holder = 'chalice' }
+
+      it 'says the whitelist names an unknown ritual, and that it keeps none' do
+        settings.theurgy_whitelist = %w[pray_badg]
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).to eq([])
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: theurgy_whitelist names pray_badg, which is no ritual theurgy knows; the rituals are #{described_class::RITUALS.join(', ')}."
+        )
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: theurgy_whitelist (pray_badg) keeps no ritual theurgy can do here, so no ritual runs.'
+        )
+      end
+
+      it 'says the blacklist names an unknown ritual, and still drops the known one' do
+        settings.theurgy_blacklist = %w[wine insense]
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).not_to include(:wine)
+        expect(planned_rituals(actions)).to include(:incense)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: theurgy_blacklist names insense, which is no ritual theurgy knows; the rituals are #{described_class::RITUALS.join(', ')}."
+        )
+      end
+
+      it 'says a whitelist of rituals not done here keeps none, without calling them unknown' do
+        settings.theurgy_whitelist = %w[study_wall refectory]
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).to eq([])
+        expect(DRC).to have_received(:message)
+          .with('Theurgy: theurgy_whitelist (study_wall, refectory) keeps no ritual theurgy can do here, so no ritual runs.')
+        expect(DRC).not_to have_received(:message).with(/which is no ritual theurgy knows/)
+      end
+
+      it 'says nothing about rituals for a whitelist of known rituals done here' do
+        settings.theurgy_whitelist = %w[pray_badge]
+
+        described_class.new(settings)
+
+        expect(DRC).not_to have_received(:message).with(/theurgy_whitelist|theurgy_blacklist/)
+      end
+
+      it 'knows every ritual all_rituals can plan' do
+        source = File.read(File.expand_path('../theurgy.lic', __dir__))
+        body = source[/^  def all_rituals\n(.*?)^  end\n/m, 1]
+
+        expect(body.scan(/method: :(\w+)/).flatten.map(&:to_sym)).to match_array(described_class::RITUALS)
+      end
     end
 
     it 'keeps meditate_bead when a prayer chain is carried, though no shop sells one' do
@@ -5421,24 +5970,16 @@ RSpec.describe TheurgyActions do
         expect(DRC).not_to have_received(:message)
       end
 
-      # No log holds these two lines: each carries its pattern in lower
-      # case, as the game's text may, and bput returns the game's case.
+      # "In YOUR condition?  You must be joking." (game logs, 2023, starting the
+      # line) carries the pattern in another case, and bput returns the
+      # game's case. R-26: the closing and step lines start the game's line,
+      # so a mid-line "in your condition" no longer ends the dance.
       it 'ends the dance on a closing line that carries its pattern in another case' do
-        dance_replies('You cannot dance properly in your condition.')
+        dance_replies('In YOUR condition?  You must be joking.')
 
         expect(actions.dance).to be(true)
 
         expect(DRC).to have_received(:bput).with(/^dance/, any_args).once
-        expect(DRC).not_to have_received(:message)
-      end
-
-      it 'dances again on a step line that carries its pattern in another case' do
-        dance_replies('Slowly, you begin to dance, your eyes shut tightly.',
-                      'Your dance reaches its conclusion flawlessly, finishing with a graceful flourish and a triumphant smile on your face.')
-
-        expect(actions.dance).to be(true)
-
-        expect(DRC).to have_received(:bput).with(/^dance/, any_args).twice
         expect(DRC).not_to have_received(:message)
       end
 
@@ -6800,7 +7341,7 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.9 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.10 ==')
   end
 
   # R-11, R-25, Q-15: the mat was rolled up and the flags deleted only on
