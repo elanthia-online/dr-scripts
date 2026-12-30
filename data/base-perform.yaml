@@ -1,4 +1,5 @@
 perform_options: 
+  scales off-key: scales halt
   scales halt: scales
   scales: arpeggios halt
   arpeggios halt: arpeggios
@@ -67,9 +68,18 @@ perform_options:
 
 # Starting song for climbing-rope practice by minimum Athletics rank; the row
 # with the highest rank at or below the character's Athletics rank is used.
+# Too-hard and too-easy climbs then move the song one step at a time.
+# Ranks follow the song table on Elanthipedia's Dancing rope page
+# (https://elanthipedia.play.net/Dancing_rope); off-key scales is the easiest
+# song and was confirmed to teach a 12-rank climber on zills, where halting
+# scales was too difficult.
 climbing_song_ranks:
-  0: lament
-  101: psalm
-  251: tarantella
-  351: rondo
-  451: concerto masterful
+  0: scales off-key
+  45: lullaby
+  90: lament
+  109: hymn
+  169: polka
+  220: reel
+  299: tarantella
+  319: bolero
+  349: nocturne

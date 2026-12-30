@@ -8,13 +8,19 @@ require_relative 'spec_helper'
 load_lic_class('athletics.lic', 'Athletics')
 
 RSpec.describe Athletics do
+  after(:each) { described_class.climbing = false }
+
   before(:each) do
     reset_data
+    described_class.climbing = false
 
     allow(DRC).to receive(:wait_for_script_to_complete)
     allow(DRC).to receive(:bput)
     allow(DRC).to receive(:message)
     allow(DRCT).to receive(:walk_to).and_return(true)
+    # Other spec files define their own top-level EquipmentManager; always
+    # hand athletics the shared harness double, whatever loaded first.
+    allow(EquipmentManager).to receive(:new).and_return(Harness::EquipmentManager.new)
   end
 
   describe '#outdoorsmanship_waiting' do
@@ -253,6 +259,169 @@ RSpec.describe Athletics do
     end
   end
 
+  # The rope's name changes while it is animated, so every command for a rope
+  # in hand names it by id. Verbatim, 2026-12-29: "CLIMB PRACTICE #136694032"
+  # -> "Directing your attention toward your rope, the ends immediately begin
+  # twitching."; "STUDY #136694032" -> "You recall that music activates the
+  # enchantment on your knotted rope ...".
+  describe 'rope references' do
+    let(:athletics) do
+      described_class.allocate.tap do |a|
+        a.instance_variable_set(:@settings, OpenStruct.new(climbing_rope_adjective: 'climbing'))
+      end
+    end
+
+    it 'names the rope in the right hand by its id' do
+      $hand_ids = { 'climbing rope' => '136694032' }
+      $right_hand = 'climbing rope'
+
+      expect(athletics.rope_ref).to eq('#136694032')
+    end
+
+    it 'names the rope in the left hand by its id' do
+      $hand_ids = { 'climbing rope' => '136694032' }
+      $left_hand = 'climbing rope'
+
+      expect(athletics.rope_ref).to eq('#136694032')
+    end
+
+    it 'keeps the id when the rope shows as a knotted rope' do
+      $hand_ids = { 'knotted rope' => '136694032' }
+      $right_hand = 'knotted rope'
+
+      expect(athletics.rope_ref).to eq('#136694032')
+    end
+
+    it 'falls back to the adjective and noun when no hand holds a rope' do
+      $hand_ids = { 'copper zills' => '555' }
+      $right_hand = 'copper zills'
+
+      expect(athletics.held_rope_ref).to be_nil
+      expect(athletics.rope_ref).to eq('climbing rope')
+    end
+
+    it 'falls back to the adjective and noun when the held rope has no id' do
+      $right_hand = 'climbing rope'
+
+      expect(athletics.rope_ref).to eq('climbing rope')
+    end
+
+    it 'removes a worn rope by its id' do
+      $worn_items = [OpenStruct.new(name: 'thickly woven stoneskin tweed climbing rope', noun: 'rope', id: '136694032')]
+
+      expect(athletics.worn_rope_ref).to eq('#136694032')
+    end
+
+    it 'removes a worn rope by name when the worn list does not have it' do
+      $worn_items = [OpenStruct.new(name: 'heavy rope', noun: 'rope', id: '42')]
+
+      expect(athletics.worn_rope_ref).to eq('my climbing rope')
+    end
+  end
+
+  # Held items (held_athletics_items) make a climb harder, but the rope needs
+  # both hands, so they are only taken out for routines #train picks over it.
+  describe '#trains_with_rope?' do
+    let(:athletics) do
+      described_class.allocate.tap do |a|
+        a.instance_variable_set(:@settings, OpenStruct.new(climbing_target: nil))
+      end
+    end
+
+    before do
+      %i[train_with_rope climb_cliffs climb_wyvern climb_branch climb_xalas swim_loop climb_practice
+         crossing_athletics riverhaven_athletics shard_athletics].each { |routine| allow(athletics).to receive(routine) }
+    end
+
+    it 'is true with a rope and no route asked for, matching what #train picks' do
+      athletics.train(OpenStruct.new, true, 'Shard')
+
+      expect(athletics.trains_with_rope?(OpenStruct.new, true)).to be true
+      expect(athletics).to have_received(:train_with_rope)
+    end
+
+    it 'is true for stationary with a rope, even with a climbing target set' do
+      athletics.instance_variable_get(:@settings).climbing_target = 'cliffs'
+
+      expect(athletics.trains_with_rope?(OpenStruct.new(stationary: true), true)).to be true
+    end
+
+    it 'is false without a rope' do
+      expect(athletics.trains_with_rope?(OpenStruct.new, false)).to be false
+      expect(athletics.trains_with_rope?(OpenStruct.new(stationary: true), false)).to be false
+    end
+
+    {
+      'wyvern' => :climb_wyvern, 'undergondola' => :climb_branch, 'xalas' => :climb_xalas, 'cliffs' => :climb_cliffs
+    }.each do |route, routine|
+      it "is false for the #{route} argument, matching what #train picks" do
+        args = OpenStruct.new(route => true)
+        athletics.train(args, true, 'Shard')
+
+        expect(athletics.trains_with_rope?(args, true)).to be false
+        expect(athletics).to have_received(routine)
+        expect(athletics).not_to have_received(:train_with_rope)
+      end
+
+      it "is false for climbing_target: #{route}, matching what #train picks" do
+        athletics.instance_variable_get(:@settings).climbing_target = route
+        athletics.train(OpenStruct.new, true, 'Shard')
+
+        expect(athletics.trains_with_rope?(OpenStruct.new, true)).to be false
+        expect(athletics).to have_received(routine)
+        expect(athletics).not_to have_received(:train_with_rope)
+      end
+    end
+  end
+
+  # Runs the real entry point (Athletics.new): held items must never be taken
+  # out only to be stowed again when the rope is picked.
+  describe 'held athletics items at startup' do
+    let(:commands) { [] }
+
+    before do
+      $test_settings = OpenStruct.new(
+        held_athletics_items: %w[arrows bolts],
+        athletics_outdoorsmanship_rooms: [],
+        performance_pause: 0,
+        hometown: 'Shard',
+        have_climbing_rope: true
+      )
+      $test_data[:athletics] = OpenStruct.new(YAML.load_file(File.expand_path('../data/base-athletics.yaml', __dir__)))
+      $parsed_args = OpenStruct.new(skip_magic: true, max: true)
+      allow(DRC).to receive(:bput) { |command, *_matches| commands << command }
+      %i[train_with_rope climb_cliffs].each { |routine| allow_any_instance_of(Athletics).to receive(routine) }
+    end
+
+    it 'leaves them put away when training with the rope' do
+      Athletics.new
+
+      expect(commands.grep(/arrows|bolts/)).to be_empty
+    end
+
+    it 'leaves them put away for stationary rope training' do
+      $parsed_args = OpenStruct.new(skip_magic: true, stationary: true)
+      Athletics.new
+
+      expect(commands.grep(/arrows|bolts/)).to be_empty
+    end
+
+    it 'still holds and then stows them for a climbing route picked over the rope' do
+      $test_settings.climbing_target = 'cliffs'
+      Athletics.new
+
+      expect(commands).to eq(['get my arrows', 'get my bolts', 'stow my arrows', 'stow my bolts'])
+    end
+
+    it 'still holds and then stows them without a rope' do
+      $test_settings.have_climbing_rope = false
+      allow_any_instance_of(Athletics).to receive(:shard_athletics)
+      Athletics.new
+
+      expect(commands).to eq(['get my arrows', 'get my bolts', 'stow my arrows', 'stow my bolts'])
+    end
+  end
+
   # Uses the real song ladder and rank table so the specs track data changes.
   describe 'climbing rope song' do
     let(:perform_data) { YAML.load_file(File.expand_path('../data/base-perform.yaml', __dir__)) }
@@ -270,8 +439,10 @@ RSpec.describe Athletics do
 
     describe '#seed_climbing_song' do
       {
-        0 => 'lament', 100 => 'lament', 101 => 'psalm', 250 => 'psalm', 251 => 'tarantella',
-        350 => 'tarantella', 351 => 'rondo', 450 => 'rondo', 451 => 'concerto masterful', 1750 => 'concerto masterful'
+        0 => 'scales off-key', 12 => 'scales off-key', 44 => 'scales off-key', 45 => 'lullaby', 89 => 'lullaby',
+        90 => 'lament', 108 => 'lament', 109 => 'hymn', 168 => 'hymn', 169 => 'polka', 219 => 'polka',
+        220 => 'reel', 298 => 'reel', 299 => 'tarantella', 318 => 'tarantella', 319 => 'bolero',
+        348 => 'bolero', 349 => 'nocturne', 1750 => 'nocturne'
       }.each do |rank, song|
         it "picks '#{song}' at Athletics rank #{rank}" do
           Harness::DRSkill._set_rank('Athletics', rank)
@@ -285,11 +456,24 @@ RSpec.describe Athletics do
         expect(climbing_song_ranks.values).to all(satisfy { |song| song_list.key?(song) })
       end
 
+      it 'starts the song ladder at off-key scales, one step below halting scales' do
+        expect(song_list.first).to eq(['scales off-key', 'scales halt'])
+        expect(song_list.key('scales halt')).to eq('scales off-key')
+      end
+
+      it 'never starts a higher rank on an easier song' do
+        songs = climbing_song_ranks.sort.map(&:last)
+        ladder = song_list.keys
+
+        expect(songs.map { |song| ladder.index(song) }).to eq(songs.map { |song| ladder.index(song) }.sort)
+      end
+
       it 'switches to rope difficulty adjustments when it picks a song' do
+        Harness::DRSkill._set_rank('Athletics', 12)
         athletics.seed_climbing_song(climbing_song_ranks)
 
         expect(UserVars.climbing_song_offset).to be true
-        expect(UserVars.climbing_song_seed).to eq('lament')
+        expect(UserVars.climbing_song_seed).to eq('scales off-key')
       end
 
       it 'keeps a song adjusted within the same rank band and instrument' do
@@ -314,14 +498,14 @@ RSpec.describe Athletics do
       end
 
       it 're-picks when Athletics rank moves into a new band' do
-        Harness::DRSkill._set_rank('Athletics', 351)
+        Harness::DRSkill._set_rank('Athletics', 319)
         UserVars.climbing_song_seed = 'tarantella'
         UserVars.climbing_song_instrument = 'zills'
         UserVars.climbing_song = 'gavotte halt'
         athletics.seed_climbing_song(climbing_song_ranks)
 
-        expect(UserVars.climbing_song).to eq('rondo')
-        expect(UserVars.climbing_song_seed).to eq('rondo')
+        expect(UserVars.climbing_song).to eq('bolero')
+        expect(UserVars.climbing_song_seed).to eq('bolero')
       end
 
       it 're-picks a song stored before rank picking was tracked' do
@@ -329,24 +513,26 @@ RSpec.describe Athletics do
         UserVars.climbing_song = 'lament'
         athletics.seed_climbing_song(climbing_song_ranks)
 
-        expect(UserVars.climbing_song).to eq('concerto masterful')
+        expect(UserVars.climbing_song).to eq('nocturne')
       end
 
       it 're-picks a stored song that is not on the song ladder' do
-        UserVars.climbing_song_seed = 'lament'
+        Harness::DRSkill._set_rank('Athletics', 12)
+        UserVars.climbing_song_seed = 'scales off-key'
         UserVars.climbing_song_instrument = 'zills'
-        UserVars.climbing_song = 'lament halt '
+        UserVars.climbing_song = 'scales offkey'
         athletics.seed_climbing_song(climbing_song_ranks)
 
-        expect(UserVars.climbing_song).to eq('lament')
+        expect(UserVars.climbing_song).to eq('scales off-key')
       end
 
       it 're-picks after performance checksong clears the stored song' do
+        Harness::DRSkill._set_rank('Athletics', 12)
         UserVars.climbing_song_seed = nil
         UserVars.climbing_song = nil
         athletics.seed_climbing_song(climbing_song_ranks)
 
-        expect(UserVars.climbing_song).to eq('lament')
+        expect(UserVars.climbing_song).to eq('scales off-key')
       end
     end
 
@@ -403,7 +589,154 @@ RSpec.describe Athletics do
 
           expect(climb_commands.size).to eq(3)
           expect(DRC).to have_received(:message).with(/no Athletics in 3 climbs/)
-          expect(DRC).to have_received(:bput).with('stop climb', any_args)
+          # The game already ended the last climb; STOP CLIMB would only get
+          # "You weren't practicing your climbing skills anyway."
+          expect(DRC).not_to have_received(:bput).with('stop climb', any_args)
+          expect(described_class.climbing).to be false
+        end
+      end
+
+      # Every command for the rope in hand names it by id (see 'rope references').
+      context 'when the rope is in hand' do
+        let(:learn_on_climb) { -> { Harness::DRSkill._set_xp('Athletics', DRSkill.getxp('Athletics') + 10) } }
+
+        before do
+          $hand_ids = { 'climbing rope' => '136694032' }
+          $right_hand = 'climbing rope'
+          allow(DRCI).to receive(:stow_item?).and_return(true)
+        end
+
+        it 'studies and climbs it by id' do
+          athletics.train_with_rope(true)
+
+          expect(DRC).to have_received(:bput).with('study #136694032', any_args).at_least(:once)
+          expect(DRC).not_to have_received(:bput).with('study climbing rope', any_args)
+          expect(climb_commands).to all(eq('climb practice #136694032'))
+          expect(climb_commands.size).to eq(3)
+        end
+
+        it 'stows it by id when it is not in the gear list' do
+          athletics.train_with_rope(true)
+
+          expect(DRCI).to have_received(:stow_item?).with('#136694032').once
+        end
+      end
+
+      context 'when no hand holds the rope at the end' do
+        let(:learn_on_climb) { -> { Harness::DRSkill._set_xp('Athletics', DRSkill.getxp('Athletics') + 10) } }
+
+        it 'gets it by name and puts nothing away by id' do
+          allow(DRCI).to receive(:stow_item?)
+          athletics.train_with_rope(true)
+
+          expect(DRC).to have_received(:bput).with('get climbing rope', any_args)
+          expect(DRCI).not_to have_received(:stow_item?)
+        end
+      end
+
+      context 'when the rope is in the gear list' do
+        let(:learn_on_climb) { -> { Harness::DRSkill._set_xp('Athletics', DRSkill.getxp('Athletics') + 10) } }
+        let(:rope) { OpenStruct.new(name: 'rope', adjective: 'climbing', container: "traveler's.pack") }
+        let(:equipment_manager) { Harness::EquipmentManager.new }
+        let(:order) { [] }
+
+        before do
+          $hand_ids = { 'climbing rope' => '136694032' }
+          $right_hand = 'climbing rope'
+          allow(EquipmentManager).to receive(:new).and_return(equipment_manager)
+          allow(equipment_manager).to receive(:item_by_desc).with('climbing rope').and_return(rope)
+          allow(equipment_manager).to receive(:get_item?).with(rope).and_return(true)
+          allow(DRCI).to receive(:put_away_item?) { order << :gear }
+          allow(DRCI).to receive(:tie_item?) { order << :gear }
+          allow(DRCI).to receive(:wear_item?) { order << :gear }
+          allow(DRCI).to receive(:stow_hands) { order << :stow }
+        end
+
+        it 'gets the rope from where its gear entry keeps it, not with a plain GET' do
+          athletics.train_with_rope(true)
+
+          expect(equipment_manager).to have_received(:get_item?).with(rope).once
+          expect(DRC).not_to have_received(:bput).with('get climbing rope', any_args)
+          expect(climb_commands.size).to eq(3)
+        end
+
+        it 'puts the rope in its container by id before stowing anything else' do
+          athletics.train_with_rope(true)
+
+          expect(DRCI).to have_received(:put_away_item?).with('#136694032', "traveler's.pack").once
+          expect(order.last(2)).to eq(%i[gear stow])
+          expect(DRC).not_to have_received(:message)
+        end
+
+        it 'ties the rope by id when its gear entry has tie_to' do
+          rope.container = nil
+          rope.tie_to = 'toolbelt'
+          athletics.train_with_rope(true)
+
+          expect(DRCI).to have_received(:tie_item?).with('#136694032', 'toolbelt').once
+          expect(DRCI).not_to have_received(:put_away_item?)
+        end
+
+        it 'wears the rope by id when its gear entry is worn' do
+          rope.worn = true
+          athletics.train_with_rope(true)
+
+          expect(DRCI).to have_received(:wear_item?).with('#136694032').once
+          expect(DRCI).not_to have_received(:put_away_item?)
+        end
+
+        it 'wears the rope rather than tying it when its gear entry is worn and has tie_to, as EquipmentManager does' do
+          rope.worn = true
+          rope.tie_to = 'toolbelt'
+          athletics.train_with_rope(true)
+
+          expect(DRCI).to have_received(:wear_item?).with('#136694032').once
+          expect(DRCI).not_to have_received(:tie_item?)
+        end
+
+        it 'stops and says why when the rope cannot be got from there' do
+          allow(equipment_manager).to receive(:get_item?).with(rope).and_return(false)
+          athletics.train_with_rope(true)
+
+          expect(climb_commands).to be_empty
+          expect(DRC).to have_received(:message).with(/could not get your climbing rope from where your gear: entry keeps it/)
+        end
+
+        it 'falls back to STOW and says why when the rope cannot be put back there' do
+          allow(DRCI).to receive(:put_away_item?) do
+            order << :gear
+            false
+          end
+          athletics.train_with_rope(true)
+
+          expect(DRC).to have_received(:message).with(/could not put your climbing rope where your gear: entry keeps it\. Stowing it instead/)
+          expect(order.last(2)).to eq(%i[gear stow])
+        end
+
+        it 'puts nothing back when the rope is no longer in hand' do
+          $right_hand = nil
+          athletics.train_with_rope(true)
+
+          expect(DRCI).not_to have_received(:put_away_item?)
+        end
+      end
+
+      context 'when the script is stopped in the middle of a rope climb' do
+        let(:learn_on_climb) { -> {} }
+
+        it 'leaves the climb for the exit handler to stop' do
+          climbing_started = false
+          allow(DRC).to receive(:bput) do |command, *_matches|
+            next "You're certain you can" unless command.start_with?('climb practice')
+
+            climbing_started = true
+            'Directing your attention toward your rope, the ends immediately begin twitching.'
+          end
+          # Killed while waiting for the climb to finish (after STUDY's pause).
+          allow(athletics).to receive(:pause) { raise Interrupt if climbing_started }
+
+          expect { athletics.train_with_rope(true) }.to raise_error(Interrupt)
+          expect(described_class.climbing).to be true
         end
       end
 
@@ -481,30 +814,109 @@ RSpec.describe Athletics do
           expect(climb_commands.size).to eq(3)
         end
 
-        it 'plays an easier song after the game says the climb is too difficult' do
-          climb_hearing('This climb is too difficult for you.')
+        # One climb reaches the goal, so later finished climbs can't move the song.
+        context 'within a single climb' do
+          let(:learn_on_climb) { -> { Harness::DRSkill._set_xp('Athletics', DRSkill.getxp('Athletics') + 30) } }
 
-          expect(UserVars.climbing_song).to eq('tarantella halt')
+          before { allow(athletics).to receive(:climbing_stalled?).and_call_original }
+
+          it 'plays an easier song after the game says the climb is too difficult' do
+            climb_hearing('This climb is too difficult for you.')
+
+            expect(UserVars.climbing_song).to eq('tarantella halt')
+          end
+
+          it 'plays a harder song after the game says the climb is no challenge' do
+            climb_hearing('<pushBold/>This climb is no challenge at all, so you stop practicing.')
+
+            expect(UserVars.climbing_song).to eq('bolero halt')
+            expect(athletics).not_to have_received(:climbing_stalled?)
+          end
+
+          it 'tries one song harder after a climb that finished' do
+            climb_hearing('Roundtime: 1 sec.')
+
+            expect(UserVars.climbing_song).to eq('bolero halt')
+            expect(athletics).to have_received(:climbing_stalled?).once
+          end
+
+          [
+            '[General][Mallory] "This climb is too difficult"',
+            '<pushStream id="thoughts"/>[General][Mallory] "This climb is too difficult"<popStream/>',
+            'Mallory says, "This climb is no challenge at all, so you stop practicing"',
+            %(<preset id='speech'>Mallory says</preset>, "This climb is no challenge at all, so you stop practicing"),
+            'Mallory whispers, "This climb is too difficult"',
+            '<pushStream id="whispers"/><preset id="whisper">Mallory whispers,</preset> "This climb is no challenge at all, so you stop practicing"<popStream/>'
+          ].each do |line|
+            # Ignored: the climb ends on the game's own finish line (the stall
+            # check runs), and only the after-finish probe moves the song.
+            it "ignores the line when another player sends: #{line}" do
+              climb_hearing(line)
+
+              expect(athletics).to have_received(:climbing_stalled?).once
+              expect(UserVars.climbing_song).to eq('bolero halt')
+            end
+          end
         end
 
-        it 'plays a harder song after the game says the climb is no challenge' do
-          climb_hearing('<pushBold/>This climb is no challenge at all, so you stop practicing.')
+        context 'when the climber is at the bottom of the song ladder' do
+          # Verbatim: a 12-rank climber on zills, halting scales, 2026-12-28.
+          let(:too_hard_line) { 'This climb is too difficult, so you stop practicing.  Your climbing rope coils back up neatly in your hand.' }
 
-          expect(UserVars.climbing_song).to eq('bolero halt')
-        end
+          before { Harness::DRSkill._set_rank('Athletics', 12) }
 
-        [
-          '[General][Mallory] "This climb is too difficult"',
-          '<pushStream id="thoughts"/>[General][Mallory] "This climb is too difficult"<popStream/>',
-          'Mallory says, "This climb is no challenge at all, so you stop practicing"',
-          %(<preset id='speech'>Mallory says</preset>, "This climb is no challenge at all, so you stop practicing"),
-          'Mallory whispers, "This climb is too difficult"',
-          '<pushStream id="whispers"/><preset id="whisper">Mallory whispers,</preset> "This climb is no challenge at all, so you stop practicing"<popStream/>'
-        ].each do |line|
-          it "keeps the song when another player sends: #{line}" do
-            climb_hearing(line)
+          it 'starts on off-key scales and tries one song harder after each finished climb' do
+            played = []
+            allow(DRC).to receive(:play_song?) { played << UserVars.climbing_song }
+            climb_hearing('Roundtime: 1 sec.')
 
-            expect(UserVars.climbing_song).to eq('tarantella')
+            expect(played).to eq(['scales off-key', 'scales halt', 'scales'])
+            expect(climb_commands.size).to eq(3)
+          end
+
+          # Verbatim 2026-12-29: at 28 ranks, off-key scales climbs finished for
+          # two minutes each and never said "no challenge".
+          it 'goes back to the last song that worked after a too-difficult probe and stops probing' do
+            played = []
+            allow(DRC).to receive(:play_song?) { played << UserVars.climbing_song }
+            lines = [finish_line, too_hard_line, finish_line, finish_line]
+            allow(DRC).to receive(:bput) do |command, *_matches|
+              next "You're certain you can" unless command.start_with?('climb practice')
+
+              climb_commands << command
+              raise 'kept climbing past the goal' if climb_commands.size > 10
+
+              Harness::DRSkill._set_xp('Athletics', DRSkill.getxp('Athletics') + 10) unless lines[climb_commands.size - 1] == too_hard_line
+              incoming << lines[climb_commands.size - 1]
+              'Directing your attention toward your rope'
+            end
+            allow(athletics).to receive(:pause) { deliver(incoming.shift) unless incoming.empty? }
+            athletics.train_with_rope(true)
+
+            expect(played).to eq(['scales off-key', 'scales halt', 'scales off-key', 'scales off-key'])
+            expect(UserVars.climbing_song).to eq('scales off-key')
+          end
+
+          it 'steps down from halting scales to off-key scales and keeps training' do
+            UserVars.climbing_song_seed = 'scales off-key'
+            UserVars.climbing_song_instrument = 'zills'
+            UserVars.climbing_song = 'scales halt'
+            climb_hearing(too_hard_line)
+
+            expect(UserVars.climbing_song).to eq('scales off-key')
+            expect(climb_commands.size).to eq(3)
+            expect(DRC).not_to have_received(:message)
+          end
+
+          it 'stops and says why when even off-key scales is too difficult' do
+            climb_hearing(too_hard_line)
+
+            expect(climb_commands.size).to eq(1)
+            expect(UserVars.climbing_song).to eq('scales off-key')
+            expect(DRC).to have_received(:message).with(/too difficult for your Athletics even with the easiest song \('scales off-key'\) on your zills/).once
+            # "...so you stop practicing." The game ended the climb itself.
+            expect(DRC).not_to have_received(:bput).with('stop climb', any_args)
+            expect(described_class.climbing).to be false
           end
         end
 
@@ -520,6 +932,26 @@ RSpec.describe Athletics do
           end
         end
       end
+    end
+  end
+
+  # The exit handler runs whenever the script stops: at the end of a run, or
+  # when another script kills it mid-climb.
+  describe '.stop_climb_on_exit' do
+    before { allow(described_class).to receive(:put) }
+
+    it 'stops a practice climb that is still running' do
+      described_class.climbing = true
+      described_class.stop_climb_on_exit
+
+      expect(described_class).to have_received(:put).with('stop climb').once
+      expect(described_class.climbing).to be false
+    end
+
+    it 'sends nothing when no climb is running' do
+      described_class.stop_climb_on_exit
+
+      expect(described_class).not_to have_received(:put)
     end
   end
 
@@ -579,8 +1011,28 @@ RSpec.describe Athletics do
       practice_hearing('Roundtime: 1 sec.')
 
       expect(climbs.size).to eq(1)
-      expect(DRC).to have_received(:bput).with('stop climb', any_args).once
+      expect(DRC).not_to have_received(:bput).with('stop climb', any_args)
+      expect(described_class.climbing).to be false
       expect(DRSkill.getxp('Athletics')).to eq(30)
+    end
+
+    it 'stops a climb still running when Athletics reaches the goal' do
+      allow(DRC).to receive(:bput) do |command, *_matches|
+        climbs << command if command.start_with?('climb practice')
+        'You begin to practice your climbing skills.'
+      end
+      allow(athletics).to receive(:pause) { Harness::DRSkill._set_xp('Athletics', 30) }
+      athletics.climb_practice(1, 'wall')
+
+      expect(climbs.size).to eq(1)
+      expect(DRC).to have_received(:bput).with('stop climb', any_args).once
+      expect(described_class.climbing).to be false
+    end
+
+    it 'leaves a climb interrupted by combat for the exit handler to stop' do
+      practice_hearing('You are engaged in combat!')
+
+      expect(described_class.climbing).to be true
     end
 
     [
@@ -595,7 +1047,7 @@ RSpec.describe Athletics do
         practice_hearing(line)
 
         expect(climbs.size).to eq(1)
-        expect(DRC).to have_received(:bput).with('stop climb', any_args).once
+        expect(DRC).not_to have_received(:bput).with('stop climb', any_args)
         expect(DRSkill.getxp('Athletics')).to eq(30)
       end
     end

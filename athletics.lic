@@ -11,6 +11,25 @@ class Athletics
   # start with a speaker label. This prefix makes a Flags matcher accept only
   # the game's own line.
   LINE_START = '^(?:<[^>]+>)*'
+  # Climbing routes #train picks ahead of a climbing rope, by argument or
+  # climbing_target
+  ROPE_OVERRIDING_ROUTES = %w[wyvern undergondola xalas cliffs].freeze
+  # Replies to CLIMB PRACTICE that mean a practice climb is running
+  CLIMB_STARTED = /You begin to practice |you mime a convincing climb|Directing your attention toward your rope|You should stop practicing/
+  STOP_CLIMB_REPLIES = ['You stop practicing your climbing skills.', "You weren't practicing your climbing skills anyway."].freeze
+
+  class << self
+    # True while a practice climb may still be running. Cleared when the game
+    # ends the climb or STOP CLIMB is sent, so STOP CLIMB is only sent, here or
+    # on exit, when there is a climb to stop.
+    attr_accessor :climbing
+  end
+
+  # Exit handler: stops a practice climb the script was killed in the middle of.
+  def self.stop_climb_on_exit
+    put('stop climb') if climbing
+    self.climbing = false
+  end
 
   def initialize
     @settings = get_settings
@@ -22,8 +41,6 @@ class Athletics
     @swimming_target = get_data('athletics').swimming_options[@settings.swimming_target]
     have_climbing_rope = get_settings.have_climbing_rope
     @outdoorsmanship_rooms = get_settings.athletics_outdoorsmanship_rooms
-
-    get_athletics_items
 
     start_exp = DRSkill.getxp('Athletics')
     @end_exp = [start_exp + 15, 29].min
@@ -43,13 +60,27 @@ class Athletics
 
     args = parse_args(arg_definitions)
 
+    # The rope needs one hand to hold it and the other to climb, so held items
+    # only go with the climbing and swimming routines.
+    with_rope = trains_with_rope?(args, have_climbing_rope)
+    get_athletics_items unless with_rope
+
     @skip_magic = args.skip_magic
     @end_exp = 32 if args.max
     buff_args = args.force_buff ? ['athletics', 'force'] : ['athletics']
     DRC.wait_for_script_to_complete('buff', buff_args) unless @skip_magic
     catch(WALK_FAILED) { train(args, have_climbing_rope, athletics_location) }
 
-    stow_athletics_items
+    stow_athletics_items unless with_rope
+  end
+
+  # True when #train will pick the climbing rope: stationary with a rope, or a
+  # rope with no climbing route asked for by argument or climbing_target.
+  def trains_with_rope?(args, have_climbing_rope)
+    return false unless have_climbing_rope
+    return true if args.stationary
+
+    ROPE_OVERRIDING_ROUTES.none? { |route| args[route] || @settings.climbing_target == route }
   end
 
   # Runs the training routine picked by the arguments and settings. A routine
@@ -169,6 +200,7 @@ class Athletics
     seed_climbing_song(perform_data.climbing_song_ranks)
     echo "UserVars.climbing_song: #{UserVars.climbing_song}" if UserVars.athletics_debug
     @climbs_without_progress = 0
+    @probe_harder_song = true
 
     Flags.add('climbing-finished', "#{LINE_START}You finish practicing your climbing", "#{LINE_START}The rope's will quickly fades away", "#{LINE_START}Your focus diverts away from the rope")
     Flags.add('climbing-too-hard', "#{LINE_START}This climb is too difficult")
@@ -178,10 +210,8 @@ class Athletics
 
     DRCI.stow_hands
     DRCT.walk_to @settings.safe_room unless stationary
-    case DRC.bput("get #{@settings.climbing_rope_adjective} rope", 'You are already holding that', 'You get', 'What were you', 'But that is already')
-    when 'But that is already'
-      DRC.bput("remove my #{@settings.climbing_rope_adjective} rope", 'You remove')
-    end
+    return unless get_rope?
+
     Flags['climbing-dead-rope'] = !check_rope?
     until done_training? || Flags['climbing-dead-rope']
       DRC.fix_standing
@@ -191,7 +221,10 @@ class Athletics
 
       xp_before_climb = DRSkill.getxp('Athletics')
       stalled = false
-      case DRC.bput("climb practice #{@settings.climbing_rope_adjective} rope", 'You begin to practice ', 'you mime a convincing climb while pulling the rope hand over hand', 'Directing your attention toward your rope', 'Allows you to climb various things like a tree', 'But you aren\'t holding', 'You should stop practicing')
+      too_hard_at_easiest = false
+      result = DRC.bput("climb practice #{rope_ref}", 'You begin to practice ', 'you mime a convincing climb while pulling the rope hand over hand', 'Directing your attention toward your rope', 'Allows you to climb various things like a tree', 'But you aren\'t holding', 'You should stop practicing')
+      Athletics.climbing = true if CLIMB_STARTED.match?(result.to_s)
+      case result
       when /you mime/
         break unless check_rope?
         break unless DRC.play_song?(@settings, @song_list, true, true, true)
@@ -199,18 +232,24 @@ class Athletics
         loop do
           pause 1
           if Flags['climbing-finished']
+            Athletics.climbing = false
             stalled = climbing_stalled?(xp_before_climb)
+            probe_harder_song unless stalled
             break
           end
 
           if Flags['climbing-too-hard']
             Flags.reset('climbing-too-hard')
+            Athletics.climbing = false # "...so you stop practicing."
             UserVars.climbing_song_offset = true
             DRC.stop_playing
-            offset_climbing_song(-1)
+            too_hard_at_easiest = easiest_climbing_song?
+            offset_climbing_song(-1) unless too_hard_at_easiest
+            @probe_harder_song = false
             break
           elsif Flags['climbing-too-easy']
             Flags.reset('climbing-too-easy')
+            Athletics.climbing = false # "...so you stop practicing."
             UserVars.climbing_song_offset = true
             DRC.stop_playing
             offset_climbing_song(1)
@@ -224,18 +263,108 @@ class Athletics
         echo 'Waiting for rope to become climbable again'
         pause 20
       when /But you aren't holding/
-        DRC.bput("get #{@settings.climbing_rope_adjective} rope", 'You are already holding that', 'You get', 'What were you')
+        break unless get_rope?
       end
       break if stalled
+
+      if too_hard_at_easiest
+        report_rope_too_difficult
+        break
+      end
     end
-    DRC.bput('stop climb', 'You stop practicing your climbing skills.', "You weren't practicing your climbing skills anyway.")
+    stop_climbing
     DRC.stop_playing
     DRC.fix_standing
+    put_away_rope
     DRCI.stow_hands
   end
 
+  # The held rope as "#<id>", or nil when no hand holds a rope with an id.
+  # Every command for a rope in hand names it by id: its name changes while it
+  # is animated ("You recall that music activates the enchantment on your
+  # knotted rope", STUDY #<id>, 2026-12-29).
+  def held_rope_ref
+    rope = [GameObj.right_hand, GameObj.left_hand].find { |hand| hand&.noun == 'rope' && hand.id }
+    rope && "##{rope.id}"
+  end
+
+  # What a rope command names: the held rope by id, else the adjective and noun
+  # (the first GET from storage, before the rope is in hand).
+  def rope_ref
+    held_rope_ref || "#{@settings.climbing_rope_adjective} rope"
+  end
+
+  # The climbing rope's entry in the gear: list, or nil when it isn't listed.
+  # It is matched like any gear item, against "<climbing_rope_adjective> rope".
+  def rope_gear_item
+    return @rope_gear_item if defined?(@rope_gear_item)
+
+    @equipment_manager ||= EquipmentManager.new(@settings)
+    @rope_gear_item = @equipment_manager.item_by_desc("#{@settings.climbing_rope_adjective} rope")
+  end
+
+  # Takes the rope from where its gear: entry keeps it (tied, worn or in a
+  # container); a rope not in gear: is taken with a plain GET, as before.
+  def get_rope?
+    rope = rope_gear_item
+    if rope
+      return true if @equipment_manager.get_item?(rope)
+
+      DRC.message("Athletics: could not get your climbing rope from where your gear: entry keeps it.")
+      return false
+    end
+
+    case DRC.bput("get #{@settings.climbing_rope_adjective} rope", 'You are already holding that', 'You get', 'What were you', 'But that is already')
+    when 'But that is already'
+      DRC.bput("remove #{worn_rope_ref}", 'You remove')
+    end
+    true
+  end
+
+  # A worn rope by id from the worn-item list, else "my <adjective> rope".
+  def worn_rope_ref
+    adjective = @settings.climbing_rope_adjective
+    rope = Array(GameObj.inv).find { |item| item.noun == 'rope' && item.name.to_s.include?(adjective.to_s) && item.id }
+    rope ? "##{rope.id}" : "my #{adjective} rope"
+  end
+
+  # Puts the held rope away by id: where its gear: entry keeps it (worn, tied
+  # or in a container), else with STOW. When a gear: put-away fails, the STOW
+  # of everything still in hand takes it.
+  def put_away_rope
+    ref = held_rope_ref
+    return unless ref
+
+    rope = rope_gear_item
+    return DRCI.stow_item?(ref) unless rope
+    return if put_rope_where_gear_keeps?(rope, ref)
+
+    DRC.message("Athletics: could not put your climbing rope where your gear: entry keeps it. Stowing it instead.")
+  end
+
+  # Same order as EquipmentManager puts gear away: wear, tie, container, stow.
+  def put_rope_where_gear_keeps?(rope, ref)
+    if rope.worn
+      DRCI.wear_item?(ref)
+    elsif rope.tie_to
+      DRCI.tie_item?(ref, rope.tie_to)
+    elsif rope.container
+      DRCI.put_away_item?(ref, rope.container)
+    else
+      DRCI.stow_item?(ref)
+    end
+  end
+
+  # Sends STOP CLIMB only when a practice climb may still be running.
+  def stop_climbing
+    return unless Athletics.climbing
+
+    DRC.bput('stop climb', *STOP_CLIMB_REPLIES)
+    Athletics.climbing = false
+  end
+
   def check_rope?
-    DRC.bput("study #{@settings.climbing_rope_adjective} rope", 'You\'re certain you can')
+    DRC.bput("study #{rope_ref}", 'You\'re certain you can')
     pause 1
     if Flags['climbing-dead-rope'] && !Flags['climbing-live-rope']
       DRC.message('Your rope is dead tired! Get a better one, you poor slob!')
@@ -267,6 +396,33 @@ class Athletics
   def climbing_song_for_rank(climbing_song_ranks)
     rank = DRSkill.getrank('Athletics').to_i
     climbing_song_ranks.select { |min_rank, _song| rank >= min_rank }.max_by(&:first).last
+  end
+
+  # Tries one song harder after a climb that finished. The game doesn't say a
+  # finished climb was too easy ("This climb is no challenge at all" appears in
+  # no recorded log), so without this the song never rises with rank: a 28-rank
+  # climber stayed on off-key scales, the easiest song. Once a climb is too
+  # difficult the song steps back down and stays there for the rest of the run,
+  # so each run costs at most one too-difficult climb (about 15 seconds).
+  def probe_harder_song
+    return unless @probe_harder_song
+
+    UserVars.climbing_song_offset = true
+    offset_climbing_song(1)
+  end
+
+  # True when the climbing song is the easiest one on the song list, so a
+  # too-hard climb has no easier song to step down to.
+  def easiest_climbing_song?
+    UserVars.climbing_song == @song_list.first.first
+  end
+
+  # Stops rope training when even the easiest song makes the climb too hard.
+  # Without this, stepping down from the easiest song falls back to that same
+  # song and the rope is climbed, and refused, forever.
+  def report_rope_too_difficult
+    DRC.message("Your climbing rope is too difficult for your Athletics even with the easiest song ('#{UserVars.climbing_song}') " \
+                "on your #{@settings.worn_instrument}. Train Athletics another way until your rank improves.")
   end
 
   # Counts consecutive finished climbs that taught no Athletics. Too-hard and
@@ -427,13 +583,17 @@ class Athletics
       Flags.add('ct-climbing-finished', "#{LINE_START}You finish practicing your climbing")
       Flags.add('ct-climbing-combat', "#{LINE_START}You are engaged in combat")
       DRC.bput("climb practice #{target}", 'You begin to practice ')
+      Athletics.climbing = true
       loop do
         pause
-        break if Flags['ct-climbing-finished']
+        if Flags['ct-climbing-finished']
+          Athletics.climbing = false
+          break
+        end
         return if Flags['ct-climbing-combat']
         break if done_training?
       end
-      DRC.bput('stop climb', 'You stop practicing your climbing skills.', "You weren't practicing your climbing skills anyway.")
+      stop_climbing
     end
 
     DRC.bput('unhide', 'You come out of hiding', 'You slip out of hiding', 'But you are not') if to_hide
@@ -514,7 +674,7 @@ end
 
 before_dying do
   stop_script('performance') if Script.running?('performance')
-  put('stop climb')
+  Athletics.stop_climb_on_exit
   Flags.delete('climbing-finished')
   Flags.delete('climbing-too-easy')
   Flags.delete('climbing-too-hard')

@@ -2318,6 +2318,8 @@ climbing_target:
 swimming_target:
 # The climbing rope song is picked from Athletics rank (climbing_song_ranks in data/base-perform.yaml)
 # and adjusted when a climb is too hard or too easy. ;performance checksong re-picks it.
+# athletics gets and puts away the rope with a plain GET and STOW. To keep it somewhere else, list it
+# in gear: with :container: or :tie_to: (and :skip_repair: true), e.g. :adjective: climbing, :name: rope.
 have_climbing_rope: false
 climbing_rope_adjective: climbing
 # Used to hold items while training athletics, increases difficulty of climbing
