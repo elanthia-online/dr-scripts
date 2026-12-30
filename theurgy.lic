@@ -16,11 +16,18 @@ class TheurgyActions
   # Inventory::MAX_TREE_DEPTH, so a malformed tree can't loop.
   MAX_TREE_DEPTH = 64
 
+  # How long, in seconds, the meditate_bead and embarass_myself rituals wait
+  # for the line that ends them before giving up. No log holds either line
+  # (the game logs were searched in full), so how long they take is unknown:
+  # this is a generous ceiling, so a reply theurgy doesn't know can't hang
+  # the run.
+  RITUAL_LINE_TIMEOUT = 120
+
   def initialize(settings)
     @settings = settings
     @hometown = @settings.fang_cove_override_town || @settings.hometown
     all_theurgy_data = get_data('theurgy')
-    @data = all_theurgy_data[@hometown]
+    @data = town_data(all_theurgy_data)
     @immortal_to_aspect = all_theurgy_data['immortal_to_aspect']
     @safe_room = @settings.safe_room
     @immortal_aspect = @settings.immortal_aspect
@@ -43,14 +50,129 @@ class TheurgyActions
     say(FEED_SILENT) unless @snapshot
     @item_info = collect_item_info(@rituals + @communes)
 
-    @rituals.reject! do |r|
-      r[:items].any? { |i| !i[:on_hand] && !i[:shop] }
-    end
-    @communes.reject! do |c|
-      c[:items].any? { |i| !i[:on_hand] && !i[:shop] }
-    end
-
+    drop_steps_missing_items
     drop_steps_needing_unknown_spells
+  end
+
+  # The hometown's entry in base-theurgy.yaml. A town with no entry (Leth
+  # Deriel and 16 others) gets an empty one, after one message: the run then
+  # plans only the steps that need no town data (no altar, shop, bath,
+  # sirese or foraging spot) and doesn't refill holy water. The steps that
+  # need none (pray_badge, clean_anloral, tithe, carve_bead, Tamsine, and
+  # items already on hand) still run, as they did with no entry before.
+  #
+  # @param all_theurgy_data [OpenStruct, #[]] base-theurgy.yaml as get_data
+  #   gives it (an OpenStruct in Lich): each town's Hash by town name, beside
+  #   the non-town keys immortal_to_aspect and aspect_to_primer
+  # @return [Hash] the town's data; empty when the town has no entry
+  def town_data(all_theurgy_data)
+    data = all_theurgy_data[@hometown]
+    return data if data
+
+    setting = @settings.fang_cove_override_town ? 'fang_cove_override_town' : 'hometown'
+    say("base-theurgy.yaml has no theurgy data for #{town_name} (#{setting}): " \
+        'skipping the steps that need its altar, shops, bath or holy water basin.')
+    {}
+  end
+
+  # The hometown as messages name it, "an unset town" when no setting names
+  # one.
+  #
+  # @return [String]
+  def town_name
+    @hometown || 'an unset town'
+  end
+
+  # Drops, with a message each, the planned rituals and communes that need
+  # an item that isn't on hand (the startup count, {#collect_item_info})
+  # and that base-theurgy.yaml names no hometown shop for, so the run can't
+  # get one. Then drops the supplies only those steps used (see
+  # #drop_supplies_only_for).
+  #
+  # @return [void]
+  def drop_steps_missing_items
+    dropped = (@rituals + @communes).select do |step|
+      items = unobtainable_items(step)
+      say(step_skip_message(step, unobtainable_reason(items))) unless items.empty?
+      items.any?
+    end
+    return if dropped.empty?
+
+    @rituals -= dropped
+    @communes -= dropped
+    drop_supplies_only_for(dropped)
+  end
+
+  # The items of a step that the startup count found none of and that the
+  # hometown sells nowhere, so one message can name them all.
+  #
+  # @param step [Hash] a planned ritual or commune, with its :items
+  # @return [Array<Hash>] the items; empty when the run has or can buy them all
+  def unobtainable_items(step)
+    step[:items].select { |i| !i[:shop] && !@item_info.dig(i[:name], :on_hand) }
+  end
+
+  # Why a step can't go ahead without items the run has none of and can't
+  # buy, one clause per item ({#unobtainable_clause}), joined by semicolons.
+  #
+  # @param items [Array<Hash>] the items, as {#unobtainable_items} gives them
+  # @return [String] the reason, ending in a full stop
+  def unobtainable_reason(items)
+    "#{items.map { |item| unobtainable_clause(item) }.join('; ')}."
+  end
+
+  # Why one item is missing: where theurgy looked ({#absence_clause}); for an
+  # item a town could sell, that base-theurgy.yaml names no shop for it in
+  # the hometown (an item with no :shop key, the prayer chain, is sold by no
+  # step, so the clause ends at its absence); and, for an item a spell stands
+  # in for, that the spell is unknown.
+  #
+  # @param item [Hash] the item: :name, and optionally :shop, :any_container,
+  #   :at_hand and :without (the spell that would do without it)
+  # @return [String] the clause, with no full stop
+  def unobtainable_clause(item)
+    clause = absence_clause(item)
+    clause += ", and base-theurgy.yaml names no #{item[:name]} shop in #{town_name}" if item.key?(:shop)
+    clause += ", and you don't know #{item[:without]}" if item[:without]
+    clause
+  end
+
+  # Where theurgy found none of an item: on the character for an item kept
+  # anywhere, at hand or in the supply container for one used from either
+  # (flint), else the supply container; the container is named with the
+  # setting that chooses it.
+  #
+  # @param item [Hash] :name, and optionally :any_container and :at_hand
+  # @return [String] the clause, e.g. "you carry no prayer chain"
+  def absence_clause(item)
+    return "you carry no #{item[:name]}" if item[:any_container]
+
+    at_hand = ' at hand or' if item[:at_hand]
+    "you have no #{item[:name]}#{at_hand} in your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
+  end
+
+  # A reason as a sentence: the clause, then, for an item a spell can stand
+  # in for, that the spell is unknown, and a full stop.
+  #
+  # @param clause [String] why, e.g. {#absence_clause}
+  # @param without [String, nil] the spell that would do without the item
+  # @return [String]
+  def reason_sentence(clause, without)
+    clause += ", and you don't know #{without}" if without
+    "#{clause}."
+  end
+
+  # The line saying a planned step is skipped and why: a commune by its
+  # immortal ({#commune_skip_message}), a ritual by the method name the
+  # theurgy_whitelist and theurgy_blacklist settings use.
+  #
+  # @param step [Hash] a ritual (:method) or commune (:name)
+  # @param reason [String] why it is skipped
+  # @return [String] the message, without the "Theurgy: " prefix
+  def step_skip_message(step, reason)
+    return commune_skip_message(step[:name], reason) if step[:name]
+
+    "skipping the #{step[:method]} ritual: #{reason}"
   end
 
   # Drops, with a message, the planned steps that can't work because they
@@ -83,12 +205,14 @@ class TheurgyActions
   # Forgets the supplies of the dropped steps, so #buy_supplies doesn't pay
   # for them (Kertigen's oil is needs_bless and costs up to 1000 copper). An
   # item named in theurgy_supply_levels stays: the player asked for that
-  # stock. No planned step shares an item with wine or Kertigen.
+  # stock. So does an item a step still planned uses. Call it after the
+  # dropped steps are out of @rituals and @communes.
   #
   # @param dropped [Array<Hash>] the rituals and communes taken out of the plan
   # @return [void]
   def drop_supplies_only_for(dropped)
-    keep = @settings.theurgy_supply_levels.keys
+    keep = @settings.theurgy_supply_levels.keys +
+           (@rituals + @communes).flat_map { |step| step[:items].map { |i| i[:name] } }
     dropped.flat_map { |step| step[:items].map { |i| i[:name] } }
            .reject { |name| keep.include?(name) }
            .each { |name| @item_info.delete(name) }
@@ -148,9 +272,7 @@ class TheurgyActions
   # @param without [String, nil] the spell that would do without the item
   # @return [String] the reason, ending in a full stop
   def missing_item_reason(item_name, without = nil)
-    reason = "you have no #{item_name} in your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
-    reason += ", and you don't know #{without}" if without
-    "#{reason}."
+    reason_sentence(absence_clause(name: item_name), without)
   end
 
   # The line saying a commune is skipped and why.
@@ -548,8 +670,11 @@ class TheurgyActions
             stackable: true,
             parts: 10
           }, {
+            # The ritual lights with flint at hand anywhere, and gets it
+            # from the supply container only when none is (#incense).
             name: 'flint',
-            shop: @data['flint_shop']
+            shop: @data['flint_shop'],
+            at_hand: true
           }
         ]
       }
@@ -680,12 +805,26 @@ class TheurgyActions
   # item kept anywhere (the prayer chain), those in reach plus those worn,
   # or 1 when there are none of those but the read shows one where only a
   # get by name reaches it (a closed bag), as {#get_prayer_chain?} would.
-  # Counts by name ({#count_by_name}) when the read can't answer.
+  # Counts by name ({#count_by_name}) when the read can't answer. An item
+  # used from wherever it is at hand (flint) counts 1 when the supply
+  # container holds none but one is at hand ({#at_hand?}).
   #
   # @param item [Hash] :name, and optionally :stackable, :any_container,
-  #   :count_name
+  #   :at_hand, :count_name
   # @return [Integer]
   def count(item)
+    found = count_where_kept(item)
+    return found unless found.zero? && item[:at_hand]
+
+    at_hand?(item[:name]) ? 1 : 0
+  end
+
+  # {#count} without the at-hand fallback: the supply container, or for an
+  # item kept anywhere, the character.
+  #
+  # @param item [Hash] as in {#count}
+  # @return [Integer]
+  def count_where_kept(item)
     ids = item[:any_container] ? on_person_ids(item[:name]) : supply_ids(item[:name])
     return count_by_name(item) if ids.nil?
     return 1 if ids.empty? && item[:any_container] && carried_out_of_reach?(item[:name])
@@ -766,13 +905,7 @@ class TheurgyActions
     total_cost = items_to_buy.map { |i| i[:shop]['price'] }.reduce(:+)
     DRCM.ensure_copper_on_hand(total_cost + 300, @settings, @hometown) unless items_to_buy.empty?
 
-    unless holy_water?
-      DRCT.walk_to(@data['holy_water']['id'])
-      get_water_holder
-      pause 0.1 while DRC.bput("fill #{@water_holder} with water from #{@data['holy_water']['noun']}", 'You fill', 'There is no more room') == 'You fill'
-      put_water_holder
-      DRCI.stow_hands
-    end
+    refill_holy_water unless holy_water?
 
     items_to_buy.each do |item|
       shop = item[:shop]
@@ -811,6 +944,31 @@ class TheurgyActions
 
       item[:count] += num_to_buy * item[:parts]
     end
+  end
+
+  # Fills the water_holder at the hometown's holy water (base-theurgy.yaml's
+  # holy_water room and noun), then puts it back in the supply container.
+  # With no water_holder set (blank by default in profiles/base.yaml) there
+  # is nothing to fill: does nothing and says nothing. When the town names
+  # no holy water (a town with no entry, or one like Aesry whose entry has
+  # none), says so and walks nowhere.
+  #
+  # @return [void]
+  def refill_holy_water
+    return if @water_holder.to_s.strip.empty?
+
+    basin = @data['holy_water']
+    unless basin
+      say("not refilling your #{@water_holder} (water_holder) with holy water: " \
+          "base-theurgy.yaml names no holy water for #{town_name}.")
+      return
+    end
+
+    DRCT.walk_to(basin['id'])
+    get_water_holder
+    pause 0.1 while DRC.bput("fill #{@water_holder} with water from #{basin['noun']}", 'You fill', 'There is no more room') == 'You fill'
+    put_water_holder
+    DRCI.stow_hands
   end
 
   # Gets the burnt incense stack before new incense is bought, to throw it
@@ -1203,21 +1361,54 @@ class TheurgyActions
     waitfor("^[^\"]*?#{text}")
   end
 
+  # {#waitfor_game_line} that gives up after RITUAL_LINE_TIMEOUT seconds
+  # (Lich matchtimeout), so a ritual whose closing line never comes ends
+  # instead of hanging the run.
+  #
+  # @param text [String] the text the game's line carries
+  # @return [String, false] the line; false when none came in time
+  def game_line_within_timeout(text)
+    matchtimeout(RITUAL_LINE_TIMEOUT, "^[^\"]*?#{text}")
+  end
+
+  # Kneels at the altar and meditates on the prayer chain until a bead
+  # detaches, then stands and puts the chain back. No log holds the
+  # meditate or look replies, so any reply theurgy doesn't know, or no
+  # detached bead within RITUAL_LINE_TIMEOUT seconds, ends the ritual with a
+  # message (the chain still goes back).
+  #
+  # @return [Boolean] true when a bead detached
   def meditate_bead
     return false unless get_prayer_chain?
 
-    if count_prayer_beads.zero?
+    beads = count_prayer_beads
+    unless beads&.positive?
+      say("skipping the meditate_bead ritual: #{beads ? 'your prayer chain has no beads on it' : "LOOK AT MY CHAIN got a reply theurgy doesn't know"}.")
       replace_prayer_chain
       return false
     end
     safe_walk_to @data['altar']['id']
     fput 'kneel'
-    DRC.bput('meditate my prayer chain', 'You clutch')
-    waitfor_game_line 'suddenly detaches from your prayer bead chain'
+    detached = meditated_on_chain?
     DRC.fix_standing
     replace_prayer_chain
     waitrt?
-    true
+    detached
+  end
+
+  # Sends MEDITATE MY PRAYER CHAIN and waits, at most RITUAL_LINE_TIMEOUT
+  # seconds, for a bead to detach; says why when it doesn't.
+  #
+  # @return [Boolean] true when a bead detached
+  def meditated_on_chain?
+    unless DRC.bput('meditate my prayer chain', 'You clutch') == 'You clutch'
+      say("ending the meditate_bead ritual: MEDITATE MY PRAYER CHAIN got a reply theurgy doesn't know.")
+      return false
+    end
+    return true if game_line_within_timeout('suddenly detaches from your prayer bead chain')
+
+    say("ending the meditate_bead ritual: no bead detached from your prayer chain within #{RITUAL_LINE_TIMEOUT} seconds.")
+    false
   end
 
   # Takes the prayer chain in hand: a worn one is removed by the id the
@@ -1262,13 +1453,18 @@ class TheurgyActions
     true
   end
 
+  # Counts the beads on the prayer chain in hand from LOOK AT MY CHAIN.
+  #
+  # @return [Integer, nil] the bead count, 0 when the chain has none; nil
+  #   when the reply is neither known form
   def count_prayer_beads
     beads = DRC.bput('look at my chain',
                      /^Strung on to the prayer bead chain you see .*\./,
                      'There are currently no beads on it.')
-    DRC.list_to_nouns(
-      beads.match(/^Strung on to the prayer bead chain you see (.*)\./).to_a[1]
-    ).count
+    return 0 if beads == 'There are currently no beads on it.'
+
+    list = beads.match(/^Strung on to the prayer bead chain you see (.*)\./).to_a[1]
+    list && DRC.list_to_nouns(list).count
   end
 
   # Puts the prayer chain back: wears it again when it was worn, else puts
@@ -1450,7 +1646,7 @@ class TheurgyActions
     # The flint may be at hand, or stowed in an eddy a get by id or a TAP
     # doesn't reach. Flint the read lists in reach counts as at hand, so
     # only a get by name can find it here (no ids to try).
-    unless flint_at_hand?
+    unless at_hand?('flint')
       DRC.bput('lower my incense to ground', '^[^"]*?You')
       flint = get_supply('flint', 'the incense ritual', ids: [])
       unless flint
@@ -1512,12 +1708,14 @@ class TheurgyActions
     get_by_id(burnt) || get_supply('incense', 'the incense ritual')
   end
 
-  # Whether flint is at hand for lighting: the startup read lists it in
-  # reach, or, failing that, a TAP finds it (it may have been bought since).
+  # Whether an item is at hand (flint, for lighting): the startup read
+  # lists it in reach, or, failing that, a TAP finds it (it may have been
+  # bought since).
   #
+  # @param name [String] e.g. "flint"
   # @return [Boolean]
-  def flint_at_hand?
-    carried_ids('flint')&.any? || DRCI.exists?('flint')
+  def at_hand?(name)
+    carried_ids(name)&.any? || DRCI.exists?(name)
   end
 
   # Picks the lowered incense up off the ground: by its id when it was got
@@ -1640,10 +1838,13 @@ class TheurgyActions
   # {#get_supply}). Before walking, makes sure there is one: the read lists
   # it, or else (the read can't see what shopping bought) a TAP finds it. A
   # parchment that isn't there or can't be got is named, with no invoke and
-  # no wait.
+  # no wait. No log holds the invoke reply, so the wait for 'You conclude'
+  # gives up after RITUAL_LINE_TIMEOUT seconds with a message, and the
+  # parchment still goes back.
   #
-  # @return [Boolean] whether the parchment went back in the supply
-  #   container; false when it couldn't be got (message printed)
+  # @return [Boolean] whether the invoke concluded and the parchment went
+  #   back in the supply container; false when it couldn't be got or the
+  #   invoke didn't conclude in time (message printed)
   def embarass_myself
     unless supply_ids('golden parchment')&.any? || DRCI.inside?('golden parchment', supply_ref)
       say("skipping the embarass_myself ritual: #{missing_item_reason('golden parchment')}")
@@ -1655,8 +1856,12 @@ class TheurgyActions
     return false unless parchment
 
     fput 'invoke my parchment'
-    waitfor_game_line 'You conclude'
-    put_supply(parchment)
+    concluded = game_line_within_timeout('You conclude')
+    unless concluded
+      say("ending the embarass_myself ritual: the parchment's invocation didn't conclude within #{RITUAL_LINE_TIMEOUT} seconds.")
+    end
+    put_back = put_supply(parchment)
+    concluded ? put_back : false
   end
 
   ### RESEARCH ###
@@ -1689,7 +1894,7 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.1'
+  VERSION = '1.0.2'
 
   def pray
     waitrt?
