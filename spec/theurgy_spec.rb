@@ -3539,7 +3539,58 @@ RSpec.describe TheurgyActions do
           expect(actions.pray_badge).to be(false)
 
           expect(DRC).not_to have_received(:bput).with('get my pilgrim badge', any_args)
+          expect(DRC).not_to have_received(:bput).with(/\Aremove /, any_args)
           expect(DRC).to have_received(:message).with('Theurgy: skipping the pray_badge ritual: you carry no pilgrim badge.')
+        end
+
+        # The read says whether a pilgrim badge is worn, so a REMOVE that can
+        # only answer "Remove what?" is never sent (user, 2026-12-30: the
+        # 15:48 live run sent `remove pilgrim badge` with none worn).
+        it "sends no REMOVE when the feed shows the pilgrim's badge carried, not worn" do
+          feed_shows(feed_item('80010', "a pilgrim's badge", parent: pack))
+
+          expect(actions.pray_badge).to be(true)
+
+          expect(fput_commands).to include('pray pilgrim badge')
+
+          expect(DRC).not_to have_received(:bput).with(/\Aremove /, any_args)
+          expect(DRCI).to have_received(:get_item?).with('#80010')
+        end
+
+        # Verbatim replies (base theurgy run logs): "You take off a pilgrim's
+        # badge." and "You put on a pilgrim's badge.".
+        it 'takes off, prays on and wears again the worn pilgrim badge by id' do
+          feed_shows(feed_item('80031', "a pilgrim's badge", parent: nil, relation: 'worn', noun: 'badge'))
+          allow(DRC).to receive(:bput).with('remove #80031', any_args).and_return('You take off')
+          allow(DRC).to receive(:bput).with('wear #80031', any_args).and_return('You put on a')
+
+          expect(actions.pray_badge).to be(true)
+
+          expect(DRC).not_to have_received(:bput).with('remove pilgrim badge', any_args)
+          # PRAY goes by name (the only form logged); the badge in hand is the one prayed on.
+          expect(fput_commands).to include('pray pilgrim badge')
+          expect(DRC).to have_received(:bput).with('wear #80031', any_args)
+          expect(DRCI).not_to have_received(:get_item?)
+        end
+
+        it "doesn't pray, and says so, when the worn badge won't come off by id" do
+          feed_shows(feed_item('80031', "a pilgrim's badge", parent: nil, relation: 'worn', noun: 'badge'))
+          allow(DRC).to receive(:bput).with('remove #80031', any_args).and_return('')
+
+          expect(actions.pray_badge).to be(false)
+
+          expect(fput_commands).not_to include('pray pilgrim badge')
+          expect(DRC).to have_received(:message).with(/\ATheurgy: not praying on your pilgrim badge: REMOVE #80031 got /)
+        end
+
+        it 'ignores a worn guild badge and gets the carried pilgrim badge by id' do
+          feed_shows(feed_item('80030', 'a copper guild badge', parent: nil, relation: 'worn', noun: 'badge'),
+                     feed_item('80010', "a pilgrim's badge", parent: pack))
+
+          expect(actions.pray_badge).to be(true)
+
+          expect(DRC).not_to have_received(:bput).with(/\Aremove /, any_args)
+          expect(DRCI).to have_received(:get_item?).with('#80010')
         end
 
         it 'still gets the badge by name, as before, when the feed does not answer' do
@@ -9639,7 +9690,7 @@ RSpec.describe Theurgy do
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.21 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.22 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate
