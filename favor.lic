@@ -355,12 +355,12 @@ class CrossingFavor
   #   favor), or :no_reply
   def orb_state
     tap = DRC.bput("tap #{orb_ref}", ORB_TAPPED, *ITEM_MISSING)
-    if ITEM_MISSING.include?(tap) && remembered_orb_id
+    if item_missing?(tap) && remembered_orb_id
       forget_orb
       tap = DRC.bput("tap #{orb_ref}", ORB_TAPPED, *ITEM_MISSING)
     end
-    return :missing if ITEM_MISSING.include?(tap)
-    return :no_reply unless tap == ORB_TAPPED
+    return :missing if item_missing?(tap)
+    return :no_reply unless tap.match?(ORB_TAPPED)
 
     case DRC.bput("rub #{orb_ref}", RUB_NOT_READY, RUB_LACKING, RUB_READY, RUB_UNWORTHY)
     when RUB_READY then :ready
@@ -368,6 +368,14 @@ class CrossingFavor
     when RUB_NOT_READY, RUB_LACKING then :not_ready
     else :no_reply
     end
+  end
+
+  # Whether a bput reply is one of the ITEM_MISSING replies.
+  #
+  # @param reply [String] what bput matched ('' on a timeout)
+  # @return [Boolean]
+  def item_missing?(reply)
+    ITEM_MISSING.any? { |pattern| reply.match?(pattern) }
   end
 
   # The favor_god orb as commands name it: "#<id>" for the orb favor last

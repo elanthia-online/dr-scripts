@@ -646,6 +646,26 @@ RSpec.describe CrossingFavor do
         expect(UserVars.favor_orb_id).to be_nil
       end
 
+      it 'looks by name when TAP by id says "What were you referring to?", even after a quoted TAP line' do
+        sent = bput_replying_to('favor' => [favors10], 'tap #131285072' => ['Someone says, "The orb is delicate."', 'What were you referring to?'],
+                                'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [not_ready])
+
+        instance.check_favors
+
+        expect(sent).to eq(['favor', 'tap #131285072', 'tap my Kuniyo orb', 'rub my Kuniyo orb'])
+        expect(UserVars.favor_orb_id).to be_nil
+      end
+
+      it 'keeps the remembered orb when a player quotes a missing-item line before the TAP reply' do
+        sent = bput_replying_to('favor' => [favors10], 'tap #131285072' => ['Someone says, "What were you referring to?"', tapped],
+                                'rub #131285072' => [not_ready])
+
+        instance.check_favors
+
+        expect(sent).to eq(['favor', 'tap #131285072', 'rub #131285072'])
+        expect(UserVars.favor_orb_id).to eq('131285072')
+      end
+
       it 'names the unworthy orb by id when it says to get rid of it' do
         bput_replying_to('favor' => [favors10], 'tap #131285072' => [tapped], 'rub #131285072' => [unworthy])
         allow(instance).to receive(:get_orb) do
