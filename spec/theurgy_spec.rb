@@ -6371,6 +6371,280 @@ RSpec.describe TheurgyActions do
       end
     end
   end
+
+  # R-24, R-38: RESEARCH STATUS replies (real game logs). A portion under way
+  # reads as one line, alone or after the project's progress; a project
+  # whose portion is not under way reads as the project line alone.
+  describe 'research around a cast' do
+    include GameLineFeed
+
+    let(:actions) { described_class.allocate }
+    let(:paused) { [] }
+
+    def sent
+      Array.new(sent_messages.size) { sent_messages.pop }
+    end
+
+    # RESEARCH STATUS answered with +lines+, picked as lich-5 DRC.bput picks
+    # its reply (GameLineFeed#game_reply).
+    def status_lines(*lines)
+      allow(DRC).to receive(:bput).with('research status', any_args) { |_command, *patterns| game_reply(lines, patterns) }
+    end
+
+    # Registers the flags Theurgy#initialize registers, research_done among
+    # them, so lines delivered during a wait reach the real patterns; what
+    # its start-up sends is dropped.
+    def register_theurgy_flags
+      theurgy = Theurgy.allocate
+      allow(theurgy).to receive(:pray)
+      allow(TheurgyActions).to receive(:new)
+        .and_return(double('actions', buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false, report_communes_held_back: nil, roll_prayer_mat: nil))
+      theurgy.send(:initialize)
+      sent
+    end
+
+    before do
+      allow(DRC).to receive(:message)
+      allow(actions).to receive(:pause) { |seconds| paused << seconds }
+    end
+
+    # Player log, 2023-12-08
+    it 'stops a symbiosis portion under way after the project line, and restarts it after the cast' do
+      status_lines("You have completed 82% of a project about the Resolve symbiosis.  You believe that you're 10% complete with a portion of research about the Resolve symbiosis.  You estimate that you will complete it about a minute from now.")
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['RESEARCH CANCEL', 'prep bless', 'RESEARCH SYMBIOSIS RESOLVE 300'])
+      expect(DRC).to have_received(:message).with(
+        'Theurgy: stopping your research about the Resolve symbiosis (10% through this portion) for a cast; it restarts after.'
+      )
+    end
+
+    # Player log, 2023-06-19
+    it 'waits, and says so, for a portion 60% or more through after the project line' do
+      status_lines("You have completed 83% of a project about the Endure symbiosis.  You believe that you're 65% complete with a portion of research about the Endure symbiosis.  You estimate that you will complete it about a minute from now.")
+
+      actions.complete_or_interrupt_research
+
+      expect(paused).to eq([108])
+      expect(sent).to be_empty
+      expect(DRC).to have_received(:message).with(
+        'Theurgy: waiting 108 seconds for your research about the Endure symbiosis (65% through this portion) to finish before a cast.'
+      )
+    end
+
+    # LEDGER Answers, game logs 2025-2026
+    it 'stops a field portion under way, and restarts it by its field after the cast' do
+      status_lines("You believe that you're 37% complete with a portion of research about Mana Stream Theory.  You estimate that you will complete it a few minutes from now.")
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['RESEARCH CANCEL', 'prep bless', 'RESEARCH STREAM 300'])
+      expect(DRC).to have_received(:message).with(
+        'Theurgy: stopping your research about Mana Stream Theory (37% through this portion) for a cast; it restarts after.'
+      )
+    end
+
+    # Player log, 2026-06-01
+    it 'restarts an augmentation portion by its field after the cast' do
+      status_lines("You believe that you're 54% complete with a portion of research about Augmentation Patterns Research.  You estimate that you will complete it a few minutes from now.")
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['RESEARCH CANCEL', 'prep bless', 'RESEARCH AUGMENTATION 300'])
+    end
+
+    # Player log, 2023-12-08, 23:41:21 and 23:38:51, either side of the 60%
+    # line between stopping a portion and waiting for it.
+    it 'stops a portion 59% through rather than waiting for it' do
+      status_lines("You have completed 82% of a project about the Resolve symbiosis.  You believe that you're 59% complete with a portion of research about the Resolve symbiosis.  You estimate that you will complete it about a minute from now.")
+
+      actions.complete_or_interrupt_research
+
+      expect(sent).to eq(['RESEARCH CANCEL'])
+      expect(paused).to be_empty
+    end
+
+    it 'waits for a portion 63% through rather than stopping it, and restarts it after' do
+      status_lines("You believe that you're 63% complete with a portion of research about the Resolve symbiosis.  You estimate that you will complete it about a minute from now.")
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(paused).to eq([114])
+      expect(sent).to eq(['prep bless', 'RESEARCH SYMBIOSIS RESOLVE 300'])
+    end
+
+    # No log holds a portion exactly 60% through; this is the 2023-12-08
+    # 23:38:51 line with 63 changed to 60.
+    it 'waits for a portion exactly 60% through' do
+      status_lines("You believe that you're 60% complete with a portion of research about the Resolve symbiosis.  You estimate that you will complete it about a minute from now.")
+
+      actions.complete_or_interrupt_research
+
+      expect(paused).to eq([123])
+      expect(sent).to be_empty
+    end
+
+    # Player log, 2022-04-13: researcher sent `research symbiosis
+    # resolve 300` and the project ended on this line, with no
+    # "Breakthrough!".
+    it 'does not restart a symbiosis project that was committed to memory during the wait' do
+      register_theurgy_flags
+      status_lines("You have completed 82% of a project about the Resolve symbiosis.  You believe that you're 96% complete with a portion of research about the Resolve symbiosis.  You estimate that you will complete it very soon.")
+      allow(actions).to receive(:pause) { deliver('You complete reviewing your knowledge of the Resolve symbiosis and commit the details to memory.') }
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['prep bless'])
+    end
+
+    # Player log, 2023-12-08: hunting-buddy echoing the line is not
+    # the game's line, nor is a player repeating it.
+    it 'restarts a symbiosis portion when only a script echo or a player repeats the completion line' do
+      register_theurgy_flags
+      status_lines("You have completed 82% of a project about the Resolve symbiosis.  You believe that you're 96% complete with a portion of research about the Resolve symbiosis.  You estimate that you will complete it very soon.")
+      allow(actions).to receive(:pause) do
+        deliver('[hunting-buddy: message: You complete reviewing your knowledge of the Resolve symbiosis and commit the details to memory.]')
+        deliver(%(<preset id='speech'>Mallory says</preset>, "You complete reviewing your knowledge of the Resolve symbiosis and commit the details to memory."))
+      end
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['prep bless', 'RESEARCH SYMBIOSIS RESOLVE 300'])
+    end
+
+    it 'does not restart a portion that broke through during the wait' do
+      status_lines("You believe that you're 63% complete with a portion of research about the Resolve symbiosis.  You estimate that you will complete it about a minute from now.")
+      allow(actions).to receive(:pause) { Flags['research_done'] = 'Breakthrough!'.match(/^Breakthrough!/) }
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['prep bless'])
+    end
+
+    # Player log, 2023-11-30: one digit, which the old
+    # two-character slice of the match only read by luck.
+    it 'reads a one-digit portion percent' do
+      status_lines("You believe that you're 6% complete with a portion of research about the Resolve symbiosis.  You estimate that you will complete it a few minutes from now.")
+
+      actions.complete_or_interrupt_research
+
+      expect(sent).to eq(['RESEARCH CANCEL'])
+      expect(DRC).to have_received(:message).with(/\(6% through this portion\)/)
+    end
+
+    # Player log, 2023-12-08: the last of the three ETA wordings.
+    it "waits for a portion near its end that the game says will finish 'very soon'" do
+      status_lines("You have completed 82% of a project about the Resolve symbiosis.  You believe that you're 96% complete with a portion of research about the Resolve symbiosis.  You estimate that you will complete it very soon.")
+
+      actions.complete_or_interrupt_research
+
+      expect(paused).to eq([15])
+      expect(sent).to be_empty
+    end
+
+    # Player log, 2026-06-01, 09:18:39 RESEARCH STOP ("You decide to stop
+    # researching the Resolve symbiosis."), then 09:18:45 RESEARCH STATUS:
+    # the project line alone means no portion is under way.
+    it 'leaves a project with no portion under way alone, and starts nothing after the cast' do
+      status_lines('You have completed 11% of a project about the Resolve symbiosis.')
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['prep bless'])
+      expect(paused).to be_empty
+      expect(DRC).not_to have_received(:message)
+    end
+
+    # The game's reply with no project, as logged.
+    it 'leaves research alone, and says nothing, when nothing is being researched' do
+      status_lines("You're not researching anything!")
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['prep bless'])
+      expect(paused).to be_empty
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'does not restart research stopped for an earlier cast when the project now has no portion under way' do
+      status_lines("You believe that you're 37% complete with a portion of research about Mana Stream Theory.  You estimate that you will complete it a few minutes from now.")
+      actions.with_research_paused { nil }
+      sent
+      status_lines('You have completed 95% of a project about Mana Stream Theory.')
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['prep bless'])
+    end
+
+    it 'does not restart research stopped for an earlier cast when nothing is being researched now' do
+      status_lines("You believe that you're 37% complete with a portion of research about Mana Stream Theory.  You estimate that you will complete it a few minutes from now.")
+      actions.with_research_paused { nil }
+      sent
+      status_lines("You're not researching anything!")
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['prep bless'])
+    end
+
+    it 'restarts research it stopped even when an earlier wait saw a breakthrough' do
+      Flags['research_done'] = 'Breakthrough!'.match(/^Breakthrough!/)
+      status_lines("You believe that you're 37% complete with a portion of research about Mana Stream Theory.  You estimate that you will complete it a few minutes from now.")
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['RESEARCH CANCEL', 'prep bless', 'RESEARCH STREAM 300'])
+    end
+
+    it "reads the game's line, not a player repeating a status line, before it" do
+      status_lines(%(Mallory says, "You believe that you're 37% complete with a portion of research about Mana Stream Theory.  You estimate that you will complete it a few minutes from now."),
+                   "You're not researching anything!")
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['prep bless'])
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'says so, and leaves research alone, when RESEARCH STATUS gets no reply it knows' do
+      status_lines
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['prep bless'])
+      expect(DRC).to have_received(:message).with(
+        "Theurgy: couldn't read RESEARCH STATUS, so research is left as it is for a cast."
+      )
+    end
+
+    # Topic text invented, as below.
+    it 'waits for a portion it cannot restart, and says to restart it by hand' do
+      status_lines("You believe that you're 80% complete with a portion of research about Obscure Lore.  You estimate that you will complete it about a minute from now.")
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(paused).to eq([63])
+      expect(sent).to eq(['prep bless'])
+      expect(DRC).to have_received(:message).with(
+        "Theurgy: waiting 63 seconds for your research about Obscure Lore (80% through this portion) to finish before a cast; theurgy can't tell which RESEARCH command restarts it, so restart it yourself."
+      )
+    end
+
+    # Topic text invented: no log holds a portion about a topic outside the
+    # six fields and the symbioses.
+    it 'stops a portion it cannot restart, and says to restart it by hand' do
+      status_lines("You believe that you're 20% complete with a portion of research about Obscure Lore.  You estimate that you will complete it a few minutes from now.")
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['RESEARCH CANCEL', 'prep bless'])
+      expect(DRC).to have_received(:message).with(
+        "Theurgy: stopping your research about Obscure Lore (20% through this portion) for a cast; theurgy can't tell which RESEARCH command restarts it, so restart it yourself."
+      )
+    end
+  end
 end
 
 RSpec.describe Theurgy do
@@ -6384,7 +6658,7 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.7 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.8 ==')
   end
 
   # R-36: communes ran only while rituals remained, so a plan with none
