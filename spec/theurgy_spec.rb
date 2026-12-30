@@ -431,6 +431,27 @@ RSpec.describe TheurgyActions do
       end
     end
 
+    # Player log, 2026-12-29 (log lines
+    # of the run); the hand tag of the wine came before "You get a flute".
+    # DRC.bput reads a String pattern as /pattern/i.
+    it 'buy_wine_shard ends each wait on the replies the logs hold' do
+      calls = []
+      allow(DRC).to receive(:bput) do |*args|
+        calls << args
+        ''
+      end
+
+      actions.buy_wine_shard
+
+      {
+        'order 10'        => 'The publican places a flute of silver wine on the bar.  You pay him 35 Dokoras for it.',
+        'get wine on bar' => 'You get a flute of silver wine from atop a bar.'
+      }.each do |command, line|
+        patterns = calls.find { |call| call.first == command }.drop(1).grep_v(Hash)
+        expect(patterns).to include(satisfy { |pattern| line.match?(/#{pattern}/i) })
+      end
+    end
+
     it 'leaves the free commands around them resendable' do
       actions.buy_parchment
       expect(DRC).to have_received(:bput).with('read placard', 'The placard reads')
@@ -944,6 +965,111 @@ RSpec.describe TheurgyActions do
         )
       end
     end
+
+    # R-35, Q-10 (user): theurgy_supply_levels restocks every item it names
+    # that the hometown sells, whether or not a planned step uses it. Before,
+    # only the items of the steps left after the blacklist, whitelist,
+    # circle and town gates were counted, so blacklisting the wine ritual
+    # stopped the wine stock profiles/base.yaml offers "for a prayermat in
+    # combat". Shard's shops are the real base-theurgy.yaml's.
+    describe 'theurgy_supply_levels' do
+      def item_info(actions)
+        actions.instance_variable_get(:@item_info)
+      end
+
+      it 'restocks the wine it names though the wine ritual is blacklisted' do
+        settings.theurgy_blacklist = ['wine']
+        settings.theurgy_supply_levels = { 'wine' => { 'min' => 2, 'target' => 3 } }
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).not_to include(:wine)
+        expect(item_info(actions)['wine']).to include(
+          count: 0, restock: true, target: 3,
+          shop: { 'id' => 9753, 'price' => 35, 'needs_bless' => true, 'method' => 'buy_wine_shard' }
+        )
+      end
+
+      it 'restocks the oil it names though no Kertigen commune is planned' do
+        settings.communes = []
+        settings.theurgy_supply_levels = { 'oil' => { 'min' => 1, 'target' => 10 } }
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq([])
+        expect(item_info(actions)['oil']).to include(stackable: true, parts: 5, count: 0, restock: true, target: 10)
+      end
+
+      # Shard sells herbs but has no bath, so no step uses them.
+      it 'restocks an herb it names in a town with no bath' do
+        settings.theurgy_supply_levels = { 'sage' => { 'min' => 1, 'target' => 2 } }
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).not_to include(:bathe)
+        expect(item_info(actions)['sage']).to include(shop: { 'id' => 13_161, 'price' => 90 }, restock: true, target: 2)
+      end
+
+      it 'says it is not restocking an item the hometown sells nowhere' do
+        settings.theurgy_supply_levels = { 'taffelberries' => { 'min' => 1, 'target' => 2 } }
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)).not_to have_key('taffelberries')
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: not restocking taffelberries (theurgy_supply_levels): base-theurgy.yaml names no taffelberries shop in Shard.'
+        ).once
+      end
+
+      it "names theurgy's supplies when it names one theurgy doesn't buy" do
+        settings.theurgy_supply_levels = { 'holy oil' => { 'min' => 1, 'target' => 2 } }
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)).not_to have_key('holy oil')
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: not restocking holy oil (theurgy_supply_levels): theurgy buys no supply by that name; ' \
+          'its supplies are sage, lavender, incense, flint, wine, golden parchment, taffelberries and oil.'
+        ).once
+      end
+
+      # profiles/base.yaml leaves the setting blank, which YAML reads as nil.
+      # In Lich, NilClass#method_missing hid that; the plan no longer leans on it.
+      it 'plans as with no supply levels when the setting is blank' do
+        settings.theurgy_supply_levels = nil
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine']).to include(count: 0, restock: true, target: 1)
+        expect(DRC).not_to have_received(:message).with(/ignoring theurgy_supply_levels/)
+      end
+
+      # A bare number ("wine: 3") is not a min and a target. It raised
+      # TypeError before layer 06, then counted as unset with no word.
+      it 'says once which entry it ignores, and the shape it wants, when an entry is not a min and a target' do
+        settings.theurgy_supply_levels = { 'wine' => 3 }
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine']).to include(restock: true, target: 1)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: ignoring the wine entry of theurgy_supply_levels (3): it should look like {'min' => n, 'target' => n}; " \
+          'wine counts as min 1, target 1.'
+        ).once
+      end
+
+      it 'says once that it ignores the whole setting, and the shape it wants, when it is not supplies by name' do
+        settings.theurgy_supply_levels = ['wine']
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine']).to include(restock: true, target: 1)
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: ignoring theurgy_supply_levels (["wine"]): it should name each supply with ' \
+          "{'min' => n, 'target' => n}, e.g. wine: {'min' => 3, 'target' => 4}."
+        ).once
+      end
+    end
   end
 
   # meditate_bead and embarass_myself were dropped at startup from 2017
@@ -1177,12 +1303,22 @@ RSpec.describe TheurgyActions do
           $test_data.theurgy['Shard']['oil_shop']['price'] = 1000
           allow(DRCI).to receive(:count_item_parts).with('oil in my pack').and_return(0)
           allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
-          allow(DRCT).to receive(:buy_item)
-          allow(DRCT).to receive(:walk_to)
+          allow(DRCT).to receive(:walk_to).and_return(true)
           allow(DRCI).to receive(:get_item_safe).and_return(true)
-          allow(DRCI).to receive(:put_away_item?).and_return(true)
           allow(DRCA).to receive(:cast_spell).and_return(true)
           allow(DRC).to receive(:bput).and_return('You combine')
+          # As in the game, each purchase puts what was bought in hand (here
+          # with a new id each time) and a PUT that works empties the hand.
+          next_id = 90_001
+          allow(DRCT).to receive(:buy_item) do |_room, name|
+            $right_hand = "some #{name}"
+            $hand_item_ids[:right] = [$right_hand, next_id.to_s]
+            next_id += 1
+          end
+          allow(DRCI).to receive(:put_away_item?) do
+            $right_hand = nil
+            true
+          end
         end
 
         def shop_ready(actions)
@@ -1234,6 +1370,50 @@ RSpec.describe TheurgyActions do
           expect(DRCT).to have_received(:buy_item).with(5, 'oil').exactly(3).times
           expect(DRCA).not_to have_received(:cast_spell)
           expect(DRC).to have_received(:message).with("Theurgy: buying oil unblessed: it needs Bless, which you don't know.").once
+        end
+
+        # A minimum over the target (min 10, target 5) asks to restock with
+        # nothing to buy, so there is nothing to say about Bless.
+        it 'says nothing about Bless for a supply level that needs no purchase' do
+          DRSpells._set_known_spells({})
+          settings.theurgy_supply_levels = { 'oil' => { 'min' => 10, 'target' => 5 } }
+          allow(DRCI).to receive(:count_item_parts).with('oil in my pack').and_return(5)
+
+          actions = shop_ready(described_class.new(settings))
+          actions.buy_supplies
+
+          expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+          expect(DRC).not_to have_received(:message).with(/buying oil/)
+        end
+
+        it 'says nothing about buying unblessed when the copper cannot be got and nothing is bought' do
+          DRSpells._set_known_spells({})
+          settings.theurgy_supply_levels = { 'oil' => { 'min' => 1, 'target' => 5 } }
+          allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+
+          actions = shop_ready(described_class.new(settings))
+          actions.buy_supplies
+
+          expect(DRCT).not_to have_received(:buy_item)
+          expect(DRC).not_to have_received(:message).with(/unblessed/)
+        end
+
+        # Q-10 (user): without Bless, a needs_bless item is bought only when
+        # theurgy_supply_levels asks for it. Here Kertigen stays planned on
+        # holy oil a TAP finds, though the count finds no oil to restock from.
+        it 'buys no needs_bless oil, and says why, when Bless is unknown and no supply level asks for it' do
+          DRSpells._set_known_spells({})
+          allow(DRCI).to receive(:inside?).with('holy oil', 'pack').and_return(true)
+
+          actions = shop_ready(described_class.new(settings))
+          actions.buy_supplies
+
+          expect(planned_communes(actions)).to eq([:kertigen])
+          expect(DRCT).not_to have_received(:buy_item).with(5, 'oil')
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: not buying oil: it needs Bless, which you don't know, and theurgy_supply_levels doesn't ask for it."
+          ).once
+          expect(DRC).not_to have_received(:message).with(/buying oil unblessed/)
         end
 
         it 'still buys oil for Kertigen when Bless is a known spell' do
@@ -1320,33 +1500,65 @@ RSpec.describe TheurgyActions do
           a.instance_variable_set(:@settings, OpenStruct.new)
         end
       end
-      let(:holy_oil_shop) { { 'id' => 5, 'needs_bless' => true } }
 
       before do
         allow(DRCT).to receive(:buy_item)
+        allow(DRCA).to receive(:cast_spell).and_return(true)
+      end
+
+      # buy_into_hand blesses it once the hand shows it (#bless_bought).
+      it 'buys the oil and casts nothing, even when its shop needs Bless and Bless is known' do
+        DRSpells._set_known_spells({ 'Bless' => true })
+
+        actions.buy_single_supply({ name: 'oil' }, { 'id' => 5, 'needs_bless' => true })
+
+        expect(DRCT).to have_received(:buy_item).with(5, 'oil')
+        expect(DRCA).not_to have_received(:cast_spell)
+      end
+
+      it "buys by the shop's purchase method when it names one" do
+        allow(actions).to receive(:buy_wine_shard)
+
+        actions.buy_single_supply({ name: 'wine' }, { 'id' => 9753, 'method' => 'buy_wine_shard' })
+
+        expect(actions).to have_received(:buy_wine_shard)
+        expect(DRCT).not_to have_received(:buy_item)
+      end
+    end
+
+    describe '#bless_bought' do
+      let(:actions) do
+        described_class.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new)
+        end
+      end
+      let(:holy_oil_shop) { { 'id' => 5, 'needs_bless' => true } }
+
+      before do
         allow(actions).to receive(:complete_or_interrupt_research)
         allow(actions).to receive(:continue_research)
         allow(DRCA).to receive(:cast_spell).and_return(true)
       end
 
       # buy_supplies says, once per item, that it is bought unblessed.
-      it 'buys the oil without casting, touching research or saying anything when Bless is not a known spell' do
+      it 'casts nothing, touches no research and says nothing when Bless is not a known spell' do
         DRSpells._set_known_spells({})
 
-        actions.buy_single_supply({ name: 'oil' }, holy_oil_shop)
+        actions.bless_bought({ name: 'oil' }, holy_oil_shop)
 
-        expect(DRCT).to have_received(:buy_item).with(5, 'oil')
         expect(DRCA).not_to have_received(:cast_spell)
         expect(actions).not_to have_received(:complete_or_interrupt_research)
         expect(DRC).not_to have_received(:message)
       end
 
-      it 'blesses the oil it bought when Bless is a known spell' do
+      it 'blesses the oil it bought, around research, when Bless is a known spell' do
         DRSpells._set_known_spells({ 'Bless' => true })
 
-        actions.buy_single_supply({ name: 'oil' }, holy_oil_shop)
+        actions.bless_bought({ name: 'oil' }, holy_oil_shop)
 
-        expect(DRCA).to have_received(:cast_spell).with(hash_including('abbrev' => 'bless', 'cast' => 'cast my oil'), anything)
+        expect(actions).to have_received(:complete_or_interrupt_research).ordered
+        expect(DRCA).to have_received(:cast_spell).with(hash_including('abbrev' => 'bless', 'cast' => 'cast my oil'), anything).ordered
+        expect(actions).to have_received(:continue_research).ordered
         expect(DRC).not_to have_received(:message)
       end
 
@@ -1354,15 +1566,15 @@ RSpec.describe TheurgyActions do
         DRSpells._set_known_spells({ 'Bless' => true })
         allow(DRCA).to receive(:cast_spell).and_return(nil)
 
-        actions.buy_single_supply({ name: 'oil' }, holy_oil_shop)
+        actions.bless_bought({ name: 'oil' }, holy_oil_shop)
 
         expect(DRC).to have_received(:message).with('Theurgy: Bless on the oil you bought failed; it stays unblessed.')
       end
 
       it 'neither casts nor says anything for a shop item that needs no blessing' do
-        DRSpells._set_known_spells({})
+        DRSpells._set_known_spells({ 'Bless' => true })
 
-        actions.buy_single_supply({ name: 'flint' }, { 'id' => 3 })
+        actions.bless_bought({ name: 'flint' }, { 'id' => 3 })
 
         expect(DRCA).not_to have_received(:cast_spell)
         expect(DRC).not_to have_received(:message)
@@ -1653,6 +1865,19 @@ RSpec.describe TheurgyActions do
         actions = described_class.new(settings)
 
         expect(item_info(actions)['incense'][:count]).to eq(17)
+      end
+
+      # Shopping takes the burnt stack's parts out of the count as the
+      # startup count read them, with no second COUNT.
+      it "takes only the burnt stack's parts out of the incense to buy against, as counted at startup" do
+        feed_lists(pack, feed_item('80001', 'some burnt incense', parent: pack), feed_item('80009', 'some incense', parent: pack))
+        allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(7)
+        allow(DRCI).to receive(:count_item_parts).with('#80009').and_return(10)
+
+        actions = described_class.new(settings)
+
+        expect(actions.count_before_buying(item_info(actions)['incense'])).to eq(10)
+        expect(DRCI).to have_received(:count_item_parts).with('#80001').once
       end
 
       it 'does not count wine kept in another container' do
@@ -3319,10 +3544,18 @@ RSpec.describe TheurgyActions do
       end
 
       describe '#buy_supplies' do
+        # DRCT.walk_to's true: the shop was reached.
+        before do
+          allow(actions).to receive(:safe_walk_to).and_return(true)
+        end
+
         it 'throws away the burnt incense stack the feed lists, got by its id, before buying incense' do
           incense_shop = { 'id' => 2, 'price' => 10 }
           actions.instance_variable_set(:@item_info, { 'incense' => { name: 'incense', shop: incense_shop, stackable: true, parts: 10, count: 3, restock: true, target: 1 } })
           feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+          # The count is all the burnt stack: "There are three parts left of
+          # the burnt incense."
+          allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(3)
           allow(actions).to receive(:holy_water?).and_return(true)
           allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
           allow(DRCT).to receive(:buy_item)
@@ -3332,7 +3565,9 @@ RSpec.describe TheurgyActions do
 
           expect(DRCI).to have_received(:get_item?).with('#80001').once
           expect(DRCI).to have_received(:dispose_trash).with('burnt incense')
-          expect(DRCI).to have_received(:get_item?).with('incense', '#70001')
+          # The burnt stack was the only one, so there is none left to
+          # combine new incense with, and no GET by name for one (R-15).
+          expect(DRCI).not_to have_received(:get_item?).with('incense', anything)
         end
 
         it 'puts a bought wine away by the id it has in hand' do
@@ -3357,7 +3592,11 @@ RSpec.describe TheurgyActions do
             actions.instance_variable_set(:@item_info, { 'incense' => { name: 'incense', shop: incense_shop, stackable: true, parts: 10, count: 0, restock: true, target: 10 } })
             allow(actions).to receive(:holy_water?).and_return(true)
             allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
-            allow(DRCT).to receive(:buy_item)
+            # The purchase puts the incense bought in hand, as in the game.
+            allow(DRCT).to receive(:buy_item) do
+              $right_hand = 'some incense'
+              $hand_item_ids[:right] = ['some incense', '90001']
+            end
             allow(DRCI).to receive(:dispose_trash)
           end
 
@@ -3377,6 +3616,698 @@ RSpec.describe TheurgyActions do
 
             expect(DRCI).not_to have_received(:get_item?).with('burnt incense', anything)
             expect(DRCI).not_to have_received(:dispose_trash)
+          end
+        end
+
+        # R-16: the copper drawn was one price per supply plus 300, though
+        # the loop buys up to each supply-level target (wine target 4 asked
+        # for 600 and spent 1200), and a false from ensure_copper_on_hand
+        # was ignored. Prices are Shard's in base-theurgy.yaml.
+        describe 'paying for supplies' do
+          before do
+            actions.instance_variable_set(:@hometown, 'Shard')
+            allow(actions).to receive(:holy_water?).and_return(true)
+            allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+            allow(DRCT).to receive(:buy_item)
+            allow(DRCI).to receive(:dispose_trash)
+          end
+
+          it 'draws copper for every wine it will buy, not one per supply' do
+            actions.instance_variable_set(:@item_info, {
+              'wine' => { name: 'wine', shop: { 'id' => 9753, 'price' => 35 }, parts: 1, count: 0, restock: true, target: 4 }
+            })
+
+            actions.buy_supplies
+
+            expect(DRCM).to have_received(:ensure_copper_on_hand).with(4 * 35 + 300, actions.instance_variable_get(:@settings), 'Shard')
+          end
+
+          it 'draws copper for every incense it will buy, ten parts to each' do
+            actions.instance_variable_set(:@item_info, {
+              'incense' => { name: 'incense', shop: { 'id' => 13_161, 'price' => 45 }, stackable: true, parts: 10,
+                             count: 0, restock: true, target: 25 }
+            })
+
+            actions.buy_supplies
+
+            expect(DRCM).to have_received(:ensure_copper_on_hand).with(3 * 45 + 300, anything, 'Shard')
+          end
+
+          it 'adds up what every supply to restock costs' do
+            actions.instance_variable_set(:@item_info, {
+              'wine'    => { name: 'wine', shop: { 'id' => 9753, 'price' => 35 }, parts: 1, count: 1, restock: true, target: 3 },
+              'incense' => { name: 'incense', shop: { 'id' => 13_161, 'price' => 45 }, stackable: true, parts: 10,
+                             count: 0, restock: true, target: 10 }
+            })
+
+            actions.buy_supplies
+
+            expect(DRCM).to have_received(:ensure_copper_on_hand).with(2 * 35 + 45 + 300, anything, 'Shard').once
+          end
+
+          # The burnt incense stack is thrown away before new incense is
+          # bought, so its seven parts don't count against the target.
+          it 'pays for incense as if the burnt stack it throws away were already gone' do
+            actions.instance_variable_set(:@item_info, {
+              'incense' => { name: 'incense', shop: { 'id' => 13_161, 'price' => 45 }, stackable: true, parts: 10,
+                             count: 7, restock: true, target: 15 }
+            })
+            feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+            # "There are seven parts left of the burnt incense." (log 13)
+            allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(7)
+
+            actions.buy_supplies
+
+            expect(DRCM).to have_received(:ensure_copper_on_hand).with(2 * 45 + 300, anything, 'Shard')
+          end
+
+          # Only the burnt stack's parts go: the good stack's 18 stay, so 12
+          # parts short of 30 are two stacks of ten, not three.
+          it 'pays for incense less only the burnt stack, when the feed lists a good stack too' do
+            actions.instance_variable_set(:@item_info, {
+              'incense' => { name: 'incense', shop: { 'id' => 13_161, 'price' => 45 }, stackable: true, parts: 10,
+                             count: 25, restock: true, target: 30 }
+            })
+            feed_shows(feed_item('80009', 'some incense', parent: pack), feed_item('80001', 'some burnt incense', parent: pack))
+            allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(7)
+            allow(DRCI).to receive(:count_item_parts).with('#80009').and_return(18)
+
+            actions.buy_supplies
+
+            expect(DRCM).to have_received(:ensure_copper_on_hand).with(2 * 45 + 300, anything, 'Shard')
+          end
+
+          # FEED_SILENT: with no read, the burnt stack may be any part of the
+          # count, so incense is priced as if there were none.
+          it 'pays for incense as if there were none when there is no read to show a burnt stack' do
+            actions.instance_variable_set(:@item_info, {
+              'incense' => { name: 'incense', shop: { 'id' => 13_161, 'price' => 45 }, stackable: true, parts: 10,
+                             count: 7, restock: true, target: 15 }
+            })
+            actions.instance_variable_set(:@snapshot, nil)
+            allow(DRCI).to receive(:get_item?).with('burnt incense', anything).and_return(false)
+            allow(DRCI).to receive(:get_item?).with('incense', anything).and_return(false)
+
+            actions.buy_supplies
+
+            expect(DRCM).to have_received(:ensure_copper_on_hand).with(2 * 45 + 300, anything, 'Shard')
+          end
+
+          it 'walks to no shop, buys nothing and says why when the copper cannot be got' do
+            actions.instance_variable_set(:@item_info, {
+              'wine' => { name: 'wine', shop: { 'id' => 9753, 'price' => 35 }, parts: 1, count: 0, restock: true, target: 4 }
+            })
+            allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+
+            actions.buy_supplies
+
+            expect(actions).not_to have_received(:safe_walk_to)
+            expect(DRCT).not_to have_received(:buy_item)
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: not shopping: couldn't get 140 copper on hand in Shard to buy wine; nothing bought."
+            )
+          end
+
+          # The margin is asked for, not needed: 200 copper on hand and an
+          # empty bank pay for a 45-copper wine, as DRCM.ensure_copper_on_hand
+          # is true when what is on hand covers what it is asked for.
+          describe 'with copper for the purchases but not the margin' do
+            before do
+              actions.instance_variable_set(:@item_info, {
+                'wine' => { name: 'wine', shop: { 'id' => 9753, 'price' => 45 }, parts: 1, count: 0, restock: true, target: 1 }
+              })
+              allow(DRCM).to receive(:ensure_copper_on_hand) { |copper, *| copper <= 200 }
+            end
+
+            it 'still buys, asking for the margin first and then for the purchases alone' do
+              actions.buy_supplies
+
+              expect(DRCM).to have_received(:ensure_copper_on_hand).with(45 + 300, anything, 'Shard').ordered
+              expect(DRCM).to have_received(:ensure_copper_on_hand).with(45, anything, 'Shard').ordered
+              expect(DRCT).to have_received(:buy_item).with(9753, 'wine').once
+            end
+
+            it 'says the margin could not be got, so a shop asking more than its listed price may sell less' do
+              actions.buy_supplies
+
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: couldn't get the 300 copper margin on hand in Shard; shopping with the 45 copper " \
+                "base-theurgy.yaml's prices add up to, so a shop asking more may sell less."
+              )
+              expect(DRC).not_to have_received(:message).with(/not shopping/)
+            end
+          end
+
+          it 'asks for the copper once, and says nothing of the margin, when the margin can be got' do
+            actions.instance_variable_set(:@item_info, {
+              'wine' => { name: 'wine', shop: { 'id' => 9753, 'price' => 45 }, parts: 1, count: 0, restock: true, target: 1 }
+            })
+
+            actions.buy_supplies
+
+            expect(DRCM).to have_received(:ensure_copper_on_hand).once
+            expect(DRC).not_to have_received(:message).with(/margin/)
+          end
+
+          it 'leaves a supply whose purchase method is not allowed out of the copper, and names it and its shop' do
+            actions.instance_variable_set(:@item_info, {
+              'wine'  => { name: 'wine', shop: { 'id' => 9753, 'price' => 35 }, parts: 1, count: 0, restock: true, target: 1 },
+              'flint' => { name: 'flint', shop: { 'id' => 9747, 'price' => 1000, 'method' => 'buy_flint_anywhere' },
+                           parts: 1, count: 0, restock: true, target: 1 }
+            })
+
+            actions.buy_supplies
+
+            expect(DRCM).to have_received(:ensure_copper_on_hand).with(35 + 300, anything, 'Shard')
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: not buying flint: base-theurgy.yaml's flint shop in Shard (room 9747) names the purchase method " \
+              "buy_flint_anywhere, which theurgy doesn't allow."
+            )
+          end
+
+          # A minimum over the target (min 3, target 2) asks to restock with
+          # nothing to buy.
+          it 'draws no copper and walks nowhere when a supply to restock already meets its target' do
+            actions.instance_variable_set(:@item_info, {
+              'wine' => { name: 'wine', shop: { 'id' => 9753, 'price' => 35 }, parts: 1, count: 2, restock: true, target: 2 }
+            })
+
+            actions.buy_supplies
+
+            expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+            expect(actions).not_to have_received(:safe_walk_to)
+          end
+
+          # Nothing is bought, so neither the purchase method nor Bless has
+          # anything to say.
+          it 'says nothing of the method or Bless for supplies to restock that already meet their target' do
+            DRSpells._set_known_spells({})
+            actions.instance_variable_set(:@item_info, {
+              'oil'   => { name: 'oil', shop: { 'id' => 13_161, 'price' => 90, 'needs_bless' => true }, stackable: true, parts: 5,
+                           count: 5, restock: true, target: 5 },
+              'flint' => { name: 'flint', shop: { 'id' => 9747, 'price' => 1000, 'method' => 'buy_flint_anywhere' },
+                           parts: 1, count: 1, restock: true, target: 1 }
+            })
+
+            actions.buy_supplies
+
+            expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+            expect(DRC).not_to have_received(:message).with(/not buying/)
+          end
+        end
+
+        # R-15: every result of the shopping loop was dropped: the purchase
+        # (DRCT.buy_item or the shop's method), the GET of the stack to
+        # combine with, the COMBINE and the PUT. A merchant who sold nothing
+        # printed nothing, and the loop bought on. Each purchase is now judged
+        # by what reached the hand, as a GET is (DRCI.id_into_hand), so no
+        # merchant's words are relied on. Feed names are the 14:53 run's
+        # ("a flute of silver wine", "some incense").
+        describe 'checking each purchase' do
+          let(:wine_shop) { { 'id' => 9753, 'price' => 35 } }
+          let(:incense_shop) { { 'id' => 13_161, 'price' => 45 } }
+
+          before do
+            actions.instance_variable_set(:@hometown, 'Shard')
+            allow(actions).to receive(:holy_water?).and_return(true)
+            allow(actions).to receive(:safe_walk_to).and_return(true)
+            allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+            allow(DRCI).to receive(:dispose_trash)
+            allow(DRCI).to receive(:put_away_item?) { |ref, _container| let_go(ref) }
+          end
+
+          # An item comes into a hand, the right one first, as GameObj shows
+          # it: its name, noun and id.
+          def hold(name, id, noun)
+            hand = $right_hand.nil? ? :right : :left
+            hand == :right ? $right_hand = name : $left_hand = name
+            $hand_item_ids[hand] = [name, id]
+            $hand_nouns[name] = noun
+          end
+
+          # The hand holding "#<id>" (or an item of that noun) lets it go, as a
+          # PUT that works does. Returns whether one did.
+          def let_go(ref)
+            %i[right left].each do |hand|
+              name, id = $hand_item_ids[hand]
+              next unless name && (ref == "##{id}" || ref == $hand_nouns[name])
+
+              hand == :right ? $right_hand = nil : $left_hand = nil
+              $hand_item_ids.delete(hand)
+              return true
+            end
+            false
+          end
+
+          # Each purchase hands over a new item with the next id, there by
+          # the time DRCT.buy_item returns. In the logs the hand tag comes
+          # before the merchant's words, inside DRCI.id_into_hand's 1 s poll
+          # after the fput "offer": a character on 2026-12-29 sent "offer 42"
+          # at .029, and <left exist="137442867" noun="incense">fragrant
+          # incense</left> came at .299, before "Sister Imadrail reverently
+          # lifts a stick of fragrant incense from a shelf." at .371
+          # (a player log, 2026-12-29).
+          def merchant_sells(name, noun, first_id: 90_001)
+            next_id = first_id
+            allow(DRCT).to receive(:buy_item) do
+              hold(name, next_id.to_s, noun)
+              next_id += 1
+            end
+          end
+
+          def wine_to_buy(target:)
+            actions.instance_variable_set(:@item_info, {
+              'wine' => { name: 'wine', shop: wine_shop, parts: 1, count: 0, restock: true, target: target }
+            })
+          end
+
+          def incense_to_buy(count:, target:)
+            actions.instance_variable_set(:@item_info, {
+              'incense' => { name: 'incense', shop: incense_shop, stackable: true, parts: 10, count: count, restock: true, target: target }
+            })
+          end
+
+          it 'puts each bought wine away by the id it came to hand with' do
+            wine_to_buy(target: 2)
+            merchant_sells('flute of silver wine', 'wine')
+
+            actions.buy_supplies
+
+            expect(DRCT).to have_received(:buy_item).with(9753, 'wine').twice
+            expect(DRCI).to have_received(:put_away_item?).with('#90001', '#70001')
+            expect(DRCI).to have_received(:put_away_item?).with('#90002', '#70001')
+          end
+
+          it 'buys no more of a supply, and says why, when a purchase puts none in hand' do
+            wine_to_buy(target: 3)
+            allow(DRCT).to receive(:buy_item)
+
+            actions.buy_supplies
+
+            expect(DRCT).to have_received(:buy_item).once
+            expect(DRCI).not_to have_received(:put_away_item?)
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: couldn't buy wine at its shop (room 9753) in Shard: no wine came to hand; not buying more wine."
+            )
+          end
+
+          # A hand with no id (GameObj shows none) still shows the item's
+          # name, so the purchase counts by name when the wine is new there.
+          it 'puts a bought wine away by name when its hand shows no id' do
+            wine_to_buy(target: 1)
+            allow(DRCT).to receive(:buy_item) { $right_hand = 'flute of silver wine' }
+            allow(DRCI).to receive(:in_hands?).with('wine') { !$right_hand.nil? }
+
+            actions.buy_supplies
+
+            expect(DRCI).to have_received(:put_away_item?).with('wine', '#70001')
+            expect(DRC).not_to have_received(:message).with(/couldn't buy wine/)
+          end
+
+          it 'does not count a wine held before the purchase as bought when the hand shows no id' do
+            wine_to_buy(target: 1)
+            $right_hand = 'flute of silver wine'
+            allow(DRCT).to receive(:buy_item)
+            allow(DRCI).to receive(:in_hands?).with('wine').and_return(true)
+
+            actions.buy_supplies
+
+            expect(DRCI).not_to have_received(:put_away_item?)
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: couldn't buy wine at its shop (room 9753) in Shard: no wine came to hand; not buying more wine."
+            )
+          end
+
+          # A Bless cast on a purchase that put nothing in hand would hit
+          # another oil held or in the container, and cut research for
+          # nothing.
+          describe 'blessing what was bought' do
+            let(:oil_shop) { { 'id' => 13_161, 'price' => 90, 'needs_bless' => true } }
+
+            before do
+              DRSpells._set_known_spells({ 'Bless' => true })
+              actions.instance_variable_set(:@item_info, {
+                'oil' => { name: 'oil', shop: oil_shop, stackable: true, parts: 5, count: 0, restock: true, target: 5 }
+              })
+              allow(actions).to receive(:complete_or_interrupt_research)
+              allow(actions).to receive(:continue_research)
+              allow(DRCA).to receive(:cast_spell).and_return(true)
+              feed_shows
+            end
+
+            it 'casts no Bless and leaves research alone when the purchase puts no oil in hand' do
+              allow(DRCT).to receive(:buy_item)
+
+              actions.buy_supplies
+
+              expect(DRCA).not_to have_received(:cast_spell)
+              expect(actions).not_to have_received(:complete_or_interrupt_research)
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: couldn't buy oil at its shop (room 13161) in Shard: no oil came to hand; not buying more oil."
+              )
+            end
+
+            it 'blesses the oil once it is in hand, before putting it away' do
+              merchant_sells('some oil', 'oil')
+
+              actions.buy_supplies
+
+              expect(DRCA).to have_received(:cast_spell).with(hash_including('cast' => 'cast my oil'), anything).once.ordered
+              expect(DRCI).to have_received(:put_away_item?).with('#90001', '#70001').ordered
+            end
+          end
+
+          it 'still buys the next supply after one whose purchase put none in hand' do
+            actions.instance_variable_set(:@item_info, {
+              'wine'    => { name: 'wine', shop: wine_shop, parts: 1, count: 0, restock: true, target: 1 },
+              'incense' => { name: 'incense', shop: incense_shop, stackable: true, parts: 10, count: 0, restock: true, target: 10 }
+            })
+            allow(DRCT).to receive(:buy_item).with(9753, 'wine')
+            allow(DRCT).to receive(:buy_item).with(13_161, 'incense') { hold('some incense', '90001', 'incense') }
+            feed_shows
+
+            actions.buy_supplies
+
+            expect(DRCI).to have_received(:put_away_item?).with('#90001', '#70001')
+          end
+
+          # supplies_to_buy walks the shops in room order, whatever order
+          # the supplies were planned in.
+          it 'walks to the shops in room order' do
+            actions.instance_variable_set(:@item_info, {
+              'incense' => { name: 'incense', shop: incense_shop, stackable: true, parts: 10, count: 0, restock: true, target: 10 },
+              'wine'    => { name: 'wine', shop: wine_shop, parts: 1, count: 0, restock: true, target: 1 }
+            })
+            allow(DRCT).to receive(:buy_item)
+            feed_shows
+
+            actions.buy_supplies
+
+            expect(actions).to have_received(:safe_walk_to).with(9753).ordered
+            expect(actions).to have_received(:safe_walk_to).with(13_161).ordered
+          end
+
+          it 'buys nothing at a shop it could not walk to, and says so' do
+            wine_to_buy(target: 1)
+            merchant_sells('flute of silver wine', 'wine')
+            allow(actions).to receive(:safe_walk_to).with(9753).and_return(false)
+
+            actions.buy_supplies
+
+            expect(DRCT).not_to have_received(:buy_item)
+            expect(DRC).to have_received(:message).with("Theurgy: not buying wine: couldn't walk to its shop (room 9753) in Shard.")
+          end
+
+          it 'buys nothing, and says why, with both hands full' do
+            wine_to_buy(target: 1)
+            merchant_sells('flute of silver wine', 'wine')
+            $right_hand = 'steel light spear'
+            $left_hand = 'some burnt incense'
+
+            actions.buy_supplies
+
+            expect(DRCT).not_to have_received(:buy_item)
+            expect(DRC).to have_received(:message).with('Theurgy: not buying wine: both your hands are full.')
+          end
+
+          it 'buys no more wine, and says why, when a bought wine cannot be put away' do
+            wine_to_buy(target: 2)
+            merchant_sells('flute of silver wine', 'wine')
+            allow(DRCI).to receive(:put_away_item?).and_return(false)
+
+            actions.buy_supplies
+
+            expect(DRCT).to have_received(:buy_item).once
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: couldn't put the wine in your traveler's pack (theurgy_supply_container); not buying more wine."
+            )
+          end
+
+          describe 'stacking incense' do
+            before do
+              merchant_sells('some incense', 'incense')
+              allow(DRCI).to receive(:get_item?).with('#80009') { hold('some incense', '80009', 'incense') }
+              allow(DRCI).to receive(:get_item?).with('#90001') { hold('some incense', '90001', 'incense') }
+              # The stack combined into the bought incense leaves the left hand.
+              # No log holds a COMBINE of two held incense stacks, so the
+              # success reply is unseen; the hands decide either way.
+              allow(DRC).to receive(:bput).with('combine incense with incense', any_args) do
+                $left_hand = nil
+                $hand_item_ids.delete(:left)
+                'You combine'
+              end
+            end
+
+            it 'combines the bought incense with the stack the feed lists, then gets that stack by the id it went back with' do
+              incense_to_buy(count: 10, target: 30)
+              feed_shows(feed_item('80009', 'some incense', parent: pack))
+
+              actions.buy_supplies
+
+              expect(DRCI).to have_received(:get_item?).with('#80009').once
+              expect(DRCI).to have_received(:get_item?).with('#90001').once
+              expect(DRC).to have_received(:bput).with('combine incense with incense', any_args).twice
+              expect(DRCI).to have_received(:put_away_item?).with('#90001', '#70001').once
+              expect(DRCI).to have_received(:put_away_item?).with('#90002', '#70001').once
+            end
+
+            # Which stack's id the merged stack keeps is the game's choice;
+            # here it is the one from the container, so the bought id is gone.
+            it 'puts the combined stack away, and gets it next, by the id the hand shows after the COMBINE' do
+              incense_to_buy(count: 10, target: 30)
+              feed_shows(feed_item('80009', 'some incense', parent: pack))
+              allow(DRC).to receive(:bput).with('combine incense with incense', any_args) do
+                $left_hand = nil
+                $hand_item_ids.delete(:left)
+                $hand_item_ids[:right] = ['some incense', '80009']
+                'You combine'
+              end
+
+              actions.buy_supplies
+
+              expect(DRCI).to have_received(:put_away_item?).with('#80009', '#70001').twice
+              expect(DRCI).not_to have_received(:put_away_item?).with('#90001', anything)
+              expect(DRCI).to have_received(:get_item?).with('#80009').twice
+            end
+
+            it 'sends no GET and no COMBINE when there is no stack to combine with' do
+              incense_to_buy(count: 0, target: 10)
+              feed_shows
+
+              actions.buy_supplies
+
+              expect(DRCI).not_to have_received(:get_item?)
+              expect(DRC).not_to have_received(:bput).with('combine incense with incense', any_args)
+              expect(DRCI).to have_received(:put_away_item?).with('#90001', '#70001')
+            end
+
+            # A supply whose PUT failed stays in one hand; the purchase fills
+            # the other, so the stack can't be got for the hands, not because
+            # it is missing.
+            it 'says both hands are full, gets no stack, and puts the bought incense away alone, when the purchase fills the last hand' do
+              incense_to_buy(count: 10, target: 20)
+              feed_shows(feed_item('80009', 'some incense', parent: pack))
+              hold('flute of silver wine', '80020', 'wine')
+
+              actions.buy_supplies
+
+              expect(DRCI).not_to have_received(:get_item?).with('#80009')
+              expect(DRCI).to have_received(:put_away_item?).with('#90001', '#70001')
+              expect(DRC).to have_received(:message).with(
+                'Theurgy: both your hands are full, so the incense in your traveler\'s pack (theurgy_supply_container) ' \
+                "can't be got to combine with the incense you bought; it goes in as a stack of its own."
+              )
+              expect(DRC).not_to have_received(:message).with(/couldn't get the incense/)
+            end
+
+            it 'says so, and puts the bought incense away alone, when the stack to combine with cannot be got' do
+              incense_to_buy(count: 10, target: 20)
+              feed_shows(feed_item('80009', 'some incense', parent: pack))
+              allow(DRCI).to receive(:get_item?).with('#80009').and_return(false)
+              allow(DRCI).to receive(:get_item?).with('incense', '#70001').and_return(false)
+
+              actions.buy_supplies
+
+              expect(DRC).not_to have_received(:bput).with('combine incense with incense', any_args)
+              expect(DRCI).to have_received(:put_away_item?).with('#90001', '#70001')
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: couldn't get the incense in your traveler's pack (theurgy_supply_container) to combine with " \
+                'the incense you bought; it goes in as a stack of its own.'
+              )
+            end
+
+            # The one COMBINE reply in the logs, every time theurgy has sent
+            # it: "You must be holding both substances to combine them.  For
+            # more information, see HELP VERB COMBINE." (player log,
+            # 2026-12-29); bput
+            # gives back the pattern it matched.
+            it 'says so, and puts both away, when the combine leaves both in hand' do
+              incense_to_buy(count: 10, target: 20)
+              feed_shows(feed_item('80009', 'some incense', parent: pack))
+              allow(DRC).to receive(:bput).with('combine incense with incense', any_args).and_return('You must be holding')
+
+              actions.buy_supplies
+
+              expect(DRCI).to have_received(:put_away_item?).with('#90001', '#70001')
+              expect(DRCI).to have_received(:put_away_item?).with('#80009', '#70001')
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: couldn't combine the incense you bought with the incense from your traveler's pack " \
+                '(theurgy_supply_container); both go back as stacks of their own.'
+              )
+            end
+          end
+
+          # The burnt stack's seven parts are thrown away; the good stack's
+          # 18 stay, so two stacks of ten bring 25 to 38, over the 30 target.
+          it 'throws away only the burnt stack, and buys up to the target from the good stack that stays' do
+            incense_to_buy(count: 25, target: 30)
+            feed_shows(feed_item('80009', 'some incense', parent: pack), feed_item('80001', 'some burnt incense', parent: pack))
+            allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(7)
+            allow(DRCI).to receive(:count_item_parts).with('#80009').and_return(18)
+            merchant_sells('some incense', 'incense')
+            allow(DRCI).to receive(:get_item?).with('#80001') { hold('some burnt incense', '80001', 'incense') }
+            allow(DRCI).to receive(:get_item?).with('#80009') { hold('some incense', '80009', 'incense') }
+            allow(DRCI).to receive(:get_item?).with('#90001') { hold('some incense', '90001', 'incense') }
+            allow(DRCI).to receive(:dispose_trash) { let_go('#80001') }
+            allow(DRC).to receive(:bput).with('combine incense with incense', any_args) do
+              $left_hand = nil
+              $hand_item_ids.delete(:left)
+              'You combine'
+            end
+
+            actions.buy_supplies
+
+            expect(DRCI).to have_received(:dispose_trash).with('burnt incense').once
+            expect(DRCT).to have_received(:buy_item).with(13_161, 'incense').twice
+            expect(actions.instance_variable_get(:@item_info)['incense'][:count]).to eq(38)
+          end
+
+          # FEED_SILENT: with no read, the stack is got by name only when the
+          # startup count (by name) found some incense.
+          describe 'with no read' do
+            before do
+              actions.instance_variable_set(:@snapshot, nil)
+              merchant_sells('some incense', 'incense')
+              allow(DRCI).to receive(:get_item?).with('burnt incense', anything).and_return(false)
+              allow(DRC).to receive(:bput).with('combine incense with incense', any_args) do
+                $left_hand = nil
+                $hand_item_ids.delete(:left)
+                'You combine'
+              end
+            end
+
+            it 'sends no GET and no COMBINE when the count found no incense' do
+              incense_to_buy(count: 0, target: 10)
+
+              actions.buy_supplies
+
+              expect(DRCI).not_to have_received(:get_item?).with('incense', anything)
+              expect(DRC).not_to have_received(:bput).with('combine incense with incense', any_args)
+              expect(DRCI).to have_received(:put_away_item?).with('#90001', anything)
+            end
+
+            # Kept, the burnt stack is in the container, and a GET of
+            # "incense" by name could take it and mix it in.
+            it 'gets no stack by name, and says why, when the burnt incense could not be thrown away' do
+              incense_to_buy(count: 5, target: 20)
+              allow(DRCI).to receive(:get_item?).with('burnt incense', anything) { $left_hand = 'some burnt incense' }
+              allow(DRCI).to receive(:in_hands?).and_call_original
+              allow(DRCI).to receive(:in_hands?).with('burnt incense') { !$left_hand.nil? }
+              allow(DRCI).to receive(:put_away_item?).with('burnt incense', '#70001') { $left_hand = nil }
+              allow(DRCI).to receive(:get_item?).with('incense', anything) { hold('some burnt incense', '80001', 'incense') }
+              allow(DRCI).to receive(:get_item?).with('#90001') { hold('some incense', '90001', 'incense') }
+
+              actions.buy_supplies
+
+              # The first stack bought goes in alone; the second combines
+              # with it, got by the id it went back with.
+              expect(DRCI).not_to have_received(:get_item?).with('incense', anything)
+              expect(DRCI).to have_received(:get_item?).with('#90001').once
+              expect(DRC).to have_received(:bput).with('combine incense with incense', any_args).once
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: not combining the incense you bought: the burnt incense wasn't thrown away, and a GET of the " \
+                'incense by name could take it; it goes in as a stack of its own.'
+              ).once
+            end
+
+            it 'gets the stack by name and combines the bought incense with it when the count found some' do
+              incense_to_buy(count: 5, target: 10)
+              allow(DRCI).to receive(:get_item?).with('incense', anything) { hold('some incense', '80009', 'incense') }
+
+              actions.buy_supplies
+
+              expect(DRCI).to have_received(:get_item?).with('incense', anything).once
+              expect(DRC).to have_received(:bput).with('combine incense with incense', any_args).once
+            end
+          end
+
+          # A first stack put back with no id in hand is remembered by name, so
+          # the next purchase gets it by name, never as "#incense".
+          it 'gets the last stack by name when it went back with no id in hand' do
+            incense_to_buy(count: 0, target: 20)
+            feed_shows
+            allow(DRCT).to receive(:buy_item) { $right_hand = 'some incense' }
+            allow(DRCI).to receive(:in_hands?).with('incense') { !$right_hand.nil? || !$left_hand.nil? }
+            allow(DRCI).to receive(:put_away_item?) do
+              $right_hand = nil
+              true
+            end
+            allow(DRCI).to receive(:get_item?).with('incense', '#70001') do
+              $left_hand = 'some incense'
+              true
+            end
+            allow(DRC).to receive(:bput).with('combine incense with incense', any_args) do
+              $left_hand = nil
+              'You combine'
+            end
+
+            actions.buy_supplies
+
+            expect(DRCT).to have_received(:buy_item).twice
+            expect(DRCI).to have_received(:get_item?).with('incense', '#70001').once
+            expect(DRCI).not_to have_received(:get_item?).with('#incense')
+            expect(DRC).to have_received(:bput).with('combine incense with incense', any_args).once
+          end
+
+          # Copper was drawn as if the burnt stack were gone; kept, its parts
+          # already meet the target (a minimum of 30 over a target of 15).
+          it 'walks to no incense shop when the burnt stack it could not throw away already meets the target' do
+            actions.instance_variable_set(:@item_info, {
+              'incense' => { name: 'incense', shop: incense_shop, stackable: true, parts: 10, count: 25, restock: true, target: 15 }
+            })
+            feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+            allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(25)
+            merchant_sells('some incense', 'incense')
+            allow(DRCI).to receive(:get_item?).with('#80001') { hold('some burnt incense', '80001', 'incense') }
+            allow(DRCI).to receive(:in_hands?).and_return(true)
+
+            actions.buy_supplies
+
+            expect(actions).not_to have_received(:safe_walk_to)
+            expect(DRCT).not_to have_received(:buy_item)
+          end
+
+          # The burnt stack is thrown away so new incense doesn't combine with
+          # it. Seven parts left, as "There are seven parts left of the burnt
+          # incense." (14:53 run, log 13).
+          it 'puts the burnt incense back, says so and counts its parts, when it cannot be thrown away' do
+            incense_to_buy(count: 7, target: 15)
+            feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+            allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(7)
+            merchant_sells('some incense', 'incense')
+            allow(DRCI).to receive(:get_item?).with('#80001') { hold('some burnt incense', '80001', 'incense') }
+            allow(DRCI).to receive(:in_hands?).and_return(false)
+            allow(DRCI).to receive(:in_hands?).with('#80001') { $hand_item_ids.values.any? { |_name, id| id == '80001' } }
+            allow(DRCI).to receive(:get_item?).with('incense', '#70001').and_return(false)
+
+            actions.buy_supplies
+
+            expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+            expect(DRCT).to have_received(:buy_item).once
+            expect(DRC).not_to have_received(:bput).with('combine incense with incense', any_args)
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: couldn't throw away the burnt incense; it goes back in your traveler's pack (theurgy_supply_container)."
+            )
           end
         end
       end
@@ -4302,6 +5233,6 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.4 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.5 ==')
   end
 end
