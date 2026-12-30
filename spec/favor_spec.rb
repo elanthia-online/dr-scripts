@@ -848,18 +848,26 @@ RSpec.describe CrossingFavor do
       expect(sent.first(2)).to eq(['get my wolverine primer', 'put #131205693 on wood altar'])
     end
 
-    it 'stops, and remembers no orb, when the orb is not there to take' do
-      allow(DRCI).to receive(:exists?).and_return(true)
-      allow(DRCI).to receive(:inside?).and_return(true)
-      allow(DRCI).to receive(:get_item?).and_return(true)
-      UserVars.favor_orb_id = '999'
-      allow(DRC).to receive(:bput) do |command, *_patterns|
-        command == 'get orb from wood altar' ? 'What were you referring to' : 'You get'
-      end
+    # OSXLich-Doug's replay on #8592: the failed GET returned control with
+    # the character still kneeling from the prayer.
+    ['What were you referring to?', 'I could not find what you were referring to.', nil].each do |reply|
+      it "stands, stows and stops, and remembers no orb, when the GET gets #{reply ? reply.inspect : 'no reply'}" do
+        allow(DRCI).to receive(:exists?).and_return(true)
+        allow(DRCI).to receive(:inside?).and_return(true)
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        UserVars.favor_orb_id = '999'
+        order = []
+        allow(DRC).to receive(:fix_standing) { order << :stand }
+        allow(DRCI).to receive(:stow_hands) { order << :stow }
+        allow(DRC).to receive(:message) { |message| order << message }
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          command == 'get orb from wood altar' ? game_reply([reply].compact, patterns) : 'You get'
+        end
 
-      expect { instance.use_altar }.to raise_error(SystemExit)
-      expect(UserVars.favor_orb_id).to eq('999')
-      expect(DRC).to have_received(:message).with('No orb to take from the wood altar, exiting.')
+        expect { instance.use_altar }.to raise_error(SystemExit)
+        expect(UserVars.favor_orb_id).to eq('999')
+        expect(order.last(3)).to eq([:stand, :stow, 'No orb to take from the wood altar, exiting.'])
+      end
     end
 
     it 'fills the water holder by the id it has in hand' do

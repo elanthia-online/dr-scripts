@@ -588,10 +588,14 @@ class CrossingFavor
     primer = DRCI.held_id('primer')
     DRC.bput("put #{primer ? "##{primer}" : "my #{@aspect} primer"} on #{altar_name}", 'You reverently')
     pray_for_orb
-    give_up("No orb to take from the #{altar_name}, exiting.") unless DRC.bput("get orb from #{altar_name}", 'You get', *ITEM_MISSING) == 'You get'
-    remember_orb
+    # The prayer leaves the character kneeling: stand and stow whether or not
+    # the GET took an orb, and remember the orb (by the id in hand) before it
+    # is stowed.
+    took_orb = DRC.bput("get orb from #{altar_name}", 'You get', *ITEM_MISSING) == 'You get'
+    remember_orb if took_orb
     DRC.fix_standing
     DRCI.stow_hands
+    give_up("No orb to take from the #{altar_name}, exiting.") unless took_orb
   end
 
   # Keeps the id of the orb just taken, and whose orb it is, so favor check
