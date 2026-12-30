@@ -289,6 +289,18 @@ class TheurgyActions
   # run: no flint_lighter, no flint).
   LIGHTER_FALLBACK = 'trying flint for the incense instead'.freeze
 
+  # GET's reply for an item already in hand (player log, 2026-12-20:
+  # `get my throwing club` answered "You are already holding that.").
+  ALREADY_HOLDING = /^You are already holding/
+
+  # GET's replies to `get <flint_lighter>` ({#flint_lighter_by_name}): got,
+  # none found, and one in hand already.
+  FLINT_LIGHTER_GET_REPLIES = ['^You get', '^I could not find', '^What were you referring to', '^You are already holding'].freeze
+
+  # The replies to that GET after which nothing new comes to hand, so the
+  # hand is not waited on: none found, or one in hand already.
+  FLINT_LIGHTER_NOT_GOT = /^(?:I could not find|What were you referring to|You are already holding)/
+
   # WAVE's reply over the prayer mat (2022-01-04 mat run: "You wave your
   # burnt incense over a woven dark green pine-needle prayer mat ...";
   # player log, 2026-12-29: "You wave your burnt incense over a
@@ -350,6 +362,13 @@ class TheurgyActions
   # GATHER SEED's reply with none found this time, so it goes again
   # (2022-01-04 mat run, 21:43:55-21:44:20: "You come up empty handed.").
   GATHER_EMPTY = /^You come up empty/
+
+  # The most GATHER SEEDs in a row that come up empty ({GATHER_EMPTY})
+  # before the sirese_seed ritual ends: about five minutes at GATHER's 5 s
+  # roundtime. In the game logs, every run of
+  # empties ended in a seed; the longest, 27 empties (player log,
+  # 2026-12-28 18:35), did too.
+  GATHER_ATTEMPTS = 60
 
   # GATHER SEED's replies: a seed, none this time, then the refusals: "There
   # is nothing you can gather here." in a room that is no gathering spot
@@ -962,8 +981,126 @@ class TheurgyActions
     # @return [Lich::Common::Inventory::Item, nil] nil with no read, or when
     #   the name means no single worn container
     def feed_container(name)
-      id = DRCI.worn_ref(name).to_s[/\A#(\d+)\z/, 1]
+      id = DRCI.worn_ref(match_name(name)).to_s[/\A#(\d+)\z/, 1]
       id && @snapshot && @snapshot[id]
+    end
+
+    # A name from a setting as theurgy matches it against the inventory
+    # read, to find the item's id: each "." read as a space. DR's parser
+    # does that ("traveler's.pack" is "traveler's pack": the 2026-12-29
+    # 14:53 run's `count my first incense in my traveler's.pack` answered
+    # about "a scuffed traveler's pack"), and players set names that way;
+    # lich-5's read matchers (v5.27.0 DRCI.worn_ref, carried_named) split a
+    # name on blanks only, so "traveler's.pack" would be one word, no
+    # item's noun. Only the read is matched by name: the hands are checked
+    # by id, the id the read lists or the one the hand gave at a get by
+    # name ({#got_by_name}). Commands by name send the setting as it is:
+    # the game takes it.
+    #
+    # @param name [String, nil] e.g. "traveler's.pack"
+    # @return [String, nil] e.g. "traveler's pack"; nil for nil
+    # @example
+    #   match_name("traveler's.pack") #=> "traveler's pack"
+    def match_name(name)
+      return nil if name.nil?
+
+      name.to_s.tr('.', ' ')
+    end
+
+    # Runs a get by name (the block) and gives how to name what it put in
+    # hand: "#<id>" of the one item new in hand (DRCI.id_into_hand, any
+    # item, so no name is matched against the hands: the get chose it).
+    # When that gave none but the get worked, {#id_after_get} looks once
+    # more: an item new in hand since, else (with +reached_held+) the item
+    # the get reached in a hand already. Else +name+ (the degraded path:
+    # later checks then match the hands by the name as written,
+    # DRCI.held_id). Sends nothing itself; the block sends the GET.
+    #
+    # @param name [String] the name the get used, e.g. "silver.chalice"
+    # @param held_before [Array<String>] the ids in hand before the GET
+    #   (DRCI.held_ids, read when not given)
+    # @param reached_held [Boolean] whether a get that worked with nothing
+    #   new in hand reached an item held already: only for a block whose
+    #   truth means an item of the name's noun is in hand (lich-5's
+    #   DRCI.get_item? checks the hands so), where a lighter held already
+    #   is to be kept ({#get_theurgy_lighter}); false (the default) leaves
+    #   such a get on the degraded path
+    # @yield sends the GET by name
+    # @yieldreturn [Boolean] whether the get worked (e.g. DRCI.get_item?)
+    # @return [String, nil] "#<id>"; +name+ when the get worked and no id
+    #   was found; nil when the get failed
+    # @example
+    #   got_by_name('silver.chalice') { DRCI.get_item?('silver.chalice', '#70001') } #=> "#80030"
+    def got_by_name(name, held_before: DRCI.held_ids, reached_held: false)
+      worked = false
+      id = DRCI.id_into_hand { worked = yield }
+      id ||= id_after_get(held_before, reached_held) if worked
+      return "##{id}" if id
+
+      name if worked
+    end
+
+    # The id of the item a get by name that worked put in hand, when
+    # DRCI.id_into_hand gave none (sends nothing): the one item new in hand
+    # since the GET (the hand showed it late); else, with +reached_held+,
+    # the one item held before the GET and still held: nothing new came,
+    # so the get reached an item in hand already ("You are already holding
+    # that.", GET's reply for one, player log, 2026-12-20). nil when
+    # neither is one item (two held before: which one the get reached is
+    # not known).
+    #
+    # @param held_before [Array<String>] the ids in hand before the GET
+    # @param reached_held [Boolean] see {#got_by_name}
+    # @return [String, nil] the id, without "#"
+    def id_after_get(held_before, reached_held)
+      held = DRCI.held_ids
+      fresh = held - held_before
+      return fresh.first if fresh.size == 1
+      return nil unless fresh.empty? && reached_held
+
+      kept = held & held_before
+      kept.first if kept.size == 1
+    end
+
+    # How to name the held item a name means, when no get gave its id:
+    # "#<id>" when one hand holds it (DRCI.held_id, which sends nothing),
+    # else the name. For names theurgy writes itself ("incense", a supply
+    # it bought, after a COMBINE), and the degraded path for a setting got
+    # with no id: DRCI.held_id takes the name as written and knows no
+    # dot-form name, so settings are checked by id wherever there is one.
+    #
+    # @param name [String] e.g. "incense"
+    # @return [String] "#<id>", or +name+
+    # @example Right hand holds incense 80001
+    #   held_ref_by_name('incense') #=> "#80001"
+    def held_ref_by_name(name)
+      id = DRCI.held_id(name)
+      id ? "##{id}" : name
+    end
+
+    # The id of the held item a setting names, for "is it in hand
+    # already?", by the ids theurgy knows: an item a hand holds
+    # (DRCI.held_ids) that this run took under that setting
+    # ({#supplies_taken}), or that the startup read lists under a name the
+    # setting means ({#feed_named?}, the DRCI.carried_named rule, wherever
+    # the read saw it: in hand, or where only a get by name reaches). With
+    # no read, or one that lists no item in hand, the degraded path: the
+    # one held item the setting as written means (DRCI.held_id), which
+    # knows no dot-form name; a lighter it misses is found by the GET
+    # ({#get_theurgy_lighter}, {#flint_lighter_by_name}). Sends nothing.
+    #
+    # @param name [String] the setting, e.g. "glaes.pasabas"
+    # @return [String, nil] the id, without "#"; nil when none is in hand
+    #   (or, on the degraded path, two items match)
+    def held_setting_id(name)
+      held = DRCI.held_ids
+      taken = held.find { |id| supplies_taken["##{id}"]&.fetch(:name) == name }
+      return taken if taken
+
+      listed = @snapshot&.all&.select { |item| held.include?(item.id) } || []
+      return DRCI.held_id(name) if listed.empty?
+
+      listed.find { |item| feed_named?(item, name) }&.id
     end
 
     # Whether a get by id reaches into a container the read lists: it is
@@ -1007,8 +1144,9 @@ class TheurgyActions
 
     # The ids of the items a name means directly in the supply container, in
     # the startup read (lich-5's DRCI.carried_named rule: the name's last
-    # word is the noun, each other word a word of the item's full name), less
-    # the ids a get has found gone ({#gone_ids}). As old as that read: it
+    # word is the noun, each other word a word of the item's full name; each
+    # "." read as a space, {#match_name}), less the ids a get has found gone
+    # ({#gone_ids}). As old as that read: it
     # can't list what shopping bought.
     #
     # @param name [String] e.g. "golden parchment"
@@ -1029,7 +1167,7 @@ class TheurgyActions
     # @param name [String] e.g. "prayer tapestry"
     # @return [Array<String>] ids without "#"
     def ids_in(bag, name)
-      DRCI.carried_named(name, snapshot: @snapshot).select { |item| item.parent_item&.id == bag.id }.map(&:id) - gone_ids
+      DRCI.carried_named(match_name(name), snapshot: @snapshot).select { |item| item.parent_item&.id == bag.id }.map(&:id) - gone_ids
     end
 
     # The ids of the items a name means that a get by id reaches anywhere on
@@ -1053,7 +1191,7 @@ class TheurgyActions
     # @param name [String] e.g. "prayer chain"
     # @return [Array<Lich::Common::Inventory::Item>]
     def carried_named_on_person(name)
-      DRCI.carried_named(name, snapshot: @snapshot).select { |item| carried_item?(item) }
+      DRCI.carried_named(match_name(name), snapshot: @snapshot).select { |item| carried_item?(item) }
     end
 
     # The ids of the worn items a name means, in the startup read.
@@ -1079,14 +1217,15 @@ class TheurgyActions
     # DRCI.carried_named, for any item in the read (carried_named only returns
     # items in hand or in reach): a leading article is dropped, the name's
     # last word is the item's noun, a trailing "s" aside, and each other word
-    # is a word of its full name (DRCI.feed_full_name). "prayer chain" means
-    # "a pale silver prayer bead chain".
+    # is a word of its full name (DRCI.feed_full_name); each "." in the name
+    # is read as a space ({#match_name}). "prayer chain" and "prayer.chain"
+    # mean "a pale silver prayer bead chain".
     #
     # @param item [Lich::Common::Inventory::Item]
     # @param name [String]
     # @return [Boolean]
     def feed_named?(item, name)
-      words = name.to_s.strip.sub(DRCI::FEED_NAME_ARTICLE, '').downcase.split
+      words = match_name(name).to_s.strip.sub(DRCI::FEED_NAME_ARTICLE, '').downcase.split
       return false if words.empty?
 
       item.noun.to_s.downcase.delete_suffix('s') == words.last.delete_suffix('s') &&
@@ -1169,7 +1308,7 @@ class TheurgyActions
 
     # The supplies theurgy took into a hand this run ({#took_out}), keyed
     # by how the end of the run finds them in hand: "#<id>", or the name
-    # when the hand showed no id for it when it was got. An item put back
+    # when neither the get nor the hand gave an id for it. An item put back
     # stays listed: only one still in a hand at the end is put back
     # ({#put_taken_supplies_back}).
     #
@@ -1183,8 +1322,12 @@ class TheurgyActions
     end
 
     # Records a supply just got into a hand ({#supplies_taken}), by the id
-    # the hand shows for it (DRCI.held_id, which sends nothing) when it was
-    # got by name. Sends nothing.
+    # the get gave: the read's, or the hand's at a get by name
+    # ({#got_by_name}). A name (no id from either: a GET by name theurgy
+    # sends itself, as for the prayer chain, or the degraded path) is
+    # recorded by the id of the one held item the name as written means
+    # when there is one ({#held_ref_by_name}, which knows no dot-form
+    # name). Sends nothing.
     #
     # @param ref [String] "#<id>" or a name, as the get gave it
     # @param name [String] what the hands match it by, e.g. "wine"
@@ -1197,7 +1340,7 @@ class TheurgyActions
     #   as it may be burning
     # @return [void]
     def took_out(ref, name, put_in: :supply, label: name, snuff: false)
-      ref = held_ref(name) unless ref.start_with?('#')
+      ref = held_ref_by_name(name) unless ref.start_with?('#')
       supplies_taken[ref] = { name: name, label: label, put_in: put_in, snuff: snuff }
     end
 
@@ -1206,10 +1349,14 @@ class TheurgyActions
     # supply container, or the theurgy_lighter's own container, or STOW for
     # the flint_lighter (the incense ritual stows it too); a worn item a
     # step took off (the prayer chain, the pilgrim badge) is worn again, and
-    # the incense is snuffed first, as it may be burning. The hands decide
-    # (DRCI.held_ids and DRCI.held_id, which send nothing): an item not in a
-    # hand is taken to be back, so this sends nothing once the steps put
-    # everything back. Each item still in a hand is said, put back or not,
+    # the incense is snuffed first, as it may be burning. The hands decide,
+    # by id (DRCI.held_ids, which sends nothing); one recorded by name (the
+    # degraded path, {#took_out}) by the one held item the name as written
+    # means (DRCI.held_id, which knows no dot-form name), and when that
+    # finds none while a hand holds an item no record names by id, that
+    # is said: it may be the supply. An item not in a hand is taken to be
+    # back, so this sends nothing once the steps put everything back.
+    # Each item still in a hand is said, put back or not,
     # and so is incense the flint lighting lowered to the ground and the run
     # left there ({#incense_on_ground}). Theurgy#clean_up calls it however
     # the run ends, before the mat is rolled up (the roll stows the hands
@@ -1222,11 +1369,15 @@ class TheurgyActions
     def put_taken_supplies_back
       say_incense_left_on_ground
       held = DRCI.held_ids
+      unclaimed = held - supplies_taken.keys.filter_map { |ref| ref.delete_prefix('#') if ref.start_with?('#') }
       supplies_taken.each do |ref, supply|
         id = ref.start_with?('#') ? ref.delete_prefix('#') : DRCI.held_id(supply[:name])
-        next unless id && held.delete(id)
-
-        put_taken_supply_back("##{id}", supply)
+        if id && held.delete(id)
+          put_taken_supply_back("##{id}", supply)
+        elsif !ref.start_with?('#') && !unclaimed.empty?
+          say("couldn't tell which item in your hands is your #{supply[:label]} (the get by name gave no id for it), " \
+              'so it was not put back; check your hands.')
+        end
       end
     end
 
@@ -1321,12 +1472,14 @@ class TheurgyActions
     end
 
     # How commands name a container a setting names: by the id of the one
-    # worn container of that name (DRCI.worn_ref), else the setting as it is.
+    # worn container of that name (DRCI.worn_ref, the name read as
+    # {#match_name} reads it, so "traveler's.pack" finds "a scuffed
+    # traveler's pack"), else the setting as it is, dot and all.
     #
     # @param name [String, nil] the container as the setting names it
     # @return [String, nil] "#<id>", or +name+
     def container_ref(name)
-      ref = DRCI.worn_ref(name)
+      ref = DRCI.worn_ref(match_name(name))
       ref.to_s.start_with?('#') ? ref : name
     end
 
@@ -1357,29 +1510,32 @@ class TheurgyActions
       nil
     end
 
-    # Gets an item by name from the supply container ({#supply_ref}).
+    # Gets an item by name from the supply container ({#supply_ref}),
+    # naming it by the id the hand gave ({#got_by_name}).
     #
     # @param name [String] e.g. "wine"
-    # @return [String, nil] the name when the get worked; nil when it didn't
+    # @return [String, nil] "#<id>"; the name when the get worked and the
+    #   hand gave no id; nil when it didn't
     def get_by_name(name)
-      DRCI.get_item?(name, supply_ref) ? name : nil
+      got_by_name(name) { DRCI.get_item?(name, supply_ref) }
     end
 
     # Gets a supply into a hand, saying nothing: by each id the startup read
     # lists in the supply container, then by name from it (what shopping
-    # bought, or no read). Tries nothing when both hands are full. A supply
+    # bought, or no read), named by the id the hand gave
+    # ({#get_by_name}). Tries nothing when both hands are full. A supply
     # got is recorded ({#took_out}), so it goes back however the run ends.
     #
     # @param name [String] the item, e.g. "wine"
     # @param ids [Array<String>, nil] the ids to try; {#supply_ids} of +name+
     #   unless given
     # @param by_name [String] the name the get by name uses
-    # @return [String, nil] how to name the item in hand: "#<id>", or +name+;
-    #   nil when it could not be got
+    # @return [String, nil] how to name the item in hand: "#<id>", or +name+
+    #   when a get by name gave no id; nil when it could not be got
     def fetch_supply(name, ids: supply_ids(name), by_name: name)
       return nil if hands_full?
 
-      ref = get_by_id(ids) || (get_by_name(by_name) && name)
+      ref = get_by_id(ids) || get_by_name(by_name)&.then { |got| got.start_with?('#') ? got : name }
       took_out(ref, name) if ref
       ref
     end
@@ -1440,7 +1596,8 @@ class TheurgyActions
     # later. For an item the step may have used up (the last part of the
     # oil, the last of the wine), pass may_be_used_up: a failed PUT is then
     # said only when the item is still in a hand (DRCI.in_hands?, which
-    # sends nothing), as a used-up item has nothing to put back.
+    # sends nothing: by id for "#<id>", else the name as written), as a
+    # used-up item has nothing to put back.
     #
     # @param ref [String] "#<id>" or a name, as the get gave it
     # @param name [String] the item as the message names it, e.g. "pilgrim
@@ -1459,16 +1616,6 @@ class TheurgyActions
       say("couldn't put your #{name} back in your #{@theurgy_supply_container} (#{SUPPLY_SETTING}) after #{step}; " \
           'check your hands.')
       false
-    end
-
-    # How to name the held item a name means: "#<id>" when one hand holds
-    # it (DRCI.held_id, which sends nothing), else the name.
-    #
-    # @param name [String] e.g. "wine"
-    # @return [String]
-    def held_ref(name)
-      id = DRCI.held_id(name)
-      id ? "##{id}" : name
     end
 
     # How many of a supply there are, from the startup inventory read: the
@@ -2484,7 +2631,7 @@ class TheurgyActions
       end
       return combine_refused(item, reply) if COMBINE_REFUSED.match?(reply.to_s)
 
-      ref = held_ref(name)
+      ref = held_ref_by_name(name)
     end
     return false unless put_back(item, ref)
 
@@ -2509,7 +2656,7 @@ class TheurgyActions
         "(#{SUPPLY_SETTING}): one of them is not in your hands (#{game_said(reply)}); not buying more #{name}.")
     return false unless DRCI.in_hands?(name)
 
-    unless put_supply(held_ref(name))
+    unless put_supply(held_ref_by_name(name))
       say("couldn't put the #{name} in your hands back in your #{@theurgy_supply_container} (#{SUPPLY_SETTING}) either; " \
           'it is still in your hands.')
     end
@@ -3005,11 +3152,10 @@ class TheurgyActions
       end
 
       ids = mat_ids
-      held_before = DRCI.held_ids
       got = get_mat(ids)
       return mat_lost(mat_unget_reason(ids), ritual) unless got
 
-      @mat_id = got.start_with?('#') ? got.delete_prefix('#') : (DRCI.held_ids - held_before).first
+      @mat_id = got.start_with?('#') ? got.delete_prefix('#') : nil
       @mat_unrolled = true
       reply = DRC.bput("unroll #{@prayer_mat}", *MAT_UNROLL_REPLIES)
       return true if MAT_UNROLLED.match?(reply)
@@ -3191,17 +3337,19 @@ class TheurgyActions
     # @param name [String] e.g. "prayer tap"
     # @return [Boolean]
     def noun_start_in?(bag, name)
-      start = name.to_s.split.last.to_s.downcase
+      start = match_name(name).to_s.split.last.to_s.downcase
       !start.empty? && @snapshot.all.any? { |item| item.parent_item&.id == bag.id && item.noun.to_s.downcase.start_with?(start) }
     end
 
     # Gets the prayer mat into a hand: by each id the startup read lists in
-    # its container, else by name from the container.
+    # its container, else by name from the container, named by the id the
+    # hand gave ({#got_by_name}).
     #
     # @param ids [Array<String>, nil] the ids to try, as {#mat_ids} gave them
-    # @return [String, nil] "#<id>" or the mat's name when got; nil when not
+    # @return [String, nil] "#<id>"; the mat's name when got by name and the
+    #   hand gave no id; nil when not got
     def get_mat(ids)
-      get_by_id(ids) || (DRCI.get_item?(@prayer_mat, container_ref(@prayer_mat_container)) ? @prayer_mat : nil)
+      get_by_id(ids) || got_by_name(@prayer_mat) { DRCI.get_item?(@prayer_mat, container_ref(@prayer_mat_container)) }
     end
 
     # Why the prayer mat couldn't be got: the read listed it, but every id is
@@ -3216,15 +3364,18 @@ class TheurgyActions
     end
 
     # Puts the held prayer mat in its container, by the id it had when got
-    # ({#lay_out_prayer_mat}), else the id it has in hand.
+    # ({#lay_out_prayer_mat}: the read's, or the hand's at a get by name);
+    # with none, the degraded path: the held item the setting as written
+    # means, else the setting ({#held_ref_by_name}).
     #
     # @return [Boolean] true when the put worked
     def put_mat_away
-      DRCI.put_away_item?(@mat_id ? "##{@mat_id}" : held_ref(@prayer_mat), container_ref(@prayer_mat_container))
+      DRCI.put_away_item?(@mat_id ? "##{@mat_id}" : held_ref_by_name(@prayer_mat), container_ref(@prayer_mat_container))
     end
 
     # Whether the prayer mat is in a hand: the item with the id it had when
-    # got, else one the setting names (DRCI.held_id).
+    # got (DRCI.held_ids); with none, the degraded path: one the setting
+    # as written means (DRCI.held_id, which knows no dot-form name).
     #
     # @return [Boolean]
     def mat_in_hand?
@@ -4057,15 +4208,17 @@ class TheurgyActions
   # in the gathering room (an invasion). A
   # holder that can't be got or has no holy water ({#holy_water_ready?})
   # skips the ritual before walking. GATHER goes again while it comes up
-  # empty ({GATHER_EMPTY}); any other reply than a seed ({SEED_GATHERED}),
+  # empty ({#gather_seed}), and the ritual ends with a message after
+  # {GATHER_ATTEMPTS} empty gathers; any other reply than a seed ({SEED_GATHERED}),
   # a PLANT that doesn't say so ({SEED_PLANTED}), or a sprinkle that
   # doesn't ({SPRINKLED_SEED}) ends it with a message: no seed means no
   # plant and no holy water. A walk to the gathering or planting spot that
   # fails ({#walked_to?}) ends it with a message too.
   #
   # @return [Boolean] true when sprinkled; false when the holder can't be
-  #   got or has no holy water, a walk failed, no seed was gathered, the
-  #   plant or the sprinkle didn't work (message printed)
+  #   got or has no holy water, a walk failed, no seed was gathered (a
+  #   refusal, no reply theurgy knows, or {GATHER_ATTEMPTS} empty gathers),
+  #   the plant or the sprinkle didn't work (message printed)
   def sirese_seed
     step = 'the sirese_seed ritual'
     return false unless holy_water_ready?(step)
@@ -4079,8 +4232,11 @@ class TheurgyActions
           "#{creatures.join(', ')} here may be an invasion. Add any harmless creature (a pet) to ignored_npcs.")
       exit
     end
-    waitrt? while GATHER_EMPTY.match?(reply = DRC.bput('gather seed', *GATHER_REPLIES).to_s)
-    waitrt?
+    reply = gather_seed
+    if GATHER_EMPTY.match?(reply)
+      say("ending #{step}: GATHER SEED came up empty #{GATHER_ATTEMPTS} times in a row.")
+      return false
+    end
     unless SEED_GATHERED.match?(reply)
       say("ending #{step}: no seed was gathered (#{game_said(reply)}).")
       return false
@@ -4098,6 +4254,24 @@ class TheurgyActions
       sprinkled?("sprinkle #{@water_holder} on room", SPRINKLED_SEED, "ending #{step}")
     end
     sprinkled == true
+  end
+
+  # Sends GATHER SEED until it gives anything but an empty gather
+  # ({GATHER_EMPTY}), at most {GATHER_ATTEMPTS} times, waiting out the
+  # roundtime after each.
+  #
+  # @return [String] the last GATHER's reply as bput read it: a seed
+  #   ({SEED_GATHERED}), a refusal, '' for no reply theurgy knows, or still
+  #   empty after {GATHER_ATTEMPTS} tries
+  # @note Sends GATHER SEED up to {GATHER_ATTEMPTS} times.
+  def gather_seed
+    reply = ''
+    GATHER_ATTEMPTS.times do
+      reply = DRC.bput('gather seed', *GATHER_REPLIES).to_s
+      waitrt?
+      break unless GATHER_EMPTY.match?(reply)
+    end
+    reply
   end
 
   # Walks into the bath and rubs each herb (got by id, see {#get_supply}),
@@ -4353,7 +4527,9 @@ class TheurgyActions
   # gets the incense ({#get_incense}), lights it with the lighter
   # ({#light_with_theurgy_lighter}) and waves it. Once lit, a "fragrant
   # incense" is "burnt incense" (player log, 2026-12-29), so incense
-  # got by name is named by the id in hand from then on ({#held_ref}). When
+  # got by name is named by the id the hand gave at the get
+  # ({#got_by_name}); with none, by the id in hand once lit, or the name
+  # ({#held_ref_by_name}). When
   # the lighter doesn't light it, the flint path follows: the flint_lighter
   # ({#get_lighter}), then {#light_with_flint_and_wave}; when that lighter
   # can't be got either, the incense is put back. Incense the snuff after
@@ -4372,7 +4548,7 @@ class TheurgyActions
 
     lighting = light_with_theurgy_lighter(incense)
     if lighting == :lit
-      incense = held_ref('incense') unless incense.start_with?('#')
+      incense = held_ref_by_name('incense') unless incense.start_with?('#')
       return wave_and_put_away(incense, lit: true)
     end
     if lighting == :used_up
@@ -4506,24 +4682,32 @@ class TheurgyActions
   end
 
   # Gets the theurgy_lighter into a hand: nothing when one is in hand
-  # already (DRCI.held_id); by the ids the startup read lists, those in the
-  # supply container first, then those carried anywhere else a get by id
-  # reaches, so one on the floor is never picked up; by name, from the
-  # supply container and then anywhere on the character, with no read or
-  # one only a get by name reaches. With both hands full, sends no GET. A
-  # lighter got is recorded ({#took_out}), so it goes back where it came
-  # from however the run ends; one already in hand is not.
+  # already (by the ids the startup read lists for it, {#held_setting_id};
+  # with no read, the setting as written); by the ids the startup read
+  # lists, those in the supply container first, then those carried
+  # anywhere else a get by id reaches, so one on the floor is never picked
+  # up; by name, from the supply container and then anywhere on the
+  # character, with no read or one only a get by name reaches, named by
+  # the id the hand gave ({#got_by_name}). A get that reaches a lighter
+  # held before it (a lighter in hand the read doesn't name, or with no
+  # read one the setting as written misses: lich-5's DRCI.get_item?
+  # counts it got and nothing new comes to hand) keeps it there, as one
+  # found in hand. With both hands full, sends no GET. A lighter got is
+  # recorded ({#took_out}), so it goes back where it came from however
+  # the run ends; one already in hand is not.
   #
-  # @return [Hash, nil] :ref, how commands name the lighter ("#<id>" or the
-  #   name), and :put_in, where it goes back: a container ("#<id>", or
-  #   {#supply_ref}), :stow, or :keep for one that was in hand; nil when it
-  #   couldn't be got (message printed)
+  # @return [Hash, nil] :ref, how commands name the lighter ("#<id>", or the
+  #   name when a get by name gave no id), and :put_in, where it goes back:
+  #   a container ("#<id>", or {#supply_ref}), :stow, or :keep for one that
+  #   was in hand; nil when it couldn't be got (message printed)
   # @note Sends GET (and TAP for an id whose get fails, see {#get_by_id}),
   #   or nothing.
   def get_theurgy_lighter
     name = theurgy_lighter
-    held = DRCI.held_id(name)
+    held = held_setting_id(name)
     return { ref: "##{held}", put_in: :keep } if held
+
+    held_before = DRCI.held_ids
 
     bag_ids = supply_ids(name) || []
     ids = bag_ids + ((carried_ids(name) || []) - bag_ids)
@@ -4532,11 +4716,13 @@ class TheurgyActions
       ref = get_by_id(ids)
       lighter = if ref
                   { ref: ref, put_in: parent_ref(ref.delete_prefix('#')) }
-                elsif by_name && DRCI.get_item?(name, supply_ref)
-                  { ref: name, put_in: supply_ref }
-                elsif by_name && DRCI.get_item?(name)
-                  { ref: name, put_in: :stow }
+                elsif by_name && (got = got_by_name(name, held_before: held_before, reached_held: true) { DRCI.get_item?(name, supply_ref) })
+                  { ref: got, put_in: supply_ref }
+                elsif by_name && (got = got_by_name(name, held_before: held_before, reached_held: true) { DRCI.get_item?(name) })
+                  { ref: got, put_in: :stow }
                 end
+      return { ref: lighter[:ref], put_in: :keep } if lighter && held_before.include?(lighter[:ref].delete_prefix('#'))
+
       if lighter
         put_in = lighter[:put_in] == supply_ref ? :supply : lighter[:put_in]
         took_out(lighter[:ref], name, put_in: put_in, label: "#{name} (#{THEURGY_LIGHTER_SETTING})")
@@ -4562,8 +4748,9 @@ class TheurgyActions
   # Puts the theurgy_lighter back where {#get_theurgy_lighter} got it: in
   # its container, or STOW; one that was in hand stays there. Says so when
   # the PUT fails, naming where it tried: the container the read lists a
-  # lighter got by id in, the supply container for one got there by name,
-  # or the STOW; the hands are stowed at the end of the ritual.
+  # lighter got by id in, the supply container for one got there by name
+  # (named by the id the hand gave, or by name), or the STOW; the hands
+  # are stowed at the end of the ritual.
   #
   # @param lighter [Hash] :ref and :put_in, as {#get_theurgy_lighter} gave
   #   them
@@ -4575,20 +4762,27 @@ class TheurgyActions
     return true if put_in == :stow ? DRCI.put_away_item?(lighter[:ref]) : DRCI.put_away_item?(lighter[:ref], put_in)
 
     lighter_name = "your #{theurgy_lighter} (#{THEURGY_LIGHTER_SETTING})"
+    id = lighter[:ref][/\A#(\d+)\z/, 1]
+    bag = lighter_container([id]) if id && parent_ref(id) == put_in
     if put_in == :stow
       say("couldn't stow #{lighter_name}.")
-    elsif lighter[:ref].start_with?('#')
-      say("couldn't put #{lighter_name} back in #{lighter_container([lighter[:ref].delete_prefix('#')]) || 'its container'}.")
-    else
+    elsif bag
+      say("couldn't put #{lighter_name} back in #{bag}.")
+    elsif put_in == supply_ref
       say("couldn't put #{lighter_name} back in your #{@theurgy_supply_container} (#{SUPPLY_SETTING}).")
+    else
+      say("couldn't put #{lighter_name} back in its container.")
     end
     false
   end
 
   # Gets the flint_lighter into a hand, to strike the flint on: nothing when
-  # one is in hand already (DRCI.held_id); by the id the startup read lists,
-  # so one on the floor is never picked up; by name, as before, with no
-  # read or one only a get by name reaches. With both hands full, sends no
+  # one is in hand already (by the ids theurgy knows for it,
+  # {#held_setting_id}; with no read, the setting as written); by the id
+  # the startup read lists, so one on the floor is never picked up; by
+  # name, as before, with no read or one only a get by name reaches
+  # ({#flint_lighter_by_name}; GET's "You are already holding that." is
+  # one in hand already). With both hands full, sends no
   # GET and says so. With flint_lighter unset, says so and gets nothing:
   # the lighting goes ahead with what the hands hold. A lighter got is
   # recorded ({#took_out}) to be stowed however the run ends, as the
@@ -4603,11 +4797,13 @@ class TheurgyActions
       say("#{LIGHTER_SETTING} is not set, so no lighter is got for the incense ritual: lighting it with what you hold.")
       return true
     end
-    return true if DRCI.held_id(@flint_lighter)
+    return true if held_setting_id(@flint_lighter)
 
     ids = carried_ids(@flint_lighter)
     by_name = ids.nil? || carried_out_of_reach?(@flint_lighter)
-    ref = !hands_full? && (get_by_id(ids) || (by_name && lighter_got_by_name? && @flint_lighter))
+    ref = !hands_full? && (get_by_id(ids) || (by_name && flint_lighter_by_name))
+    return true if ref == :held
+
     if ref
       took_out(ref, @flint_lighter, put_in: :stow, label: "#{@flint_lighter} (#{LIGHTER_SETTING})")
       return true
@@ -4618,15 +4814,31 @@ class TheurgyActions
   end
 
   # Gets the flint_lighter by name (`get <flint_lighter>`, as before); it
-  # counts as got when one is in hand after the GET (DRCI.held_id), not on
-  # GET's reply: a worn or out-of-reach lighter need not answer "You get",
-  # and "You get a startling sensation" is no lighter (lich-5
-  # common-items.rb get_item_unsafe).
+  # counts as got when an item is new in hand after the GET, named by the
+  # id the hand gave (DRCI.id_into_hand, {#got_by_name}), not on GET's
+  # reply: a worn or out-of-reach lighter need not answer "You get", and
+  # "You get a startling sensation" is no lighter (lich-5 common-items.rb
+  # get_item_unsafe). GET's "You are already holding that."
+  # ({ALREADY_HOLDING}) means one is in hand already (with no read, a
+  # setting the hands' name check misses, {#held_setting_id}). After that
+  # or a refusal ({FLINT_LIGHTER_NOT_GOT}) the hand is not waited on.
+  # When the hand gives no id, the degraded path: the one held item the
+  # setting as written means (DRCI.held_id, which knows no dot-form name).
   #
-  # @return [Boolean] true when the lighter is in hand after the GET
-  def lighter_got_by_name?
-    DRC.bput("get #{@flint_lighter}", '^You get', '^I could not find', '^What were you referring to')
-    !DRCI.held_id(@flint_lighter).nil?
+  # @return [String, Symbol, nil] "#<id>" of the lighter in hand after the
+  #   GET; :held when GET says one was in hand already; nil when none is
+  # @note Sends GET.
+  def flint_lighter_by_name
+    reply = nil
+    got = got_by_name(@flint_lighter) do
+      reply = DRC.bput("get #{@flint_lighter}", *FLINT_LIGHTER_GET_REPLIES)
+      !FLINT_LIGHTER_NOT_GOT.match?(reply.to_s)
+    end
+    return :held if ALREADY_HOLDING.match?(reply.to_s)
+    return got if got.nil? || got.start_with?('#')
+
+    id = DRCI.held_id(@flint_lighter)
+    id && "##{id}"
   end
 
   # Why a lighter couldn't be got: the flint_lighter ({#get_lighter}) by
@@ -5185,8 +5397,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.19 ==").
-  VERSION = '1.0.19'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.20 ==").
+  VERSION = '1.0.20'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).

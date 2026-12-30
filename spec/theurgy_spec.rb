@@ -2609,6 +2609,13 @@ RSpec.describe TheurgyActions do
                              worn?: relation == 'worn', held?: false)
     end
 
+    # An item as the feed lists it in a hand. The noun is the long name's
+    # last word unless given.
+    def feed_held(id, long, noun: long.split.last)
+      double("feed #{long}", id: id, long: long, name: long, noun: noun, relation: 'held', parent_item: nil,
+                             container?: false, closed?: false, opaque?: false, in_selector: nil, worn?: false, held?: true)
+    end
+
     # A container that is not worn: in +parent+, or lying in the room when
     # +parent+ is nil (lich-5's feed lists the room's ground loot too).
     def feed_box(id, long, parent: nil, closed: false)
@@ -3307,6 +3314,24 @@ RSpec.describe TheurgyActions do
           expect(DRCI).to have_received(:wear_item?).with('#80011')
         end
 
+        # The chain removed by name is recorded by the id the hand shows
+        # then, so another chain picked up later can't make the name mean
+        # two items at the end.
+        it 'wears again, by the id it had when removed, a prayer chain removed by name while the other hand holds another chain at the end' do
+          allow(DRC).to receive(:bput).with('get prayer chain', any_args).and_return('already in your inventory')
+          allow(actions).to receive(:fput).and_call_original
+          allow(actions).to receive(:fput).with('remove my prayer chain') { holds('prayer bead chain', '80011', noun: 'chain') }
+          expect(actions.get_prayer_chain?).to be(true)
+          $left_hand = 'iron chain'
+          $hand_ids['iron chain'] = '80099'
+          $hand_nouns['iron chain'] = 'chain'
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:wear_item?).with('#80011')
+          expect(DRCI).not_to have_received(:wear_item?).with('#80099')
+        end
+
         it 'says to check the hands when WEAR of a worn prayer chain fails' do
           feed_shows(feed_item('80011', 'a pale silver prayer bead chain', parent: nil, relation: 'worn'))
           actions.get_prayer_chain?
@@ -3789,7 +3814,7 @@ RSpec.describe TheurgyActions do
 
         it 'says so, lights nothing and stows the lighter when no incense can be got' do
           holds_pasabas
-          feed_shows
+          feed_shows(feed_held('80012', "a scarlet glaes pasabas inlaid with Eth'ral'khh symbols", noun: 'pasabas'))
           allow(DRCI).to receive(:get_item?).and_return(false)
 
           expect(actions.incense).to be(false)
@@ -4491,7 +4516,7 @@ RSpec.describe TheurgyActions do
           end
 
           it 'sends no GET and puts nothing back for a crocodile already in hand' do
-            feed_shows(burnt_incense)
+            feed_shows(burnt_incense, feed_held('80020', 'a small golden crocodile'))
             $right_hand = 'small golden crocodile'
             $hand_ids = { 'small golden crocodile' => '80020' }
             $hand_nouns = { 'small golden crocodile' => 'crocodile' }
@@ -5202,6 +5227,38 @@ RSpec.describe TheurgyActions do
               expect(actions.sirese_seed).to be(true)
 
               expect(DRC).to have_received(:bput).with('gather seed', any_args).exactly(3).times
+              expect(DRC).to have_received(:bput).with('plant seed', any_args)
+            end
+
+            # The longest run of empty gathers logged before a seed is 27
+            # (player log, 2026-12-28); GATHER stops at 60.
+            it 'ends the ritual, with no plant and no holy water, after coming up empty 60 times in a row' do
+              sends = 0
+              allow(DRC).to receive(:bput).with('gather seed', any_args) do
+                sends += 1
+                raise 'GATHER sent 61 times: the gather loop has no cap' if sends > 60
+
+                'You come up empty'
+              end
+
+              expect(actions.sirese_seed).to be(false)
+
+              expect(sends).to eq(60)
+              expect(actions).not_to have_received(:safe_walk_to).with(2)
+              expect(DRC).not_to have_received(:bput).with('plant seed', any_args)
+              expect(DRC).not_to have_received(:bput).with('sprinkle chalice on room', any_args)
+              expect(DRC).to have_received(:message).with(
+                'Theurgy: ending the sirese_seed ritual: GATHER SEED came up empty 60 times in a row.'
+              )
+            end
+
+            it 'plants a seed found on the 60th gather' do
+              lines = Array.new(59, 'You come up empty') + ['You find a tiny']
+              allow(DRC).to receive(:bput).with('gather seed', any_args) { lines.shift || raise('GATHER sent 61 times') }
+
+              expect(actions.sirese_seed).to be(true)
+
+              expect(DRC).to have_received(:bput).with('gather seed', any_args).exactly(60).times
               expect(DRC).to have_received(:bput).with('plant seed', any_args)
             end
 
@@ -7281,6 +7338,577 @@ RSpec.describe TheurgyActions do
         end
       end
     end
+
+    # DR's parser reads a "." in an item name as a space, and players set
+    # names that way: one character's theurgy_supply_container is
+    # "traveler's.pack", and the 2026-12-29 14:53 run's `count my first
+    # incense in my traveler's.pack` answered about "a scuffed traveler's
+    # pack". lich-5's read matchers (v5.27.0 DRCI.worn_ref, carried_named)
+    # split a name on blanks only, so "traveler's.pack" is one word and no
+    # item's noun. Theurgy reads each "." as a space only where it matches
+    # a setting against the inventory read, to find the item's id; the hands
+    # are checked by id (the read's, or the one the hand gave at a get by
+    # name), and commands by name send the setting as it is.
+    describe "settings in DR's dot form" do
+      # +name+ in the right hand, with the game's +id+ and +noun+.
+      def holds(name, id, noun:)
+        $right_hand = name
+        $hand_ids = { name => id }
+        $hand_nouns = { name => noun }
+      end
+
+      describe 'theurgy_supply_container at startup' do
+        let(:settings) do
+          OpenStruct.new(hometown: 'Shard', theurgy_supply_container: "traveler's.pack", theurgy_blacklist: [],
+                         theurgy_whitelist: [], communes: [], theurgy_supply_levels: {}, tithe: false)
+        end
+
+        before do
+          $test_data.theurgy = {
+            'Shard'              => { 'altar'      => { 'id' => 1 }, 'incense_shop' => { 'id' => 2, 'price' => 10 },
+                                      'flint_shop' => { 'id' => 3, 'price' => 10 }, 'wine_shop' => { 'id' => 4, 'price' => 10 } },
+            'immortal_to_aspect' => {}
+          }
+          DRStats.circle = 20
+          DRSpells._set_known_spells({ 'Bless' => true })
+          allow(DRCI).to receive(:count_item_parts).and_return(0)
+          allow(DRCI).to receive(:count_items_in_container).and_return(0)
+        end
+
+        it "finds the worn scuffed traveler's pack for the setting \"traveler's.pack\" and counts its supplies by id" do
+          feed_lists(pack,
+                     feed_item('80001', 'some burnt incense', parent: pack),
+                     feed_item('80002', 'a flute of silver wine', parent: pack))
+          # "There are seven parts left of the burnt incense." (log 13)
+          allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(7)
+
+          actions = described_class.new(settings)
+
+          expect(actions.instance_variable_get(:@item_info)['incense']).to include(count: 7, on_hand: true)
+          expect(actions.instance_variable_get(:@item_info)['wine']).to include(count: 1, on_hand: true)
+          expect(DRCI).not_to have_received(:count_item_parts).with(/in my/)
+          expect(DRCI).not_to have_received(:count_items_in_container)
+          expect(DRC).not_to have_received(:message).with(/by name instead/)
+        end
+
+        it 'counts by name with the setting as it is, dot and all, when the feed does not answer' do
+          allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+          allow(DRCI).to receive(:count_items_in_container).with('wine', "traveler's.pack").and_return(4)
+
+          actions = described_class.new(settings)
+
+          expect(actions.instance_variable_get(:@item_info)['wine'][:count]).to eq(4)
+          expect(DRCI).to have_received(:count_item_parts).with("incense in my traveler's.pack")
+        end
+      end
+
+      describe 'gets and put-backs' do
+        let(:actions) do
+          described_class.allocate.tap do |a|
+            a.instance_variable_set(:@settings, OpenStruct.new(theurgy_supply_levels: {}))
+            a.instance_variable_set(:@theurgy_supply_container, "traveler's.pack")
+          end
+        end
+
+        before do
+          allow(DRCI).to receive(:get_item?).and_return(true)
+          allow(DRCI).to receive(:put_away_item?).and_return(true)
+          allow(DRC).to receive(:bput).and_return('')
+        end
+
+        def feed_shows(*items)
+          actions.instance_variable_set(:@snapshot, feed_lists(pack, *items))
+        end
+
+        it "names the supply container \"traveler's.pack\" by the worn pack's id" do
+          expect(actions.supply_ref).to eq('#70001')
+        end
+
+        it "names the supply container by the setting, dot and all, when no single worn item has the setting's words" do
+          $worn_items = []
+
+          expect(actions.supply_ref).to eq("traveler's.pack")
+        end
+
+        it 'gets and puts back the water_holder "silver.chalice" by id' do
+          actions.instance_variable_set(:@water_holder, 'silver.chalice')
+          feed_shows(feed_item('80030', 'a silver chalice', parent: pack))
+
+          expect(actions.with_water_holder('the holy water check') { true }).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80030')
+          expect(DRCI).not_to have_received(:get_item?).with('silver.chalice', anything)
+          expect(DRCI).to have_received(:put_away_item?).with('#80030', '#70001')
+        end
+
+        it 'puts a water_holder "silver.chalice" got by name back by the id the hand shows, however the run ends' do
+          actions.instance_variable_set(:@water_holder, 'silver.chalice')
+          allow(DRCI).to receive(:get_item?).with('silver.chalice', '#70001') do
+            holds('silver chalice', '80030', noun: 'chalice')
+            true
+          end
+          actions.get_water_holder('the holy water check')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80030', '#70001')
+        end
+
+        it 'checks the hands by the id the get gave for a water_holder "silver.chalice" that may be used up when its PUT fails' do
+          allow(DRCI).to receive(:put_away_item?).and_return(false)
+          allow(DRCI).to receive(:in_hands?).and_return(false)
+          allow(DRCI).to receive(:in_hands?).with('#80030').and_return(true)
+
+          expect(actions.put_supply_back('#80030', 'silver.chalice', 'the holy water refill', may_be_used_up: true)).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't put your silver.chalice back in your traveler's.pack (theurgy_supply_container) after " \
+            'the holy water refill; check your hands.'
+          )
+        end
+
+        # The degraded path: when the hand gives no id at the get, the end
+        # of the run looks for the holder by the setting as written
+        # (DRCI.held_id), which knows no dot-form name, so the holder stays
+        # in hand, and that is said. A setting without a dot is found that
+        # way ("puts a supply got by name back by the id the hand shows at
+        # the end when it showed none at the get").
+        it 'says to check the hands for a water_holder "silver.chalice" the setting as written does not find at the end when the hand gave no id at the get' do
+          allow(DRCI).to receive(:held_id).and_call_original
+          actions.instance_variable_set(:@water_holder, 'silver.chalice')
+          allow(DRCI).to receive(:get_item?).with('silver.chalice', '#70001') do
+            $right_hand = 'silver chalice'
+            true
+          end
+          actions.get_water_holder('the holy water check')
+          holds('silver chalice', '80030', noun: 'chalice')
+
+          actions.put_taken_supplies_back
+
+          expect(actions.supplies_taken.keys).to eq(['silver.chalice'])
+          expect(DRCI).to have_received(:held_id).with('silver.chalice').at_least(:once)
+          expect(DRCI).not_to have_received(:put_away_item?)
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't tell which item in your hands is your silver.chalice (the get by name gave no id for it), " \
+            'so it was not put back; check your hands.'
+          )
+        end
+
+        it 'says nothing more for a supply recorded by name when the hand holds only supplies recorded by id' do
+          actions.took_out('silver.chalice', 'silver.chalice')
+          actions.took_out('#80002', 'wine')
+          holds('flute of silver wine', '80002', noun: 'wine')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80002', '#70001')
+          expect(DRC).not_to have_received(:message).with(/couldn't tell which item/)
+        end
+
+        it 'names a water_holder "silver.chalice" got by name by the id the hand shows for it' do
+          actions.instance_variable_set(:@water_holder, 'silver.chalice')
+          allow(DRCI).to receive(:get_item?).with('silver.chalice', '#70001') do
+            holds('silver chalice', '80030', noun: 'chalice')
+            true
+          end
+
+          actions.get_water_holder('the holy water check')
+
+          expect(actions.supplies_taken.keys).to eq(['#80030'])
+        end
+
+        # Only the inventory read is matched by name. An item got by name
+        # takes its id from the hand at the get (DRCI.id_into_hand), so no
+        # name is matched against the hands afterwards: a setting that
+        # shortens the noun, as the game allows ("silver.chal" for a
+        # chalice), is no noun lich-5's DRCI.held_id knows.
+        it 'puts a water_holder "silver.chal" got by name back at the end by the id the hand gave at the get' do
+          actions.instance_variable_set(:@water_holder, 'silver.chal')
+          allow(DRCI).to receive(:get_item?).with('silver.chal', '#70001') do
+            holds('silver chalice', '80030', noun: 'chalice')
+            true
+          end
+
+          expect(actions.get_water_holder('the holy water check')).to eq('#80030')
+          actions.put_taken_supplies_back
+
+          expect(actions.supplies_taken.keys).to eq(['#80030'])
+          expect(DRCI).to have_received(:put_away_item?).with('#80030', '#70001')
+        end
+
+        it 'gets the flint_lighter "glaes.pasa" by name and records it by the id the hand gave, to be stowed at the end' do
+          actions.instance_variable_set(:@flint_lighter, 'glaes.pasa')
+          actions.instance_variable_set(:@snapshot, nil)
+          allow(DRC).to receive(:bput).with('get glaes.pasa', any_args) do
+            holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
+            'You get'
+          end
+
+          expect(actions.get_lighter).to be(true)
+
+          expect(actions.supplies_taken).to eq('#80012' => { name: 'glaes.pasa', label: 'glaes.pasa (flint_lighter)', put_in: :stow, snuff: false })
+          expect(DRC).not_to have_received(:message).with(/skipping the incense ritual/)
+        end
+
+        # The degraded path: the hand shows the lighter only after
+        # DRCI.id_into_hand stopped looking, so the setting as written
+        # finds it (DRCI.held_id); a dot-form setting would not.
+        it 'counts a flint_lighter "pasabas" got by name when the hand shows it only after id_into_hand stopped looking' do
+          actions.instance_variable_set(:@flint_lighter, 'pasabas')
+          actions.instance_variable_set(:@snapshot, nil)
+          allow(DRCI).to receive(:id_into_hand) do |&get|
+            get.call
+            holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
+            nil
+          end
+
+          expect(actions.get_lighter).to be(true)
+
+          expect(DRC).to have_received(:bput).with('get pasabas', any_args)
+          expect(actions.supplies_taken.keys).to eq(['#80012'])
+        end
+
+        # The hand showed the lighter after DRCI.id_into_hand stopped
+        # looking: one more look at the hands finds it new since the GET,
+        # by id, where the setting as written ("glaes.pasabas") finds none.
+        it 'records a flint_lighter "glaes.pasabas" got by name by the id new in hand when the hand shows it only after id_into_hand stopped looking' do
+          actions.instance_variable_set(:@flint_lighter, 'glaes.pasabas')
+          actions.instance_variable_set(:@snapshot, nil)
+          allow(DRCI).to receive(:id_into_hand) do |&get|
+            get.call
+            holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
+            nil
+          end
+
+          expect(actions.get_lighter).to be(true)
+
+          expect(actions.supplies_taken.keys).to eq(['#80012'])
+        end
+
+        it 'gets the theurgy_lighter "golden.croc" by name from the supply container and names it by the id the hand gave' do
+          actions.instance_variable_set(:@theurgy_lighter, 'golden.croc')
+          actions.instance_variable_set(:@snapshot, nil)
+          allow(DRCI).to receive(:get_item?).with('golden.croc', '#70001') do
+            holds('small golden crocodile', '80020', noun: 'crocodile')
+            true
+          end
+
+          expect(actions.get_theurgy_lighter).to eq(ref: '#80020', put_in: '#70001')
+
+          expect(actions.supplies_taken.keys).to eq(['#80020'])
+        end
+
+        it 'names the supply container when the theurgy_lighter "golden.croc" got there by name cannot be put back by its id' do
+          actions.instance_variable_set(:@theurgy_lighter, 'golden.croc')
+          actions.instance_variable_set(:@snapshot, nil)
+          allow(DRCI).to receive(:get_item?).with('golden.croc', '#70001') do
+            holds('small golden crocodile', '80020', noun: 'crocodile')
+            true
+          end
+          allow(DRCI).to receive(:put_away_item?).with('#80020', '#70001').and_return(false)
+
+          expect(actions.put_theurgy_lighter_back(actions.get_theurgy_lighter)).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't put your golden.croc (theurgy_lighter) back in your traveler's.pack (theurgy_supply_container)."
+          )
+        end
+
+        it 'gets the prayer_mat "prayer.tap" by name from the prayer_mat_container and names it by the id the hand gave' do
+          $worn_items = [worn_pack, OpenStruct.new(id: '70005', noun: 'bag', name: 'watersilk bag')]
+          actions.instance_variable_set(:@prayer_mat, 'prayer.tap')
+          actions.instance_variable_set(:@prayer_mat_container, 'watersilk.bag')
+          allow(DRCI).to receive(:get_item?).with('prayer.tap', '#70005') do
+            holds('prayer tapestry', '80050', noun: 'tapestry')
+            true
+          end
+
+          expect(actions.get_mat(nil)).to eq('#80050')
+        end
+
+        it 'gets the flint_lighter "glaes.pasabas" by id' do
+          actions.instance_variable_set(:@flint_lighter, 'glaes.pasabas')
+          feed_shows(feed_item('80012', "a scarlet glaes pasabas inlaid with Eth'ral'khh symbols", parent: pack, noun: 'pasabas'))
+
+          expect(actions.get_lighter).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80012')
+        end
+
+        it 'gets no flint_lighter "glaes.pasabas" when the startup read lists the one in hand' do
+          actions.instance_variable_set(:@flint_lighter, 'glaes.pasabas')
+          feed_shows(feed_held('80012', "a scarlet glaes pasabas inlaid with Eth'ral'khh symbols", noun: 'pasabas'))
+          holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
+
+          expect(actions.get_lighter).to be(true)
+
+          expect(DRCI).not_to have_received(:get_item?)
+          expect(DRC).not_to have_received(:bput).with(/^get/, any_args)
+        end
+
+        it 'gets the flint_lighter "glaes.pasabas" by name, the setting as it is, and counts it got by the id new in hand' do
+          actions.instance_variable_set(:@flint_lighter, 'glaes.pasabas')
+          actions.instance_variable_set(:@snapshot, nil)
+          allow(DRC).to receive(:bput).with('get glaes.pasabas', any_args) do
+            holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
+            'You get'
+          end
+
+          expect(actions.get_lighter).to be(true)
+
+          expect(DRC).to have_received(:bput).with('get glaes.pasabas', any_args)
+          expect(actions.supplies_taken.keys).to eq(['#80012'])
+        end
+
+        it 'gets no theurgy_lighter "golden.crocodile" when the startup read lists the one in hand' do
+          actions.instance_variable_set(:@theurgy_lighter, 'golden.crocodile')
+          feed_shows(feed_held('80020', 'a small golden crocodile'))
+          holds('small golden crocodile', '80020', noun: 'crocodile')
+
+          expect(actions.get_theurgy_lighter).to eq(ref: '#80020', put_in: :keep)
+
+          expect(DRCI).not_to have_received(:get_item?)
+        end
+
+        it 'puts the prayer_mat "prayer.tapestry" in hand away by the id it was got by, in the prayer_mat_container by the worn bag\'s id' do
+          $worn_items = [worn_pack, OpenStruct.new(id: '70005', noun: 'bag', name: 'watersilk bag')]
+          actions.instance_variable_set(:@prayer_mat, 'prayer.tapestry')
+          actions.instance_variable_set(:@prayer_mat_container, 'watersilk.bag')
+          actions.instance_variable_set(:@mat_id, '80050')
+          holds('prayer tapestry', '80050', noun: 'tapestry')
+
+          expect(actions.mat_in_hand?).to be(true)
+          expect(actions.put_mat_away).to be(true)
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+        end
+
+        it 'gets the theurgy_lighter "golden.crocodile" by id and puts it back in its own container' do
+          actions.instance_variable_set(:@theurgy_lighter, 'golden.crocodile')
+          belt_pouch = feed_bag(id: '70002', long: 'a leather belt pouch')
+          feed_shows(belt_pouch, feed_item('80020', 'a small golden crocodile', parent: belt_pouch))
+
+          lighter = actions.get_theurgy_lighter
+
+          expect(lighter).to eq(ref: '#80020', put_in: '#70002')
+          expect(DRCI).not_to have_received(:get_item?).with('golden.crocodile', anything)
+        end
+
+        it 'names the theurgy_lighter\'s own container when the lighter got by id there cannot be put back' do
+          actions.instance_variable_set(:@theurgy_lighter, 'golden.crocodile')
+          belt_pouch = feed_bag(id: '70002', long: 'a leather belt pouch')
+          feed_shows(belt_pouch, feed_item('80020', 'a small golden crocodile', parent: belt_pouch))
+          allow(DRCI).to receive(:put_away_item?).with('#80020', '#70002').and_return(false)
+
+          expect(actions.put_theurgy_lighter_back(actions.get_theurgy_lighter)).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't put your golden.crocodile (theurgy_lighter) back in a leather belt pouch."
+          )
+        end
+
+        # Where the PUT went, not where the read saw the item: a lighter
+        # the get by name took from the supply container has its failed PUT
+        # said against that container, even when the read listed its id in
+        # another one.
+        it 'names the supply container for a theurgy_lighter got there by name whose id the read lists in another container' do
+          actions.instance_variable_set(:@theurgy_lighter, 'golden.crocodile')
+          belt_pouch = feed_bag(id: '70002', long: 'a leather belt pouch', closed: true)
+          feed_shows(belt_pouch, feed_item('80020', 'a small golden crocodile', parent: belt_pouch))
+          allow(DRCI).to receive(:get_item?).with('#80020').and_return(false)
+          allow(DRCI).to receive(:exists?).with('#80020').and_return(true)
+          allow(DRCI).to receive(:get_item?).with('golden.crocodile', '#70001') do
+            holds('small golden crocodile', '80020', noun: 'crocodile')
+            true
+          end
+          allow(DRCI).to receive(:put_away_item?).with('#80020', '#70001').and_return(false)
+
+          lighter = actions.get_theurgy_lighter
+          expect(lighter).to eq(ref: '#80020', put_in: '#70001')
+          expect(actions.put_theurgy_lighter_back(lighter)).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't put your golden.crocodile (theurgy_lighter) back in your traveler's.pack (theurgy_supply_container)."
+          )
+        end
+
+        it 'gets the theurgy_lighter "golden.crocodile" from the supply container when the read lists another item in hand' do
+          actions.instance_variable_set(:@theurgy_lighter, 'golden.crocodile')
+          feed_shows(feed_held('80099', 'an iron chain'), feed_item('80020', 'a small golden crocodile', parent: pack))
+          holds('iron chain', '80099', noun: 'chain')
+
+          expect(actions.get_theurgy_lighter).to eq(ref: '#80020', put_in: '#70001')
+
+          expect(DRCI).to have_received(:get_item?).with('#80020')
+        end
+
+        # With no inventory read the hands are checked by the setting as
+        # written (DRCI.held_id), which knows no dot-form name, so the GET
+        # by name goes out for a lighter already in hand. lich-5's
+        # DRCI.get_item? counts it got (an item of the noun is in hand) and
+        # nothing new reaches the hand: the get reached the lighter held
+        # before it, which stays where it is.
+        it 'keeps a theurgy_lighter "golden.crocodile" already in hand where it is when, with no read, a GET by name reaches it' do
+          actions.instance_variable_set(:@theurgy_lighter, 'golden.crocodile')
+          actions.instance_variable_set(:@snapshot, nil)
+          holds('small golden crocodile', '80020', noun: 'crocodile')
+          allow(DRCI).to receive(:get_item?).with('golden.crocodile', '#70001').and_return(false)
+          allow(DRCI).to receive(:get_item?).with('golden.crocodile').and_return(true)
+
+          expect(actions.get_theurgy_lighter).to eq(ref: '#80020', put_in: :keep)
+
+          expect(actions.supplies_taken).to be_empty
+        end
+
+        it 'keeps a theurgy_lighter "golden.crocodile" already in hand when, with no read, the GET from the supply container counts it got' do
+          actions.instance_variable_set(:@theurgy_lighter, 'golden.crocodile')
+          actions.instance_variable_set(:@snapshot, nil)
+          holds('small golden crocodile', '80020', noun: 'crocodile')
+
+          expect(actions.get_theurgy_lighter).to eq(ref: '#80020', put_in: :keep)
+
+          expect(DRCI).to have_received(:get_item?).with('golden.crocodile', '#70001')
+          expect(actions.supplies_taken).to be_empty
+        end
+
+        # "You are already holding that." is GET's reply for an item in
+        # hand (player log, 2026-12-20: `get my throwing club`).
+        it 'counts a flint_lighter "glaes.pasabas" already in hand as got when, with no read, the GET says it is held, and records nothing' do
+          actions.instance_variable_set(:@flint_lighter, 'glaes.pasabas')
+          actions.instance_variable_set(:@snapshot, nil)
+          holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
+          allow(DRC).to receive(:bput).with('get glaes.pasabas', any_args).and_return('You are already holding that.')
+
+          expect(actions.get_lighter).to be(true)
+
+          expect(DRC).to have_received(:bput).with('get glaes.pasabas', any_args) do |*args|
+            expect(args).to include('^You are already holding')
+          end
+          expect(actions.supplies_taken).to be_empty
+          expect(DRC).not_to have_received(:message).with(/skipping the incense ritual/)
+        end
+
+        it 'gets no flint_lighter "glaes.pasabas" theurgy got this run and still holds, with no read' do
+          actions.instance_variable_set(:@flint_lighter, 'glaes.pasabas')
+          actions.instance_variable_set(:@snapshot, nil)
+          holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
+          actions.took_out('#80012', 'glaes.pasabas', put_in: :stow)
+
+          expect(actions.get_lighter).to be(true)
+
+          expect(DRC).not_to have_received(:bput).with(/^get/, any_args)
+        end
+
+        it 'gets no flint_lighter "pasabas" in hand when the startup read lists no item in hand' do
+          actions.instance_variable_set(:@flint_lighter, 'pasabas')
+          feed_shows
+          holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
+
+          expect(actions.get_lighter).to be(true)
+
+          expect(DRC).not_to have_received(:bput).with(/^get/, any_args)
+          expect(DRCI).not_to have_received(:get_item?)
+        end
+
+        it 'says the flint_lighter "pasabas" was not got, without waiting on the hand, when the GET by name finds none' do
+          actions.instance_variable_set(:@flint_lighter, 'pasabas')
+          actions.instance_variable_set(:@snapshot, nil)
+          allow(DRC).to receive(:bput).with('get pasabas', any_args).and_return('What were you referring to?')
+          looked = nil
+          allow(DRCI).to receive(:id_into_hand) do |&get|
+            looked = get.call
+            nil
+          end
+
+          expect(actions.get_lighter).to be(false)
+
+          expect(looked).to be(false)
+          expect(DRC).to have_received(:message).with(/skipping the incense ritual/)
+        end
+      end
+
+      describe 'prayer_mat and prayer_mat_container at startup' do
+        let(:worn_silk_bag) { OpenStruct.new(id: '70005', noun: 'bag', name: 'watersilk bag') }
+        let(:silk_bag) { feed_bag(id: '70005', long: 'a watersilk bag') }
+        let(:settings) do
+          OpenStruct.new(hometown: 'Shard', theurgy_supply_container: "traveler's pack", theurgy_blacklist: [],
+                         theurgy_whitelist: [], communes: [], theurgy_supply_levels: {}, tithe: false,
+                         theurgy_use_prayer_mat: true, prayer_mat: 'prayer.tapestry',
+                         prayer_mat_container: 'watersilk.bag', theurgy_prayer_mat_room: 1900)
+        end
+
+        before do
+          $worn_items = [worn_pack, worn_silk_bag]
+          $test_data.theurgy = {
+            'Shard'              => { 'altar'      => { 'id' => 1 }, 'incense_shop' => { 'id' => 2, 'price' => 10 },
+                                      'flint_shop' => { 'id' => 3, 'price' => 10 }, 'wine_shop' => { 'id' => 4, 'price' => 10 } },
+            'immortal_to_aspect' => {}
+          }
+          DRStats.circle = 20
+          DRSpells._set_known_spells({ 'Bless' => true })
+          allow(DRCI).to receive(:count_item_parts).and_return(0)
+          allow(DRCI).to receive(:count_items_in_container).and_return(0)
+        end
+
+        def mat_in_bag
+          feed_item('80050', 'a midnight-blue nightsilk prayer tapestry with elegant black fringe', parent: silk_bag, noun: 'tapestry')
+        end
+
+        it 'keeps the mat rituals for the prayer_mat "prayer.tapestry" the feed shows in its container' do
+          settings.prayer_mat_container = 'watersilk bag'
+          feed_lists(pack, silk_bag, mat_in_bag)
+
+          actions = described_class.new(settings)
+
+          expect(actions.instance_variable_get(:@rituals).map { |r| r[:method] }).to include(:kiss_altar, :dance, :incense, :wine)
+          expect(DRC).not_to have_received(:message).with(/prayer mat/)
+        end
+
+        it 'finds the mat by id in the prayer_mat_container "watersilk.bag"' do
+          feed_lists(pack, silk_bag, mat_in_bag)
+
+          actions = described_class.new(settings)
+
+          expect(actions.mat_ids).to eq(['80050'])
+        end
+
+        it 'keeps the mat rituals for a get by name when the prayer_mat "prayer.tap" shortens the noun the feed lists' do
+          settings.prayer_mat = 'prayer.tap'
+          settings.prayer_mat_container = 'watersilk bag'
+          feed_lists(pack, silk_bag, mat_in_bag)
+
+          actions = described_class.new(settings)
+
+          expect(actions.instance_variable_get(:@rituals).map { |r| r[:method] }).to include(:kiss_altar, :dance, :incense, :wine)
+          expect(DRC).not_to have_received(:message).with(/prayer mat/)
+        end
+
+        it 'says where the startup read shows the prayer_mat "prayer.tapestry" when it is not in its container' do
+          pouch = feed_bag(id: '70009', long: 'a velvet pouch')
+          feed_lists(pack, silk_bag, pouch, feed_item('80050', 'a prayer tapestry', parent: pouch, noun: 'tapestry'))
+
+          described_class.new(settings)
+
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the prayer mat rituals (kiss_altar, dance, incense, wine) for this run: ' \
+            'you have no prayer.tapestry in your watersilk.bag (prayer_mat_container). The startup read shows one in a velvet pouch. ' \
+            'Check the prayer_mat and prayer_mat_container settings.'
+          ).once
+        end
+
+        it 'drops the mat rituals naming the settings as they are when the feed shows no mat in "watersilk.bag"' do
+          feed_lists(pack, silk_bag)
+
+          described_class.new(settings)
+
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the prayer mat rituals (kiss_altar, dance, incense, wine) for this run: ' \
+            'you have no prayer.tapestry in your watersilk.bag (prayer_mat_container). ' \
+            'Check the prayer_mat and prayer_mat_container settings.'
+          ).once
+        end
+      end
+    end
   end
 
   # Layer 07: every wait ends. DANCE goes again only on a reply that says
@@ -9010,7 +9638,7 @@ RSpec.describe Theurgy do
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.19 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.20 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate
