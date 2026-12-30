@@ -710,13 +710,6 @@ class TheurgyActions
     step[:name] ? "#{step[:name].to_s.capitalize} commune" : step[:method].to_s
   end
 
-  # Whether water_holder names a container.
-  #
-  # @return [Boolean]
-  def water_holder_set?
-    !@water_holder.to_s.strip.empty?
-  end
-
   # Whether the character knows a spell.
   #
   # @param spell [String] the spell name as DRSpells.known_spells keys it,
@@ -724,24 +717,6 @@ class TheurgyActions
   # @return [Boolean] true when the spell is known
   def spell_known?(spell)
     DRSpells.known_spells.include?(spell)
-  end
-
-  # Whether an item is in the supply container: yes, with no command, when
-  # the startup inventory read lists one there ({#supply_ids}); else by TAP,
-  # as the read can't see what shopping added. When the spell that could
-  # stand in for it is unknown, a miss is tapped again before it counts: a
-  # TAP whose reply is lost reads as a miss, and that miss drops the step
-  # for the whole run.
-  #
-  # @param item_name [String] the item, e.g. "holy oil"
-  # @param without [String] the spell that would do without the item
-  # @return [Boolean] true when the read lists the item or TAP finds it
-  def in_supply_container?(item_name, without:)
-    return true if supply_ids(item_name)&.any?
-    return true if DRCI.inside?(item_name, supply_ref)
-    return false if spell_known?(without)
-
-    DRCI.inside?(item_name, supply_ref)
   end
 
   # Whether a commune's item is used up. Counts by name ({#count_by_name}):
@@ -849,364 +824,505 @@ class TheurgyActions
     say(CONDUIT_SHUT)
   end
 
-  # The supply container as the startup inventory read lists it: the one
-  # worn container theurgy_supply_container names (DRCI.worn_ref), when it
-  # is open and a get by id reaches into it. Nil sends lookups back to the
-  # name-based commands: no read, a setting that names no single worn
-  # container, or a closed, locked or eddy-like container (its contents
-  # unknown, or out of reach of a get by id). With a read, says once why it
-  # is nil ({#supply_bag_unusable}).
+  # Removes from TheurgyActions every method of the same name as one of
+  # the unit's (Supplies, WaterHolder, WorshipSpot, Research), before the
+  # class includes the unit. Lich keeps a script's classes for the whole
+  # session and evaluates the .lic again on every start, so a class loaded
+  # by an older theurgy, from before these methods moved into the units,
+  # still defines them itself; methods on the class win over an included
+  # module's, so those stale copies would run in place of the unit's. A
+  # fresh load defines none of them on the class, and this removes nothing.
   #
-  # @return [Lich::Common::Inventory::Item, nil]
-  def supply_bag
-    return nil unless @snapshot
-
-    bag = feed_supply_bag
-    reason = supply_bag_unusable(bag)
-    return bag unless reason
-
-    say("#{reason}; looking for supplies by name instead.") unless @supply_bag_reason_said
-    @supply_bag_reason_said = true
-    nil
+  # @param unit [Module] the unit about to be included
+  # @return [void]
+  def self.drop_stale_copies_of(unit)
+    own = instance_methods(false) + private_instance_methods(false)
+    stale = (unit.instance_methods(false) + unit.private_instance_methods(false)) & own
+    stale.each { |name| remove_method(name) }
   end
+  private_class_method :drop_stale_copies_of
 
-  # The startup read's item for the one worn container
-  # theurgy_supply_container names (DRCI.worn_ref), usable or not.
+  # Where theurgy's supplies are and how they are got: the startup
+  # inventory read (@snapshot, the one Lich::Common::Inventory.refresh of
+  # the run) and the ids it lists in the supply container
+  # (theurgy_supply_container) or on the character, with the name-based
+  # commands as the fallback when the read can't answer; the counts the
+  # plan and shopping go by; and the gets and put-backs by id the rituals
+  # and communes use, with the ids found gone ({#gone_ids}). Mixed into
+  # TheurgyActions, whose state it shares; it decides nothing about which
+  # steps run.
   #
-  # @return [Lich::Common::Inventory::Item, nil] nil with no read, or when
-  #   the setting names no single worn container
-  def feed_supply_bag
-    feed_container(@theurgy_supply_container)
-  end
+  # Needs from TheurgyActions: #say, #spell_known? and
+  # #missing_item_reason; @theurgy_supply_container.
+  module Supplies
+    # The supply container as the startup inventory read lists it: the one
+    # worn container theurgy_supply_container names (DRCI.worn_ref), when it
+    # is open and a get by id reaches into it. Nil sends lookups back to the
+    # name-based commands: no read, a setting that names no single worn
+    # container, or a closed, locked or eddy-like container (its contents
+    # unknown, or out of reach of a get by id). With a read, says once why it
+    # is nil ({#supply_bag_unusable}).
+    #
+    # @return [Lich::Common::Inventory::Item, nil]
+    def supply_bag
+      return nil unless @snapshot
 
-  # The startup read's item for the one worn container a setting names
-  # (DRCI.worn_ref), usable or not.
-  #
-  # @param name [String, nil] the container as the setting names it, e.g.
-  #   "watersilk bag"
-  # @return [Lich::Common::Inventory::Item, nil] nil with no read, or when
-  #   the name means no single worn container
-  def feed_container(name)
-    id = DRCI.worn_ref(name).to_s[/\A#(\d+)\z/, 1]
-    id && @snapshot && @snapshot[id]
-  end
+      bag = feed_supply_bag
+      reason = supply_bag_unusable(bag)
+      return bag unless reason
 
-  # Whether a get by id reaches into a container the read lists: it is
-  # open, and not reached another way (like an eddy).
-  #
-  # @param bag [Lich::Common::Inventory::Item, nil]
-  # @return [Boolean] false for nil
-  def reachable_bag?(bag)
-    !bag.nil? && !bag_shut(bag) && bag.in_selector.nil?
-  end
+      say("#{reason}; looking for supplies by name instead.") unless @supply_bag_reason_said
+      @supply_bag_reason_said = true
+      nil
+    end
 
-  # Whether the read shows a container shut, so nothing in it can be got
-  # until it is opened.
-  #
-  # @param bag [Lich::Common::Inventory::Item, nil]
-  # @return [String, nil] "closed" or "locked"; nil when it is open (or nil)
-  def bag_shut(bag)
-    return nil unless bag
-    return 'closed' if bag.closed?
+    # The startup read's item for the one worn container
+    # theurgy_supply_container names (DRCI.worn_ref), usable or not.
+    #
+    # @return [Lich::Common::Inventory::Item, nil] nil with no read, or when
+    #   the setting names no single worn container
+    def feed_supply_bag
+      feed_container(@theurgy_supply_container)
+    end
 
-    'locked' if bag.opaque?
-  end
+    # The startup read's item for the one worn container a setting names
+    # (DRCI.worn_ref), usable or not.
+    #
+    # @param name [String, nil] the container as the setting names it, e.g.
+    #   "watersilk bag"
+    # @return [Lich::Common::Inventory::Item, nil] nil with no read, or when
+    #   the name means no single worn container
+    def feed_container(name)
+      id = DRCI.worn_ref(name).to_s[/\A#(\d+)\z/, 1]
+      id && @snapshot && @snapshot[id]
+    end
 
-  # Why the startup read's supply container can't answer lookups.
-  #
-  # @param bag [Lich::Common::Inventory::Item, nil] the read's item for the
-  #   worn container the setting names; nil when none is
-  # @return [String, nil] the reason, without a full stop; nil when it can
-  def supply_bag_unusable(bag)
-    where = "your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
-    if @theurgy_supply_container.to_s.strip.empty?
-      "#{SUPPLY_SETTING} is not set"
-    elsif bag.nil?
-      "the inventory feed shows no single worn #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
-    elsif (shut = bag_shut(bag))
-      "the inventory feed can't see into #{where}: it is #{shut}"
-    elsif !bag.in_selector.nil?
-      "the inventory feed can't reach into #{where}: it is reached another way, like an eddy"
+    # Whether a get by id reaches into a container the read lists: it is
+    # open, and not reached another way (like an eddy).
+    #
+    # @param bag [Lich::Common::Inventory::Item, nil]
+    # @return [Boolean] false for nil
+    def reachable_bag?(bag)
+      !bag.nil? && !bag_shut(bag) && bag.in_selector.nil?
+    end
+
+    # Whether the read shows a container shut, so nothing in it can be got
+    # until it is opened.
+    #
+    # @param bag [Lich::Common::Inventory::Item, nil]
+    # @return [String, nil] "closed" or "locked"; nil when it is open (or nil)
+    def bag_shut(bag)
+      return nil unless bag
+      return 'closed' if bag.closed?
+
+      'locked' if bag.opaque?
+    end
+
+    # Why the startup read's supply container can't answer lookups.
+    #
+    # @param bag [Lich::Common::Inventory::Item, nil] the read's item for the
+    #   worn container the setting names; nil when none is
+    # @return [String, nil] the reason, without a full stop; nil when it can
+    def supply_bag_unusable(bag)
+      where = "your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
+      if @theurgy_supply_container.to_s.strip.empty?
+        "#{SUPPLY_SETTING} is not set"
+      elsif bag.nil?
+        "the inventory feed shows no single worn #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
+      elsif (shut = bag_shut(bag))
+        "the inventory feed can't see into #{where}: it is #{shut}"
+      elsif !bag.in_selector.nil?
+        "the inventory feed can't reach into #{where}: it is reached another way, like an eddy"
+      end
+    end
+
+    # The ids of the items a name means directly in the supply container, in
+    # the startup read (lich-5's DRCI.carried_named rule: the name's last
+    # word is the noun, each other word a word of the item's full name), less
+    # the ids a get has found gone ({#gone_ids}). As old as that read: it
+    # can't list what shopping bought.
+    #
+    # @param name [String] e.g. "golden parchment"
+    # @return [Array<String>, nil] ids without "#"; nil when the read can't
+    #   answer ({#supply_bag})
+    def supply_ids(name)
+      bag = supply_bag
+      return nil unless bag
+
+      ids_in(bag, name)
+    end
+
+    # The ids of the items a name means directly in a container, in the
+    # startup read (the DRCI.carried_named rule, see {#supply_ids}), less
+    # {#gone_ids}.
+    #
+    # @param bag [Lich::Common::Inventory::Item] the container
+    # @param name [String] e.g. "prayer tapestry"
+    # @return [Array<String>] ids without "#"
+    def ids_in(bag, name)
+      DRCI.carried_named(name, snapshot: @snapshot).select { |item| item.parent_item&.id == bag.id }.map(&:id) - gone_ids
+    end
+
+    # The ids of the items a name means that a get by id reaches anywhere on
+    # the character ({#carried_named_on_person}), in the startup read, less
+    # {#gone_ids}.
+    #
+    # @param name [String] e.g. "prayer chain"
+    # @return [Array<String>, nil] ids without "#"; nil with no read
+    def carried_ids(name)
+      return nil unless @snapshot
+
+      carried_named_on_person(name).map(&:id) - gone_ids
+    end
+
+    # The items a name means that a get by id reaches on the character, in
+    # the startup read: lich-5's DRCI.carried_named (in hand, or directly in
+    # an open container), less those not on the character ({#carried_item?}).
+    # carried_named takes an item in any open container, one lying in the
+    # room too, and a get by id would pick that one up.
+    #
+    # @param name [String] e.g. "prayer chain"
+    # @return [Array<Lich::Common::Inventory::Item>]
+    def carried_named_on_person(name)
+      DRCI.carried_named(name, snapshot: @snapshot).select { |item| carried_item?(item) }
+    end
+
+    # The ids of the worn items a name means, in the startup read.
+    #
+    # @param name [String] e.g. "prayer chain"
+    # @return [Array<String>, nil] ids without "#"; nil with no read
+    def worn_ids(name)
+      return nil unless @snapshot
+
+      @snapshot.worn.select { |item| feed_named?(item, name) }.map(&:id)
+    end
+
+    # The ids of the items a name means in reach or worn, in the startup read.
+    #
+    # @param name [String]
+    # @return [Array<String>, nil] nil with no read
+    def on_person_ids(name)
+      carried = carried_ids(name)
+      carried && (carried + worn_ids(name)).uniq
+    end
+
+    # Whether a name means a feed item, by the name rule of lich-5's
+    # DRCI.carried_named, for any item in the read (carried_named only returns
+    # items in hand or in reach): a leading article is dropped, the name's
+    # last word is the item's noun, a trailing "s" aside, and each other word
+    # is a word of its full name (DRCI.feed_full_name). "prayer chain" means
+    # "a pale silver prayer bead chain".
+    #
+    # @param item [Lich::Common::Inventory::Item]
+    # @param name [String]
+    # @return [Boolean]
+    def feed_named?(item, name)
+      words = name.to_s.strip.sub(DRCI::FEED_NAME_ARTICLE, '').downcase.split
+      return false if words.empty?
+
+      item.noun.to_s.downcase.delete_suffix('s') == words.last.delete_suffix('s') &&
+        (words[0..-2] - DRCI.feed_full_name(item).split).empty?
+    end
+
+    # Whether the startup read shows an item by that name on the character
+    # where a get by id doesn't reach it (worn, or in a closed or eddy-like
+    # container), so only a get by name can find it.
+    #
+    # @param name [String]
+    # @yieldparam item [Lich::Common::Inventory::Item] a candidate, when a
+    #   block is given
+    # @yieldreturn [Boolean] whether it is the item wanted (e.g. a pilgrim
+    #   badge, not any badge)
+    # @return [Boolean] false with no read
+    def carried_out_of_reach?(name)
+      return false unless @snapshot
+
+      reached = carried_named_on_person(name).map(&:id)
+      @snapshot.all.any? do |item|
+        feed_named?(item, name) && (!block_given? || yield(item)) && !reached.include?(item.id) && carried_item?(item)
+      end
+    end
+
+    # Whether a feed item is on the character: its outermost container (or
+    # the item itself) is worn or held, not on the ground.
+    #
+    # @param item [Lich::Common::Inventory::Item]
+    # @return [Boolean]
+    def carried_item?(item)
+      root = item
+      MAX_TREE_DEPTH.times do
+        break unless root.parent_item
+
+        root = root.parent_item
+      end
+      root.worn? || root.held?
+    end
+
+    # Whether an item is at hand (flint, for lighting): the startup read
+    # lists it in reach, or, failing that, a TAP finds it (it may have been
+    # bought since).
+    #
+    # @param name [String] e.g. "flint"
+    # @return [Boolean]
+    def at_hand?(name)
+      carried_ids(name)&.any? || DRCI.exists?(name)
+    end
+
+    # Whether an item is in the supply container: yes, with no command, when
+    # the startup inventory read lists one there ({#supply_ids}); else by TAP,
+    # as the read can't see what shopping added. When the spell that could
+    # stand in for it is unknown, a miss is tapped again before it counts: a
+    # TAP whose reply is lost reads as a miss, and that miss drops the step
+    # for the whole run.
+    #
+    # @param item_name [String] the item, e.g. "holy oil"
+    # @param without [String] the spell that would do without the item
+    # @return [Boolean] true when the read lists the item or TAP finds it
+    def in_supply_container?(item_name, without:)
+      return true if supply_ids(item_name)&.any?
+      return true if DRCI.inside?(item_name, supply_ref)
+      return false if spell_known?(without)
+
+      DRCI.inside?(item_name, supply_ref)
+    end
+
+    # Ids from the startup read that a get found gone (used up, or merged
+    # into another stack), so nothing tries them again this run.
+    #
+    # @return [Array<String>] ids without "#"
+    def gone_ids
+      @gone_ids ||= []
+    end
+
+    # How commands name the supply container: by the id of the one worn
+    # container theurgy_supply_container names (DRCI.worn_ref), so another
+    # container of that name can't take its place; else the setting as it is.
+    #
+    # @return [String, nil] "#<id>", or the setting
+    def supply_ref
+      container_ref(@theurgy_supply_container)
+    end
+
+    # How commands name a container a setting names: by the id of the one
+    # worn container of that name (DRCI.worn_ref), else the setting as it is.
+    #
+    # @param name [String, nil] the container as the setting names it
+    # @return [String, nil] "#<id>", or +name+
+    def container_ref(name)
+      ref = DRCI.worn_ref(name)
+      ref.to_s.start_with?('#') ? ref : name
+    end
+
+    # Whether both hands hold something, so no get can work (DRC.left_hand
+    # and DRC.right_hand; sends nothing).
+    #
+    # @return [Boolean]
+    def hands_full?
+      !DRC.left_hand.nil? && !DRC.right_hand.nil?
+    end
+
+    # Gets the first item of these ids into a hand. An id whose get fails is
+    # added to {#gone_ids} only when a TAP of it then misses too
+    # (DRCI.exists?): lich-5's get only reports whether the item reached a
+    # hand, and a get can fail with the item still there. Tries nothing when
+    # both hands are full ({#hands_full?}).
+    #
+    # @param ids [Array<String>, nil] ids without "#"
+    # @return [String, nil] "#<id>" of the item got; nil when none was
+    def get_by_id(ids)
+      return nil if hands_full?
+
+      Array(ids).each do |id|
+        return "##{id}" if DRCI.get_item?("##{id}")
+
+        gone_ids << id unless DRCI.exists?("##{id}")
+      end
+      nil
+    end
+
+    # Gets an item by name from the supply container ({#supply_ref}).
+    #
+    # @param name [String] e.g. "wine"
+    # @return [String, nil] the name when the get worked; nil when it didn't
+    def get_by_name(name)
+      DRCI.get_item?(name, supply_ref) ? name : nil
+    end
+
+    # Gets a supply into a hand, saying nothing: by each id the startup read
+    # lists in the supply container, then by name from it (what shopping
+    # bought, or no read). Tries nothing when both hands are full.
+    #
+    # @param name [String] the item, e.g. "wine"
+    # @param ids [Array<String>, nil] the ids to try; {#supply_ids} of +name+
+    #   unless given
+    # @param by_name [String] the name the get by name uses
+    # @return [String, nil] how to name the item in hand: "#<id>", or +name+;
+    #   nil when it could not be got
+    def fetch_supply(name, ids: supply_ids(name), by_name: name)
+      return nil if hands_full?
+
+      get_by_id(ids) || (get_by_name(by_name) && name)
+    end
+
+    # Gets a supply into a hand ({#fetch_supply}). When that fails, says why:
+    # both hands are full; or the read lists the item there but it couldn't be
+    # got; or there is none. Each names where theurgy looked and the setting
+    # that names that place.
+    #
+    # @param name [String] the item, e.g. "wine"
+    # @param step [String] the step that needs it, for the message, e.g.
+    #   "the wine ritual"
+    # @param ids [Array<String>, nil] the ids to try; {#supply_ids} of +name+
+    #   unless given
+    # @param by_name [String] the name the get by name uses
+    # @return [String, nil] how to name the item in hand: "#<id>", or +name+;
+    #   nil when it could not be got (message printed)
+    # @example
+    #   get_supply('wine', 'the wine ritual') #=> "#80002"
+    def get_supply(name, step, ids: supply_ids(name), by_name: name)
+      ref = fetch_supply(name, ids: ids, by_name: by_name)
+      return ref if ref
+
+      say("skipping #{step}: #{unget_reason(name, ids)}")
+      nil
+    end
+
+    # Why a supply couldn't be got ({#get_supply}): both hands are full; the
+    # read shows the supply container closed or locked (open it, don't
+    # restock); every id is gone, or there were none (there is none); or the
+    # read lists it there but the get failed.
+    #
+    # @param name [String] the item, e.g. "wine"
+    # @param ids [Array<String>, nil] the ids that were tried
+    # @return [String] the reason, ending in a full stop
+    def unget_reason(name, ids)
+      return "both your hands are full, so the #{name} can't be got." if hands_full?
+
+      where = "your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
+      shut = bag_shut(feed_supply_bag)
+      return "couldn't get the #{name} from #{where}: it is #{shut}." if shut
+      return missing_item_reason(name) if (Array(ids) - gone_ids).empty?
+
+      "couldn't get the #{name} from #{where}."
+    end
+
+    # Puts an item in hand back in the supply container ({#supply_ref}).
+    #
+    # @param ref [String] "#<id>" or a name, as {#get_supply} gave it
+    # @return [Boolean] true when the put worked
+    def put_supply(ref)
+      DRCI.put_away_item?(ref, supply_ref)
+    end
+
+    # Puts an item a step took out back in the supply container
+    # ({#put_supply}), and says so when the PUT fails, naming the item, the
+    # container and the step, so an item left in a hand is not a mystery
+    # later. For an item the step may have used up (the last part of the
+    # oil, the last of the wine), pass may_be_used_up: a failed PUT is then
+    # said only when the item is still in a hand (DRCI.in_hands?, which
+    # sends nothing), as a used-up item has nothing to put back.
+    #
+    # @param ref [String] "#<id>" or a name, as the get gave it
+    # @param name [String] the item as the message names it, e.g. "pilgrim
+    #   badge"
+    # @param step [String] the step that took it out, e.g. "the pray_badge
+    #   ritual"
+    # @param may_be_used_up [Boolean] whether the step may have used the
+    #   item up
+    # @return [Boolean] true when the put worked; false otherwise (message
+    #   printed, unless may_be_used_up and the item is in no hand)
+    # @note Sends PUT.
+    def put_supply_back(ref, name, step, may_be_used_up: false)
+      return true if put_supply(ref)
+      return false if may_be_used_up && !DRCI.in_hands?(ref)
+
+      say("couldn't put your #{name} back in your #{@theurgy_supply_container} (#{SUPPLY_SETTING}) after #{step}; " \
+          'check your hands.')
+      false
+    end
+
+    # How to name the held item a name means: "#<id>" when one hand holds
+    # it (DRCI.held_id, which sends nothing), else the name.
+    #
+    # @param name [String] e.g. "wine"
+    # @return [String]
+    def held_ref(name)
+      id = DRCI.held_id(name)
+      id ? "##{id}" : name
+    end
+
+    # How many of a supply there are, from the startup inventory read: the
+    # parts of each stack in the supply container, each counted by its id
+    # (DRCI.count_item_parts("#<id>"), which reads "There are seven parts
+    # left of the burnt incense."), or the number of items there; for an
+    # item kept anywhere (the prayer chain), those in reach plus those worn,
+    # or 1 when there are none of those but the read shows one where only a
+    # get by name reaches it (a closed bag), as {#get_prayer_chain?} would.
+    # Counts by name ({#count_by_name}) when the read can't answer. An item
+    # used from wherever it is at hand (flint) counts 1 when the supply
+    # container holds none but one is at hand ({#at_hand?}).
+    #
+    # @param item [Hash] :name, and optionally :stackable, :any_container,
+    #   :at_hand, :count_name
+    # @return [Integer]
+    def count(item)
+      found = count_where_kept(item)
+      return found unless found.zero? && item[:at_hand]
+
+      at_hand?(item[:name]) ? 1 : 0
+    end
+
+    # {#count} without the at-hand fallback: the supply container, or for an
+    # item kept anywhere, the character.
+    #
+    # @param item [Hash] as in {#count}
+    # @return [Integer]
+    def count_where_kept(item)
+      ids = item[:any_container] ? on_person_ids(item[:name]) : supply_ids(item[:name])
+      return count_by_name(item) if ids.nil?
+      return 1 if ids.empty? && item[:any_container] && carried_out_of_reach?(item[:name])
+
+      item[:stackable] ? ids.sum { |id| stack_parts(id) } : ids.size
+    end
+
+    # The parts left in one stack the startup read lists
+    # (DRCI.count_item_parts("#<id>"), which reads "There are seven parts left
+    # of the burnt incense."), counted once a run: the startup count's
+    # number, so shopping can take one stack's parts out of it.
+    #
+    # @param id [String] the stack's id, without "#"
+    # @return [Integer]
+    # @note Sends COUNT the first time for an id.
+    def stack_parts(id)
+      @stack_parts ||= {}
+      @stack_parts[id] ||= DRCI.count_item_parts("##{id}")
+    end
+
+    # How many of a supply there are, by name: COUNT for stackables, RUMMAGE
+    # of the supply container otherwise, TAP then RUMMAGE for an item kept
+    # anywhere, which counts 1 when that finds none but it is worn (a worn
+    # prayer chain's TAP doesn't say "inside your").
+    #
+    # @param item [Hash] as in {#count}
+    # @return [Integer]
+    def count_by_name(item)
+      if item[:stackable]
+        if item[:any_container]
+          DRCI.count_item_parts(item[:name])
+        else
+          DRCI.count_item_parts("#{item[:name]} in my #{@theurgy_supply_container}")
+        end
+      elsif item[:any_container]
+        found = DRCI.count_items(item[:name])
+        found.zero? && DRCI.wearing?(item[:name]) ? 1 : found
+      else
+        DRCI.count_items_in_container(item[:count_name] || item[:name], @theurgy_supply_container)
+      end
     end
   end
 
-  # The ids of the items a name means directly in the supply container, in
-  # the startup read (lich-5's DRCI.carried_named rule: the name's last
-  # word is the noun, each other word a word of the item's full name), less
-  # the ids a get has found gone ({#gone_ids}). As old as that read: it
-  # can't list what shopping bought.
-  #
-  # @param name [String] e.g. "golden parchment"
-  # @return [Array<String>, nil] ids without "#"; nil when the read can't
-  #   answer ({#supply_bag})
-  def supply_ids(name)
-    bag = supply_bag
-    return nil unless bag
-
-    ids_in(bag, name)
-  end
-
-  # The ids of the items a name means directly in a container, in the
-  # startup read (the DRCI.carried_named rule, see {#supply_ids}), less
-  # {#gone_ids}.
-  #
-  # @param bag [Lich::Common::Inventory::Item] the container
-  # @param name [String] e.g. "prayer tapestry"
-  # @return [Array<String>] ids without "#"
-  def ids_in(bag, name)
-    DRCI.carried_named(name, snapshot: @snapshot).select { |item| item.parent_item&.id == bag.id }.map(&:id) - gone_ids
-  end
-
-  # The ids of the items a name means that a get by id reaches anywhere on
-  # the character ({#carried_named_on_person}), in the startup read, less
-  # {#gone_ids}.
-  #
-  # @param name [String] e.g. "prayer chain"
-  # @return [Array<String>, nil] ids without "#"; nil with no read
-  def carried_ids(name)
-    return nil unless @snapshot
-
-    carried_named_on_person(name).map(&:id) - gone_ids
-  end
-
-  # The items a name means that a get by id reaches on the character, in
-  # the startup read: lich-5's DRCI.carried_named (in hand, or directly in
-  # an open container), less those not on the character ({#carried_item?}).
-  # carried_named takes an item in any open container, one lying in the
-  # room too, and a get by id would pick that one up.
-  #
-  # @param name [String] e.g. "prayer chain"
-  # @return [Array<Lich::Common::Inventory::Item>]
-  def carried_named_on_person(name)
-    DRCI.carried_named(name, snapshot: @snapshot).select { |item| carried_item?(item) }
-  end
-
-  # The ids of the worn items a name means, in the startup read.
-  #
-  # @param name [String] e.g. "prayer chain"
-  # @return [Array<String>, nil] ids without "#"; nil with no read
-  def worn_ids(name)
-    return nil unless @snapshot
-
-    @snapshot.worn.select { |item| feed_named?(item, name) }.map(&:id)
-  end
-
-  # Whether a name means a feed item, by the name rule of lich-5's
-  # DRCI.carried_named, for any item in the read (carried_named only returns
-  # items in hand or in reach): a leading article is dropped, the name's
-  # last word is the item's noun, a trailing "s" aside, and each other word
-  # is a word of its full name (DRCI.feed_full_name). "prayer chain" means
-  # "a pale silver prayer bead chain".
-  #
-  # @param item [Lich::Common::Inventory::Item]
-  # @param name [String]
-  # @return [Boolean]
-  def feed_named?(item, name)
-    words = name.to_s.strip.sub(DRCI::FEED_NAME_ARTICLE, '').downcase.split
-    return false if words.empty?
-
-    item.noun.to_s.downcase.delete_suffix('s') == words.last.delete_suffix('s') &&
-      (words[0..-2] - DRCI.feed_full_name(item).split).empty?
-  end
-
-  # Whether the startup read shows an item by that name on the character
-  # where a get by id doesn't reach it (worn, or in a closed or eddy-like
-  # container), so only a get by name can find it.
-  #
-  # @param name [String]
-  # @yieldparam item [Lich::Common::Inventory::Item] a candidate, when a
-  #   block is given
-  # @yieldreturn [Boolean] whether it is the item wanted (e.g. a pilgrim
-  #   badge, not any badge)
-  # @return [Boolean] false with no read
-  def carried_out_of_reach?(name)
-    return false unless @snapshot
-
-    reached = carried_named_on_person(name).map(&:id)
-    @snapshot.all.any? do |item|
-      feed_named?(item, name) && (!block_given? || yield(item)) && !reached.include?(item.id) && carried_item?(item)
-    end
-  end
-
-  # Whether a feed item is on the character: its outermost container (or
-  # the item itself) is worn or held, not on the ground.
-  #
-  # @param item [Lich::Common::Inventory::Item]
-  # @return [Boolean]
-  def carried_item?(item)
-    root = item
-    MAX_TREE_DEPTH.times do
-      break unless root.parent_item
-
-      root = root.parent_item
-    end
-    root.worn? || root.held?
-  end
-
-  # Ids from the startup read that a get found gone (used up, or merged
-  # into another stack), so nothing tries them again this run.
-  #
-  # @return [Array<String>] ids without "#"
-  def gone_ids
-    @gone_ids ||= []
-  end
-
-  # How commands name the supply container: by the id of the one worn
-  # container theurgy_supply_container names (DRCI.worn_ref), so another
-  # container of that name can't take its place; else the setting as it is.
-  #
-  # @return [String, nil] "#<id>", or the setting
-  def supply_ref
-    container_ref(@theurgy_supply_container)
-  end
-
-  # How commands name a container a setting names: by the id of the one
-  # worn container of that name (DRCI.worn_ref), else the setting as it is.
-  #
-  # @param name [String, nil] the container as the setting names it
-  # @return [String, nil] "#<id>", or +name+
-  def container_ref(name)
-    ref = DRCI.worn_ref(name)
-    ref.to_s.start_with?('#') ? ref : name
-  end
-
-  # Whether both hands hold something, so no get can work (DRC.left_hand
-  # and DRC.right_hand; sends nothing).
-  #
-  # @return [Boolean]
-  def hands_full?
-    !DRC.left_hand.nil? && !DRC.right_hand.nil?
-  end
-
-  # Gets the first item of these ids into a hand. An id whose get fails is
-  # added to {#gone_ids} only when a TAP of it then misses too
-  # (DRCI.exists?): lich-5's get only reports whether the item reached a
-  # hand, and a get can fail with the item still there. Tries nothing when
-  # both hands are full ({#hands_full?}).
-  #
-  # @param ids [Array<String>, nil] ids without "#"
-  # @return [String, nil] "#<id>" of the item got; nil when none was
-  def get_by_id(ids)
-    return nil if hands_full?
-
-    Array(ids).each do |id|
-      return "##{id}" if DRCI.get_item?("##{id}")
-
-      gone_ids << id unless DRCI.exists?("##{id}")
-    end
-    nil
-  end
-
-  # Gets an item by name from the supply container ({#supply_ref}).
-  #
-  # @param name [String] e.g. "wine"
-  # @return [String, nil] the name when the get worked; nil when it didn't
-  def get_by_name(name)
-    DRCI.get_item?(name, supply_ref) ? name : nil
-  end
-
-  # Gets a supply into a hand, saying nothing: by each id the startup read
-  # lists in the supply container, then by name from it (what shopping
-  # bought, or no read). Tries nothing when both hands are full.
-  #
-  # @param name [String] the item, e.g. "wine"
-  # @param ids [Array<String>, nil] the ids to try; {#supply_ids} of +name+
-  #   unless given
-  # @param by_name [String] the name the get by name uses
-  # @return [String, nil] how to name the item in hand: "#<id>", or +name+;
-  #   nil when it could not be got
-  def fetch_supply(name, ids: supply_ids(name), by_name: name)
-    return nil if hands_full?
-
-    get_by_id(ids) || (get_by_name(by_name) && name)
-  end
-
-  # Gets a supply into a hand ({#fetch_supply}). When that fails, says why:
-  # both hands are full; or the read lists the item there but it couldn't be
-  # got; or there is none. Each names where theurgy looked and the setting
-  # that names that place.
-  #
-  # @param name [String] the item, e.g. "wine"
-  # @param step [String] the step that needs it, for the message, e.g.
-  #   "the wine ritual"
-  # @param ids [Array<String>, nil] the ids to try; {#supply_ids} of +name+
-  #   unless given
-  # @param by_name [String] the name the get by name uses
-  # @return [String, nil] how to name the item in hand: "#<id>", or +name+;
-  #   nil when it could not be got (message printed)
-  # @example
-  #   get_supply('wine', 'the wine ritual') #=> "#80002"
-  def get_supply(name, step, ids: supply_ids(name), by_name: name)
-    ref = fetch_supply(name, ids: ids, by_name: by_name)
-    return ref if ref
-
-    say("skipping #{step}: #{unget_reason(name, ids)}")
-    nil
-  end
-
-  # Why a supply couldn't be got ({#get_supply}): both hands are full; the
-  # read shows the supply container closed or locked (open it, don't
-  # restock); every id is gone, or there were none (there is none); or the
-  # read lists it there but the get failed.
-  #
-  # @param name [String] the item, e.g. "wine"
-  # @param ids [Array<String>, nil] the ids that were tried
-  # @return [String] the reason, ending in a full stop
-  def unget_reason(name, ids)
-    return "both your hands are full, so the #{name} can't be got." if hands_full?
-
-    where = "your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
-    shut = bag_shut(feed_supply_bag)
-    return "couldn't get the #{name} from #{where}: it is #{shut}." if shut
-    return missing_item_reason(name) if (Array(ids) - gone_ids).empty?
-
-    "couldn't get the #{name} from #{where}."
-  end
-
-  # Puts an item in hand back in the supply container ({#supply_ref}).
-  #
-  # @param ref [String] "#<id>" or a name, as {#get_supply} gave it
-  # @return [Boolean] true when the put worked
-  def put_supply(ref)
-    DRCI.put_away_item?(ref, supply_ref)
-  end
-
-  # Puts an item a step took out back in the supply container
-  # ({#put_supply}), and says so when the PUT fails, naming the item, the
-  # container and the step, so an item left in a hand is not a mystery
-  # later. For an item the step may have used up (the last part of the
-  # oil, the last of the wine), pass may_be_used_up: a failed PUT is then
-  # said only when the item is still in a hand (DRCI.in_hands?, which
-  # sends nothing), as a used-up item has nothing to put back.
-  #
-  # @param ref [String] "#<id>" or a name, as the get gave it
-  # @param name [String] the item as the message names it, e.g. "pilgrim
-  #   badge"
-  # @param step [String] the step that took it out, e.g. "the pray_badge
-  #   ritual"
-  # @param may_be_used_up [Boolean] whether the step may have used the
-  #   item up
-  # @return [Boolean] true when the put worked; false otherwise (message
-  #   printed, unless may_be_used_up and the item is in no hand)
-  # @note Sends PUT.
-  def put_supply_back(ref, name, step, may_be_used_up: false)
-    return true if put_supply(ref)
-    return false if may_be_used_up && !DRCI.in_hands?(ref)
-
-    say("couldn't put your #{name} back in your #{@theurgy_supply_container} (#{SUPPLY_SETTING}) after #{step}; " \
-        'check your hands.')
-    false
-  end
-
-  # How to name the held item a name means: "#<id>" when one hand holds
-  # it (DRCI.held_id, which sends nothing), else the name.
-  #
-  # @param name [String] e.g. "wine"
-  # @return [String]
-  def held_ref(name)
-    id = DRCI.held_id(name)
-    id ? "##{id}" : name
-  end
+  drop_stale_copies_of Supplies
+  include Supplies
 
   # The rituals the run may plan: every one {#all_rituals} offers here,
   # less those theurgy_blacklist names, and only those theurgy_whitelist
@@ -1823,161 +1939,119 @@ class TheurgyActions
     @communes.select { |c| commune_ready?(c) }.map { |c| c[:name].to_s.capitalize }
   end
 
-  # How many of a supply there are, from the startup inventory read: the
-  # parts of each stack in the supply container, each counted by its id
-  # (DRCI.count_item_parts("#<id>"), which reads "There are seven parts
-  # left of the burnt incense."), or the number of items there; for an
-  # item kept anywhere (the prayer chain), those in reach plus those worn,
-  # or 1 when there are none of those but the read shows one where only a
-  # get by name reaches it (a closed bag), as {#get_prayer_chain?} would.
-  # Counts by name ({#count_by_name}) when the read can't answer. An item
-  # used from wherever it is at hand (flint) counts 1 when the supply
-  # container holds none but one is at hand ({#at_hand?}).
+  # The water_holder (the container of holy water the holy water steps
+  # sprinkle or clean with): whether one is set, getting it from the
+  # supply container and putting it back by the id it was got by
+  # ({#with_water_holder}, the one get-use-put the steps share), and
+  # whether it holds holy water. Mixed into TheurgyActions, whose state it
+  # shares; its gets and puts go through TheurgyActions::Supplies.
   #
-  # @param item [Hash] :name, and optionally :stackable, :any_container,
-  #   :at_hand, :count_name
-  # @return [Integer]
-  def count(item)
-    found = count_where_kept(item)
-    return found unless found.zero? && item[:at_hand]
+  # Needs from TheurgyActions: #say and Supplies; @water_holder and
+  # @theurgy_supply_container.
+  module WaterHolder
+    # Whether water_holder names a container.
+    #
+    # @return [Boolean]
+    def water_holder_set?
+      !@water_holder.to_s.strip.empty?
+    end
 
-    at_hand?(item[:name]) ? 1 : 0
-  end
+    # Gets the water_holder from the supply container ({#get_supply}): by the
+    # id the startup read lists there, else by name (no read, or the id's get
+    # failed). When it can't be got, says so, naming the step.
+    #
+    # @param step [String] the step that needs it, for the message, e.g.
+    #   "the clean_altar ritual"
+    # @return [String, nil] "#<id>" or the setting when in hand; nil when not
+    #   (message printed)
+    # @note Sends GET (and TAP for an id whose get fails, see {#get_by_id}).
+    def get_water_holder(step)
+      @water_holder_ref = get_supply(@water_holder, step)
+    end
 
-  # {#count} without the at-hand fallback: the supply container, or for an
-  # item kept anywhere, the character.
-  #
-  # @param item [Hash] as in {#count}
-  # @return [Integer]
-  def count_where_kept(item)
-    ids = item[:any_container] ? on_person_ids(item[:name]) : supply_ids(item[:name])
-    return count_by_name(item) if ids.nil?
-    return 1 if ids.empty? && item[:any_container] && carried_out_of_reach?(item[:name])
+    # Puts the water_holder back in the supply container: by the id
+    # {#get_water_holder} got it by, else by name. Says so when the PUT fails.
+    #
+    # @param step [String] the step that held it, for the message
+    # @return [Boolean] true when the put worked; false otherwise (message
+    #   printed)
+    def put_water_holder(step)
+      return true if put_supply(@water_holder_ref || @water_holder)
 
-    item[:stackable] ? ids.sum { |id| stack_parts(id) } : ids.size
-  end
+      say("couldn't put your #{@water_holder} (#{WATER_HOLDER_SETTING}) back in your #{@theurgy_supply_container} " \
+          "(#{SUPPLY_SETTING}) after #{step}.")
+      false
+    end
 
-  # The parts left in one stack the startup read lists
-  # (DRCI.count_item_parts("#<id>"), which reads "There are seven parts left
-  # of the burnt incense."), counted once a run: the startup count's
-  # number, so shopping can take one stack's parts out of it.
-  #
-  # @param id [String] the stack's id, without "#"
-  # @return [Integer]
-  # @note Sends COUNT the first time for an id.
-  def stack_parts(id)
-    @stack_parts ||= {}
-    @stack_parts[id] ||= DRCI.count_item_parts("##{id}")
-  end
+    # Gets the water_holder ({#get_water_holder}), runs the block with it in
+    # hand, and puts it back ({#put_water_holder}).
+    #
+    # @param step [String] the step that holds it, for messages
+    # @yield the step's commands, with the holder in hand
+    # @yieldreturn [Object] the step's result with the holder in hand
+    # @return [Object, nil] what the block returned; nil when the holder
+    #   couldn't be got (message printed; the block didn't run)
+    def with_water_holder(step)
+      return nil unless get_water_holder(step)
 
-  # The ids of the items a name means in reach or worn, in the startup read.
-  #
-  # @param name [String]
-  # @return [Array<String>, nil] nil with no read
-  def on_person_ids(name)
-    carried = carried_ids(name)
-    carried && (carried + worn_ids(name)).uniq
-  end
+      result = yield
+      put_water_holder(step)
+      result
+    end
 
-  # How many of a supply there are, by name: COUNT for stackables, RUMMAGE
-  # of the supply container otherwise, TAP then RUMMAGE for an item kept
-  # anywhere, which counts 1 when that finds none but it is worn (a worn
-  # prayer chain's TAP doesn't say "inside your").
-  #
-  # @param item [Hash] as in {#count}
-  # @return [Integer]
-  def count_by_name(item)
-    if item[:stackable]
-      if item[:any_container]
-        DRCI.count_item_parts(item[:name])
-      else
-        DRCI.count_item_parts("#{item[:name]} in my #{@theurgy_supply_container}")
-      end
-    elsif item[:any_container]
-      found = DRCI.count_items(item[:name])
-      found.zero? && DRCI.wearing?(item[:name]) ? 1 : found
-    else
-      DRCI.count_items_in_container(item[:count_name] || item[:name], @theurgy_supply_container)
+    # Gets the water_holder for the Eluned commune, saying nothing
+    # ({#fetch_supply}); when it can't be got, says the commune goes ahead
+    # without it.
+    #
+    # @return [String, nil] "#<id>" or the setting when in hand; nil when not
+    #   (message printed)
+    def fetch_water_holder_for_eluned
+      @water_holder_ref = fetch_supply(@water_holder)
+      return @water_holder_ref if @water_holder_ref
+
+      say("communing with Eluned without your #{@water_holder} (#{WATER_HOLDER_SETTING}): " \
+          "#{unget_reason(@water_holder, supply_ids(@water_holder))}")
+      nil
+    end
+
+    # Whether the water_holder holds holy water: gets it from the supply
+    # container, taps for holy water in it and puts it back
+    # ({#with_water_holder}).
+    #
+    # @param step [String] the step that asks, for messages
+    # @return [Boolean, nil] true when the TAP finds holy water; false when
+    #   it doesn't; nil when the holder couldn't be got (message printed)
+    # @note Sends GET, TAP and PUT.
+    def holy_water?(step)
+      with_water_holder(step) { DRCI.inside?('holy water', @water_holder) }
+    end
+
+    # Whether the startup read proves the water_holder is not in the supply
+    # container: the read answers and lists none there (less {#gone_ids}),
+    # and the hands were free, so the get by id and by name were both tried
+    # ({#fetch_supply}). Sends nothing.
+    #
+    # @return [Boolean]
+    def water_holder_absent?
+      !hands_full? && supply_ids(@water_holder)&.empty? == true
+    end
+
+    # Whether a step that uses holy water can go ahead ({#holy_water?}):
+    # says why not when the holder can't be got or has no holy water.
+    #
+    # @param step [String] the step, for the message, e.g.
+    #   "the clean_altar ritual"
+    # @return [Boolean] true when the holder holds holy water; false otherwise
+    #   (message printed)
+    def holy_water_ready?(step)
+      found = holy_water?(step)
+      say("skipping #{step}: your #{@water_holder} (#{WATER_HOLDER_SETTING}) has no holy water.") if found == false
+      found == true
     end
   end
 
-  # Gets the water_holder from the supply container ({#get_supply}): by the
-  # id the startup read lists there, else by name (no read, or the id's get
-  # failed). When it can't be got, says so, naming the step.
-  #
-  # @param step [String] the step that needs it, for the message, e.g.
-  #   "the clean_altar ritual"
-  # @return [String, nil] "#<id>" or the setting when in hand; nil when not
-  #   (message printed)
-  # @note Sends GET (and TAP for an id whose get fails, see {#get_by_id}).
-  def get_water_holder(step)
-    @water_holder_ref = get_supply(@water_holder, step)
-  end
-
-  # Puts the water_holder back in the supply container: by the id
-  # {#get_water_holder} got it by, else by name. Says so when the PUT fails.
-  #
-  # @param step [String] the step that held it, for the message
-  # @return [Boolean] true when the put worked; false otherwise (message
-  #   printed)
-  def put_water_holder(step)
-    return true if put_supply(@water_holder_ref || @water_holder)
-
-    say("couldn't put your #{@water_holder} (#{WATER_HOLDER_SETTING}) back in your #{@theurgy_supply_container} " \
-        "(#{SUPPLY_SETTING}) after #{step}.")
-    false
-  end
-
-  # Gets the water_holder ({#get_water_holder}), runs the block with it in
-  # hand, and puts it back ({#put_water_holder}).
-  #
-  # @param step [String] the step that holds it, for messages
-  # @yield the step's commands, with the holder in hand
-  # @yieldreturn [Object] the step's result with the holder in hand
-  # @return [Object, nil] what the block returned; nil when the holder
-  #   couldn't be got (message printed; the block didn't run)
-  def with_water_holder(step)
-    return nil unless get_water_holder(step)
-
-    result = yield
-    put_water_holder(step)
-    result
-  end
-
-  # Whether the water_holder holds holy water: gets it from the supply
-  # container, taps for holy water in it and puts it back
-  # ({#with_water_holder}).
-  #
-  # @param step [String] the step that asks, for messages
-  # @return [Boolean, nil] true when the TAP finds holy water; false when
-  #   it doesn't; nil when the holder couldn't be got (message printed)
-  # @note Sends GET, TAP and PUT.
-  def holy_water?(step)
-    with_water_holder(step) { DRCI.inside?('holy water', @water_holder) }
-  end
-
-  # Whether the startup read proves the water_holder is not in the supply
-  # container: the read answers and lists none there (less {#gone_ids}),
-  # and the hands were free, so the get by id and by name were both tried
-  # ({#fetch_supply}). Sends nothing.
-  #
-  # @return [Boolean]
-  def water_holder_absent?
-    !hands_full? && supply_ids(@water_holder)&.empty? == true
-  end
-
-  # Whether a step that uses holy water can go ahead ({#holy_water?}):
-  # says why not when the holder can't be got or has no holy water.
-  #
-  # @param step [String] the step, for the message, e.g.
-  #   "the clean_altar ritual"
-  # @return [Boolean] true when the holder holds holy water; false otherwise
-  #   (message printed)
-  def holy_water_ready?(step)
-    found = holy_water?(step)
-    say("skipping #{step}: your #{@water_holder} (#{WATER_HOLDER_SETTING}) has no holy water.") if found == false
-    found == true
-  end
+  drop_stale_copies_of WaterHolder
+  include WaterHolder
 
   # Makes sure the water_holder holds holy water when a planned step uses
   # it ({HOLY_WATER_STEPS}); sends nothing otherwise (Eluned, which only
@@ -2482,12 +2556,7 @@ class TheurgyActions
   def bless_bought(item, shop)
     return unless shop['needs_bless'] && spell_known?('Bless')
 
-    blessed = with_research_paused do
-      DRCA.cast_spell({ 'abbrev'    => 'bless',
-                        'mana'      => 1,
-                        'prep_time' => 2,
-                        'cast'      => "cast my #{item[:name]}" }, @settings)
-    end
+    blessed = cast_bless("my #{item[:name]}")
     say("Bless on the #{item[:name]} you bought failed; it stays unblessed.") unless blessed
   end
 
@@ -2585,287 +2654,404 @@ class TheurgyActions
     false
   end
 
-  # Gets to where a worship ritual is done. With a prayer mat
-  # (theurgy_use_prayer_mat), lays the mat out ({#lay_out_prayer_mat})
-  # unless it already is; else walks to the hometown altar, and says so
-  # when that walk fails.
+  # Where the worship rituals ({MAT_RITUALS}) are done: the prayer mat
+  # (theurgy_use_prayer_mat, prayer_mat), a portable altar laid out in the
+  # mat room and rolled up again, or else the hometown altar. Getting there,
+  # the mat's lifecycle (get, unroll, roll, put away) and its state
+  # (@mat_unrolled, @mat_id, @mat_rituals_skipped), kneeling there, and how
+  # commands and messages name the spot. Mixed into TheurgyActions, whose
+  # state it shares: the rituals call it, Theurgy#clean_up rolls the mat up
+  # through {#roll_prayer_mat}.
   #
-  # @param ritual [Symbol] the ritual about to run, for messages, e.g. :dance
-  # @return [Boolean] true when the ritual can go ahead: at the altar, or
-  #   the mat lies unrolled; false when the walk to the altar failed or the
-  #   mat couldn't be laid out (message printed)
-  def walk_to_altar_or_prayer_mat(ritual)
-    return true if @mat_unrolled
-    return lay_out_prayer_mat(ritual) if @prayer_mat
+  # Needs from TheurgyActions: #say, #game_said, #replied? and
+  # #drop_supplies_only_for, and Supplies; @data, @settings, @snapshot,
+  # @prayer_mat, @prayer_mat_container and @prayer_mat_room (set by
+  # TheurgyActions#initialize). Writes @rituals: a mat that can't be laid
+  # out takes the mat rituals out of the plan.
+  module WorshipSpot
+    # Gets to where a worship ritual is done. With a prayer mat
+    # (theurgy_use_prayer_mat), lays the mat out ({#lay_out_prayer_mat})
+    # unless it already is; else walks to the hometown altar, and says so
+    # when that walk fails.
+    #
+    # @param ritual [Symbol] the ritual about to run, for messages, e.g. :dance
+    # @return [Boolean] true when the ritual can go ahead: at the altar, or
+    #   the mat lies unrolled; false when the walk to the altar failed or the
+    #   mat couldn't be laid out (message printed)
+    def walk_to_altar_or_prayer_mat(ritual)
+      return true if @mat_unrolled
+      return lay_out_prayer_mat(ritual) if @prayer_mat
 
-    altar = @data['altar']['id']
-    return true if DRCT.walk_to(altar)
+      altar = @data['altar']['id']
+      return true if DRCT.walk_to(altar)
 
-    say("skipping the #{ritual} ritual: couldn't walk to the altar (room #{altar}).")
-    false
-  end
-
-  # Walks to the mat room, gets the prayer mat from its container (by the id
-  # the startup read lists there, else by name) and unrolls it. The mat
-  # counts as laid out from just before UNROLL goes, so a run stopped while
-  # UNROLL waits for its reply leaves Theurgy#clean_up to roll it up, or put
-  # it away when it is still in hand ({#roll_prayer_mat}); it stays laid out
-  # on UNROLL's own reply ({MAT_UNROLLED}), and {#unroll_failed} settles it
-  # otherwise. A mat room setting that names no room, a mat that can't be
-  # got and an unroll that doesn't work each skip the mat rituals for the
-  # run ({#skip_mat_rituals}); a failed unroll first puts the mat away
-  # ({#unroll_failed}). A walk that fails, or hands still full after
-  # stowing, end only this ritual: the next may get there.
-  #
-  # @param ritual [Symbol] the ritual about to run, e.g. :dance
-  # @return [Boolean] true when the mat lies unrolled; false otherwise
-  #   (message printed, except once the mat rituals are skipped)
-  # @note Sends a walk, STOW, GET and UNROLL. A GET by id that fails sends
-  #   TAP (DRCI.exists?, see {#get_by_id}); a failed UNROLL sends PUT, or
-  #   STOW, ROLL (twice at most) and PUT ({#unroll_failed}).
-  def lay_out_prayer_mat(ritual)
-    return false if @mat_rituals_skipped
-
-    room_problem = mat_room_problem
-    return mat_lost(room_problem, ritual) if room_problem
-
-    unless DRCT.walk_to(mat_room)
-      say("skipping the #{ritual} ritual: couldn't walk to room #{mat_room} (#{MAT_ROOM_SETTING}) to lay out your #{@prayer_mat}.")
-      return false
+      say("skipping the #{ritual} ritual: couldn't walk to the altar (room #{altar}).")
+      false
     end
 
-    DRCI.stow_hands
-    if hands_full?
-      say("skipping the #{ritual} ritual: your hands are still full after stowing (#{DRC.right_hand}, #{DRC.left_hand}), so your #{@prayer_mat} can't be got out.")
-      return false
+    # Walks to the mat room, gets the prayer mat from its container (by the id
+    # the startup read lists there, else by name) and unrolls it. The mat
+    # counts as laid out from just before UNROLL goes, so a run stopped while
+    # UNROLL waits for its reply leaves Theurgy#clean_up to roll it up, or put
+    # it away when it is still in hand ({#roll_prayer_mat}); it stays laid out
+    # on UNROLL's own reply ({MAT_UNROLLED}), and {#unroll_failed} settles it
+    # otherwise. A mat room setting that names no room, a mat that can't be
+    # got and an unroll that doesn't work each skip the mat rituals for the
+    # run ({#skip_mat_rituals}); a failed unroll first puts the mat away
+    # ({#unroll_failed}). A walk that fails, or hands still full after
+    # stowing, end only this ritual: the next may get there.
+    #
+    # @param ritual [Symbol] the ritual about to run, e.g. :dance
+    # @return [Boolean] true when the mat lies unrolled; false otherwise
+    #   (message printed, except once the mat rituals are skipped)
+    # @note Sends a walk, STOW, GET and UNROLL. A GET by id that fails sends
+    #   TAP (DRCI.exists?, see {#get_by_id}); a failed UNROLL sends PUT, or
+    #   STOW, ROLL (twice at most) and PUT ({#unroll_failed}).
+    def lay_out_prayer_mat(ritual)
+      return false if @mat_rituals_skipped
+
+      room_problem = mat_room_problem
+      return mat_lost(room_problem, ritual) if room_problem
+
+      unless DRCT.walk_to(mat_room)
+        say("skipping the #{ritual} ritual: couldn't walk to room #{mat_room} (#{MAT_ROOM_SETTING}) to lay out your #{@prayer_mat}.")
+        return false
+      end
+
+      DRCI.stow_hands
+      if hands_full?
+        say("skipping the #{ritual} ritual: your hands are still full after stowing (#{DRC.right_hand}, #{DRC.left_hand}), so your #{@prayer_mat} can't be got out.")
+        return false
+      end
+
+      ids = mat_ids
+      held_before = DRCI.held_ids
+      got = get_mat(ids)
+      return mat_lost(mat_unget_reason(ids), ritual) unless got
+
+      @mat_id = got.start_with?('#') ? got.delete_prefix('#') : (DRCI.held_ids - held_before).first
+      @mat_unrolled = true
+      reply = DRC.bput("unroll #{@prayer_mat}", *MAT_UNROLL_REPLIES)
+      return true if MAT_UNROLLED.match?(reply)
+
+      mat_lost(unroll_failed(reply), ritual)
     end
 
-    ids = mat_ids
-    held_before = DRCI.held_ids
-    got = get_mat(ids)
-    return mat_lost(mat_unget_reason(ids), ritual) unless got
+    # Puts the prayer mat away after an UNROLL that didn't say it was laid
+    # out. A mat still in hand goes back in its container. A mat gone from the
+    # hand after no reply theurgy knows may lie on the ground: the laid-out
+    # line can come and be missed (player log, 2023-12-01, the
+    # script paused while UNROLL waited), so it is rolled back up and put
+    # away ({#roll_prayer_mat}). After a refusal it was never laid out. The
+    # mat stops counting as laid out once it is back in hand or UNROLL was
+    # refused; until then a run stopped here leaves it to Theurgy#clean_up.
+    #
+    # @param reply [String] what UNROLL's bput returned
+    # @return [String] why the mat rituals are skipped, a sentence
+    # @note Sends PUT, or STOW, ROLL (twice at most) and PUT
+    #   ({#roll_prayer_mat}), or nothing.
+    def unroll_failed(reply)
+      reason = "your #{@prayer_mat} from #{mat_container_named} did not unroll (#{game_said(reply)})."
+      if mat_in_hand?
+        put = put_mat_away
+        @mat_unrolled = false
+        return reason if put
 
-    @mat_id = got.start_with?('#') ? got.delete_prefix('#') : (DRCI.held_ids - held_before).first
-    @mat_unrolled = true
-    reply = DRC.bput("unroll #{@prayer_mat}", *MAT_UNROLL_REPLIES)
-    return true if MAT_UNROLLED.match?(reply)
+        return "#{reason} It is still in your hand: it did not go back in #{mat_container_named}."
+      end
+      if MAT_UNROLL_REPLIES.drop(1).any? { |refusal| refusal.match?(reply.to_s) }
+        @mat_unrolled = false
+        return reason
+      end
 
-    mat_lost(unroll_failed(reply), ritual)
-  end
+      return "#{reason} It had left your hand, so it was rolled back up and put away." if roll_prayer_mat
 
-  # Puts the prayer mat away after an UNROLL that didn't say it was laid
-  # out. A mat still in hand goes back in its container. A mat gone from the
-  # hand after no reply theurgy knows may lie on the ground: the laid-out
-  # line can come and be missed (player log, 2023-12-01, the
-  # script paused while UNROLL waited), so it is rolled back up and put
-  # away ({#roll_prayer_mat}). After a refusal it was never laid out. The
-  # mat stops counting as laid out once it is back in hand or UNROLL was
-  # refused; until then a run stopped here leaves it to Theurgy#clean_up.
-  #
-  # @param reply [String] what UNROLL's bput returned
-  # @return [String] why the mat rituals are skipped, a sentence
-  # @note Sends PUT, or STOW, ROLL (twice at most) and PUT
-  #   ({#roll_prayer_mat}), or nothing.
-  def unroll_failed(reply)
-    reason = "your #{@prayer_mat} from #{mat_container_named} did not unroll (#{game_said(reply)})."
-    if mat_in_hand?
-      put = put_mat_away
+      "#{reason} It had left your hand, and rolling it back up did not work."
+    end
+
+    # Skips the mat rituals for the run ({#skip_mat_rituals}) while one runs.
+    #
+    # @param reason [String] why, a sentence
+    # @param ritual [Symbol] the ritual running
+    # @return [false]
+    def mat_lost(reason, ritual)
+      skip_mat_rituals(reason, ritual)
+      false
+    end
+
+    # Takes the mat rituals ({MAT_RITUALS}) out of the plan for the rest of
+    # the run, with one message naming them, the reason and the settings to
+    # check. Says nothing when none is planned or running. Later calls to
+    # {#lay_out_prayer_mat} send nothing.
+    #
+    # @param reason [String] why, a sentence ending in a full stop
+    # @param running [Symbol, nil] the mat ritual running now (already out of
+    #   the plan), named in the message too
+    # @return [Array<Hash>] the rituals taken out of the plan
+    def skip_mat_rituals(reason, running = nil)
+      @mat_rituals_skipped = true
+      dropped = @rituals.select { |r| MAT_RITUALS.include?(r[:method]) }
+      names = MAT_RITUALS & (dropped.map { |r| r[:method] } << running)
+      @rituals -= dropped
+      say("skipping the prayer mat rituals (#{names.join(', ')}) for this run: #{reason}#{mat_settings_hint(reason)}") unless names.empty?
+      dropped
+    end
+
+    # The settings to check after a reason about the mat itself; nothing
+    # after one about the mat room, which names its own setting.
+    #
+    # @param reason [String]
+    # @return [String] the hint with a leading space, or ""
+    def mat_settings_hint(reason)
+      return '' if reason.start_with?(MAT_ROOM_SETTING)
+      return ' Check the prayer_mat and prayer_mat_container settings.' if mat_container_setting == 'prayer_mat_container'
+
+      ' Check the prayer_mat setting, or set prayer_mat_container to the container the mat is in.'
+    end
+
+    # Drops the mat rituals at startup, with one message, when they can't
+    # work: the mat room setting names no room, or the startup read shows the
+    # mat container open and in reach with no mat in it (the message names
+    # where else the read shows one, {#mat_seen_elsewhere}). Then drops the
+    # supplies only those rituals used ({#drop_supplies_only_for}). Leaves the
+    # plan as it is with no mat, and when the read can't see into the mat
+    # container (the get by name decides then, see {#lay_out_prayer_mat}).
+    #
+    # @return [void]
+    def drop_mat_rituals_when_unusable
+      return unless @prayer_mat
+
+      reason = mat_room_problem
+      ids = mat_ids
+      reason ||= "you have no #{@prayer_mat} in #{mat_container_named}.#{mat_seen_elsewhere}" if ids && ids.empty?
+      return unless reason
+
+      dropped = skip_mat_rituals(reason)
+      drop_supplies_only_for(dropped) unless dropped.empty?
+    end
+
+    # Where the startup read shows a prayer mat on the character outside its
+    # container: in a hand, in another container (one inside the mat
+    # container too), or worn. Theurgy gets the mat only from its container,
+    # so the user moves it or changes the setting.
+    #
+    # @return [String] e.g. " The startup read shows one in your hand.";
+    #   "" when it shows none
+    def mat_seen_elsewhere
+      item = @snapshot.all.find { |candidate| feed_named?(candidate, @prayer_mat) && carried_item?(candidate) }
+      return '' unless item
+
+      place = if item.held? then 'in your hand'
+              elsif item.parent_item then "in #{item.parent_item.name}"
+              else 'worn'
+              end
+      " The startup read shows one #{place}."
+    end
+
+    # The room theurgy_prayer_mat_room names: an Integer, or a Hash whose
+    # 'id' is an Integer or a string of digits.
+    #
+    # @return [Integer, nil] nil when the setting names no room
+    def mat_room
+      room = @prayer_mat_room.is_a?(Hash) ? @prayer_mat_room['id'] : @prayer_mat_room
+      return room if room.is_a?(Integer)
+
+      room.to_i if @prayer_mat_room.is_a?(Hash) && room.to_s.match?(/\A\d+\z/)
+    end
+
+    # Why theurgy_prayer_mat_room names no room, with the form it takes.
+    #
+    # @return [String, nil] the reason, a sentence; nil when it names a room
+    def mat_room_problem
+      return nil if mat_room
+
+      value = @prayer_mat_room.nil? ? 'is not set' : "is #{@prayer_mat_room.inspect}, not a room id"
+      "#{MAT_ROOM_SETTING}, the room to lay out your #{@prayer_mat} in, #{value}. " \
+        "A valid setting looks like \"#{MAT_ROOM_SETTING}: 1900\"."
+    end
+
+    # The setting that chose the mat container: prayer_mat_container, or
+    # theurgy_supply_container when that is unset.
+    #
+    # @return [String]
+    def mat_container_setting
+      @settings.prayer_mat_container ? 'prayer_mat_container' : SUPPLY_SETTING
+    end
+
+    # The mat container as messages name it, with its setting.
+    #
+    # @return [String] e.g. "your watersilk bag (prayer_mat_container)"
+    def mat_container_named
+      "your #{@prayer_mat_container} (#{mat_container_setting})"
+    end
+
+    # The ids of the prayer mat directly in its container, in the startup read.
+    # The read names an item only by its whole noun (DRCI.carried_named), but
+    # the game takes the start of one ("prayer tap"): when the read lists no
+    # mat by the setting yet lists an item there whose noun starts with the
+    # setting's last word, it can't answer.
+    #
+    # @return [Array<String>, nil] ids without "#"; nil when the read can't
+    #   answer: no read, the container is not one worn container the read
+    #   sees into ({#reachable_bag?}), or the setting may be a shortened noun
+    def mat_ids
+      return nil unless @snapshot
+
+      bag = feed_container(@prayer_mat_container)
+      return nil unless reachable_bag?(bag)
+
+      ids = ids_in(bag, @prayer_mat)
+      ids.empty? && noun_start_in?(bag, @prayer_mat) ? nil : ids
+    end
+
+    # Whether the startup read lists an item directly in a container whose
+    # noun starts with a name's last word (the game takes a shortened noun).
+    #
+    # @param bag [Lich::Common::Inventory::Item] the container
+    # @param name [String] e.g. "prayer tap"
+    # @return [Boolean]
+    def noun_start_in?(bag, name)
+      start = name.to_s.split.last.to_s.downcase
+      !start.empty? && @snapshot.all.any? { |item| item.parent_item&.id == bag.id && item.noun.to_s.downcase.start_with?(start) }
+    end
+
+    # Gets the prayer mat into a hand: by each id the startup read lists in
+    # its container, else by name from the container.
+    #
+    # @param ids [Array<String>, nil] the ids to try, as {#mat_ids} gave them
+    # @return [String, nil] "#<id>" or the mat's name when got; nil when not
+    def get_mat(ids)
+      get_by_id(ids) || (DRCI.get_item?(@prayer_mat, container_ref(@prayer_mat_container)) ? @prayer_mat : nil)
+    end
+
+    # Why the prayer mat couldn't be got: the read listed it, but every id is
+    # gone (there is none); else the get failed.
+    #
+    # @param ids [Array<String>, nil] the ids that were tried
+    # @return [String] the reason, a sentence
+    def mat_unget_reason(ids)
+      return "you have no #{@prayer_mat} in #{mat_container_named}." if ids && (ids - gone_ids).empty?
+
+      "couldn't get your #{@prayer_mat} from #{mat_container_named}."
+    end
+
+    # Puts the held prayer mat in its container, by the id it had when got
+    # ({#lay_out_prayer_mat}), else the id it has in hand.
+    #
+    # @return [Boolean] true when the put worked
+    def put_mat_away
+      DRCI.put_away_item?(@mat_id ? "##{@mat_id}" : held_ref(@prayer_mat), container_ref(@prayer_mat_container))
+    end
+
+    # Whether the prayer mat is in a hand: the item with the id it had when
+    # got, else one the setting names (DRCI.held_id).
+    #
+    # @return [Boolean]
+    def mat_in_hand?
+      @mat_id ? DRCI.held_ids.include?(@mat_id) : !DRCI.held_id(@prayer_mat).nil?
+    end
+
+    # Rolls up the prayer mat laid out by {#lay_out_prayer_mat} and puts it
+    # back in its container. The mat counts as rolled on ROLL's own reply
+    # ({MAT_ROLLED}), or when it is in hand after ROLL (a reply theurgy missed);
+    # ROLL goes once more when it got no reply theurgy knows and the mat is not
+    # in hand. A mat already in hand (a run stopped after ROLL, before this
+    # method marked it rolled) is put away with no STOW or ROLL, so STOW can't
+    # take it to another container.
+    #
+    # The mat stops counting as laid out only once it is rolled, or ROLL was
+    # refused (nothing of that name here to roll). After two ROLLs with no
+    # reply theurgy knows it still counts as laid out: {#safe_walk_to} won't
+    # walk away from it, and Theurgy#clean_up tries again at the end. Being
+    # marked rolled only after the roll, a run stopped mid-roll leaves the mat
+    # counted as laid out, so the clean-up rolls it.
+    #
+    # @return [Boolean] true when no mat was out, or it is back in its
+    #   container; false when the roll or the put failed (message printed:
+    #   "may still be on the ground here" after no reply, "found no <mat>
+    #   here to roll up" after a refusal)
+    # @note Sends STOW, ROLL (twice at most) and PUT when a mat is out and
+    #   not in hand; PUT alone when it is in hand; nothing otherwise.
+    def roll_prayer_mat
+      return true unless @mat_unrolled
+
+      unless mat_in_hand?
+        DRCI.stow_hands
+        reply = DRC.bput("roll #{@prayer_mat}", *MAT_ROLL_REPLIES)
+        reply = DRC.bput("roll #{@prayer_mat}", *MAT_ROLL_REPLIES) if reply.to_s.empty? && !mat_in_hand?
+        unless MAT_ROLLED.match?(reply) || mat_in_hand?
+          if reply.to_s.empty?
+            say("couldn't roll up your #{@prayer_mat} (#{game_said(reply)}); it may still be on the ground here.")
+          else
+            @mat_unrolled = false
+            say("found no #{@prayer_mat} here to roll up (#{game_said(reply)}).")
+          end
+          return false
+        end
+      end
       @mat_unrolled = false
-      return reason if put
+      return true if put_mat_away
 
-      return "#{reason} It is still in your hand: it did not go back in #{mat_container_named}."
-    end
-    if MAT_UNROLL_REPLIES.drop(1).any? { |refusal| refusal.match?(reply.to_s) }
-      @mat_unrolled = false
-      return reason
+      say("couldn't put your #{@prayer_mat} back in #{mat_container_named}; it is still in your hand.")
+      false
     end
 
-    return "#{reason} It had left your hand, so it was rolled back up and put away." if roll_prayer_mat
+    # Stands up, then kneels where the devotions are done: on the laid-out
+    # prayer mat (KNEEL <mat>) or, with no mat, at the altar (the bare
+    # KNEEL); the mat is a portable altar for devotions (the user,
+    # 2026-12-30), so both are judged the same way. On the mat only KNEEL's
+    # reply on it ({KNELT_ON_MAT}) or in water ({KNELT_IN_WATER}) counts,
+    # not kneeling on the ground beside it; at the altar each of
+    # {ALTAR_KNEEL_REPLIES} counts. Any other reply, or none, ends the
+    # ritual: stands up and says why.
+    #
+    # @param ritual [Symbol] the ritual kneeling, for the message, e.g. :wine
+    # @return [Boolean] true when kneeling on the mat or at the altar; false
+    #   otherwise (message printed)
+    # @note Sends STAND when needed (DRC.fix_standing), then KNEEL <mat> or
+    #   KNEEL, and STAND again when the kneel didn't work.
+    def kneel_at_worship_target?(ritual)
+      DRC.fix_standing
+      if @prayer_mat
+        reply = DRC.bput("kneel #{@prayer_mat}", *MAT_KNEEL_REPLIES)
+        return true if KNELT_ON_MAT.match?(reply) || KNELT_IN_WATER.match?(reply)
+      else
+        reply = DRC.bput('kneel', *ALTAR_KNEEL_REPLIES)
+        return true if replied?(ALTAR_KNEEL_REPLIES, reply)
+      end
 
-    "#{reason} It had left your hand, and rolling it back up did not work."
+      say("ending the #{ritual} ritual: kneeling #{worship_spot_at} did not work (#{game_said(reply)}).")
+      DRC.fix_standing
+      false
+    end
+
+    # What the worship rituals name as their target: the prayer mat when
+    # there is one, else the altar.
+    #
+    # @return [String] e.g. "prayer tapestry" or "altar"
+    def worship_target
+      @prayer_mat || 'altar'
+    end
+
+    # The worship spot as messages name it: the prayer mat when there is
+    # one, else the altar.
+    #
+    # @return [String] e.g. "your prayer tapestry" or "the altar"
+    def worship_spot_named
+      @prayer_mat ? "your #{@prayer_mat}" : 'the altar'
+    end
+
+    # Where on the worship spot a ritual is done, as messages say it: on the
+    # prayer mat when there is one, else at the altar.
+    #
+    # @return [String] e.g. "on your prayer tapestry" or "at the altar"
+    def worship_spot_at
+      @prayer_mat ? "on your #{@prayer_mat}" : 'at the altar'
+    end
   end
 
-  # Skips the mat rituals for the run ({#skip_mat_rituals}) while one runs.
-  #
-  # @param reason [String] why, a sentence
-  # @param ritual [Symbol] the ritual running
-  # @return [false]
-  def mat_lost(reason, ritual)
-    skip_mat_rituals(reason, ritual)
-    false
-  end
-
-  # Takes the mat rituals ({MAT_RITUALS}) out of the plan for the rest of
-  # the run, with one message naming them, the reason and the settings to
-  # check. Says nothing when none is planned or running. Later calls to
-  # {#lay_out_prayer_mat} send nothing.
-  #
-  # @param reason [String] why, a sentence ending in a full stop
-  # @param running [Symbol, nil] the mat ritual running now (already out of
-  #   the plan), named in the message too
-  # @return [Array<Hash>] the rituals taken out of the plan
-  def skip_mat_rituals(reason, running = nil)
-    @mat_rituals_skipped = true
-    dropped = @rituals.select { |r| MAT_RITUALS.include?(r[:method]) }
-    names = MAT_RITUALS & (dropped.map { |r| r[:method] } << running)
-    @rituals -= dropped
-    say("skipping the prayer mat rituals (#{names.join(', ')}) for this run: #{reason}#{mat_settings_hint(reason)}") unless names.empty?
-    dropped
-  end
-
-  # The settings to check after a reason about the mat itself; nothing
-  # after one about the mat room, which names its own setting.
-  #
-  # @param reason [String]
-  # @return [String] the hint with a leading space, or ""
-  def mat_settings_hint(reason)
-    return '' if reason.start_with?(MAT_ROOM_SETTING)
-    return ' Check the prayer_mat and prayer_mat_container settings.' if mat_container_setting == 'prayer_mat_container'
-
-    ' Check the prayer_mat setting, or set prayer_mat_container to the container the mat is in.'
-  end
-
-  # Drops the mat rituals at startup, with one message, when they can't
-  # work: the mat room setting names no room, or the startup read shows the
-  # mat container open and in reach with no mat in it (the message names
-  # where else the read shows one, {#mat_seen_elsewhere}). Then drops the
-  # supplies only those rituals used ({#drop_supplies_only_for}). Leaves the
-  # plan as it is with no mat, and when the read can't see into the mat
-  # container (the get by name decides then, see {#lay_out_prayer_mat}).
-  #
-  # @return [void]
-  def drop_mat_rituals_when_unusable
-    return unless @prayer_mat
-
-    reason = mat_room_problem
-    ids = mat_ids
-    reason ||= "you have no #{@prayer_mat} in #{mat_container_named}.#{mat_seen_elsewhere}" if ids && ids.empty?
-    return unless reason
-
-    dropped = skip_mat_rituals(reason)
-    drop_supplies_only_for(dropped) unless dropped.empty?
-  end
-
-  # Where the startup read shows a prayer mat on the character outside its
-  # container: in a hand, in another container (one inside the mat
-  # container too), or worn. Theurgy gets the mat only from its container,
-  # so the user moves it or changes the setting.
-  #
-  # @return [String] e.g. " The startup read shows one in your hand.";
-  #   "" when it shows none
-  def mat_seen_elsewhere
-    item = @snapshot.all.find { |candidate| feed_named?(candidate, @prayer_mat) && carried_item?(candidate) }
-    return '' unless item
-
-    place = if item.held? then 'in your hand'
-            elsif item.parent_item then "in #{item.parent_item.name}"
-            else 'worn'
-            end
-    " The startup read shows one #{place}."
-  end
-
-  # The room theurgy_prayer_mat_room names: an Integer, or a Hash whose
-  # 'id' is an Integer or a string of digits.
-  #
-  # @return [Integer, nil] nil when the setting names no room
-  def mat_room
-    room = @prayer_mat_room.is_a?(Hash) ? @prayer_mat_room['id'] : @prayer_mat_room
-    return room if room.is_a?(Integer)
-
-    room.to_i if @prayer_mat_room.is_a?(Hash) && room.to_s.match?(/\A\d+\z/)
-  end
-
-  # Why theurgy_prayer_mat_room names no room, with the form it takes.
-  #
-  # @return [String, nil] the reason, a sentence; nil when it names a room
-  def mat_room_problem
-    return nil if mat_room
-
-    value = @prayer_mat_room.nil? ? 'is not set' : "is #{@prayer_mat_room.inspect}, not a room id"
-    "#{MAT_ROOM_SETTING}, the room to lay out your #{@prayer_mat} in, #{value}. " \
-      "A valid setting looks like \"#{MAT_ROOM_SETTING}: 1900\"."
-  end
-
-  # The setting that chose the mat container: prayer_mat_container, or
-  # theurgy_supply_container when that is unset.
-  #
-  # @return [String]
-  def mat_container_setting
-    @settings.prayer_mat_container ? 'prayer_mat_container' : SUPPLY_SETTING
-  end
-
-  # The mat container as messages name it, with its setting.
-  #
-  # @return [String] e.g. "your watersilk bag (prayer_mat_container)"
-  def mat_container_named
-    "your #{@prayer_mat_container} (#{mat_container_setting})"
-  end
-
-  # The ids of the prayer mat directly in its container, in the startup read.
-  # The read names an item only by its whole noun (DRCI.carried_named), but
-  # the game takes the start of one ("prayer tap"): when the read lists no
-  # mat by the setting yet lists an item there whose noun starts with the
-  # setting's last word, it can't answer.
-  #
-  # @return [Array<String>, nil] ids without "#"; nil when the read can't
-  #   answer: no read, the container is not one worn container the read
-  #   sees into ({#reachable_bag?}), or the setting may be a shortened noun
-  def mat_ids
-    return nil unless @snapshot
-
-    bag = feed_container(@prayer_mat_container)
-    return nil unless reachable_bag?(bag)
-
-    ids = ids_in(bag, @prayer_mat)
-    ids.empty? && noun_start_in?(bag, @prayer_mat) ? nil : ids
-  end
-
-  # Whether the startup read lists an item directly in a container whose
-  # noun starts with a name's last word (the game takes a shortened noun).
-  #
-  # @param bag [Lich::Common::Inventory::Item] the container
-  # @param name [String] e.g. "prayer tap"
-  # @return [Boolean]
-  def noun_start_in?(bag, name)
-    start = name.to_s.split.last.to_s.downcase
-    !start.empty? && @snapshot.all.any? { |item| item.parent_item&.id == bag.id && item.noun.to_s.downcase.start_with?(start) }
-  end
-
-  # Gets the prayer mat into a hand: by each id the startup read lists in
-  # its container, else by name from the container.
-  #
-  # @param ids [Array<String>, nil] the ids to try, as {#mat_ids} gave them
-  # @return [String, nil] "#<id>" or the mat's name when got; nil when not
-  def get_mat(ids)
-    get_by_id(ids) || (DRCI.get_item?(@prayer_mat, container_ref(@prayer_mat_container)) ? @prayer_mat : nil)
-  end
-
-  # Why the prayer mat couldn't be got: the read listed it, but every id is
-  # gone (there is none); else the get failed.
-  #
-  # @param ids [Array<String>, nil] the ids that were tried
-  # @return [String] the reason, a sentence
-  def mat_unget_reason(ids)
-    return "you have no #{@prayer_mat} in #{mat_container_named}." if ids && (ids - gone_ids).empty?
-
-    "couldn't get your #{@prayer_mat} from #{mat_container_named}."
-  end
-
-  # Puts the held prayer mat in its container, by the id it had when got
-  # ({#lay_out_prayer_mat}), else the id it has in hand.
-  #
-  # @return [Boolean] true when the put worked
-  def put_mat_away
-    DRCI.put_away_item?(@mat_id ? "##{@mat_id}" : held_ref(@prayer_mat), container_ref(@prayer_mat_container))
-  end
-
-  # Whether the prayer mat is in a hand: the item with the id it had when
-  # got, else one the setting names (DRCI.held_id).
-  #
-  # @return [Boolean]
-  def mat_in_hand?
-    @mat_id ? DRCI.held_ids.include?(@mat_id) : !DRCI.held_id(@prayer_mat).nil?
-  end
+  drop_stale_copies_of WorshipSpot
+  include WorshipSpot
 
   # A reply for a message: quoted, or "no reply theurgy knows" when bput
   # timed out ("").
@@ -2874,51 +3060,6 @@ class TheurgyActions
   # @return [String]
   def game_said(reply)
     reply.to_s.empty? ? 'no reply theurgy knows' : "the game said \"#{reply}\""
-  end
-
-  # Rolls up the prayer mat laid out by {#lay_out_prayer_mat} and puts it
-  # back in its container. The mat counts as rolled on ROLL's own reply
-  # ({MAT_ROLLED}), or when it is in hand after ROLL (a reply theurgy missed);
-  # ROLL goes once more when it got no reply theurgy knows and the mat is not
-  # in hand. A mat already in hand (a run stopped after ROLL, before this
-  # method marked it rolled) is put away with no STOW or ROLL, so STOW can't
-  # take it to another container.
-  #
-  # The mat stops counting as laid out only once it is rolled, or ROLL was
-  # refused (nothing of that name here to roll). After two ROLLs with no
-  # reply theurgy knows it still counts as laid out: {#safe_walk_to} won't
-  # walk away from it, and Theurgy#clean_up tries again at the end. Being
-  # marked rolled only after the roll, a run stopped mid-roll leaves the mat
-  # counted as laid out, so the clean-up rolls it.
-  #
-  # @return [Boolean] true when no mat was out, or it is back in its
-  #   container; false when the roll or the put failed (message printed:
-  #   "may still be on the ground here" after no reply, "found no <mat>
-  #   here to roll up" after a refusal)
-  # @note Sends STOW, ROLL (twice at most) and PUT when a mat is out and
-  #   not in hand; PUT alone when it is in hand; nothing otherwise.
-  def roll_prayer_mat
-    return true unless @mat_unrolled
-
-    unless mat_in_hand?
-      DRCI.stow_hands
-      reply = DRC.bput("roll #{@prayer_mat}", *MAT_ROLL_REPLIES)
-      reply = DRC.bput("roll #{@prayer_mat}", *MAT_ROLL_REPLIES) if reply.to_s.empty? && !mat_in_hand?
-      unless MAT_ROLLED.match?(reply) || mat_in_hand?
-        if reply.to_s.empty?
-          say("couldn't roll up your #{@prayer_mat} (#{game_said(reply)}); it may still be on the ground here.")
-        else
-          @mat_unrolled = false
-          say("found no #{@prayer_mat} here to roll up (#{game_said(reply)}).")
-        end
-        return false
-      end
-    end
-    @mat_unrolled = false
-    return true if put_mat_away
-
-    say("couldn't put your #{@prayer_mat} back in #{mat_container_named}; it is still in your hand.")
-    false
   end
 
   ### COMMUNES ###
@@ -3099,21 +3240,6 @@ class TheurgyActions
                '^What were you referring')
     end
     answered
-  end
-
-  # Gets the water_holder for the Eluned commune, saying nothing
-  # ({#fetch_supply}); when it can't be got, says the commune goes ahead
-  # without it.
-  #
-  # @return [String, nil] "#<id>" or the setting when in hand; nil when not
-  #   (message printed)
-  def fetch_water_holder_for_eluned
-    @water_holder_ref = fetch_supply(@water_holder)
-    return @water_holder_ref if @water_holder_ref
-
-    say("communing with Eluned without your #{@water_holder} (#{WATER_HOLDER_SETTING}): " \
-        "#{unget_reason(@water_holder, supply_ids(@water_holder))}")
-    nil
   end
 
   # Sprinkles holy water from the water_holder on the character and
@@ -3302,12 +3428,7 @@ class TheurgyActions
       oil = get_supply('oil', 'the Kertigen commune', by_name: 'some oil')
       return false unless oil
 
-      blessed = with_research_paused do
-        DRCA.cast_spell({ 'abbrev'    => 'bless',
-                          'mana'      => 1,
-                          'prep_time' => 2,
-                          'cast'      => 'cast oil' }, @settings)
-      end
+      blessed = cast_bless('oil')
       unless blessed
         say(commune_skip_message(:kertigen, 'Bless on the oil failed; the oil is stowed.'))
         DRCI.stow_hands
@@ -3855,7 +3976,7 @@ class TheurgyActions
       return true if replied?(DANCE_ENDS, reply)
 
       unless replied?(DANCE_STEPS, reply)
-        say("ending the dance ritual: dancing #{@prayer_mat ? "on your #{@prayer_mat}" : 'at the altar'} did not work (#{game_said(reply)}).")
+        say("ending the dance ritual: dancing #{worship_spot_at} did not work (#{game_said(reply)}).")
         return false
       end
 
@@ -4232,8 +4353,7 @@ class TheurgyActions
     reply = DRC.bput("wave incense at #{worship_target}", *WAVE_REPLIES)
     return true if waved?(reply)
 
-    target = @prayer_mat ? "your #{@prayer_mat}" : 'the altar'
-    say("ending the incense ritual: waving the incense at #{target} did not work (#{game_said(reply)}).")
+    say("ending the incense ritual: waving the incense at #{worship_spot_named} did not work (#{game_said(reply)}).")
     false
   end
 
@@ -4307,16 +4427,6 @@ class TheurgyActions
     get_by_id(burnt) || get_supply('incense', 'the incense ritual')
   end
 
-  # Whether an item is at hand (flint, for lighting): the startup read
-  # lists it in reach, or, failing that, a TAP finds it (it may have been
-  # bought since).
-  #
-  # @param name [String] e.g. "flint"
-  # @return [Boolean]
-  def at_hand?(name)
-    carried_ids(name)&.any? || DRCI.exists?(name)
-  end
-
   # Picks the lowered incense up off the ground with DRCI.get_item?: by its
   # id when it was got by id, else by name (`get my incense`, as before).
   # It counts as picked up only when it is in hand after the GET, whatever
@@ -4353,12 +4463,7 @@ class TheurgyActions
       return false
     end
 
-    blessed = with_research_paused do
-      DRCA.cast_spell({ 'abbrev'    => 'bless',
-                        'mana'      => 1,
-                        'prep_time' => 2,
-                        'cast'      => "cast my wine" }, @settings)
-    end
+    blessed = cast_bless('my wine')
     unless blessed
       say("Bless on the wine failed; not pouring it, it goes back in your #{@theurgy_supply_container}.")
       DRC.fix_standing
@@ -4372,7 +4477,7 @@ class TheurgyActions
     put_supply_back(wine, 'wine', 'the wine ritual', may_be_used_up: true)
     return true if poured?(reply)
 
-    say("ending the wine ritual: pouring the wine on #{@prayer_mat ? "your #{@prayer_mat}" : 'the altar'} did not work (#{game_said(reply)}).")
+    say("ending the wine ritual: pouring the wine on #{worship_spot_named} did not work (#{game_said(reply)}).")
     false
   end
 
@@ -4462,44 +4567,6 @@ class TheurgyActions
     true
   end
 
-  # Stands up, then kneels where the devotions are done: on the laid-out
-  # prayer mat (KNEEL <mat>) or, with no mat, at the altar (the bare
-  # KNEEL); the mat is a portable altar for devotions (the user,
-  # 2026-12-30), so both are judged the same way. On the mat only KNEEL's
-  # reply on it ({KNELT_ON_MAT}) or in water ({KNELT_IN_WATER}) counts,
-  # not kneeling on the ground beside it; at the altar each of
-  # {ALTAR_KNEEL_REPLIES} counts. Any other reply, or none, ends the
-  # ritual: stands up and says why.
-  #
-  # @param ritual [Symbol] the ritual kneeling, for the message, e.g. :wine
-  # @return [Boolean] true when kneeling on the mat or at the altar; false
-  #   otherwise (message printed)
-  # @note Sends STAND when needed (DRC.fix_standing), then KNEEL <mat> or
-  #   KNEEL, and STAND again when the kneel didn't work.
-  def kneel_at_worship_target?(ritual)
-    DRC.fix_standing
-    if @prayer_mat
-      reply = DRC.bput("kneel #{@prayer_mat}", *MAT_KNEEL_REPLIES)
-      return true if KNELT_ON_MAT.match?(reply) || KNELT_IN_WATER.match?(reply)
-    else
-      reply = DRC.bput('kneel', *ALTAR_KNEEL_REPLIES)
-      return true if replied?(ALTAR_KNEEL_REPLIES, reply)
-    end
-
-    where = @prayer_mat ? "on your #{@prayer_mat}" : 'at the altar'
-    say("ending the #{ritual} ritual: kneeling #{where} did not work (#{game_said(reply)}).")
-    DRC.fix_standing
-    false
-  end
-
-  # What the worship rituals name as their target: the prayer mat when
-  # there is one, else the altar.
-  #
-  # @return [String] e.g. "prayer tapestry" or "altar"
-  def worship_target
-    @prayer_mat || 'altar'
-  end
-
   # Cleans the anloral pin of the last favor's aspect with holy water from
   # the water_holder, got and put back ({#with_water_holder}), when LOOK
   # shows it dirty. No favor to name the pin by ({#last_favor_aspect}), a
@@ -4587,122 +4654,155 @@ class TheurgyActions
 
   ### RESEARCH ###
 
-  # Finishes or interrupts research ({#complete_or_interrupt_research}),
-  # runs the block (a cast research would get in the way of), then resumes
-  # the research ({#continue_research}) on every way out of the block: its
-  # result, an early end, or an exception.
+  # Casts Bless at 1 mana (2 s prep) on the target with research paused
+  # for it ({#with_research_paused}): the one Bless cast that buying
+  # ({#bless_bought}), Kertigen's oil ({#commune_kertigen}) and the wine
+  # ritual ({#wine}) share. Callers check Bless is known first
+  # ({#spell_known?}); a failed cast is theirs to report.
   #
-  # @yield the commands to run with research paused
-  # @yieldreturn [Object] the block's result, e.g. what DRCA.cast_spell
-  #   returned
-  # @return [Object] what the block returned
-  # @note Sends RESEARCH STATUS (and RESEARCH CANCEL, or waits for a portion
-  #   near its end) before the block, and RESEARCH <topic> after it when
-  #   research was interrupted.
-  def with_research_paused
-    complete_or_interrupt_research
-    yield
-  ensure
-    continue_research
-  end
-
-  # Reads RESEARCH STATUS before a cast and gets research out of its way:
-  # a portion under way at least {RESEARCH_WAIT_FROM}% through is waited
-  # for, one less far along is stopped with RESEARCH CANCEL, and a project
-  # with no portion under way, or no project, is left alone. Each call
-  # starts afresh: the topic to restart ({#continue_research}) and the
-  # research_done flag are cleared first, so neither carries over from an
-  # earlier cast.
-  #
-  # @return [void]
-  # @note Sends RESEARCH STATUS, then RESEARCH CANCEL or pauses (with a
-  #   message either way) when a portion is under way, or says so when the
-  #   reply can't be read.
-  def complete_or_interrupt_research
-    @research_topic = nil
-    Flags.reset('research_done')
-    status = research_status(DRC.bput('research status', *RESEARCH_STATUS_REPLIES))
-    case status[:state]
-    when :unknown
-      say("couldn't read RESEARCH STATUS, so research is left as it is for a cast.")
-    when :portion
-      interrupt_research_portion(status[:topic], status[:percent])
+  # @param target [String] what CAST names, e.g. "my wine" or "oil"
+  # @return [Boolean, nil] what DRCA.cast_spell returned: true when the
+  #   cast went off, false when it failed, nil when it never got to the
+  #   cast (the prep failed)
+  # @note Sends the research commands ({#with_research_paused}) and the
+  #   cast (DRCA.cast_spell: RELEASE, PREP BLESS 1, CAST <target>).
+  def cast_bless(target)
+    with_research_paused do
+      DRCA.cast_spell({ 'abbrev'    => 'bless',
+                        'mana'      => 1,
+                        'prep_time' => 2,
+                        'cast'      => "cast #{target}" }, @settings)
     end
   end
 
-  # Restarts the research {#complete_or_interrupt_research} stopped or
-  # waited for, unless the project broke through or, for a symbiosis, was
-  # committed to memory meanwhile ({RESEARCH_DONE}), or there is no
-  # RESEARCH command for its topic.
+  # Keeps research out of the way of a cast: reads RESEARCH STATUS, waits
+  # for or stops a portion under way, and restarts it after the cast
+  # ({#with_research_paused}); the topic to restart is kept in
+  # +@research_topic+. Mixed into TheurgyActions, whose casts
+  # (TheurgyActions#cast_bless, Glythtide's Gift) run inside it.
   #
-  # @return [void]
-  # @note Sends RESEARCH <topic> 300.
-  def continue_research
-    return unless @research_topic && !Flags['research_done']
+  # Needs from TheurgyActions: #say.
+  module Research
+    # Finishes or interrupts research ({#complete_or_interrupt_research}),
+    # runs the block (a cast research would get in the way of), then resumes
+    # the research ({#continue_research}) on every way out of the block: its
+    # result, an early end, or an exception.
+    #
+    # @yield the commands to run with research paused
+    # @yieldreturn [Object] the block's result, e.g. what DRCA.cast_spell
+    #   returned
+    # @return [Object] what the block returned
+    # @note Sends RESEARCH STATUS (and RESEARCH CANCEL, or waits for a portion
+    #   near its end) before the block, and RESEARCH <topic> after it when
+    #   research was interrupted.
+    def with_research_paused
+      complete_or_interrupt_research
+      yield
+    ensure
+      continue_research
+    end
 
-    fput "RESEARCH #{@research_topic} 300"
-  end
+    # Reads RESEARCH STATUS before a cast and gets research out of its way:
+    # a portion under way at least {RESEARCH_WAIT_FROM}% through is waited
+    # for, one less far along is stopped with RESEARCH CANCEL, and a project
+    # with no portion under way, or no project, is left alone. Each call
+    # starts afresh: the topic to restart ({#continue_research}) and the
+    # research_done flag are cleared first, so neither carries over from an
+    # earlier cast.
+    #
+    # @return [void]
+    # @note Sends RESEARCH STATUS, then RESEARCH CANCEL or pauses (with a
+    #   message either way) when a portion is under way, or says so when the
+    #   reply can't be read.
+    def complete_or_interrupt_research
+      @research_topic = nil
+      Flags.reset('research_done')
+      status = research_status(DRC.bput('research status', *RESEARCH_STATUS_REPLIES))
+      case status[:state]
+      when :unknown
+        say("couldn't read RESEARCH STATUS, so research is left as it is for a cast.")
+      when :portion
+        interrupt_research_portion(status[:topic], status[:percent])
+      end
+    end
 
-  # What a RESEARCH STATUS reply says.
-  #
-  # @param line [String, nil] the reply bput returned (empty or nil when
-  #   no known reply came)
-  # @return [Hash] :state is :portion (a portion under way, with :topic
-  #   and :percent through the portion), :idle (a project with no portion
-  #   under way, with :topic and :percent of the project), :none (no
-  #   project) or :unknown (no known reply)
-  def research_status(line)
-    if (match = RESEARCH_PORTION.match(line.to_s))
-      { state: :portion, topic: match[:topic], percent: match[:percent].to_i }
-    elsif (match = RESEARCH_PROJECT_IDLE.match(line.to_s))
-      { state: :idle, topic: match[:topic], percent: match[:percent].to_i }
-    elsif NOT_RESEARCHING.match?(line.to_s)
-      { state: :none }
-    else
-      { state: :unknown }
+    # Restarts the research {#complete_or_interrupt_research} stopped or
+    # waited for, unless the project broke through or, for a symbiosis, was
+    # committed to memory meanwhile ({RESEARCH_DONE}), or there is no
+    # RESEARCH command for its topic.
+    #
+    # @return [void]
+    # @note Sends RESEARCH <topic> 300.
+    def continue_research
+      return unless @research_topic && !Flags['research_done']
+
+      fput "RESEARCH #{@research_topic} 300"
+    end
+
+    # What a RESEARCH STATUS reply says.
+    #
+    # @param line [String, nil] the reply bput returned (empty or nil when
+    #   no known reply came)
+    # @return [Hash] :state is :portion (a portion under way, with :topic
+    #   and :percent through the portion), :idle (a project with no portion
+    #   under way, with :topic and :percent of the project), :none (no
+    #   project) or :unknown (no known reply)
+    def research_status(line)
+      if (match = RESEARCH_PORTION.match(line.to_s))
+        { state: :portion, topic: match[:topic], percent: match[:percent].to_i }
+      elsif (match = RESEARCH_PROJECT_IDLE.match(line.to_s))
+        { state: :idle, topic: match[:topic], percent: match[:percent].to_i }
+      elsif NOT_RESEARCHING.match?(line.to_s)
+        { state: :none }
+      else
+        { state: :unknown }
+      end
+    end
+
+    # The words after RESEARCH that work on a project's topic.
+    #
+    # @param topic [String] the topic as RESEARCH STATUS names it, e.g.
+    #   "Mana Stream Theory" or "the Resolve symbiosis"
+    # @return [String, nil] e.g. "STREAM" or "SYMBIOSIS RESOLVE"; nil when
+    #   the topic names no field or symbiosis theurgy knows
+    def research_command(topic)
+      if (match = SYMBIOSIS_TOPIC.match(topic))
+        return "SYMBIOSIS #{match[:name].upcase}"
+      end
+
+      RESEARCH_FIELDS.find { |field| topic.match?(/\b#{field}\b/i) }&.upcase
+    end
+
+    # Waits for a portion near its end, or stops one further from it, and
+    # keeps the RESEARCH command that restarts it for {#continue_research}.
+    # Either way it says so, and says to restart research by hand when the
+    # topic has no RESEARCH command theurgy knows.
+    #
+    # @param topic [String] the topic as RESEARCH STATUS names it
+    # @param percent [Integer] how far through the portion it is
+    # @return [void]
+    # @note Pauses, or sends RESEARCH CANCEL.
+    def interrupt_research_portion(topic, percent)
+      @research_topic = research_command(topic)
+      progress = "your research about #{topic} (#{percent}% through this portion)"
+      by_hand = "; theurgy can't tell which RESEARCH command restarts it, so restart it yourself" unless @research_topic
+      if percent >= RESEARCH_WAIT_FROM
+        wait_time = (101 - percent) * RESEARCH_SECONDS_PER_PERCENT
+        say("waiting #{wait_time} seconds for #{progress} to finish before a cast#{by_hand}.")
+        pause wait_time
+      else
+        say("stopping #{progress} for a cast#{by_hand || '; it restarts after'}.")
+        fput 'RESEARCH CANCEL'
+      end
     end
   end
 
-  # The words after RESEARCH that work on a project's topic.
-  #
-  # @param topic [String] the topic as RESEARCH STATUS names it, e.g.
-  #   "Mana Stream Theory" or "the Resolve symbiosis"
-  # @return [String, nil] e.g. "STREAM" or "SYMBIOSIS RESOLVE"; nil when
-  #   the topic names no field or symbiosis theurgy knows
-  def research_command(topic)
-    if (match = SYMBIOSIS_TOPIC.match(topic))
-      return "SYMBIOSIS #{match[:name].upcase}"
-    end
-
-    RESEARCH_FIELDS.find { |field| topic.match?(/\b#{field}\b/i) }&.upcase
-  end
-
-  # Waits for a portion near its end, or stops one further from it, and
-  # keeps the RESEARCH command that restarts it for {#continue_research}.
-  # Either way it says so, and says to restart research by hand when the
-  # topic has no RESEARCH command theurgy knows.
-  #
-  # @param topic [String] the topic as RESEARCH STATUS names it
-  # @param percent [Integer] how far through the portion it is
-  # @return [void]
-  # @note Pauses, or sends RESEARCH CANCEL.
-  def interrupt_research_portion(topic, percent)
-    @research_topic = research_command(topic)
-    progress = "your research about #{topic} (#{percent}% through this portion)"
-    by_hand = "; theurgy can't tell which RESEARCH command restarts it, so restart it yourself" unless @research_topic
-    if percent >= RESEARCH_WAIT_FROM
-      wait_time = (101 - percent) * RESEARCH_SECONDS_PER_PERCENT
-      say("waiting #{wait_time} seconds for #{progress} to finish before a cast#{by_hand}.")
-      pause wait_time
-    else
-      say("stopping #{progress} for a cast#{by_hand || '; it restarts after'}.")
-      fput 'RESEARCH CANCEL'
-    end
-  end
+  drop_stale_copies_of Research
+  include Research
 end
 
 class Theurgy
-  VERSION = '1.0.16'
+  VERSION = '1.0.17'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
@@ -4749,8 +4849,18 @@ class Theurgy
     waitrt?
   end
 
-  # Announces the version, registers the commune flags
-  # ({.register_flags}), then prays, shops and works through the planned
+  # Registers {#clean_up} with before_dying, so it runs however the script
+  # ends. It sends nothing: {#run} does the run, and records its thread
+  # ({#wait_for_run_thread}).
+  #
+  # @return [void]
+  def initialize
+    before_dying { clean_up }
+  end
+
+  # Records the thread it runs on as the run thread
+  # ({#wait_for_run_thread}), announces the version, registers the commune
+  # flags ({.register_flags}), then prays, shops and works through the planned
   # rituals and communes, until neither a ritual nor a commune that can be
   # tried now is left (TheurgyActions#steps_remain?), and a shut conduit
   # did not open within the bounded wait for it
@@ -4761,18 +4871,23 @@ class Theurgy
   #
   # The closing COMMUNE goes only on that normal finish. However the run
   # ends, {#clean_up} rolls up a laid-out mat and deletes the flags: an
-  # ensure runs it when the run finishes or raises, and before_dying when
-  # the script dies (lich-5 runs before_dying on a normal finish too). The
-  # end-of-run roll is tried once ({#roll_up_mat_once}). A kill (;kill
-  # theurgy) leaves the roll to before_dying: the killed thread's ensure
-  # sees its status 'aborting' and skips it, and before_dying waits a
-  # bounded time ({RUN_THREAD_WAIT_SECONDS}) for the killed thread's other
-  # ensure blocks (a RESEARCH restart, see
-  # TheurgyActions#with_research_paused) to finish before it sends STOW or
-  # ROLL, so their replies don't cross.
-  def initialize
+  # ensure runs it when the run finishes or raises, and before_dying
+  # ({#initialize}) when the script dies (lich-5 runs before_dying on a
+  # normal finish too). The end-of-run roll is tried once
+  # ({#roll_up_mat_once}). A kill (;kill theurgy) leaves the roll to
+  # before_dying: the killed thread's ensure sees its status 'aborting'
+  # and skips it, and before_dying waits a bounded time
+  # ({RUN_THREAD_WAIT_SECONDS}) for the killed thread's other ensure
+  # blocks (a RESEARCH restart, see TheurgyActions#with_research_paused)
+  # to finish before it sends STOW or ROLL, so their replies don't cross.
+  #
+  # @return [void]
+  # @note Sends PRAY, the shopping and step commands, ROLL and COMMUNE;
+  #   reads the settings (get_settings) and base-theurgy.yaml.
+  # @example The script's entry point
+  #   Theurgy.new.run
+  def run
     @run_thread = Thread.current
-    before_dying { clean_up }
     DRC.message("== Theurgy v#{Theurgy::VERSION} ==")
     settings = get_settings
 
@@ -4827,9 +4942,10 @@ class Theurgy
     @mat_roll_tried = true
   end
 
-  # Waits up to {RUN_THREAD_WAIT_SECONDS} for the run thread to end, unless
-  # this is it. A killed run thread still runs its ensure blocks, which can
-  # send game commands.
+  # Waits up to {RUN_THREAD_WAIT_SECONDS} for the run thread (the one
+  # {#run} runs on) to end, unless this is it or {#run} has not started. A
+  # killed run thread still runs its ensure blocks, which can send game
+  # commands.
   #
   # @return [void]
   def wait_for_run_thread
@@ -4852,4 +4968,4 @@ class Theurgy
   end
 end
 
-Theurgy.new
+Theurgy.new.run
