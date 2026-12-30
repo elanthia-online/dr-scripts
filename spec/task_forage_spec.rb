@@ -516,6 +516,24 @@ RSpec.describe TaskForage do
     end
   end
 
+  # The number is outdoorsmanship's mindstate goal; attempts= keeps the run to
+  # the same count of collects, as it filled the 30-second wait before.
+  describe '#outdoorsmanship_script' do
+    it 'caps the outdoorsmanship run at the same number of attempts' do
+      instance = build_instance(outdoors_room: 1234)
+      now = Time.now
+      allow(Time).to receive(:now).and_return(now, now + 31)
+      allow(DRCT).to receive(:walk_to)
+      allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(instance).to receive(:pause)
+      allow(instance).to receive(:find_giver)
+
+      instance.outdoorsmanship_script(8)
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('outdoorsmanship', ['8', 'attempts=8'])
+    end
+  end
+
   describe '#collect_pile' do
     let(:events) { [] }
     let(:instance) { build_instance(item: 'stick') }

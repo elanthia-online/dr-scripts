@@ -143,7 +143,7 @@ class Athletics
     start = Time.now
     DRCT.walk_to(@outdoorsmanship_rooms.sample) unless @outdoorsmanship_rooms.empty?
     stow_athletics_items
-    DRC.wait_for_script_to_complete('outdoorsmanship', [number, "room=#{Room.current.id}", 'rock', skip_magic])
+    DRC.wait_for_script_to_complete('outdoorsmanship', [number, "attempts=#{number}", "room=#{Room.current.id}", 'rock', skip_magic])
     remaining_pause = ((number * 15) - (Time.now - start))
     pause remaining_pause if remaining_pause > 0
     get_athletics_items

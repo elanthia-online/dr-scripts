@@ -23,6 +23,7 @@ RSpec.describe Outdoorsmanship do
     allow(DRCI).to receive(:in_hands?).and_return(false)
     allow(DRCI).to receive(:dispose_trash)
     allow(DRCA).to receive(:crafting_magic_routine)
+    allow(DRC).to receive(:message)
   end
 
   # Helper to build an Outdoorsmanship instance without calling initialize
@@ -33,6 +34,7 @@ RSpec.describe Outdoorsmanship do
       skill_name: 'Outdoorsmanship',
       end_exp: 34,
       targetxp: 3,
+      max_attempts: 3,
       forage_item: 'rock',
       train_method: 'collect',
       skip_magic: true,
@@ -52,7 +54,7 @@ RSpec.describe Outdoorsmanship do
 
       before { Harness::DRSkill._set_xp('Outdoorsmanship', 0) }
 
-      it 'terminates after targetxp collect attempts when XP stays low' do
+      it 'terminates after max_attempts collect attempts when XP stays low' do
         expect(DRC).to receive(:collect).with('rock').exactly(3).times
         outdoorsmanship.train_outdoorsmanship
       end
@@ -79,7 +81,7 @@ RSpec.describe Outdoorsmanship do
 
       before { Harness::DRSkill._set_xp('Outdoorsmanship', 0) }
 
-      it 'terminates after targetxp forage attempts' do
+      it 'terminates after max_attempts forage attempts' do
         expect(DRC).to receive(:forage?).with('rock').exactly(3).times
         outdoorsmanship.train_outdoorsmanship
       end
@@ -101,21 +103,21 @@ RSpec.describe Outdoorsmanship do
       before { Harness::DRSkill._set_xp('Outdoorsmanship', 0) }
 
       it 'retreats before each forage attempt' do
-        obj = build_outdoorsmanship(train_method: 'forage', targetxp: 2)
+        obj = build_outdoorsmanship(train_method: 'forage', max_attempts: 2)
         expect(DRC).to receive(:retreat).exactly(2).times.ordered
         allow(DRC).to receive(:forage?)
         obj.train_outdoorsmanship
       end
 
       it 'retreats before each collect attempt' do
-        obj = build_outdoorsmanship(train_method: 'collect', targetxp: 2)
+        obj = build_outdoorsmanship(train_method: 'collect', max_attempts: 2)
         expect(DRC).to receive(:retreat).exactly(2).times.ordered
         allow(DRC).to receive(:collect)
         obj.train_outdoorsmanship
       end
 
       it 'retreats before crafting magic routine, not after' do
-        obj = build_outdoorsmanship(train_method: 'collect', targetxp: 1, skip_magic: false)
+        obj = build_outdoorsmanship(train_method: 'collect', max_attempts: 1, skip_magic: false)
         call_order = []
         allow(DRC).to receive(:retreat) { call_order << :retreat }
         allow(DRCA).to receive(:crafting_magic_routine) { call_order << :magic }
@@ -153,9 +155,79 @@ RSpec.describe Outdoorsmanship do
       it 'checks Perception XP instead of Outdoorsmanship' do
         Harness::DRSkill._set_xp('Perception', 0)
         Harness::DRSkill._set_xp('Outdoorsmanship', 34) # would stop if checking wrong skill
-        obj = build_outdoorsmanship(train_method: 'collect', skill_name: 'Perception', targetxp: 2)
+        obj = build_outdoorsmanship(train_method: 'collect', skill_name: 'Perception', max_attempts: 2)
         expect(DRC).to receive(:collect).exactly(2).times
         obj.train_outdoorsmanship
+      end
+    end
+
+    # The number argument is the mindstate goal, not an attempt count: 34
+    # collects took Perception only from ~1 to ~21/34 (2026-12-31), and
+    # `outdoorsmanship 34` stopped there with the skill unlocked.
+    context 'without an attempts limit' do
+      def collects_until(obj)
+        count = 0
+        allow(DRC).to receive(:collect) do
+          count += 1
+          yield count
+        end
+        obj.train_outdoorsmanship
+        count
+      end
+
+      it 'trains to the goal however many attempts it takes' do
+        Harness::DRSkill._set_xp('Perception', 0)
+        obj = build_outdoorsmanship(skill_name: 'Perception', targetxp: 34, end_exp: 34, max_attempts: nil)
+
+        count = collects_until(obj) { |n| Harness::DRSkill._set_xp('Perception', (n * 0.6).floor) }
+
+        expect(count).to eq(57)
+        expect(DRSkill.getxp('Perception')).to eq(34)
+      end
+
+      it 'stops after STALL_ATTEMPTS attempts in a row that teach nothing, and says why' do
+        Harness::DRSkill._set_xp('Outdoorsmanship', 5)
+        obj = build_outdoorsmanship(targetxp: 34, end_exp: 34, max_attempts: nil)
+
+        count = collects_until(obj) { |_n| nil }
+
+        expect(count).to eq(Outdoorsmanship::STALL_ATTEMPTS)
+        expect(DRC).to have_received(:message).with(/10 attempts in a row taught no Outdoorsmanship\. Stopping at 5\/34/)
+      end
+
+      it 'counts the stall again from the last attempt that taught' do
+        Harness::DRSkill._set_xp('Outdoorsmanship', 5)
+        obj = build_outdoorsmanship(targetxp: 34, end_exp: 34, max_attempts: nil)
+
+        count = collects_until(obj) { |n| Harness::DRSkill._set_xp('Outdoorsmanship', 6) if n == 9 }
+
+        expect(count).to eq(9 + Outdoorsmanship::STALL_ATTEMPTS)
+      end
+
+      it 'does not count a drop and a climb back as learning' do
+        Harness::DRSkill._set_xp('Outdoorsmanship', 5)
+        obj = build_outdoorsmanship(targetxp: 34, end_exp: 34, max_attempts: nil)
+
+        count = collects_until(obj) { |n| Harness::DRSkill._set_xp('Outdoorsmanship', n.odd? ? 4 : 5) }
+
+        expect(count).to eq(Outdoorsmanship::STALL_ATTEMPTS)
+      end
+
+      it 'never makes more than MAX_ATTEMPTS' do
+        stub_const('Outdoorsmanship::MAX_ATTEMPTS', 5)
+        Harness::DRSkill._set_xp('Outdoorsmanship', 0)
+        obj = build_outdoorsmanship(targetxp: 34, end_exp: 34, max_attempts: nil)
+
+        count = collects_until(obj) { |n| Harness::DRSkill._set_xp('Outdoorsmanship', n) }
+
+        expect(count).to eq(5)
+      end
+
+      it 'still stops on a stall within an attempts limit' do
+        Harness::DRSkill._set_xp('Outdoorsmanship', 5)
+        obj = build_outdoorsmanship(targetxp: 34, end_exp: 34, max_attempts: 50)
+
+        expect(collects_until(obj) { |_n| nil }).to eq(Outdoorsmanship::STALL_ATTEMPTS)
       end
     end
 
@@ -163,13 +235,13 @@ RSpec.describe Outdoorsmanship do
       before { Harness::DRSkill._set_xp('Outdoorsmanship', 0) }
 
       it 'calls crafting_magic_routine each iteration when magic enabled' do
-        obj = build_outdoorsmanship(train_method: 'collect', skip_magic: false, targetxp: 3)
+        obj = build_outdoorsmanship(train_method: 'collect', skip_magic: false, max_attempts: 3)
         expect(DRCA).to receive(:crafting_magic_routine).exactly(3).times
         obj.train_outdoorsmanship
       end
 
       it 'skips crafting_magic_routine when skip_magic is true' do
-        obj = build_outdoorsmanship(train_method: 'collect', skip_magic: true, targetxp: 3)
+        obj = build_outdoorsmanship(train_method: 'collect', skip_magic: true, max_attempts: 3)
         expect(DRCA).not_to receive(:crafting_magic_routine)
         obj.train_outdoorsmanship
       end
@@ -178,7 +250,7 @@ RSpec.describe Outdoorsmanship do
         obj = build_outdoorsmanship(
           train_method: 'collect',
           skip_magic: false,
-          targetxp: 1,
+          max_attempts: 1,
           training_spells: ['spell']
         )
         expect(DRC).to receive(:bput).with('release spell', anything, anything)
@@ -292,6 +364,12 @@ RSpec.describe Outdoorsmanship do
       expect { obj.validate_settings }.to raise_error(SystemExit)
     end
 
+    it 'exits with message when attempts is zero' do
+      obj = build_outdoorsmanship(outdoors_room: 1234, forage_item: 'rock', targetxp: 3, max_attempts: 0)
+      expect(DRC).to receive(:message).with(/attempts must be positive/)
+      expect { obj.validate_settings }.to raise_error(SystemExit)
+    end
+
     it 'does not exit when all settings are valid' do
       obj = build_outdoorsmanship(outdoors_room: 1234, forage_item: 'rock', targetxp: 3)
       expect { obj.validate_settings }.not_to raise_error
@@ -313,6 +391,27 @@ RSpec.describe Outdoorsmanship do
       expect(DRCT).not_to receive(:walk_to)
       expect(DRC).not_to receive(:collect)
       expect { obj.validate_settings }.to raise_error(SystemExit)
+    end
+  end
+
+  describe 'arguments' do
+    let(:defs) { described_class::ARG_DEFINITIONS.first }
+
+    it 'gives attempts= its own argument, ahead of collect_item' do
+      names = defs.map { |d| d[:name] }
+
+      expect(names.index('attempts')).to be < names.index('collect_item')
+    end
+
+    it 'takes attempts=N as attempts and a bare number as the mindstate goal' do
+      attempts = defs.find { |d| d[:name] == 'attempts' }[:regex]
+      mindstates = defs.find { |d| d[:name] == 'mindstates' }[:regex]
+
+      expect(attempts).to match('attempts=4')
+      expect(attempts).not_to match('4')
+      expect(attempts).not_to match('rock')
+      expect(mindstates).to match('34')
+      expect(mindstates).not_to match('attempts=4')
     end
   end
 

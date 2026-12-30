@@ -39,7 +39,7 @@ RSpec.describe Athletics do
       it 'forwards skip_magic to the outdoorsmanship script' do
         expect(DRC).to receive(:wait_for_script_to_complete).with(
           'outdoorsmanship',
-          [4, "room=#{Room.current.id}", 'rock', 'skip_magic']
+          [4, 'attempts=4', "room=#{Room.current.id}", 'rock', 'skip_magic']
         )
         athletics.outdoorsmanship_waiting(4)
       end
@@ -53,7 +53,7 @@ RSpec.describe Athletics do
       it 'passes an empty string for the skip_magic argument' do
         expect(DRC).to receive(:wait_for_script_to_complete).with(
           'outdoorsmanship',
-          [3, "room=#{Room.current.id}", 'rock', '']
+          [3, 'attempts=3', "room=#{Room.current.id}", 'rock', '']
         )
         athletics.outdoorsmanship_waiting(3)
       end
@@ -79,7 +79,7 @@ RSpec.describe Athletics do
       end
 
       it 'still trains outdoorsmanship where it stands' do
-        expect(DRC).to receive(:wait_for_script_to_complete).with('outdoorsmanship', [4, "room=#{Room.current.id}", 'rock', ''])
+        expect(DRC).to receive(:wait_for_script_to_complete).with('outdoorsmanship', [4, 'attempts=4', "room=#{Room.current.id}", 'rock', ''])
         athletics.outdoorsmanship_waiting(4)
       end
     end
