@@ -360,13 +360,28 @@ class Sew
       ensure_enough_material(material) if material
       study_instructions
     elsif @settings.master_crafting_book
-      DRCC.find_recipe2(@chapter, @recipe_name, @settings.master_crafting_book, 'tailoring')
+      studied = DRCC.find_recipe2(@chapter, @recipe_name, @settings.master_crafting_book, 'tailoring')
+      stop_unlisted_recipe unless studied
     else
       get_recipe_item('tailoring book', material)
       Lich::Messaging.msg('bold', 'You will need to upgrade to a journeyman or master book before 176 ranks!') if DRSkill.getrank('Outfitting') == 175
-      DRCC.find_recipe2(@chapter, @recipe_name)
+      studied = DRCC.find_recipe2(@chapter, @recipe_name)
       DRCC.stow_crafting_item('tailoring book', @bag, @belt)
+      stop_unlisted_recipe unless studied
     end
+  end
+
+  # Stops the run when the book's chapter doesn't list the recipe. Since
+  # lich-5 #2753, DRCC.find_recipe2 then returns nil without studying (and
+  # says which chapter and recipe); sewing on would work an unstudied
+  # recipe. The book is already put away; the material goes back too, and
+  # the run ends with status 1, because nothing was made. On a Lich before
+  # #2753, find_recipe2 never returns nil here, so this never fires.
+  #
+  # @return [void]
+  # @raise [SystemExit] always, with status 1
+  def stop_unlisted_recipe
+    stop_with_hands_put_away("sew: '#{@recipe_name}' isn't in chapter #{@chapter} of the book. Stopping before anything is made.", status: 1)
   end
 
   # Studies the instructions held in the right hand, sending the study again
@@ -752,15 +767,17 @@ class Sew
   # on them, and ";sew resume" picks it up from there.
   #
   # @param message [String] said first
+  # @param status [Integer] the script's exit status: 0 (the default, a
+  #   plain exit) or 1 when nothing was made
   # @return [void]
   # @raise [SystemExit] always
-  def stop_with_hands_put_away(message)
+  def stop_with_hands_put_away(message, status: 0)
     Lich::Messaging.msg('bold', message)
     put_away_raw_material
     right = DRC.right_hand
     DRCC.stow_crafting_item(right, @bag, @belt) if right && !right.include?(@noun.tr('.', ' ')) && !knitting?
     magic_cleanup
-    exit
+    exit(status)
   end
 
   # Puts every piece of the material held back in the crafting bag by its

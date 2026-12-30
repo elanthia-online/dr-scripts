@@ -1409,7 +1409,9 @@ RSpec.describe Sew do
       allow(DRCA).to receive(:crafting_magic_routine)
       allow(DRCC).to receive(:get_crafting_item).and_return(true)
       allow(DRCC).to receive(:stow_crafting_item)
-      allow(DRCC).to receive(:find_recipe2)
+      # find_recipe2 returns the STUDY reply when the chapter lists the
+      # recipe, and nil (lich-5 #2753) when it doesn't.
+      allow(DRCC).to receive(:find_recipe2).and_return('Roundtime: 10 sec.')
       # A completed study answers with its own line (Sew::STUDY_DONE); bput
       # returns the matched text.
       allow(DRC).to receive(:bput) { |command, *| command == 'study my instructions' ? 'You scan the rucksack instructions with a glance and ' : 'Roundtime' }
@@ -1930,7 +1932,7 @@ RSpec.describe Sew do
       end
 
       it 'calls find_recipe2 with master book and tailoring discipline' do
-        expect(DRCC).to receive(:find_recipe2).with(1, 'small rucksack', 'master tailoring book', 'tailoring')
+        expect(DRCC).to receive(:find_recipe2).with(1, 'small rucksack', 'master tailoring book', 'tailoring').and_return('Roundtime: 10 sec.')
 
         sew.send(:prep)
       end
@@ -1958,7 +1960,7 @@ RSpec.describe Sew do
       end
 
       it 'calls find_recipe2 without master book argument' do
-        expect(DRCC).to receive(:find_recipe2).with(1, 'small rucksack')
+        expect(DRCC).to receive(:find_recipe2).with(1, 'small rucksack').and_return('Roundtime: 10 sec.')
 
         sew.send(:prep)
       end
@@ -1989,6 +1991,89 @@ RSpec.describe Sew do
         expect(Lich::Messaging).not_to receive(:msg).with('bold', anything)
 
         sew.send(:prep)
+      end
+    end
+
+    # Since lich-5 #2753, find_recipe2 returns nil, without studying, when
+    # the chapter doesn't list the recipe. Sewing on would work a recipe
+    # that was never studied, so the run stops: book and material put
+    # away, status 1 because nothing was made, before any tool is swapped
+    # in or any material used.
+    context 'when the chapter does not list the recipe' do
+      let(:unlisted) { "sew: 'small rucksack' isn't in chapter 1 of the book. Stopping before anything is made." }
+
+      before do
+        allow(DRCC).to receive(:find_recipe2).and_return(nil)
+        allow(sew).to receive(:exit) { |status| raise SystemExit.new(status) }
+        allow(DRC).to receive(:right_hand).and_return(nil)
+        allow(sew).to receive(:put_away_raw_material)
+        allow(Lich::Messaging).to receive(:msg)
+      end
+
+      def stop_status
+        sew.send(:prep)
+        nil
+      rescue SystemExit => e
+        e.status
+      end
+
+      context 'with the basic tailoring book' do
+        before do
+          sew.instance_variable_set(:@settings, OpenStruct.new(crafting_training_spells: [], master_crafting_book: nil))
+        end
+
+        it 'puts the book away, then stops with status 1 and says why' do
+          order = []
+          allow(DRCC).to receive(:stow_crafting_item).with('tailoring book', 'duffel bag', nil) { order << :book_stowed }
+          allow(Lich::Messaging).to receive(:msg).with('bold', unlisted) { order << :said }
+          allow(sew).to receive(:exit) { |status| order << [:exit, status]; raise SystemExit.new(status) }
+
+          expect(stop_status).to eq(1)
+          expect(order).to eq([:book_stowed, :said, [:exit, 1]])
+        end
+
+        it 'puts the material back' do
+          expect(sew).to receive(:put_away_raw_material)
+
+          stop_status
+        end
+
+        it 'swaps in no tool and starts no craft' do
+          expect(sew).not_to receive(:swap_tool)
+          expect(DRC).not_to receive(:bput).with(/\Acut |\Aknit /, any_args)
+
+          expect(stop_status).to eq(1)
+        end
+      end
+
+      context 'with a master crafting book' do
+        before do
+          sew.instance_variable_set(:@settings, OpenStruct.new(crafting_training_spells: [], master_crafting_book: 'master tailoring book'))
+        end
+
+        it 'stops with status 1 and gets or stows no basic book' do
+          expect(DRCC).not_to receive(:stow_crafting_item).with('tailoring book', anything, anything)
+          expect(Lich::Messaging).to receive(:msg).with('bold', unlisted)
+
+          expect(stop_status).to eq(1)
+        end
+      end
+
+      context 'with a reply that is not nil' do
+        before do
+          sew.instance_variable_set(:@settings, OpenStruct.new(crafting_training_spells: [], master_crafting_book: nil))
+        end
+
+        # An empty reply is a bput timeout on the study, not an unlisted
+        # recipe: find_recipe2 says nothing about it, so sew goes on as before.
+        ['Roundtime: 10 sec.', ''].each do |reply|
+          it "goes on after #{reply.inspect}" do
+            allow(DRCC).to receive(:find_recipe2).and_return(reply)
+            expect(Lich::Messaging).not_to receive(:msg).with('bold', unlisted)
+
+            expect(stop_status).to be_nil
+          end
+        end
       end
     end
 
