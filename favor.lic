@@ -17,8 +17,12 @@
 # clean, an offering the gods never answer) stops the run with a message, so
 # the run never crashes, loops or waits forever.
 class CrossingFavor
-  # Replies to GET or FILL that name an item that isn't there.
-  ITEM_MISSING = ['What were you referring to', 'I could not find'].freeze
+  # Replies to GET, FILL, TAP or PUT that name an item that isn't there.
+  # The reply patterns here are anchored to the game's own line (at its
+  # start, or with no quote before the words), so a player's line that
+  # quotes them (Someone says, "What were you referring to?") can't pass
+  # for the reply.
+  ITEM_MISSING = [/^What were you referring to/, /^I could not find/].freeze
 
   # The line that ends a clean, a few rounds after it starts (two 10 second
   # roundtimes in a 2026-12-28 log).
@@ -58,22 +62,22 @@ class CrossingFavor
 
   # The reply to TAP on a carried favor orb ("The orb is delicate.  Tapping
   # it is not advised.").
-  ORB_TAPPED = 'The orb is delicate'
+  ORB_TAPPED = /^The orb is delicate/
 
   # Replies to RUB on a favor orb. NOT_READY and LACKING mean the orb still
   # wants sacrifice; READY that it is full and can be placed on the favor
   # altar; UNWORTHY that this orb can't hold the sacrifice at all ("You sense
   # that this Kuniyo orb is not deemed worthy to hold your required
   # sacrifice.  Perhaps another would work at this time?").
-  RUB_NOT_READY = 'not yet fully prepared'
-  RUB_LACKING = 'lacking in the type of sacrifice the orb requires'
-  RUB_READY = 'your sacrifice is properly prepared'
-  RUB_UNWORTHY = 'not deemed worthy to hold your required sacrifice'
+  RUB_NOT_READY = /^[^"]*?not yet fully prepared/
+  RUB_LACKING = /^[^"]*?lacking in the type of sacrifice the orb requires/
+  RUB_READY = /^[^"]*?your sacrifice is properly prepared/
+  RUB_UNWORTHY = /^[^"]*?not deemed worthy to hold your required sacrifice/
 
   # The start of the reply when the favor altar takes a full orb ("As you
   # start to place your Kuniyo orb on the altar it leaps from your hand
   # ...").
-  ORB_PLACED = 'As you start to place your'
+  ORB_PLACED = /^As you start to place your/
 
   def initialize
     arg_definitions = [
@@ -208,7 +212,7 @@ class CrossingFavor
     walk_or_give_up(favor_altar_room, 'the favor altar')
     orb = "#{@settings.favor_god} orb"
     give_up("Could not get your #{orb} out, exiting.") unless DRCI.get_item?(orb)
-    return if DRC.bput("put my #{orb} on altar", ORB_PLACED, *ITEM_MISSING) == ORB_PLACED
+    return if DRC.bput("put my #{orb} on altar", ORB_PLACED, *ITEM_MISSING).match?(ORB_PLACED)
 
     DRCI.stow_hands
     give_up("The favor altar did not take your #{orb}, exiting.")

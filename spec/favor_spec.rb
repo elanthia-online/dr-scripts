@@ -540,6 +540,54 @@ RSpec.describe CrossingFavor do
       expect(DRC).to have_received(:message).with(/not deemed worthy to hold your sacrifice/)
     end
 
+    # OSXLich-Doug's replay on #8589: a player's line quoting a reply came just
+    # before the game's own, and the quote decided the TAP. Only the game's
+    # line may decide it.
+    context 'when a player quotes a reply just before the game sends its own' do
+      # Efrate on the General channel, 2023-11-15 (verbatim).
+      let(:quoted_unworthy) do
+        '[General][Efrate] "Question for clerics, any reason why my orb I got for favors from is "not deemed worthy to hold ' \
+          'your required sacrifice?  Prehaps another would work at this time?"  only 11 favors, and the 2 I did before worked fine"'
+      end
+
+      it 'rubs and places the carried orb instead of getting another' do
+        bput_replying_to('favor' => [favors49], 'tap my Kuniyo orb' => ['Someone says, "What were you referring to?"', tapped],
+                         'rub my Kuniyo orb' => [ready])
+
+        instance.check_favors
+
+        expect(instance).to have_received(:place_orb)
+        expect(instance).not_to have_received(:get_orb)
+      end
+
+      it 'still gets an orb when the game then says there is none' do
+        bput_replying_to('favor' => [no_favors], 'tap my Kuniyo orb' => ['Someone whispers, "The orb is delicate."', no_orb])
+
+        instance.check_favors
+
+        expect(instance).to have_received(:get_orb)
+      end
+
+      it 'reads the rub from the game, not from a quoted unworthy line' do
+        sent = bput_replying_to('favor' => [favors10], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [quoted_unworthy, not_ready])
+
+        instance.check_favors
+
+        expect(sent).to eq(['favor', 'tap my Kuniyo orb', 'rub my Kuniyo orb'])
+        expect(instance).not_to have_received(:get_orb)
+        expect(instance).not_to have_received(:place_orb)
+        expect(DRC).not_to have_received(:message).with(/not deemed worthy/)
+      end
+    end
+
+    it 'gets an orb when TAP says "What were you referring to?"' do
+      bput_replying_to('favor' => [no_favors], 'tap my Kuniyo orb' => ['What were you referring to?'])
+
+      instance.check_favors
+
+      expect(instance).to have_received(:get_orb)
+    end
+
     it 'tries again next time when the orb gets no reply' do
       bput_replying_to('favor' => [favors10])
 
@@ -657,6 +705,15 @@ RSpec.describe CrossingFavor do
 
     it 'stows the orb and stops when the altar does not take it' do
       bput_replying('What were you referring to?')
+
+      expect { instance.place_orb }.to raise_error(SystemExit)
+      expect(DRCI).to have_received(:stow_hands)
+    end
+
+    # OSXLich-Doug's replay on #8589: a quoted placement line came before a
+    # real refusal and passed for the altar taking the orb.
+    it 'stops when the altar refuses, even after a player quotes the placement line' do
+      bput_replying('Someone whispers, "As you start to place your Kuniyo orb on the altar it leaps from your hand"', 'What were you referring to?')
 
       expect { instance.place_orb }.to raise_error(SystemExit)
       expect(DRCI).to have_received(:stow_hands)
