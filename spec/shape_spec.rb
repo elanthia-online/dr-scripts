@@ -72,6 +72,101 @@ RSpec.describe Shape do
     end
   end
 
+  # Since lich-5 #2753, find_recipe2 returns nil, without studying, when
+  # the chapter doesn't list the recipe; it returns the STUDY reply when it
+  # does. Shaping on would work a recipe that was never studied, so the run
+  # stops: the book put away, status 1 because nothing was made, before any
+  # tool or lumber is taken out.
+  describe '#prep from the book' do
+    let(:unlisted) { "shape: 'a toy bow' isn't in chapter 2 of the book. Stopping before anything is made." }
+
+    before do
+      shape.instance_variable_set(:@instruction, nil)
+      shape.instance_variable_set(:@chapter, 2)
+      shape.instance_variable_set(:@recipe_name, 'a toy bow')
+      allow(DRCA).to receive(:crafting_magic_routine)
+      allow(DRSkill).to receive(:getrank).and_return(100)
+      allow(Lich::Messaging).to receive(:msg)
+    end
+
+    def stop_status
+      shape.prep
+      nil
+    rescue SystemExit => e
+      e.status
+    end
+
+    context 'with the basic shaping book' do
+      it 'puts the book away, then stops with status 1 and says why' do
+        hands = model_hands
+        allow(DRCC).to receive(:find_recipe2).with(2, 'a toy bow').and_return(nil)
+        order = []
+        allow(Lich::Messaging).to receive(:msg).with('bold', unlisted) { order << [:said, hands.dup] }
+
+        expect(stop_status).to eq(1)
+        expect(order).to eq([[:said, { right: nil, left: nil }]])
+        expect(DRCC).to have_received(:get_crafting_item).with('shaping book', 'backpack', [], nil)
+        expect(DRCC).to have_received(:stow_crafting_item).with('shaping book', 'backpack', nil)
+      end
+
+      it 'takes out no tool or lumber and sends no craft command' do
+        model_hands
+        allow(DRCC).to receive(:find_recipe2).and_return(nil)
+        expect(DRCC).not_to receive(:get_crafting_item).with('drawknife', any_args)
+        expect(DRCC).not_to receive(:get_crafting_item).with('maple lumber', any_args)
+        expect(DRC).not_to receive(:bput).with(/\Ascrape |\Ashape |\Apush /, any_args)
+
+        expect(stop_status).to eq(1)
+      end
+
+      it 'releases training magic before stopping' do
+        model_hands
+        allow(DRCC).to receive(:find_recipe2).and_return(nil)
+        expect(shape).to receive(:magic_cleanup)
+
+        expect(stop_status).to eq(1)
+      end
+
+      # An empty reply is a bput timeout on the study, not an unlisted
+      # recipe: find_recipe2 says nothing about it, so shape goes on as before.
+      ['Roundtime: 10 sec.', ''].each do |reply|
+        it "goes on to the drawknife and lumber after #{reply.inspect}" do
+          hands = model_hands
+          allow(DRCC).to receive(:find_recipe2).with(2, 'a toy bow').and_return(reply)
+          expect(Lich::Messaging).not_to receive(:msg).with('bold', unlisted)
+
+          command = nil
+          expect { command = shape.prep }.not_to raise_error
+          expect(command).to eq('scrape my lumber with my drawknife')
+          expect(hands.values).to contain_exactly('drawknife', 'maple lumber')
+        end
+      end
+    end
+
+    context 'with a master crafting book' do
+      before do
+        shape.instance_variable_set(:@settings, OpenStruct.new(crafting_training_spells: [], master_crafting_book: 'master shaping book'))
+      end
+
+      it 'stops with status 1 and gets or stows no basic book' do
+        model_hands
+        allow(DRCC).to receive(:find_recipe2).with(2, 'a toy bow', 'master shaping book', 'shaping').and_return(nil)
+        expect(DRCC).not_to receive(:get_crafting_item).with('shaping book', any_args)
+        expect(DRCC).not_to receive(:stow_crafting_item).with('shaping book', any_args)
+        expect(Lich::Messaging).to receive(:msg).with('bold', unlisted)
+
+        expect(stop_status).to eq(1)
+      end
+
+      it 'goes on when the study reply comes back' do
+        model_hands
+        allow(DRCC).to receive(:find_recipe2).with(2, 'a toy bow', 'master shaping book', 'shaping').and_return('Roundtime: 10 sec.')
+
+        expect(shape.prep).to eq('scrape my lumber with my drawknife')
+      end
+    end
+  end
+
   # lich-5's DRCC.study_instructions does the get, the study and the stow;
   # these pin what shape passes it and what shape does with its answer.
   describe '#study_instructions' do
