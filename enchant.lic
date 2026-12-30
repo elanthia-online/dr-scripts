@@ -374,11 +374,13 @@ class Enchant
       name = "#{@recipe} instructions"
       stop_enchant("Could not study the #{name}.") unless study_instructions(name)
     elsif @settings.master_crafting_book
-      DRCC.find_recipe2(@chapter, @recipe, @settings.master_crafting_book, BOOK_TYPE)
+      studied = DRCC.find_recipe2(@chapter, @recipe, @settings.master_crafting_book, BOOK_TYPE)
+      stop_unlisted_recipe unless studied
     else
       DRCC.get_crafting_item("#{BOOK_TYPE} book", @bag, @bag_items, @belt)
-      DRCC.find_recipe2(@chapter, @recipe)
+      studied = DRCC.find_recipe2(@chapter, @recipe)
       DRCC.stow_crafting_item("book", @bag, @belt)
+      stop_unlisted_recipe unless studied
     end
     get_tool(@brazier) if @use_own_brazier
 
@@ -772,14 +774,29 @@ class Enchant
     DRCC.study_instructions(name, @bag, @bag_items, @belt, true).studied?
   end
 
+  # Stops the run when the book's chapter doesn't list the recipe. Since
+  # lich-5 #2753, DRCC.find_recipe2 then returns nil without studying (and
+  # says which chapter and recipe); going on would enchant an unstudied
+  # recipe. The book is already put away, and nothing is on the brazier
+  # yet, so the run ends with status 1, because nothing was made. On a Lich
+  # before #2753, find_recipe2 never returns nil here, so this never fires.
+  #
+  # @return [void]
+  # @raise [SystemExit] always, with status 1
+  def stop_unlisted_recipe
+    stop_enchant("'#{@recipe}' isn't in chapter #{@chapter} of the book. Stopping before anything is made.", status: 1)
+  end
+
   # Stops the script with a bold reason. Whatever is on the brazier stays
   # there, so a resume can carry on once the reason is dealt with.
   #
   # @param reason [String]
+  # @param status [Integer] the script's exit status: 0 (the default, a
+  #   plain exit) or 1 when nothing was made
   # @raise [SystemExit] always
-  def stop_enchant(reason)
+  def stop_enchant(reason, status: 0)
     Lich::Messaging.msg("bold", "Enchant: #{reason}")
-    exit
+    exit(status)
   end
 
   # The enchanting_tools entry matching pattern, or default.
