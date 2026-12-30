@@ -652,7 +652,9 @@ RSpec.describe TheurgyActions do
       # kneeling.)" (player log, 2026-03-02), "You kneel." (sitting, player log,
       # 2026-12-09); "You bend forward to kiss"
       # starts every KISS line logged (all on a mat, as
-      # a player log, 2023-11-29, here; no log holds the altar's).
+      # a player log, 2023-11-29, here); at the altar the devotion
+      # line has the same words and the social kiss is "You kiss a carved
+      # wooden altar!" (player log, 2026-12-30, Shard altar 8178).
       it 'kneels and kisses at the altar on the game lines only' do
         actions.instance_variable_set(:@prayer_mat, nil)
         seen = record_patterns('kneel' => ['You kneel down upon the ground.'])
@@ -662,9 +664,10 @@ RSpec.describe TheurgyActions do
         expect_game_line_only(seen['kneel'], 'You kneel down upon the ground.', 'You kneel down')
         expect_game_line_only(seen['kneel'], 'Subservient type, eh?  (You are already kneeling.)', 'Subservient type')
         expect_game_line_only(seen['kneel'], 'You kneel.', 'You kneel.')
-        expect_game_line_only(seen['kiss altar'], 'You bend forward to kiss a rainbow silk prayer tapestry appliqued with a dizzying ' \
-                                                  'myriad of fabrics and colors, a gesture of your humble devotions to the gods.',
-                              'You bend forward to kiss')
+        devotion = 'You bend forward to kiss a rainbow silk prayer tapestry appliqued with a dizzying ' \
+                   'myriad of fabrics and colors, a gesture of your humble devotions to the gods.'
+        expect_game_line_only(seen['kiss altar'], devotion, devotion)
+        expect_game_line_only(seen['kiss altar'], 'You kiss a carved wooden altar!', 'You kiss a carved wooden altar!')
       end
 
       # DANCE: "Your dance reaches its conclusion flawlessly, ..." (2022-01-04
@@ -2910,18 +2913,104 @@ RSpec.describe TheurgyActions do
       end
 
       describe '#wine' do
-        before do
-          DRSpells._set_known_spells({ 'Bless' => true })
-          # No log holds POUR's own line for the altar (only other players'
-          # "Mallory pours some of her wine onto the altar. ...",
-          # a player log, 2022-10-24), so the pour ends on the timeout ("").
-          allow(DRC).to receive(:bput).with('pour wine on altar', any_args).and_return('')
+        include GameLineFeed
+
+        # The mat's POUR line (2022-01-04 mat run, 21:45:44). No log holds
+        # the altar's own line for blessed wine (the character who captured the
+        # altar's replies on 2026-12-30, has no Bless), so at the altar only
+        # a refusal says the pour did not work.
+        poured_line = 'You quietly pour some of the silver wine onto the prayer mat.  Amazingly, the liquid seems to be ' \
+                      'absorbed by the mat.  A thin silvery mist rises from the mat and you inhale deeply of it.'
+        # POUR's reply with unblessed wine at the altar, standing and
+        # kneeling (player log, 2026-12-30, Shard altar 8178).
+        unblessed_line = "You don't need to POUR that.  Just PUT that where you'd like it to go."
+
+        # +command+ gets +line+ back as lich-5's bput reads it ('' when no
+        # pattern matches it: the timeout).
+        def replies(command, line)
+          allow(DRC).to receive(:bput).with(command, any_args) { |_command, *patterns| game_reply([line], patterns) }
         end
 
-        it 'counts a pour on the altar with no reply theurgy knows as poured, and says nothing about it' do
+        before do
+          DRSpells._set_known_spells({ 'Bless' => true })
+          # The bare KNEEL at the altar (player log, 2026-12-30, Shard
+          # altar 8178).
+          replies('kneel', 'You kneel down upon the ground.')
+          replies('pour wine on altar', poured_line)
+        end
+
+        it 'kneels at the altar before it blesses and pours, as on the mat' do
+          sent = []
+          allow(DRC).to receive(:bput).with('kneel', any_args) do |command, *patterns|
+            sent << command
+            game_reply(['You kneel down upon the ground.'], patterns)
+          end
+          allow(DRCA).to receive(:cast_spell) { sent << :bless }
+          allow(DRC).to receive(:bput).with('pour wine on altar', any_args) do |command, *patterns|
+            sent << command
+            game_reply([poured_line], patterns)
+          end
+
           expect(actions.wine).to be(true)
 
-          expect(DRC).not_to have_received(:message).with(/pouring the wine/)
+          expect(sent).to eq(['kneel', :bless, 'pour wine on altar'])
+        end
+
+        it 'neither blesses nor pours, and puts the wine back, when the kneel at the altar does not work' do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+          replies('kneel', '')
+
+          expect(actions.wine).to be(false)
+
+          expect(DRCA).not_to have_received(:cast_spell)
+          expect(DRC).not_to have_received(:bput).with('pour wine on altar', any_args)
+          expect(DRCI).to have_received(:put_away_item?).with('#80002', '#70001')
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: ending the wine ritual: kneeling at the altar did not work (no reply theurgy knows).'
+          )
+        end
+
+        # The altar's line for blessed wine is unlogged: a pour that worked
+        # must not be reported as failed.
+        it 'counts the pour on the altar as done on no reply theurgy knows, with no message' do
+          replies('pour wine on altar', '')
+
+          expect(actions.wine).to be(true)
+
+          expect(DRC).not_to have_received(:message).with(/wine ritual/)
+        end
+
+        it 'counts the pour on the altar as done on a reply that is no refusal' do
+          replies('pour wine on altar', 'You pour some of the silver wine onto a carved wooden altar.')
+
+          expect(actions.wine).to be(true)
+        end
+
+        it 'says the wine may not be blessed or the altar not a pour target, and puts it back by id, when POUR refuses it at the altar' do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+          replies('pour wine on altar', unblessed_line)
+
+          expect(actions.wine).to be(false)
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80002', '#70001')
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: ending the wine ritual: POUR refused the wine: it may not be blessed, or the altar is not something to pour on ' \
+            "(the game said \"You don't need to POUR that.\")."
+          )
+        end
+
+        # A refused pour leaves all the wine, so a PUT that fails is said
+        # even when the hands no longer show it.
+        it 'says the wine did not go back when POUR refused it and the PUT fails' do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+          replies('pour wine on altar', unblessed_line)
+          allow(DRCI).to receive(:put_away_item?).and_return(false)
+
+          expect(actions.wine).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't put your wine back in your traveler's pack (theurgy_supply_container) after the wine ritual; check your hands."
+          )
         end
 
         # Player log, 2025-03-30: "Pour what?"
@@ -3017,6 +3106,335 @@ RSpec.describe TheurgyActions do
           expect(DRC).to have_received(:message).with(
             "Theurgy: skipping the wine ritual: couldn't get the wine from your traveler's pack (theurgy_supply_container): it is closed."
           )
+        end
+      end
+
+      # The 2026-12-29 15:07 run was killed mid-wine and the flute stayed in
+      # hand, until a hand-typed PUT took it to another bag (LEDGER, "Wine
+      # flute in the duffel bag"). However the run ends, every supply theurgy
+      # took into a hand and still holds goes back where it came from, by id
+      # (Theurgy#clean_up calls put_taken_supplies_back).
+      describe 'supplies still in hand when the run ends' do
+        before { allow(DRCI).to receive(:wear_item?).and_return(true) }
+
+        # The right hand holds +name+, with the game's +id+ and +noun+.
+        def holds(name, id, noun: name.split.last)
+          $right_hand = name
+          $hand_ids = { name => id }
+          $hand_nouns = { name => noun }
+        end
+
+        it 'puts the wine got by id back in the supply container by id, and says so' do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+          actions.get_supply('wine', 'the wine ritual')
+          holds('flute of silver wine', '80002', noun: 'wine')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80002', '#70001')
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: put your wine back in your traveler's pack (theurgy_supply_container): the run ended with it in hand."
+          )
+        end
+
+        it 'puts a supply got by name back by the id the hand showed when it was got' do
+          allow(DRCI).to receive(:get_item?).with('wine', '#70001') do
+            holds('flute of silver wine', '80002', noun: 'wine')
+            true
+          end
+          actions.get_supply('wine', 'the wine ritual', ids: [])
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80002', '#70001')
+          expect(DRCI).not_to have_received(:put_away_item?).with('wine', anything)
+        end
+
+        it 'puts a supply got by name back by the id the hand shows at the end when it showed none at the get' do
+          allow(DRCI).to receive(:get_item?).with('wine', '#70001') do
+            $right_hand = 'flute of silver wine'
+            true
+          end
+          actions.get_supply('wine', 'the wine ritual', ids: [])
+          holds('flute of silver wine', '80002', noun: 'wine')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80002', '#70001')
+        end
+
+        it 'puts the burnt incense got by id back in the supply container by id' do
+          feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+          actions.get_incense
+          holds('burnt incense', '80001')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+        end
+
+        # flint_lighter is a metal weapon to strike flint on (base.yaml), not
+        # a supply of the pack: the ritual stows it (DRCI.stow_hands), and so
+        # does the end of the run.
+        it 'stows the flint_lighter got by id, as the incense ritual does' do
+          actions.instance_variable_set(:@flint_lighter, 'pasabas')
+          feed_shows(feed_item('80012', "a scarlet glaes pasabas inlaid with Eth'ral'khh symbols", parent: pack, noun: 'pasabas'))
+          actions.get_lighter
+          holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80012')
+        end
+
+        it 'puts the theurgy_lighter back in the container it was got from, by id' do
+          actions.instance_variable_set(:@theurgy_lighter, 'crocodile')
+          belt_pouch = feed_bag(id: '70002', long: 'a leather belt pouch')
+          feed_shows(belt_pouch, feed_item('80020', 'a small golden crocodile', parent: belt_pouch))
+          actions.get_theurgy_lighter
+          holds('small golden crocodile', '80020', noun: 'crocodile')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80020', '#70002')
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: put your crocodile (theurgy_lighter) back in a leather belt pouch: the run ended with it in hand.'
+          )
+        end
+
+        it 'puts a theurgy_lighter got by name from the supply container back there, and names it so' do
+          actions.instance_variable_set(:@theurgy_lighter, 'crocodile')
+          actions.instance_variable_set(:@snapshot, nil)
+          allow(DRCI).to receive(:get_item?).with('crocodile', '#70001') do
+            holds('small golden crocodile', '80020', noun: 'crocodile')
+            true
+          end
+          actions.get_theurgy_lighter
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80020', '#70001')
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: put your crocodile (theurgy_lighter) back in your traveler's pack (theurgy_supply_container): the run ended with it in hand."
+          )
+        end
+
+        it 'leaves a lighter that was in hand before theurgy took it' do
+          actions.instance_variable_set(:@flint_lighter, 'pasabas')
+          holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
+          actions.get_lighter
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).not_to have_received(:put_away_item?)
+        end
+
+        it 'puts nothing away that theurgy did not take, nor a supply already back in the pack' do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+          actions.get_supply('wine', 'the wine ritual')
+          holds('steel broadsword', '90001', noun: 'broadsword')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).not_to have_received(:put_away_item?)
+          expect(DRC).not_to have_received(:message)
+        end
+
+        it 'says to check the hands when the supply\'s PUT fails' do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+          actions.get_supply('wine', 'the wine ritual')
+          holds('flute of silver wine', '80002', noun: 'wine')
+          allow(DRCI).to receive(:put_away_item?).and_return(false)
+
+          actions.put_taken_supplies_back
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't put your wine back in your traveler's pack (theurgy_supply_container) as the run ended; check your hands."
+          )
+        end
+
+        it 'puts a supply back once when it was recorded by id and by name' do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+          actions.get_supply('wine', 'the wine ritual')
+          allow(DRCI).to receive(:get_item?).with('wine', '#70001') do
+            $right_hand = 'flute of silver wine'
+            true
+          end
+          actions.get_supply('wine', 'the wine ritual', ids: [])
+          holds('flute of silver wine', '80002', noun: 'wine')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80002', '#70001').once
+        end
+
+        # The meditate_bead ritual puts a carried chain in the supply
+        # container after ({#replace_prayer_chain}), and wears a worn one
+        # again; the end of the run does the same.
+        it 'puts the prayer chain got by id back in the supply container, and says so' do
+          feed_shows(feed_item('80030', 'a prayer bead chain', parent: pack))
+          expect(actions.get_prayer_chain?).to be(true)
+          holds('prayer bead chain', '80030', noun: 'chain')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80030', '#70001')
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: put your prayer chain back in your traveler's pack (theurgy_supply_container): the run ended with it in hand."
+          )
+        end
+
+        it 'wears again the worn prayer chain it removed, by id, and says so' do
+          feed_shows(feed_item('80011', 'a pale silver prayer bead chain', parent: nil, relation: 'worn'))
+          expect(actions.get_prayer_chain?).to be(true)
+          holds('pale silver prayer bead chain', '80011', noun: 'chain')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:wear_item?).with('#80011')
+          expect(DRCI).not_to have_received(:put_away_item?)
+          expect(DRC).to have_received(:message).with('Theurgy: wore your prayer chain again: the run ended with it in hand.')
+        end
+
+        it 'wears again a prayer chain GET found worn and removed by name' do
+          allow(DRC).to receive(:bput).with('get prayer chain', any_args).and_return('already in your inventory')
+          allow(actions).to receive(:fput).and_call_original
+          allow(actions).to receive(:fput).with('remove my prayer chain') { holds('prayer bead chain', '80011', noun: 'chain') }
+          expect(actions.get_prayer_chain?).to be(true)
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:wear_item?).with('#80011')
+        end
+
+        it 'says to check the hands when WEAR of a worn prayer chain fails' do
+          feed_shows(feed_item('80011', 'a pale silver prayer bead chain', parent: nil, relation: 'worn'))
+          actions.get_prayer_chain?
+          holds('pale silver prayer bead chain', '80011', noun: 'chain')
+          allow(DRCI).to receive(:wear_item?).and_return(false)
+
+          actions.put_taken_supplies_back
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't wear your prayer chain again as the run ended; check your hands."
+          )
+        end
+
+        it 'puts the pilgrim badge got by id back in the supply container' do
+          feed_shows(feed_item('80031', "a pilgrim's badge", parent: pack))
+          expect(actions.get_badge).to eq('#80031')
+          holds("pilgrim's badge", '80031', noun: 'badge')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80031', '#70001')
+        end
+
+        it 'puts the pilgrim badge got by name back by the id the hand showed' do
+          allow(DRC).to receive(:bput).with('get my pilgrim badge', any_args) do
+            holds("pilgrim's badge", '80031', noun: 'badge')
+            'You get'
+          end
+          expect(actions.get_badge).to eq('pilgrim badge')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80031', '#70001')
+        end
+
+        it 'wears again the worn pilgrim badge a run killed mid-prayer took off' do
+          allow(DRC).to receive(:bput).with('remove pilgrim badge', any_args) do
+            holds("pilgrim's badge", '80031', noun: 'badge')
+            'You take off'
+          end
+          allow(actions).to receive(:fput).and_call_original
+          allow(actions).to receive(:fput).with('pray pilgrim badge').and_raise(StandardError, 'killed')
+          expect { actions.pray_badge }.to raise_error(StandardError, 'killed')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).to have_received(:wear_item?).with('#80031')
+          expect(DRCI).not_to have_received(:put_away_item?)
+        end
+
+        # The ritual snuffs the incense unless it is proven unlit
+        # ({#wave_and_put_away}); a run killed between LIGHT and SNUFF must
+        # not PUT burning incense in the pack.
+        it 'snuffs the incense before it puts it back' do
+          feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+          actions.get_incense
+          holds('burnt incense', '80001')
+          sent = []
+          allow(actions).to receive(:fput) { |command| sent << command }
+          allow(DRCI).to receive(:put_away_item?) do |ref, *|
+            sent << "put #{ref}"
+            true
+          end
+
+          actions.put_taken_supplies_back
+
+          expect(sent).to eq(['snuff incense', 'put #80001'])
+        end
+
+        it 'says the snuff used the incense up when it is gone from the hands after the snuff' do
+          feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+          actions.get_incense
+          holds('burnt incense', '80001')
+          allow(actions).to receive(:fput).with('snuff incense') { $right_hand = nil }
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).not_to have_received(:put_away_item?)
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: snuffed your burnt incense as the run ended, and the snuff used it up.'
+          )
+        end
+
+        it 'says the incense lowered for the flint lighting is left on the ground when the run ends before the pick-up' do
+          feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+          actions.get_incense
+          allow(DRC).to receive(:bput).with('lower my incense to ground', any_args) do
+            $right_hand = nil
+            'You lower'
+          end
+          allow(actions).to receive(:at_hand?).with('flint').and_return(false)
+          allow(actions).to receive(:get_supply).with('flint', any_args).and_raise(StandardError, 'killed')
+          expect { actions.light_with_flint_and_wave('#80001') }.to raise_error(StandardError, 'killed')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).not_to have_received(:put_away_item?)
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: left your burnt incense on the ground here: the run ended before it was picked up and put back in your traveler's pack (theurgy_supply_container); it may still be burning."
+          )
+        end
+
+        it 'says nothing of the incense once it was picked up off the ground and put back' do
+          feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+          actions.get_incense
+          allow(DRC).to receive(:bput).with('lower my incense to ground', any_args).and_return('You lower')
+          allow(actions).to receive(:at_hand?).with('flint').and_return(false)
+          allow(actions).to receive(:get_supply).with('flint', any_args).and_return(nil)
+          actions.light_with_flint_and_wave('#80001')
+          $right_hand = nil
+          allow(DRC).to receive(:message)
+
+          actions.put_taken_supplies_back
+
+          expect(DRC).not_to have_received(:message).with(/on the ground/)
+        end
+
+        it 'does not put back a wine other than the one it got by name' do
+          allow(DRCI).to receive(:get_item?).with('wine', '#70001') do
+            holds('flute of silver wine', '80002', noun: 'wine')
+            true
+          end
+          actions.get_supply('wine', 'the wine ritual', ids: [])
+          holds('flute of silver wine', '80009', noun: 'wine')
+
+          actions.put_taken_supplies_back
+
+          expect(DRCI).not_to have_received(:put_away_item?)
         end
       end
 
@@ -5191,6 +5609,17 @@ RSpec.describe TheurgyActions do
             })
           end
 
+          # A run killed between the purchase and its PUT left the bought
+          # wine in hand; the end of the run puts it in the supply container.
+          it 'puts a bought wine still in hand in the supply container by id as the run ends' do
+            merchant_sells('flute of silver wine', 'wine')
+            actions.buy_into_hand({ name: 'wine' }, wine_shop)
+
+            actions.put_taken_supplies_back
+
+            expect(DRCI).to have_received(:put_away_item?).with('#90001', '#70001')
+          end
+
           it 'puts each bought wine away by the id it came to hand with' do
             wine_to_buy(target: 2)
             merchant_sells('flute of silver wine', 'wine')
@@ -6192,14 +6621,29 @@ RSpec.describe TheurgyActions do
       # went on (2026-12-29 14:54:31-46). Replies verbatim from the
       # 2022-01-04 mat run and the 2026-12-29 run.
       describe 'kneeling on the mat' do
+        include GameLineFeed
+
         before { actions.instance_variable_set(:@mat_unrolled, true) }
 
         def kneel_reply(reply)
           allow(DRC).to receive(:bput).with('kneel prayer tapestry', any_args).and_return(reply)
         end
 
+        # KISS gets +line+ back as lich-5's bput reads it ('' when no
+        # pattern matches it: the timeout).
+        def kiss_reply(command, line)
+          allow(DRC).to receive(:bput).with(command, any_args) { |_command, *patterns| game_reply([line], patterns) }
+        end
+
+        # KISS kneeling on the mat (player log, 2023-11-29).
+        let(:mat_kiss_line) do
+          'You bend forward to kiss a rainbow silk prayer tapestry appliqued with a dizzying myriad of fabrics and colors, ' \
+            'a gesture of your humble devotions to the gods.'
+        end
+
         it 'kneels on the mat and kisses it on the verified reply' do
           kneel_reply('You humbly kneel')
+          kiss_reply('kiss prayer tapestry', mat_kiss_line)
 
           expect(actions.kiss_altar).to be(true)
 
@@ -6215,6 +6659,7 @@ RSpec.describe TheurgyActions do
             seen = patterns
             'You kneel in the water'
           end
+          kiss_reply('kiss prayer tapestry', mat_kiss_line)
 
           expect(actions.kiss_altar).to be(true)
 
@@ -6300,14 +6745,17 @@ RSpec.describe TheurgyActions do
           end
 
           # 2026-12-29 14:54:48
-          it 'returns false, puts the wine back and says why on "You don\'t need to POUR that.  Just PUT that where you\'d like it to go."' do
+          # The same reply as for a mat that was not laid out, so the message
+          # names both causes.
+          it 'returns false, puts the wine back and names both causes on "You don\'t need to POUR that.  Just PUT that where you\'d like it to go."' do
             pour_reply("You don't need to POUR that.  Just PUT that where you'd like it to go.")
 
             expect(actions.wine).to be(false)
 
             expect(DRCI).to have_received(:put_away_item?).with('wine', '#70001')
             expect(DRC).to have_received(:message).with(
-              'Theurgy: ending the wine ritual: pouring the wine on your prayer tapestry did not work ' \
+              'Theurgy: ending the wine ritual: POUR refused the wine: it may not be blessed, or your prayer tapestry is not ' \
+              'something to pour on ' \
               "(the game said \"You don't need to POUR that.  Just PUT that where you'd like it to go.\")."
             )
           end
@@ -6335,11 +6783,111 @@ RSpec.describe TheurgyActions do
           actions.instance_variable_set(:@mat_unrolled, nil)
           # 2026-12-29 14:54:32; bput gives back the matched text.
           allow(DRC).to receive(:bput).with('kneel', any_args).and_return('You kneel down')
+          # Player log, 2026-12-30, Shard altar 8178, kneeling.
+          kiss_reply('kiss altar', 'You bend forward to kiss a carved wooden altar, a gesture of your humble devotions to the gods.')
 
           expect(actions.kiss_altar).to be(true)
 
           expect(DRC).to have_received(:bput).with('kneel', any_args)
           expect(DRC).to have_received(:bput).with('kiss altar', any_args)
+        end
+
+        # Player log, 2026-12-30 (Shard altar 8178, user-approved live
+        # capture): KISS standing is the social kiss, "You kiss a carved
+        # wooden altar!"; kneeling it is the devotion, "You bend forward to
+        # kiss a carved wooden altar, a gesture of your humble devotions to
+        # the gods.", in the words of the mat's devotion line. Only the
+        # devotion line counts, at the mat and the altar alike.
+        describe 'the kiss of devotion' do
+          altar_devotion = 'You bend forward to kiss a carved wooden altar, a gesture of your humble devotions to the gods.'
+          altar_social = 'You kiss a carved wooden altar!'
+
+          before do
+            actions.instance_variable_set(:@prayer_mat, nil)
+            actions.instance_variable_set(:@mat_unrolled, nil)
+            # Player log, 2026-12-30, Shard altar 8178; bput gives back
+            # the matched text.
+            allow(DRC).to receive(:bput).with('kneel', any_args) do |_command, *patterns|
+              game_reply(['You kneel down upon the ground.'], patterns)
+            end
+          end
+
+          it 'counts the kiss at the altar on the devotion line' do
+            kiss_reply('kiss altar', altar_devotion)
+
+            expect(actions.kiss_altar).to be(true)
+
+            expect(DRC).not_to have_received(:message)
+          end
+
+          it 'returns false, stands and says why on the social kiss at the altar' do
+            kiss_reply('kiss altar', altar_social)
+
+            expect(actions.kiss_altar).to be(false)
+
+            expect(DRC).to have_received(:fix_standing).twice
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the kiss_altar ritual: kissing the altar was not the kiss of devotion ' \
+              '(the game said "You kiss a carved wooden altar!").'
+            )
+          end
+
+          # The social kiss ends KISS's wait, not the 15 s timeout.
+          it 'waits for the devotion line or the social kiss, and only the game\'s own' do
+            seen = nil
+            allow(DRC).to receive(:bput).with('kiss altar', any_args) do |_command, *patterns|
+              seen = patterns
+              ''
+            end
+
+            actions.kiss_altar
+
+            expect(game_reply([altar_devotion], seen)).to eq(altar_devotion)
+            expect(game_reply([altar_social], seen)).to eq(altar_social)
+            [altar_devotion, altar_social].each do |text|
+              [%([General][Mallory] "#{text}"), %(Mallory says, "#{text}"), %(Mallory whispers, "#{text}")].each do |line|
+                expect(game_reply([line], seen)).to eq(''), line
+              end
+            end
+          end
+
+          it 'returns false and says why when KISS gets no reply theurgy knows' do
+            kiss_reply('kiss altar', '')
+
+            expect(actions.kiss_altar).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the kiss_altar ritual: kissing the altar was not the kiss of devotion (no reply theurgy knows).'
+            )
+          end
+
+          it 'does not count another player saying the devotion line' do
+            kiss_reply('kiss altar', %(Mallory says, "#{altar_devotion}"))
+
+            expect(actions.kiss_altar).to be(false)
+          end
+
+          it 'counts the kiss on the mat on the mat\'s devotion line' do
+            actions.instance_variable_set(:@prayer_mat, 'prayer tapestry')
+            actions.instance_variable_set(:@mat_unrolled, true)
+            kneel_reply('You humbly kneel')
+            kiss_reply('kiss prayer tapestry', mat_kiss_line)
+
+            expect(actions.kiss_altar).to be(true)
+          end
+
+          it 'returns false and says why when the kiss on the mat gets no devotion line' do
+            actions.instance_variable_set(:@prayer_mat, 'prayer tapestry')
+            actions.instance_variable_set(:@mat_unrolled, true)
+            kneel_reply('You humbly kneel')
+            kiss_reply('kiss prayer tapestry', '')
+
+            expect(actions.kiss_altar).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the kiss_altar ritual: kissing your prayer tapestry was not the kiss of devotion (no reply theurgy knows).'
+            )
+          end
         end
       end
 
@@ -8457,11 +9005,12 @@ RSpec.describe Theurgy do
     allow(theurgy).to receive(:pray)
     allow(theurgy).to receive(:fput)
     allow(TheurgyActions).to receive(:new)
-      .and_return(instance_double(TheurgyActions, buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false, report_communes_held_back: nil, roll_prayer_mat: nil))
+      .and_return(instance_double(TheurgyActions, buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false, report_communes_held_back: nil,
+                                                  put_taken_supplies_back: nil, roll_prayer_mat: nil))
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.18 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.19 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate
@@ -8486,7 +9035,8 @@ RSpec.describe Theurgy do
     let(:theurgy) { described_class.allocate }
     let(:calls) { [] }
     let(:actions) do
-      instance_double(TheurgyActions, report_communes_held_back: nil, roll_prayer_mat: nil, waited_for_conduit?: false)
+      instance_double(TheurgyActions, report_communes_held_back: nil, put_taken_supplies_back: nil, roll_prayer_mat: nil,
+                                      waited_for_conduit?: false)
     end
 
     before do
@@ -8526,7 +9076,8 @@ RSpec.describe Theurgy do
     let(:theurgy) { described_class.allocate }
     let(:actions) do
       instance_double(TheurgyActions, buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false,
-                        report_communes_held_back: nil, roll_prayer_mat: true, perform_next_action: nil)
+                        report_communes_held_back: nil, put_taken_supplies_back: nil, roll_prayer_mat: true,
+                        perform_next_action: nil)
     end
     let(:theurgy_flags) { -> { Flags.matchers.keys & described_class::FLAG_NAMES } }
 
@@ -8753,6 +9304,105 @@ RSpec.describe Theurgy do
         dying.each(&:call)
 
         expect_one_roll_attempt
+      end
+    end
+
+    # The 2026-12-29 15:07 run was killed mid-wine and the flute stayed in
+    # hand (LEDGER, "Wine flute in the duffel bag"). The supplies go back
+    # before the mat is rolled up: the roll stows the hands first
+    # (TheurgyActions#roll_prayer_mat), which would take a held supply to
+    # the STOW container.
+    describe 'supplies still in hand' do
+      it 'has before_dying put them back, then roll up the mat, when the run is killed' do
+        dying = nil
+        allow(theurgy).to receive(:before_dying) { |&block| dying = block }
+        started = Queue.new
+        order = []
+        allow(actions).to receive(:buy_supplies) do
+          started << true
+          sleep
+        end
+        allow(actions).to receive(:put_taken_supplies_back) { order << :supplies }
+        allow(actions).to receive(:roll_prayer_mat) { order << :rolled }
+        run = Thread.new { run_theurgy(theurgy) }
+        expect(started.pop(timeout: 5)).to be(true)
+
+        run.kill
+        run.join
+        dying.call
+
+        expect(order).to eq(%i[supplies rolled])
+      ensure
+        run&.kill
+      end
+
+      it 'has before_dying wait for the killed run thread\'s ensure blocks before it puts them back' do
+        dying = nil
+        allow(theurgy).to receive(:before_dying) { |&block| dying = block }
+        started = Queue.new
+        order = Queue.new
+        allow(actions).to receive(:buy_supplies) do
+          started << true
+          sleep
+        ensure
+          sleep 0.2
+          order << :research_restarted
+        end
+        allow(actions).to receive(:put_taken_supplies_back) { order << :supplies }
+        run = Thread.new { run_theurgy(theurgy) }
+        expect(started.pop(timeout: 5)).to be(true)
+
+        run.kill
+        dying.call
+
+        expect(Array.new(order.size) { order.pop }).to eq(%i[research_restarted supplies])
+      ensure
+        run&.kill&.join
+      end
+
+      it 'puts them back, then rolls up the mat, when the run raises' do
+        order = []
+        allow(actions).to receive(:steps_remain?).and_return(true)
+        allow(actions).to receive(:perform_next_action).and_raise(RuntimeError, 'lost link')
+        allow(actions).to receive(:put_taken_supplies_back) { order << :supplies }
+        allow(actions).to receive(:roll_prayer_mat) { order << :rolled }
+
+        expect { run_theurgy(theurgy) }.to raise_error(RuntimeError, 'lost link')
+
+        expect(order).to eq(%i[supplies rolled])
+      end
+
+      it 'puts them back once on a normal finish, before the roll and the closing COMMUNE, and not again in before_dying' do
+        dying = nil
+        allow(theurgy).to receive(:before_dying) { |&block| dying = block }
+        calls = []
+        allow(actions).to receive(:put_taken_supplies_back) { calls << :supplies }
+        allow(actions).to receive(:roll_prayer_mat) { calls << :roll }
+        allow(theurgy).to receive(:fput) { |command| calls << command }
+
+        run_theurgy(theurgy)
+        dying.call
+
+        expect(calls).to eq([:supplies, :roll, 'commune'])
+      end
+
+      it 'still rolls up the mat and deletes the flags when putting them back raises, and tries again on the next clean-up' do
+        tries = 0
+        allow(actions).to receive(:put_taken_supplies_back) do
+          tries += 1
+          raise RuntimeError, 'put broke' if tries == 1
+        end
+        theurgy.instance_variable_set(:@actions, actions)
+        described_class.register_flags
+
+        expect { theurgy.clean_up }.to raise_error(RuntimeError, 'put broke')
+
+        expect(actions).to have_received(:roll_prayer_mat).once
+        expect(theurgy_flags.call).to be_empty
+
+        theurgy.clean_up
+
+        expect(tries).to eq(2)
       end
     end
 

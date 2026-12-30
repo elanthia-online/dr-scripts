@@ -10,8 +10,11 @@ load_lic_class('theurgy.lic', 'TheurgyActions')
 # - KISS on a mat: every reply to `kiss prayer mat|tapestry|cloth` and `kiss rug`
 #   in the game logs is "You bend forward to kiss <the mat>, a gesture of your humble
 #   devotions to the gods."; no other form of that line exists.
-# - KISS at an altar: no `kiss altar` command exists anywhere in the game logs, so
-#   the altar KISS reply is unverified and has no example here.
+# - KISS at an altar: no `kiss altar` command existed in the game logs; the
+#   user-approved live capture (player log, 2026-12-30, Shard altar 8178)
+#   logged "You bend forward to kiss a carved wooden altar, a gesture of your
+#   humble devotions to the gods." kneeling, and the social "You kiss a carved
+#   wooden altar!" standing. Only the devotion line counts as kissed.
 # - Bare KNEEL: "You kneel down upon the ground." when standing; "Subservient
 #   type, eh?  (You are already kneeling.)" when already kneeling; "You kneel."
 #   when sitting (player log, 2026-12-09, after `sit`).
@@ -32,6 +35,8 @@ RSpec.describe TheurgyActions, '#kiss_altar' do
   already_kneeling = 'Subservient type, eh?  (You are already kneeling.)'
   # Player log, 2026-12-09 (KNEEL after `sit`)
   sitting_kneel = 'You kneel.'
+  # Player log, 2026-12-30, Shard altar 8178 (kneeling)
+  altar_kiss = 'You bend forward to kiss a carved wooden altar, a gesture of your humble devotions to the gods.'
 
   let(:sent) { [] }
 
@@ -57,9 +62,9 @@ RSpec.describe TheurgyActions, '#kiss_altar' do
 
   context 'at the altar (no prayer mat)' do
     it 'kneels and kisses the altar when KNEEL kneels down upon the ground' do
-      expect(run_kiss_altar(prayer_mat: nil, replies: { 'kneel' => ground_kneel, 'kiss' => '' })).to be(true)
+      expect(run_kiss_altar(prayer_mat: nil, replies: { 'kneel' => ground_kneel, 'kiss' => altar_kiss })).to be(true)
       expect(sent_for('kneel')).to include(command: 'kneel', matched: 'You kneel down')
-      expect(sent_for('kiss')).to include(command: 'kiss altar')
+      expect(sent_for('kiss')).to include(command: 'kiss altar', matched: altar_kiss)
     end
 
     it 'matches the already-kneeling reply to KNEEL' do
@@ -87,7 +92,7 @@ RSpec.describe TheurgyActions, '#kiss_altar' do
       expect(run_kiss_altar(prayer_mat: 'prayer tapestry',
                             replies: { 'kneel' => mat_kneel, 'kiss' => mat_kiss })).to be(true)
       expect(sent_for('kneel')).to include(command: 'kneel prayer tapestry', matched: 'You humbly kneel')
-      expect(sent_for('kiss')).to include(command: 'kiss prayer tapestry', matched: 'You bend forward to kiss')
+      expect(sent_for('kiss')).to include(command: 'kiss prayer tapestry', matched: mat_kiss)
     end
 
     it 'stands up again after the KISS' do
