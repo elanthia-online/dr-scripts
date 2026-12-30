@@ -63,7 +63,7 @@ RSpec.describe TheurgyActions do
         theurgy = Theurgy.allocate
         allow(theurgy).to receive(:pray)
         allow(TheurgyActions).to receive(:new)
-          .and_return(double('actions', buy_supplies: nil, rituals_remain?: false, roll_prayer_mat: nil))
+          .and_return(double('actions', buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false, report_communes_held_back: nil, roll_prayer_mat: nil))
         theurgy.send(:initialize)
       end
 
@@ -1629,6 +1629,7 @@ RSpec.describe TheurgyActions do
         allow(DRCI).to receive(:inside?).with('holy oil', 'pack').and_return(false, true)
         allow(DRC).to receive(:right_hand).and_return('holy oil')
         allow(DRC).to receive(:bput).and_return('The thick smell of ozone fills your nostrils')
+        allow(DRC).to receive(:bput).with(/\Asprinkle oil on /, any_args).and_return('You sprinkle yourself')
         allow(DRCI).to receive(:put_away_item?)
         actions.instance_variable_set(:@communes, [{ name: :kertigen }])
 
@@ -3059,6 +3060,7 @@ RSpec.describe TheurgyActions do
       describe '#commune_kertigen' do
         before do
           allow(DRC).to receive(:right_hand).and_return('holy oil')
+          allow(DRC).to receive(:bput).with(/\Asprinkle oil on /, any_args).and_return('You sprinkle yourself')
           allow(DRC).to receive(:bput).with('commune kertigen', any_args).and_return('The thick smell of ozone fills your nostrils')
         end
 
@@ -5691,6 +5693,684 @@ RSpec.describe TheurgyActions do
       end
     end
   end
+
+  # Layer 08 (R-09, R-08, R-14): commune readiness from COMMUNE SENSE at
+  # startup, and a commune that fails is not tried again in the same run.
+  describe 'communes' do
+    before do
+      allow(DRC).to receive(:message)
+      allow(Flags).to receive(:[]).and_return(nil)
+    end
+
+    # lich-5 DRC.bput: Strings become /x/i, the first pattern the line
+    # matches gives the matched text; a line none matches times out ('').
+    def game_replies(actions, command, line)
+      allow(DRC).to receive(:bput).with(command, any_args) do |_command, *patterns|
+        patterns.flatten.lazy.map { |p| line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself)&.[](0) || ''
+      end
+      actions
+    end
+
+    # R-09: the commune cooldown flags only match COMMUNE SENSE lines, and
+    # theurgy stopped sending COMMUNE SENSE in 2017.
+    describe 'reading COMMUNE SENSE at startup' do
+      let(:settings) do
+        OpenStruct.new(hometown: 'Shard', theurgy_supply_container: "traveler's pack", immortal_aspect: 'ox',
+                       water_holder: 'chalice', theurgy_blacklist: [], theurgy_whitelist: [],
+                       communes: %w[Tamsine Kertigen], theurgy_supply_levels: {}, tithe: false)
+      end
+
+      before do
+        $test_data.theurgy = YAML.unsafe_load_file(File.expand_path('../data/base-theurgy.yaml', __dir__))
+        DRStats.circle = 20
+        DRSpells._set_known_spells({ 'Bless' => true })
+        allow(DRCI).to receive(:count_items).and_return(0)
+        allow(DRCI).to receive(:count_items_in_container).and_return(0)
+        allow(DRCI).to receive(:count_item_parts).and_return(0)
+        allow(DRCI).to receive(:wearing?).and_return(false)
+      end
+
+      def sense_says(**reading)
+        allow(DRCTH).to receive(:commune_sense).and_return(DRCTH::CommuneSenseResult.new(**reading))
+      end
+
+      def planned_communes(actions)
+        actions.instance_variable_get(:@communes).map { |c| c[:name] }
+      end
+
+      it 'sends COMMUNE SENSE once and plans every commune when it says all are ready' do
+        sense_says
+
+        actions = described_class.new(settings)
+
+        expect(DRCTH).to have_received(:commune_sense).once
+        expect(planned_communes(actions)).to eq(%i[tamsine kertigen])
+        expect(actions.send(:can_commune?)).to be(true)
+      end
+
+      it 'drops, with a message, a commune COMMUNE SENSE says you completed too recently' do
+        sense_says(recent_communes: ['Tamsine'])
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq([:kertigen])
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: skipping the Tamsine commune: COMMUNE SENSE says you communed with Tamsine too recently.'
+        ).once
+      end
+
+      it 'holds every commune back, and says why, when COMMUNE SENSE says no divine conduit can be opened yet' do
+        sense_says(commune_ready: false)
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq(%i[tamsine kertigen])
+        expect(actions.send(:can_commune?)).to be(false)
+        expect(actions.communes_remain?).to be(false)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: COMMUNE SENSE says you can't open another divine conduit yet; communes go ahead only if it opens before the run ends."
+        ).once
+      end
+
+      it 'says nothing of a commune COMMUNE SENSE lists that was never planned' do
+        sense_says(recent_communes: %w[Eluned Tamsine])
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq([:kertigen])
+        expect(DRC).not_to have_received(:message).with(/Eluned/)
+      end
+
+      it 'says nothing of the shut conduit when COMMUNE SENSE drops every planned commune' do
+        sense_says(recent_communes: %w[Tamsine Kertigen], commune_ready: false)
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq([])
+        expect(DRC).not_to have_received(:message).with(/divine conduit/)
+      end
+
+      # "You feel fully prepared to seek assistance from the Immortals once
+      # again." arrives on its own (2022-01-04 mat run, 21:44:23 and
+      # 21:47:13), so the conduit flag opens the communes again.
+      it 'opens the communes again on the game line saying the conduit is ready' do
+        sense_says(commune_ready: false)
+        actions = described_class.new(settings)
+
+        # The flag's \K keeps only the words from 'fully prepared' on.
+        line = 'You feel fully prepared to seek assistance from the Immortals once again.'
+        allow(Flags).to receive(:[]).with('theurgy-commune')
+                                    .and_return(line.match(/\Kfully prepared to seek assistance from the Immortals once again/))
+
+        expect(actions.send(:can_commune?)).to be(true)
+      end
+
+      it 'says readiness is unknown and plans every commune as ready when COMMUNE SENSE gives no full reply' do
+        sense_says(commune_ready: false, captured: false, recent_communes: ['Tamsine'])
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq(%i[tamsine kertigen])
+        expect(actions.send(:can_commune?)).to be(true)
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: COMMUNE SENSE gave no full reply, so commune readiness is unknown; trying each planned commune.'
+        ).once
+      end
+
+      it 'waits out the roundtime of COMMUNE SENSE' do
+        sense_says
+        actions = described_class.allocate
+        actions.instance_variable_set(:@communes, [{ name: :tamsine }])
+        allow(actions).to receive(:waitrt?)
+
+        actions.read_commune_readiness
+
+        expect(DRCTH).to have_received(:commune_sense).ordered
+        expect(actions).to have_received(:waitrt?).ordered
+      end
+
+      it 'sends no COMMUNE SENSE when no commune is planned' do
+        sense_says
+        settings.communes = []
+
+        described_class.new(settings)
+
+        expect(DRCTH).not_to have_received(:commune_sense)
+      end
+    end
+
+    # R-08: a commune that failed was tried again before every ritual,
+    # repeating its setup each time (2022-01-04 mat run: forage dirt, GET
+    # the chalice and 'commune eluned' at 21:46:05-10, refused, then the
+    # chalice and 'commune eluned' again at 21:47:44-45, refused again).
+    describe 'a commune that fails' do
+      let(:eluned) { { name: :eluned, method: :commune_eluned, items: [] } }
+      let(:tamsine) { { name: :tamsine, method: :commune_tamsine, items: [] } }
+      let(:truffenyi) { { name: :truffenyi, method: :commune_truffenyi, items: [] } }
+      let(:kertigen) { { name: :kertigen, method: :commune_kertigen, items: [] } }
+      let(:actions) do
+        described_class.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new)
+          a.instance_variable_set(:@theurgy_supply_container, "traveler's pack")
+          a.instance_variable_set(:@data, { 'dirt_foraging' => { 'id' => 5 } })
+        end
+      end
+
+      before do
+        DRSpells._set_known_spells({})
+        allow(DRCI).to receive(:stow_hands)
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRCI).to receive(:put_away_item?).and_return(true)
+        allow(DRCI).to receive(:inside?).and_return(false)
+        allow(DRCI).to receive(:exists?).and_return(false)
+        allow(DRCT).to receive(:walk_to).and_return(true)
+        allow(DRC).to receive(:forage?).and_return(true)
+        allow(DRC).to receive(:bput).and_return('')
+        allow(actions).to receive(:pause)
+        allow(actions).to receive(:waitrt?)
+        allow(actions).to receive(:fput)
+        allow(actions).to receive(:checkname).and_return('Tester')
+      end
+
+      def planned
+        actions.instance_variable_get(:@communes).map { |c| c[:name] }
+      end
+
+      it 'walks once, and says once that it is not tried again, when the walk to the foraging room fails' do
+        allow(DRCT).to receive(:walk_to).with(5).and_return(false)
+        actions.instance_variable_set(:@communes, [eluned])
+
+        2.times { expect(actions.perform_next_commune).to be(false) }
+
+        expect(DRCT).to have_received(:walk_to).with(5).once
+        expect(planned).to eq([])
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the Eluned commune: couldn't walk to room 5.").once
+        expect(DRC).to have_received(:message).with('Theurgy: not trying the Eluned commune again this run.').once
+      end
+
+      it 'says no dirt was found, and does not forage again, when the forage finds none' do
+        allow(DRC).to receive(:forage?).and_return(false)
+        actions.instance_variable_set(:@communes, [eluned])
+
+        2.times { actions.perform_next_commune }
+
+        expect(DRC).to have_received(:forage?).once
+        expect(DRC).not_to have_received(:bput).with('commune eluned', any_args)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the Eluned commune: couldn't forage any dirt in room 5.").once
+        expect(planned).to eq([])
+      end
+
+      # 2022-01-04 mat run, 21:46:10 and 21:47:45: the line arrives alone.
+      it "says Eluned answered too recently, and does not forage again, on 'You feel like you have completed this commune too recently.'" do
+        game_replies(actions, 'commune eluned', 'You feel like you have completed this commune too recently.')
+        actions.instance_variable_set(:@communes, [eluned, tamsine])
+        allow(actions).to receive(:commune_tamsine).and_return(false)
+
+        actions.perform_next_commune
+        actions.perform_next_commune
+
+        expect(DRC).to have_received(:forage?).once
+        expect(DRC).to have_received(:bput).with('commune eluned', any_args).once
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: skipping the Eluned commune: you communed with Eluned too recently ' \
+          '(the game said "You feel like you have completed this commune too recently.").'
+        ).once
+        expect(planned).to eq([])
+      end
+
+      # Player log, 2023-11-29, after `commune eluned`; the old
+      # theurgy tried Eluned again at 19:20:17 and got the same line.
+      it 'is not tried again when the immortal does not answer, and the whole game line is named' do
+        line = "You struggle to commune, but feel somehow too hollow to channel Eluned's waters."
+        game_replies(actions, 'commune eluned', line)
+        actions.instance_variable_set(:@communes, [eluned])
+
+        2.times { actions.perform_next_commune }
+
+        expect(DRC).to have_received(:bput).with('commune eluned', any_args).once
+        expect(DRC).to have_received(:forage?).once
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the Eluned commune: Eluned did not answer (the game said \"#{line}\")."
+        ).once
+        expect(planned).to eq([])
+      end
+
+      it 'drops Tamsine for the run when the sprinkle does not work' do
+        actions.instance_variable_set(:@water_holder, 'chalice')
+        allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(true)
+        actions.instance_variable_set(:@communes, [tamsine])
+
+        2.times { actions.perform_next_commune }
+
+        expect(DRC).to have_received(:bput).with('sprinkle chalice on Tester', any_args).once
+        expect(DRC).not_to have_received(:bput).with('commune tamsine', any_args)
+        expect(planned).to eq([])
+      end
+
+      it 'drops Tamsine for the run when the water holder cannot be got' do
+        actions.instance_variable_set(:@water_holder, 'chalice')
+        allow(DRCI).to receive(:get_item?).with('chalice', "traveler's pack").and_return(false)
+        actions.instance_variable_set(:@communes, [tamsine])
+
+        2.times { actions.perform_next_commune }
+
+        expect(DRCI).to have_received(:get_item?).with('chalice', "traveler's pack").once
+        expect(DRC).to have_received(:message).with('Theurgy: not trying the Tamsine commune again this run.').once
+        expect(planned).to eq([])
+      end
+
+      it "says Glythtide's Gift gave no drink, and drops Truffenyi for the run" do
+        DRSpells._set_known_spells({ "Glythtide's Gift" => true })
+        allow(DRCA).to receive(:cast_spell)
+        allow(actions).to receive(:complete_or_interrupt_research)
+        allow(actions).to receive(:continue_research)
+        actions.instance_variable_set(:@communes, [truffenyi])
+
+        2.times { actions.perform_next_commune }
+
+        expect(DRCA).to have_received(:cast_spell).once
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the Truffenyi commune: Glythtide's Gift gave you no drink to offer."
+        ).once
+        expect(planned).to eq([])
+      end
+
+      it 'says there is no holy oil to sprinkle, and drops Kertigen for the run, when none is in the right hand' do
+        DRSpells._set_known_spells({ 'Bless' => true })
+        allow(DRCA).to receive(:cast_spell).and_return(true)
+        allow(actions).to receive(:complete_or_interrupt_research)
+        allow(actions).to receive(:continue_research)
+        allow(DRC).to receive(:right_hand).and_return('some oil')
+        actions.instance_variable_set(:@communes, [kertigen])
+
+        2.times { actions.perform_next_commune }
+
+        expect(DRCA).to have_received(:cast_spell).once
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: skipping the Kertigen commune: no holy oil in your right hand to sprinkle.'
+        ).once
+        expect(planned).to eq([])
+      end
+
+      it 'keeps the next commune planned after one fails' do
+        allow(DRCT).to receive(:walk_to).with(5).and_return(false)
+        allow(actions).to receive(:commune_tamsine).and_return(true)
+        actions.instance_variable_set(:@communes, [eluned, tamsine])
+
+        expect(actions.perform_next_commune).to be(true)
+
+        expect(planned).to eq([:tamsine])
+      end
+
+      # The cooldown flags are fed by the game lines; when one is missed,
+      # the commune that answered is still not tried again, and the
+      # conduit counts as closed, as the answer's own line would say.
+      it 'does not try a commune again in the run once it answered, though no flag caught the answer' do
+        allow(actions).to receive(:commune_tamsine).and_return(true)
+        actions.instance_variable_set(:@communes, [tamsine])
+
+        expect(actions.perform_next_commune).to be(true)
+
+        expect(actions.commune_ready?(tamsine)).to be(false)
+        expect(actions.communes_remain?).to be(false)
+      end
+
+      it 'holds the next commune back after one answers, as the conduit is shut, though no flag caught the answer' do
+        allow(actions).to receive(:commune_tamsine).and_return(true)
+        allow(actions).to receive(:commune_kertigen)
+        actions.instance_variable_set(:@communes, [tamsine, kertigen])
+
+        actions.perform_next_commune
+
+        expect(actions.commune_ready?(kertigen)).to be(true)
+        expect(actions.communes_remain?).to be(false)
+        expect(actions.perform_next_commune).to be(false)
+        expect(actions).not_to have_received(:commune_kertigen)
+      end
+
+      it 'leaves nothing to try when the conduit opens again and only the commune that answered is planned' do
+        allow(actions).to receive(:commune_tamsine).and_return(true)
+        actions.instance_variable_set(:@communes, [tamsine])
+        actions.perform_next_commune
+
+        line = 'You feel fully prepared to seek assistance from the Immortals once again.'
+        allow(Flags).to receive(:[]).with('theurgy-commune')
+                                    .and_return(line.match(/\Kfully prepared to seek assistance from the Immortals once again/))
+
+        expect(actions.send(:can_commune?)).to be(true)
+        expect(actions.communes_remain?).to be(false)
+      end
+
+      # The flag's open line is only news until the next COMMUNE: an answer
+      # shuts the conduit for about a minute (player log, 2025-12-08: Truffenyi
+      # answered at 15:22:27, 'fully prepared' at 15:23:27).
+      describe 'an open line the flag held from before the COMMUNE' do
+        let(:open_line) { 'You feel fully prepared to seek assistance from the Immortals once again.' }
+        let(:ozone) { 'The thick smell of ozone fills your nostrils.' }
+
+        before do
+          allow(Flags).to receive(:[]).and_call_original
+          Flags.add('theurgy-commune', '^(?:<[^>]*>|[^"<])*?\Kfully prepared to seek assistance from the Immortals once again')
+          Flags['theurgy-commune'] = open_line.match(/\Kfully prepared to seek assistance from the Immortals once again/)
+          allow(actions).to receive(:commune_kertigen) { actions.communed?(:kertigen, 'The thick smell of ozone fills your nostrils') }
+          allow(actions).to receive(:commune_tamsine)
+          actions.instance_variable_set(:@communes, [kertigen, tamsine])
+        end
+
+        it 'holds the next commune back after an answer the flag missed' do
+          game_replies(actions, 'commune kertigen', ozone)
+
+          expect(actions.perform_next_commune).to be(true)
+
+          expect(actions.send(:can_commune?)).to be(false)
+          expect(actions.communes_remain?).to be(false)
+          expect(actions.perform_next_commune).to be(false)
+          expect(actions).not_to have_received(:commune_tamsine)
+        end
+
+        # Player log, 2025-12-08: Eluned answered at 15:21:54, 'fully prepared'
+        # came at 15:21:55, and Truffenyi answered at 15:22:27.
+        it 'lets the next commune go when the open line comes after the answer' do
+          allow(DRC).to receive(:bput).with('commune kertigen', any_args) do
+            Flags['theurgy-commune'] = open_line.match(/\Kfully prepared to seek assistance from the Immortals once again/)
+            'The thick smell of ozone fills your nostrils'
+          end
+
+          expect(actions.perform_next_commune).to be(true)
+
+          expect(actions.send(:can_commune?)).to be(true)
+          expect(actions.communes_remain?).to be(true)
+        end
+
+        # 2022-01-04 mat run: Eluned refused at 21:46:10 ("You feel like you
+        # have completed this commune too recently."), Tamsine answered at
+        # 21:46:14. An earlier answer shut the conduit; the open line came
+        # after it.
+        it 'keeps the conduit open after one immortal refuses' do
+          actions.instance_variable_set(:@conduit_closed, true)
+          game_replies(actions, 'commune kertigen', 'You feel like you have completed this commune too recently.')
+
+          actions.perform_next_commune
+
+          expect(DRC).to have_received(:message).with(/you communed with Kertigen too recently/).once
+          expect(actions).to have_received(:commune_tamsine)
+        end
+      end
+
+      # The theurgy-commune flag reads this line as the shared conduit shut
+      # (Theurgy#initialize), open again on 'fully prepared'.
+      describe 'a COMMUNE refused because the divine conduit is shut' do
+        let(:conduit_line) { 'You stop as you realize that you have attempted a commune too recently in the past.' }
+
+        it 'keeps the commune planned, holds every commune back, and quotes the whole line' do
+          game_replies(actions, 'commune eluned', conduit_line)
+          allow(actions).to receive(:commune_tamsine)
+          actions.instance_variable_set(:@communes, [eluned, tamsine])
+
+          expect(actions.perform_next_commune).to be(false)
+          expect(actions.perform_next_commune).to be(false)
+
+          expect(planned).to contain_exactly(:eluned, :tamsine)
+          expect(DRC).to have_received(:forage?).once
+          expect(actions).not_to have_received(:commune_tamsine)
+          expect(actions.communes_remain?).to be(false)
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: holding the Eluned commune back: no divine conduit can be opened yet (the game said \"#{conduit_line}\"); " \
+            'it goes ahead if you feel fully prepared again before the run ends.'
+          ).once
+          expect(DRC).not_to have_received(:message).with(/not trying|did not answer/)
+        end
+
+        it 'stays shut though the flag still held an open line from before the refusal' do
+          game_replies(actions, 'commune eluned', conduit_line)
+          actions.instance_variable_set(:@communes, [eluned])
+          allow(Flags).to receive(:[]).and_call_original
+          Flags.add('theurgy-commune', 'fully prepared to seek assistance from the Immortals once again')
+          Flags['theurgy-commune'] = ['fully prepared to seek assistance from the Immortals once again']
+
+          expect(actions.perform_next_commune).to be(false)
+
+          expect(actions.send(:can_commune?)).to be(false)
+          expect(planned).to eq([:eluned])
+        end
+
+        it 'tries the commune again once the game says the conduit is open' do
+          game_replies(actions, 'commune eluned', conduit_line)
+          actions.instance_variable_set(:@communes, [eluned])
+          actions.perform_next_commune
+
+          line = 'You feel fully prepared to seek assistance from the Immortals once again.'
+          allow(Flags).to receive(:[]).with('theurgy-commune')
+                                      .and_return(line.match(/\Kfully prepared to seek assistance from the Immortals once again/))
+
+          expect(actions.communes_remain?).to be(true)
+        end
+
+        it 'keeps Truffenyi planned and says nothing of a missing orb' do
+          allow(actions).to receive(:in_supply_container?).and_return(true)
+          allow(actions).to receive(:get_supply).and_return('#123')
+          allow(actions).to receive(:put_supply)
+          allow(DRC).to receive(:right_hand).and_return('taffelberries')
+          game_replies(actions, 'commune truffenyi', conduit_line)
+          actions.instance_variable_set(:@communes, [truffenyi])
+
+          expect(actions.commune_truffenyi).to eq(:conduit_shut)
+          expect(actions.perform_commune(truffenyi)).to be(false)
+
+          expect(planned).to eq([:truffenyi])
+          expect(DRC).not_to have_received(:message).with(/no orb|not trying/)
+        end
+
+        it 'keeps Tamsine planned' do
+          game_replies(actions, 'sprinkle chalice on Tester', 'You sprinkle yourself with some holy water.')
+          game_replies(actions, 'commune tamsine', conduit_line)
+          actions.instance_variable_set(:@water_holder, 'chalice')
+          allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(true)
+          actions.instance_variable_set(:@communes, [tamsine])
+
+          expect(actions.commune_tamsine).to eq(:conduit_shut)
+          expect(actions.perform_commune(tamsine)).to be(false)
+
+          expect(planned).to eq([:tamsine])
+        end
+
+        it "does not take another player's speech of the line for it" do
+          game_replies(actions, 'commune eluned', "Bob says, \"#{conduit_line}\"")
+          actions.instance_variable_set(:@communes, [eluned])
+
+          actions.perform_next_commune
+
+          expect(planned).to eq([])
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the Eluned commune: Eluned did not answer (no reply theurgy knows).'
+          ).once
+        end
+      end
+
+      it "does not take another player's speech of the too-recent line for the immortal's refusal" do
+        game_replies(actions, 'commune eluned', 'Bob says, "You feel like you have completed this commune too recently."')
+        actions.instance_variable_set(:@communes, [eluned])
+
+        actions.perform_next_commune
+
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: skipping the Eluned commune: Eluned did not answer (no reply theurgy knows).'
+        ).once
+        expect(DRC).not_to have_received(:message).with(/too recently/)
+      end
+
+      it 'puts the water holder back and drops the leftover dirt after the Eluned commune' do
+        actions.instance_variable_set(:@water_holder, 'chalice')
+        allow(actions).to receive(:fetch_water_holder_for_eluned).and_return('#77')
+        allow(actions).to receive(:put_water_holder)
+        allow(DRC).to receive(:left_hand).and_return('dirt')
+        allow(DRC).to receive(:right_hand).and_return(nil)
+        game_replies(actions, 'commune eluned', 'You grind some dirt in your fist.')
+
+        expect(actions.commune_eluned).to be(true)
+
+        expect(actions).to have_received(:put_water_holder).with('the Eluned commune')
+        expect(DRC).to have_received(:bput).with('drop dirt', any_args)
+      end
+
+      it 'says Truffenyi is skipped once, with no second line, when there are neither taffelberries nor the spell' do
+        allow(actions).to receive(:in_supply_container?).and_return(false)
+        actions.instance_variable_set(:@communes, [truffenyi])
+
+        expect(actions.perform_commune(truffenyi)).to be(false)
+
+        expect(planned).to eq([])
+        expect(DRC).to have_received(:message).once
+      end
+
+      it 'says Truffenyi answered with no orb, and drops it for the run' do
+        allow(actions).to receive(:in_supply_container?).and_return(true)
+        allow(actions).to receive(:get_supply).and_return('#123')
+        allow(actions).to receive(:put_supply)
+        allow(DRC).to receive(:right_hand).and_return('taffelberries')
+        game_replies(actions, 'commune truffenyi', 'The power of Truffenyi has answered your prayer.')
+        actions.instance_variable_set(:@communes, [truffenyi])
+
+        expect(actions.perform_commune(truffenyi)).to be(false)
+
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: skipping the Truffenyi commune: Truffenyi answered, but no orb is in your right hand.'
+        ).once
+        expect(planned).to eq([])
+      end
+
+      describe "Kertigen's reply" do
+        before do
+          allow(actions).to receive(:in_supply_container?).and_return(true)
+          allow(actions).to receive(:get_supply).and_return('#55')
+          allow(actions).to receive(:put_supply)
+          allow(DRC).to receive(:right_hand).and_return('holy oil')
+          actions.instance_variable_set(:@communes, [kertigen])
+          # Player log, 2022-03-07, right after theurgy's
+          # `sprinkle oil on Tester`.
+          game_replies(actions, 'sprinkle oil on Tester', 'You sprinkle yourself with some holy oil.')
+        end
+
+        # The game's refusal of a SPRINKLE (player log, 2025-12-08,
+        # after `sprinkle chalice on room`).
+        it 'says the sprinkle did not work, puts the oil back, sends no COMMUNE, and drops Kertigen for the run' do
+          game_replies(actions, 'sprinkle oil on Tester', 'Sprinkle what?')
+
+          expect(actions.perform_commune(kertigen)).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the Kertigen commune: sprinkling holy oil did not work (the game said "Sprinkle what?").'
+          ).once
+          expect(actions).to have_received(:put_supply).with('#55')
+          expect(DRC).not_to have_received(:bput).with('commune kertigen', any_args)
+          expect(planned).to eq([])
+        end
+
+        it 'says Kertigen was communed with too recently, and drops it for the run' do
+          game_replies(actions, 'commune kertigen', 'You feel like you have completed this commune too recently.')
+
+          expect(actions.perform_commune(kertigen)).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the Kertigen commune: you communed with Kertigen too recently ' \
+            '(the game said "You feel like you have completed this commune too recently.").'
+          ).once
+          expect(planned).to eq([])
+        end
+
+        it 'says Kertigen did not answer, and drops it for the run, on a reply theurgy does not know' do
+          game_replies(actions, 'commune kertigen', 'You feel fully rested.')
+
+          expect(actions.perform_commune(kertigen)).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the Kertigen commune: Kertigen did not answer (no reply theurgy knows).'
+          ).once
+          expect(planned).to eq([])
+        end
+
+        it 'answers true on the ozone line, whatever its case, as bput matches it case-insensitively' do
+          game_replies(actions, 'commune kertigen', 'THE THICK SMELL OF OZONE FILLS YOUR NOSTRILS.')
+
+          expect(actions.perform_commune(kertigen)).to be(true)
+        end
+
+        it 'answers true on the ozone line' do
+          game_replies(actions, 'commune kertigen', 'The thick smell of ozone fills your nostrils.')
+
+          expect(actions.perform_commune(kertigen)).to be(true)
+          expect(planned).to eq([:kertigen])
+        end
+      end
+    end
+
+    # R-14: research paused for Glythtide's Gift was never resumed when the
+    # cast gave no drink (the early return ran before continue_research).
+    describe "Truffenyi's research pause" do
+      let(:actions) do
+        described_class.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new)
+          a.instance_variable_set(:@theurgy_supply_container, "traveler's pack")
+          a.instance_variable_set(:@communes, [{ name: :truffenyi, method: :commune_truffenyi, items: [] }])
+        end
+      end
+
+      before do
+        DRSpells._set_known_spells({ "Glythtide's Gift" => true })
+        allow(DRCI).to receive(:stow_hands)
+        allow(DRCI).to receive(:inside?).and_return(false)
+        allow(actions).to receive(:complete_or_interrupt_research)
+        allow(actions).to receive(:continue_research)
+      end
+
+      it "resumes research when Glythtide's Gift gives no drink" do
+        allow(DRCA).to receive(:cast_spell)
+
+        expect(actions.commune_truffenyi).to be(false)
+
+        expect(actions).to have_received(:complete_or_interrupt_research).ordered
+        expect(actions).to have_received(:continue_research).ordered
+      end
+
+      it "resumes research when the Glythtide's Gift cast raises" do
+        allow(DRCA).to receive(:cast_spell).and_raise(StandardError, 'cast broke')
+
+        expect { actions.commune_truffenyi }.to raise_error(StandardError, 'cast broke')
+
+        expect(actions).to have_received(:continue_research)
+      end
+
+      # The drink matcher is process-wide: left registered, it keeps
+      # matching every line after theurgy exits.
+      describe "the Glythtide's Gift drink matcher" do
+        it 'is removed after a cast that gives no drink' do
+          allow(DRCA).to receive(:cast_spell)
+
+          actions.commune_truffenyi
+
+          expect(Flags.matchers).not_to have_key('theurgy-gg-drink')
+        end
+
+        # A 2022 player log: "You hear a distant but hearty chuckle as
+        # some black grog appears in your right hand!"
+        it 'is removed after a cast that gives a drink, which is offered' do
+          allow(Flags).to receive(:[]).and_call_original
+          allow(DRCA).to receive(:cast_spell) do
+            line = 'You hear a distant but hearty chuckle as some black grog appears in your right hand!'
+            Flags['theurgy-gg-drink'] = line.match(Flags.matchers['theurgy-gg-drink'].first)
+          end
+          allow(DRC).to receive(:bput).and_return('')
+          allow(DRC).to receive(:right_hand).and_return('black grog')
+          allow(actions).to receive(:pause)
+
+          actions.commune_truffenyi
+
+          expect(Flags.matchers).not_to have_key('theurgy-gg-drink')
+          expect(DRC).to have_received(:bput).with('drop grog', any_args)
+        end
+      end
+    end
+  end
 end
 
 RSpec.describe Theurgy do
@@ -5700,10 +6380,169 @@ RSpec.describe Theurgy do
     allow(theurgy).to receive(:pray)
     allow(theurgy).to receive(:fput)
     allow(TheurgyActions).to receive(:new)
-      .and_return(double('actions', buy_supplies: nil, rituals_remain?: false, roll_prayer_mat: nil))
+      .and_return(double('actions', buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false, report_communes_held_back: nil, roll_prayer_mat: nil))
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.6 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.7 ==')
+  end
+
+  # R-36: communes ran only while rituals remained, so a plan with none
+  # left (or none at all) never communed.
+  describe 'the run loop' do
+    let(:actions) do
+      TheurgyActions.allocate.tap do |a|
+        a.instance_variable_set(:@settings, OpenStruct.new)
+        a.instance_variable_set(:@rituals, [])
+        a.instance_variable_set(:@communes, [{ name: :kertigen, method: :commune_kertigen, items: [] },
+                                             { name: :tamsine, method: :commune_tamsine, items: [] }])
+      end
+    end
+    let(:theurgy) { described_class.allocate }
+
+    before do
+      allow(DRC).to receive(:message)
+      allow(Flags).to receive(:[]).and_return(nil)
+      allow(DRCI).to receive(:stow_hands)
+      allow(theurgy).to receive(:pray)
+      allow(theurgy).to receive(:fput)
+      allow(actions).to receive(:buy_supplies)
+      allow(actions).to receive(:pause)
+      allow(TheurgyActions).to receive(:new).and_return(actions)
+      $test_settings = OpenStruct.new
+    end
+
+    let(:open_flag) do
+      'You feel fully prepared to seek assistance from the Immortals once again.'
+        .match(/\Kfully prepared to seek assistance from the Immortals once again/)
+    end
+
+    it 'communes when planning leaves no ritual, waiting a bounded time for the conduit after an answer' do
+      allow(actions).to receive(:commune_kertigen).and_return(true)
+
+      theurgy.send(:initialize)
+
+      expect(actions).to have_received(:commune_kertigen).once
+      expect(theurgy).to have_received(:fput).with('commune')
+      expect(DRC).to have_received(:message).with(
+        'Theurgy: waiting up to 90 seconds for a divine conduit to open, for these communes: Tamsine.'
+      ).once
+      expect(actions).to have_received(:pause).with(1).exactly(90).times
+      # Kertigen answered, so only Tamsine is named as held back.
+      expect(DRC).to have_received(:message).with(
+        'Theurgy: no divine conduit could be opened before the run ended, so these communes did not run: Tamsine.'
+      ).once
+    end
+
+    # Player log, 2025-12-08: Truffenyi answered at 15:22:27, and the game
+    # said the conduit was open again at 15:23:27.
+    it 'runs the next commune when the conduit opens during the wait' do
+      allow(actions).to receive(:commune_kertigen).and_return(true)
+      allow(actions).to receive(:commune_tamsine).and_return(true)
+      pauses = 0
+      allow(actions).to receive(:pause) do
+        pauses += 1
+        allow(Flags).to receive(:[]).with('theurgy-commune').and_return(open_flag) if pauses == 60
+      end
+
+      theurgy.send(:initialize)
+
+      expect(actions).to have_received(:commune_kertigen).once
+      expect(actions).to have_received(:commune_tamsine).once
+      expect(DRC).not_to have_received(:message).with(/did not run/)
+    end
+
+    it 'waits at most once per planned commune when the conduit keeps opening and refusing' do
+      allow(actions).to receive(:commune_kertigen).and_return(:conduit_shut)
+      allow(actions).to receive(:commune_tamsine).and_return(:conduit_shut)
+      actions.instance_variable_set(:@conduit_closed, true)
+      allow(actions).to receive(:pause) do
+        allow(Flags).to receive(:[]).with('theurgy-commune').and_return(open_flag)
+      end
+      allow(actions).to receive(:perform_commune).and_wrap_original do |original, commune|
+        result = original.call(commune)
+        allow(Flags).to receive(:[]).with('theurgy-commune').and_return(nil)
+        result
+      end
+
+      theurgy.send(:initialize)
+
+      expect(DRC).to have_received(:message).with(/\ATheurgy: waiting up to 90 seconds/).twice
+      expect(DRC).to have_received(:message).with(/did not run: Kertigen, Tamsine\.\z/).once
+    end
+
+    it 'does not wait for the conduit while rituals are left' do
+      actions.instance_variable_set(:@conduit_closed, true)
+      actions.instance_variable_set(:@rituals, [:bathe])
+
+      expect(actions.waited_for_conduit?).to be(false)
+      expect(actions).not_to have_received(:pause)
+      expect(DRC).not_to have_received(:message)
+    end
+
+    it 'tries each commune once and ends when every one fails' do
+      allow(actions).to receive(:commune_kertigen).and_return(false)
+      allow(actions).to receive(:commune_tamsine).and_return(false)
+
+      theurgy.send(:initialize)
+
+      expect(actions).to have_received(:commune_kertigen).once
+      expect(actions).to have_received(:commune_tamsine).once
+    end
+
+    # COMMUNE SENSE said the conduit is shut; once no ritual is left the
+    # loop waits for it a bounded time.
+    it 'says which communes did not run when the conduit stays shut and no ritual is planned' do
+      actions.instance_variable_set(:@conduit_closed, true)
+      allow(actions).to receive(:commune_kertigen)
+      allow(actions).to receive(:commune_tamsine)
+
+      theurgy.send(:initialize)
+
+      expect(DRC).to have_received(:message).with(
+        'Theurgy: waiting up to 90 seconds for a divine conduit to open, for these communes: Kertigen, Tamsine.'
+      ).once
+      expect(actions).not_to have_received(:commune_kertigen)
+      expect(actions).not_to have_received(:commune_tamsine)
+      expect(DRC).to have_received(:message).with(
+        'Theurgy: no divine conduit could be opened before the run ended, so these communes did not run: Kertigen, Tamsine.'
+      ).once
+    end
+
+    it 'says which communes did not run when the rituals run out before the conduit opens' do
+      actions.instance_variable_set(:@conduit_closed, true)
+      actions.instance_variable_set(:@rituals, [:bathe])
+      allow(actions).to receive(:perform_next_ritual) { actions.instance_variable_get(:@rituals).clear }
+      allow(actions).to receive(:commune_kertigen)
+
+      theurgy.send(:initialize)
+
+      expect(actions).to have_received(:perform_next_ritual).once
+      expect(actions).not_to have_received(:commune_kertigen)
+      expect(DRC).to have_received(:message).with(
+        'Theurgy: no divine conduit could be opened before the run ended, so these communes did not run: Kertigen, Tamsine.'
+      ).once
+    end
+
+    it 'names no commune held back when every one answered or failed' do
+      allow(actions).to receive(:commune_kertigen).and_return(false)
+      allow(actions).to receive(:commune_tamsine).and_return(false)
+
+      theurgy.send(:initialize)
+
+      expect(DRC).not_to have_received(:message).with(/did not run/)
+    end
+
+    it 'communes no more once the Theurgy exp threshold is reached' do
+      $test_settings = OpenStruct.new(theurgy_exp_threshold: 10)
+      allow(DRSkill).to receive(:getxp).with('Theurgy').and_return(10)
+      allow(actions).to receive(:commune_kertigen).and_return(true)
+
+      theurgy.send(:initialize)
+
+      expect(actions).not_to have_received(:commune_kertigen)
+      # The conduit is open, so the communes were not held back by it.
+      expect(DRC).not_to have_received(:message).with(/did not run/)
+    end
   end
 end
