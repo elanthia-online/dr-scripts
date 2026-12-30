@@ -2115,16 +2115,26 @@ class TheurgyActions
     perform_next_ritual unless perform_next_commune
   end
 
-  # Rolls up a laid-out prayer mat ({#roll_prayer_mat}), then walks. The
-  # walk goes ahead even when the roll fails (that message printed); refusing
-  # it, or getting the mat off the ground by id, is left to the exit-cleanup
-  # layer.
+  # Rolls up a laid-out prayer mat ({#roll_prayer_mat}), then walks. When
+  # the mat still counts as laid out after that (ROLL got no reply theurgy
+  # knows, twice, and the mat is not in hand), it may lie on the ground
+  # here, so the walk is refused with a message rather than leave it
+  # behind. A mat that rolled but did not go back in its container is in
+  # hand, and the walk goes ahead.
   #
   # @param id [Integer, String, nil] the room
   # @return [Boolean] what DRCT.walk_to returned: true when there; false
-  #   when the walk failed (callers say so, see {#walked_to?})
+  #   when the walk failed or was refused (callers say so, see
+  #   {#walked_to?})
+  # @note Sends STOW, ROLL (twice at most) and PUT when a mat is laid out,
+  #   then the walk unless refused.
   def safe_walk_to(id)
     roll_prayer_mat
+    if @mat_unrolled
+      say("not walking to room #{id}, so as not to leave your #{@prayer_mat} behind.")
+      return false
+    end
+
     DRCT.walk_to id
   end
 
@@ -2166,10 +2176,13 @@ class TheurgyActions
 
   # Walks to the mat room, gets the prayer mat from its container (by the id
   # the startup read lists there, else by name) and unrolls it. The mat
-  # counts as laid out only on UNROLL's own reply ({MAT_UNROLLED}). A mat
-  # room setting that names no room, a mat that can't be got and an unroll
-  # that doesn't work each skip the mat rituals for the run
-  # ({#skip_mat_rituals}); a failed unroll first puts the mat away
+  # counts as laid out from just before UNROLL goes, so a run stopped while
+  # UNROLL waits for its reply leaves Theurgy#clean_up to roll it up, or put
+  # it away when it is still in hand ({#roll_prayer_mat}); it stays laid out
+  # on UNROLL's own reply ({MAT_UNROLLED}), and {#unroll_failed} settles it
+  # otherwise. A mat room setting that names no room, a mat that can't be
+  # got and an unroll that doesn't work each skip the mat rituals for the
+  # run ({#skip_mat_rituals}); a failed unroll first puts the mat away
   # ({#unroll_failed}). A walk that fails, or hands still full after
   # stowing, end only this ritual: the next may get there.
   #
@@ -2202,8 +2215,9 @@ class TheurgyActions
     return mat_lost(mat_unget_reason(ids), ritual) unless got
 
     @mat_id = got.start_with?('#') ? got.delete_prefix('#') : (DRCI.held_ids - held_before).first
+    @mat_unrolled = true
     reply = DRC.bput("unroll #{@prayer_mat}", *MAT_UNROLL_REPLIES)
-    return @mat_unrolled = true if MAT_UNROLLED.match?(reply)
+    return true if MAT_UNROLLED.match?(reply)
 
     mat_lost(unroll_failed(reply), ritual)
   end
@@ -2213,7 +2227,9 @@ class TheurgyActions
   # hand after no reply theurgy knows may lie on the ground: the laid-out
   # line can come and be missed (player log, 2023-12-01, the
   # script paused while UNROLL waited), so it is rolled back up and put
-  # away ({#roll_prayer_mat}). After a refusal it was never laid out.
+  # away ({#roll_prayer_mat}). After a refusal it was never laid out. The
+  # mat stops counting as laid out once it is back in hand or UNROLL was
+  # refused; until then a run stopped here leaves it to Theurgy#clean_up.
   #
   # @param reply [String] what UNROLL's bput returned
   # @return [String] why the mat rituals are skipped, a sentence
@@ -2222,13 +2238,17 @@ class TheurgyActions
   def unroll_failed(reply)
     reason = "your #{@prayer_mat} from #{mat_container_named} did not unroll (#{game_said(reply)})."
     if mat_in_hand?
-      return reason if put_mat_away
+      put = put_mat_away
+      @mat_unrolled = false
+      return reason if put
 
       return "#{reason} It is still in your hand: it did not go back in #{mat_container_named}."
     end
-    return reason if MAT_UNROLL_REPLIES.drop(1).any? { |refusal| refusal.match?(reply.to_s) }
+    if MAT_UNROLL_REPLIES.drop(1).any? { |refusal| refusal.match?(reply.to_s) }
+      @mat_unrolled = false
+      return reason
+    end
 
-    @mat_unrolled = true
     return "#{reason} It had left your hand, so it was rolled back up and put away." if roll_prayer_mat
 
     "#{reason} It had left your hand, and rolling it back up did not work."
@@ -2429,23 +2449,41 @@ class TheurgyActions
   # back in its container. The mat counts as rolled on ROLL's own reply
   # ({MAT_ROLLED}), or when it is in hand after ROLL (a reply theurgy missed);
   # ROLL goes once more when it got no reply theurgy knows and the mat is not
-  # in hand. Either way it no longer counts as laid out.
+  # in hand. A mat already in hand (a run stopped after ROLL, before this
+  # method marked it rolled) is put away with no STOW or ROLL, so STOW can't
+  # take it to another container.
+  #
+  # The mat stops counting as laid out only once it is rolled, or ROLL was
+  # refused (nothing of that name here to roll). After two ROLLs with no
+  # reply theurgy knows it still counts as laid out: {#safe_walk_to} won't
+  # walk away from it, and Theurgy#clean_up tries again at the end. Being
+  # marked rolled only after the roll, a run stopped mid-roll leaves the mat
+  # counted as laid out, so the clean-up rolls it.
   #
   # @return [Boolean] true when no mat was out, or it is back in its
-  #   container; false when the roll or the put failed (message printed)
-  # @note Sends STOW, ROLL (twice at most) and PUT when a mat is out;
-  #   nothing otherwise.
+  #   container; false when the roll or the put failed (message printed:
+  #   "may still be on the ground here" after no reply, "found no <mat>
+  #   here to roll up" after a refusal)
+  # @note Sends STOW, ROLL (twice at most) and PUT when a mat is out and
+  #   not in hand; PUT alone when it is in hand; nothing otherwise.
   def roll_prayer_mat
     return true unless @mat_unrolled
 
-    @mat_unrolled = false
-    DRCI.stow_hands
-    reply = DRC.bput("roll #{@prayer_mat}", *MAT_ROLL_REPLIES)
-    reply = DRC.bput("roll #{@prayer_mat}", *MAT_ROLL_REPLIES) if reply.to_s.empty? && !mat_in_hand?
-    unless MAT_ROLLED.match?(reply) || mat_in_hand?
-      say("couldn't roll up your #{@prayer_mat} (#{game_said(reply)}); it may still be on the ground here.")
-      return false
+    unless mat_in_hand?
+      DRCI.stow_hands
+      reply = DRC.bput("roll #{@prayer_mat}", *MAT_ROLL_REPLIES)
+      reply = DRC.bput("roll #{@prayer_mat}", *MAT_ROLL_REPLIES) if reply.to_s.empty? && !mat_in_hand?
+      unless MAT_ROLLED.match?(reply) || mat_in_hand?
+        if reply.to_s.empty?
+          say("couldn't roll up your #{@prayer_mat} (#{game_said(reply)}); it may still be on the ground here.")
+        else
+          @mat_unrolled = false
+          say("found no #{@prayer_mat} here to roll up (#{game_said(reply)}).")
+        end
+        return false
+      end
     end
+    @mat_unrolled = false
     return true if put_mat_away
 
     say("couldn't put your #{@prayer_mat} back in #{mat_container_named}; it is still in your hand.")
@@ -2726,15 +2764,20 @@ class TheurgyActions
         # Only the game's own lines, not other players' speech or ESP: no
         # quote before the chuckle, and the hands-full reply starts the
         # line. \K keeps the matched text equal to the phrase checked below.
-        Flags.add('theurgy-gg-drink',
-                  /^(?:<[^>]*>|[^"<])*?hearty chuckle as .*?(\w+) appears in your (?:right|left) hand!/,
-                  '^(?:<[^>]+>)*\KBoth your hands are full!')
-        DRCA.cast_spell({ 'abbrev'    => 'gg',
-                          'mana'      => 5,
-                          'prep_time' => 2,
-                          'cast'      => 'cast drink' }, @settings)
-        drink = Flags['theurgy-gg-drink']
-        Flags.delete('theurgy-gg-drink')
+        # The flag is deleted on every way out of the cast, an exception or
+        # a kill included, so its matcher never outlives it.
+        begin
+          Flags.add('theurgy-gg-drink',
+                    /^(?:<[^>]*>|[^"<])*?hearty chuckle as .*?(\w+) appears in your (?:right|left) hand!/,
+                    '^(?:<[^>]+>)*\KBoth your hands are full!')
+          DRCA.cast_spell({ 'abbrev'    => 'gg',
+                            'mana'      => 5,
+                            'prep_time' => 2,
+                            'cast'      => 'cast drink' }, @settings)
+          drink = Flags['theurgy-gg-drink']
+        ensure
+          Flags.delete('theurgy-gg-drink')
+        end
         drink[1] if drink && !drink.to_a.include?('Both your hands are full!')
       end
       unless offered_item
@@ -3879,7 +3922,42 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.8'
+  VERSION = '1.0.9'
+
+  # How long, in seconds, before_dying waits for a killed run thread's
+  # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
+  RUN_THREAD_WAIT_SECONDS = 5
+
+  # Every Flags key theurgy registers: the commune and research flags
+  # {.register_flags} adds, and the Glythtide's Gift drink flag
+  # TheurgyActions#commune_truffenyi adds for one cast. {.delete_flags}
+  # deletes them all whatever way the run ends.
+  FLAG_NAMES = %w[theurgy-commune theurgy-eluned theurgy-tamsine theurgy-truffenyi theurgy-kertigen research_done theurgy-gg-drink].freeze
+
+  # Registers the commune flags and research_done. Each matcher only matches
+  # the game's own line, not other players' speech or ESP: the message
+  # starts the line (leading tags allowed). 'fully prepared' follows other
+  # text, so only a quote is refused before it; \K keeps the matched text
+  # equal to the phrase TheurgyActions#can_commune? checks.
+  #
+  # @return [void]
+  def self.register_flags
+    starts = '^(?:<[^>]+>)*'
+    Flags.add('theurgy-commune', '^(?:<[^>]*>|[^"<])*?\Kfully prepared to seek assistance from the Immortals once again', "#{starts}You will not be able to open another divine conduit yet", "#{starts}You grind some dirt in your fist", "#{starts}You feel warmth spread throughout your body", "#{starts}The power of Truffenyi has answered your prayer", "#{starts}The thick smell of ozone fills your nostrils", "#{starts}You stop as you realize that you have attempted a commune too recently in the past.")
+    Flags.add('theurgy-eluned', "#{starts}You grind some dirt in your fist", "#{starts}The waters of Eluned are still in your thoughts")
+    Flags.add('theurgy-tamsine', "#{starts}You feel warmth spread throughout your body", "#{starts}You have been recently enlightened by Tamsine")
+    Flags.add('theurgy-truffenyi', "#{starts}The power of Truffenyi has answered your prayer", "#{starts}You are still captivated by Truffenyi's favor")
+    Flags.add('theurgy-kertigen', "#{starts}The thick smell of ozone fills your nostrils", "#{starts}The sounds of Kertigen's forge still ring in your ears")
+    Flags.add('research_done', *TheurgyActions::RESEARCH_DONE)
+  end
+
+  # Deletes every flag theurgy registers ({FLAG_NAMES}); a name not
+  # registered is passed over.
+  #
+  # @return [void]
+  def self.delete_flags
+    FLAG_NAMES.each { |name| Flags.delete(name) }
+  end
 
   def pray
     waitrt?
@@ -3891,41 +3969,97 @@ class Theurgy
     waitrt?
   end
 
-  # Announces the version, registers the commune flags, then prays, shops
-  # and works through the planned rituals and communes, until neither a
-  # ritual nor a commune that can be tried now is left
-  # (TheurgyActions#steps_remain?), and a shut conduit did not open within
-  # the bounded wait for it (TheurgyActions#waited_for_conduit?), or the
-  # Theurgy exp threshold is reached; then says which communes a shut
-  # conduit held back (TheurgyActions#report_communes_held_back).
+  # Announces the version, registers the commune flags
+  # ({.register_flags}), then prays, shops and works through the planned
+  # rituals and communes, until neither a ritual nor a commune that can be
+  # tried now is left (TheurgyActions#steps_remain?), and a shut conduit
+  # did not open within the bounded wait for it
+  # (TheurgyActions#waited_for_conduit?), or the Theurgy exp threshold is
+  # reached; then says which communes a shut conduit held back
+  # (TheurgyActions#report_communes_held_back), rolls up the prayer mat and
+  # sends the closing COMMUNE.
+  #
+  # The closing COMMUNE goes only on that normal finish. However the run
+  # ends, {#clean_up} rolls up a laid-out mat and deletes the flags: an
+  # ensure runs it when the run finishes or raises, and before_dying when
+  # the script dies (lich-5 runs before_dying on a normal finish too). The
+  # end-of-run roll is tried once ({#roll_up_mat_once}). A kill (;kill
+  # theurgy) leaves the roll to before_dying: the killed thread's ensure
+  # sees its status 'aborting' and skips it, and before_dying waits a
+  # bounded time ({RUN_THREAD_WAIT_SECONDS}) for the killed thread's other
+  # ensure blocks (a RESEARCH restart, see
+  # TheurgyActions#with_research_paused) to finish before it sends STOW or
+  # ROLL, so their replies don't cross.
   def initialize
+    @run_thread = Thread.current
+    before_dying { clean_up }
     DRC.message("== Theurgy v#{Theurgy::VERSION} ==")
     settings = get_settings
 
     @favor_god = settings.favor_god
     @theurgy_exp_threshold = settings.theurgy_exp_threshold
 
-    # Each matcher only matches the game's own line, not other players'
-    # speech or ESP: the message starts the line (leading tags allowed).
-    # 'fully prepared' follows other text, so only a quote is refused before
-    # it; \K keeps the matched text equal to the phrase can_commune? checks.
-    starts = '^(?:<[^>]+>)*'
-    Flags.add('theurgy-commune', '^(?:<[^>]*>|[^"<])*?\Kfully prepared to seek assistance from the Immortals once again', "#{starts}You will not be able to open another divine conduit yet", "#{starts}You grind some dirt in your fist", "#{starts}You feel warmth spread throughout your body", "#{starts}The power of Truffenyi has answered your prayer", "#{starts}The thick smell of ozone fills your nostrils", "#{starts}You stop as you realize that you have attempted a commune too recently in the past.")
-    Flags.add('theurgy-eluned', "#{starts}You grind some dirt in your fist", "#{starts}The waters of Eluned are still in your thoughts")
-    Flags.add('theurgy-tamsine', "#{starts}You feel warmth spread throughout your body", "#{starts}You have been recently enlightened by Tamsine")
-    Flags.add('theurgy-truffenyi', "#{starts}The power of Truffenyi has answered your prayer", "#{starts}You are still captivated by Truffenyi's favor")
-    Flags.add('theurgy-kertigen', "#{starts}The thick smell of ozone fills your nostrils", "#{starts}The sounds of Kertigen's forge still ring in your ears")
-    Flags.add('research_done', *TheurgyActions::RESEARCH_DONE)
-
+    Theurgy.register_flags
     @actions = TheurgyActions.new(settings)
 
     pray
     @actions.buy_supplies
     @actions.perform_next_action while (@actions.steps_remain? || @actions.waited_for_conduit?) && should_continue?
     @actions.report_communes_held_back
-    @actions.roll_prayer_mat
+    roll_up_mat_once
 
     fput 'commune'
+  ensure
+    clean_up unless Thread.current.status == 'aborting'
+  end
+
+  # Ends a run, however it ends: rolls up the prayer mat if one is laid
+  # out and the end-of-run roll has not been tried ({#roll_up_mat_once}),
+  # then deletes the flags ({.delete_flags}), even when the roll raises. A
+  # second call only deletes the flags again, which does nothing: the roll
+  # is not tried again, even when the first try got no reply and the mat
+  # still counts as laid out.
+  #
+  # @return [void]
+  # @note Sends STOW, ROLL (twice at most) and PUT on the first call when a
+  #   mat is laid out; nothing otherwise, nor before TheurgyActions is built.
+  def clean_up
+    roll_up_mat_once
+  ensure
+    Theurgy.delete_flags
+  end
+
+  # Tries the end-of-run roll (TheurgyActions#roll_prayer_mat, which says
+  # so when it can't) once a run: on a normal finish before the closing
+  # COMMUNE, else in {#clean_up}. A roll that raised or was cut short does
+  # not count as tried, so before_dying tries it again. Called on a thread
+  # other than the run's (before_dying), it first waits up to
+  # {RUN_THREAD_WAIT_SECONDS} for the run thread to end.
+  #
+  # @return [void]
+  # @note Sends STOW, ROLL (twice at most) and PUT when a mat is laid out
+  #   and the roll was not tried; nothing otherwise.
+  def roll_up_mat_once
+    return if @mat_roll_tried
+
+    wait_for_run_thread
+    @actions&.roll_prayer_mat
+    @mat_roll_tried = true
+  end
+
+  # Waits up to {RUN_THREAD_WAIT_SECONDS} for the run thread to end, unless
+  # this is it. A killed run thread still runs its ensure blocks, which can
+  # send game commands.
+  #
+  # @return [void]
+  def wait_for_run_thread
+    return if @run_thread.nil? || @run_thread == Thread.current
+
+    @run_thread.join(RUN_THREAD_WAIT_SECONDS)
+  rescue StandardError
+    # join re-raises what ended the run thread; the run's own ensure has
+    # dealt with it, and the roll goes ahead.
+    nil
   end
 
   def should_continue?
@@ -3936,15 +4070,6 @@ class Theurgy
       true
     end
   end
-end
-
-before_dying do
-  Flags.delete('theurgy-commune')
-  Flags.delete('theurgy-eluned')
-  Flags.delete('theurgy-tamsine')
-  Flags.delete('theurgy-truffenyi')
-  Flags.delete('theurgy-kertigen')
-  Flags.delete('research_done')
 end
 
 Theurgy.new
