@@ -2353,7 +2353,7 @@ RSpec.describe TheurgyActions do
         expect(result).to be(false)
         expect(DRC).not_to have_received(:bput)
         expect(DRCI).to have_received(:stow_hands)
-        expect(DRC).to have_received(:message).with('Theurgy: Bless on the oil failed; skipping the Kertigen commune.')
+        expect(DRC).to have_received(:message).with('Theurgy: skipping the Kertigen commune: Bless on the oil failed; the oil is stowed.')
       end
     end
 
@@ -5312,7 +5312,8 @@ RSpec.describe TheurgyActions do
               expect(DRCI).to have_received(:put_away_item?).with('#80009', '#70001')
               expect(DRC).to have_received(:message).with(
                 "Theurgy: couldn't combine the incense you bought with the incense from your traveler's pack " \
-                '(theurgy_supply_container); both go back as stacks of their own.'
+                '(theurgy_supply_container): after COMBINE (the game said "You must be holding both substances to combine them.") ' \
+                'both are still in your hands, so both go back as stacks of their own.'
               )
             end
 
@@ -5338,8 +5339,8 @@ RSpec.describe TheurgyActions do
               expect(DRCI).not_to have_received(:put_away_item?).with('#80009', anything)
               expect(DRC).to have_received(:message).with(
                 "Theurgy: couldn't combine the incense you bought with the incense from your traveler's pack " \
-                '(theurgy_supply_container) (the game said "You must be holding both substances to combine them."): ' \
-                'one of them is not in your hands; not buying more incense.'
+                '(theurgy_supply_container): one of them is not in your hands ' \
+                '(the game said "You must be holding both substances to combine them."); not buying more incense.'
               )
             end
 
@@ -5363,8 +5364,8 @@ RSpec.describe TheurgyActions do
               expect(DRCI).not_to have_received(:put_away_item?)
               expect(DRC).to have_received(:message).with(
                 "Theurgy: couldn't combine the incense you bought with the incense from your traveler's pack " \
-                '(theurgy_supply_container) (the game said "You must be holding both substances to combine them."): ' \
-                'one of them is not in your hands; not buying more incense.'
+                '(theurgy_supply_container): one of them is not in your hands ' \
+                '(the game said "You must be holding both substances to combine them."); not buying more incense.'
               )
               expect(DRC).not_to have_received(:message).with(/couldn't put the incense/)
             end
@@ -6856,7 +6857,7 @@ RSpec.describe TheurgyActions do
           expect(DRC).to have_received(:message).with("Theurgy: ending the study_wall ritual: going 'go stair' did not work.")
         end
 
-        it 'waits for no study line and still gives true when STUDY WALL says it would interrupt research' do
+        it 'waits for no study line, says why, and still gives true when STUDY WALL says it would interrupt research' do
           allow(actions).to receive(:matchtimeout).and_return('(game line)')
           allow(actions).to receive(:echo)
           allow(DRC).to receive(:bput).with('study wall', any_args).and_return('interrupt your research')
@@ -6866,7 +6867,11 @@ RSpec.describe TheurgyActions do
           expect(actions).not_to have_received(:matchtimeout).with(300, any_args)
           expect(actions).to have_received(:move).with('go small hatch')
           expect(actions).to have_received(:matchtimeout).with(120, '^[^"]*?A low relief has been carefully carved')
-          expect(DRC).not_to have_received(:message)
+          expect(actions).not_to have_received(:echo)
+          expect(DRC).to have_received(:message).once.with(
+            'Theurgy: not studying the sigils in the study_wall ritual: the game warned STUDY WALL would interrupt your research; ' \
+            'leaving the chamber.'
+          )
         end
       end
     end
@@ -7999,7 +8004,7 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.14 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.15 ==')
   end
 
   # R-11, R-25, Q-15: the mat was rolled up and the flags deleted only on
