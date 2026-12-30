@@ -267,7 +267,6 @@ RSpec.describe TheurgyActions do
       end
 
       it 'waits, with time limits, for the game line on the stairway, the sigil study and the relief' do
-        allow(actions).to receive(:get_data).and_return(OpenStruct.new(spell_data: {}))
         allow(actions).to receive(:move).and_return(true)
         allow(DRC).to receive(:bput).with('pull candle', any_args).and_return('You grasp hold of the silver candlestick and pull it back')
         allow(DRC).to receive(:bput).with('study wall', any_args).and_return('Turning your attention to the sigils')
@@ -608,7 +607,6 @@ RSpec.describe TheurgyActions do
       # your research!" (the phrase follows other text, so only a
       # quote before it is refused).
       it 'pulls the candle and studies the wall on the game lines only' do
-        allow(actions).to receive(:get_data).and_return(OpenStruct.new(spell_data: {}))
         allow(actions).to receive(:moved?).and_return(true)
         allow(actions).to receive(:arrived?).and_return(true)
         allow(actions).to receive(:game_line_within_timeout).and_return(true)
@@ -6798,7 +6796,6 @@ RSpec.describe TheurgyActions do
 
       describe '#study_wall' do
         before do
-          allow(actions).to receive(:get_data).and_return(OpenStruct.new(spell_data: {}))
           allow(DRC).to receive(:bput).with('pull candle', any_args).and_return('You grasp hold of the silver candlestick and pull it back')
           allow(DRC).to receive(:bput).with('study wall', any_args).and_return('Turning your attention to the sigils')
         end
@@ -7001,8 +6998,6 @@ RSpec.describe TheurgyActions do
       end
 
       it 'ends study_wall without going up the stair' do
-        allow(actions).to receive(:get_data).and_return(OpenStruct.new(spell_data: {}))
-
         expect(actions.study_wall).to be(false)
 
         expect(actions).not_to have_received(:move)
@@ -7010,7 +7005,6 @@ RSpec.describe TheurgyActions do
       end
 
       it 'ends study_wall without pulling the candle when the walk to the chamber fails' do
-        allow(actions).to receive(:get_data).and_return(OpenStruct.new(spell_data: {}))
         allow(actions).to receive(:safe_walk_to).with('5872').and_return(true)
         allow(actions).to receive(:matchtimeout).and_return('Four beautifully detailed figures (game line)')
 
@@ -8004,7 +7998,7 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.15 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.16 ==')
   end
 
   # R-11, R-25, Q-15: the mat was rolled up and the flags deleted only on

@@ -75,7 +75,6 @@ RSpec.describe TheurgyActions, 'saying why steps end early' do
   # unknown STUDY WALL reply said nothing.
   describe '#study_wall skipping the study' do
     before do
-      allow(actions).to receive(:get_data).and_return(OpenStruct.new(spell_data: {}))
       allow(actions).to receive(:walked_to?).and_return(true)
       allow(actions).to receive(:moved?).and_return(true)
       allow(actions).to receive(:arrived?).and_return(true)

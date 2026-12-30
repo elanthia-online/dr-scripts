@@ -466,9 +466,6 @@ class TheurgyActions
     @immortal_to_aspect = all_theurgy_data['immortal_to_aspect']
     @safe_room = @settings.safe_room
     @immortal_aspect = @settings.immortal_aspect
-    @bag = @settings.crafting_container
-    @bag_items = @settings.crafting_items_in_container
-    @belt = @settings.engineering_belt
     @theurgy_supply_container = @settings.theurgy_supply_container
     @prayer_mat_container = @settings.prayer_mat_container || @settings.theurgy_supply_container
     @water_holder = @settings.water_holder
@@ -3368,18 +3365,10 @@ class TheurgyActions
   #
   # @return [Boolean] true when done, or when the candle or the study was
   #   refused (as before); false when a walk, a stair or its room line
-  #   failed, or the study didn't end in time (message printed). The
-  #   cyclic-spell guard at the top never runs: OpenStruct's spell_data
-  #   reader ignores the block (R-18, layer 16).
+  #   failed, or the study didn't end in time (message printed)
   # @note Sends walks, GO STAIR (twice), PULL CANDLE, STUDY WALL and GO
   #   SMALL HATCH.
   def study_wall
-    get_data('spells').spell_data do |name, properties|
-      if properties['cyclic'] && DRSpells.active_spells.keys.include?(name)
-        return false
-      end
-    end
-
     step = 'the study_wall ritual'
     return false unless walked_to?('5872', "skipping #{step}")
     return false unless moved?('go stair', step) && arrived?('Four beautifully detailed figures', 'go stair', step)
@@ -3458,10 +3447,6 @@ class TheurgyActions
     DRC.bput('meditate', '^You bow your head and contemplate')
     waitrt?
     true
-  end
-
-  def get_item(name)
-    DRCC.get_crafting_item(name, @bag, @bag_items, @belt)
   end
 
   # Waits for the game's own line carrying +pattern+, and gives up after
@@ -3701,7 +3686,6 @@ class TheurgyActions
     end
     woke = game_line_within_timeout('You wake up once more, blinking dazedly.', LONG_RITUAL_LINE_TIMEOUT)
     say("ending #{step}: you didn't wake from the bath within #{LONG_RITUAL_LINE_TIMEOUT} seconds.") unless woke
-    # waitfor @data['bath']['room_name']
     DRC.fix_standing
     (@data['bath']['path_out'] || []).each { |dir| move(dir) }
     woke ? true : false
@@ -4718,7 +4702,7 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.15'
+  VERSION = '1.0.16'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
