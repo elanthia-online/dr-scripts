@@ -232,10 +232,13 @@ class Burgle
 
   # Guards (see GUARD_NAME_PATTERN) in the room right now, by full name:
   # DRRoom.npcs keeps only each name's last word ("Sentinel Kureta" -> "Kureta").
+  # GameObj.npcs is nil, not [], in a room with no NPCs, and Lich's nil answers
+  # any method with nil, so without Array() an empty room reads as one with an
+  # unnamed guard.
   #
   # @return [Array<String>] guard names
   def room_guards
-    GameObj.npcs.map { |npc| npc.name.to_s }.grep(GUARD_NAME_PATTERN)
+    Array(GameObj.npcs).map { |npc| npc.name.to_s }.grep(GUARD_NAME_PATTERN)
   end
 
   # True when no guard is in the room. After the current roundtime, waits up to
@@ -251,9 +254,10 @@ class Burgle
     DRC.message("Burgle: #{guards.join(', ')} is in the room. Staying hidden until no guard is here.")
     GUARD_WAIT_SECONDS.times do
       pause 1
-      return true if room_guards.empty?
+      guards = room_guards
+      return true if guards.empty?
     end
-    DRC.message("Burgle: #{room_guards.join(', ')} didn't leave. Not burgling with a guard in the room.")
+    DRC.message("Burgle: #{guards.join(', ')} didn't leave. Not burgling with a guard in the room.")
     false
   end
 

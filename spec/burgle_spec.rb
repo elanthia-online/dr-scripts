@@ -970,6 +970,40 @@ RSpec.describe Burgle do
         expect(DRC).to have_received(:message).with(/no longer hidden/)
       end
 
+      # Live 2026-12-31 11:43, room 1982 with no NPCs (<component id='room objs'></component>):
+      # "Burgle:  is in the room." then "Burgle:  didn't leave." -- GameObj.npcs is nil in an
+      # empty room, and Lich's nil answers .map/.grep/.empty? with nil.
+      it 'burgles at once in a room with no NPCs, where GameObj.npcs is nil' do
+        $room_npcs = []
+        expect(GameObj.npcs).to be_nil
+        instance = run_burglar
+
+        expect(commands).to include('burgle')
+        expect(DRC).not_to have_received(:message).with(/is in the room|didn't leave/)
+        expect(instance.room_guards).to eq([])
+      end
+
+      it 'names the guard that stayed when it gives up' do
+        $room_npcs = [warden]
+        run_burglar
+
+        expect(DRC).to have_received(:message).with('Burgle: Elven Warden didn\'t leave. Not burgling with a guard in the room.')
+      end
+
+      # Live 2026-12-31: "The Elven Warden strides southeast ..." landed just after the
+      # last check, and the give-up message, which looked again, read "Burgle:  didn't leave."
+      it 'names the guard from the last check even if it leaves just after' do
+        looks = 0
+        allow(GameObj).to receive(:npcs) do
+          looks += 1
+          looks <= 1 + described_class::GUARD_WAIT_SECONDS ? [warden] : nil
+        end
+        run_burglar
+
+        expect(DRC).to have_received(:message).with('Burgle: Elven Warden didn\'t leave. Not burgling with a guard in the room.')
+        expect(commands).not_to include('burgle')
+      end
+
       it 'burgles at once with no guard in the room' do
         $room_npcs = [OpenStruct.new(name: "young S'Kra Mur man", noun: 'man', id: '1')]
         instance = run_burglar
