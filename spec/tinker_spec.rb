@@ -21,7 +21,9 @@ RSpec.describe Tinker do
     allow(DRCI).to receive(:in_hands?).and_return(true)
     allow(DRCI).to receive(:in_left_hand?).and_return(true)
     allow(DRCC).to receive(:get_crafting_item)
-    allow(DRCC).to receive(:find_recipe2)
+    # find_recipe2 returns the STUDY reply when the chapter lists the recipe,
+    # and nil (lich-5 #2753) when it doesn't.
+    allow(DRCC).to receive(:find_recipe2).and_return('Roundtime: 10 sec.')
   end
 
   # Run initialize on a bare instance, capturing the first command handed to
@@ -180,6 +182,94 @@ RSpec.describe Tinker do
       expect(@command).to eq('push my crossbow with my clamp')
     end
   end
+  # Since lich-5 #2753, find_recipe2 returns nil, without studying, when the
+  # chapter doesn't list the recipe. Tinkering on would work a recipe that was
+  # never studied, so the run stops: book put away, status 1 because nothing
+  # was made, before any tool, material or crafting command.
+  describe 'a recipe the chapter does not list' do
+    let(:unlisted) { "tinker: 'light crossbow' isn't in chapter 3 of the book. Stopping before anything is made." }
+    let(:book_args) { { chapter: '3', recipe_name: 'light crossbow', material: 'maple', noun: 'crossbow', skip: 'skip' } }
+
+    before do
+      allow(DRCC).to receive(:find_recipe2).and_return(nil)
+      allow(DRCC).to receive(:stow_crafting_item)
+      allow(DRCC).to receive(:check_consumables)
+      allow(DRSkill).to receive(:getrank).and_return(100)
+      allow(Lich::Messaging).to receive(:msg)
+    end
+
+    # Starts tinker with exit raising SystemExit with its status, and returns
+    # the status, or nil when tinker went on to work.
+    def stop_status(args, settings = {})
+      settings.each { |key, value| $test_settings[key] = value }
+      $parsed_args = args
+      tinker = Tinker.allocate
+      allow(tinker).to receive(:echo)
+      allow(tinker).to receive(:work) { |command| @command = command }
+      allow(tinker).to receive(:exit) { |status| raise SystemExit.new(status) }
+      @tinker = tinker
+      tinker.send(:initialize)
+      nil
+    rescue SystemExit => e
+      e.status
+    end
+
+    context 'with the basic tinkering book' do
+      it 'puts the book away, then stops with status 1 and says why' do
+        order = []
+        allow(DRCC).to receive(:stow_crafting_item).with('tinkering book', 'backpack', nil) { order << :book_stowed }
+        allow(Lich::Messaging).to receive(:msg).with('bold', unlisted) { order << :said }
+
+        expect(stop_status(book_args)).to eq(1)
+        expect(order).to eq(%i[book_stowed said])
+      end
+
+      it 'fetches no tool or lumber and sends no crafting command' do
+        expect(stop_status(book_args)).to eq(1)
+        expect(DRCC).not_to have_received(:get_crafting_item).with('drawknife', any_args)
+        expect(DRCC).not_to have_received(:get_crafting_item).with('maple lumber', any_args)
+        expect(@command).to be_nil
+      end
+
+      it 'releases training magic before stopping' do
+        allow(DRC).to receive(:bput).and_return('You release')
+
+        expect(stop_status(book_args, crafting_training_spells: ['Symbiosis'])).to eq(1)
+        expect(DRC).to have_received(:bput).with('release mana', any_args)
+      end
+    end
+
+    context 'with a master crafting book' do
+      it 'stops with status 1 and gets or stows no basic book' do
+        expect(stop_status(book_args, master_crafting_book: 'master engineering book')).to eq(1)
+        expect(DRCC).to have_received(:find_recipe2).with(3, 'light crossbow', 'master engineering book', 'tinkering')
+        expect(DRCC).not_to have_received(:get_crafting_item).with('tinkering book', any_args)
+        expect(DRCC).not_to have_received(:stow_crafting_item).with('tinkering book', any_args)
+        expect(Lich::Messaging).to have_received(:msg).with('bold', unlisted)
+      end
+    end
+
+    context 'for an enhancement' do
+      it 'stops with status 1 before the clamps' do
+        expect(stop_status({ recipe_name: 'laminate', noun: 'crossbow' })).to eq(1)
+        expect(DRCC).not_to have_received(:get_crafting_item).with('clamps', any_args)
+        expect(@command).to be_nil
+      end
+    end
+
+    # An empty reply is a bput timeout on the study, not an unlisted recipe:
+    # find_recipe2 says nothing about it, so tinker goes on as before.
+    ['Roundtime: 10 sec.', ''].each do |reply|
+      it "goes on to work after #{reply.inspect}" do
+        allow(DRCC).to receive(:find_recipe2).and_return(reply)
+
+        expect(stop_status(book_args)).to be_nil
+        expect(@command).to eq('scrape my lumber with my drawknife')
+        expect(Lich::Messaging).not_to have_received(:msg).with('bold', unlisted)
+      end
+    end
+  end
+
   # The crafting loop reads two flags: 'tinker-done' ends the craft (stamp,
   # stow, exit) and 'tinkering-assembly' names the part to assemble. Lich tests
   # every raw server line against every Flags matcher (DRParser.check_events);
