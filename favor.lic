@@ -155,15 +155,18 @@ class CrossingFavor
 
   # What a player can run to try at once instead of waiting: plain favor,
   # which places the remembered full orb when the stop came while placing
-  # it, and gets an orb otherwise. Nothing when the stop came from the
-  # spent unworthy-orb replacement: running favor would stop the same way
-  # until the unworthy orb is gone, which the stop already said.
+  # it, and gets an orb otherwise. Nothing once the unworthy-orb
+  # replacement is spent, whether that is what stopped the run or the
+  # replacement took an orb and then stopped (no id read for it), by
+  # favor check or a run by hand since: running favor would stop the same
+  # way until the unworthy orb is gone, which the stop already said.
   #
   # @return [String, nil]
   def retry_hint
     case UserVars.favor_retry_stage
     when 'place' then 'Run `favor` to place the orb now.'
     when 'replace_spent' then nil
+    when 'replace' then UserVars.favor_unworthy_replaced ? nil : 'Run `favor` to try now.'
     else 'Run `favor` to try now.'
     end
   end

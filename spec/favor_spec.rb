@@ -1275,6 +1275,61 @@ RSpec.describe CrossingFavor do
       expect(DRC).not_to have_received(:message).with(/Run `favor`/)
     end
 
+    context 'when favor check stopped while replacing an unworthy orb' do
+      let(:unworthy) do
+        'You sense that this Kuniyo orb is not deemed worthy to hold your required sacrifice.  Perhaps another would work at this time?'
+      end
+
+      before do
+        bput_replying_to('favor' => ['You currently have 10 favors with the gods.'], 'tap my Kuniyo orb' => ['The orb is delicate.  Tapping it is not advised.'],
+                         'rub my Kuniyo orb' => [unworthy])
+      end
+
+      # OSXLich-Doug on #8594: the GET took an orb but no id was read, so the
+      # replacement was spent while the stage stayed 'replace', and each
+      # later favor check still said "Run `favor` to try now."
+      it 'gives no "Run `favor`" advice when the orb was taken but no id was read, at the stop or while it waits' do
+        allow(instance).to receive(:get_orb) { instance.remember_orb }
+
+        expect { instance.check_favors }.to raise_error(SystemExit)
+        expect(UserVars.favor_unworthy_replaced).to be(true)
+        expect(DRC).to have_received(:message).with(/Could not tell the new Kuniyo orb from the unworthy one/)
+
+        instance.check_favors
+
+        expect(DRC).to have_received(:message).with(/favor check is waiting until \d\d:\d\d after: Could not tell/)
+        expect(DRC).not_to have_received(:message).with(/Run `favor`/)
+      end
+
+      it 'gives no advice while it waits once a run by hand took an orb with no id read' do
+        UserVars.favor_retry_after = now.to_i + 600
+        UserVars.favor_retry_reason = 'Could not get 500 coppers for a wolverine primer, neither on hand nor from the Shard bank.'
+        UserVars.favor_retry_stage = 'replace'
+        allow(instance).to receive(:get_orb) { instance.remember_orb }
+
+        expect { instance.finish_held_up_run }.to raise_error(SystemExit)
+        expect(UserVars.favor_unworthy_replaced).to be(true)
+
+        instance.check_favors
+
+        expect(DRC).to have_received(:message).with(/favor check is waiting until \d\d:\d\d after: Could not get 500 coppers/)
+        expect(DRC).not_to have_received(:message).with(/Run `favor`/)
+      end
+
+      it 'keeps the "Run `favor`" advice when it stopped before taking an orb (no coins)' do
+        allow(instance).to receive(:get_orb) { instance.give_up('Could not get 500 coppers for a wolverine primer, neither on hand nor from the Shard bank, exiting.') }
+
+        expect { instance.check_favors }.to raise_error(SystemExit)
+        expect(UserVars.favor_retry_stage).to eq('replace')
+        expect(UserVars.favor_unworthy_replaced).to be_falsey
+        expect(DRC).to have_received(:message).with(/try again after \d\d:\d\d\. Run `favor` to try now\./)
+
+        instance.check_favors
+
+        expect(DRC).to have_received(:message).with(/waiting until \d\d:\d\d after: Could not get 500 coppers.* Run `favor` to try now\./)
+      end
+    end
+
     it 'never holds off a run started by hand' do
       expect { instance.give_up('No orb to take from the wood altar, exiting.') }.to raise_error(SystemExit)
       expect(UserVars.favor_retry_after).to be_nil
