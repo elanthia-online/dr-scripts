@@ -932,6 +932,85 @@ RSpec.describe TheurgyActions do
     end
   end
 
+  # R-33 (Q-11): tithe.lic decides where and when to tithe (tithe_almsbox,
+  # the town's almsbox, the cooldown), so theurgy plans the tithe step
+  # whenever the tithe setting is on. Before, theurgy also wanted an almsbox
+  # in the town data for its own idea of the hometown: 27 of the 30 towns in
+  # the real base-town.yaml have none, so tithe_almsbox never tithed from
+  # theurgy, and a Fang Cove hometown with no fang_cove_override_town never
+  # planned it. tithe.lic reading fang_cove_override_town is layer 12's fix.
+  describe 'planning the tithe ritual' do
+    before do
+      $test_data.town = YAML.unsafe_load_file(File.expand_path('../data/base-town.yaml', __dir__))
+      DRStats.circle = 20
+    end
+
+    def planned_steps(settings, hometown)
+      actions = described_class.allocate
+      actions.instance_variable_set(:@settings, settings)
+      actions.instance_variable_set(:@hometown, hometown)
+      actions.instance_variable_set(:@data, {})
+      actions.all_rituals.map { |r| r[:method] }
+    end
+
+    it 'plans tithe in Riverhaven, which has no almsbox in the town data' do
+      settings = OpenStruct.new(tithe: true, hometown: 'Riverhaven')
+
+      steps = planned_steps(settings, 'Riverhaven')
+
+      expect(steps).to include(:tithe)
+    end
+
+    it 'plans tithe when tithe_almsbox names an almsbox the town data lacks' do
+      settings = OpenStruct.new(tithe: true, tithe_almsbox: 8312, hometown: 'Riverhaven')
+
+      steps = planned_steps(settings, 'Riverhaven')
+
+      expect(steps).to include(:tithe)
+    end
+
+    it 'plans tithe for a Fang Cove hometown with no fang_cove_override_town, though Fang Cove has no almsbox' do
+      settings = OpenStruct.new(tithe: true, hometown: 'Fang Cove')
+
+      steps = planned_steps(settings, 'Fang Cove')
+
+      expect(steps).to include(:tithe)
+    end
+
+    it 'plans tithe for a hometown the town data does not know, without reading the town data' do
+      settings = OpenStruct.new(tithe: true, hometown: 'Nowhere')
+
+      steps = planned_steps(settings, 'Nowhere')
+
+      expect(steps).to include(:tithe)
+      expect($data_called_with).not_to include('town')
+    end
+
+    it 'plans tithe first in Crossing, which has an almsbox' do
+      settings = OpenStruct.new(tithe: true, hometown: 'Crossing')
+
+      steps = planned_steps(settings, 'Crossing')
+
+      expect(steps.first).to eq(:tithe)
+    end
+
+    it 'plans no tithe in Crossing when the tithe setting is off' do
+      settings = OpenStruct.new(tithe: false, hometown: 'Crossing')
+
+      steps = planned_steps(settings, 'Crossing')
+
+      expect(steps).not_to include(:tithe)
+    end
+
+    it 'plans no tithe in Crossing when the tithe setting is unset' do
+      settings = OpenStruct.new(hometown: 'Crossing')
+
+      steps = planned_steps(settings, 'Crossing')
+
+      expect(steps).not_to include(:tithe)
+    end
+  end
+
   # R-03: a step is dropped at startup only when one of its items is not on
   # hand (the startup count) and the hometown sells it nowhere. Before, the
   # check read :on_hand off the raw item hashes, where it has been nil since
@@ -7341,7 +7420,7 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.10 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.11 ==')
   end
 
   # R-11, R-25, Q-15: the mat was rolled up and the flags deleted only on
