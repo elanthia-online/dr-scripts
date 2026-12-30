@@ -12,6 +12,13 @@ class Burgle
   # Start of the room title line as bput/waitfor see it ("[Someone Else's Home, Kitchen]"); anchored so other
   # players' speech/ESP doesn't match.
   ROOM_TITLE_LINE = "^\\[Someone Else's Home"
+  # Room NPCs that make BURGLE an arrest: "An Elven Warden watches on in
+  # bewilderment as you attempt to burgle a home right in front of him". Seen
+  # walking into rooms: Elven Warden, Riverhaven Warden, Shard Sentinel,
+  # Sentinel Kureta/Janeros/Neharon.
+  GUARD_NAME_PATTERN = /\b(?:warden|sentinel|guard)\b/i.freeze
+  # Seconds to stay hidden waiting for a guard to leave before giving up
+  GUARD_WAIT_SECONDS = 30
 
   def initialize
     arg_definitions = [
@@ -223,6 +230,33 @@ class Burgle
     end
   end
 
+  # Guards (see GUARD_NAME_PATTERN) in the room right now, by full name:
+  # DRRoom.npcs keeps only each name's last word ("Sentinel Kureta" -> "Kureta").
+  #
+  # @return [Array<String>] guard names
+  def room_guards
+    GameObj.npcs.map { |npc| npc.name.to_s }.grep(GUARD_NAME_PATTERN)
+  end
+
+  # True when no guard is in the room. After the current roundtime, waits up to
+  # GUARD_WAIT_SECONDS for a guard to leave; false (with a message) when one
+  # stays, so the run ends without BURGLE and without using the cooldown.
+  #
+  # @return [Boolean]
+  def guards_gone?
+    waitrt?
+    guards = room_guards
+    return true if guards.empty?
+
+    DRC.message("Burgle: #{guards.join(', ')} is in the room. Staying hidden until no guard is here.")
+    GUARD_WAIT_SECONDS.times do
+      pause 1
+      return true if room_guards.empty?
+    end
+    DRC.message("Burgle: #{room_guards.join(', ')} didn't leave. Not burgling with a guard in the room.")
+    false
+  end
+
   def burgle
     # check to make sure you aren't under cooldown.  If you are, you will be instantly arrested, so return from script if this is the case
     return unless /The heat has died down from your last caper/ =~ DRC.bput('burgle recall', '^You should wait at least \d+ roisaen for the heat to die down', '^The heat has died down from your last caper')
@@ -305,6 +339,16 @@ class Burgle
           DRC.message("Couldn't hide.  Find a better room.")
           return
         end
+      end
+    end
+
+    # A guard can walk in during the hide's roundtime; BURGLE in front of one
+    # is an arrest. Followers don't send BURGLE, so only the burglar checks.
+    unless @follow
+      return unless guards_gone?
+      unless invisible? || hidden?
+        DRC.message("Burgle: no longer hidden after waiting for the guard to leave. Not burgling.")
+        return
       end
     end
 

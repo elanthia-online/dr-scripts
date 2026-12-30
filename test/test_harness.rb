@@ -527,6 +527,12 @@ module Harness
       Harness.right_hand(val)
     end
 
+    # @return [Array<OpenStruct>] the room's NPCs, as GameObj.npcs lists
+    #   them (name, noun, id). Specs set $room_npcs; reset_data empties it.
+    def self.npcs
+      $room_npcs || []
+    end
+
     # @return [Array<OpenStruct>, nil] the worn items, as GameObj.inv lists
     #   them (name, noun, id); nil, as in lich-5, before any were streamed.
     #   Specs set $worn_items; reset_data empties it.
@@ -1267,6 +1273,7 @@ module Harness
     # whose name another item shares (GameObj.hand_id).
     $hand_item_ids = {}
     $worn_items = []
+    $room_npcs = []
     $containers = {}
     $room_loot = []
     $room_desc = []
