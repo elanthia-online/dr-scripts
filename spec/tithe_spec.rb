@@ -218,6 +218,24 @@ RSpec.describe TitheActions do
       end
     end
 
+    it 'tithes a Paladin who tithed exactly 4 hours ago' do
+      DRStats.guild = 'Paladin'
+      UserVars.tithe_timer = now - (4 * 3600)
+
+      tithe.send(:initialize)
+
+      expect(UserVars.tithe_timer).to eq(now)
+    end
+
+    it 'gives false from check_tithe when the almsbox does not take the coins' do
+      bput_reads('put 5 silver dokoras in almsbox', [no_almsbox_line])
+      tithe.instance_variable_set(:@settings, $test_settings)
+      tithe.instance_variable_set(:@town, 'Shard')
+      allow(DRC).to receive(:message)
+
+      expect(tithe.check_tithe).to be(false)
+    end
+
     it 'skips a Paladin who tithed 3 hours 59 minutes ago' do
       DRStats.guild = 'Paladin'
       UserVars.tithe_timer = now - ((4 * 3600) - 60)
@@ -341,6 +359,26 @@ RSpec.describe TitheActions do
 
       expect(UserVars.tithe_timer).to eq(now)
       expect(Array($settings_called_with)).not_to include('force')
+    end
+
+    it 'tithes a Paladin without force, and without the message' do
+      DRStats.guild = 'Paladin'
+      shown = messages
+
+      tithe.send(:initialize)
+
+      expect(UserVars.tithe_timer).to eq(now)
+      expect(shown).not_to include(a_string_matching(/;tithe force/))
+    end
+
+    it "reads any other argument as the settings profile (';tithe hunting')" do
+      DRStats.guild = 'Cleric'
+      $parse_args_model = true
+      $script_vars = ArgParserModel.script_vars('hunting')
+
+      tithe.send(:initialize)
+
+      expect(Array($settings_called_with)).to eq(['hunting'])
     end
 
     it 'says nothing when tithe is off' do
@@ -470,6 +508,16 @@ RSpec.describe TitheActions do
 
       expect(DRCT).to have_received(:walk_to).with(13_430)
       expect(UserVars.chadatru_prayer_last).to eq(now)
+    end
+
+    it 'does not pray for a Cleric with pray_to_chadatru on' do
+      DRStats.guild = 'Cleric'
+      $test_settings = OpenStruct.new(hometown: 'Shard', pray_to_chadatru: true, tithe: false)
+
+      tithe.send(:initialize)
+
+      expect(DRCT).not_to have_received(:walk_to)
+      expect(DRC).not_to have_received(:bput).with('pray chadatru', any_args)
     end
 
     it 'does not pray within the hour' do

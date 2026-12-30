@@ -18,15 +18,9 @@ load_lic_class('theurgy.lic', 'TheurgyActions')
 #   kiss_altar stands first (DRC.fix_standing, R-49), and the altar KNEEL
 #   patterns match all three.
 RSpec.describe TheurgyActions, '#kiss_altar' do
-  # lich-5 DRC.bput: Strings become /x/i; the first line that matches any
-  # pattern ends the wait and bput returns the matched text.
-  def lich_bput(patterns, line)
-    patterns.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }.each do |regex|
-      match = line.match(regex)
-      return match.to_a.first if match
-    end
-    nil
-  end
+  # DRC.bput picks its reply as lich-5 does: '' when no line matches
+  # (the timeout).
+  include GameLineFeed
 
   # Player log, 2025-08-01
   mat_kneel = 'You humbly kneel in the center of the prayer tapestry.'
@@ -51,7 +45,7 @@ RSpec.describe TheurgyActions, '#kiss_altar' do
     allow(DRC).to receive(:fix_standing) { sent << { command: :fix_standing } }
     allow(DRC).to receive(:bput) do |command, *patterns|
       line = replies.fetch(command.split.first)
-      sent << { command: command, line: line, matched: lich_bput(patterns, line) }
+      sent << { command: command, line: line, matched: game_reply([line], patterns) }
       sent.last[:matched]
     end
     actions.kiss_altar
@@ -94,6 +88,14 @@ RSpec.describe TheurgyActions, '#kiss_altar' do
                             replies: { 'kneel' => mat_kneel, 'kiss' => mat_kiss })).to be(true)
       expect(sent_for('kneel')).to include(command: 'kneel prayer tapestry', matched: 'You humbly kneel')
       expect(sent_for('kiss')).to include(command: 'kiss prayer tapestry', matched: 'You bend forward to kiss')
+    end
+
+    it 'stands up again after the KISS' do
+      run_kiss_altar(prayer_mat: 'prayer tapestry', replies: { 'kneel' => mat_kneel, 'kiss' => mat_kiss })
+
+      commands = sent.map { |call| call[:command] }
+      expect(commands.last).to eq(:fix_standing)
+      expect(commands.rindex(:fix_standing)).to be > commands.index('kiss prayer tapestry')
     end
   end
 end
