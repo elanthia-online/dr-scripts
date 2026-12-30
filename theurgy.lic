@@ -100,6 +100,20 @@ class TheurgyActions
   # the ground.").
   MAT_KNEEL_REPLIES = [KNELT_ON_MAT, KNELT_IN_WATER, /^You kneel down upon the ground\./].freeze
 
+  # The bare KNEEL's replies at the altar: standing ("You kneel down upon
+  # the ground.", 2026-12-29 14:54:32), sitting ("You kneel.", player log,
+  # 2026-12-09, after `sit`), already kneeling
+  # ("Subservient type, eh?  (You are already kneeling.)", player log,
+  # 2026-03-02). Matched so bput doesn't wait out its timeout (R-49).
+  ALTAR_KNEEL_REPLIES = ['^You kneel down', '^You kneel\.', '^Subservient type'].freeze
+
+  # COMBINE's refusal when one of the two is not held (player log,
+  # 2026-12-29 18:14:02, theurgy on main after `buy incense` and `get my
+  # incense from my traveler's.pack`: "You must be holding both substances
+  # to combine them.  For more information, see HELP VERB COMBINE."). Starts
+  # its line; bput gives back the first sentence for the message.
+  COMBINE_REFUSED = /^You must be holding both substances to combine them\./
+
   # POUR's reply when the wine is poured (2022-01-04 mat run: "You quietly
   # pour some of the silver wine onto the prayer mat. ...").
   POURED = /^You quietly pour/
@@ -192,13 +206,13 @@ class TheurgyActions
   # The steps that use holy water from the water_holder, each tapping it
   # for holy water first ({#holy_water?}): rituals by method name, communes
   # by name. Without a water_holder, or with an empty one and no holy water
-  # in the town to refill it from, none of them can work.
+  # in the town to refill it from, none of them can work. The startup holy
+  # water check and refill ({#ensure_holy_water}) run only when one is
+  # planned. Eluned is not one: its commune makes water into the container
+  # held with the dirt (Elanthipedia "Eluned's commune (1)": "The grains
+  # seem to melt into water, which overflow from your amphora."), so it
+  # needs the holder in hand, not holy water in it ({#commune_eluned}).
   HOLY_WATER_STEPS = %i[sirese_seed clean_altar clean_anloral tamsine].freeze
-
-  # The steps that hold the water_holder: the holy water steps, and Eluned,
-  # which holds it for the commune without tapping it ({#commune_eluned}).
-  # The startup holy water check and refill run only when one is planned.
-  WATER_HOLDER_STEPS = [*HOLY_WATER_STEPS, :eluned].freeze
 
   # The setting that names the container holy water is carried in.
   WATER_HOLDER_SETTING = 'water_holder'.freeze
@@ -1677,10 +1691,11 @@ class TheurgyActions
     found == true
   end
 
-  # Makes sure the water_holder holds holy water when a planned step holds
-  # it ({WATER_HOLDER_STEPS}); sends nothing otherwise, or with no
-  # water_holder. A holder that can't be got is named ({#holy_water?}) and
-  # not refilled; when the startup read shows none in the supply container
+  # Makes sure the water_holder holds holy water when a planned step uses
+  # it ({HOLY_WATER_STEPS}); sends nothing otherwise (Eluned, which only
+  # holds the holder, is not such a step), or with no water_holder. A
+  # holder that can't be got is named ({#holy_water?}) and not refilled;
+  # when the startup read shows none in the supply container
   # ({#water_holder_absent?}), the steps that need holy water are skipped
   # for the run, as that can't change mid-run. An empty one is refilled
   # ({#refill_holy_water}); when the town names no holy water to refill it
@@ -1690,12 +1705,12 @@ class TheurgyActions
   # @return [void]
   # @note Sends GET, TAP and PUT, then the refill's commands when empty.
   def ensure_holy_water
-    return unless water_holder_set? && planned?(WATER_HOLDER_STEPS)
+    return unless water_holder_set? && planned?(HOLY_WATER_STEPS)
 
     found = holy_water?(HOLY_WATER_CHECK)
     return drop_holy_water_steps(missing_item_reason(@water_holder)) if found.nil? && water_holder_absent?
     return unless found == false
-    return refill_holy_water if @data['holy_water'] || !planned?(HOLY_WATER_STEPS)
+    return refill_holy_water if @data['holy_water']
 
     drop_holy_water_steps("your #{@water_holder} (#{WATER_HOLDER_SETTING}) has no holy water, and " \
                           "base-theurgy.yaml names no holy water for #{town_name} to refill it from.")
@@ -1818,15 +1833,20 @@ class TheurgyActions
   # Puts a supply just bought in the supply container. A stackable one
   # (incense, oil) is first combined with the stack already there
   # ({#fetch_stack}), so the bless of the next purchase doesn't take the
-  # wrong one and the parts stay in one stack. Says why when the stack
-  # can't be got or the COMBINE leaves both in hand (each goes back as a
-  # stack of its own), and when a PUT fails ({#put_back}). Remembers how the
-  # stack went back, so the next purchase gets it by that id.
+  # wrong one and the parts stay in one stack. No log holds a COMBINE that
+  # worked for incense or oil, so the hands decide: both still held means
+  # it didn't. Says why when the stack can't be got or the COMBINE leaves
+  # both in hand (each goes back as a stack of its own), and when a PUT
+  # fails ({#put_back}). COMBINE's refusal ({COMBINE_REFUSED}) with a hand
+  # free means one of the two is not in hand: says so, puts back the one
+  # that is, and buys no more. Remembers how the stack went back, so the
+  # next purchase gets it by that id.
   #
   # @param item [Hash] the supply, as in @item_info (uses :name, :stackable)
   # @param bought [String] how to name it in hand, as {#buy_into_hand} gave it
-  # @return [Boolean] true when all of it went back in; false otherwise
-  #   (message printed)
+  # @return [Boolean] true when all of it went back in; false otherwise,
+  #   or when COMBINE was refused with one stack not in hand (message
+  #   printed)
   # @note Sends GET, COMBINE and PUT for a stackable supply; PUT otherwise.
   def stow_bought(item, bought)
     return put_back(item, bought) unless item[:stackable]
@@ -1835,22 +1855,41 @@ class TheurgyActions
     stack = fetch_stack(item)
     ref = bought
     if stack
-      # "You combine the stacks of lumber together." and "You must be
-      # holding both substances to combine them. ..." start their lines
-      # (every logged "You combine" game line starts the line). No log
-      # holds 'You can't combine' (left unanchored).
-      DRC.bput("combine #{name} with #{name}", '^You combine', 'You can\'t combine', '^You must be holding')
+      # "You combine the stacks of lumber together." starts its line (game logs:
+      # every logged "You combine" game line starts the line). No log holds
+      # 'You can't combine' (left unanchored).
+      reply = DRC.bput("combine #{name} with #{name}", '^You combine', 'You can\'t combine', COMBINE_REFUSED)
       if hands_full?
         say("couldn't combine the #{name} you bought with the #{name} from your #{@theurgy_supply_container} " \
             "(#{SUPPLY_SETTING}); both go back as stacks of their own.")
         return put_back(item, bought) && put_back(item, stack)
       end
+      return combine_refused(item, reply) if COMBINE_REFUSED.match?(reply.to_s)
+
       ref = held_ref(name)
     end
     return false unless put_back(item, ref)
 
     restocked[name] = ref
     true
+  end
+
+  # Says COMBINE was refused with a hand free, so one of the two stacks is
+  # not in hand ({COMBINE_REFUSED}), and puts back the one that is, when
+  # one is ({#put_back}, which says when that PUT fails). Nothing is
+  # remembered as restocked: where the other stack went is not known.
+  #
+  # @param item [Hash] the supply, as in @item_info (uses :name)
+  # @param reply [String] what COMBINE's bput returned, for the message
+  # @return [false] always: no more of the supply is bought (message
+  #   printed)
+  # @note Sends PUT when a stack of the supply is in hand.
+  def combine_refused(item, reply)
+    name = item[:name]
+    say("couldn't combine the #{name} you bought with the #{name} from your #{@theurgy_supply_container} " \
+        "(#{SUPPLY_SETTING}) (#{game_said(reply)}): one of them is not in your hands; not buying more #{name}.")
+    put_back(item, held_ref(name)) if DRCI.in_hands?(name)
+    false
   end
 
   # Gets the stack a stackable supply just bought is combined with: the one
@@ -2732,9 +2771,13 @@ class TheurgyActions
   end
 
   # Forages dirt at the foraging room and communes with Eluned, the
-  # water_holder in hand when one is set. A holder that can't be got is
-  # named and the commune goes ahead without it, as before (whether Eluned
-  # needs it is unverified); one got is put back ({#put_water_holder}).
+  # water_holder in hand when one is set: the commune makes water into the
+  # container held with the dirt (holy water in a clerical one, per
+  # Elanthipedia "Eluned's commune (1)"), so the holder needs no holy water
+  # first and is never tapped here. A holder that can't be got is named
+  # and the commune goes ahead without it, as before (what the commune does
+  # with no container held is unverified); one got is put back
+  # ({#put_water_holder}).
   # Drops any dirt left over. A walk to the foraging room that fails
   # ({#walked_to?}), or a forage that finds no dirt, skips the commune with
   # a message; so does a COMMUNE Eluned doesn't answer ({#communed?}).
@@ -3849,19 +3892,24 @@ class TheurgyActions
   end
 
   # Kneels (on the prayer mat, {#kneel_on_mat?}, or on the ground at the
-  # altar) and kisses the altar or mat.
+  # altar, standing up first as on the mat) and kisses the altar or mat.
+  # No log holds KISS's reply at an altar, so neither that nor the bare
+  # KNEEL's reply decides the result.
   #
-  # @return [Boolean] true when kissed; false when the walk to the altar
+  # @return [Boolean] true once KISS is sent; false when the walk to the altar
   #   failed or the mat couldn't be laid out
   #   ({#walk_to_altar_or_prayer_mat}), or the kneel missed the mat
   #   ({#kneel_on_mat?}) (message printed)
+  # @note Sends STAND when needed (DRC.fix_standing), KNEEL, KISS, then
+  #   STAND when needed.
   def kiss_altar
     return false unless walk_to_altar_or_prayer_mat(:kiss_altar)
 
     if @prayer_mat
       return false unless kneel_on_mat?(:kiss_altar)
     else
-      DRC.bput('kneel', '^You kneel down', '^Subservient type')
+      DRC.fix_standing
+      DRC.bput('kneel', *ALTAR_KNEEL_REPLIES)
     end
     DRC.bput("kiss #{worship_target}", '^You bend forward to kiss')
     DRC.fix_standing
@@ -4078,7 +4126,7 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.11'
+  VERSION = '1.0.12'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
