@@ -295,12 +295,20 @@ RSpec.describe TheurgyActions do
         seen = {}
         allow(DRC).to receive(:bput) do |command, *patterns|
           seen[command] = patterns
-          'bursts into flames'
+          # The lighter got by name counts by the hand (flint_lighter is
+          # "flint" here).
+          if command == 'get flint'
+            $right_hand = 'black flint'
+            $hand_ids = { 'black flint' => '80006' }
+            $hand_nouns = { 'black flint' => 'flint' }
+          end
+          command.start_with?('light') ? 'You strike a piece of black flint against a steel pasabas, causing a shower of sparks over the burnt incense which smolders, then bursts into flames.' : 'You get'
         end
         actions.incense
+        # The pick-up off the ground goes through DRCI.get_item?, which
+        # checks the hand, not the reply.
         game = { 'get flint'                  => 'You get a piece of black flint from inside your bag.',
-                 'lower my incense to ground' => 'You lower some incense to the ground.',
-                 'get my incense'             => 'You pick up some incense.' }
+                 'lower my incense to ground' => 'You lower some incense to the ground.' }
         game.each do |command, reply|
           expect(lich_bput(seen.fetch(command), [reply])).not_to be_nil, command
           player_lines('you get the idea, you lower it and you put it back').each do |line|
@@ -325,7 +333,15 @@ RSpec.describe TheurgyActions do
     before do
       allow(actions).to receive(:holy_water?).and_return(true)
       allow(actions).to receive(:safe_walk_to)
-      allow(DRC).to receive(:bput).and_return('You find a tiny')
+      # Each command gets its line from the 2022-01-04 mat run (21:44:25-34);
+      # bput gives the matched text.
+      lines = { 'gather seed'              => 'You find a tiny sirese seed and carefully collect it.',
+                'plant seed'               => 'You carefully dig a hole and cover your seed gently.',
+                'sprinkle chalice on room' => 'You sprinkle some holy water over the spot where the seed is planted.' }
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        line = lines.fetch(command, '')
+        patterns.flatten.lazy.map { |p| line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself)&.[](0) || ''
+      end
     end
 
     # An unexpected exit must fail the example, not end the whole run.
@@ -667,6 +683,7 @@ RSpec.describe TheurgyActions do
       end
 
       it 'says the town has no theurgy data and plans only steps that need none' do
+        settings.water_holder = 'chalice'
         actions = described_class.new(settings)
 
         expect(planned_rituals(actions)).to eq(%i[pray_badge clean_anloral])
@@ -696,8 +713,8 @@ RSpec.describe TheurgyActions do
 
         expect(DRCT).not_to have_received(:walk_to)
         expect(DRC).to have_received(:message).with(
-          'Theurgy: not refilling your chalice (water_holder) with holy water: ' \
-          'base-theurgy.yaml names no holy water for Leth Deriel.'
+          'Theurgy: skipping the steps that need holy water (clean_anloral): your chalice (water_holder) ' \
+          'has no holy water, and base-theurgy.yaml names no holy water for Leth Deriel to refill it from.'
         )
       end
 
@@ -718,24 +735,165 @@ RSpec.describe TheurgyActions do
           '(theurgy_supply_container), and base-theurgy.yaml names no golden parchment shop in an unset town.'
         ).once
         expect(DRC).to have_received(:message).with(
-          'Theurgy: not refilling your chalice (water_holder) with holy water: ' \
-          'base-theurgy.yaml names no holy water for an unset town.'
+          'Theurgy: skipping the steps that need holy water (clean_anloral): your chalice (water_holder) ' \
+          'has no holy water, and base-theurgy.yaml names no holy water for an unset town to refill it from.'
         )
       end
     end
 
     # water_holder is blank by default (profiles/base.yaml), and Aesry's
-    # entry names no holy water: with no holder there is nothing to fill.
-    it 'says nothing about holy water when no water_holder is set' do
+    # entry names no holy water: with no holder there is nothing to fill,
+    # and the one holy water line is the skip at planning (R-07).
+    it 'says nothing about refilling when no water_holder is set' do
       settings.hometown = 'Aesry'
       actions = described_class.new(settings)
-      allow(actions).to receive(:holy_water?).and_return(false)
       allow(actions).to receive(:buy_single_supply)
       allow(DRCM).to receive(:ensure_copper_on_hand)
 
       actions.buy_supplies
 
-      expect(DRC).not_to have_received(:message).with(/holy water/)
+      expect(DRC).not_to have_received(:message).with(/refilling/)
+      expect(DRC).to have_received(:message).with(/holy water/).once
+    end
+
+    # R-07: the holy water check (GET, TAP, PUT of the water_holder) ran
+    # every run, whether or not a planned step used holy water; with no
+    # water_holder the steps that need it failed silently each turn.
+    describe 'holy water' do
+      before do
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRCI).to receive(:put_away_item?).and_return(true)
+        allow(DRCT).to receive(:walk_to).and_return(true)
+        allow(DRCT).to receive(:buy_item)
+        allow(DRCM).to receive(:ensure_copper_on_hand)
+        allow(DRC).to receive(:bput).and_return('')
+        allow(DRCI).to receive(:inside?).and_return(false)
+      end
+
+      it 'skips the steps that need holy water, in one line, when water_holder is not set' do
+        settings.communes = %w[Tamsine Eluned]
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).not_to include(:sirese_seed, :clean_altar, :clean_anloral)
+        expect(planned_communes(actions)).to eq([:eluned])
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: skipping the steps that need holy water (sirese_seed, clean_altar, clean_anloral, Tamsine commune): ' \
+          'water_holder is not set; set it to the container you carry holy water in.'
+        ).once
+      end
+
+      it 'skips the steps that need holy water when water_holder is only spaces' do
+        settings.water_holder = '   '
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).not_to include(:sirese_seed, :clean_altar, :clean_anloral)
+        expect(DRC).to have_received(:message).with(/water_holder is not set/).once
+      end
+
+      it 'keeps the steps that need holy water when water_holder is set' do
+        settings.water_holder = 'chalice'
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).to include(:sirese_seed, :clean_altar, :clean_anloral)
+        expect(DRC).not_to have_received(:message).with(/holy water/)
+      end
+
+      it 'does not check the water_holder when no planned step holds it' do
+        settings.water_holder = 'chalice'
+        settings.theurgy_whitelist = %w[pray_badge]
+        actions = described_class.new(settings)
+
+        actions.buy_supplies
+
+        expect(DRCI).not_to have_received(:get_item?).with('chalice', anything)
+        expect(DRCI).not_to have_received(:inside?).with('holy water', anything)
+      end
+
+      it 'checks the water_holder and does not refill it when it holds holy water' do
+        settings.water_holder = 'chalice'
+        allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(true)
+        actions = described_class.new(settings)
+
+        actions.buy_supplies
+
+        expect(DRCI).to have_received(:inside?).with('holy water', 'chalice')
+        expect(DRCT).not_to have_received(:walk_to).with(8183)
+      end
+
+      it 'refills an empty water_holder at the town fountain' do
+        settings.water_holder = 'chalice'
+        allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(false)
+        actions = described_class.new(settings)
+
+        actions.buy_supplies
+
+        expect(DRCT).to have_received(:walk_to).with(8183)
+        expect(DRC).to have_received(:bput).with('fill chalice with water from fountain', any_args)
+      end
+
+      it 'says why and neither taps nor refills when the water_holder cannot be got for the check' do
+        settings.water_holder = 'chalice'
+        allow(DRCI).to receive(:get_item?).with('chalice', anything).and_return(false)
+        actions = described_class.new(settings)
+
+        actions.buy_supplies
+
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the holy water check: you have no chalice in your traveler's pack (theurgy_supply_container)."
+        )
+        expect(DRCI).not_to have_received(:inside?).with('holy water', anything)
+        expect(DRCT).not_to have_received(:walk_to).with(8183)
+      end
+
+      it 'skips the steps that need holy water when the holder is empty and the town has none to refill it from' do
+        settings.hometown = 'Aesry'
+        settings.water_holder = 'chalice'
+        allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(false)
+        actions = described_class.new(settings)
+
+        actions.buy_supplies
+
+        expect(planned_rituals(actions)).not_to include(:clean_altar, :clean_anloral)
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: skipping the steps that need holy water (clean_altar, clean_anloral): your chalice (water_holder) ' \
+          'has no holy water, and base-theurgy.yaml names no holy water for Aesry to refill it from.'
+        )
+        expect(DRC).not_to have_received(:message).with(/refilling/)
+      end
+
+      # Eluned holds the water_holder but never taps it, so it is not
+      # skipped; only the refill is.
+      it 'says it is not refilling, and skips nothing, when only Eluned holds the empty holder in a town with no holy water' do
+        settings.hometown = 'Aesry'
+        settings.water_holder = 'chalice'
+        settings.theurgy_whitelist = %w[pray_badge]
+        settings.communes = %w[Eluned]
+        allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(false)
+        actions = described_class.new(settings)
+
+        actions.buy_supplies
+
+        expect(planned_communes(actions)).to eq([:eluned])
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: not refilling your chalice (water_holder) with holy water: base-theurgy.yaml names no holy water for Aesry.'
+        )
+        expect(DRC).not_to have_received(:message).with(/skipping the steps that need holy water/)
+      end
+
+      it 'keeps the steps that need holy water in a town with none when the holder still holds some' do
+        settings.hometown = 'Aesry'
+        settings.water_holder = 'chalice'
+        allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(true)
+        actions = described_class.new(settings)
+
+        actions.buy_supplies
+
+        expect(planned_rituals(actions)).to include(:clean_altar, :clean_anloral)
+        expect(DRC).not_to have_received(:message).with(/holy water/)
+      end
     end
 
     # The incense ritual lights with flint at hand anywhere (at_hand?),
@@ -2077,9 +2235,33 @@ RSpec.describe TheurgyActions do
       end
 
       describe '#incense' do
+        # LIGHT's reply when the incense catches (2026-12-29 14:54:26).
+        let(:lit_line) do
+          "You strike a piece of black flint against a scarlet glaes pasabas inlaid with Eth'ral'khh symbols, " \
+            'causing a shower of sparks over the burnt incense which smolders, then bursts into flames.'
+        end
+
         before do
           actions.instance_variable_set(:@flint_lighter, 'pasabas')
-          allow(DRC).to receive(:bput).with('light my incense with flint', any_args).and_return('bursts into flames')
+          allow(DRC).to receive(:bput).with('light my incense with flint', any_args).and_return(lit_line)
+          # The lighter got by name counts by the hand, so the GET puts it
+          # there (2022-01-04 mat run, 21:45:27).
+          allow(DRC).to receive(:bput).with('get pasabas', any_args) do
+            holds_pasabas
+            'You get'
+          end
+        end
+
+        # The flint_lighter in the pack, as the feed lists it.
+        def pasabas
+          feed_item('80012', "a scarlet glaes pasabas inlaid with Eth'ral'khh symbols", parent: pack, noun: 'pasabas')
+        end
+
+        # The flint_lighter in the right hand.
+        def holds_pasabas
+          $right_hand = 'scarlet glaes pasabas'
+          $hand_ids = { 'scarlet glaes pasabas' => '80012' }
+          $hand_nouns = { 'scarlet glaes pasabas' => 'pasabas' }
         end
 
         it 'gets the lighter and the burnt incense by id, and finds the flint at hand without a TAP' do
@@ -2098,7 +2280,7 @@ RSpec.describe TheurgyActions do
         end
 
         it 'picks the lowered incense up by id, puts it back and lights nothing when no flint can be got' do
-          feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+          feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack))
           allow(DRCI).to receive(:exists?).with('flint').and_return(false)
           allow(DRCI).to receive(:get_item?).with('flint', '#70001').and_return(false)
 
@@ -2107,13 +2289,14 @@ RSpec.describe TheurgyActions do
           expect(DRC).to have_received(:message).with(
             "Theurgy: skipping the incense ritual: you have no flint in your traveler's pack (theurgy_supply_container)."
           )
-          expect(DRC).to have_received(:bput).with('get #80001', any_args)
+          # Got from the pack, then picked up off the ground.
+          expect(DRCI).to have_received(:get_item?).with('#80001').twice
           expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
           expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
         end
 
         it 'tries a gone id once: the burnt stack whose get fails is not tried again for the fresh incense' do
-          feed_shows(feed_item('80001', 'some burnt incense', parent: pack), feed_item('80009', 'some incense', parent: pack),
+          feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack), feed_item('80009', 'some incense', parent: pack),
                      feed_item('80006', 'a piece of black flint', parent: pack))
           allow(DRCI).to receive(:get_item?).with('#80001').and_return(false)
 
@@ -2125,6 +2308,7 @@ RSpec.describe TheurgyActions do
         end
 
         it 'says so and lights nothing when no incense can be got' do
+          holds_pasabas
           feed_shows
           allow(DRCI).to receive(:get_item?).and_return(false)
 
@@ -2146,15 +2330,448 @@ RSpec.describe TheurgyActions do
           expect(DRC).to have_received(:bput).with('get pasabas', any_args)
         end
 
-        it 'sends no GET for the lighter when the feed shows none carried, only one in a crate in the room' do
+        # R-06: with no lighter to strike the flint on, the ritual lit
+        # nothing and still counted.
+        it 'sends no GET for the lighter when the feed shows none carried, only one in a crate in the room, and skips the ritual' do
           crate = feed_box('70009', 'a wooden crate')
           feed_shows(crate, feed_item('80012', 'a scarlet glaes pasabas', parent: crate, noun: 'pasabas'),
                      feed_item('80001', 'some burnt incense', parent: pack), feed_item('80006', 'a piece of black flint', parent: pack))
 
-          expect(actions.incense).to be(true)
+          expect(actions.incense).to be(false)
 
           expect(DRCI).not_to have_received(:get_item?).with('#80012')
           expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+          expect(DRC).to have_received(:message).with('Theurgy: skipping the incense ritual: you carry no pasabas (flint_lighter).')
+          expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
+        end
+
+        # R-06: incense, flint and the lighter, each named once in the feed.
+        describe 'a step that does not work' do
+          def incense_and_flint
+            [feed_item('80001', 'some burnt incense', parent: pack), feed_item('80006', 'a piece of black flint', parent: pack)]
+          end
+
+          # bput as lich-5 runs it: the line ends the wait only when one of
+          # the patterns matches it, and bput gives the matched text;
+          # otherwise the wait times out ("").
+          def game_replies(command, line)
+            allow(DRC).to receive(:bput).with(command, any_args) do |_command, *patterns|
+              patterns.flatten.lazy.map { |p| line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself)&.[](0) || ''
+            end
+          end
+
+          it 'skips the ritual and gets no incense when the lighter the feed lists cannot be got' do
+            feed_shows(pasabas, *incense_and_flint)
+            allow(DRCI).to receive(:get_item?).with('#80012').and_return(false)
+            allow(DRCI).to receive(:exists?).with('#80012').and_return(true)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: skipping the incense ritual: couldn't get your pasabas (flint_lighter) from a scuffed traveler's pack."
+            )
+            expect(DRCI).not_to have_received(:get_item?).with('#80001')
+            expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
+          end
+
+          it 'skips the ritual when the lighter got by name does not come to hand' do
+            game_replies('get pasabas', 'What were you referring to?')
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:message).with('Theurgy: skipping the incense ritual: couldn\'t get your pasabas (flint_lighter) by name.')
+            expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
+          end
+
+          it 'sends no GET for the lighter, and says so, when both hands are full' do
+            feed_shows(pasabas, *incense_and_flint)
+            $left_hand = 'steel shield'
+            $right_hand = 'broadsword'
+
+            expect(actions.incense).to be(false)
+
+            expect(DRCI).not_to have_received(:get_item?).with('#80012')
+            expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: skipping the incense ritual: both your hands are full, so your pasabas (flint_lighter) can't be got."
+            )
+          end
+
+          it 'sends no GET by name for the lighter when both hands are full and the feed does not answer' do
+            $left_hand = 'steel shield'
+            $right_hand = 'broadsword'
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+          end
+
+          it 'sends no GET for a lighter already in hand' do
+            feed_shows(pasabas, *incense_and_flint)
+            holds_pasabas
+
+            expect(actions.incense).to be(true)
+
+            expect(DRCI).not_to have_received(:get_item?).with('#80012')
+            expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+          end
+
+          it 'sends no bare GET and says so when flint_lighter is not set, and still lights' do
+            actions.instance_variable_set(:@flint_lighter, nil)
+            feed_shows(*incense_and_flint)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRC).not_to have_received(:bput).with(/\Aget\s*\z/, any_args)
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: flint_lighter is not set, so no lighter is got for the incense ritual: lighting it with what you hold.'
+            )
+            expect(DRC).to have_received(:bput).with('light my incense with flint', any_args)
+          end
+
+          it 'gives up after five tries that light nothing, puts the incense back and does not wave' do
+            feed_shows(pasabas, *incense_and_flint)
+            # Raises rather than spin when the loop has no bound (R-06).
+            tries = 0
+            allow(DRC).to receive(:bput).with('light my incense with flint', any_args) do
+              tries += 1
+              raise 'LIGHT sent 20 times: the lighting loop has no bound' if tries > 20
+
+              'nothing happens'
+            end
+            allow(actions).to receive(:fput)
+
+            expect(actions.incense).to be(false)
+
+            expect(tries).to eq(5)
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the incense ritual: the incense did not light after 5 tries (the game said "nothing happens").'
+            )
+            expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+            expect(DRC).not_to have_received(:bput).with(/^wave/, any_args)
+            expect(actions).not_to have_received(:fput).with(/^wave/)
+            expect(actions).not_to have_received(:fput).with('snuff incense')
+          end
+
+          it 'counts a capitalised "Nothing happens" as a strike that lit nothing, and tries again' do
+            feed_shows(pasabas, *incense_and_flint)
+            game_replies('light my incense with flint', 'Nothing happens.')
+            allow(actions).to receive(:fput)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:bput).with('light my incense with flint', any_args).exactly(5).times
+            expect(actions).not_to have_received(:fput).with('snuff incense')
+          end
+
+          # The LIGHT timed out: the incense may be burning, so it is
+          # snuffed before it goes back, as before the reply was checked.
+          it 'snuffs the incense, without waving, when LIGHT gets no reply theurgy knows' do
+            feed_shows(pasabas, *incense_and_flint)
+            game_replies('light my incense with flint', 'Some unrelated line.')
+            allow(actions).to receive(:fput)
+
+            expect(actions.incense).to be(false)
+
+            expect(actions).to have_received(:fput).with('snuff incense').once
+            expect(DRC).not_to have_received(:bput).with(/^wave/, any_args)
+            expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+          end
+
+          # DRCTH.wave_incense?'s list (lich-5 v5.27.0) has this refusal:
+          # flint TAP finds but LIGHT can't use.
+          it 'ends the ritual at once, without a snuff, when LIGHT gets "What were you referring to?"' do
+            feed_shows(pasabas, *incense_and_flint)
+            game_replies('light my incense with flint', 'What were you referring to?')
+            allow(actions).to receive(:fput)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:bput).with('light my incense with flint', any_args).once
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the incense ritual: the incense did not light (the game said "What were you referring to?").'
+            )
+            expect(actions).not_to have_received(:fput).with('snuff incense')
+          end
+
+          it 'ends the ritual without waving when the room is too dark to light the incense' do
+            feed_shows(pasabas, *incense_and_flint)
+            allow(DRC).to receive(:bput).with('light my incense with flint', any_args).and_return('much too dark in here to do that')
+            allow(actions).to receive(:fput)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:bput).with('light my incense with flint', any_args).once
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the incense ritual: the incense did not light (the game said "much too dark in here to do that").'
+            )
+            expect(actions).not_to have_received(:fput).with(/^wave/)
+            expect(actions).not_to have_received(:fput).with('snuff incense')
+          end
+
+          it 'does not count a player saying "bursts into flames" as the incense lit' do
+            feed_shows(pasabas, *incense_and_flint)
+            game_replies('light my incense with flint', 'Mallory says, "It smolders, then bursts into flames."')
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the incense ritual: the incense did not light (no reply theurgy knows).'
+            )
+          end
+
+          it 'puts the flint got for the lighting back and picks the incense up when the light fails' do
+            feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack))
+            allow(DRCI).to receive(:exists?).with('flint').and_return(false)
+            allow(DRC).to receive(:bput).with('light my incense with flint', any_args).and_return('much too dark in here to do that')
+
+            expect(actions.incense).to be(false)
+
+            expect(DRCI).to have_received(:put_away_item?).with('flint', '#70001')
+            expect(DRCI).to have_received(:get_item?).with('#80001').twice
+            expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+          end
+
+          # Nothing was snuffed, so nothing burned away: a failed PUT with
+          # the incense not in hand is not "used up".
+          it 'says the incense is on the ground, and keeps its id, when it cannot be picked up after a failed light' do
+            feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack))
+            allow(DRCI).to receive(:exists?).with('flint').and_return(false)
+            game_replies('light my incense with flint', 'It is much too dark in here to do that.')
+            allow(DRCI).to receive(:get_item?).with('#80001').and_return(true, false)
+            allow(DRCI).to receive(:put_away_item?).with('#80001', '#70001').and_return(false)
+            allow(actions).to receive(:fput)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: left your incense on the ground here: it couldn't be picked up and put back in your traveler's pack " \
+              '(theurgy_supply_container).'
+            )
+            expect(actions.gone_ids).not_to include('80001')
+            expect(actions).not_to have_received(:fput).with('snuff incense')
+          end
+
+          it 'says the incense is on the ground when no flint can be got and the incense cannot be picked up' do
+            feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack))
+            allow(DRCI).to receive(:exists?).with('flint').and_return(false)
+            allow(DRCI).to receive(:get_item?).with('flint', '#70001').and_return(false)
+            allow(DRCI).to receive(:get_item?).with('#80001').and_return(true, false)
+            allow(DRCI).to receive(:put_away_item?).with('#80001', '#70001').and_return(false)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:message).with(/\ATheurgy: left your incense on the ground here/)
+            expect(actions.gone_ids).not_to include('80001')
+          end
+
+          it 'names a failed PUT after a failed light, with the incense not in hand, and keeps its id' do
+            feed_shows(pasabas, *incense_and_flint)
+            allow(DRC).to receive(:bput).with('light my incense with flint', any_args).and_return('much too dark in here to do that')
+            allow(DRCI).to receive(:put_away_item?).with('#80001', '#70001').and_return(false)
+            allow(actions).to receive(:fput)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: couldn't put your incense back in your traveler's pack (theurgy_supply_container), and it is not in your hands."
+            )
+            expect(actions.gone_ids).not_to include('80001')
+          end
+
+          # The flint got for the lighting: the incense is lowered to the
+          # ground first, and its pick-up (the second GET by its id) fails.
+          def incense_left_on_ground
+            feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack))
+            allow(DRCI).to receive(:exists?).with('flint').and_return(false)
+            allow(DRCI).to receive(:get_item?).with('#80001').and_return(true, false)
+            allow(DRCI).to receive(:put_away_item?).with('#80001', '#70001').and_return(false)
+            allow(actions).to receive(:fput)
+          end
+
+          # At the altar any WAVE reply but a refusal counts, so a wave
+          # with empty hands would count the ritual.
+          it 'sends no WAVE and does not count the ritual when the lit incense cannot be picked up at the altar' do
+            incense_left_on_ground
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).not_to have_received(:bput).with(/^wave/, any_args)
+            expect(DRC).to have_received(:message).with(/\ATheurgy: left your incense on the ground here/)
+          end
+
+          # The snuff after a LIGHT with no reply theurgy knows does not make
+          # incense left on the ground "used up".
+          it 'says the incense is on the ground, and keeps its id, when it was snuffed and cannot be picked up' do
+            incense_left_on_ground
+            game_replies('light my incense with flint', 'Some unrelated line.')
+
+            expect(actions.incense).to be(false)
+
+            expect(actions).to have_received(:fput).with('snuff incense')
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: left your incense on the ground here: it couldn't be picked up and put back in your traveler's pack " \
+              '(theurgy_supply_container).'
+            )
+            expect(actions.gone_ids).not_to include('80001')
+          end
+
+          # A worn lighter, or one out of reach: GET's reply need not start
+          # "You get", so the hand decides.
+          it 'counts a lighter got by name that comes to hand whatever GET says' do
+            allow(DRCI).to receive(:exists?).with('flint').and_return(true)
+            allow(DRC).to receive(:bput).with('get pasabas', any_args) do
+              holds_pasabas
+              ''
+            end
+
+            expect(actions.incense).to be(true)
+
+            expect(DRC).to have_received(:bput).with('light my incense with flint', any_args)
+          end
+
+          # lich-5 common-items.rb get_item_unsafe: "You get a startling
+          # sensation" matches /^You get/.
+          it 'does not count a lighter got by name that is not in hand after a GET reply starting "You get"' do
+            game_replies('get pasabas', 'You get a startling sensation as the arcane energy courses through you.')
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
+          end
+
+          it 'stows the hands when the lighter cannot be got' do
+            game_replies('get pasabas', 'What were you referring to?')
+
+            actions.incense
+
+            expect(DRCI).to have_received(:stow_hands)
+          end
+
+          it 'leaves full hands alone when the lighter cannot be got for them' do
+            $left_hand = 'steel shield'
+            $right_hand = 'broadsword'
+
+            actions.incense
+
+            expect(DRCI).not_to have_received(:stow_hands)
+          end
+
+          it 'names the container the lighter could not be got from' do
+            feed_shows(pasabas, *incense_and_flint)
+            allow(DRCI).to receive(:get_item?).with('#80012').and_return(false)
+            allow(DRCI).to receive(:exists?).with('#80012').and_return(true)
+
+            actions.incense
+
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: skipping the incense ritual: couldn't get your pasabas (flint_lighter) from a scuffed traveler's pack."
+            )
+          end
+
+          it 'names both the container and the get by name when both were tried for the lighter' do
+            feed_shows(pasabas)
+
+            expect(actions.lighter_unget_reason(['80012'], true)).to eq(
+              "couldn't get your pasabas (flint_lighter) from a scuffed traveler's pack, or by name."
+            )
+          end
+
+          describe '#pick_up_incense' do
+            it 'counts the incense picked up by its id only when it is in hand' do
+              allow(DRCI).to receive(:get_item?).with('#80001').and_return(false)
+
+              expect(actions.pick_up_incense('#80001')).to be(false)
+            end
+
+            it 'picks up incense got by name with a get by name' do
+              actions.pick_up_incense('incense')
+
+              expect(DRCI).to have_received(:get_item?).with('incense')
+            end
+          end
+
+          describe 'on the prayer mat' do
+            before do
+              actions.instance_variable_set(:@prayer_mat, 'prayer tapestry')
+              feed_shows(pasabas, *incense_and_flint)
+            end
+
+            # 2026-12-29 14:54:29, with no mat laid out (log 275-276).
+            it 'returns false and says so when the wave gets "I do not understand what you mean."' do
+              game_replies('wave incense at prayer tapestry', 'I do not understand what you mean.')
+
+              expect(actions.incense).to be(false)
+
+              expect(DRC).to have_received(:message).with(
+                'Theurgy: ending the incense ritual: waving the incense at your prayer tapestry did not work ' \
+                '(the game said "I do not understand what you mean.").'
+              )
+              expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+            end
+
+            it 'counts the wave on its own line' do
+              game_replies('wave incense at prayer tapestry',
+                           'You wave your burnt incense over a woven dark green pine-needle prayer mat bound together by coarse ' \
+                           'wolverine-hair yarn.  Wisps of smoke trail down onto the prayer mat, joining together to form a light ' \
+                           'haze before fading out entirely.')
+
+              expect(actions.incense).to be(true)
+            end
+
+            it 'does not count a wave with no reply theurgy knows' do
+              expect(actions.incense).to be(false)
+
+              expect(DRC).to have_received(:message).with(
+                'Theurgy: ending the incense ritual: waving the incense at your prayer tapestry did not work (no reply theurgy knows).'
+              )
+            end
+          end
+
+          # No log holds WAVE's line at an altar, so there only the refusal
+          # ends the ritual, as with POUR.
+          it 'counts a wave at the altar with no reply theurgy knows, as before' do
+            feed_shows(pasabas, *incense_and_flint)
+
+            expect(actions.incense).to be(true)
+          end
+
+          it 'ends the ritual when the wave at the altar is refused' do
+            feed_shows(pasabas, *incense_and_flint)
+            game_replies('wave incense at altar', 'I do not understand what you mean.')
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the incense ritual: waving the incense at the altar did not work (the game said "I do not understand what you mean.").'
+            )
+          end
+
+          # The last part burns out with the snuff (player log, 2026-12-29
+          # ~17:22): the PUT then gets "What were you referring to?".
+          it 'says nothing when the incense is used up and the PUT finds none' do
+            feed_shows(pasabas, *incense_and_flint)
+            allow(DRCI).to receive(:put_away_item?).with('#80001', '#70001').and_return(false)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRC).not_to have_received(:message).with(/incense/)
+            expect(actions.gone_ids).to include('80001')
+          end
+
+          it 'says so when the incense could not be put back and is still in hand' do
+            feed_shows(pasabas, *incense_and_flint)
+            allow(DRCI).to receive(:put_away_item?).with('#80001', '#70001').and_return(false)
+            $left_hand = 'burnt incense'
+            $hand_ids = { 'burnt incense' => '80001' }
+            $hand_nouns = { 'burnt incense' => 'incense' }
+
+            expect(actions.incense).to be(true)
+
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: couldn't put your incense back in your traveler's pack (theurgy_supply_container)."
+            )
+          end
         end
 
         it 'taps for burnt incense and gets it first, by name, when the feed does not answer' do
@@ -2328,10 +2945,355 @@ RSpec.describe TheurgyActions do
         it 'gets and puts the water holder by name when the feed does not answer' do
           actions.instance_variable_set(:@water_holder, 'chalice')
 
-          actions.holy_water?
+          actions.holy_water?('the clean_altar ritual')
 
           expect(DRCI).to have_received(:get_item?).with('chalice', '#70001')
           expect(DRCI).to have_received(:put_away_item?).with('chalice', '#70001')
+        end
+
+        describe 'the startup holy water check' do
+          before do
+            actions.instance_variable_set(:@water_holder, 'chalice')
+            actions.instance_variable_set(:@item_info, {})
+            actions.instance_variable_set(:@rituals, [{ method: :clean_altar, items: [] }, { method: :tithe, items: [] }])
+            actions.instance_variable_set(:@communes, [{ name: :tamsine, method: :commune_tamsine, items: [] }])
+            allow(DRCI).to receive(:get_item?).with('chalice', '#70001').and_return(false)
+          end
+
+          def planned_steps
+            (actions.instance_variable_get(:@rituals) + actions.instance_variable_get(:@communes)).map { |s| s[:name] || s[:method] }
+          end
+
+          # The holder can't come back mid-run, so the steps that need it are
+          # not retried (GET and a skip line each) before every ritual.
+          it 'skips the steps that need holy water for the run when the read shows no holder and the get by name fails' do
+            feed_shows
+
+            actions.ensure_holy_water
+
+            expect(planned_steps).to eq(%i[tithe])
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: skipping the steps that need holy water (clean_altar, Tamsine commune): ' \
+              "you have no chalice in your traveler's pack (theurgy_supply_container)."
+            )
+          end
+
+          it 'keeps the steps when the read lists the holder but it cannot be got' do
+            feed_shows(feed_item('80040', 'a silver chalice', parent: pack))
+            allow(DRCI).to receive(:get_item?).with('#80040').and_return(false)
+            allow(DRCI).to receive(:exists?).with('#80040').and_return(true)
+
+            actions.ensure_holy_water
+
+            expect(planned_steps).to eq(%i[clean_altar tithe tamsine])
+          end
+
+          it 'keeps the steps when the feed does not answer' do
+            actions.ensure_holy_water
+
+            expect(planned_steps).to eq(%i[clean_altar tithe tamsine])
+          end
+
+          it 'keeps the steps when both hands are full, so no get was tried' do
+            feed_shows
+            $left_hand = 'steel shield'
+            $right_hand = 'broadsword'
+
+            actions.ensure_holy_water
+
+            expect(planned_steps).to eq(%i[clean_altar tithe tamsine])
+          end
+        end
+
+        # R-07: the holder's GET, its use and its PUT went unchecked in
+        # every step that holds it.
+        describe 'a step that holds it' do
+          let(:chalice) { feed_item('80040', 'a cut crystal chalice wrapped with silver wire', parent: pack, noun: 'chalice') }
+
+          before do
+            actions.instance_variable_set(:@water_holder, 'chalice')
+            actions.instance_variable_set(:@data, { 'altar' => { 'id' => 1 }, 'dirt_foraging' => { 'id' => 5 } })
+            allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(true)
+            allow(DRCI).to receive(:exists?).and_return(true)
+            allow(actions).to receive(:checkname).and_return('Tester')
+            feed_shows(chalice)
+          end
+
+          # bput as lich-5 runs it: the line ends the wait only when one of
+          # the patterns matches it, and bput gives the matched text;
+          # otherwise the wait times out ("").
+          def game_replies(command, line)
+            allow(DRC).to receive(:bput).with(command, any_args) do |_command, *patterns|
+              patterns.flatten.lazy.map { |p| line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself)&.[](0) || ''
+            end
+          end
+
+          def holder_cannot_be_got
+            allow(DRCI).to receive(:get_item?).with('#80040').and_return(false)
+            allow(DRCI).to receive(:get_item?).with('chalice', '#70001').and_return(false)
+          end
+
+          it 'skips clean_altar, before walking, when the holder cannot be got' do
+            holder_cannot_be_got
+
+            expect(actions.clean_altar).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: skipping the clean_altar ritual: couldn't get the chalice from your traveler's pack (theurgy_supply_container)."
+            )
+            expect(actions).not_to have_received(:safe_walk_to)
+            expect(DRC).not_to have_received(:bput).with('clean altar with holy water', any_args)
+          end
+
+          it 'skips clean_altar, before walking, when the holder has no holy water' do
+            allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(false)
+
+            expect(actions.clean_altar).to be(false)
+
+            expect(DRC).to have_received(:message).with('Theurgy: skipping the clean_altar ritual: your chalice (water_holder) has no holy water.')
+            expect(actions).not_to have_received(:safe_walk_to)
+          end
+
+          it 'skips clean_altar when the holder cannot be got again after the check' do
+            allow(DRCI).to receive(:get_item?).with('#80040').and_return(true, false)
+            allow(DRCI).to receive(:get_item?).with('chalice', '#70001').and_return(false)
+
+            expect(actions.clean_altar).to be(false)
+
+            expect(DRC).not_to have_received(:bput).with('clean altar with holy water', any_args)
+            expect(actions).not_to have_received(:waitfor_game_line)
+          end
+
+          it 'says so when the holder does not go back after clean_altar, and still counts the clean' do
+            allow(DRCI).to receive(:put_away_item?).with('#80040', '#70001').and_return(true, false)
+
+            expect(actions.clean_altar).to be(true)
+
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: couldn't put your chalice (water_holder) back in your traveler's pack (theurgy_supply_container) after the clean_altar ritual."
+            )
+          end
+
+          it 'skips clean_anloral, sending no CLEAN, when the holder cannot be got' do
+            allow(actions).to receive(:last_favor_aspect).and_return('ox')
+            allow(DRC).to receive(:bput).with('look my ox pin', any_args).and_return('A thin layer of dust')
+            holder_cannot_be_got
+
+            expect(actions.clean_anloral).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: skipping the clean_anloral ritual: couldn't get the chalice from your traveler's pack (theurgy_supply_container)."
+            )
+            expect(DRC).not_to have_received(:bput).with('clean ox pin with holy water', any_args)
+          end
+
+          it 'does not count clean_anloral when the holder cannot be got again after the check' do
+            allow(actions).to receive(:last_favor_aspect).and_return('ox')
+            allow(DRC).to receive(:bput).with('look my ox pin', any_args).and_return('A thin layer of dust')
+            allow(DRCI).to receive(:get_item?).with('#80040').and_return(true, false)
+            allow(DRCI).to receive(:get_item?).with('chalice', '#70001').and_return(false)
+
+            expect(actions.clean_anloral).to be(false)
+
+            expect(DRC).not_to have_received(:bput).with('clean ox pin with holy water', any_args)
+          end
+
+          # 2022-01-04 mat run, 21:46:13-14.
+          it 'communes with Tamsine after the sprinkle on its own line' do
+            game_replies('sprinkle chalice on Tester', 'You sprinkle yourself with some holy water.')
+            game_replies('commune tamsine', 'You feel warmth spread throughout your body, making the very ends of your hair tingle.  ' \
+                                            'A vibrant blue nimbus encloses you before fading away.')
+
+            expect(actions.commune_tamsine).to be(true)
+
+            expect(DRCI).to have_received(:put_away_item?).with('#80040', '#70001').twice
+          end
+
+          it 'does not commune with Tamsine, and says why, when the sprinkle gets no reply theurgy knows' do
+            expect(actions.commune_tamsine).to be(false)
+
+            expect(DRC).not_to have_received(:bput).with('commune tamsine', any_args)
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: skipping the Tamsine commune: sprinkling holy water from your chalice did not work (no reply theurgy knows).'
+            )
+            expect(DRCI).to have_received(:put_away_item?).with('#80040', '#70001').twice
+          end
+
+          it 'drops Tamsine for the run, after a second TAP, when the holder has no holy water' do
+            actions.instance_variable_set(:@communes, [{ name: :tamsine, method: :commune_tamsine, items: [] }])
+            allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(false)
+
+            expect(actions.commune_tamsine).to be(false)
+
+            expect(DRCI).to have_received(:inside?).with('holy water', 'chalice').twice
+            expect(actions.instance_variable_get(:@communes)).to eq([])
+            expect(DRC).to have_received(:message).with('Theurgy: skipping the Tamsine commune: your chalice (water_holder) has no holy water.').once
+            expect(DRC).not_to have_received(:bput).with(/^sprinkle/, any_args)
+          end
+
+          it 'tries the holder once, and says so once, when it cannot be got for Tamsine' do
+            holder_cannot_be_got
+
+            expect(actions.commune_tamsine).to be(false)
+
+            expect(DRCI).to have_received(:get_item?).with('#80040').once
+            expect(DRC).to have_received(:message).with(/\ATheurgy: skipping the Tamsine commune: couldn't get the chalice/).once
+            expect(DRC).not_to have_received(:bput).with(/^sprinkle/, any_args)
+          end
+
+          it 'keeps Tamsine when the second TAP finds the holy water the first missed' do
+            actions.instance_variable_set(:@communes, [{ name: :tamsine, method: :commune_tamsine, items: [] }])
+            allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(false, true)
+            game_replies('sprinkle chalice on Tester', 'You sprinkle yourself with some holy water.')
+
+            actions.commune_tamsine
+
+            expect(actions.instance_variable_get(:@communes).size).to eq(1)
+            expect(DRC).to have_received(:bput).with('commune tamsine', any_args)
+          end
+
+          it 'sends no GET for the holder with Eluned when water_holder is not set' do
+            actions.instance_variable_set(:@water_holder, nil)
+            allow(DRC).to receive(:forage?).and_return(true)
+
+            actions.commune_eluned
+
+            expect(DRCI).not_to have_received(:get_item?)
+            expect(DRCI).not_to have_received(:put_away_item?)
+            expect(DRC).to have_received(:bput).with('commune eluned', any_args)
+          end
+
+          it 'communes with Eluned without the holder, and says so, when it cannot be got' do
+            allow(DRC).to receive(:forage?).and_return(true)
+            holder_cannot_be_got
+
+            actions.commune_eluned
+
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: communing with Eluned without your chalice (water_holder): couldn't get the chalice from your traveler's pack (theurgy_supply_container)."
+            )
+            expect(DRC).to have_received(:bput).with('commune eluned', any_args)
+            expect(DRCI).not_to have_received(:put_away_item?)
+          end
+
+          # 2022-01-04 mat run, 21:44:34.
+          it 'counts sirese_seed on the sprinkle over the planted seed' do
+            actions.instance_variable_set(:@data, { 'gather_sirese' => { 'id' => 1 }, 'plant_sirese' => { 'id' => 2 } })
+            actions.instance_variable_set(:@settings, OpenStruct.new(ignored_npcs: []))
+            DRRoom.npcs = []
+            game_replies('gather seed', 'You find a tiny sirese seed and carefully collect it.')
+            game_replies('plant seed', 'You carefully dig a hole and cover your seed gently.')
+            game_replies('sprinkle chalice on room', 'You sprinkle some holy water over the spot where the seed is planted.')
+
+            expect(actions.sirese_seed).to be(true)
+          end
+
+          # R-32: the gather result was ignored: on a refusal or timeout
+          # the ritual walked on, planted nothing, sprinkled holy water and
+          # counted.
+          describe 'sirese_seed gathering and planting' do
+            before do
+              actions.instance_variable_set(:@data, { 'gather_sirese' => { 'id' => 1 }, 'plant_sirese' => { 'id' => 2 } })
+              actions.instance_variable_set(:@settings, OpenStruct.new(ignored_npcs: []))
+              DRRoom.npcs = []
+              game_replies('plant seed', 'You carefully dig a hole and cover your seed gently.')
+              game_replies('sprinkle chalice on room', 'You sprinkle some holy water over the spot where the seed is planted.')
+            end
+
+            # gather_replies, with a bound: raises rather than spin when a
+            # gather that is not "come up empty" sends GATHER again.
+            def gather_replies(line)
+              sends = 0
+              allow(DRC).to receive(:bput).with('gather seed', any_args) do |_command, *patterns|
+                sends += 1
+                raise 'GATHER sent 20 times: the gather loop does not end on this reply' if sends > 20
+
+                patterns.flatten.lazy.map { |p| line.match(p.is_a?(Regexp) ? p : /#{p}/i) }.find(&:itself)&.[](0) || ''
+              end
+            end
+
+            def ends_before_planting
+              expect(actions.sirese_seed).to be(false)
+
+              expect(DRC).to have_received(:bput).with('gather seed', any_args).once
+
+              expect(actions).not_to have_received(:safe_walk_to).with(2)
+              expect(DRC).not_to have_received(:bput).with('plant seed', any_args)
+              expect(DRC).not_to have_received(:bput).with('sprinkle chalice on room', any_args)
+            end
+
+            # Player log, 2026-12-29 (Tamsine's Rest North Lawn, 2289).
+            it 'ends the ritual, with no plant and no holy water, where there is nothing to gather' do
+              gather_replies('There is nothing you can gather here.')
+
+              ends_before_planting
+              expect(DRC).to have_received(:message).with(
+                'Theurgy: ending the sirese_seed ritual: no seed was gathered (the game said "There is nothing you can gather here.").'
+              )
+            end
+
+            it 'ends the ritual when the gather gets no reply theurgy knows' do
+              gather_replies('You notice nothing unusual.')
+
+              ends_before_planting
+              expect(DRC).to have_received(:message).with(
+                'Theurgy: ending the sirese_seed ritual: no seed was gathered (no reply theurgy knows).'
+              )
+            end
+
+            it 'does not count a player saying "You find a tiny" as a seed gathered' do
+              gather_replies('Mallory says, "You find a tiny seed if you look hard enough."')
+
+              ends_before_planting
+            end
+
+            # 2022-01-04 mat run, 21:43:59-21:44:25.
+            it 'gathers again after coming up empty, then plants' do
+              lines = ['You come up empty handed.', 'You come up empty handed.', 'You find a tiny sirese seed and carefully collect it.']
+              allow(DRC).to receive(:bput).with('gather seed', any_args) { lines.shift[/\AYou (come up empty|find a tiny)/] }
+
+              expect(actions.sirese_seed).to be(true)
+
+              expect(DRC).to have_received(:bput).with('gather seed', any_args).exactly(3).times
+              expect(DRC).to have_received(:bput).with('plant seed', any_args)
+            end
+
+            it 'does not count a player saying "You carefully dig a hole" as the seed planted' do
+              game_replies('gather seed', 'You find a tiny sirese seed and carefully collect it.')
+              game_replies('plant seed', 'Mallory says, "You carefully dig a hole and cover your seed gently."')
+
+              expect(actions.sirese_seed).to be(false)
+
+              expect(DRC).not_to have_received(:bput).with('sprinkle chalice on room', any_args)
+            end
+
+            it 'ends the ritual, with no holy water, when planting gets no reply theurgy knows' do
+              game_replies('gather seed', 'You find a tiny sirese seed and carefully collect it.')
+              game_replies('plant seed', 'You notice nothing unusual.')
+
+              expect(actions.sirese_seed).to be(false)
+
+              expect(DRC).to have_received(:message).with(
+                'Theurgy: ending the sirese_seed ritual: planting the seed did not work (no reply theurgy knows).'
+              )
+              expect(DRC).not_to have_received(:bput).with('sprinkle chalice on room', any_args)
+            end
+          end
+
+          it 'does not count sirese_seed, and says why, when the sprinkle gets no reply theurgy knows' do
+            actions.instance_variable_set(:@data, { 'gather_sirese' => { 'id' => 1 }, 'plant_sirese' => { 'id' => 2 } })
+            actions.instance_variable_set(:@settings, OpenStruct.new(ignored_npcs: []))
+            DRRoom.npcs = []
+            game_replies('gather seed', 'You find a tiny sirese seed and carefully collect it.')
+            game_replies('plant seed', 'You carefully dig a hole and cover your seed gently.')
+
+            expect(actions.sirese_seed).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the sirese_seed ritual: sprinkling holy water from your chalice did not work (no reply theurgy knows).'
+            )
+            expect(DRCI).to have_received(:put_away_item?).with('#80040', '#70001').twice
+          end
         end
       end
 
@@ -3340,6 +4302,6 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.3 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.4 ==')
   end
 end
