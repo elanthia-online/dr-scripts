@@ -477,13 +477,25 @@ class ReplayCommons
     DRCC::StudyInstructionsResult.new(studied: studied, uses_left: uses_left, discarded: discarded)
   end
 
-  # Model of DRCC.find_recipe2: recorded only.
+  # Recipe names the modelled book's chapters don't list
+  # ({#find_recipe2}); none by default.
+  #
+  # @return [Array<String>]
+  def unlisted_recipes
+    @unlisted_recipes ||= []
+  end
+
+  # Model of DRCC.find_recipe2 (lich-5 #2753 and later): recorded, and
+  # answers the STUDY reply (BOOK_STUDY_SUCCESS, /^Roundtime/), or nil
+  # without studying when the recipe is one of {#unlisted_recipes}.
   #
   # @param args [Array] chapter, recipe name, book, discipline
-  # @return [nil]
+  # @return [String, nil]
   def find_recipe2(*args)
     record('DRCC.find_recipe2', *args)
-    nil
+    return nil if unlisted_recipes.include?(args[1])
+
+    'Roundtime: 10 sec.'
   end
 
   # Model of DRCC.repair_own_tools: recorded only.
