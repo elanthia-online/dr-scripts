@@ -2,7 +2,18 @@
   Documentation: https://elanthipedia.play.net/Lich_script_repository#theurgy
 =end
 
+# What one theurgy run does: plans the rituals and communes this character
+# can do in the hometown ({#get_rituals}, {#get_communes}), drops at startup
+# the steps that can't work (missing items, unknown spells, no water_holder,
+# an unusable prayer mat), buys and blesses supplies ({#buy_supplies}), and
+# runs one step at a time ({#perform_next_action}). Theurgy drives it.
+#
+# Built once per run from the settings; it reads base-theurgy.yaml and the
+# startup inventory read in {#initialize}, which sends game commands.
 class TheurgyActions
+  # Said when the wine ritual is skipped, at startup
+  # ({#drop_steps_needing_unknown_spells}) or when it runs ({#wine}),
+  # because Bless is not known.
   WINE_WITHOUT_BLESS = "skipping the wine ritual: it needs Bless, which you don't know.".freeze
 
   # Every ritual {#all_rituals} can plan, by its method: the names
@@ -21,10 +32,12 @@ class TheurgyActions
   # player knows what to fix.
   SUPPLY_SETTING = 'theurgy_supply_container'.freeze
 
-  # The setting that names the supplies to keep stocked, and the shape each
-  # of its entries should have, quoted when one is ignored
-  # ({#check_supply_levels}).
+  # The setting that names the supplies to keep stocked, quoted when it or
+  # one of its entries is ignored ({#check_supply_levels}).
   SUPPLY_LEVELS_SETTING = 'theurgy_supply_levels'.freeze
+
+  # The shape each entry of {SUPPLY_LEVELS_SETTING} should have, quoted when
+  # the setting or one of its entries is ignored ({#check_supply_levels}).
   SUPPLY_LEVEL_SHAPE = "{'min' => n, 'target' => n}".freeze
 
   # How far up the feed's container tree {#carried_item?} climbs: lich-5's
@@ -146,8 +159,10 @@ class TheurgyActions
 
   # POUR's refusals. "Pour what?" is the reply with nothing to pour
   # (player log, 2025-03-30); "You don't need to POUR that." the
-  # reply with no mat laid out (2026-12-29 14:54:48); "Maybe you should
-  # kneel." the reply when not kneeling (player log, 2024-05-07).
+  # reply with no mat laid out (2026-12-29 14:54:48), and with unblessed
+  # wine at an altar (player log, 2026-12-30, Shard altar 8178); "Maybe
+  # you should kneel." the reply when not kneeling (player log,
+  # 2024-05-07 16:14:46).
   # Anchored, so another player's speech can't pass for one.
   POUR_REFUSALS = [/^Pour what/, /^You don't need to POUR that\./, /^Maybe you should kneel\./].freeze
 
@@ -458,6 +473,27 @@ class TheurgyActions
   # stopped.
   RESEARCH_WAIT_FROM = 60
 
+  # Reads the settings and the hometown's base-theurgy.yaml entry
+  # ({#town_data}; the hometown is fang_cove_override_town, else hometown),
+  # plans the rituals and communes ({#get_rituals}, {#get_communes}) and
+  # says which steps asked for are not planned ({#say_unplanned_steps}).
+  # Then takes the run's one inventory read, counts the supplies the plan
+  # and theurgy_supply_levels need ({#collect_item_info}), and drops the
+  # steps that can't work, each with a message: the mat rituals when the
+  # mat can't be used ({#drop_mat_rituals_when_unusable}), steps whose items
+  # are missing and can't be bought ({#drop_steps_missing_items}), steps
+  # that need an unknown spell ({#drop_steps_needing_unknown_spells}) and
+  # the holy water steps with no water_holder
+  # ({#drop_steps_needing_water_holder}). Last, reads which communes are
+  # ready ({#read_commune_readiness}).
+  #
+  # @param settings [OpenStruct] the character's settings, as get_settings
+  #   gives them
+  # @return [TheurgyActions]
+  # @note Sends the inventory read (Lich::Common::Inventory.refresh, a wait
+  #   of seconds), the counts it can't answer (COUNT, RUMMAGE, TAP), TAP
+  #   for holy oil when Kertigen is planned without Bless, and COMMUNE SENSE
+  #   when a commune is planned.
   def initialize(settings)
     @settings = settings
     @hometown = @settings.fang_cove_override_town || @settings.hometown
@@ -761,8 +797,10 @@ class TheurgyActions
   # Says why a commune is skipped and takes it out of the plan for the rest
   # of the run, so it is not retried (and the reason not repeated) before
   # every ritual: an item used up or a spell unknown (supplies are bought
-  # once at startup and known spells don't change), or COMMUNE SENSE saying
-  # the immortal was communed with too recently ({#read_commune_readiness}).
+  # once at startup and known spells don't change), Tamsine's water_holder
+  # with no holy water (it is only refilled at startup,
+  # {#commune_tamsine}), or COMMUNE SENSE saying the immortal was communed
+  # with too recently ({#read_commune_readiness}).
   #
   # @param name [Symbol] the commune, e.g. :kertigen
   # @param reason [String] why it is skipped
@@ -796,9 +834,10 @@ class TheurgyActions
   # yet, says so, and the communes wait until the game says the conduit is
   # open again ({#can_commune?}); once no ritual is left the run waits for
   # that only a bounded time ({#waited_for_conduit?}), and says at the end
-  # which communes it held back ({#report_communes_held_back}). When it gives no full reply, says so and
-  # treats every commune as ready, as theurgy did before it read COMMUNE
-  # SENSE. Sends nothing when no commune is planned.
+  # which communes it held back ({#report_communes_held_back}). When it
+  # gives no full reply, says so and treats every commune as ready, as
+  # theurgy did before it read COMMUNE SENSE. Sends nothing when no commune
+  # is planned.
   #
   # @return [void]
   # @note Sends COMMUNE SENSE and waits out its roundtime.
@@ -1059,11 +1098,15 @@ class TheurgyActions
     end
 
     # Whether an item is at hand (flint, for lighting): the startup read
-    # lists it in reach, or, failing that, a TAP finds it (it may have been
-    # bought since).
+    # lists it in reach, or, failing that, DRCI.exists? finds it (it may
+    # have been bought since). DRCI.exists? answers with no command when a
+    # worn or held item has the name's words, and TAPs otherwise (lich-5
+    # common-items.rb, v5.27.0).
     #
     # @param name [String] e.g. "flint"
     # @return [Boolean]
+    # @note Sends TAP when the read lists none in reach and none is worn
+    #   or held.
     def at_hand?(name)
       carried_ids(name)&.any? || DRCI.exists?(name)
     end
@@ -1564,6 +1607,23 @@ class TheurgyActions
     "#{town_data_clause('altar')}, and no prayer mat is in use (theurgy_use_prayer_mat, prayer_mat)"
   end
 
+  # Every ritual this character can do in the hometown, before the
+  # theurgy_whitelist and theurgy_blacklist ({#get_rituals}), in the order
+  # the run does them: tithe when the tithe setting is on; in Crossing only,
+  # study_wall (circle 30 and up) and refectory; carve_bead with
+  # Engineering above 140, immortal_aspect set and Bless known; sirese_seed
+  # when base-theurgy.yaml names the town's gathering and planting spots;
+  # bathe when it names a bath; pray_badge; at the altar only, when the town
+  # has one and no prayer mat is used, meditate_bead (with immortal_aspect
+  # set), clean_altar and recite_prayer; at the altar or on the prayer mat,
+  # kiss_altar, dance (circle 10 and up), incense and wine; then
+  # clean_anloral and embarass_myself. Keep {#ritual_gate_clauses} in step
+  # with these gates.
+  #
+  # @return [Array<Hash>] each with :method (one of {RITUALS}) and, for
+  #   those that use supplies, :items as {#supply_item} gives them (the bath
+  #   herbs, incense and flint (no flint with a theurgy_lighter), wine,
+  #   golden parchment), or the prayer chain for meditate_bead
   def all_rituals
     rituals = []
     # tithe.lic decides where and when to tithe (tithe_almsbox, the town's
@@ -1649,6 +1709,17 @@ class TheurgyActions
     rituals
   end
 
+  # The communes the communes setting names that this character can do
+  # here: Eluned above circle 3 with Outdoorsmanship above 20 and a dirt
+  # foraging spot in base-theurgy.yaml; Truffenyi above circle 60, needing
+  # taffelberries unless Glythtide's Gift is known; Tamsine above circle 2;
+  # Kertigen above circle 8, needing oil. Keep {#commune_gate_clauses} in
+  # step with these gates.
+  #
+  # @return [Array<Hash>] each with :name (e.g. :eluned), :method (e.g.
+  #   :commune_eluned) and, for Truffenyi and Kertigen, :items as
+  #   {#supply_item} gives them (taffelberries carry :without, the spell
+  #   that stands in for them)
   def get_communes
     communes = []
     if DRStats.circle > 3 && DRSkill.getrank('Outdoorsmanship') > 20 && @data['dirt_foraging'] && @chosen_communes.include?('Eluned')
@@ -1728,7 +1799,8 @@ class TheurgyActions
     supply_items.find { |item| item[:name] == name }
   end
 
-  # The theurgy_supply_levels setting: {name => {'min', 'target'}}. Blank
+  # The theurgy_supply_levels setting: each supply's name to a Hash of
+  # 'min' and 'target' ({SUPPLY_LEVEL_SHAPE}). Blank
   # in profiles/base.yaml, which YAML reads as nil; that, or anything but a
   # Hash, counts as no supply levels. The first call says what it ignores
   # ({#check_supply_levels}).
@@ -1850,17 +1922,20 @@ class TheurgyActions
     item_info
   end
 
-  # One supply's theurgy_supply_levels entry: {'min', 'target'}, either
-  # optional; empty when the setting doesn't name the supply, or names it
+  # One supply's theurgy_supply_levels entry: a Hash of 'min' and 'target',
+  # either optional; empty when the setting doesn't name the supply, or names it
   # with anything but a Hash (said once, {#check_supply_levels}).
   #
   # @param name [String] e.g. "wine"
-  # @return [Hash{String => Integer}]
+  # @return [Hash{String => Integer}] e.g. "min" => 3 and "target" => 4
   def supply_levels_for(name)
     level = supply_levels[name]
     level.is_a?(Hash) ? level : {}
   end
 
+  # Whether a planned ritual is still to run.
+  #
+  # @return [Boolean]
   def rituals_remain?
     !@rituals.empty?
   end
@@ -1946,8 +2021,8 @@ class TheurgyActions
   # whether it holds holy water. Mixed into TheurgyActions, whose state it
   # shares; its gets and puts go through TheurgyActions::Supplies.
   #
-  # Needs from TheurgyActions: #say and Supplies; @water_holder and
-  # @theurgy_supply_container.
+  # Needs from TheurgyActions: #say and Supplies, and the ivars @water_holder
+  # and @theurgy_supply_container.
   module WaterHolder
     # Whether water_holder names a container.
     #
@@ -2560,6 +2635,15 @@ class TheurgyActions
     say("Bless on the #{item[:name]} you bought failed; it stays unblessed.") unless blessed
   end
 
+  # The purchase methods a shop in base-theurgy.yaml may name in its
+  # 'method' ({#purchase_method_allowed?}); {#buy_single_supply} sends the
+  # method by that name. Each pays as it is sent, so it goes out once
+  # (bput's no_resend): a "...wait", type-ahead or stun line read in its
+  # place never makes bput send it again and buy a second one. A purchase
+  # the game refuses that way times out instead, and theurgy carries on as
+  # it does after any failed buy.
+  #
+  # @return [Array<String>] the method names
   def purchase_method_whitelist
     %w[buy_taffelberries
        buy_parchment
@@ -2567,13 +2651,13 @@ class TheurgyActions
        buy_oil_hib]
   end
 
-  # Each purchase below pays as it is sent, so it goes out once (bput's
-  # no_resend): a "...wait", type-ahead or stun line read in its place
-  # never makes bput send it again and buy a second one. A purchase the
-  # game refuses that way times out instead, and theurgy carries on as it
-  # does after any failed buy.
+  # Orders taffelberries at the bar and gets them (a purchase method,
+  # {#purchase_method_whitelist}). The berries are put on the bar, so the
+  # GET takes them from the room (Q-13). No log holds either reply, so
+  # nothing is checked here: {#buy_into_hand} judges by the hand.
   #
   # @return [void]
+  # @note Sends ORDER 14 (not resent) and GET TAFFELBERRIES.
   def buy_taffelberries
     DRC.bput('order 14', { 'no_resend' => true },
              'puts some sugar-dipped taffelberries on the bar',
@@ -2607,10 +2691,25 @@ class TheurgyActions
     DRC.bput('get wine on bar', '^You get a flute', '^What were you referring')
   end
 
+  # Buys oil from the shop's chest (a purchase method,
+  # {#purchase_method_whitelist}; base-theurgy.yaml names it for the
+  # Hibarnhvidar and Boar Clan oil shop, the shared P5 entry, room 11609);
+  # whether it went through is not checked here: {#buy_into_hand} judges
+  # by the hand.
+  #
+  # @return [void]
+  # @note Sends BUY OIL IN CHEST (not resent).
   def buy_oil_hib
     DRC.bput('buy oil in chest', { 'no_resend' => true }, 'You decide to purchase', 'You realize you don\'t have enough')
   end
 
+  # Runs the next step: a commune when one can be tried now and goes
+  # through ({#perform_next_commune}), else the next ritual
+  # ({#perform_next_ritual}). Theurgy#run calls it while
+  # {#steps_remain?} (or {#waited_for_conduit?}).
+  #
+  # @return [Object, nil] what the ritual returned ({#perform_ritual}); nil
+  #   when a commune went through or no ritual was left
   def perform_next_action
     perform_next_ritual unless perform_next_commune
   end
@@ -2664,10 +2763,11 @@ class TheurgyActions
   # through {#roll_prayer_mat}.
   #
   # Needs from TheurgyActions: #say, #game_said, #replied? and
-  # #drop_supplies_only_for, and Supplies; @data, @settings, @snapshot,
-  # @prayer_mat, @prayer_mat_container and @prayer_mat_room (set by
-  # TheurgyActions#initialize). Writes @rituals: a mat that can't be laid
-  # out takes the mat rituals out of the plan.
+  # #drop_supplies_only_for, and Supplies, and these ivars (set by
+  # TheurgyActions#initialize): @data, @settings, @snapshot, @prayer_mat, the
+  # container @prayer_mat_container and the room @prayer_mat_room. It also
+  # writes @rituals: a mat that can't be laid out takes the mat rituals out
+  # of the plan.
   module WorshipSpot
     # Gets to where a worship ritual is done. With a prayer mat
     # (theurgy_use_prayer_mat), lays the mat out ({#lay_out_prayer_mat})
@@ -3063,6 +3163,15 @@ class TheurgyActions
   end
 
   ### COMMUNES ###
+
+  # Tries the planned communes in turn, at most one pass: each one taken
+  # from the front is moved to the back, so the next call starts with the
+  # next commune. Stops at the first that is ready ({#commune_ready?}) and
+  # goes through ({#perform_commune}), and as soon as the divine conduit
+  # is shut ({#can_commune?}).
+  #
+  # @return [Boolean] true when a commune went through; false when the
+  #   conduit is shut, none is ready, or each one tried failed
   def perform_next_commune
     @communes.size.times do
       return false unless can_commune?
@@ -3451,10 +3560,21 @@ class TheurgyActions
   end
 
   ### RITUALS ###
+
+  # Takes the next planned ritual out of the plan and runs it
+  # ({#perform_ritual}); a ritual runs once a run, whatever it returns.
+  #
+  # @return [Object, nil] what the ritual returned; nil when none was left
   def perform_next_ritual
     perform_ritual(@rituals.shift) if rituals_remain?
   end
 
+  # Runs one ritual: the TheurgyActions method its :method names.
+  #
+  # @param ritual [Hash] a planned ritual, as {#all_rituals} gives it
+  #   (uses :method)
+  # @return [Object] what the ritual's method returned: a Boolean for most
+  #   (true when done), the script's handle for tithe and carve_bead
   def perform_ritual(ritual)
     send(ritual[:method])
   end
@@ -3463,12 +3583,19 @@ class TheurgyActions
   # whether a tithe is due and where (tithe_almsbox or the town's almsbox,
   # and its cooldown), so this step may end with nothing given.
   #
-  # @return [Script, nil] the tithe script's handle, nil when it could not
+  # @return [Script, nil] the tithe script's handle; nil when it could not
   #   be started (lich-5 DRC.wait_for_script_to_complete)
   def tithe
     DRC.wait_for_script_to_complete('tithe')
   end
 
+  # Runs carve-bead.lic and waits for it to finish; what it does is
+  # carve-bead's own business, and its outcome is not judged here. Planned
+  # only with Engineering above 140, immortal_aspect set and Bless known
+  # ({#all_rituals}).
+  #
+  # @return [Script, nil] the carve-bead script's handle; nil when it could
+  #   not be started (lich-5 DRC.wait_for_script_to_complete)
   def carve_bead
     DRC.wait_for_script_to_complete('carve-bead')
   end
@@ -4064,19 +4191,21 @@ class TheurgyActions
   end
 
   # Lights the incense in hand with flint ({#light_incense}) and waves it
-  # ({#wave_and_put_away}). Flint the startup read lists in reach, or a TAP
-  # finds, counts as at hand ({#at_hand?}); otherwise the incense is lowered
-  # to the ground, flint got from the supply container by name for the
-  # lighting, then put back and the incense picked up.
+  # ({#wave_and_put_away}). Flint the startup read lists in reach, or that
+  # DRCI.exists? finds (worn or held, else by TAP), counts as at hand
+  # ({#at_hand?}); otherwise the incense is lowered to the ground, flint got
+  # from the supply container by name for the lighting, then put back and
+  # the incense picked up.
   #
   # @param incense [String] "#<id>" or a name, as {#get_incense} gave it
   # @return [Boolean] true when waved; false when no flint can be got, the
   #   incense doesn't light or can't be picked up, or the wave doesn't work
   #   (message printed)
   def light_with_flint_and_wave(incense)
-    # The flint may be at hand, or stowed in an eddy a get by id or a TAP
-    # doesn't reach. Flint the read lists in reach counts as at hand, so
-    # only a get by name can find it here (no ids to try).
+    # Flint not at hand ({#at_hand?}: the read lists none in reach, or there
+    # is no read, and none is worn or held, and TAP found none) is got by
+    # name from the supply container (theurgy_supply_container), the one
+    # place left to try; there are no ids to try.
     flint = nil
     unless at_hand?('flint')
       DRC.bput('lower my incense to ground', '^[^"]*?You')
@@ -4549,8 +4678,9 @@ class TheurgyActions
 
   # Kneels on the prayer mat or at the altar ({#kneel_at_worship_target?})
   # and kisses the mat or altar. A kneel that doesn't work ends the ritual
-  # before KISS. No log holds KISS's reply at an altar, so KISS's reply
-  # decides nothing.
+  # before KISS. KISS's reply decides nothing: bput waits for the devotion
+  # line ("You bend forward to kiss ..."), but any reply, or none, counts
+  # as kissed.
   #
   # @return [Boolean] true once KISS is sent; false when the walk to the altar
   #   failed or the mat couldn't be laid out
@@ -4801,8 +4931,13 @@ class TheurgyActions
   include Research
 end
 
+# The theurgy script: registers the flags and the clean-up, prays, then has
+# TheurgyActions shop and run the planned steps until none is left or the
+# Theurgy exp threshold is reached ({#run}), and cleans up however the run
+# ends ({#clean_up}).
 class Theurgy
-  VERSION = '1.0.17'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.18 ==").
+  VERSION = '1.0.18'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
@@ -4839,6 +4974,12 @@ class Theurgy
     FLAG_NAMES.each { |name| Flags.delete(name) }
   end
 
+  # Prays once at the start of the run: to favor_god when it is set,
+  # waiting for the god's name or one of the epithets in its reply, else
+  # to Meraud. The reply is not judged.
+  #
+  # @return [void]
+  # @note Sends PRAY, waiting out roundtime before and after.
   def pray
     waitrt?
     if @favor_god
@@ -4958,6 +5099,11 @@ class Theurgy
     nil
   end
 
+  # Whether the run goes on as far as Theurgy experience goes: with a
+  # theurgy_exp_threshold above 0, only while the Theurgy mindstate
+  # (DRSkill.getxp) is below it; with none (unset or 0), always.
+  #
+  # @return [Boolean]
   def should_continue?
     if (@theurgy_exp_threshold || 0) > 0
       DRSkill.getxp('Theurgy') < @theurgy_exp_threshold
