@@ -765,6 +765,186 @@ RSpec.describe CrossingFavor do
   end
 
   # ===========================================================================
+  # The orb run by id: primer, water holder and orb (ids from a 2026-12-28 log)
+  # ===========================================================================
+  describe 'the altar run by id' do
+    let(:primer_name) { 'parchment wolverine primer' }
+    let(:instance) do
+      build_instance(aspect: 'wolverine', primer_number: 205, npc_name: 'theurgist', altar_noun: 'wood', room: 2888, hometown: 'Shard')
+    end
+
+    before do
+      $hand_ids = { primer_name => '131205693', 'chalice' => '131281988', 'glowing Kuniyo orb' => '131285072' }
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+      allow(DRCT).to receive(:walk_to).and_return(true)
+      allow(DRC).to receive(:fix_standing)
+      allow(instance).to receive(:clean_altar)
+      allow(instance).to receive(:pray_for_orb)
+      allow(DRCI).to receive(:stow_hands) do
+        $right_hand = nil
+        $left_hand = nil
+      end
+    end
+
+    it 'keeps the id of the primer it buys' do
+      allow(DRCT).to receive(:order_from_npc_result) do
+        $right_hand = primer_name
+        :bought
+      end
+
+      instance.buy_primer
+
+      expect(instance.primer_ref).to eq('#131205693')
+    end
+
+    it 'names the bought primer, the water holder and nothing else by name at the altar, and remembers the orb' do
+      allow(DRCI).to receive(:exists?).and_return(false)
+      allow(DRCI).to receive(:inside?).and_return(true)
+      allow(DRCT).to receive(:order_from_npc_result) do
+        $right_hand = primer_name
+        :bought
+      end
+      allow(DRCI).to receive(:get_item?).with('chalice') { $left_hand = 'chalice' }
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        case command
+        when 'get #131205693'
+          $right_hand = primer_name
+          'You get'
+        when 'put #131205693 on wood altar'
+          $right_hand = nil
+          'You reverently'
+        when 'get orb from wood altar'
+          $right_hand = 'glowing Kuniyo orb'
+          'You get'
+        else ''
+        end
+      end
+
+      instance.instance_variable_set(:@immortal, 'Kuniyo')
+
+      instance.use_altar
+
+      expect(sent).to eq(['get #131205693', 'put #131205693 on wood altar', 'get orb from wood altar'])
+      expect(instance.holder_ref).to eq('#131281988')
+      expect(UserVars.favor_orb_id).to eq('131285072')
+      expect(UserVars.favor_orb_god).to eq('Kuniyo')
+    end
+
+    it 'gets a primer it already carried by name, then puts it by the id in hand' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+      allow(DRCI).to receive(:inside?).and_return(true)
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        sent << command
+        $right_hand = primer_name if command == 'get my wolverine primer'
+        command.start_with?('get') ? 'You get' : 'You reverently'
+      end
+
+      instance.use_altar
+
+      expect(sent.first(2)).to eq(['get my wolverine primer', 'put #131205693 on wood altar'])
+    end
+
+    # OSXLich-Doug's replay on #8592: the failed GET returned control with
+    # the character still kneeling from the prayer.
+    ['What were you referring to?', 'I could not find what you were referring to.', nil].each do |reply|
+      it "stands, stows and stops, and remembers no orb, when the GET gets #{reply ? reply.inspect : 'no reply'}" do
+        allow(DRCI).to receive(:exists?).and_return(true)
+        allow(DRCI).to receive(:inside?).and_return(true)
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        UserVars.favor_orb_id = '999'
+        order = []
+        allow(DRC).to receive(:fix_standing) { order << :stand }
+        allow(DRCI).to receive(:stow_hands) { order << :stow }
+        allow(DRC).to receive(:message) { |message| order << message }
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          command == 'get orb from wood altar' ? game_reply([reply].compact, patterns) : 'You get'
+        end
+
+        expect { instance.use_altar }.to raise_error(SystemExit)
+        expect(UserVars.favor_orb_id).to eq('999')
+        expect(order.last(3)).to eq([:stand, :stow, 'No orb to take from the wood altar, exiting.'])
+      end
+    end
+
+    it 'fills the water holder by the id it has in hand' do
+      allow(DRCI).to receive(:get_item?).with('chalice') { $right_hand = 'chalice' }
+      sent = bput_replying('You fill your chalice with some water.')
+
+      instance.get_water
+
+      expect(sent).to eq(['fill #131281988 with water from fountain'] * 3)
+    end
+
+    it "remembers a puzzle orb as favor_god's" do
+      instance.instance_variable_set(:@settings, OpenStruct.new(favor_god: 'hodierna'))
+      $right_hand = 'glowing Hodierna orb'
+      $hand_ids = { 'glowing Hodierna orb' => '4242' }
+
+      instance.remember_orb
+
+      expect([UserVars.favor_orb_id, UserVars.favor_orb_god]).to eq(%w[4242 Hodierna])
+    end
+
+    it 'uses a worn water holder by its worn id when it will not come into hand' do
+      instance = build_instance(water_holder: 'waterskin')
+      $worn_items = [OpenStruct.new(name: 'leather waterskin', noun: 'waterskin', id: '777')]
+      allow(DRCI).to receive(:get_item?).with('waterskin').and_return(false)
+      allow(DRCI).to receive(:wearing?).with('waterskin').and_return(true)
+      sent = bput_replying('You fill your waterskin with some water.')
+
+      instance.get_water
+
+      expect(sent).to eq(['fill #777 with water from fountain'] * 3)
+    end
+
+    it 'still stops when the water holder is neither got nor worn' do
+      allow(DRCI).to receive(:get_item?).and_return(false)
+      allow(DRCI).to receive(:wearing?).and_return(false)
+
+      expect { instance.get_water }.to raise_error(SystemExit)
+      expect(DRC).to have_received(:message).with(/Could not find your chalice \(water_holder\)/)
+    end
+
+    # OSXLich-Doug on #8592: an explicit miss on the puzzle's orb GET went
+    # on to GO ARCH.
+    context 'when the puzzle voice accepts the god' do
+      let(:instance) { build_instance(settings: OpenStruct.new(favor_god: 'Hodierna')) }
+
+      before { allow(DRC).to receive(:fix_standing) }
+
+      it 'stops before the arch when the orb is not there to take' do
+        sent = bput_replying_to('say Hodierna' => ['rise and seek your favor'], 'get Hodierna orb from altar' => ['What were you referring to?'])
+
+        expect { instance.enter_puzzle }.to raise_error(SystemExit)
+        expect(sent).to eq(['say Hodierna', 'get Hodierna orb from altar'])
+        expect(DRC).to have_received(:message).with('No Hodierna orb to take from the puzzle altar, exiting.')
+      end
+
+      it 'goes on into the puzzle when the GET gets a reply it does not know' do
+        allow(instance).to receive(:do_puzzle)
+        sent = bput_replying_to('say Hodierna' => ['rise and seek your favor'])
+
+        instance.enter_puzzle
+
+        expect(sent).to eq(['say Hodierna', 'get Hodierna orb from altar', 'go arch'])
+        expect(instance).to have_received(:do_puzzle)
+      end
+    end
+
+    it 'does not forget the remembered orb when the hands show no orb id' do
+      UserVars.favor_orb_id = '131285072'
+
+      instance.remember_orb
+
+      expect(UserVars.favor_orb_id).to eq('131285072')
+    end
+  end
+
+  # ===========================================================================
   # checkfavors -> favor check: where to change it, and whether it will work
   # ===========================================================================
   describe '#checkfavors_references' do

@@ -552,10 +552,10 @@ class CrossingFavor
   def get_water
     give_up("#{@hometown} has no holy water source in base-theurgy. Fill your #{@water_holder} with holy water yourself, or set favor_town to another town, exiting.") unless @water_source
     walk_or_give_up(@water_source['id'], 'the holy water')
-    give_up("Could not find your #{@water_holder} (water_holder) to fill with holy water, exiting.") unless DRCI.get_item?(@water_holder)
+    give_up("Could not find your #{@water_holder} (water_holder) to fill with holy water, exiting.") unless hold_water_holder
 
     3.times do
-      case DRC.bput("fill #{@water_holder} with water from #{@water_source['noun']}", 'You fill', 'There is no more room', *ITEM_MISSING)
+      case DRC.bput("fill #{holder_ref} with water from #{@water_source['noun']}", 'You fill', 'There is no more room', *ITEM_MISSING)
       when 'You fill'
         next
       when 'There is no more room'
@@ -566,22 +566,86 @@ class CrossingFavor
     end
   end
 
+  # Gets an orb from the Immortal's altar: buys a primer and fills the water
+  # holder when needed, cleans the altar, offers the primer, prays, and takes
+  # the orb. The primer, the water holder and the orb are named by id once
+  # they have been in hand; the altar has no id the game shows outside its
+  # replies, so it is named by its adjective.
+  #
+  # @return [void]
   def use_altar
     give_up('You must purchase a water container and set water_holder: in your yaml to use altars for favors') unless @water_holder
     buy_primer unless DRCI.exists?("#{@aspect} primer")
     get_water unless DRCI.inside?('holy water', @water_holder)
     walk_or_give_up(@room, "the #{altar_name}")
+    give_up("Could not find your #{@water_holder} (water_holder) to clean the #{altar_name} with, exiting.") unless hold_water_holder
     clean_altar
     DRCI.stow_hands
-    case DRC.bput("get my #{@aspect} primer", 'You get', *ITEM_MISSING)
+    case DRC.bput("get #{primer_ref}", 'You get', *ITEM_MISSING)
     when *ITEM_MISSING
       give_up('Somehow you lost your primer, exiting.')
     end
-    DRC.bput("put my #{@aspect} primer on #{altar_name}", 'You reverently')
+    primer = DRCI.held_id('primer')
+    DRC.bput("put #{primer ? "##{primer}" : "my #{@aspect} primer"} on #{altar_name}", 'You reverently')
     pray_for_orb
-    DRC.bput("get orb from #{altar_name}", 'You get')
+    # The prayer leaves the character kneeling: stand and stow whether or not
+    # the GET took an orb, and remember the orb (by the id in hand) before it
+    # is stowed.
+    took_orb = DRC.bput("get orb from #{altar_name}", 'You get', *ITEM_MISSING) == 'You get'
+    remember_orb if took_orb
     DRC.fix_standing
     DRCI.stow_hands
+    give_up("No orb to take from the #{altar_name}, exiting.") unless took_orb
+  end
+
+  # Keeps the id of the orb just taken, and whose orb it is, so favor check
+  # can rub and place that orb by id, never an older orb of the same name or
+  # another Immortal's orb.
+  #
+  # @return [void]
+  def remember_orb
+    id = DRCI.held_id('orb')
+    return unless id
+
+    UserVars.favor_orb_id = id
+    UserVars.favor_orb_god = @immortal || @settings.favor_god&.capitalize
+  end
+
+  # The primer as commands name it: "#<id>" when it was bought this run,
+  # else "my <aspect> primer".
+  #
+  # @return [String]
+  def primer_ref
+    @primer_id ? "##{@primer_id}" : "my #{@aspect} primer"
+  end
+
+  # The water holder as commands name it: "#<id>" once it has been in hand
+  # this run, else its name.
+  #
+  # @return [String]
+  def holder_ref
+    @holder_id ? "##{@holder_id}" : @water_holder
+  end
+
+  # Gets the water holder into hand, unless it is there, and keeps its id.
+  # A holder that won't come into hand but is worn (a waterskin, say) is
+  # used where it is, by its worn id, as the run used it before it checked
+  # the GET.
+  #
+  # @return [Boolean] false when it is neither got nor worn
+  def hold_water_holder
+    @holder_id = DRCI.held_id(@water_holder)
+    return true if @holder_id
+
+    if DRCI.get_item?(@water_holder)
+      @holder_id = DRCI.held_id(@water_holder)
+      return true
+    end
+    return false unless DRCI.wearing?(@water_holder)
+
+    worn = DRCI.worn_ref(@water_holder)
+    @holder_id = worn.delete_prefix('#') if worn.start_with?('#')
+    true
   end
 
   # Prays at the altar and waits for the gods to answer the offering. Stops
@@ -615,8 +679,11 @@ class CrossingFavor
       give_up("Could not get #{primer_cost} coppers for a #{@aspect} primer, neither on hand nor from the #{@hometown} bank, exiting.")
     end
 
-    case DRCT.order_from_npc_result(@npc_name, @primer_number)
+    result = nil
+    id = DRCI.id_into_hand(name: 'primer') { (result = DRCT.order_from_npc_result(@npc_name, @primer_number)) == :bought }
+    case result
     when :bought
+      @primer_id = id
       DRCI.stow_hands
       return
     when :no_coins
@@ -641,7 +708,7 @@ class CrossingFavor
     CLEAN_ATTEMPTS.times do
       Flags.add('favor-clean-done', CLEAN_DONE)
       Flags.add('favor-clean-failed', CLEAN_FAILED)
-      case DRC.bput("clean #{altar_name} with water in #{@water_holder}",
+      case DRC.bput("clean #{altar_name} with water in #{holder_ref}",
                     /^But the altar is perfectly clean/,
                     /^You finish your job/,
                     /^You begin to wash/,
@@ -703,7 +770,13 @@ class CrossingFavor
       exit
     when /rise and seek your favor/
       DRC.fix_standing
-      fput "get #{@settings.favor_god} orb from altar"
+      # A reply this script doesn't know only leaves the orb unremembered
+      # (no puzzle run in the logs shows the GET's reply); a reply that says
+      # there is no orb stops the run before the puzzle.
+      case DRC.bput("get #{@settings.favor_god} orb from altar", 'You get', *ITEM_MISSING)
+      when 'You get' then remember_orb
+      when *ITEM_MISSING then give_up("No #{@settings.favor_god} orb to take from the puzzle altar, exiting.")
+      end
     end
     DRC.bput("go arch", /^You step through/)
     do_puzzle
