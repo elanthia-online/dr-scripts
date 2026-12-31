@@ -172,7 +172,8 @@ RSpec.describe Remedy do
     yield if block_given?
     run_lic_entry('remedy.lic', 'Remedy')
     :returned
-  rescue SystemExit
+  rescue SystemExit => e
+    @exit_status = e.status
     :exited
   rescue ReplayLoopGuard
     :looped
@@ -1541,6 +1542,57 @@ RSpec.describe Remedy do
         script_short_unguent
         run_remedy(short_unguent)
         expect(displayed_messages).to include('*** You will need to upgrade to a journeyman or master book before 176 ranks! ***')
+      end
+
+      # Since lich-5 #2753, find_recipe2 returns nil, without studying, when
+      # the chapter doesn't list the recipe. Crafting on would work a recipe
+      # that was never studied, so remedy stops: the remed book back in the
+      # bag, status 1 because nothing was made, before any herb is gathered
+      # or put in the vessel.
+      describe 'when the chapter does not list the recipe' do
+        let(:unlisted) { "Remedy: 'some head unguent' isn't in chapter 3 of the book, so nothing is made. Stopping." }
+
+        before { commons.unlisted_recipes << 'some head unguent' }
+
+        it 'puts the remed book back, then stops with status 1 and says why' do
+          script_short_unguent
+          expect(run_remedy(short_unguent)).to eq(:exited)
+          expect(@exit_status).to eq(1)
+          expect(remedy_messages).to eq([unlisted])
+          expect(commons.moves.grep(/remed book/)).to eq(["remed book: #{toolbag} -> hand", "remed book: hand -> #{toolbag}"])
+        end
+
+        it 'gathers no herb and puts nothing in the vessel' do
+          script_short_unguent
+          run_remedy(short_unguent)
+          expect(game.sent.grep(/\A(?:put|crush|mix|get) /).grep(/nemoih|mortar/)).to be_empty
+          expect(commons.calls.map(&:first)).not_to include('DRCI.count_stack')
+        end
+
+        it 'stops with status 1 under a master_crafting_book, and never takes out the remed book' do
+          settings[:master_crafting_book] = 'jadeleaf-bound book'
+          script_short_unguent
+          expect(run_remedy(short_unguent)).to eq(:exited)
+          expect(@exit_status).to eq(1)
+          expect(remedy_messages).to eq([unlisted])
+          expect(commons.moves.grep(/remed book/)).to be_empty
+        end
+      end
+
+      # Any reply other than nil goes on as before: a STUDY reply, or the
+      # empty string of a bput timeout, which says nothing about the recipe.
+      ['Roundtime: 10 sec.', ''].each do |reply|
+        it "crafts on after a find_recipe2 reply of #{reply.inspect}" do
+          script_short_unguent
+          run_remedy(short_unguent) do
+            allow(DRCC).to receive(:find_recipe2) do |*args|
+              commons.find_recipe2(*args)
+              reply
+            end
+          end
+          expect(remedy_messages.grep(/isn't in chapter/)).to be_empty
+          expect(game.sent).to include('count my unguent')
+        end
       end
     end
 

@@ -4023,20 +4023,29 @@ class Remedy
         @inventory = inventory
       end
 
-      # Turns the book to the recipe's page (DRCC.find_recipe2).
+      # Turns the book to the recipe's page (DRCC.find_recipe2), and stops
+      # when the chapter doesn't list the recipe. Since lich-5 #2753,
+      # find_recipe2 then returns nil without studying (and says which
+      # chapter and recipe); crafting on would work a recipe that was never
+      # studied. The remed book is put back first, and the stop comes
+      # before any herb goes into the vessel, with status 1, because nothing
+      # was made. On a Lich before #2753, find_recipe2 never returns nil
+      # here, so the stop never fires.
       #
       # @return [void]
-      # @raise [SystemExit] when the remed book cannot be got, or when a
-      #   commons helper stops the script
+      # @raise [SystemExit] when the remed book cannot be got, when the
+      #   chapter doesn't list the recipe (status 1), or when a commons
+      #   helper stops the script
       def prepare
         if @settings.master_crafting_book
-          DRCC.find_recipe2(@order.chapter, @order.recipe_name, @settings.master_crafting_book, @order.book_type)
+          studied = DRCC.find_recipe2(@order.chapter, @order.recipe_name, @settings.master_crafting_book, @order.book_type)
         else
           @inventory.fetch!(REMED_BOOK)
           echo(BOOK_WARNING) if DRSkill.getrank('Alchemy') >= BOOK_WARNING_RANK
-          DRCC.find_recipe2(@order.chapter, @order.recipe_name)
+          studied = DRCC.find_recipe2(@order.chapter, @order.recipe_name)
           @inventory.stow_tool(REMED_BOOK)
         end
+        Remedy.stop("'#{@order.recipe_name}' isn't in chapter #{@order.chapter} of the book, so nothing is made.", status: 1) unless studied
       end
 
       # What a stop for faded instructions calls the instructions studied,
@@ -4135,12 +4144,14 @@ class Remedy
   # every stop reads the same.
   #
   # @param message [String] why remedy stops, as a sentence
+  # @param status [Integer] the script's exit status: 0 (the default, a
+  #   plain exit) or 1 when nothing was made
   # @return [void] never returns
   # @raise [SystemExit] always
-  def self.stop(message)
+  def self.stop(message, status: 0)
     DRC.beep
     DRC.message("Remedy: #{message} Stopping.")
-    exit
+    exit(status)
   end
 
   # Whether a supply is carried where the plain get that later takes it
