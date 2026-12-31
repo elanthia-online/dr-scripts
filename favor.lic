@@ -2,7 +2,47 @@
   Documentation: https://elanthipedia.play.net/Lich_script_repository#favor
 =end
 
+# Gets an orb for one favor: from the favor puzzle, or, given an Immortal,
+# from that Immortal's favor altar with a primer and holy water.
+#
+# A step that can't succeed (no altar for the Immortal in the town, no coins
+# for the primer, no water holder, a walk that fails, an altar that won't come
+# clean, an offering the gods never answer) stops the run with a message, so
+# the run never crashes, loops or waits forever.
 class CrossingFavor
+  # Replies to GET or FILL that name an item that isn't there.
+  ITEM_MISSING = ['What were you referring to', 'I could not find'].freeze
+
+  # The line that ends a clean, a few rounds after it starts (two 10 second
+  # roundtimes in a 2026-12-28 log).
+  CLEAN_DONE = 'You finish your job'
+  # The line that ends a clean that didn't work ("Noticing that the wood
+  # altar does not look any cleaner, you furrow your brow in confusion.  What
+  # a failure.", 2026-09-11 log).
+  CLEAN_FAILED = 'altar does not look any cleaner'
+  # Seconds to wait for a clean to end.
+  CLEAN_SECONDS = 45
+  # CLEAN commands to try before giving up. The altar asks for water again
+  # ("Wash the altar with what?") when there is none, and a run without a
+  # water holder used to walk between the altar and the fountain for hours
+  # (263 times in 8 hours, 2025-09-14 log), so the water is fetched once.
+  CLEAN_ATTEMPTS = 4
+
+  # The line that says the gods took the primer and left an orb on the altar.
+  OFFERING_CONSUMED = 'An overwhelming sense of contentment'
+  # Seconds to wait for it after PRAY (it came 20-21 seconds after, in logs
+  # of 2026-09-11 and 2026-12-28).
+  OFFERING_SECONDS = 60
+
+  # Seconds between looks at a flag while waiting for a line.
+  FLAG_POLL = 0.5
+
+  # PRAY commands to send at the favor puzzle before the voice asks for the
+  # name of a god.
+  PUZZLE_PRAYERS = 10
+  # OPEN WINDOW commands to send at the puzzle's sealed window.
+  WINDOW_ATTEMPTS = 10
+
   def initialize
     arg_definitions = [
       [
@@ -15,32 +55,7 @@ class CrossingFavor
     @hometown = @settings.favor_town || @settings.fang_cove_override_town || @settings.hometown
     @hometown_data = get_data('town')[@hometown]
 
-    if args.immortal
-      @immortal = args.immortal.capitalize
-      @all_theurgy_data = get_data('theurgy')
-      @data = @all_theurgy_data[@hometown]
-      @immortal_to_aspect = @all_theurgy_data['immortal_to_aspect']
-      @water_source = @data['holy_water']
-      @aspect_to_primer = @all_theurgy_data['aspect_to_primer']
-      @aspect = @immortal_to_aspect[@immortal]
-      @primer_number = @aspect_to_primer[@aspect]
-      @npc_name = @data['primer_npc']
-      @room = @data['favor_altars'][@immortal]['id']
-      # if immortal is set, but there is no room number then there are no favor_altars in current hometown for the selected immortal
-      if !@room
-        DRC.message("No usable #{@immortal} altar in your hometown (#{@hometown}).")
-        DRC.message("Valid Immortals in #{@hometown}: #{@data['favor_altars'].keys}")
-        # likely called from training manager.  This error will keep happning unless user adjusts their yaml.
-        if running?('training-manager')
-          DRC.message('Suggested to lower your favor_goal or change favor_god to a working immortal for your hometown to avoid this delay.')
-          DRC.message('Exiting in 10.')
-          pause 10
-        end
-        exit
-      end
-      @altar_noun = @data['favor_altars'][@immortal]['adjective']
-      @water_holder = @settings.water_holder
-    end
+    prepare_altar(args.immortal.capitalize) if args.immortal
 
     EquipmentManager.new.empty_hands
 
@@ -51,47 +66,187 @@ class CrossingFavor
     end
   end
 
+  # Reads what the run needs to know about the Immortal's altar in the town:
+  # the room, the altar's adjective, the aspect and primer, the primer seller
+  # and the holy water. Stops the run with the Immortals the town does have
+  # altars for, and the towns that have this Immortal's altar, when the town
+  # has none for it (or no altar data at all, like Fang Cove).
+  #
+  # @param immortal [String] e.g. "Kuniyo"
+  # @return [void]
+  def prepare_altar(immortal)
+    @immortal = immortal
+    theurgy = get_data('theurgy')
+    @data = theurgy[@hometown]
+    altar = @data && @data['favor_altars'] && @data['favor_altars'][immortal]
+    no_altar(theurgy) unless altar && altar['id']
+
+    @room = altar['id']
+    @altar_noun = altar['adjective']
+    @aspect = theurgy['immortal_to_aspect'][immortal]
+    @primer_number = theurgy['aspect_to_primer'][@aspect]
+    give_up("base-theurgy gives no aspect or primer for #{immortal}, so favor can't use the #{immortal} altar, exiting.") unless @aspect && @primer_number
+    @npc_name = @data['primer_npc']
+    @water_source = @data['holy_water']
+    @water_holder = @settings.water_holder
+  end
+
+  # Says that the town has no altar for the Immortal and where there are
+  # some, then stops the run.
+  #
+  # @param theurgy [Hash] base-theurgy data
+  # @return [void]
+  def no_altar(theurgy)
+    DRC.message("No usable #{@immortal} altar in your hometown (#{@hometown}).")
+    altars = (@data && @data['favor_altars'] || {}).keys
+    DRC.message(altars.empty? ? "#{@hometown} has no favor altars." : "Valid Immortals in #{@hometown}: #{altars.join(', ')}")
+    towns = towns_with_altar(theurgy, @immortal)
+    DRC.message("#{@immortal} has favor altars in: #{towns.join(', ')}. Set favor_town to one of them.") unless towns.empty?
+    # likely called from training manager.  This error will keep happening unless user adjusts their yaml.
+    if running?('training-manager')
+      DRC.message('Suggested to lower your favor_goal or change favor_god to a working immortal for your hometown to avoid this delay.')
+      DRC.message('Exiting in 10.')
+      pause 10
+    end
+    exit
+  end
+
+  # The towns whose base-theurgy data has a favor altar for the Immortal.
+  #
+  # @param theurgy [Hash] base-theurgy data
+  # @param immortal [String] e.g. "Kuniyo"
+  # @return [Array<String>]
+  def towns_with_altar(theurgy, immortal)
+    towns_where(theurgy) { |town| town['favor_altars'].is_a?(Hash) && town['favor_altars'].dig(immortal, 'id') }
+  end
+
+  # The towns in town or theurgy data whose entry passes the block.
+  # get_data gives an OpenStruct, whose keys come back as symbols; YAML
+  # anchor entries such as "_P5 Shared" are not towns.
+  #
+  # @param data [OpenStruct, Hash] get_data('town') or get_data('theurgy')
+  # @yieldparam town [Hash] a town's entry
+  # @return [Array<String>]
+  def towns_where(data)
+    data.to_h.filter_map { |name, town| name.to_s if !name.to_s.start_with?('_') && town.is_a?(Hash) && yield(town) }
+  end
+
+  # The altar as commands name it: "wood altar", or just "altar" when the
+  # data gives no adjective (Phelim's altar in Shard).
+  #
+  # @return [String]
+  def altar_name
+    "#{@altar_noun} altar".strip
+  end
+
+  # The coppers a primer costs, by its number.
+  #
+  # @return [Integer]
+  def primer_cost
+    if @primer_number > 300
+      750
+    elsif @primer_number > 200
+      500
+    else
+      250
+    end
+  end
+
+  # Says why the run stops, then stops it.
+  #
+  # @param message [String]
+  # @return [void]
+  def give_up(message)
+    DRC.message(message)
+    exit
+  end
+
+  # Walks to a room, or stops the run when the walk fails.
+  #
+  # @param room [Integer] the room id
+  # @param place [String] what the room is, for the message
+  # @return [void]
+  def walk_or_give_up(room, place)
+    return if DRCT.walk_to(room)
+
+    give_up("Could not walk to #{place} (room #{room}), exiting.")
+  end
+
+  # Waits until one of the flags is set, for up to +seconds+.
+  #
+  # @param keys [String, Array<String>] Flags keys
+  # @param seconds [Numeric]
+  # @return [String, nil] the first key that is set, or nil when none was in time
+  def wait_for_flag(keys, seconds)
+    keys = Array(keys)
+    (seconds / FLAG_POLL).ceil.times do
+      hit = keys.find { |key| Flags[key] }
+      return hit if hit
+
+      pause FLAG_POLL
+    end
+    keys.find { |key| Flags[key] }
+  end
+
+  # Fills the water holder with holy water at the town's source. Stops the
+  # run when the town has no source, the water holder can't be found, or the
+  # source won't fill it.
+  #
+  # @return [void]
   def get_water
-    DRCT.walk_to(@water_source['id'])
-    DRC.bput("get my #{@water_holder}", 'You get')
+    give_up("#{@hometown} has no holy water source in base-theurgy. Fill your #{@water_holder} with holy water yourself, or set favor_town to another town, exiting.") unless @water_source
+    walk_or_give_up(@water_source['id'], 'the holy water')
+    give_up("Could not find your #{@water_holder} (water_holder) to fill with holy water, exiting.") unless DRCI.get_item?(@water_holder)
+
     3.times do
-      DRC.bput("fill #{@water_holder} with water from #{@water_source['noun']}", 'You fill', 'There is no more room')
+      case DRC.bput("fill #{@water_holder} with water from #{@water_source['noun']}", 'You fill', 'There is no more room', *ITEM_MISSING)
+      when 'You fill'
+        next
+      when 'There is no more room'
+        break
+      else
+        give_up("Could not fill your #{@water_holder} from the #{@water_source['noun']}, exiting.")
+      end
     end
   end
 
   def use_altar
-    unless @water_holder
-      echo('You must purchase a water container and set water_holder: in your yaml to use altars for favors')
-      exit
-    end
-    if @primer_number > 300
-      DRCM.ensure_copper_on_hand(750, @settings, @hometown)
-    elsif @primer_number > 200
-      DRCM.ensure_copper_on_hand(500, @settings, @hometown)
-    else
-      DRCM.ensure_copper_on_hand(250, @settings, @hometown)
-    end
+    give_up('You must purchase a water container and set water_holder: in your yaml to use altars for favors') unless @water_holder
     buy_primer unless DRCI.exists?("#{@aspect} primer")
     get_water unless DRCI.inside?('holy water', @water_holder)
-    DRCT.walk_to(@room)
+    walk_or_give_up(@room, "the #{altar_name}")
     clean_altar
     DRCI.stow_hands
-    case DRC.bput("get my #{@aspect} primer", 'You get', 'What were')
-    when 'What were'
-      echo('Somehow you lost your primer, exiting.')
-      exit
+    case DRC.bput("get my #{@aspect} primer", 'You get', *ITEM_MISSING)
+    when *ITEM_MISSING
+      give_up('Somehow you lost your primer, exiting.')
     end
-    DRC.bput("put my #{@aspect} primer on #{@altar_noun} altar", 'You reverently')
-    DRC.bput('pray', 'You begin')
-    waitfor('An overwhelming sense of contentment')
-    DRC.bput("get orb from #{@altar_noun} altar", 'You get')
+    DRC.bput("put my #{@aspect} primer on #{altar_name}", 'You reverently')
+    pray_for_orb
+    DRC.bput("get orb from #{altar_name}", 'You get')
     DRC.fix_standing
     DRCI.stow_hands
   end
 
+  # Prays at the altar and waits for the gods to answer the offering. Stops
+  # the run when they don't answer in time.
+  #
+  # @return [void]
+  def pray_for_orb
+    Flags.add('favor-offering', OFFERING_CONSUMED)
+    DRC.bput('pray', 'You begin')
+    return if wait_for_flag('favor-offering', OFFERING_SECONDS)
+
+    DRC.fix_standing
+    give_up("No orb appeared on the #{altar_name} within #{OFFERING_SECONDS} seconds of praying, exiting.")
+  ensure
+    Flags.delete('favor-offering')
+  end
+
   # Buys the primer for the altar's aspect from the wandering primer NPC
-  # (+primer_npc+ in base-theurgy) and stows it. Exits on any other result,
-  # so the run never walks to the altar without a primer.
+  # (+primer_npc+ in base-theurgy) and stows it. Gets the coins first. Exits
+  # on any other result, so the run never walks to the altar without a
+  # primer.
   #
   # No town is passed: find searches the NPC's own town (shaman: Dirge,
   # theurgist: Shard, monk: Boar Clan), which is not the hometown for
@@ -99,6 +254,11 @@ class CrossingFavor
   #
   # @return [void]
   def buy_primer
+    give_up("#{@hometown} has no primer seller in base-theurgy, so a #{@aspect} primer can't be bought there. Carry one, or set favor_town to another town, exiting.") unless @npc_name
+    unless DRCM.ensure_copper_on_hand(primer_cost, @settings, @hometown)
+      give_up("Could not get #{primer_cost} coppers for a #{@aspect} primer, neither on hand nor from the #{@hometown} bank, exiting.")
+    end
+
     case DRCT.order_from_npc_result(@npc_name, @primer_number)
     when :bought
       DRCI.stow_hands
@@ -115,51 +275,71 @@ class CrossingFavor
     exit
   end
 
+  # Cleans the altar with the holy water. Fetches more water once when the
+  # altar asks for it, and stops the run when the altar still isn't clean
+  # after CLEAN_ATTEMPTS commands.
+  #
+  # @return [void]
   def clean_altar
-    loop do
-      case DRC.bput("clean #{@altar_noun} altar with water in #{@water_holder}",
+    refilled = false
+    CLEAN_ATTEMPTS.times do
+      Flags.add('favor-clean-done', CLEAN_DONE)
+      Flags.add('favor-clean-failed', CLEAN_FAILED)
+      case DRC.bput("clean #{altar_name} with water in #{@water_holder}",
                     /^But the altar is perfectly clean/,
                     /^You finish your job/,
                     /^You begin to wash/,
                     /^You diligently work/,
-                    /^Wash the altar with what?/,
+                    /^Wash the altar with what\?/,
                     /altar does not look any cleaner/)
+      when /^But the altar is perfectly clean/, /^You finish your job/
+        return
       when /^You diligently work/, /^You begin to wash/
-        case waitfor('You finish your job', 'altar does not look any cleaner')
-        when /^You finish your job/
-          break
-        when /altar does not look any cleaner/
-          next
-        end
-      when /^Wash the altar with what?/
+        return if wait_for_flag(%w[favor-clean-done favor-clean-failed], CLEAN_SECONDS) == 'favor-clean-done'
+      when /^Wash the altar with what\?/
+        give_up("The #{altar_name} still wants water after fetching more, exiting.") if refilled
         get_water
-        DRCT.walk_to(@room)
-      when /^But the altar is perfectly clean/
-        break
+        walk_or_give_up(@room, "the #{altar_name}")
+        refilled = true
       end
     end
+    give_up("The #{altar_name} still isn't clean after #{CLEAN_ATTEMPTS} tries, exiting.")
+  ensure
+    Flags.delete('favor-clean-done')
+    Flags.delete('favor-clean-failed')
   end
 
   def use_puzzle
-    DRCT.walk_to @hometown_data['favor_puzzle']['id']
+    give_up('Set favor_god to the neutral Immortal whose favor you want from the favor puzzle, exiting.') unless @settings.favor_god
+    puzzle = @hometown_data && @hometown_data['favor_puzzle']
+    unless puzzle && puzzle['id']
+      towns = towns_where(get_data('town')) { |town| town.dig('favor_puzzle', 'id') }
+      give_up("#{@hometown} has no favor puzzle. Set favor_town to a town that has one (#{towns.join(', ')}), exiting.")
+    end
+    walk_or_give_up(puzzle['id'], 'the favor puzzle')
 
-    loop do
+    PUZZLE_PRAYERS.times do
       case DRC.bput("pray",
                     /^You feel a sense of peace settle over you/,
                     /^The gods ignore the pleas of your decaying spirit/,
                     /^You close your eyes and pray/,
                     /^As you continue to pray/,
                     /if you have come seeking the favor of your god, declare that name now/i)
-      when /^You close your eyes and pray/, /^As you continue to pray/, /^You feel a sense of peace settle over you/
-        next
       when 'The gods ignore the pleas of your decaying spirit'
         DRC.message("***CANNOT GET A FAVOR YOU HEATHEN!***")
         exit
       when /if you have come seeking the favor of your god, declare that name now/i
-        break
+        return enter_puzzle
       end
     end
+    give_up("The favor puzzle never asked for your god after #{PUZZLE_PRAYERS} prayers, exiting.")
+  end
 
+  # Names the god at the puzzle altar, takes the orb and goes through the
+  # arch into the puzzle.
+  #
+  # @return [void]
+  def enter_puzzle
     case DRC.bput("say #{@settings.favor_god}", /^The voice speaks to you again saying, \"You have indicated an unknown god with the name/i, /rise and seek your favor/)
     when /^The voice speaks to you again saying, \"You have indicated an unknown god with the name/i
       DRC.message("***Only neutral aspects can be used with favor puzzles***")
@@ -195,22 +375,21 @@ class CrossingFavor
   end
 
   def window
-    loop do
+    WINDOW_ATTEMPTS.times do
       case DRC.bput('open window',
                     /^Judging the thickness of the paint which has sealed the window shut/,
                     /^Shaking the frame of the glass once more, you manage to loosen it even further/,
                     /^That is already open./,
                     /At first it only creaks, but soon it slides open with jerking movements/)
-      when /^Judging the thickness of the paint which has sealed the window shut/, /^Shaking the frame of the glass once more, you manage to loosen it even further/
-        waitrt?
-        pause 1
-        next
       when /At first it only creaks, but soon it slides open with jerking movements/, /^That is already open/
         DRC.bput("go window", /^You cannot go through a closed window./, /^You hoist yourself off the floor and manage/)
-        do_puzzle
-        break
+        return do_puzzle
+      else
+        waitrt?
+        pause 1
       end
     end
+    give_up("The puzzle's window still isn't open after #{WINDOW_ATTEMPTS} tries, exiting.")
   end
 
   def vase
