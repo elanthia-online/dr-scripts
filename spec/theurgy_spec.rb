@@ -2539,7 +2539,7 @@ RSpec.describe TheurgyActions do
       it 'says the Bless failed, stows and does not sprinkle or commune when a known Bless does not cast' do
         DRSpells._set_known_spells({ 'Bless' => true })
         allow(DRCA).to receive(:cast_spell).and_return(false)
-        allow(DRCI).to receive(:stow_hands)
+        allow(DRCI).to receive(:stow_hands).and_return(true)
         allow(DRC).to receive(:right_hand).and_return('oil')
         allow(DRC).to receive(:bput)
 
@@ -2549,6 +2549,23 @@ RSpec.describe TheurgyActions do
         expect(DRC).not_to have_received(:bput)
         expect(DRCI).to have_received(:stow_hands)
         expect(DRC).to have_received(:message).with('Theurgy: skipping the Kertigen commune: Bless on the oil failed; the oil is stowed.')
+      end
+
+      # OSXLich-Doug's #8645 review: the message said the oil was stowed
+      # before the stow was tried, so a failed stow left it in hand unsaid.
+      it 'says the oil could not be stowed when the Bless fails and so does the stow' do
+        DRSpells._set_known_spells({ 'Bless' => true })
+        allow(DRCA).to receive(:cast_spell).and_return(false)
+        allow(DRCI).to receive(:stow_hands).and_return(false)
+        allow(DRC).to receive(:right_hand).and_return('oil')
+        allow(DRC).to receive(:bput)
+
+        expect(actions.commune_kertigen).to be(false)
+
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the Kertigen commune: Bless on the oil failed, and the oil couldn't be stowed; check your hands."
+        )
+        expect(DRC).not_to have_received(:message).with(/the oil is stowed/)
       end
     end
 
@@ -2879,6 +2896,37 @@ RSpec.describe TheurgyActions do
           'Theurgy: Lich counts a basket as a trash can, so the inventory feed lists nothing in your wicker basket ' \
           '(theurgy_supply_container); looking for supplies by name instead.'
         ).once
+      end
+
+      # OSXLich-Doug's #8659 review: lich-5 5.28.0-beta.3 lists what is in
+      # the crafting bag whatever its noun (DRCI.crafting_bag_id), so a
+      # crafting basket used as the supply container is read like any bag.
+      # The wrapped reachable_feed_item? stands in for that lich-5.
+      it 'reads a crafting basket used as the supply container from the feed, with no trash-can warning, on a lich-5 that knows it' do
+        settings.theurgy_supply_container = 'wicker basket'
+        $worn_items = [OpenStruct.new(id: '70004', noun: 'basket', name: 'wicker basket')]
+        basket = feed_bag(id: '70004', long: 'a wicker basket')
+        feed_lists(basket, feed_item('80002', 'a flute of silver wine', parent: basket))
+        allow(DRCI).to receive(:crafting_bag_id).and_return('70004')
+        allow(DRCI).to(receive(:reachable_feed_item?).and_wrap_original { |original, item| item.parent_item&.id == '70004' || original.call(item) })
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine'][:count]).to eq(1)
+        expect(DRCI).not_to have_received(:count_items_in_container)
+        expect(DRC).not_to have_received(:message).with(/trash can/)
+      end
+
+      it 'still warns of a basket used as the supply container that is not the crafting bag' do
+        settings.theurgy_supply_container = 'wicker basket'
+        $worn_items = [OpenStruct.new(id: '70004', noun: 'basket', name: 'wicker basket')]
+        basket = feed_bag(id: '70004', long: 'a wicker basket')
+        feed_lists(basket)
+        allow(DRCI).to receive(:crafting_bag_id).and_return('70099')
+
+        described_class.new(settings)
+
+        expect(DRC).to have_received(:message).with(/Lich counts a basket as a trash can/).once
       end
 
       it 'says the supply setting is not set, and counts by name, when it is blank' do
@@ -4571,6 +4619,33 @@ RSpec.describe TheurgyActions do
               actions.pick_up_incense('incense')
 
               expect(DRCI).to have_received(:get_item?).with('incense')
+            end
+
+            # OSXLich-Doug's #8650 review: the note was cleared before the
+            # GET, so a run stopped while it waited left the incense on the
+            # ground unsaid.
+            it 'still notes the incense on the ground while the GET waits, and clears it once the GET answers' do
+              actions.incense_on_ground = '#80001'
+              noted_during_get = nil
+              allow(DRCI).to receive(:get_item?).with('#80001') do
+                noted_during_get = actions.incense_on_ground
+                true
+              end
+
+              actions.pick_up_incense('#80001')
+
+              expect(noted_during_get).to eq('#80001')
+              expect(actions.incense_on_ground).to be_nil
+            end
+
+            it 'says the incense was left on the ground when the run is stopped while the GET waits' do
+              actions.incense_on_ground = '#80001'
+              allow(DRCI).to receive(:get_item?).with('#80001') { raise Interrupt }
+
+              expect { actions.pick_up_incense('#80001') }.to raise_error(Interrupt)
+              actions.say_incense_left_on_ground
+
+              expect(DRC).to have_received(:message).with(/left your burnt incense on the ground here/)
             end
           end
 
@@ -10349,6 +10424,34 @@ RSpec.describe Theurgy do
       expect(actions).not_to have_received(:waited_for_conduit?)
       expect(actions).not_to have_received(:perform_next_action)
       expect(actions).not_to have_received(:report_communes_held_back)
+    end
+
+    # OSXLich-Doug's #8659 review: experience reached the threshold while
+    # the run waited for the conduit, and one more commune still started.
+    it 'starts nothing after a conduit wait during which Theurgy reached theurgy_exp_threshold' do
+      $test_settings = OpenStruct.new(theurgy_exp_threshold: 33)
+      xp = [10, 34]
+      allow(DRSkill).to receive(:getxp).with('Theurgy') { xp.size > 1 ? xp.shift : xp.first }
+      allow(actions).to receive(:steps_remain?).and_return(false)
+      allow(actions).to receive(:waited_for_conduit?).and_return(true)
+
+      run_theurgy(theurgy)
+
+      expect(actions).to have_received(:waited_for_conduit?).once
+      expect(actions).not_to have_received(:perform_next_action)
+      expect(actions).not_to have_received(:report_communes_held_back)
+    end
+
+    it 'goes on after a conduit wait when Theurgy is still below theurgy_exp_threshold' do
+      $test_settings = OpenStruct.new(theurgy_exp_threshold: 33)
+      allow(DRSkill).to receive(:getxp).with('Theurgy').and_return(10)
+      allow(actions).to receive(:steps_remain?).and_return(false)
+      waits = [true, false]
+      allow(actions).to receive(:waited_for_conduit?) { waits.shift }
+
+      run_theurgy(theurgy)
+
+      expect(actions).to have_received(:perform_next_action).once
     end
 
     it 'still says which communes a shut conduit held back when the threshold is not reached' do

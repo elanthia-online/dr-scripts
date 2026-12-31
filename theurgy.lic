@@ -1187,10 +1187,30 @@ class TheurgyActions
     # would count a supply basket empty and shopping would buy again what
     # is already there.
     #
+    # The crafting bag is none, whatever its noun: lich-5 lists what is in
+    # it (DRCI.crafting_bag_id, from 5.28.0-beta.3; an older lich-5 has no
+    # such method, and lists nothing in a crafting basket either).
+    #
     # @param bag [Lich::Common::Inventory::Item] the container
     # @return [Boolean]
     def trash_noun_bag?(bag)
+      return false if crafting_bag?(bag)
+
       DRCI.trash_storage.include?(bag.noun.to_s.downcase)
+    end
+
+    # Whether a container is the crafting bag lich-5 knows (the
+    # crafting_container setting, DRCI.crafting_bag_id), on a lich-5 that
+    # has the method. Sends nothing.
+    #
+    # @param bag [Lich::Common::Inventory::Item] the container
+    # @return [Boolean] false on a lich-5 without DRCI.crafting_bag_id, or
+    #   with no crafting bag set
+    def crafting_bag?(bag)
+      return false unless DRCI.respond_to?(:crafting_bag_id)
+
+      crafting = DRCI.crafting_bag_id
+      !crafting.nil? && crafting.to_s == bag.id.to_s
     end
 
     # The ids of the items a name means directly in the supply container, in
@@ -4039,8 +4059,8 @@ class TheurgyActions
 
       blessed = cast_bless('oil')
       unless blessed
-        say(commune_skip_message(:kertigen, 'Bless on the oil failed; the oil is stowed.'))
-        DRCI.stow_hands
+        stowed = DRCI.stow_hands
+        say(commune_skip_message(:kertigen, stowed ? 'Bless on the oil failed; the oil is stowed.' : "Bless on the oil failed, and the oil couldn't be stowed; check your hands."))
         return false
       end
     end
@@ -5295,15 +5315,18 @@ class TheurgyActions
   # Picks the lowered incense up off the ground with DRCI.get_item?: by its
   # id when it was got by id, else by name (`get my incense`, as before).
   # It counts as picked up only when it is in hand after the GET, whatever
-  # the reply (bput would match a bare "You" anywhere in a refusal). The
-  # incense is no longer noted as on the ground ({#incense_on_ground}): a
-  # pick-up that fails is said by the ritual ({#put_incense_away}).
+  # the reply (bput would match a bare "You" anywhere in a refusal). Once
+  # the GET has answered, the incense is no longer noted as on the ground
+  # ({#incense_on_ground}): a pick-up that fails is said by the ritual
+  # ({#put_incense_away}). A run stopped while the GET waits still says it
+  # was left there, unless it is in a hand by then.
   #
   # @param incense [String] "#<id>" or a name, as {#get_incense} gave it
   # @return [Boolean] true when the incense is in hand after the GET
   def pick_up_incense(incense)
+    picked_up = DRCI.get_item?(incense.start_with?('#') ? incense : 'incense')
     self.incense_on_ground = nil
-    DRCI.get_item?(incense.start_with?('#') ? incense : 'incense')
+    picked_up
   end
 
   # Blesses a wine from the supply container (got by id, see
@@ -5791,7 +5814,8 @@ class Theurgy
   # did not open within the bounded wait for it
   # (TheurgyActions#waited_for_conduit?), or the Theurgy exp threshold is
   # reached (checked first, so a run at its threshold doesn't wait for the
-  # conduit); then, unless the threshold ended it, says which communes a
+  # conduit, and again after a wait, so experience gained while waiting
+  # starts no commune); then, unless the threshold ended it, says which communes a
   # shut conduit held back (TheurgyActions#report_communes_held_back); puts back any supply still
   # in hand ({#put_supplies_back_once}), rolls up the prayer mat and sends
   # the closing COMMUNE.
@@ -5829,7 +5853,7 @@ class Theurgy
 
     pray
     @actions.buy_supplies
-    @actions.perform_next_action while should_continue? && (@actions.steps_remain? || @actions.waited_for_conduit?)
+    @actions.perform_next_action while should_continue? && (@actions.steps_remain? || (@actions.waited_for_conduit? && should_continue?))
     @actions.report_communes_held_back if should_continue?
     put_supplies_back_once
     roll_up_mat_once
