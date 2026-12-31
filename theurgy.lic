@@ -2917,22 +2917,28 @@ class TheurgyActions
 
   # Throws away the burnt incense stack before new incense is bought, so
   # the new incense isn't combined with it ({#get_burnt_incense}), and then
-  # takes its parts ({#stack_parts}) out of the count; the other stacks'
-  # parts stay. Got by name (no read), the burnt stack may be any part of
-  # the count, so the incense counts none. When the burnt stack is still in
-  # hand after DRCI.dispose_trash, puts it back and says so (or that the PUT
-  # failed), and its parts still count; the incense bought is then never
-  # combined with a stack got by name ({#fetch_stack}), which could be the
-  # burnt one.
+  # takes its parts out of the count; the other stacks' parts stay. With a
+  # read the count is by id, so the burnt stack's parts ({#stack_parts}) are
+  # measured before it goes: a COUNT by its id after the disposal finds
+  # nothing. With no read the count was by name ({#count_by_name}), and the
+  # burnt stack may be any part of it, so the incense counts none, as
+  # {#count_before_buying} priced it, even when the get by name gave the
+  # stack an id. When the burnt stack is still in hand after
+  # DRCI.dispose_trash, puts it back and says so (or that the PUT failed),
+  # and its parts still count; the incense bought is then never combined
+  # with a stack got by name ({#fetch_stack}), which could be the burnt one.
   #
   # @param item [Hash] the incense, as in @item_info; :count less the burnt
   #   stack's parts (never below 0) when it is gone
   # @return [void]
-  # @note Sends GET, the disposal's commands, and PUT when it stays.
+  # @note Sends GET, COUNT (by id, unless counted already), the disposal's
+  #   commands, and PUT when it stays.
   def throw_away_burnt_incense(item)
+    counted_by_id = !supply_ids('burnt incense').nil?
     burnt = get_burnt_incense
     return unless burnt
 
+    parts = stack_parts(burnt.delete_prefix('#')) if counted_by_id && burnt.start_with?('#')
     DRCI.dispose_trash('burnt incense')
     if DRCI.in_hands?(burnt)
       @burnt_incense_kept = true
@@ -2941,14 +2947,8 @@ class TheurgyActions
       return
     end
 
-    unless burnt.start_with?('#')
-      item[:count] = 0
-      return
-    end
-
-    id = burnt.delete_prefix('#')
-    gone_ids << id
-    item[:count] = [item[:count] - stack_parts(id), 0].max
+    gone_ids << burnt.delete_prefix('#') if burnt.start_with?('#')
+    item[:count] = parts ? [item[:count] - parts, 0].max : 0
   end
 
   # The supplies to buy, by shop room: those to restock ({#collect_item_info})

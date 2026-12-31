@@ -6520,6 +6520,24 @@ RSpec.describe TheurgyActions do
             expect(actions.instance_variable_get(:@item_info)['incense'][:count]).to eq(38)
           end
 
+          # The burnt stack's parts are measured before it goes: a COUNT by its
+          # id after the disposal finds nothing ("I could not find", 0).
+          it "takes the burnt stack's parts out of the count when nothing measured it before the disposal" do
+            incense_to_buy(count: 25, target: 30)
+            feed_shows(feed_item('80009', 'some incense', parent: pack), feed_item('80001', 'some burnt incense', parent: pack))
+            gone = false
+            allow(DRCI).to receive(:count_item_parts).with('#80001') { gone ? 0 : 7 }
+            allow(DRCI).to receive(:get_item?).with('#80001') { hold('some burnt incense', '80001', 'incense') }
+            allow(DRCI).to receive(:dispose_trash) do
+              let_go('#80001')
+              gone = true
+            end
+
+            actions.throw_away_burnt_incense(actions.instance_variable_get(:@item_info)['incense'])
+
+            expect(actions.instance_variable_get(:@item_info)['incense'][:count]).to eq(18)
+          end
+
           # FEED_SILENT: with no read, the stack is got by name only when the
           # startup count (by name) found some incense.
           describe 'with no read' do
@@ -6566,6 +6584,24 @@ RSpec.describe TheurgyActions do
                 "Theurgy: not combining the incense you bought: the burnt incense wasn't thrown away, and a GET of the " \
                 'incense by name could take it; it goes in as a stack of its own.'
               ).once
+            end
+
+            # OSXLich-Doug's #8651 review: seven burnt parts counted by name
+            # (min 8, target 15); the GET by name gave the burnt stack an id
+            # (#301), so the by-name reset was skipped and a COUNT of #301
+            # after the disposal found nothing: one stack bought, 17 counted.
+            # main and #8650 bought two.
+            it 'counts nothing left and buys two stacks when the burnt stack got by name shows an id' do
+              incense_to_buy(count: 7, target: 15)
+              allow(DRCI).to receive(:get_item?).with('burnt incense', anything) { hold('some burnt incense', '301', 'incense') }
+              allow(DRCI).to receive(:dispose_trash) { let_go('#301') }
+              allow(DRCI).to receive(:count_item_parts).with('#301').and_return(0)
+              allow(DRCI).to receive(:get_item?).with('#90001') { hold('some incense', '90001', 'incense') }
+
+              actions.buy_supplies
+
+              expect(DRCT).to have_received(:buy_item).with(13_161, 'incense').twice
+              expect(actions.instance_variable_get(:@item_info)['incense'][:count]).to eq(20)
             end
 
             it 'gets the stack by name and combines the bought incense with it when the count found some' do
