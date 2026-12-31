@@ -1072,6 +1072,11 @@ RSpec.describe Enchant do
   # ---------------------------------------------------------------------------
 
   describe '#study_recipe' do
+    # find_recipe2 returns the STUDY reply when the chapter lists the recipe
+    # (nil, since lich-5 #2753, when it doesn't; see below). The harness
+    # double returns nil, so these runs give it a real reply.
+    before { allow(DRCC).to receive(:find_recipe2).and_return('Roundtime: 10 sec.') }
+
     it "does not clean the brazier when another player says it is too dangerous" do
       player_lines('That is far too dangerous!').each do |line|
         instance = build_instance
@@ -1102,11 +1107,82 @@ RSpec.describe Enchant do
       allow(DRC).to receive(:bput).and_return('You get a rock from inside your backpack.', 'With a flick, you pop open the lid.')
 
       expect(DRCC).to receive(:get_crafting_item).with('artificing book', 'backpack', ['burin'], belt).ordered
-      expect(DRCC).to receive(:find_recipe2).with('1', 'spongestone').ordered
+      expect(DRCC).to receive(:find_recipe2).with('1', 'spongestone').ordered.and_return('Roundtime: 10 sec.')
       expect(DRCC).to receive(:stow_crafting_item).with('book', 'backpack', belt).ordered
       allow(DRCC).to receive(:get_crafting_item).with('brazier', anything, anything, anything)
 
       instance.send(:study_recipe)
+    end
+  end
+
+  # Since lich-5 #2753, find_recipe2 returns nil, without studying, when the
+  # chapter doesn't list the recipe. Enchanting on would work a recipe that
+  # was never studied, so the run stops with status 1 (nothing was made),
+  # after the book is put away and before the brazier is fetched or anything
+  # goes on it.
+  describe '#study_recipe when the chapter does not list the recipe' do
+    let(:unlisted) { "Enchant: 'spongestone' isn't in chapter 1 of the book. Stopping before anything is made." }
+
+    def stop_status(instance)
+      instance.send(:study_recipe)
+      nil
+    rescue SystemExit => e
+      e.status
+    end
+
+    before do
+      allow(DRCC).to receive(:find_recipe2).and_return(nil)
+      allow(Lich::Messaging).to receive(:msg)
+    end
+
+    it 'puts the artificing book away, then stops with status 1 and says why' do
+      instance = build_instance(chapter: '1', recipe: 'spongestone')
+      order = []
+      allow(DRCC).to receive(:get_crafting_item)
+      allow(DRCC).to receive(:stow_crafting_item).with('book', 'backpack', 'toolbelt') { order << :book_stowed }
+      allow(Lich::Messaging).to receive(:msg).with('bold', unlisted) { order << :said }
+
+      expect(stop_status(instance)).to eq(1)
+      expect(order).to eq(%i[book_stowed said])
+    end
+
+    it 'fetches no brazier and gets no base item, so nothing goes on the brazier' do
+      instance = build_instance(chapter: '1', recipe: 'spongestone')
+      allow(DRCC).to receive(:get_crafting_item).with('artificing book', any_args)
+      allow(DRCC).to receive(:stow_crafting_item)
+      instance.instance_variable_set(:@use_own_brazier, true)
+      expect(DRCC).not_to receive(:get_crafting_item).with('brazier', any_args)
+      expect(DRC).not_to receive(:bput)
+      expect(instance).not_to receive(:place_item_on_brazier)
+
+      expect(stop_status(instance)).to eq(1)
+    end
+
+    it 'stops with status 1 from a master book, and gets or stows no artificing book' do
+      instance = build_instance(chapter: '1', recipe: 'spongestone')
+      instance.instance_variable_set(:@settings, OpenStruct.new(master_crafting_book: 'tome'))
+      expect(DRCC).not_to receive(:get_crafting_item)
+      expect(DRCC).not_to receive(:stow_crafting_item)
+      expect(Lich::Messaging).to receive(:msg).with('bold', unlisted)
+
+      expect(stop_status(instance)).to eq(1)
+    end
+
+    # An empty reply is a bput timeout on the study, not an unlisted recipe:
+    # find_recipe2 says nothing about it, so enchant goes on as before.
+    ['Roundtime: 10 sec.', ''].each do |reply|
+      it "goes on to the base item after #{reply.inspect}" do
+        instance = build_instance(chapter: '1', recipe: 'spongestone')
+        allow(DRCC).to receive(:find_recipe2).and_return(reply)
+        allow(DRCC).to receive(:get_crafting_item)
+        allow(DRCC).to receive(:stow_crafting_item)
+        allow(instance).to receive(:place_item_on_brazier)
+        stub_bput_replies(/^get my totem/ => [['You get a totem from inside your backpack.']])
+        expect(Lich::Messaging).not_to receive(:msg).with('bold', unlisted)
+        expect(instance).to receive(:place_item_on_brazier)
+
+        expect(stop_status(instance)).to be_nil
+      end
     end
   end
 
