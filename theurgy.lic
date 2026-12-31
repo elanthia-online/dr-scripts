@@ -2595,18 +2595,24 @@ class TheurgyActions
   # The supplies there is copper on hand to buy: asks
   # DRCM.ensure_copper_on_hand for what they cost ({#shopping_copper}) plus
   # {SHOPPING_MARGIN}, then, when that can't be got, for what they cost
-  # alone, which is all a purchase needs. When even that can't be got, reads
-  # the copper now on hand (WEALTH, no more bank trips) and leaves out the
-  # dearest supplies, one at a time, until the rest cost no more than that.
-  # Says when it shops without the margin, and which supplies it leaves out
-  # and what each costs (or that nothing is bought).
+  # alone, which is all a purchase needs. When even that can't be got, the
+  # dearest supplies are left out, one at a time, until the rest can be
+  # paid for. DRCM.ensure_copper_on_hand withdraws the largest coins first
+  # and stops at the first refusal, so a bank that can't cover the total
+  # often gives nothing; while the character stands at the bank
+  # ({#at_bank?}), the bank is asked again for what the rest cost. When the
+  # bank wasn't reached, asking again would only repeat the walk, so the
+  # rest are fitted to the copper in hand (WEALTH). Says when it shops
+  # without the margin, and which supplies it leaves out and what each
+  # costs (or that nothing is bought).
   #
   # @param items [Array<Hash>] the supplies to buy, as {#supplies_to_buy}
   #   gives them
   # @return [Array<Hash>] the supplies to buy, in the order given; empty
   #   when none can be paid for
   # @note Sends the bank walk and withdrawals DRCM.ensure_copper_on_hand
-  #   makes, up to twice, and WEALTH when neither is enough.
+  #   makes: twice, then once per supply left out while at the bank; and
+  #   WEALTH when the bank wasn't reached.
   def affordable_supplies(items)
     costs = items.to_h { |item| [item[:name], shopping_copper([item])] }
     cost = costs.values.sum
@@ -2618,18 +2624,41 @@ class TheurgyActions
       return items
     end
 
-    on_hand = DRCM.wealth(@hometown)
     left_out = []
     kept = items.sort_by { |item| -costs[item[:name]] }
-    left_out << kept.shift while kept.any? && kept.sum { |item| costs[item[:name]] } > on_hand
+    paid = false
+    while kept.any? && at_bank?
+      left_out << kept.shift
+      paid = kept.any? && DRCM.ensure_copper_on_hand(kept.sum { |item| costs[item[:name]] }, @settings, @hometown)
+      break if paid
+    end
+    unless paid || kept.empty?
+      on_hand = DRCM.wealth(@hometown)
+      left_out << kept.shift while kept.any? && kept.sum { |item| costs[item[:name]] } > on_hand
+    end
     names = left_out.map { |item| "#{item[:name]} (#{costs[item[:name]]} copper)" }.join(', ')
     if kept.empty?
       say("not shopping: couldn't get #{cost} copper on hand in #{town_name} to buy #{names}; nothing bought.")
     else
-      say("couldn't get #{cost} copper on hand in #{town_name} for every supply; not buying #{names}, " \
-          "buying the rest with the #{on_hand} copper on hand.")
+      say("couldn't get #{cost} copper on hand in #{town_name} for every supply; not buying #{names}, buying the rest.")
     end
     items.select { |item| kept.include?(item) }
+  end
+
+  # Whether the character stands where DRCM.ensure_copper_on_hand withdraws:
+  # the hometown's bank teller (base-town.yaml deposit), or the bankbot's
+  # room when bankbot_enabled. After a withdrawal the bank refused, it does;
+  # after a walk that couldn't reach the teller, it doesn't.
+  #
+  # @return [Boolean] false when the room is unknown
+  def at_bank?
+    here = Room.current&.id
+    return false unless here
+
+    towns = get_data('town')
+    teller = towns && towns[@hometown]&.dig('deposit', 'id')
+    bankbot = @settings.bankbot_room_id if @settings.bankbot_enabled
+    [teller, bankbot].compact.map(&:to_i).include?(here.to_i)
   end
 
   # Buys one supply up to its target at its shop and puts each one bought in
@@ -5659,8 +5688,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.23 ==").
-  VERSION = '1.0.23'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.24 ==").
+  VERSION = '1.0.24'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).

@@ -5816,50 +5816,118 @@ RSpec.describe TheurgyActions do
             )
           end
 
-          # One dear supply used to stop all shopping: golden parchment at
-          # 6000 copper with 3000 on hand bought neither it nor the cheap
-          # supplies, every run. The dearest are left out, by the copper on
-          # hand after the withdrawals (one WEALTH, no more bank trips).
-          it 'leaves out the dearest supply, says so, and buys the rest when the bank cannot cover all of them' do
-            actions.instance_variable_set(:@item_info, {
-              'wine'             => { name: 'wine', shop: { 'id' => 9753, 'price' => 35 }, parts: 1, count: 0, restock: true, target: 1 },
-              'golden parchment' => { name: 'golden parchment', shop: { 'id' => 5735, 'price' => 6000 }, parts: 1, count: 0,
-                                      restock: true, target: 1 },
-              'flint'            => { name: 'flint', shop: { 'id' => 8265, 'price' => 150 }, parts: 1, count: 0, restock: true, target: 1 }
-            })
-            allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
-            allow(DRCM).to receive(:wealth).with('Shard').and_return(3000)
-            allow(actions).to receive(:buy_supply)
+          describe 'when the bank cannot cover every supply' do
+            let(:dear_and_cheap) do
+              {
+                'wine'             => { name: 'wine', shop: { 'id' => 9753, 'price' => 35 }, parts: 1, count: 0, restock: true, target: 1 },
+                'golden parchment' => { name: 'golden parchment', shop: { 'id' => 5735, 'price' => 6000 }, parts: 1, count: 0,
+                                        restock: true, target: 1 },
+                'flint'            => { name: 'flint', shop: { 'id' => 8265, 'price' => 150 }, parts: 1, count: 0, restock: true, target: 1 }
+              }
+            end
 
-            actions.buy_supplies
+            before do
+              $test_data.town = { 'Shard' => { 'deposit' => { 'id' => 1900 } } }
+              allow(actions).to receive(:buy_supply)
+            end
 
-            # In supplies_to_buy's order (by shop id), the dear one left out.
-            expect(actions).to have_received(:buy_supply).with(hash_including(name: 'flint')).ordered
-            expect(actions).to have_received(:buy_supply).with(hash_including(name: 'wine')).ordered
-            expect(actions).not_to have_received(:buy_supply).with(hash_including(name: 'golden parchment'))
-            expect(DRC).to have_received(:message).with(
-              "Theurgy: couldn't get 6185 copper on hand in Shard for every supply; not buying golden parchment (6000 copper), " \
-              'buying the rest with the 3000 copper on hand.'
-            )
-          end
+            # lich-5 5.27.0 DRCM.ensure_copper_on_hand: true when the copper
+            # on hand covers it; else it withdraws the shortfall, largest
+            # coins first, and stops at the first refusal, which for a
+            # balance short of the shortfall is the first withdrawal.
+            def bank_with(on_hand:, balance:)
+              allow(DRCM).to receive(:wealth).with('Shard') { on_hand }
+              allow(DRCM).to receive(:ensure_copper_on_hand) do |copper, *|
+                short = copper - on_hand
+                if short <= 0
+                  true
+                elsif short <= balance
+                  balance -= short
+                  on_hand += short
+                  true
+                else
+                  false
+                end
+              end
+            end
 
-          it 'leaves out supplies, dearest first, until the rest fit the copper on hand' do
-            actions.instance_variable_set(:@item_info, {
-              'wine'  => { name: 'wine', shop: { 'id' => 9753, 'price' => 35 }, parts: 1, count: 0, restock: true, target: 1 },
-              'flint' => { name: 'flint', shop: { 'id' => 8265, 'price' => 150 }, parts: 1, count: 0, restock: true, target: 2 }
-            })
-            allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
-            allow(DRCM).to receive(:wealth).with('Shard').and_return(100)
-            allow(actions).to receive(:buy_supply)
+            # One dear supply stopped all shopping: the parchment at 6000
+            # copper and 3000 in the bank bought nothing, every run, as the
+            # refused withdrawal left no copper in hand.
+            it 'leaves out the dearest supply, withdraws for the rest, and buys them when the copper is in the bank' do
+              actions.instance_variable_set(:@item_info, dear_and_cheap)
+              bank_with(on_hand: 0, balance: 3000)
+              allow(Room).to receive(:current).and_return(OpenStruct.new(id: 1900))
 
-            actions.buy_supplies
+              actions.buy_supplies
 
-            expect(actions).to have_received(:buy_supply).with(hash_including(name: 'wine')).once
-            expect(actions).not_to have_received(:buy_supply).with(hash_including(name: 'flint'))
-            expect(DRC).to have_received(:message).with(
-              "Theurgy: couldn't get 335 copper on hand in Shard for every supply; not buying flint (300 copper), " \
-              'buying the rest with the 100 copper on hand.'
-            )
+              # In supplies_to_buy's order (by shop id), the dear one left out.
+              expect(actions).to have_received(:buy_supply).with(hash_including(name: 'flint')).ordered
+              expect(actions).to have_received(:buy_supply).with(hash_including(name: 'wine')).ordered
+              expect(DRCM).to have_received(:ensure_copper_on_hand).with(185, anything, 'Shard')
+              expect(actions).not_to have_received(:buy_supply).with(hash_including(name: 'golden parchment'))
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: couldn't get 6185 copper on hand in Shard for every supply; not buying golden parchment (6000 copper), buying the rest."
+              )
+            end
+
+            it 'leaves out supplies, dearest first, until the bank pays for the rest' do
+              actions.instance_variable_set(:@item_info, {
+                'wine'  => { name: 'wine', shop: { 'id' => 9753, 'price' => 35 }, parts: 1, count: 0, restock: true, target: 1 },
+                'flint' => { name: 'flint', shop: { 'id' => 8265, 'price' => 150 }, parts: 1, count: 0, restock: true, target: 2 }
+              })
+              bank_with(on_hand: 0, balance: 100)
+              allow(Room).to receive(:current).and_return(OpenStruct.new(id: 1900))
+
+              actions.buy_supplies
+
+              expect(actions).to have_received(:buy_supply).with(hash_including(name: 'wine')).once
+              expect(actions).not_to have_received(:buy_supply).with(hash_including(name: 'flint'))
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: couldn't get 335 copper on hand in Shard for every supply; not buying flint (300 copper), buying the rest."
+              )
+            end
+
+            it 'buys nothing, and says so, when the bank refuses even the cheapest' do
+              actions.instance_variable_set(:@item_info, dear_and_cheap)
+              bank_with(on_hand: 0, balance: 10)
+              allow(Room).to receive(:current).and_return(OpenStruct.new(id: 1900))
+
+              actions.buy_supplies
+
+              # The total with and without the margin, then each smaller set.
+              expect(DRCM).to have_received(:ensure_copper_on_hand).exactly(4).times
+              expect(DRCM).not_to have_received(:wealth)
+              expect(actions).not_to have_received(:buy_supply)
+              expect(DRC).to have_received(:message).with(/\ATheurgy: not shopping: .*; nothing bought\.\z/)
+            end
+
+            # A walk that never reached the teller would only be repeated by
+            # asking again, so the rest are fitted to the copper in hand.
+            it 'asks the bank no more, and fits the rest to the copper in hand, when the teller was not reached' do
+              actions.instance_variable_set(:@item_info, dear_and_cheap)
+              bank_with(on_hand: 3000, balance: 0)
+              allow(Room).to receive(:current).and_return(OpenStruct.new(id: 42))
+
+              actions.buy_supplies
+
+              expect(DRCM).to have_received(:ensure_copper_on_hand).twice
+              expect(actions).to have_received(:buy_supply).with(hash_including(name: 'flint'))
+              expect(actions).to have_received(:buy_supply).with(hash_including(name: 'wine'))
+              expect(actions).not_to have_received(:buy_supply).with(hash_including(name: 'golden parchment'))
+            end
+
+            it 'counts the bankbot room as the bank when bankbot_enabled' do
+              actions.instance_variable_set(:@item_info, dear_and_cheap)
+              actions.instance_variable_get(:@settings).bankbot_enabled = true
+              actions.instance_variable_get(:@settings).bankbot_room_id = 777
+              bank_with(on_hand: 0, balance: 3000)
+              allow(Room).to receive(:current).and_return(OpenStruct.new(id: 777))
+
+              actions.buy_supplies
+
+              expect(actions).to have_received(:buy_supply).with(hash_including(name: 'wine'))
+            end
           end
 
           # The margin is asked for, not needed: 200 copper on hand and an
@@ -10104,7 +10172,7 @@ RSpec.describe Theurgy do
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.23 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.24 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate
