@@ -3,7 +3,10 @@
 =end
 
 # Trains Outdoorsmanship (or Perception) by foraging or collecting
-# items until an XP goal is met or an attempt limit is reached.
+# items until a mindstate goal is met. The number argument is that goal
+# (mindstates to gain, capped at 34); `attempts=N` limits the attempts.
+# Without it, the run also stops after STALL_ATTEMPTS attempts in a row
+# that teach nothing, and never makes more than MAX_ATTEMPTS.
 #
 # Characters below rank 20 forage rocks; at rank 20+ the script
 # uses the collect command with a configurable item. Retreats
@@ -35,8 +38,11 @@
 # @example Collect a specific item
 #   ;outdoorsmanship "blue flower"
 #
-# @example Limit to 5 attempts in a specific room
-#   ;outdoorsmanship 5 room=1234
+# @example Train until locked
+#   ;outdoorsmanship 34
+#
+# @example At most 5 attempts in a specific room
+#   ;outdoorsmanship attempts=5 room=1234
 #
 # @see https://elanthipedia.play.net/Lich_script_repository#outdoorsmanship
 class Outdoorsmanship
@@ -46,16 +52,25 @@ class Outdoorsmanship
   # Skill rank below which foraging rocks is used instead of collecting.
   FORAGE_RANK_THRESHOLD = 20
 
+  # Attempts in a row that teach nothing before a run without `attempts=`
+  # gives up (a locked or non-teaching skill would otherwise never end).
+  STALL_ATTEMPTS = 10
+
+  # Most attempts a run without `attempts=` ever makes.
+  MAX_ATTEMPTS = 100
+
   # Script arguments. parse_args gives each optional definition, in this
-  # order, the first argument its regex matches, so `outdoorsmanship` must come
-  # before `collect_item`, whose /\w+/ would take it as an item to collect.
+  # order, the first argument its regex matches, so `outdoorsmanship` and
+  # `attempts` must come before `collect_item`, whose /\w+/ would take them as
+  # an item to collect.
   ARG_DEFINITIONS = [
     [
       { name: 'perception', regex: /perception/, optional: true, description: 'Check Perception skill in place of Outdoorsmanship' },
       { name: 'outdoorsmanship', regex: /^outdoorsmanship$/i, optional: true, description: 'Check Outdoorsmanship skill even when outdoorsmanship_perception is set' },
       { name: 'skip_magic', regex: /skip_magic/, optional: true, description: 'Skips magic routines, including buffing' },
-      { name: 'mindstates', regex: /^\d+/, optional: true, description: 'Number of mindstates or collection attempts to perform before exiting. Defaults to 3' },
+      { name: 'mindstates', regex: /^\d+/, optional: true, description: 'Mindstates to gain before exiting (capped at 34). Defaults to outdoorsmanship_mindstate_goal, then 3' },
       { name: 'room', regex: /(room=(\d+))/, optional: true, description: 'Specific room to forage in - primarily used to locate a trash bin. Syntax:  room=1234' },
+      { name: 'attempts', regex: /^attempts=\d+$/i, optional: true, description: "Most forage or collect attempts before exiting. Syntax:  attempts=5. Without it: until the mindstate goal, #{STALL_ATTEMPTS} attempts in a row that teach nothing, or #{MAX_ATTEMPTS} attempts" },
       { name: 'collect_item', regex: /\w+/i, optional: true, description: 'Item to collect. Will use forage_item if not set. Wrap "multiple words" in double quotes.' }
     ]
   ].freeze
@@ -65,6 +80,7 @@ class Outdoorsmanship
     @settings = get_settings
     @training_spells = @settings.crafting_training_spells || []
     @targetxp = (args.mindstates || @settings.outdoorsmanship_mindstate_goal || 3).to_i
+    @max_attempts = args.attempts ? args.attempts.split('=').last.to_i : MAX_ATTEMPTS
     @worn_trashcan = @settings.worn_trashcan
     @worn_trashcan_verb = @settings.worn_trashcan_verb
     @outdoors_room = @settings.outdoors_room
@@ -118,6 +134,10 @@ class Outdoorsmanship
       DRC.message("outdoorsmanship: mindstate goal must be positive (got #{@targetxp}).")
       exit
     end
+    if @max_attempts <= 0
+      DRC.message("outdoorsmanship: attempts must be positive (got #{@max_attempts}).")
+      exit
+    end
     if DRSkill.getxp(@skill_name) >= @end_exp
       DRC.message("outdoorsmanship: #{@skill_name} already at #{DRSkill.getxp(@skill_name)}/#{MINDSTATE_CAP} mindstates. Nothing to do.")
       exit
@@ -125,13 +145,21 @@ class Outdoorsmanship
   end
 
   # Loops forage or collect attempts, retreating from combat before
-  # each try, until the XP target is reached or the attempt limit
-  # is hit.
+  # each try, until the mindstate goal is reached, the attempt limit is
+  # hit, or STALL_ATTEMPTS attempts in a row teach nothing.
   #
   # @return [void]
   def train_outdoorsmanship
+    max_attempts = @max_attempts || MAX_ATTEMPTS
     attempt = 0
-    while (DRSkill.getxp(@skill_name) < @end_exp) && (attempt < @targetxp)
+    best_exp = DRSkill.getxp(@skill_name)
+    attempts_without_gain = 0
+    while (DRSkill.getxp(@skill_name) < @end_exp) && (attempt < max_attempts)
+      if attempts_without_gain >= STALL_ATTEMPTS
+        DRC.message("outdoorsmanship: #{STALL_ATTEMPTS} attempts in a row taught no #{@skill_name}. Stopping at #{DRSkill.getxp(@skill_name)}/#{MINDSTATE_CAP}.")
+        break
+      end
+
       DRC.retreat
       DRCA.crafting_magic_routine(@settings) unless @skip_magic
       if @train_method == 'forage'
@@ -142,6 +170,13 @@ class Outdoorsmanship
         waitrt?
       end
       attempt += 1
+      exp = DRSkill.getxp(@skill_name)
+      if exp > best_exp
+        best_exp = exp
+        attempts_without_gain = 0
+      else
+        attempts_without_gain += 1
+      end
     end
     magic_cleanup unless @skip_magic
   end

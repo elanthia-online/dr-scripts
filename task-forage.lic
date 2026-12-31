@@ -654,7 +654,7 @@ class TaskForage
     echo "outdoorsmanship_script #{repetitions}" if @debug
     end_time = Time.now() + 30
     DRCT.walk_to(@outdoors_room)
-    DRC.wait_for_script_to_complete('outdoorsmanship', [repetitions.to_s])
+    DRC.wait_for_script_to_complete('outdoorsmanship', [repetitions.to_s, "attempts=#{repetitions}"])
     pause 0.5 until Time.now > end_time
     find_giver
   end
