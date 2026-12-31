@@ -927,6 +927,7 @@ RSpec.describe Burgle do
         allow(instance).to receive(:process_loot)
         allow(instance).to receive(:pause)
         allow(instance).to receive(:fput) { |command| commands << command }
+        allow(DRC).to receive(:release_invisibility)
         incoming['burgle'].concat(lines)
         incoming['go'] << 'You take a moment to reflect on the caper.'
         allow(DRC).to receive(:bput).with('burgle recall', any_args).and_return('The heat has died down from your last caper')
@@ -942,6 +943,22 @@ RSpec.describe Burgle do
         expect(DRC).to have_received(:message).with(/Elven Warden is in the room/)
         expect(DRC).to have_received(:message).with(/Elven Warden didn't leave\. Not burgling/)
         expect(instance).to have_received(:pause).exactly(described_class::GUARD_WAIT_SECONDS).times
+      end
+
+      it 'releases invisibility when it gives up on a guard, as after a burgle' do
+        $room_npcs = [warden]
+        run_burglar
+
+        expect(commands).not_to include('burgle')
+        expect(DRC).to have_received(:release_invisibility).once
+      end
+
+      it 'releases invisibility once after a burgle with no guard' do
+        $room_npcs = []
+        run_burglar
+
+        expect(commands).to include('burgle')
+        expect(DRC).to have_received(:release_invisibility).once
       end
 
       it 'burgles once the guard has left' do

@@ -349,7 +349,12 @@ class Burgle
     # A guard can walk in during the hide's roundtime; BURGLE in front of one
     # is an arrest. Followers don't send BURGLE, so only the burglar checks.
     unless @follow
-      return unless guards_gone?
+      unless guards_gone?
+        # nothing stolen yet, so being seen is safe; invisibility left up breaks
+        # a lot of things (see the release after the burgle below)
+        DRC.release_invisibility
+        return
+      end
       unless invisible? || hidden?
         DRC.message("Burgle: no longer hidden after waiting for the guard to leave. Not burgling.")
         return
