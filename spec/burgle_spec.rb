@@ -908,6 +908,162 @@ RSpec.describe Burgle do
       end
     end
 
+    # Verbatim 2026-12-31, Leth Deriel room 1982: hidden, then "The Elven Warden
+    # strides in, looking around carefully for signs of trouble." during the hide's
+    # roundtime, then BURGLE -> "An Elven Warden watches on in bewilderment as you
+    # attempt to burgle a home right in front of him ..." -> "You're under arrest!"
+    describe 'guard check before BURGLE' do
+      let(:warden) { OpenStruct.new(name: 'Elven Warden', noun: 'Warden', id: '138860') }
+
+      def run_burglar(lines = [real_title])
+        instance = build_instance(burgle_settings: { 'max_search_count' => 0 }, follow: false, entry_type: 'rope',
+                                  burgle_before_scripts: [], settings: OpenStruct.new(waggle_sets: {}))
+        $invisible = true
+        allow(instance).to receive(:check_entry?).and_return(true)
+        allow(instance).to receive(:travel_to_burgle_room)
+        allow(instance).to receive(:get_entry)
+        allow(instance).to receive(:store_loot)
+        allow(instance).to receive(:execute_extra_scripts)
+        allow(instance).to receive(:process_loot)
+        allow(instance).to receive(:pause)
+        allow(instance).to receive(:fput) { |command| commands << command }
+        allow(DRC).to receive(:release_invisibility)
+        incoming['burgle'].concat(lines)
+        incoming['go'] << 'You take a moment to reflect on the caper.'
+        allow(DRC).to receive(:bput).with('burgle recall', any_args).and_return('The heat has died down from your last caper')
+        instance.send(:burgle)
+        instance
+      end
+
+      it 'does not burgle while a guard stays in the room, and says why' do
+        $room_npcs = [warden]
+        instance = run_burglar
+
+        expect(commands).not_to include('burgle')
+        expect(DRC).to have_received(:message).with(/Elven Warden is in the room/)
+        expect(DRC).to have_received(:message).with(/Elven Warden didn't leave\. Not burgling/)
+        expect(instance).to have_received(:pause).exactly(described_class::GUARD_WAIT_SECONDS).times
+      end
+
+      it 'releases invisibility when it gives up on a guard, as after a burgle' do
+        $room_npcs = [warden]
+        run_burglar
+
+        expect(commands).not_to include('burgle')
+        expect(DRC).to have_received(:release_invisibility).once
+      end
+
+      it 'releases invisibility once after a burgle with no guard' do
+        $room_npcs = []
+        run_burglar
+
+        expect(commands).to include('burgle')
+        expect(DRC).to have_received(:release_invisibility).once
+      end
+
+      it 'burgles once the guard has left' do
+        allow(GameObj).to receive(:npcs).and_return([warden], [warden], [])
+        run_burglar
+
+        expect(commands).to include('burgle')
+        expect(DRC).to have_received(:message).with(/Elven Warden is in the room/)
+        expect(DRC).not_to have_received(:message).with(/didn't leave/)
+      end
+
+      it 'does not burgle when the guard left but the hide was lost while waiting' do
+        calls = 0
+        allow(GameObj).to receive(:npcs) do
+          calls += 1
+          next [warden] if calls == 1
+
+          # the guard leaves, but the wait cost the hide
+          $invisible = false
+          $hidden = false
+          []
+        end
+        run_burglar
+
+        expect(commands).not_to include('burgle')
+        expect(DRC).to have_received(:message).with(/no longer hidden/)
+      end
+
+      # Live 2026-12-31 11:43, room 1982 with no NPCs (<component id='room objs'></component>):
+      # "Burgle:  is in the room." then "Burgle:  didn't leave." -- GameObj.npcs is nil in an
+      # empty room, and Lich's nil answers .map/.grep/.empty? with nil.
+      it 'burgles at once in a room with no NPCs, where GameObj.npcs is nil' do
+        $room_npcs = []
+        expect(GameObj.npcs).to be_nil
+        instance = run_burglar
+
+        expect(commands).to include('burgle')
+        expect(DRC).not_to have_received(:message).with(/is in the room|didn't leave/)
+        expect(instance.room_guards).to eq([])
+      end
+
+      it 'names the guard that stayed when it gives up' do
+        $room_npcs = [warden]
+        run_burglar
+
+        expect(DRC).to have_received(:message).with('Burgle: Elven Warden didn\'t leave. Not burgling with a guard in the room.')
+      end
+
+      # Live 2026-12-31: "The Elven Warden strides southeast ..." landed just after the
+      # last check, and the give-up message, which looked again, read "Burgle:  didn't leave."
+      it 'names the guard from the last check even if it leaves just after' do
+        looks = 0
+        allow(GameObj).to receive(:npcs) do
+          looks += 1
+          looks <= 1 + described_class::GUARD_WAIT_SECONDS ? [warden] : nil
+        end
+        run_burglar
+
+        expect(DRC).to have_received(:message).with('Burgle: Elven Warden didn\'t leave. Not burgling with a guard in the room.')
+        expect(commands).not_to include('burgle')
+      end
+
+      it 'burgles at once with no guard in the room' do
+        $room_npcs = [OpenStruct.new(name: "young S'Kra Mur man", noun: 'man', id: '1')]
+        instance = run_burglar
+
+        expect(commands).to include('burgle')
+        expect(instance).not_to have_received(:pause).with(no_args)
+      end
+
+      it 'leaves a follower to wait for the room title, whoever is in the room' do
+        $room_npcs = [warden]
+        instance = build_instance(burgle_settings: { 'max_search_count' => 0 }, follow: true, entry_type: 'rope',
+                                  burgle_before_scripts: [], settings: OpenStruct.new(waggle_sets: {}))
+        $invisible = true
+        allow(instance).to receive(:travel_to_burgle_room)
+        allow(instance).to receive(:store_loot)
+        allow(instance).to receive(:execute_extra_scripts)
+        allow(instance).to receive(:process_loot)
+        allow(instance).to receive(:pause)
+        allow(instance).to receive(:fput) { |command| commands << command }
+        allow(instance).to receive(:waitfor) { |*strings| model_waitfor([real_title], strings) }
+        incoming['go'] << 'You take a moment to reflect on the caper.'
+        allow(DRC).to receive(:bput).with('burgle recall', any_args).and_return('The heat has died down from your last caper')
+        instance.send(:burgle)
+
+        expect(instance).to have_received(:waitfor)
+        expect(DRC).not_to have_received(:message).with(/is in the room/)
+      end
+
+      describe '#room_guards' do
+        it 'names the guards seen walking into rooms, by full name' do
+          $room_npcs = ['Elven Warden', 'Riverhaven Warden', 'Shard Sentinel', 'Sentinel Kureta', 'town guard'].map { |name| OpenStruct.new(name: name) }
+
+          expect(build_instance.room_guards).to eq(['Elven Warden', 'Riverhaven Warden', 'Shard Sentinel', 'Sentinel Kureta', 'town guard'])
+        end
+
+        it 'ignores townsfolk and names that only contain a guard word' do
+          $room_npcs = ["young S'Kra Mur man", 'guardian spirit', 'blackguard', 'wardenship clerk'].map { |name| OpenStruct.new(name: name) }
+
+          expect(build_instance.room_guards).to be_empty
+        end
+      end
+    end
+
     describe '#burgle_move' do
       it 'walks on after a real sneak failure' do
         incoming['sneak'] << "You can't sneak that way."
