@@ -31,7 +31,7 @@ training_list:
 - skill: Trading
   start: 12
   scripts:
-  - checkfavors
+  - favor check
   - burgle start
   - get2 #####
   - buff noum
@@ -42,7 +42,7 @@ training_list:
 - skill: Athletics
   start: 12
   scripts:
-  - checkfavors
+  - favor check
   - burgle start
   - get2 #####
   - buff noum
@@ -56,7 +56,7 @@ training_list:
   - Warding
   start: 12
   scripts:
-  - checkfavors
+  - favor check
   - burgle start
   - restock
   - get2 #####
@@ -68,7 +68,7 @@ training_list:
 - skill: Appraisal
   start: 10
   scripts:
-  - checkfavors
+  - favor check
   - burgle start
   - get2 #####
   - appraisal
@@ -78,7 +78,7 @@ training_list:
 #   - Warding
 #   start: 10
 #   scripts:
-#   - checkfavors
+#   - favor check
 #   - get2 #####
 #   - buff noum
 #   - magic-training 10

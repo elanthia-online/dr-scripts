@@ -631,30 +631,33 @@ favor_goal:
   description: Number of favors to shoot for.
   example: 30
   referenced_by:
+    - favor
     - checkfavors
   specific_descriptions:
-    checkfavor:
+    favor: favor check keeps this many favors.
 
 favor_god:
   description: Specify your favor god.
   example: Hodierna
   referenced_by:
+    - favor
     - checkfavors
   specific_descriptions:
-    checkfavors:
+    favor: The Immortal whose orbs favor gets. The favor puzzle takes only neutral aspects; use_favor_altars uses this Immortal's altar.
 
 favor_saver:
   description: adjective noun of your favor saver item
   example: uthamar orb
   referenced_by:
+    - favor
     - checkfavors
 
 favor_town:
   description: By default, favor and checkfavors run from hometown. This allows them to run from a town of your choosing.
   example: Crossing
-  referenced by:
-    - checkfavors
+  referenced_by:
     - favor
+    - checkfavors
 
 firstaid_scholarship_modifier:
   description: Allows manually defining the Effective Scholarship Modifier scale.
@@ -1339,6 +1342,13 @@ training_list:
   specific_descriptions:
     t2: The training_list settings is the main setting for T2. See training_list example link.
 
+use_favor_altars:
+  description: Get favor orbs from your favor_god's altar with a primer and holy water (water_holder), instead of the favor puzzle. Allows more Immortals and is faster at higher favor counts.
+  example: true
+  referenced_by:
+    - favor
+    - checkfavors
+
 use_lockpick_ring:
   description: Tells various picking scripts that you are wearing a lockpick ring style lockpick holder
   example: true/false
@@ -1389,5 +1399,6 @@ water_holder:
   example: chalice
   referenced_by:
     - carve-bead
+    - favor
   specific_descriptions:
     carve-bead:

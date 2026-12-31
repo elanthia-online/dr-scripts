@@ -554,13 +554,13 @@ training_list:
   name: Combat - Catchall
   scripts:
   - burgle start
-  - checkfavors
+  - favor check
   - crossing-repair
   - hunting-buddy
   - safe-room
   - pick
   - sell-loot
-  - checkfavors
+  - favor check
 # - skill: 
 #   - Outfitting
 #   - Forging

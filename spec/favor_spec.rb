@@ -38,6 +38,7 @@ RSpec.describe CrossingFavor do
   let(:theurgy) do
     OpenStruct.new(
       'immortal_to_aspect' => { 'Kuniyo' => 'wolverine', 'Phelim' => 'raven' },
+      'neutral_immortals'  => ['Everild', 'Hodierna', 'Meraud', "Hav'roth"],
       'aspect_to_primer'   => { 'wolverine' => 205, 'raven' => 101 },
       'Shard'              => {
         'favor_altars' => {
@@ -764,6 +765,189 @@ RSpec.describe CrossingFavor do
   end
 
   # ===========================================================================
+  # checkfavors -> favor check: where to change it, and whether it will work
+  # ===========================================================================
+  describe '#checkfavors_references' do
+    # Shaped like a training list in a setup profile (profiles/Samples).
+    let(:settings) do
+      {
+        training_list: [
+          { 'skill' => %w[Small Edged Evasion], 'name' => 'Combat', 'scripts' => ['burgle start', 'checkfavors', 'pick'] },
+          { 'skill' => 'Athletics', 'scripts' => ['checkfavors', 'athletics undergondola'] },
+          { 'skill' => 'Theurgy', 'scripts' => ['favor check', 'theurgy'] }
+        ],
+        hunting_info: [{ 'zone' => 'rats', 'before' => ['checkfavors'] }],
+        favor_god: 'Kuniyo',
+        crossing_training: ['Athletics'],
+        notes: 'run checkfavors daily'
+      }
+    end
+
+    it 'finds every list entry that runs checkfavors, by a path a person can follow' do
+      expect(instance.checkfavors_references(settings)).to eq(
+        [
+          'training_list > #1 (Combat) > scripts > #2',
+          'training_list > #2 (Athletics) > scripts > #1',
+          'hunting_info > #1 > before > #1'
+        ]
+      )
+    end
+
+    it 'does not count favor check, other scripts, or text that only mentions checkfavors' do
+      settings = { training_list: [{ 'scripts' => ['favor check', 'checkfavorsx', 'run checkfavors'] }], notes: 'run checkfavors daily' }
+
+      expect(instance.checkfavors_references(settings)).to be_empty
+    end
+
+    it 'finds checkfavors with arguments or stray spaces' do
+      expect(instance.checkfavors_references(a: [' checkfavors ', 'CheckFavors now'])).to eq(['a > #1', 'a > #2'])
+    end
+
+    it 'finds nothing in empty or missing settings' do
+      expect(instance.checkfavors_references({})).to be_empty
+      expect(instance.checkfavors_references(nil)).to be_empty
+    end
+  end
+
+  describe '#favor_setting_problems' do
+    # As get_data gives it: an OpenStruct.
+    let(:towns) do
+      OpenStruct.new(
+        'Shard'      => { 'favor_altar' => { 'id' => 11_381 }, 'favor_puzzle' => { 'id' => 12_413 } },
+        'Crossing'   => { 'favor_altar' => { 'id' => 5865 }, 'favor_puzzle' => { 'id' => 1420 } },
+        'Fang Cove'  => { 'bank' => {} },
+        'Riverhaven' => { 'favor_altar' => { 'id' => 445 } }
+      )
+    end
+
+    def problems_for(town, **settings)
+      instance = build_instance(settings: OpenStruct.new(settings), hometown: town, hometown_data: towns[town])
+      allow(instance).to receive(:get_data).with('town').and_return(towns)
+      allow(instance).to receive(:get_data).with('theurgy').and_return(theurgy)
+      instance.favor_setting_problems
+    end
+
+    it 'has none for the altar set-up the problem character uses' do
+      expect(problems_for('Shard', favor_goal: 50, favor_god: 'Kuniyo', use_favor_altars: true, water_holder: 'vial')).to be_empty
+    end
+
+    # OSXLich-Doug on #8590: the report called Kuniyo (a light aspect) ready
+    # for the puzzle, which takes only neutral Immortals.
+    it 'calls a neutral favor_god ready for the puzzle and a light one not' do
+      expect(problems_for('Crossing', favor_goal: 5, favor_god: 'Hodierna')).to be_empty
+      expect(problems_for('Crossing', favor_goal: 5, favor_god: 'Kuniyo')).to eq(
+        ["Kuniyo is not a neutral Immortal, and the favor puzzle takes only neutral ones (Everild, Hodierna, Meraud, Hav'roth): " \
+         'set favor_god to one of them, or turn on use_favor_altars.']
+      )
+      expect(problems_for('Crossing', favor_goal: 5, favor_god: "hav'roth")).to be_empty
+    end
+
+    it 'asks nothing of favor_god for altars, whatever its aspect' do
+      expect(problems_for('Shard', favor_goal: 5, favor_god: 'Kuniyo', use_favor_altars: true, water_holder: 'vial')).to be_empty
+    end
+
+    it 'counts favor_goal: .inf as favors on, with nothing to fix' do
+      goal = YAML.unsafe_load_file(File.expand_path('../profiles/Samples/Bard/Karaleigh-setup.yaml', __dir__))['favor_goal']
+
+      expect(problems_for('Crossing', favor_goal: goal, favor_god: 'Meraud')).to be_empty
+    end
+
+    it 'has none for the puzzle in a town with one' do
+      expect(problems_for('Crossing', favor_goal: 30, favor_god: 'Hodierna')).to be_empty
+    end
+
+    it 'asks for favor_goal, favor_god and water_holder when they are missing' do
+      expect(problems_for('Shard', use_favor_altars: true)).to eq(
+        ['favor_goal is not set: set it to the number of favors to keep.',
+         'favor_god is not set: set it to the Immortal whose favor you want.']
+      )
+      expect(problems_for('Shard', favor_goal: 50, favor_god: 'Kuniyo', use_favor_altars: true).last).to match(/water_holder is not set/)
+    end
+
+    it 'points a Fang Cove character at towns with a favor altar and a puzzle' do
+      expect(problems_for('Fang Cove', favor_goal: 50, favor_god: 'Hodierna')).to eq(
+        ['Fang Cove has no favor altar to place orbs on: set favor_town to one of Shard, Crossing, Riverhaven.',
+         'Fang Cove has no favor puzzle: set favor_town to one of Shard, Crossing, or turn on use_favor_altars.']
+      )
+    end
+
+    it "names the towns with favor_god's altar when the favor town has none" do
+      problems = problems_for('Crossing', favor_goal: 50, favor_god: 'kuniyo', use_favor_altars: true, water_holder: 'vial')
+
+      expect(problems).to eq(["Crossing has no Kuniyo altar. Kuniyo's altars are in Shard: set favor_town to one, or change favor_god."])
+    end
+
+    it 'does not call a set-up ready whose Immortal has no aspect for the primer (Alduath in Riverhaven)' do
+      problems = problems_for('Riverhaven', favor_goal: 50, favor_god: 'Alduath', use_favor_altars: true, water_holder: 'vial')
+
+      expect(problems).to eq(["base-theurgy gives no aspect or primer for Alduath, so favor can't use the Alduath altar: change favor_god."])
+    end
+
+    it 'lists nothing with favor_goal: 0, which turns favors off' do
+      expect(problems_for('Fang Cove', favor_goal: 0)).to be_empty
+    end
+
+    it 'says an unknown favor town is unknown' do
+      expect(problems_for('Atlantis', favor_goal: 50, favor_god: 'Kuniyo').last).to match(/Atlantis .* is not a town favor knows/)
+    end
+
+    it 'needs no favor_god with a favor saver' do
+      expect(problems_for('Shard', favor_goal: 50, favor_saver: 'uthamar orb')).to be_empty
+    end
+  end
+
+  describe '#report_checkfavors_move' do
+    let(:instance) do
+      settings = OpenStruct.new(favor_goal: 50, favor_god: 'Kuniyo', use_favor_altars: true, water_holder: 'vial',
+                                training_list: [{ 'skill' => 'Athletics', 'scripts' => ['checkfavors'] }])
+      build_instance(settings: settings, hometown: 'Shard', hometown_data: { 'favor_altar' => { 'id' => 11_381 } })
+    end
+
+    before { allow(instance).to receive(:get_data).with('town').and_return({}) }
+
+    it 'says checkfavors is going, where to change it, and that the settings are ready, without a game command' do
+      sent = bput_replying_to({})
+
+      instance.report_checkfavors_move
+
+      expect(sent).to be_empty
+      expect(DRC).to have_received(:message).with(/checkfavors is being replaced by favor/).ordered
+      expect(DRC).to have_received(:message).with('Your settings name checkfavors in one place. Change each to `favor check`:').ordered
+      expect(DRC).to have_received(:message).with('  training_list > #1 (Athletics) > scripts > #1').ordered
+      expect(DRC).to have_received(:message).with(
+        "Your favor settings are ready: favor check keeps 50 favors with Kuniyo, getting orbs from Kuniyo's altar in Shard and placing them on the Shard favor altar."
+      ).ordered
+    end
+
+    it 'describes an unlimited goal (.inf) instead of failing on it' do
+      instance.instance_variable_set(:@settings, OpenStruct.new(favor_goal: Float::INFINITY, favor_god: 'Kuniyo', use_favor_altars: true, water_holder: 'vial'))
+
+      instance.report_checkfavors_move
+
+      expect(DRC).to have_received(:message).with(/favor check keeps as many favors as it can with Kuniyo/)
+    end
+
+    it 'says favor_goal: 0 needs nothing else instead of listing problems' do
+      instance.instance_variable_set(:@settings, OpenStruct.new(favor_goal: 0))
+
+      instance.report_checkfavors_move
+
+      expect(DRC).to have_received(:message).with('favor_goal is 0, so favor check keeps no favors and needs no other favor settings.')
+      expect(DRC).not_to have_received(:message).with(/Fix these favor settings/)
+    end
+
+    it 'says a script started it when no setting names checkfavors, and lists what to fix' do
+      instance.instance_variable_set(:@settings, OpenStruct.new(favor_god: 'Kuniyo'))
+
+      instance.report_checkfavors_move
+
+      expect(DRC).to have_received(:message).with(/No setting names checkfavors, so a script or alias started it/)
+      expect(DRC).to have_received(:message).with(/Fix these favor settings/)
+      expect(DRC).to have_received(:message).with('  favor_goal is not set: set it to the number of favors to keep.')
+    end
+  end
+
+  # ===========================================================================
   # Which mode the arguments pick
   # ===========================================================================
   describe 'the arguments' do
@@ -781,6 +965,12 @@ RSpec.describe CrossingFavor do
       $parsed_args = OpenStruct.new(args)
       CrossingFavor.new
       called
+    end
+
+    it 'checkfavors reports the move, then keeps the favors' do
+      allow_any_instance_of(CrossingFavor).to receive(:report_checkfavors_move) { called << [:report_checkfavors_move] }
+
+      expect(run_with(check: 'check', checkfavors: 'checkfavors')).to eq([[:report_checkfavors_move], [:check_favors]])
     end
 
     it 'check keeps the favors and gets no orb itself' do

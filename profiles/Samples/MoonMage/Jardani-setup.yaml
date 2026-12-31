@@ -78,7 +78,7 @@ training_list:
   - Polearms
   start: 20
   scripts:
-  #- checkfavors
+  #- favor check
   - hunting-buddy back
   - safe-room
   - sloot shard #private script

@@ -459,7 +459,7 @@ training_list:
   scripts:
   - buff om
   - burgle start
-  - checkfavors
+  - favor check
   - crossing-repair
   - hunting-buddy
   - safe-room

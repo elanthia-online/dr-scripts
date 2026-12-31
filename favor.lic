@@ -12,6 +12,11 @@
 #   favor <Immortal> gets an orb from that Immortal's altar
 #   favor puzzle     gets an orb from the favor puzzle
 #
+# checkfavors is being phased out: it now runs favor check, and each time
+# says where the settings still name checkfavors and whether the favor
+# settings are ready for favor check, so the move can be finished before
+# checkfavors is removed.
+#
 # A step that can't succeed (no altar for the Immortal in the town, no coins
 # for the primer, no water holder, a walk that fails, an altar that won't come
 # clean, an offering the gods never answer) stops the run with a message, so
@@ -84,6 +89,7 @@ class CrossingFavor
       [
         { name: 'check', regex: /^check$/i, optional: true, description: 'Keep favor_goal favors: rub your orb, place it when it is ready, and get a new orb when you need one' },
         { name: 'puzzle', regex: /^puzzle$/i, optional: true, description: 'Get the orb from the favor puzzle, even with use_favor_altars' },
+        { name: 'checkfavors', regex: /^checkfavors$/i, optional: true, description: 'Given by checkfavors while it is phased out: also says how to move to favor check' },
         { name: 'immortal', regex: /\w+/, optional: true, description: "Immortal whose altar to get an orb from. Without one, favor uses your favor_god's altar with use_favor_altars, otherwise the puzzle" }
       ]
     ]
@@ -93,7 +99,10 @@ class CrossingFavor
     @hometown = @settings.favor_town || @settings.fang_cove_override_town || @settings.hometown
     @hometown_data = get_data('town')[@hometown]
 
-    if args.check
+    if args.checkfavors
+      report_checkfavors_move
+      check_favors
+    elsif args.check
       check_favors
     elsif args.immortal
       prepare_altar(args.immortal.capitalize)
@@ -107,6 +116,174 @@ class CrossingFavor
     end
   end
 
+  # Says that checkfavors is going away, where the settings still name it,
+  # and whether the favor settings are ready for favor check, so the move
+  # to favor check leaves nothing broken. Sends no game command.
+  #
+  # @return [void]
+  def report_checkfavors_move
+    DRC.message('checkfavors is being replaced by favor, and will be removed in a future update. `favor check` does everything checkfavors did.')
+    references = checkfavors_references(@settings.to_h)
+    if references.empty?
+      DRC.message('No setting names checkfavors, so a script or alias started it. Start `favor check` there instead.')
+    else
+      DRC.message("Your settings name checkfavors in #{references.size == 1 ? 'one place' : "#{references.size} places"}. Change each to `favor check`:")
+      references.each { |path| DRC.message("  #{path}") }
+    end
+
+    if favors_off?
+      DRC.message('favor_goal is 0, so favor check keeps no favors and needs no other favor settings.')
+      return
+    end
+
+    problems = favor_setting_problems
+    if problems.empty?
+      DRC.message("Your favor settings are ready: #{favor_plan}")
+    else
+      DRC.message('Fix these favor settings, or favor check (and checkfavors) will stop with a message instead of keeping your favors:')
+      problems.each { |problem| DRC.message("  #{problem}") }
+    end
+  end
+
+  # Where a settings value names checkfavors as a script to run: a string
+  # that is "checkfavors" or starts with it and a space, anywhere in nested
+  # hashes and lists (training lists, before/after script lists and so on).
+  #
+  # @param value [Object] the settings, or a part of them
+  # @param path [Array<String>] how the part was reached
+  # @return [Array<String>] each place, e.g. "training_list > #3 (Athletics) > scripts > #2"
+  def checkfavors_references(value, path = [])
+    case value
+    when Hash
+      value.flat_map { |key, item| checkfavors_references(item, path + [key.to_s]) }
+    when Array
+      value.each_with_index.flat_map { |item, index| checkfavors_references(item, path + [list_entry_label(item, index)]) }
+    when String
+      value.strip.match?(/\Acheckfavors(\s|\z)/i) ? [path.join(' > ')] : []
+    else
+      []
+    end
+  end
+
+  # A list entry's place for {#checkfavors_references}: its position, and its
+  # name or skill when it has one, so a training list entry can be found.
+  #
+  # @param item [Object] the entry
+  # @param index [Integer] its index
+  # @return [String] e.g. "#3 (Athletics)"
+  def list_entry_label(item, index)
+    label = "##{index + 1}"
+    return label unless item.is_a?(Hash)
+
+    name = item['name'] || Array(item['skill']).join(', ')
+    name.to_s.empty? ? label : "#{label} (#{name})"
+  end
+
+  # Whether favor_goal is set to 0 or less, which turns favors off (as
+  # validate.lic reads it); a missing favor_goal is not this.
+  #
+  # @return [Boolean]
+  def favors_off?
+    !@settings.favor_goal.nil? && !@settings.favor_goal.to_f.positive?
+  end
+
+  # favor_goal as the report says it: "as many favors as it can" for .inf.
+  #
+  # @return [String]
+  def goal_text
+    @settings.favor_goal.to_f.infinite? ? 'as many favors as it can' : "#{@settings.favor_goal} favors"
+  end
+
+  # What favor check will do with these settings, in a sentence.
+  #
+  # @return [String]
+  def favor_plan
+    return "favor check keeps #{goal_text} with your favor saver (#{@settings.favor_saver}), on the #{@hometown} favor altar." if @settings.favor_saver
+
+    source = @settings.use_favor_altars ? "#{favor_god}'s altar in #{@hometown}" : "the favor puzzle in #{@hometown}"
+    "favor check keeps #{goal_text} with #{favor_god}, getting orbs from #{source} and placing them on the #{@hometown} favor altar."
+  end
+
+  # favor_god as the data names Immortals ("kuniyo" is "Kuniyo").
+  #
+  # @return [String, nil]
+  def favor_god
+    @settings.favor_god&.capitalize
+  end
+
+  # The settings favor check needs and doesn't have, each with how to fix
+  # it, from the town and theurgy data. Sends no game command.
+  #
+  # @return [Array<String>] empty when favor check has what it needs
+  def favor_setting_problems
+    town_data = get_data('town')
+    problems = []
+    return problems if favors_off?
+
+    problems << 'favor_goal is not set: set it to the number of favors to keep.' if @settings.favor_goal.nil?
+    unless @hometown_data
+      problems << "#{@hometown} (favor_town, fang_cove_override_town or hometown) is not a town favor knows: set favor_town to a town in base-town."
+      return problems
+    end
+    unless @hometown_data.dig('favor_altar', 'id')
+      problems << "#{@hometown} has no favor altar to place orbs on: set favor_town to one of #{towns_with(town_data, 'favor_altar').join(', ')}."
+    end
+    return problems if @settings.favor_saver
+
+    unless favor_god
+      problems << 'favor_god is not set: set it to the Immortal whose favor you want.'
+      return problems
+    end
+    problems + (@settings.use_favor_altars ? altar_problems : puzzle_problems(town_data))
+  end
+
+  # The towns whose data has an entry with an id under +key+.
+  #
+  # @param data [Hash] base-town data
+  # @param key [String] e.g. "favor_altar"
+  # @return [Array<String>]
+  def towns_with(data, key)
+    towns_where(data) { |town| town.dig(key, 'id') }
+  end
+
+  # {#favor_setting_problems} for orbs from favor_god's altar.
+  #
+  # @return [Array<String>]
+  def altar_problems
+    theurgy = get_data('theurgy')
+    town = theurgy[@hometown]
+    problems = []
+    unless town.is_a?(Hash) && town['favor_altars'].is_a?(Hash) && town['favor_altars'].dig(favor_god, 'id')
+      towns = towns_with_altar(theurgy, favor_god)
+      where = towns.empty? ? "#{favor_god} has no favor altar anywhere: change favor_god." : "#{favor_god}'s altars are in #{towns.join(', ')}: set favor_town to one, or change favor_god."
+      problems << "#{@hometown} has no #{favor_god} altar. #{where}"
+      return problems
+    end
+    aspect = theurgy['immortal_to_aspect'][favor_god]
+    unless aspect && theurgy['aspect_to_primer'][aspect]
+      problems << "base-theurgy gives no aspect or primer for #{favor_god}, so favor can't use the #{favor_god} altar: change favor_god."
+      return problems
+    end
+    problems << 'water_holder is not set: set it to the container you carry holy water in (a vial or chalice), and carry one.' unless @settings.water_holder
+    problems << "#{@hometown} has no primer seller, so keep a #{aspect} primer on you or set favor_town to another town." unless town['primer_npc']
+    problems << "#{@hometown} has no holy water source, so fill your water holder yourself or set favor_town to another town." unless town['holy_water']
+    problems
+  end
+
+  # {#favor_setting_problems} for orbs from the favor puzzle.
+  #
+  # @param town_data [Hash] base-town data
+  # @return [Array<String>]
+  def puzzle_problems(town_data)
+    problems = []
+    problems << "#{@hometown} has no favor puzzle: set favor_town to one of #{towns_with(town_data, 'favor_puzzle').join(', ')}, or turn on use_favor_altars." unless @hometown_data.dig('favor_puzzle', 'id')
+    neutral = Array(get_data('theurgy')['neutral_immortals'])
+    unless neutral.empty? || neutral.any? { |name| name.to_s.casecmp?(favor_god) }
+      problems << "#{favor_god} is not a neutral Immortal, and the favor puzzle takes only neutral ones (#{neutral.join(', ')}): set favor_god to one of them, or turn on use_favor_altars."
+    end
+    problems
+  end
+
   # Gets an orb for one favor the way the settings say: from favor_god's
   # altar with use_favor_altars, otherwise from the favor puzzle. Ends with
   # empty hands, as checkfavors left them, so the script that runs next
@@ -117,7 +294,7 @@ class CrossingFavor
     EquipmentManager.new.empty_hands
     if @settings.use_favor_altars
       give_up('Set favor_god to the Immortal whose altar use_favor_altars should use, exiting.') unless @settings.favor_god
-      prepare_altar(@settings.favor_god.capitalize)
+      prepare_altar(favor_god)
       use_altar
     else
       use_puzzle

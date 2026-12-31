@@ -2187,7 +2187,7 @@ training_list:
   - burg-check # private script
   - tendme
   #- checkrested # private script
-  - checkfavors
+  - favor check
   - herb-stock
   - weararmor
   - *get2_safe_room
@@ -2229,7 +2229,7 @@ training_list:
   - tendme
   - transfer-items backpack "zill pouch" runestone
   #- checkrested # private script
-  - checkfavors
+  - favor check
   - herb-stock
   - weararmor
   - hunting-buddy drakes
@@ -2250,7 +2250,7 @@ training_list:
   #- tendme
   #- transfer-items backpack "zill pouch" runestone
   ##- checkrested # private script
-  #- checkfavors
+  #- favor check
   #- herb-stock
   #- weararmor
   #- hunting-buddy TM

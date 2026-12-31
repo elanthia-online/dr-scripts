@@ -43,6 +43,23 @@ immortal_to_aspect:
   Berengaria: cow
   Divyaush: welkin
 
+# The neutral Immortals, the first group of immortal_to_aspect: the only ones
+# the favor puzzle takes (favor.lic checks favor_god against this list).
+neutral_immortals:
+  - Everild
+  - Kertigen
+  - Damaris
+  - Tamsine
+  - Meraud
+  - Truffenyi
+  - Glythtide
+  - Chadatru
+  - Faenella
+  - Hodierna
+  - Eluned
+  - "Hav'roth"
+  - "Urrem'tier"
+
 aspect_to_primer:
   raven: 101
   unicorn: 102

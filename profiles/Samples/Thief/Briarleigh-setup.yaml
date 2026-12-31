@@ -392,7 +392,7 @@ training_list:
   - pick
   - burgle start
   - sell-loot
-  - checkfavors
+  - favor check
 - skill:
   - Slings
   - Crossbow
@@ -410,7 +410,7 @@ training_list:
   - safe-room
   - locksmithing
   - pick
-  - checkfavors
+  - favor check
 t2_avoids:
   - type: hold
     state: off
