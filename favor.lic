@@ -79,6 +79,17 @@ class CrossingFavor
   RUB_READY = /^[^"]*?your sacrifice is properly prepared/
   RUB_UNWORTHY = /^[^"]*?not deemed worthy to hold your required sacrifice/
 
+  # Seconds favor check waits, after a run that had to stop while getting or
+  # placing an orb, before it walks anywhere again. Without it, a character
+  # without the coins for a primer walked to the bank and the primer seller
+  # every few minutes all morning (2026-12-28 log).
+  RETRY_SECONDS = 3600
+
+  # The stops after which a run by hand finds the orb again before buying
+  # one ({#finish_held_up_run}): while placing a full orb, while replacing an
+  # unworthy one, and when the replacement was already spent.
+  HELD_UP_STAGES = %w[place replace replace_spent].freeze
+
   # The start of the reply when the favor altar takes a full orb ("As you
   # start to place your Kuniyo orb on the altar it leaps from your hand
   # ...").
@@ -104,16 +115,102 @@ class CrossingFavor
       check_favors
     elsif args.check
       check_favors
-    elsif args.immortal
-      prepare_altar(args.immortal.capitalize)
-      EquipmentManager.new.empty_hands
-      use_altar
-    elsif args.puzzle
-      EquipmentManager.new.empty_hands
-      use_puzzle
     else
-      get_orb
+      if args.immortal
+        prepare_altar(args.immortal.capitalize)
+        EquipmentManager.new.empty_hands
+        use_altar
+      elsif args.puzzle
+        EquipmentManager.new.empty_hands
+        use_puzzle
+      elsif HELD_UP_STAGES.include?(UserVars.favor_retry_stage)
+        finish_held_up_run
+      else
+        get_orb
+      end
+      clear_retry
     end
+  end
+
+  # Says why the run stops, then stops it. In favor check, once it has
+  # started to get or place an orb, it also holds off favor check's next
+  # walks for RETRY_SECONDS, so a problem that won't fix itself (no coins, no
+  # water holder, a town without the altar) doesn't send the character back
+  # and forth every few minutes.
+  #
+  # @param message [String, nil] what to say; nil when it was already said
+  # @param reason [String, nil] the reason to keep for the wait; the
+  #   message by default
+  # @return [void]
+  def give_up(message = nil, reason: message)
+    DRC.message(message) if message
+    if @retry_on_failure
+      UserVars.favor_retry_after = Time.now.to_i + RETRY_SECONDS
+      UserVars.favor_retry_reason = reason.to_s.sub(/,? exiting\.\z/, '.')
+      UserVars.favor_retry_stage = @stage.to_s
+      DRC.message(["favor check will try again after #{retry_time}.", retry_hint].compact.join(' '))
+    end
+    exit
+  end
+
+  # What a player can run to try at once instead of waiting: plain favor,
+  # which places the remembered full orb when the stop came while placing
+  # it, and gets an orb otherwise. Nothing once the unworthy-orb
+  # replacement is spent, whether that is what stopped the run or the
+  # replacement took an orb and then stopped (no id read for it), by
+  # favor check or a run by hand since: running favor would stop the same
+  # way until the unworthy orb is gone, which the stop already said.
+  #
+  # @return [String, nil]
+  def retry_hint
+    case UserVars.favor_retry_stage
+    when 'place' then 'Run `favor` to place the orb now.'
+    when 'replace_spent' then nil
+    when 'replace' then UserVars.favor_unworthy_replaced ? nil : 'Run `favor` to try now.'
+    else 'Run `favor` to try now.'
+    end
+  end
+
+  # A run by hand after favor check stopped while placing a full orb or
+  # replacing an unworthy one: finds the orb again as favor check does (the
+  # remembered id is gone after a relogin). It places a full orb, gets a new
+  # one only when there is none, replaces an unworthy one under the same
+  # once-only limit as favor check, and never buys a second orb while one
+  # is still filling.
+  #
+  # @return [void]
+  def finish_held_up_run
+    give_up('Set favor_god to the Immortal whose favor you want, exiting.') unless @settings.favor_god
+    case orb_state
+    when :ready then place_orb
+    when :missing then get_orb
+    when :unworthy then replace_unworthy_orb
+    when :not_ready then DRC.message("Your #{@settings.favor_god} orb isn't full yet; favor check will place it when it is.")
+    else give_up("No reply about your #{@settings.favor_god} orb, exiting.")
+    end
+  end
+
+  # When favor check may walk again, as the clock shows it.
+  #
+  # @return [String] e.g. "14:05"
+  def retry_time
+    Time.at(UserVars.favor_retry_after.to_i).strftime('%H:%M')
+  end
+
+  # Whether favor check is holding off its walks after a run that stopped.
+  #
+  # @return [Boolean]
+  def waiting_to_retry?
+    UserVars.favor_retry_after.to_i > Time.now.to_i
+  end
+
+  # Ends the hold-off after an orb was got or placed.
+  #
+  # @return [void]
+  def clear_retry
+    UserVars.favor_retry_after = nil
+    UserVars.favor_retry_reason = nil
+    UserVars.favor_retry_stage = nil
   end
 
   # Says that checkfavors is going away, where the settings still name it,
@@ -130,6 +227,8 @@ class CrossingFavor
       DRC.message("Your settings name checkfavors in #{references.size == 1 ? 'one place' : "#{references.size} places"}. Change each to `favor check`:")
       references.each { |path| DRC.message("  #{path}") }
     end
+
+    DRC.message("favor check is waiting until #{retry_time} before it walks again, after: #{UserVars.favor_retry_reason}") if waiting_to_retry?
 
     if favors_off?
       DRC.message('favor_goal is 0, so favor check keeps no favors and needs no other favor settings.')
@@ -324,17 +423,28 @@ class CrossingFavor
     return use_favor_saver if @settings.favor_saver
 
     give_up('Set favor_god to the Immortal whose favor you want, exiting.') unless @settings.favor_god
-    case orb_state
+    state = orb_state
+    if state == :no_reply
+      DRC.message("No reply about your #{@settings.favor_god} orb; trying again next time.")
+      return
+    end
+    return if state == :not_ready
+    return DRC.message("favor check is waiting until #{retry_time} after: #{UserVars.favor_retry_reason} #{retry_hint}") if waiting_to_retry?
+
+    @retry_on_failure = true
+    case state
     when :missing
       get_orb
     when :ready
+      @stage = :place
       place_orb
+      @stage = :get
       get_orb if count + 1 < goal
     when :unworthy
+      @stage = :replace
       replace_unworthy_orb
-    when :no_reply
-      DRC.message("No reply about your #{@settings.favor_god} orb; trying again next time.")
     end
+    clear_retry
   end
 
   # The favor count from the FAVOR command.
@@ -422,6 +532,7 @@ class CrossingFavor
   def replace_unworthy_orb
     old = remembered_orb_id ? " (##{remembered_orb_id})" : ''
     if UserVars.favor_unworthy_replaced
+      @stage = :replace_spent
       give_up("Your #{@settings.favor_god} orb#{old} is not deemed worthy to hold your sacrifice, and favor check has already got a new orb in place of an unworthy one. Get rid of the unworthy orb (it may be the one found first); favor check won't buy another orb for an unworthy one until an orb has been placed, exiting.")
     end
 
@@ -543,7 +654,7 @@ class CrossingFavor
       DRC.message('Exiting in 10.')
       pause 10
     end
-    exit
+    give_up(nil, reason: "No usable #{@immortal} altar in #{@hometown}.")
   end
 
   # The towns whose base-theurgy data has a favor altar for the Immortal.
@@ -585,15 +696,6 @@ class CrossingFavor
     else
       250
     end
-  end
-
-  # Says why the run stops, then stops it.
-  #
-  # @param message [String]
-  # @return [void]
-  def give_up(message)
-    DRC.message(message)
-    exit
   end
 
   # Walks to a room, or stops the run when the walk fails.
@@ -767,15 +869,14 @@ class CrossingFavor
       DRCI.stow_hands
       return
     when :no_coins
-      DRC.message("Not enough coin to buy a #{@aspect} primer from the #{@npc_name}, exiting.")
+      give_up("Not enough coin to buy a #{@aspect} primer from the #{@npc_name}, exiting.")
     when :hands_full
-      DRC.message("Your hands are full, so could not buy a #{@aspect} primer from the #{@npc_name}, exiting.")
+      give_up("Your hands are full, so could not buy a #{@aspect} primer from the #{@npc_name}, exiting.")
     when :not_found
-      DRC.message("Could not find the #{@npc_name} to buy a #{@aspect} primer, exiting.")
+      give_up("Could not find the #{@npc_name} to buy a #{@aspect} primer, exiting.")
     else
-      DRC.message("No known reply from the #{@npc_name} to the order for a #{@aspect} primer. Check whether you got one, exiting.")
+      give_up("No known reply from the #{@npc_name} to the order for a #{@aspect} primer. Check whether you got one, exiting.")
     end
-    exit
   end
 
   # Cleans the altar with the holy water. Fetches more water once when the
@@ -829,8 +930,7 @@ class CrossingFavor
                     /^As you continue to pray/,
                     /if you have come seeking the favor of your god, declare that name now/i)
       when 'The gods ignore the pleas of your decaying spirit'
-        DRC.message("***CANNOT GET A FAVOR YOU HEATHEN!***")
-        exit
+        give_up('***CANNOT GET A FAVOR YOU HEATHEN!***')
       when /if you have come seeking the favor of your god, declare that name now/i
         return enter_puzzle
       end
@@ -846,8 +946,7 @@ class CrossingFavor
     case DRC.bput("say #{@settings.favor_god}", /^The voice speaks to you again saying, \"You have indicated an unknown god with the name/i, /rise and seek your favor/)
     when /^The voice speaks to you again saying, \"You have indicated an unknown god with the name/i
       DRC.message("***Only neutral aspects can be used with favor puzzles***")
-      DRC.message("Check https://elanthipedia.play.net/Category:Immortals names of Neutral aspects")
-      exit
+      give_up('Check https://elanthipedia.play.net/Category:Immortals names of Neutral aspects')
     when /rise and seek your favor/
       DRC.fix_standing
       # A reply this script doesn't know only leaves the orb unremembered

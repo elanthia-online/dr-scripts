@@ -575,6 +575,9 @@ RSpec.describe CrossingFavor do
       expect { instance.check_favors }.to raise_error(SystemExit)
       expect(UserVars.favor_unworthy_replaced).to be_nil
 
+      # The stop started the hour's wait; the next try comes after it.
+      later = Time.now + CrossingFavor::RETRY_SECONDS + 1
+      allow(Time).to receive(:now).and_return(later)
       allow(instance).to receive(:get_orb) do
         $right_hand = 'glowing Kuniyo orb'
         $hand_ids = { 'glowing Kuniyo orb' => '131300000' }
@@ -1147,6 +1150,193 @@ RSpec.describe CrossingFavor do
   end
 
   # ===========================================================================
+  # favor check holds off its walks for an hour after a run that had to stop
+  # ===========================================================================
+  describe 'the hold-off after a failed run' do
+    let(:instance) { build_instance(settings: OpenStruct.new(favor_goal: 50, favor_god: 'Kuniyo'), hometown: 'Shard') }
+    let(:no_orb) { 'I could not find what you were referring to.' }
+    let(:not_ready) do
+      'As you rub the Kuniyo orb, it glows slightly more intensely and you feel a strange tugging, as if something has been ' \
+        'moved from you to the orb.  You sense, though, that your sacrifice is not yet fully prepared.'
+    end
+    let(:now) { Time.at(1_798_400_000) }
+
+    before { allow(Time).to receive(:now).and_return(now) }
+
+    # 2026-12-28: no coins, so the run stopped at the primer seller, every
+    # few minutes all morning.
+    it 'stops trying to get an orb for an hour after the run stopped while getting one' do
+      bput_replying_to('favor' => ['You are not currently favored by the gods!'], 'tap my Kuniyo orb' => [no_orb])
+      allow(instance).to receive(:get_orb) { instance.give_up('Could not get 500 coppers for a wolverine primer, neither on hand nor from the Shard bank, exiting.') }
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_after).to eq(now.to_i + 3600)
+      expect(UserVars.favor_retry_reason).to eq('Could not get 500 coppers for a wolverine primer, neither on hand nor from the Shard bank.')
+
+      instance.check_favors
+
+      expect(instance).to have_received(:get_orb).once
+      expect(DRC).to have_received(:message).with(/favor check is waiting until \d\d:\d\d after: Could not get 500 coppers/)
+    end
+
+    it 'still rubs the orb while it waits, and says nothing about the wait then' do
+      UserVars.favor_retry_after = now.to_i + 600
+      allow(instance).to receive(:get_orb)
+      sent = bput_replying_to('favor' => ['You currently have 10 favors with the gods.'], 'tap my Kuniyo orb' => ['The orb is delicate.  Tapping it is not advised.'],
+                              'rub my Kuniyo orb' => [not_ready])
+
+      instance.check_favors
+
+      expect(sent).to eq(['favor', 'tap my Kuniyo orb', 'rub my Kuniyo orb'])
+      expect(DRC).not_to have_received(:message).with(/waiting until/)
+    end
+
+    it 'tries again once the hour is over, and clears the wait when it gets the orb' do
+      UserVars.favor_retry_after = now.to_i - 1
+      UserVars.favor_retry_reason = 'old'
+      bput_replying_to('favor' => ['You are not currently favored by the gods!'], 'tap my Kuniyo orb' => [no_orb])
+      allow(instance).to receive(:get_orb)
+
+      instance.check_favors
+
+      expect(instance).to have_received(:get_orb)
+      expect(UserVars.favor_retry_after).to be_nil
+      expect(UserVars.favor_retry_reason).to be_nil
+    end
+
+    it 'does not hold off when only the FAVOR reply was missing' do
+      bput_replying_to({})
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_after).to be_nil
+    end
+
+    it 'holds off after a primer seller that could not be found, not just after give_up messages' do
+      instance.instance_variable_set(:@retry_on_failure, true)
+      allow(DRCT).to receive(:order_from_npc_result).and_return(:not_found)
+
+      expect { instance.buy_primer }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_after).to eq(now.to_i + 3600)
+      expect(UserVars.favor_retry_reason).to eq('Could not find the shaman to buy a wolf primer.')
+    end
+
+    it 'holds off after the puzzle refuses a god that is not neutral' do
+      instance = build_instance(settings: OpenStruct.new(favor_god: 'Kuniyo'), hometown_data: { 'favor_puzzle' => { 'id' => 1420 } })
+      instance.instance_variable_set(:@retry_on_failure, true)
+      allow(DRCT).to receive(:walk_to).and_return(true)
+      allow(DRC).to receive(:bput) do |command, *_patterns|
+        command == 'pray' ? 'if you have come seeking the favor of your god, declare that name now' : 'The voice speaks to you again saying, "You have indicated an unknown god with the name'
+      end
+
+      expect { instance.use_puzzle }.to raise_error(SystemExit)
+      expect(DRCT).to have_received(:walk_to).with(1420)
+      expect(UserVars.favor_retry_after).to eq(now.to_i + 3600)
+    end
+
+    it 'holds off after a town with no altar for favor_god, rather than pausing every run' do
+      instance = build_instance(hometown: 'Fang Cove')
+      instance.instance_variable_set(:@retry_on_failure, true)
+      allow(instance).to receive(:get_data).with('theurgy').and_return(theurgy)
+      allow(instance).to receive(:running?).and_return(false)
+
+      expect { instance.prepare_altar('Kuniyo') }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_after).to eq(now.to_i + 3600)
+      expect(UserVars.favor_retry_reason).to eq('No usable Kuniyo altar in Fang Cove.')
+    end
+
+    context 'when the stop came while placing a full orb' do
+      before do
+        UserVars.favor_orb_id = '131285072'
+        UserVars.favor_orb_god = 'Kuniyo'
+        bput_replying_to('favor'          => ['You currently have 10 favors with the gods.'],
+                         'tap #131285072' => ['The orb is delicate.  Tapping it is not advised.'],
+                         'rub #131285072' => ['The Kuniyo orb feels warm to your touch and has a strong, steady glow.  The strange tugging ' \
+                                              'sensation is gone, leading you to believe that your sacrifice is properly prepared.'])
+        allow(instance).to receive(:place_orb) { instance.give_up('Could not walk to the favor altar (room 11381), exiting.') }
+        allow(instance).to receive(:get_orb)
+      end
+
+      it 'says that favor places the orb now' do
+        expect { instance.check_favors }.to raise_error(SystemExit)
+        expect(UserVars.favor_retry_stage).to eq('place')
+        expect(DRC).to have_received(:message).with(/try again after \d\d:\d\d\. Run `favor` to place the orb now\./)
+        expect(instance).not_to have_received(:get_orb)
+      end
+    end
+
+    it 'drops the "Run `favor`" advice once the unworthy replacement is spent' do
+      UserVars.favor_unworthy_replaced = true
+      bput_replying_to('favor' => ['You currently have 10 favors with the gods.'], 'tap my Kuniyo orb' => ['The orb is delicate.  Tapping it is not advised.'],
+                       'rub my Kuniyo orb' => ['You sense that this Kuniyo orb is not deemed worthy to hold your required sacrifice.  Perhaps another would work at this time?'])
+
+      expect { instance.check_favors }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_stage).to eq('replace_spent')
+      expect(DRC).to have_received(:message).with(/\Afavor check will try again after \d\d:\d\d\.\z/)
+      expect(DRC).not_to have_received(:message).with(/Run `favor`/)
+    end
+
+    context 'when favor check stopped while replacing an unworthy orb' do
+      let(:unworthy) do
+        'You sense that this Kuniyo orb is not deemed worthy to hold your required sacrifice.  Perhaps another would work at this time?'
+      end
+
+      before do
+        bput_replying_to('favor' => ['You currently have 10 favors with the gods.'], 'tap my Kuniyo orb' => ['The orb is delicate.  Tapping it is not advised.'],
+                         'rub my Kuniyo orb' => [unworthy])
+      end
+
+      # OSXLich-Doug on #8594: the GET took an orb but no id was read, so the
+      # replacement was spent while the stage stayed 'replace', and each
+      # later favor check still said "Run `favor` to try now."
+      it 'gives no "Run `favor`" advice when the orb was taken but no id was read, at the stop or while it waits' do
+        allow(instance).to receive(:get_orb) { instance.remember_orb }
+
+        expect { instance.check_favors }.to raise_error(SystemExit)
+        expect(UserVars.favor_unworthy_replaced).to be(true)
+        expect(DRC).to have_received(:message).with(/Could not tell the new Kuniyo orb from the unworthy one/)
+
+        instance.check_favors
+
+        expect(DRC).to have_received(:message).with(/favor check is waiting until \d\d:\d\d after: Could not tell/)
+        expect(DRC).not_to have_received(:message).with(/Run `favor`/)
+      end
+
+      it 'gives no advice while it waits once a run by hand took an orb with no id read' do
+        UserVars.favor_retry_after = now.to_i + 600
+        UserVars.favor_retry_reason = 'Could not get 500 coppers for a wolverine primer, neither on hand nor from the Shard bank.'
+        UserVars.favor_retry_stage = 'replace'
+        allow(instance).to receive(:get_orb) { instance.remember_orb }
+
+        expect { instance.finish_held_up_run }.to raise_error(SystemExit)
+        expect(UserVars.favor_unworthy_replaced).to be(true)
+
+        instance.check_favors
+
+        expect(DRC).to have_received(:message).with(/favor check is waiting until \d\d:\d\d after: Could not get 500 coppers/)
+        expect(DRC).not_to have_received(:message).with(/Run `favor`/)
+      end
+
+      it 'keeps the "Run `favor`" advice when it stopped before taking an orb (no coins)' do
+        allow(instance).to receive(:get_orb) { instance.give_up('Could not get 500 coppers for a wolverine primer, neither on hand nor from the Shard bank, exiting.') }
+
+        expect { instance.check_favors }.to raise_error(SystemExit)
+        expect(UserVars.favor_retry_stage).to eq('replace')
+        expect(UserVars.favor_unworthy_replaced).to be_falsey
+        expect(DRC).to have_received(:message).with(/try again after \d\d:\d\d\. Run `favor` to try now\./)
+
+        instance.check_favors
+
+        expect(DRC).to have_received(:message).with(/waiting until \d\d:\d\d after: Could not get 500 coppers.* Run `favor` to try now\./)
+      end
+    end
+
+    it 'never holds off a run started by hand' do
+      expect { instance.give_up('No orb to take from the wood altar, exiting.') }.to raise_error(SystemExit)
+      expect(UserVars.favor_retry_after).to be_nil
+    end
+  end
+
+  # ===========================================================================
   # checkfavors -> favor check: where to change it, and whether it will work
   # ===========================================================================
   describe '#checkfavors_references' do
@@ -1318,6 +1508,15 @@ RSpec.describe CrossingFavor do
       expect(DRC).not_to have_received(:message).with(/Fix these favor settings/)
     end
 
+    it 'says favor check is waiting, and why, when it is' do
+      UserVars.favor_retry_after = Time.now.to_i + 600
+      UserVars.favor_retry_reason = 'Could not find your vial (water_holder) to fill with holy water.'
+
+      instance.report_checkfavors_move
+
+      expect(DRC).to have_received(:message).with(/favor check is waiting until \d\d:\d\d before it walks again, after: Could not find your vial/)
+    end
+
     it 'says a script started it when no setting names checkfavors, and lists what to fix' do
       instance.instance_variable_set(:@settings, OpenStruct.new(favor_god: 'Kuniyo'))
 
@@ -1369,6 +1568,103 @@ RSpec.describe CrossingFavor do
 
     it 'an Immortal uses that altar' do
       expect(run_with(immortal: 'chadatru')).to eq([[:prepare_altar, 'Chadatru'], [:use_altar]])
+    end
+
+    # mrhoribu on #8594: ids change at each login, so a run by hand after a
+    # placement stop must find the orb again, not trust the remembered id.
+    context 'after favor check stopped while placing a full orb' do
+      let(:tapped) { 'The orb is delicate.  Tapping it is not advised.' }
+      let(:no_orb) { 'I could not find what you were referring to.' }
+      let(:ready) do
+        'The Kuniyo orb feels warm to your touch and has a strong, steady glow.  The strange tugging sensation is gone, ' \
+          'leading you to believe that your sacrifice is properly prepared.'
+      end
+      let(:not_ready) do
+        'As you rub the Kuniyo orb, it glows slightly more intensely and you feel a strange tugging, as if something has been ' \
+          'moved from you to the orb.  You sense, though, that your sacrifice is not yet fully prepared.'
+      end
+
+      before do
+        UserVars.favor_retry_after = Time.now.to_i + 600
+        UserVars.favor_retry_stage = 'place'
+        allow_any_instance_of(CrossingFavor).to receive(:place_orb) { called << [:place_orb] }
+      end
+
+      it 'places the full orb found by name when no id is remembered, and buys none' do
+        bput_replying_to('tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [ready])
+
+        expect(run_with({})).to eq([[:place_orb]])
+        expect(UserVars.favor_retry_after).to be_nil
+        expect(UserVars.favor_retry_stage).to be_nil
+      end
+
+      it 'places the full orb when the remembered id went stale at a relogin' do
+        UserVars.favor_orb_id = '131285072'
+        UserVars.favor_orb_god = 'Kuniyo'
+        sent = bput_replying_to('tap #131285072' => [no_orb], 'tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [ready])
+
+        expect(run_with({})).to eq([[:place_orb]])
+        expect(sent).to eq(['tap #131285072', 'tap my Kuniyo orb', 'rub my Kuniyo orb'])
+      end
+
+      it 'gets a new orb when the full one is gone (placed by hand)' do
+        bput_replying_to('tap my Kuniyo orb' => [no_orb])
+
+        expect(run_with({})).to eq([[:get_orb]])
+      end
+
+      it 'buys nothing while the orb it finds is still filling' do
+        bput_replying_to('tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [not_ready])
+
+        expect(run_with({})).to eq([])
+        expect(DRC).to have_received(:message).with("Your Kuniyo orb isn't full yet; favor check will place it when it is.")
+      end
+    end
+
+    # OSXLich-Doug on #8594: following "Run `favor`" after a stopped
+    # replacement bought an orb without counting it, so a relogin later
+    # bought another.
+    context 'after favor check stopped while replacing an unworthy orb' do
+      let(:tapped) { 'The orb is delicate.  Tapping it is not advised.' }
+      let(:unworthy) do
+        'You sense that this Kuniyo orb is not deemed worthy to hold your required sacrifice.  Perhaps another would work at this time?'
+      end
+
+      before do
+        UserVars.favor_retry_after = Time.now.to_i + 600
+        UserVars.favor_retry_stage = 'replace'
+        allow_any_instance_of(CrossingFavor).to receive(:get_orb) do |favor|
+          called << [:get_orb]
+          $right_hand = 'glowing Kuniyo orb'
+          $hand_ids = { 'glowing Kuniyo orb' => '131300000' }
+          favor.remember_orb
+        end
+      end
+
+      it 'rechecks the orb, and counts the orb it gets as the replacement' do
+        bput_replying_to('tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [unworthy])
+
+        expect(run_with({})).to eq([[:get_orb]])
+        expect(UserVars.favor_unworthy_replaced).to be(true)
+        expect(UserVars.favor_retry_after).to be_nil
+      end
+
+      it 'buys nothing when the replacement is already spent' do
+        UserVars.favor_retry_stage = 'replace_spent'
+        UserVars.favor_unworthy_replaced = true
+        bput_replying_to('tap my Kuniyo orb' => [tapped], 'rub my Kuniyo orb' => [unworthy])
+
+        expect { run_with({}) }.to raise_error(SystemExit)
+        expect(called).to be_empty
+      end
+    end
+
+    it "a run by hand that gets its orb clears favor check's wait" do
+      UserVars.favor_retry_after = Time.now.to_i + 600
+
+      run_with({})
+
+      expect(UserVars.favor_retry_after).to be_nil
     end
   end
 end
