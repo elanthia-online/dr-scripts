@@ -3325,6 +3325,76 @@ RSpec.describe TheurgyActions do
           )
         end
 
+        # OSXLich-Doug's #8629 review: `flint_lighter: my sword` and a
+        # shortened noun ("swo") found nothing in the read, so no GET went,
+        # while main sent `get my sword`. "my" is no word of the item's name
+        # (match_name drops it); a shortened noun the read can't name is got
+        # by name, as the game takes it; one only on the floor is never got.
+        describe 'a flint_lighter written with "my" or a shortened noun' do
+          let(:satchel) { feed_bag(id: '70003', long: 'a canvas satchel') }
+          let(:sword) { feed_item('80030', 'a steel sword', parent: satchel) }
+
+          it 'gets a flint_lighter "my sword" in an open worn satchel by id' do
+            actions.instance_variable_set(:@flint_lighter, 'my sword')
+            feed_shows(satchel, sword)
+
+            expect(actions.get_lighter).to be(true)
+
+            expect(DRCI).to have_received(:get_item?).with('#80030')
+            expect(actions.supplies_taken.keys).to eq(['#80030'])
+          end
+
+          it 'gets a flint_lighter "my swo" by name, as the game takes a shortened noun' do
+            actions.instance_variable_set(:@flint_lighter, 'my swo')
+            feed_shows(satchel, sword)
+            allow(DRC).to receive(:bput).with('get my swo', any_args) do
+              holds('steel sword', '80030', noun: 'sword')
+              'You get'
+            end
+
+            expect(actions.get_lighter).to be(true)
+
+            expect(DRC).to have_received(:bput).with('get my swo', any_args)
+            expect(actions.supplies_taken.keys).to eq(['#80030'])
+          end
+
+          it 'gets a theurgy_lighter "swo" by name, as the game takes a shortened noun' do
+            actions.instance_variable_set(:@theurgy_lighter, 'swo')
+            feed_shows(satchel, sword)
+            allow(DRCI).to receive(:get_item?).with('swo', '#70001') do
+              holds('steel sword', '80030', noun: 'sword')
+              true
+            end
+
+            expect(actions.get_theurgy_lighter).to include(ref: '#80030')
+          end
+
+          ['my sword', 'my swo'].each do |setting|
+            it "sends no GET for a flint_lighter \"#{setting}\" when the only sword is on the floor" do
+              actions.instance_variable_set(:@flint_lighter, setting)
+              feed_shows(feed_item('80031', 'a steel sword', parent: nil, relation: 'room'))
+
+              expect(actions.get_lighter).to be(false)
+
+              expect(DRC).not_to have_received(:bput).with(/^get/, any_args)
+              expect(DRCI).not_to have_received(:get_item?)
+              expect(DRC).to have_received(:message).with(/skipping the incense ritual: you carry no #{setting}/)
+            end
+          end
+
+          it 'tries only the id of an item whose whole noun is "swo", and no GET by name, when the read names one' do
+            actions.instance_variable_set(:@flint_lighter, 'swo')
+            feed_shows(satchel, sword, feed_item('80032', 'a tiny swo', parent: satchel))
+            allow(DRCI).to receive(:get_item?).and_return(false)
+            allow(DRCI).to receive(:exists?).and_return(true)
+
+            expect(actions.get_lighter).to be(false)
+
+            expect(DRCI).to have_received(:get_item?).with('#80032')
+            expect(DRC).not_to have_received(:bput).with(/^get/, any_args)
+          end
+        end
+
         it 'leaves a lighter that was in hand before theurgy took it' do
           actions.instance_variable_set(:@flint_lighter, 'pasabas')
           holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
@@ -10172,7 +10242,7 @@ RSpec.describe Theurgy do
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.24 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.25 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate
