@@ -1,0 +1,47 @@
+# Request reviews from the active Elanthia Online admins on every new PR,
+# leaving out whichever admin opened it (GitHub refuses a review request
+# for the PR's own author).
+#
+# CODEOWNERS can't do this job: the branch ruleset requires code-owner
+# review, so listing the admins for every path would make an admin
+# approval mandatory on every PR, not just on .github/ changes.
+#
+# pull_request_target runs this file from the base branch with a token
+# that can write to the PR, including PRs from forks. It never checks out
+# or runs PR code, and PR values reach the shell only through env.
+name: Request reviews
+
+on:
+  pull_request_target:
+    types:
+      - opened
+
+permissions:
+  pull-requests: write
+
+jobs:
+  request-reviews:
+    name: Request admin reviews
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Request reviews from the admins who did not open the PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          ADMINS: MahtraDR OSXLich-Doug mrhoribu
+        run: |
+          set -euo pipefail
+          # GitHub logins are case-insensitive.
+          shopt -s nocasematch
+          args=()
+          for admin in $ADMINS; do
+            if [[ "$admin" != "$AUTHOR" ]]; then
+              args+=(-f "reviewers[]=$admin")
+            fi
+          done
+          gh api --method POST "repos/$REPO/pulls/$PR_NUMBER/requested_reviewers" \
+            "${args[@]}" --jq '"Requested: " + ([.requested_reviewers[].login] | join(", "))'
