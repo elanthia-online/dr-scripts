@@ -120,6 +120,22 @@ class Shape
     exit
   end
 
+  # Stops the run when the book's chapter doesn't list the recipe. Since
+  # lich-5 #2753, DRCC.find_recipe2 then returns nil without studying (and
+  # says which chapter and recipe); shaping on would work an unstudied
+  # recipe. The book is already put away, and no lumber, shafts or tool
+  # has been taken out yet, so there is nothing else to put back; the run
+  # ends with status 1, because nothing was made. On a Lich before #2753,
+  # find_recipe2 never returns nil here, so this never fires.
+  #
+  # @return [void]
+  # @raise [SystemExit] always, with status 1
+  def stop_unlisted_recipe
+    Lich::Messaging.msg('bold', "shape: '#{@recipe_name}' isn't in chapter #{@chapter} of the book. Stopping before anything is made.")
+    magic_cleanup
+    exit(1)
+  end
+
   def prep
     DRCA.crafting_magic_routine(@settings)
     if @instruction
@@ -130,12 +146,14 @@ class Shape
       return 'scrape my lumber with my drawknife'
     else
       if @settings.master_crafting_book
-        DRCC.find_recipe2(@chapter, @recipe_name, @settings.master_crafting_book, 'shaping')
+        studied = DRCC.find_recipe2(@chapter, @recipe_name, @settings.master_crafting_book, 'shaping')
+        stop_unlisted_recipe unless studied
       else
         DRCC.get_crafting_item("shaping book", @bag, @bag_items, @belt)
         echo('*** You will need to upgrade to a journeyman or master book before 176 ranks! ***') if DRSkill.getrank('Engineering') == 175
-        DRCC.find_recipe2(@chapter, @recipe_name)
+        studied = DRCC.find_recipe2(@chapter, @recipe_name)
         DRCC.stow_crafting_item("shaping book", @bag, @belt)
+        stop_unlisted_recipe unless studied
       end
     end
     if @chapter == 6
