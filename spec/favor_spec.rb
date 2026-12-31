@@ -348,7 +348,9 @@ RSpec.describe CrossingFavor do
       allow(DRCI).to receive(:inside?).and_return(true)
       allow(instance).to receive(:clean_altar)
       allow(instance).to receive(:pray_for_orb)
-      allow(DRC).to receive(:bput).and_return('You get')
+      # The GET replies (Rhodium 2026-08-06).
+      bput_replying("You get a parchment wolverine primer from inside your traveler's pack.",
+                    'You get a glowing Kuniyo orb from atop a living wood altar.')
       allow(DRC).to receive(:fix_standing)
 
       instance.use_altar
@@ -384,6 +386,21 @@ RSpec.describe CrossingFavor do
 
       expect { instance.use_altar }.to raise_error(SystemExit)
       expect(sent).to eq(['get my wolf primer'])
+      expect(instance).not_to have_received(:pray_for_orb)
+    end
+
+    # #8660: a chat line with "You get" in it passed for the primer GET and
+    # skipped this stop. Quilsilgas 2026-12-13 (2026-12-13_03-38-14.xml:7342).
+    it 'still stops when the primer is gone and a chat line says "You get" first' do
+      allow(DRCI).to receive(:exists?).and_return(true)
+      allow(DRCI).to receive(:inside?).and_return(true)
+      allow(instance).to receive(:clean_altar)
+      allow(instance).to receive(:pray_for_orb)
+      sent = bput_replying(%([DRPrime]-DR:Damiza: "Yeah!  You get 'em!"), 'What were you referring to?')
+
+      expect { instance.use_altar }.to raise_error(SystemExit)
+      expect(sent).to eq(['get my wolf primer'])
+      expect(DRC).to have_received(:message).with('Somehow you lost your primer, exiting.')
       expect(instance).not_to have_received(:pray_for_orb)
     end
   end
@@ -974,6 +991,9 @@ RSpec.describe CrossingFavor do
   # ===========================================================================
   describe 'the altar run by id' do
     let(:primer_name) { 'parchment wolverine primer' }
+    # The GET replies (Rhodium 2026-08-06).
+    let(:primer_got) { "You get a parchment wolverine primer from inside your traveler's pack." }
+    let(:orb_got) { 'You get a glowing Kuniyo orb from atop a living wood altar.' }
     let(:instance) do
       build_instance(aspect: 'wolverine', primer_number: 205, npc_name: 'theurgist', altar_noun: 'wood', room: 2888, hometown: 'Shard')
     end
@@ -1011,18 +1031,18 @@ RSpec.describe CrossingFavor do
       end
       allow(DRCI).to receive(:get_item?).with('chalice') { $left_hand = 'chalice' }
       sent = []
-      allow(DRC).to receive(:bput) do |command, *_patterns|
+      allow(DRC).to receive(:bput) do |command, *patterns|
         sent << command
         case command
         when 'get #131205693'
           $right_hand = primer_name
-          'You get'
+          game_reply([primer_got], patterns)
         when 'put #131205693 on wood altar'
           $right_hand = nil
           'You reverently'
         when 'get orb from wood altar'
           $right_hand = 'glowing Kuniyo orb'
-          'You get'
+          game_reply([orb_got], patterns)
         else ''
         end
       end
@@ -1042,10 +1062,10 @@ RSpec.describe CrossingFavor do
       allow(DRCI).to receive(:inside?).and_return(true)
       allow(DRCI).to receive(:get_item?).and_return(true)
       sent = []
-      allow(DRC).to receive(:bput) do |command, *_patterns|
+      allow(DRC).to receive(:bput) do |command, *patterns|
         sent << command
         $right_hand = primer_name if command == 'get my wolverine primer'
-        command.start_with?('get') ? 'You get' : 'You reverently'
+        command.start_with?('get') ? game_reply([primer_got, orb_got], patterns) : 'You reverently'
       end
 
       instance.use_altar
@@ -1066,12 +1086,50 @@ RSpec.describe CrossingFavor do
         allow(DRCI).to receive(:stow_hands) { order << :stow }
         allow(DRC).to receive(:message) { |message| order << message }
         allow(DRC).to receive(:bput) do |command, *patterns|
-          command == 'get orb from wood altar' ? game_reply([reply].compact, patterns) : 'You get'
+          command == 'get orb from wood altar' ? game_reply([reply].compact, patterns) : game_reply([primer_got], patterns)
         end
 
         expect { instance.use_altar }.to raise_error(SystemExit)
         expect(UserVars.favor_orb_id).to eq('999')
         expect(order.last(3)).to eq([:stand, :stow, 'No orb to take from the wood altar, exiting.'])
+      end
+    end
+
+    # #8660: chat with "You get" in it decided the orb GET. Chat lines:
+    # Quilsilgas 2026-12-13 (2026-12-13_03-38-14.xml:7342), Kythkani
+    # 2026-12-11 (2026-12-11_02-59-37.xml:859). The GET's reply: Rhodium
+    # 2026-08-06.
+    context 'when a chat line with "You get" in it comes before the GET reply' do
+      before do
+        allow(DRCI).to receive(:exists?).and_return(true)
+        allow(DRCI).to receive(:inside?).and_return(true)
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        UserVars.favor_orb_id = '999'
+      end
+
+      it 'stops with no orb when only the chat came' do
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          lines = command == 'get orb from wood altar' ? [%([DRPrime]-DR:Damiza: "Yeah!  You get 'em!")] : [primer_got]
+          game_reply(lines, patterns)
+        end
+
+        expect { instance.use_altar }.to raise_error(SystemExit)
+        expect(UserVars.favor_orb_id).to eq('999')
+        expect(DRC).to have_received(:message).with('No orb to take from the wood altar, exiting.')
+      end
+
+      it 'takes and remembers the orb the GET reply gives, not stopping on the chat' do
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          next game_reply([primer_got], patterns) unless command == 'get orb from wood altar'
+
+          $right_hand = 'glowing Kuniyo orb'
+          game_reply(['[General][Tolfit] "how do you get hair?"', orb_got], patterns)
+        end
+
+        instance.use_altar
+
+        expect(UserVars.favor_orb_id).to eq('131285072')
+        expect(DRC).not_to have_received(:message)
       end
     end
 
@@ -1137,6 +1195,18 @@ RSpec.describe CrossingFavor do
 
         expect(sent).to eq(['say Hodierna', 'get Hodierna orb from altar', 'go arch'])
         expect(instance).to have_received(:do_puzzle)
+      end
+
+      # #8660. Quilsilgas 2026-12-13 (2026-12-13_03-38-14.xml:7342).
+      it 'does not take a chat line with "You get" in it for the orb' do
+        allow(instance).to receive(:do_puzzle)
+        allow(instance).to receive(:remember_orb)
+        bput_replying_to('say Hodierna'                => ['rise and seek your favor'],
+                         'get Hodierna orb from altar' => [%([DRPrime]-DR:Damiza: "Yeah!  You get 'em!")])
+
+        instance.enter_puzzle
+
+        expect(instance).not_to have_received(:remember_orb)
       end
     end
 

@@ -29,6 +29,14 @@ class CrossingFavor
   # for the reply.
   ITEM_MISSING = [/^What were you referring to/, /^I could not find/].freeze
 
+  # Replies to GET that put the primer or the orb in hand ("You get a
+  # parchment wolverine primer from inside your traveler's pack.", "You get
+  # a glowing Kuniyo orb from atop a living wood altar."). Anchored, and
+  # case-sensitive, so chat with the words in it ([General][Tolfit] "how do
+  # you get hair?") can't pass for the reply.
+  PRIMER_GOT = /^You get .*\bprimer\b/
+  ORB_GOT = /^You get .*\borb\b/
+
   # The line that ends a clean, a few rounds after it starts (two 10 second
   # roundtimes in a 2026-12-28 log).
   CLEAN_DONE = 'You finish your job'
@@ -762,7 +770,7 @@ class CrossingFavor
     give_up("Could not find your #{@water_holder} (water_holder) to clean the #{altar_name} with, exiting.") unless hold_water_holder
     clean_altar
     DRCI.stow_hands
-    case DRC.bput("get #{primer_ref}", 'You get', *ITEM_MISSING)
+    case DRC.bput("get #{primer_ref}", PRIMER_GOT, *ITEM_MISSING)
     when *ITEM_MISSING
       give_up('Somehow you lost your primer, exiting.')
     end
@@ -772,7 +780,7 @@ class CrossingFavor
     # The prayer leaves the character kneeling: stand and stow whether or not
     # the GET took an orb, and remember the orb (by the id in hand) before it
     # is stowed.
-    took_orb = DRC.bput("get orb from #{altar_name}", 'You get', *ITEM_MISSING) == 'You get'
+    took_orb = DRC.bput("get orb from #{altar_name}", ORB_GOT, *ITEM_MISSING).match?(ORB_GOT)
     remember_orb if took_orb
     DRC.fix_standing
     DRCI.stow_hands
@@ -952,8 +960,8 @@ class CrossingFavor
       # A reply this script doesn't know only leaves the orb unremembered
       # (no puzzle run in the logs shows the GET's reply); a reply that says
       # there is no orb stops the run before the puzzle.
-      case DRC.bput("get #{@settings.favor_god} orb from altar", 'You get', *ITEM_MISSING)
-      when 'You get' then remember_orb
+      case DRC.bput("get #{@settings.favor_god} orb from altar", ORB_GOT, *ITEM_MISSING)
+      when ORB_GOT then remember_orb
       when *ITEM_MISSING then give_up("No #{@settings.favor_god} orb to take from the puzzle altar, exiting.")
       end
     end
