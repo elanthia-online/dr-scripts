@@ -4234,3 +4234,59 @@ RSpec.describe 'Repair started in Lich after an older repair.lic ran' do
     expect(Repair.private_method_defined?(:unknown_repairer_names)).to be(true)
   end
 end
+
+# Fang Cove's opening hours come from TIME. Its reply has three forms; the
+# pattern knew only the outdoor one, so indoors (and under cloud) bput waited
+# out its timeout before counting the cove open. Every reply here is verbatim
+# from the logs (December 2026).
+RSpec.describe 'Repair#fang_closed? (units)' do
+  let(:repair) { Repair.allocate }
+  let(:timed_out) { [] }
+
+  # The game answers TIME with +reply+. Like lich-5's DRC.bput, the stub
+  # returns only the text the pattern matched, or '' after a timeout when it
+  # doesn't match.
+  def time_reply(reply)
+    allow(DRC).to receive(:bput).with('time', anything) do |_command, pattern|
+      hit = reply.match(pattern)
+      next hit[0] if hit
+
+      timed_out << reply
+      ''
+    end
+  end
+
+  {
+    'It is currently fall and it is night.'               => true,
+    'It is currently fall and it is approaching sunrise.' => true,
+    'It is currently fall and it is dawn.'                => true,
+    'It is currently summer and it is early morning.'     => true,
+    'It is currently fall and it is late evening.'        => true,
+    'It is currently fall and it is mid-morning.'         => false,
+    'It is currently summer and it is dusk.'              => false,
+    'It is currently fall and it is sunset.'              => false
+  }.each do |reply, closed|
+    it "is #{closed ? 'closed' : 'open'} at #{reply.inspect}" do
+      time_reply(reply)
+      expect(repair.fang_closed?).to be closed
+      expect(timed_out).to be_empty
+    end
+  end
+
+  it 'takes the indoor reply at once (no timeout) and counts it open, naming no time' do
+    time_reply("It is currently fall but from here you can't tell what time it is.")
+    expect(repair.fang_closed?).to be false
+    expect(timed_out).to be_empty
+  end
+
+  it 'takes the under-cloud reply at once and counts it open (daytime)' do
+    time_reply('It is currently summer and you believe it is daytime.')
+    expect(repair.fang_closed?).to be false
+    expect(timed_out).to be_empty
+  end
+
+  it 'counts no reply at all as open' do
+    allow(DRC).to receive(:bput).with('time', anything).and_return('')
+    expect(repair.fang_closed?).to be false
+  end
+end

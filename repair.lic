@@ -194,6 +194,15 @@ class Repair
   # Said when Proper Forging Tool Care immunity leaves nothing to repair.
   ALL_IMMUNE = 'All items queued for repair remain immune to damage, exiting'
 
+  # TIME's reply in each of its three forms, all logged: outdoors ("It is
+  # currently spring and it is night."), outdoors without a clear sky ("It is
+  # currently fall and you believe it is daytime.") and indoors ("It is
+  # currently summer but from here you can't tell what time it is."). Any
+  # reply at all means the game is answering. It matches the whole line:
+  # DRC.bput returns only the text its pattern matched, and fang_closed? reads
+  # the time of day out of that text.
+  GAME_ANSWERS = /^It is currently .+/
+
   # Words that name a crafting discipline: each stands for the tools in its
   # <discipline>_tools setting (and its <discipline>_belt).
   DISCIPLINES = %w[forging tinkering carving shaping outfitting alchemy enchanting engineering].freeze
@@ -619,6 +628,12 @@ class Repair
     # What a run in Fang Cove says outside its repairers' hours.
     FANG_COVE_CLOSED = 'Fang Cove repair personnel are sleeping off their latest hangover, and are not available for repairs at this hour. Try back between mid-morning and sunset'
 
+    # TIME's times of day when Fang Cove's repairers are closed, matched as
+    # substrings: "evening" covers early and late evening, "sunrise" covers
+    # approaching sunrise. Every time of day in the logs (December 2026) is
+    # either one of these or one from mid-morning to sunset.
+    FANG_CLOSED_TIMES = ['evening', 'night', 'sunrise', 'dawn', 'early morning'].freeze
+
     # The town to repair in: the town argument, else (pick_up only) the town of
     # the last drop_off, else the first town setting given (force_repair_town,
     # repair_town, fang_cove_override_town), else hometown. Each is read with
@@ -770,15 +785,18 @@ class Repair
       exit if leave
     end
 
-    # Whether Fang Cove's repairers are closed now: sends TIME and looks for
-    # evening, night, sunrise, dawn or early morning in the reply (the
-    # script's list of closed times; not checked against a log). No reply
-    # counts as open.
+    # Whether Fang Cove's repairers are closed now: sends TIME and looks for a
+    # closed time of day in the reply (FANG_CLOSED_TIMES). Any form of the
+    # reply ends the wait (GAME_ANSWERS): the pattern used to know only the
+    # outdoor "... and it is <time>.", so indoors ("... but from here you
+    # can't tell what time it is.") and under cloud ("... and you believe it
+    # is daytime.") it waited out bput's timeout. A reply that names no time
+    # of day, or no reply, counts as open, as before: the repairer is tried.
     #
     # @return [Boolean]
     def fang_closed?
-      tod = DRC.bput('time', /^It is currently .* and it is .*./)
-      ['evening', 'night', 'sunrise', 'dawn', 'early morning'].any? { |closed| tod.include?(closed) }
+      tod = DRC.bput('time', GAME_ANSWERS)
+      FANG_CLOSED_TIMES.any? { |closed| tod.include?(closed) }
     end
   end
 
@@ -1794,11 +1812,6 @@ class Repair
     # can't stay with the repairer (Presence#stop_away): the rounds end there,
     # as more walks back would only fight whatever keeps moving you.
     class Displaced < Unsettled; end
-
-    # TIME's reply, outdoors ("It is currently spring and it is night.") and
-    # in ("It is currently summer but from here you can't tell what time it
-    # is."), both logged. Any reply at all means the game is answering.
-    GAME_ANSWERS = /^It is currently /
 
     # TIMEs sent, STALL_PROBE_WAIT seconds apart, before the game counts as
     # not answering: with bput's 15-second wait each, about ten minutes.
