@@ -13,7 +13,8 @@
 class TheurgyActions
   # Said when the wine ritual is skipped, at startup
   # ({#drop_steps_needing_unknown_spells}) or when it runs ({#wine}),
-  # because Bless is not known.
+  # because Bless is not known and the hometown's wine needs it
+  # ({#wine_needs_bless?}).
   WINE_WITHOUT_BLESS = "skipping the wine ritual: it needs Bless, which you don't know.".freeze
 
   # Every ritual {#all_rituals} can plan, by its method: the names
@@ -39,6 +40,10 @@ class TheurgyActions
   # The shape each entry of {SUPPLY_LEVELS_SETTING} should have, quoted when
   # the setting or one of its entries is ignored ({#check_supply_levels}).
   SUPPLY_LEVEL_SHAPE = "{'min' => n, 'target' => n}".freeze
+
+  # The keys of a {SUPPLY_LEVELS_SETTING} entry that must be whole numbers
+  # when given ({#check_supply_levels}, {#supply_levels_for}).
+  SUPPLY_LEVEL_KEYS = %w[min target].freeze
 
   # How far up the feed's container tree {#carried_item?} climbs: lich-5's
   # Inventory::MAX_TREE_DEPTH, so a malformed tree can't loop.
@@ -248,9 +253,19 @@ class TheurgyActions
   # speech can't pass for it.
   INCENSE_LIT = /^You strike .*bursts into flames/
 
-  # LIGHT's reply when a strike lights nothing, so it goes again. No log
-  # holds the line, so the old words stay as they were; bput matches them
-  # in any case and gives the game's own, so they are compared that way.
+  # LIGHT's reply when the incense is burning already: "But the fragrant
+  # incense is already lit." (player log, 2025-02-19 15:03:47, after `light
+  # my incense with my flint` on "a burning fragrant incense" got from the
+  # pack; "But the burnt incense is already lit." in other logs). It can be
+  # waved, so it counts as lit.
+  INCENSE_ALREADY_LIT = /^But the .*incense is already lit\./
+
+  # LIGHT's reply when a strike lights nothing, so it goes again: "You
+  # strike a piece of black flint against a scarlet glaes pasabas inlaid
+  # with Eth'ral'khh symbols, causing a shower of sparks over the burnt
+  # incense, but nothing happens." (player log, 2026-12-29). bput matches
+  # the words anywhere and gives back the matched text, so they are
+  # compared that way.
   LIGHT_FIZZLED = 'nothing happens'.freeze
 
   # LIGHT's refusals, which prove the incense unlit: the dark (no log holds
@@ -258,8 +273,9 @@ class TheurgyActions
   # (DRCTH.wave_incense?'s list in lich-5 v5.27.0; no log holds it either).
   LIGHT_REFUSALS = [/much too dark in here to do that/i, /^What were you referring to\?/].freeze
 
-  # LIGHT's replies: lit, then a strike that lit nothing, then the refusals.
-  LIGHT_REPLIES = [INCENSE_LIT, LIGHT_FIZZLED, *LIGHT_REFUSALS].freeze
+  # LIGHT's replies: lit, burning already, then a strike that lit nothing,
+  # then the refusals.
+  LIGHT_REPLIES = [INCENSE_LIT, INCENSE_ALREADY_LIT, LIGHT_FIZZLED, *LIGHT_REFUSALS].freeze
 
   # The setting that names a lighter (Elanthipedia [[Item type is::Lighter]]:
   # a crocodile, beetle, skull...) the incense ritual lights the incense
@@ -407,7 +423,7 @@ class TheurgyActions
   # theurgy has always added: base-theurgy.yaml's prices are not kept in
   # step with the shops (Shard's incense is listed at 45; the shop asked 42
   # on 2026-12-29). Asked for, not needed: without it, theurgy shops with
-  # what the prices add up to ({#copper_for_shopping?}).
+  # what the prices add up to ({#affordable_supplies}).
   SHOPPING_MARGIN = 300
 
   # The startup holy water check ({#ensure_holy_water}) as messages name
@@ -510,11 +526,15 @@ class TheurgyActions
   # through ("Breakthrough!"); a symbiosis project ends on "You complete
   # reviewing your knowledge of the Resolve symbiosis and commit the details
   # to memory." (player log, 2022-04-13, after `research symbiosis
-  # resolve 300`; Harness and Discern alike in the game logs), with no "Breakthrough!".
-  # Each must start the line (the symbiosis line after any leading tags), so
-  # a script echo or a player repeating it can't pass for it.
+  # resolve 300`; Harness and Discern alike in the game logs), with no "Breakthrough!",
+  # and a refresh of one ends on "You finish refreshing your knowledge of the
+  # Resolve symbiosis." (player logs, 2023-12-27 and 2024-03-04, after the
+  # same command). Each must start the line (the symbiosis lines after any
+  # leading tags), so a script echo or a player repeating it can't pass for
+  # it.
   RESEARCH_DONE = ['^Breakthrough!',
-                   '^(?:<[^>]+>)*You complete reviewing your knowledge of the \w+ symbiosis and commit the details to memory\.\s*$'].freeze
+                   '^(?:<[^>]+>)*You complete reviewing your knowledge of the \w+ symbiosis and commit the details to memory\.\s*$',
+                   '^(?:<[^>]+>)*You finish refreshing your knowledge of the \w+ symbiosis\.\s*$'].freeze
 
   # Seconds to wait per percent a portion has left before a cast, when the
   # portion is at least {RESEARCH_WAIT_FROM} percent through.
@@ -701,9 +721,10 @@ class TheurgyActions
 
   # Drops, with a message, the planned steps that can't work because they
   # need a spell the character doesn't know (DRSpells.known_spells): the wine
-  # ritual needs Bless; Kertigen needs holy oil, so without Bless it only stays
-  # when holy oil is already in the supply container. Then drops the supplies
-  # only those steps used (see #drop_supplies_only_for).
+  # ritual needs Bless where the hometown's wine shop sells wine that needs
+  # it ({#wine_needs_bless?}); Kertigen needs holy oil, so without Bless it
+  # only stays when holy oil is already in the supply container. Then drops
+  # the supplies only those steps used (see #drop_supplies_only_for).
   #
   # @note When Kertigen is planned and Bless is unknown, sends nothing if
   #   the startup inventory read lists holy oil in the supply container,
@@ -712,7 +733,7 @@ class TheurgyActions
   def drop_steps_needing_unknown_spells
     return if spell_known?('Bless')
 
-    dropped = @rituals.select { |r| r[:method] == :wine }
+    dropped = wine_needs_bless? ? @rituals.select { |r| r[:method] == :wine } : []
     say(WINE_WITHOUT_BLESS) unless dropped.empty?
     kertigen = @communes.select { |c| c[:name] == :kertigen }
     unless kertigen.empty? || in_supply_container?('holy oil', without: 'Bless')
@@ -881,7 +902,8 @@ class TheurgyActions
   # Reads, once at startup, which planned communes can go ahead
   # (DRCTH.commune_sense, which sends COMMUNE SENSE). A commune it says was
   # completed too recently is dropped for the run with a message
-  # ({#drop_commune_for_run}); when it says no divine conduit can be opened
+  # ({#drop_commune_for_run}), and so are the supplies only it used
+  # ({#drop_supplies_only_for}), so shopping doesn't buy them; when it says no divine conduit can be opened
   # yet, says so, and the communes wait until the game says the conduit is
   # open again ({#can_commune?}); once no ritual is left the run waits for
   # that only a bounded time ({#waited_for_conduit?}), and says at the end
@@ -902,12 +924,15 @@ class TheurgyActions
       return
     end
 
-    sense.recent_communes.each do |immortal|
+    recent = sense.recent_communes.filter_map do |immortal|
       name = immortal.downcase.to_sym
-      next unless @communes.any? { |c| c[:name] == name }
+      commune = @communes.find { |c| c[:name] == name }
+      next unless commune
 
       drop_commune_for_run(name, "COMMUNE SENSE says you communed with #{immortal} too recently.")
+      commune
     end
+    drop_supplies_only_for(recent) unless recent.empty?
     return if sense.commune_ready? || @communes.empty?
 
     @conduit_closed = true
@@ -1089,9 +1114,10 @@ class TheurgyActions
     # setting means ({#feed_named?}, the DRCI.carried_named rule, wherever
     # the read saw it: in hand, or where only a get by name reaches). With
     # no read, or one that lists no item in hand, the degraded path: the
-    # one held item the setting as written means (DRCI.held_id), which
-    # knows no dot-form name; a lighter it misses is found by the GET
-    # ({#get_theurgy_lighter}, {#flint_lighter_by_name}). Sends nothing.
+    # one held item the setting means (DRCI.held_id), each "." read as a
+    # space ({#match_name}), as DRCI.held_id knows no dot-form name; a
+    # lighter it misses is found by the GET ({#get_theurgy_lighter},
+    # {#flint_lighter_by_name}). Sends nothing.
     #
     # @param name [String] the setting, e.g. "glaes.pasabas"
     # @return [String, nil] the id, without "#"; nil when none is in hand
@@ -1102,18 +1128,20 @@ class TheurgyActions
       return taken if taken
 
       listed = @snapshot&.all&.select { |item| held.include?(item.id) } || []
-      return DRCI.held_id(name) if listed.empty?
+      return DRCI.held_id(match_name(name)) if listed.empty?
 
       listed.find { |item| feed_named?(item, name) }&.id
     end
 
     # Whether a get by id reaches into a container the read lists: it is
-    # open, and not reached another way (like an eddy).
+    # open, not reached another way (like an eddy), and not one lich-5
+    # takes for a trash can, whose contents the read never lists
+    # ({#trash_noun_bag?}).
     #
     # @param bag [Lich::Common::Inventory::Item, nil]
     # @return [Boolean] false for nil
     def reachable_bag?(bag)
-      !bag.nil? && !bag_shut(bag) && bag.in_selector.nil?
+      !bag.nil? && !bag_shut(bag) && bag.in_selector.nil? && !trash_noun_bag?(bag)
     end
 
     # Whether the read shows a container shut, so nothing in it can be got
@@ -1143,7 +1171,22 @@ class TheurgyActions
         "the inventory feed can't see into #{where}: it is #{shut}"
       elsif !bag.in_selector.nil?
         "the inventory feed can't reach into #{where}: it is reached another way, like an eddy"
+      elsif trash_noun_bag?(bag)
+        "Lich counts a #{bag.noun} as a trash can, so the inventory feed lists nothing in #{where}"
       end
+    end
+
+    # Whether lich-5 takes a container for a trash can by its noun
+    # (DRCI.trash_storage: basket, barrel, bucket, urn and others, plus the
+    # player's custom_trash_storage). DRCI.carried_named lists nothing
+    # inside one (DRCI.reachable_feed_item?, lich-5 5.27.0), so the read
+    # would count a supply basket empty and shopping would buy again what
+    # is already there.
+    #
+    # @param bag [Lich::Common::Inventory::Item] the container
+    # @return [Boolean]
+    def trash_noun_bag?(bag)
+      DRCI.trash_storage.include?(bag.noun.to_s.downcase)
     end
 
     # The ids of the items a name means directly in the supply container, in
@@ -1345,7 +1388,18 @@ class TheurgyActions
     # @return [void]
     def took_out(ref, name, put_in: :supply, label: name, snuff: false)
       ref = held_ref_by_name(name) unless ref.start_with?('#')
-      supplies_taken[ref] = { name: name, label: label, put_in: put_in, snuff: snuff }
+      supplies_taken[ref] = taken_record(name, put_in: put_in, label: label, snuff: snuff)
+    end
+
+    # One entry of {#supplies_taken}, as {#took_out} records it.
+    #
+    # @param name [String] what the hands match it by, e.g. "wine"
+    # @param put_in [Symbol, String] where it goes back (see {#took_out})
+    # @param label [String] how messages name it
+    # @param snuff [Boolean] true for incense
+    # @return [Hash] :name, :label, :put_in and :snuff
+    def taken_record(name, put_in: :supply, label: name, snuff: false)
+      { name: name, label: label, put_in: put_in, snuff: snuff }
     end
 
     # Puts back every supply theurgy took into a hand this run
@@ -1366,7 +1420,13 @@ class TheurgyActions
     # left there ({#incense_on_ground}). Theurgy#clean_up calls it however
     # the run ends, before the mat is rolled up (the roll stows the hands
     # first, which would take a supply to the STOW container): a run killed
-    # mid-wine left the flute in hand (2026-12-29 15:07).
+    # mid-wine left the flute in hand (2026-12-29 15:07). A supply got by id
+    # ({#get_by_id}), or a worn badge or chain taken off by id, is recorded
+    # before its command goes, and the incense before the LOWER that puts it
+    # on the ground ({#incense_on_ground}), so a run killed while that
+    # command waits for its reply still puts it back (or says where it is). One got by name has no id until the hand shows it,
+    # so it is recorded only then: a run killed in that one round trip
+    # leaves it where the GET put it, unsaid.
     #
     # @return [void]
     # @note Sends SNUFF for incense, then PUT (or STOW, or WEAR) for each
@@ -1502,15 +1562,30 @@ class TheurgyActions
     # hand, and a get can fail with the item still there. Tries nothing when
     # both hands are full ({#hands_full?}).
     #
+    # With a block, each id is recorded in {#supplies_taken} before its GET
+    # is sent, as the block gives the record ({#taken_record}), so a run
+    # killed while the GET waits for its reply still puts the item back
+    # ({#put_taken_supplies_back}, which acts only on items in a hand). An
+    # id already in a hand before the GET is not recorded (it is the
+    # player's), nor one already recorded; a record made for a GET that
+    # failed is taken out again.
+    #
     # @param ids [Array<String>, nil] ids without "#"
+    # @yieldparam id [String] the id about to be got, without "#"
+    # @yieldreturn [Hash] its {#supplies_taken} record
     # @return [String, nil] "#<id>" of the item got; nil when none was
     def get_by_id(ids)
       return nil if hands_full?
 
+      held = block_given? ? DRCI.held_ids : []
       Array(ids).each do |id|
-        return "##{id}" if DRCI.get_item?("##{id}")
+        ref = "##{id}"
+        early = block_given? && !held.include?(id) && !supplies_taken.key?(ref)
+        supplies_taken[ref] = yield(id) if early
+        return ref if DRCI.get_item?(ref)
 
-        gone_ids << id unless DRCI.exists?("##{id}")
+        supplies_taken.delete(ref) if early
+        gone_ids << id unless DRCI.exists?(ref)
       end
       nil
     end
@@ -1540,7 +1615,7 @@ class TheurgyActions
     def fetch_supply(name, ids: supply_ids(name), by_name: name)
       return nil if hands_full?
 
-      ref = get_by_id(ids) || get_by_name(by_name)&.then { |got| got.start_with?('#') ? got : name }
+      ref = get_by_id(ids) { taken_record(name) } || get_by_name(by_name)&.then { |got| got.start_with?('#') ? got : name }
       took_out(ref, name) if ref
       ref
     end
@@ -2147,7 +2222,9 @@ class TheurgyActions
   # shape it should have: the whole setting when it is set to anything but
   # supplies by name (a Hash), else each entry that isn't a Hash (e.g.
   # "wine: 3"), whose supply then counts as min 1, target 1
-  # ({#supply_levels_for}). Says nothing for a blank (nil) setting.
+  # ({#supply_levels_for}), and each 'min' or 'target' given that isn't a
+  # whole number (e.g. the quoted '3'), which then counts as 1. Says
+  # nothing for a blank (nil) setting.
   #
   # @param levels [Object] the setting as it is
   # @return [void]
@@ -2161,10 +2238,18 @@ class TheurgyActions
     end
 
     levels.each do |name, level|
-      next if level.is_a?(Hash)
+      unless level.is_a?(Hash)
+        say("ignoring the #{name} entry of #{SUPPLY_LEVELS_SETTING} (#{level.inspect}): it should look like #{SUPPLY_LEVEL_SHAPE}; " \
+            "#{name} counts as min 1, target 1.")
+        next
+      end
 
-      say("ignoring the #{name} entry of #{SUPPLY_LEVELS_SETTING} (#{level.inspect}): it should look like #{SUPPLY_LEVEL_SHAPE}; " \
-          "#{name} counts as min 1, target 1.")
+      SUPPLY_LEVEL_KEYS.each do |key|
+        next if level[key].nil? || level[key].is_a?(Integer)
+
+        say("ignoring the #{key} of the #{name} entry of #{SUPPLY_LEVELS_SETTING} (#{level[key].inspect}): it should be a " \
+            "whole number, written without quotes; #{name} counts as #{key} 1.")
+      end
     end
   end
 
@@ -2253,13 +2338,18 @@ class TheurgyActions
 
   # One supply's theurgy_supply_levels entry: a Hash of 'min' and 'target',
   # either optional; empty when the setting doesn't name the supply, or names it
-  # with anything but a Hash (said once, {#check_supply_levels}).
+  # with anything but a Hash (said once, {#check_supply_levels}). A 'min' or
+  # 'target' that isn't a whole number (e.g. the quoted '3') is left out,
+  # so it counts as 1 (also said once): compared with a count, it would
+  # stop the run at startup.
   #
   # @param name [String] e.g. "wine"
   # @return [Hash{String => Integer}] e.g. "min" => 3 and "target" => 4
   def supply_levels_for(name)
     level = supply_levels[name]
-    level.is_a?(Hash) ? level : {}
+    return {} unless level.is_a?(Hash)
+
+    level.reject { |key, value| SUPPLY_LEVEL_KEYS.include?(key) && !value.is_a?(Integer) }
   end
 
   # Whether a planned ritual is still to run.
@@ -2484,10 +2574,11 @@ class TheurgyActions
 
   # Buys the supplies to restock ({#supplies_to_buy}), after the holy water
   # check ({#ensure_holy_water}), which runs first, before the bank and shop
-  # walks. First makes sure there is copper on hand for every purchase
-  # ({#copper_for_shopping?}); without it, buys nothing. Each one bought is
-  # named in hand as {#buy_into_hand} gives it, and put back in the supply
-  # container by {#stow_bought}.
+  # walks. First makes sure there is copper on hand for the purchases
+  # ({#affordable_supplies}); without enough for all of them, the dearest
+  # are left out until the rest fit. Each one bought is named in hand as
+  # {#buy_into_hand} gives it, and put back in the supply container by
+  # {#stow_bought}.
   #
   # @return [void]
   # @note Sends the holy water check's commands, then (with anything to
@@ -2497,35 +2588,48 @@ class TheurgyActions
 
     items_to_buy = supplies_to_buy
     return if items_to_buy.empty?
-    return unless copper_for_shopping?(items_to_buy)
 
-    items_to_buy.each { |item| buy_supply(item) }
+    affordable_supplies(items_to_buy).each { |item| buy_supply(item) }
   end
 
-  # Whether there is copper on hand to buy the supplies: asks
+  # The supplies there is copper on hand to buy: asks
   # DRCM.ensure_copper_on_hand for what they cost ({#shopping_copper}) plus
   # {SHOPPING_MARGIN}, then, when that can't be got, for what they cost
-  # alone, which is all a purchase needs. Says when it shops without the
-  # margin, and when it can't get even the cost (nothing is bought).
+  # alone, which is all a purchase needs. When even that can't be got, reads
+  # the copper now on hand (WEALTH, no more bank trips) and leaves out the
+  # dearest supplies, one at a time, until the rest cost no more than that.
+  # Says when it shops without the margin, and which supplies it leaves out
+  # and what each costs (or that nothing is bought).
   #
   # @param items [Array<Hash>] the supplies to buy, as {#supplies_to_buy}
   #   gives them
-  # @return [Boolean]
+  # @return [Array<Hash>] the supplies to buy, in the order given; empty
+  #   when none can be paid for
   # @note Sends the bank walk and withdrawals DRCM.ensure_copper_on_hand
-  #   makes, up to twice.
-  def copper_for_shopping?(items)
-    cost = shopping_copper(items)
-    return true if DRCM.ensure_copper_on_hand(cost + SHOPPING_MARGIN, @settings, @hometown)
+  #   makes, up to twice, and WEALTH when neither is enough.
+  def affordable_supplies(items)
+    costs = items.to_h { |item| [item[:name], shopping_copper([item])] }
+    cost = costs.values.sum
+    return items if DRCM.ensure_copper_on_hand(cost + SHOPPING_MARGIN, @settings, @hometown)
 
     if DRCM.ensure_copper_on_hand(cost, @settings, @hometown)
       say("couldn't get the #{SHOPPING_MARGIN} copper margin on hand in #{town_name}; shopping with the #{cost} copper " \
           "base-theurgy.yaml's prices add up to, so a shop asking more may sell less.")
-      return true
+      return items
     end
 
-    say("not shopping: couldn't get #{cost} copper on hand in #{town_name} to buy " \
-        "#{items.map { |item| item[:name] }.join(', ')}; nothing bought.")
-    false
+    on_hand = DRCM.wealth(@hometown)
+    left_out = []
+    kept = items.sort_by { |item| -costs[item[:name]] }
+    left_out << kept.shift while kept.any? && kept.sum { |item| costs[item[:name]] } > on_hand
+    names = left_out.map { |item| "#{item[:name]} (#{costs[item[:name]]} copper)" }.join(', ')
+    if kept.empty?
+      say("not shopping: couldn't get #{cost} copper on hand in #{town_name} to buy #{names}; nothing bought.")
+    else
+      say("couldn't get #{cost} copper on hand in #{town_name} for every supply; not buying #{names}, " \
+          "buying the rest with the #{on_hand} copper on hand.")
+    end
+    items.select { |item| kept.include?(item) }
   end
 
   # Buys one supply up to its target at its shop and puts each one bought in
@@ -2855,7 +2959,7 @@ class TheurgyActions
   # What the supplies to buy cost: each supply's shop price times the
   # purchases it needs, counted as the shop will see it (incense less only
   # its burnt stacks' parts, {#count_before_buying}), so never fewer than
-  # are made. {#copper_for_shopping?} asks for {SHOPPING_MARGIN} more.
+  # are made. {#affordable_supplies} asks for {SHOPPING_MARGIN} more.
   #
   # @param items [Array<Hash>] the supplies to buy, as {#supplies_to_buy}
   #   gives them
@@ -3796,15 +3900,17 @@ class TheurgyActions
     end
     answered = communed?(:truffenyi, 'The power of Truffenyi has answered your prayer')
     pause 1
-    if DRC.right_hand.include? 'orb'
+    if DRC.right_hand.to_s.include?('orb')
       fput 'drop orb'
       return true
     end
 
     say(commune_skip_message(:truffenyi, 'Truffenyi answered, but no orb is in your right hand.')) if answered == true
     if berries
+      # Truffenyi takes offered berries when it answers, so a PUT that finds
+      # none to put back is not a mystery to report.
       fput(berries.start_with?('#') ? "get #{berries}" : 'get taffelberries')
-      put_supply_back(berries, 'taffelberries', 'the Truffenyi commune')
+      put_supply_back(berries, 'taffelberries', 'the Truffenyi commune', may_be_used_up: answered == true)
     else
       drop_drink(drink)
     end
@@ -3939,9 +4045,9 @@ class TheurgyActions
   # Studies the sigils in the Crossing temple's warding chamber: up the
   # stair at 5872, PULL CANDLE at 5846 to open the hatch, STUDY WALL, out
   # through the hatch, then up the stair at 5756. A walk that fails
-  # ({#walked_to?}) ends the ritual. Each stair is checked ({#moved?})
-  # before waiting, at most {RITUAL_LINE_TIMEOUT} seconds, for its room line
-  # ({#arrived?}); either failing ends the ritual. The study
+  # ({#walked_to?}) ends the ritual, and so does a stair whose move says the
+  # exit is wrong or whose room line doesn't come within
+  # {RITUAL_LINE_TIMEOUT} seconds ({#climbed_stair?}). The study
   # waits at most {LONG_RITUAL_LINE_TIMEOUT} seconds for its closing line;
   # past that it says so and still leaves the chamber and walks on. A
   # candle that doesn't open the hatch, or a STUDY WALL the game warns
@@ -3955,7 +4061,7 @@ class TheurgyActions
   def study_wall
     step = 'the study_wall ritual'
     return false unless walked_to?('5872', "skipping #{step}")
-    return false unless moved?('go stair', step) && arrived?('Four beautifully detailed figures', 'go stair', step)
+    return false unless climbed_stair?('Four beautifully detailed figures', step)
     return false unless walked_to?('5846', "ending #{step}")
 
     studied = true
@@ -3985,9 +4091,32 @@ class TheurgyActions
       say("not studying the sigils in #{step}: PULL CANDLE did not open the hatch (#{game_said(candle)}); walking on.")
     end
     return false unless walked_to?('5756', "ending #{step}")
-    return false unless moved?('go stair', step) && arrived?('A low relief has been carefully carved', 'go stair', step)
+    return false unless climbed_stair?('A low relief has been carefully carved', step)
 
     studied ? true : false
+  end
+
+  # Climbs a temple stair (GO STAIR) and waits, at most
+  # {RITUAL_LINE_TIMEOUT} seconds, for the room line that shows it arrived
+  # ({#arrived?}). Only a move that says the exit is wrong (false) ends the
+  # step before that wait. Lich's move gives up after 10 seconds with nil
+  # (lich-5 5.27.0 lib/common/move.rb), which a slow climb can outlast; the
+  # room line that comes later still ends the wait, as it did before the
+  # move was checked. A stair blocked for now (also nil) is said when the
+  # wait runs out.
+  #
+  # @param text [String] the text the arrival room's line carries
+  # @param step [String] the step, for the message
+  # @return [Boolean] true when the room line came; false otherwise
+  #   (message printed)
+  # @note Sends GO STAIR (Lich's move retries some obstacles itself).
+  def climbed_stair?(text, step)
+    if move('go stair') == false
+      say("ending #{step}: going 'go stair' did not work.")
+      return false
+    end
+
+    arrived?(text, 'go stair', step)
   end
 
   # Goes one way with Lich's move; says why the step ends when it doesn't
@@ -4120,12 +4249,15 @@ class TheurgyActions
 
       @prayer_chain = "##{worn.first}"
       @worn_chain = true
-      fput "remove #{@prayer_chain}"
+      # Recorded before REMOVE, so a run killed while it waits still wears
+      # the chain again ({#put_taken_supplies_back} acts only on a chain in
+      # a hand).
       took_out(@prayer_chain, 'prayer chain', put_in: :wear)
+      fput "remove #{@prayer_chain}"
       return true
     end
     carried = carried_ids('prayer chain')
-    if (@prayer_chain = get_by_id(carried))
+    if (@prayer_chain = get_by_id(carried) { taken_record('prayer chain') })
       took_out(@prayer_chain, 'prayer chain')
       return true
     end
@@ -4376,6 +4508,11 @@ class TheurgyActions
   #   it off (message printed)
   # @note Sends REMOVE and WEAR (by id) and PRAY (by name).
   def pray_on_worn_badge(ref, taken_off: false)
+    # Recorded before REMOVE by id, so a run killed while it waits still
+    # wears the badge again ({#put_taken_supplies_back} acts only on a badge
+    # in a hand). A badge REMOVE by name took off is in hand, and recorded by
+    # the hand's id.
+    took_out(ref, PILGRIM_BADGE_NOUN, put_in: :wear, label: 'pilgrim badge')
     unless taken_off
       remove = DRC.bput("remove #{ref}", '^You take off', '^Remove what')
       unless remove == 'You take off'
@@ -4384,7 +4521,6 @@ class TheurgyActions
         return false
       end
     end
-    took_out(ref, PILGRIM_BADGE_NOUN, put_in: :wear, label: 'pilgrim badge')
     fput "pray #{PILGRIM_BADGE_PRAYER}"
     pause 2
     waitrt?
@@ -4456,7 +4592,7 @@ class TheurgyActions
   # @return [String, nil] "#<id>" or "pilgrim badge" when in hand; nil when not
   def get_badge
     ids = pilgrim_badge_ids
-    badge = get_by_id(ids)
+    badge = get_by_id(ids) { taken_record(PILGRIM_BADGE_NOUN, label: 'pilgrim badge') }
     if badge.nil? && (ids.nil? || carried_out_of_reach?('badge') { |item| pilgrim_badge?(item) })
       reply = DRC.bput('get my pilgrim badge', '^You get', '^I could not find', '^What were you referring to')
       badge = 'pilgrim badge' if reply == 'You get'
@@ -4575,7 +4711,7 @@ class TheurgyActions
 
     incense = get_incense
     unless incense
-      DRCI.stow_hands
+      stow_incense_hands
       return false
     end
 
@@ -4643,12 +4779,14 @@ class TheurgyActions
     # place left to try; there are no ids to try.
     flint = nil
     unless at_hand?('flint')
-      DRC.bput('lower my incense to ground', '^[^"]*?You')
+      # Noted before LOWER, so a run killed while it waits still names the
+      # incense left on the ground (nothing is said while it is in a hand).
       self.incense_on_ground = incense
+      DRC.bput('lower my incense to ground', '^[^"]*?You')
       flint = get_supply('flint', 'the incense ritual', ids: [])
       unless flint
         put_incense_away(incense, on_ground: !pick_up_incense(incense))
-        DRCI.stow_hands
+        stow_incense_hands
         return false
       end
     end
@@ -4681,9 +4819,43 @@ class TheurgyActions
     snuffed = lit != false
     fput 'snuff incense' if snuffed
     put_incense_away(incense, snuffed: snuffed, on_ground: on_ground)
-    DRCI.stow_hands
+    stow_incense_hands
     pause 1
     waved
+  end
+
+  # Ends the incense ritual's hand work: puts the flint_lighter theurgy got
+  # for it ({#get_lighter}) back in the supply container
+  # ({#put_flint_lighter_back}), then stows what the hands still hold, so
+  # the lighter doesn't go wherever STOW puts it.
+  #
+  # @return [void]
+  # @note Sends PUT for a flint_lighter theurgy got and still holds, then
+  #   STOW.
+  def stow_incense_hands
+    put_flint_lighter_back
+    DRCI.stow_hands
+  end
+
+  # Puts the flint_lighter theurgy got this run ({#get_lighter}, recorded
+  # by {#took_out}) back in the supply container while a hand holds it,
+  # saying so when the PUT fails (the stow that follows then takes it).
+  # One the player already held is not recorded, and is left to the stow,
+  # as before.
+  #
+  # @return [void]
+  # @note Sends PUT, or nothing when no lighter theurgy got is in hand.
+  def put_flint_lighter_back
+    held = DRCI.held_ids
+    supplies_taken.each do |ref, supply|
+      next unless supply[:name] == @flint_lighter && supply[:put_in] == :supply
+
+      id = ref.start_with?('#') ? ref.delete_prefix('#') : DRCI.held_id(supply[:name])
+      next unless id && held.include?(id)
+      next if DRCI.put_away_item?("##{id}", supply_ref)
+
+      say("couldn't put your #{supply[:label]} back in #{taken_supply_place(:supply)}; it goes wherever STOW puts it.")
+    end
   end
 
   # The theurgy_lighter setting with surrounding blanks dropped.
@@ -4772,7 +4944,10 @@ class TheurgyActions
     ids = bag_ids + ((carried_ids(name) || []) - bag_ids)
     by_name = @snapshot.nil? || carried_out_of_reach?(name)
     unless hands_full?
-      ref = get_by_id(ids)
+      ref = get_by_id(ids) do |id|
+        put_in = parent_ref(id)
+        taken_record(name, put_in: put_in == supply_ref ? :supply : put_in, label: "#{name} (#{THEURGY_LIGHTER_SETTING})")
+      end
       lighter = if ref
                   { ref: ref, put_in: parent_ref(ref.delete_prefix('#')) }
                 elsif by_name && (got = got_by_name(name, held_before: held_before, reached_held: true) { DRCI.get_item?(name, supply_ref) })
@@ -4837,15 +5012,16 @@ class TheurgyActions
 
   # Gets the flint_lighter into a hand, to strike the flint on: nothing when
   # one is in hand already (by the ids theurgy knows for it,
-  # {#held_setting_id}; with no read, the setting as written); by the id
+  # {#held_setting_id}; with no read, the setting with each "." read as a space); by the id
   # the startup read lists, so one on the floor is never picked up; by
   # name, as before, with no read or one only a get by name reaches
   # ({#flint_lighter_by_name}; GET's "You are already holding that." is
   # one in hand already). With both hands full, sends no
   # GET and says so. With flint_lighter unset, says so and gets nothing:
   # the lighting goes ahead with what the hands hold. A lighter got is
-  # recorded ({#took_out}) to be stowed however the run ends, as the
-  # ritual stows it; one already in hand is not.
+  # recorded ({#took_out}) to go back in the supply container, by the
+  # ritual ({#stow_incense_hands}) or however the run ends; one already in
+  # hand is not.
   #
   # @return [Boolean] true when the lighter is in hand, or none is set;
   #   false when it could not be got (message printed)
@@ -4860,7 +5036,8 @@ class TheurgyActions
 
     ids = carried_ids(@flint_lighter)
     by_name = ids.nil? || carried_out_of_reach?(@flint_lighter)
-    ref = !hands_full? && (get_by_id(ids) || (by_name && flint_lighter_by_name))
+    lighter_record = taken_record(@flint_lighter, label: "#{@flint_lighter} (#{LIGHTER_SETTING})")
+    ref = !hands_full? && (get_by_id(ids) { lighter_record } || (by_name && flint_lighter_by_name))
     return true if ref == :held
 
     if ref
@@ -4941,7 +5118,8 @@ class TheurgyActions
 
   # Lights the incense with flint (LIGHT MY INCENSE WITH FLINT): again while
   # a strike lights nothing ({LIGHT_FIZZLED}), at most {LIGHT_ATTEMPTS}
-  # times. Only LIGHT's own line ({INCENSE_LIT}) counts as lit; only a
+  # times. Only LIGHT's own line ({INCENSE_LIT}), or its line for incense
+  # burning already ({INCENSE_ALREADY_LIT}), counts as lit; only a
   # strike that lit nothing or a refusal ({LIGHT_REFUSALS}) proves it unlit.
   #
   # @return [Boolean, nil] true when lit; false when proven unlit; nil when
@@ -4954,7 +5132,7 @@ class TheurgyActions
     LIGHT_ATTEMPTS.times do
       reply = DRC.bput('light my incense with flint', *LIGHT_REPLIES).to_s
       waitrt?
-      return true if INCENSE_LIT.match?(reply)
+      return true if INCENSE_LIT.match?(reply) || INCENSE_ALREADY_LIT.match?(reply)
       break unless reply.casecmp?(LIGHT_FIZZLED)
     end
     fizzled = reply.casecmp?(LIGHT_FIZZLED)
@@ -5041,11 +5219,15 @@ class TheurgyActions
     found = if burnt.nil?
               DRCI.inside?('burnt incense', supply_ref) && get_by_name('burnt incense')
             else
-              get_by_id(burnt)
+              get_by_id(burnt) { taken_record('burnt incense', snuff: true) }
             end
-    return get_supply('incense', 'the incense ritual') unless found
-
-    took_out(found, 'burnt incense', snuff: true)
+    if found
+      took_out(found, 'burnt incense', snuff: true)
+    elsif (found = get_supply('incense', 'the incense ritual'))
+      # Fresh incense burns once lit too, so it is snuffed before it goes
+      # back however the run ends.
+      took_out(found, 'incense', snuff: true)
+    end
     found
   end
 
@@ -5064,11 +5246,13 @@ class TheurgyActions
   end
 
   # Blesses a wine from the supply container (got by id, see
-  # {#get_supply}) and pours it on the altar or prayer mat. Needs Bless:
-  # without it, refuses before walking. Kneels first, on the mat or at the
-  # altar alike ({#kneel_at_worship_target?}): the mat is a portable altar
-  # for devotions (the user, 2026-12-30). When the kneel or Bless fails,
-  # puts the wine back unpoured (POUR refuses unblessed wine).
+  # {#get_supply}) when Bless is known, and pours it on the altar or prayer
+  # mat. Where the hometown's wine needs Bless ({#wine_needs_bless?}), an
+  # unknown Bless refuses before walking, and a failed one puts the wine
+  # back unpoured (POUR refuses unblessed wine); elsewhere the wine pours
+  # without it. Kneels first, on the mat or at the altar alike
+  # ({#kneel_at_worship_target?}): the mat is a portable altar for devotions
+  # (the user, 2026-12-30). When the kneel fails, puts the wine back.
   #
   # On the mat the pour counts only on POUR's own line ({POURED}); at the
   # altar, whose line for blessed wine no log holds yet, on anything but a
@@ -5079,14 +5263,15 @@ class TheurgyActions
   # it ({#put_supply_back}).
   #
   # @return [Boolean] true when poured ({#poured?}); false when Bless is
-  #   unknown or fails, the wine can't be got, the walk to the altar fails
+  #   unknown or fails where the wine needs it, the wine can't be got, the walk to the altar fails
   #   or the prayer mat can't be laid out ({#walk_to_altar_or_prayer_mat}),
   #   the kneel doesn't work, or POUR is refused, or on the mat gets no
   #   line theurgy knows (message printed)
   # @note Sends a walk (or the mat's UNROLL), GET, STAND when needed, KNEEL,
   #   the Bless cast, POUR, STAND and PUT.
   def wine
-    unless spell_known?('Bless')
+    bless = spell_known?('Bless')
+    if !bless && wine_needs_bless?
       say(WINE_WITHOUT_BLESS)
       return false
     end
@@ -5101,12 +5286,14 @@ class TheurgyActions
       return false
     end
 
-    blessed = cast_bless('my wine')
-    unless blessed
-      say("Bless on the wine failed; not pouring it, it goes back in your #{@theurgy_supply_container}.")
-      DRC.fix_standing
-      put_supply_back(wine, 'wine', 'the wine ritual')
-      return false
+    if bless && !cast_bless('my wine')
+      if wine_needs_bless?
+        say("Bless on the wine failed; not pouring it, it goes back in your #{@theurgy_supply_container}.")
+        DRC.fix_standing
+        put_supply_back(wine, 'wine', 'the wine ritual')
+        return false
+      end
+      say("Bless on the wine failed; pouring it anyway, as #{town_name}'s wine shop sells wine that needs no blessing.")
     end
 
     reply = DRC.bput("pour wine on #{worship_target}", *POUR_REPLIES).to_s
@@ -5122,6 +5309,22 @@ class TheurgyActions
           end
     say("ending the wine ritual: #{why} (#{game_said(reply)}).")
     false
+  end
+
+  # Whether the wine ritual needs Bless: the hometown's wine shop says its
+  # wine needs blessing (base-theurgy.yaml needs_bless: Shard's tavern silver
+  # wine and the Boar Clan and Hibarnhvidar wine). Deep red and sacramental
+  # wine, which the Crossing and Riverhaven cleric shops sell, pour as they
+  # are (Elanthipedia's Clerical rituals page; logged mat pours of deep red
+  # wine follow a Bless that changed nothing); Bless is for wine from other
+  # sources. The other towns base-theurgy.yaml names no needs_bless for are
+  # taken at its word. In a town with no wine shop, the wine carried pours
+  # unblessed, as on main; POUR's refusal says when it needed Bless
+  # ({POUR_UNBLESSED}).
+  #
+  # @return [Boolean]
+  def wine_needs_bless?
+    @data.dig('wine_shop', 'needs_bless') ? true : false
   end
 
   # Whether POUR's reply says the wine was poured. On the prayer mat only
@@ -5456,8 +5659,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.22 ==").
-  VERSION = '1.0.22'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.23 ==").
+  VERSION = '1.0.23'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
@@ -5526,8 +5729,9 @@ class Theurgy
   # tried now is left (TheurgyActions#steps_remain?), and a shut conduit
   # did not open within the bounded wait for it
   # (TheurgyActions#waited_for_conduit?), or the Theurgy exp threshold is
-  # reached; then says which communes a shut conduit held back
-  # (TheurgyActions#report_communes_held_back), puts back any supply still
+  # reached (checked first, so a run at its threshold doesn't wait for the
+  # conduit); then, unless the threshold ended it, says which communes a
+  # shut conduit held back (TheurgyActions#report_communes_held_back); puts back any supply still
   # in hand ({#put_supplies_back_once}), rolls up the prayer mat and sends
   # the closing COMMUNE.
   #
@@ -5564,8 +5768,8 @@ class Theurgy
 
     pray
     @actions.buy_supplies
-    @actions.perform_next_action while (@actions.steps_remain? || @actions.waited_for_conduit?) && should_continue?
-    @actions.report_communes_held_back
+    @actions.perform_next_action while should_continue? && (@actions.steps_remain? || @actions.waited_for_conduit?)
+    @actions.report_communes_held_back if should_continue?
     put_supplies_back_once
     roll_up_mat_once
 

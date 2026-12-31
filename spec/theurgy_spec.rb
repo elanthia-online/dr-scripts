@@ -1748,6 +1748,26 @@ RSpec.describe TheurgyActions do
         ).once
       end
 
+      # A quoted number ('3') compared with a count raised ArgumentError
+      # while starting, and since layer 06 restocks every supply the setting
+      # names, it did so for oil with no Kertigen planned too.
+      it 'says which value it ignores, counts it as 1 and starts, when a min or target is quoted' do
+        settings.theurgy_supply_levels = { 'oil' => { 'min' => '3', 'target' => '4' }, 'wine' => { 'min' => 2, 'target' => nil } }
+
+        actions = nil
+        expect { actions = described_class.new(settings) }.not_to raise_error
+
+        expect(item_info(actions)['oil']).to include(restock: true, target: 1)
+        expect(item_info(actions)['wine']).to include(restock: true, target: 1)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: ignoring the min of the oil entry of theurgy_supply_levels (\"3\"): it should be a whole number, written without quotes; oil counts as min 1."
+        ).once
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: ignoring the target of the oil entry of theurgy_supply_levels (\"4\"): it should be a whole number, written without quotes; oil counts as target 1."
+        ).once
+        expect(DRC).not_to have_received(:message).with(/the (min|target) of the wine entry/)
+      end
+
       it 'says once that it ignores the whole setting, and the shape it wants, when it is not supplies by name' do
         settings.theurgy_supply_levels = ['wine']
 
@@ -2032,8 +2052,10 @@ RSpec.describe TheurgyActions do
 
       before do
         $test_data.theurgy = {
+          # Shard's wine needs Bless (base-theurgy.yaml), as its oil does.
           'Shard'              => { 'altar'      => { 'id' => 1 }, 'incense_shop' => { 'id' => 2, 'price' => 10 },
-                                    'flint_shop' => { 'id' => 3, 'price' => 10 }, 'wine_shop' => { 'id' => 4, 'price' => 10 },
+                                    'flint_shop' => { 'id' => 3, 'price' => 10 },
+                                    'wine_shop'  => { 'id' => 4, 'price' => 10, 'needs_bless' => true },
                                     'oil_shop'   => { 'id' => 5, 'price' => 90, 'needs_bless' => true } },
           'immortal_to_aspect' => {}
         }
@@ -2060,6 +2082,18 @@ RSpec.describe TheurgyActions do
         expect(planned_rituals(actions)).not_to include(:wine)
         expect(planned_rituals(actions)).to include(:kiss_altar, :incense)
         expect(DRC).to have_received(:message).with("Theurgy: skipping the wine ritual: it needs Bless, which you don't know.")
+      end
+
+      # Crossing's wine shop (deep red wine) has no needs_bless in
+      # base-theurgy.yaml: it pours as it is, so the ritual stays.
+      it 'keeps the wine ritual without Bless where the wine shop sells wine that needs no blessing' do
+        DRSpells._set_known_spells({})
+        $test_data.theurgy['Shard']['wine_shop'].delete('needs_bless')
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).to include(:wine)
+        expect(DRC).not_to have_received(:message).with(/skipping the wine ritual/)
       end
 
       it 'keeps the wine ritual when Bless is a known spell' do
@@ -2247,11 +2281,15 @@ RSpec.describe TheurgyActions do
     end
 
     describe '#wine' do
+      # Shard's wine shop, as base-theurgy.yaml has it: its wine needs Bless.
+      let(:town_data) { { 'wine_shop' => { 'id' => 9753, 'price' => 35, 'needs_bless' => true } } }
       let(:actions) do
         described_class.allocate.tap do |a|
           a.instance_variable_set(:@settings, OpenStruct.new)
           a.instance_variable_set(:@theurgy_supply_container, "traveler's pack")
           a.instance_variable_set(:@prayer_mat, 'prayer tapestry')
+          a.instance_variable_set(:@data, town_data)
+          a.instance_variable_set(:@hometown, 'Shard')
         end
       end
 
@@ -2309,6 +2347,46 @@ RSpec.describe TheurgyActions do
         expect(DRCI).to have_received(:put_away_item?).with('wine', "traveler's pack")
         expect(DRC).to have_received(:fix_standing).twice
         expect(DRC).to have_received(:message).with("Theurgy: Bless on the wine failed; not pouring it, it goes back in your traveler's pack.")
+      end
+
+      # Crossing's wine shop has no needs_bless (deep red wine, which pours
+      # as it is): Bless is neither needed nor waited on.
+      describe 'where the wine shop sells wine that needs no blessing' do
+        let(:town_data) { { 'wine_shop' => { 'id' => 19_073, 'price' => 250, 'parts' => 5 } } }
+
+        before { actions.instance_variable_set(:@hometown, 'Crossing') }
+
+        it 'pours the wine without Bless when Bless is not a known spell' do
+          DRSpells._set_known_spells({})
+          allow(DRCA).to receive(:cast_spell)
+
+          expect(actions.wine).to be(true)
+
+          expect(DRCA).not_to have_received(:cast_spell)
+          expect(DRC).to have_received(:bput).with('pour wine on prayer tapestry', any_args)
+          expect(DRC).not_to have_received(:message).with(/skipping the wine ritual/)
+        end
+
+        it 'still pours, and says so, when a known Bless does not cast' do
+          DRSpells._set_known_spells({ 'Bless' => true })
+          allow(DRCA).to receive(:cast_spell).and_return(nil)
+
+          expect(actions.wine).to be(true)
+
+          expect(DRC).to have_received(:bput).with('pour wine on prayer tapestry', any_args)
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: Bless on the wine failed; pouring it anyway, as Crossing's wine shop sells wine that needs no blessing."
+          )
+        end
+
+        it 'pours without Bless in a town with no wine shop, as before' do
+          actions.instance_variable_set(:@data, {})
+          DRSpells._set_known_spells({})
+
+          expect(actions.wine).to be(true)
+
+          expect(DRC).to have_received(:bput).with('pour wine on prayer tapestry', any_args)
+        end
       end
     end
 
@@ -2781,6 +2859,26 @@ RSpec.describe TheurgyActions do
         actions = described_class.new(settings)
 
         expect(item_info(actions)['wine'][:count]).to eq(3)
+      end
+
+      # lich-5 takes a basket for a trash can by its noun (DRCI.trash_storage),
+      # so DRCI.carried_named lists nothing in it: the read would count every
+      # supply 0 and shopping would buy what is already there. Its contents
+      # are counted by name instead.
+      it 'counts by name, and says why, when the supply container is one lich takes for a trash can (a basket)' do
+        settings.theurgy_supply_container = 'wicker basket'
+        $worn_items = [OpenStruct.new(id: '70004', noun: 'basket', name: 'wicker basket')]
+        basket = feed_bag(id: '70004', long: 'a wicker basket')
+        feed_lists(basket, feed_item('80002', 'a flute of silver wine', parent: basket))
+        allow(DRCI).to receive(:count_items_in_container).with('wine', 'wicker basket').and_return(1)
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine'][:count]).to eq(1)
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: Lich counts a basket as a trash can, so the inventory feed lists nothing in your wicker basket ' \
+          '(theurgy_supply_container); looking for supplies by name instead.'
+        ).once
       end
 
       it 'says the supply setting is not set, and counts by name, when it is blank' do
@@ -3573,6 +3671,53 @@ RSpec.describe TheurgyActions do
           expect(DRCI).not_to have_received(:get_item?)
         end
 
+        # A kill while REMOVE waits for its reply left the badge in hand and
+        # unworn: it was recorded only after the reply.
+        it 'records the worn badge, to be worn again, before REMOVE by id is sent' do
+          feed_shows(feed_item('80031', "a pilgrim's badge", parent: nil, relation: 'worn', noun: 'badge'))
+          recorded = :unset
+          allow(DRC).to receive(:bput).with('remove #80031', any_args) do
+            recorded = actions.supplies_taken['#80031']&.dup
+            'You take off'
+          end
+          allow(DRC).to receive(:bput).with('wear #80031', any_args).and_return('You put on a')
+
+          actions.pray_badge
+
+          expect(recorded).to eq(name: 'badge', label: 'pilgrim badge', put_in: :wear, snuff: false)
+        end
+
+        it 'records the carried badge before GET by id is sent, and a failed GET leaves no record' do
+          feed_shows(feed_item('80010', "a pilgrim's badge", parent: pack), feed_item('80011', "a pilgrim's badge", parent: pack))
+          recorded = {}
+          allow(DRCI).to receive(:get_item?) do |ref, *|
+            recorded[ref] = actions.supplies_taken[ref]&.dup
+            ref == '#80011'
+          end
+          allow(DRCI).to receive(:exists?).with('#80010').and_return(true)
+
+          actions.pray_badge
+
+          expect(recorded['#80010']).to eq(name: 'badge', label: 'pilgrim badge', put_in: :supply, snuff: false)
+          expect(actions.supplies_taken).not_to have_key('#80010')
+          expect(actions.supplies_taken).to have_key('#80011')
+        end
+
+        # The player's own item, in hand before the GET, must not be put
+        # away by the clean-up as if theurgy had taken it out.
+        it 'records no id that was already in a hand before the GET' do
+          allow(DRCI).to receive(:held_ids).and_return(['80010'])
+          recorded = :unset
+          allow(DRCI).to receive(:get_item?).with('#80010') do
+            recorded = actions.supplies_taken.key?('#80010')
+            true
+          end
+
+          actions.get_by_id(['80010']) { actions.taken_record('badge') }
+
+          expect(recorded).to be(false)
+        end
+
         it "doesn't pray, and says so, when the worn badge won't come off by id" do
           feed_shows(feed_item('80031', "a pilgrim's badge", parent: nil, relation: 'worn', noun: 'badge'))
           allow(DRC).to receive(:bput).with('remove #80031', any_args).and_return('')
@@ -3836,6 +3981,82 @@ RSpec.describe TheurgyActions do
           expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
         end
 
+        # The ritual ended in STOW, so on a normal run the flint_lighter it
+        # got went wherever STOW puts it, not back in the supply container.
+        it 'puts the flint_lighter it got back in the supply container by id before it stows the hands' do
+          feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack), feed_item('80006', 'a piece of black flint', parent: pack))
+          allow(DRCI).to receive(:get_item?).with('#80012') do
+            holds_pasabas
+            true
+          end
+          allow(DRCI).to receive(:put_away_item?).with('#80012', '#70001') do
+            $right_hand = nil
+            true
+          end
+
+          expect(actions.incense).to be(true)
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80012', '#70001').once.ordered
+          expect(DRCI).to have_received(:stow_hands).ordered
+          expect(DRCI).not_to have_received(:put_away_item?).with('#80012')
+        end
+
+        it 'leaves a flint_lighter that was already in hand to the stow, as before' do
+          holds_pasabas
+          feed_shows(feed_held('80012', "a scarlet glaes pasabas inlaid with Eth'ral'khh symbols", noun: 'pasabas'),
+                     feed_item('80001', 'some burnt incense', parent: pack), feed_item('80006', 'a piece of black flint', parent: pack))
+
+          expect(actions.incense).to be(true)
+
+          expect(DRCI).not_to have_received(:put_away_item?).with('#80012', anything)
+          expect(DRCI).to have_received(:stow_hands)
+        end
+
+        it 'says so when the flint_lighter it got cannot be put back in the supply container' do
+          feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack), feed_item('80006', 'a piece of black flint', parent: pack))
+          allow(DRCI).to receive(:get_item?).with('#80012') do
+            holds_pasabas
+            true
+          end
+          allow(DRCI).to receive(:put_away_item?).with('#80012', '#70001').and_return(false)
+
+          actions.incense
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't put your pasabas (flint_lighter) back in your traveler's pack (theurgy_supply_container); it goes wherever STOW puts it."
+          )
+        end
+
+        # A kill while a GET by id waits for its reply left the item in
+        # hand: it was recorded only after the reply.
+        it 'records the lighter and the incense it gets by id before each GET is sent' do
+          feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack), feed_item('80006', 'a piece of black flint', parent: pack))
+          recorded = {}
+          allow(DRCI).to receive(:get_item?) do |ref, *|
+            recorded[ref] = actions.supplies_taken[ref]&.dup
+            true
+          end
+
+          actions.incense
+
+          expect(recorded['#80012']).to eq(name: 'pasabas', label: 'pasabas (flint_lighter)', put_in: :supply, snuff: false)
+          expect(recorded['#80001']).to eq(name: 'burnt incense', label: 'burnt incense', put_in: :supply, snuff: true)
+        end
+
+        it 'notes the incense as on the ground before LOWER is sent' do
+          feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack))
+          allow(DRCI).to receive(:exists?).with('flint').and_return(false)
+          noted = :unset
+          allow(DRC).to receive(:bput).with('lower my incense to ground', any_args) do
+            noted = actions.incense_on_ground
+            'You lower'
+          end
+
+          actions.incense
+
+          expect(noted).to eq('#80001')
+        end
+
         it 'picks the lowered incense up by id, puts it back and lights nothing when no flint can be got' do
           feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack))
           allow(DRCI).to receive(:exists?).with('flint').and_return(false)
@@ -3876,6 +4097,29 @@ RSpec.describe TheurgyActions do
           )
           expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
           expect(DRCI).to have_received(:stow_hands)
+        end
+
+        # A kill with lit fresh incense in hand put it back unsnuffed: only
+        # the burnt stack was recorded to be snuffed.
+        it 'records fresh incense to be snuffed before it goes back however the run ends' do
+          feed_shows(pasabas, feed_item('80009', 'some incense', parent: pack), feed_item('80006', 'a piece of black flint', parent: pack))
+
+          actions.incense
+
+          expect(actions.supplies_taken['#80009']).to include(snuff: true)
+        end
+
+        # Verbatim (player log, 2025-02-19 15:03:47): LIGHT on incense got
+        # from the pack still burning. It burns, so it is waved.
+        it 'waves incense LIGHT says is already lit' do
+          feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack), feed_item('80006', 'a piece of black flint', parent: pack))
+          allow(DRC).to receive(:bput).with('light my incense with flint', any_args).and_return('But the fragrant incense is already lit.')
+
+          expect(actions.incense).to be(true)
+
+          expect(DRC).to have_received(:bput).with('light my incense with flint', any_args).once
+          expect(DRC).to have_received(:bput).with('wave incense at altar', any_args)
+          expect(DRC).not_to have_received(:message).with(/did not light/)
         end
 
         it 'gets the burnt stack before the fresh incense, whatever order the feed lists them in' do
@@ -4577,7 +4821,20 @@ RSpec.describe TheurgyActions do
             expect(actions.incense).to be(true)
 
             expect(DRCI).not_to have_received(:get_item?).with('#80020')
+            # Both forms: a PUT into a container, and the one-argument STOW.
             expect(DRCI).not_to have_received(:put_away_item?).with('#80020', anything)
+            expect(DRCI).not_to have_received(:put_away_item?).with('#80020')
+          end
+
+          # With no read, the hands decide by name, and DRCI.held_id knows no
+          # dot form: "golden.crocodile" matched no held crocodile.
+          it 'knows a dot-form theurgy_lighter already in hand when the feed is silent' do
+            actions.instance_variable_set(:@snapshot, nil)
+            $right_hand = 'small golden crocodile'
+            $hand_ids = { 'small golden crocodile' => '80020' }
+            $hand_nouns = { 'small golden crocodile' => 'crocodile' }
+
+            expect(actions.held_setting_id('golden.crocodile')).to eq('80020')
           end
 
           it 'says so and still waves when the crocodile cannot be put back' do
@@ -5555,7 +5812,53 @@ RSpec.describe TheurgyActions do
             expect(actions).not_to have_received(:safe_walk_to)
             expect(DRCT).not_to have_received(:buy_item)
             expect(DRC).to have_received(:message).with(
-              "Theurgy: not shopping: couldn't get 140 copper on hand in Shard to buy wine; nothing bought."
+              "Theurgy: not shopping: couldn't get 140 copper on hand in Shard to buy wine (140 copper); nothing bought."
+            )
+          end
+
+          # One dear supply used to stop all shopping: golden parchment at
+          # 6000 copper with 3000 on hand bought neither it nor the cheap
+          # supplies, every run. The dearest are left out, by the copper on
+          # hand after the withdrawals (one WEALTH, no more bank trips).
+          it 'leaves out the dearest supply, says so, and buys the rest when the bank cannot cover all of them' do
+            actions.instance_variable_set(:@item_info, {
+              'wine'             => { name: 'wine', shop: { 'id' => 9753, 'price' => 35 }, parts: 1, count: 0, restock: true, target: 1 },
+              'golden parchment' => { name: 'golden parchment', shop: { 'id' => 5735, 'price' => 6000 }, parts: 1, count: 0,
+                                      restock: true, target: 1 },
+              'flint'            => { name: 'flint', shop: { 'id' => 8265, 'price' => 150 }, parts: 1, count: 0, restock: true, target: 1 }
+            })
+            allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+            allow(DRCM).to receive(:wealth).with('Shard').and_return(3000)
+            allow(actions).to receive(:buy_supply)
+
+            actions.buy_supplies
+
+            # In supplies_to_buy's order (by shop id), the dear one left out.
+            expect(actions).to have_received(:buy_supply).with(hash_including(name: 'flint')).ordered
+            expect(actions).to have_received(:buy_supply).with(hash_including(name: 'wine')).ordered
+            expect(actions).not_to have_received(:buy_supply).with(hash_including(name: 'golden parchment'))
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: couldn't get 6185 copper on hand in Shard for every supply; not buying golden parchment (6000 copper), " \
+              'buying the rest with the 3000 copper on hand.'
+            )
+          end
+
+          it 'leaves out supplies, dearest first, until the rest fit the copper on hand' do
+            actions.instance_variable_set(:@item_info, {
+              'wine'  => { name: 'wine', shop: { 'id' => 9753, 'price' => 35 }, parts: 1, count: 0, restock: true, target: 1 },
+              'flint' => { name: 'flint', shop: { 'id' => 8265, 'price' => 150 }, parts: 1, count: 0, restock: true, target: 2 }
+            })
+            allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+            allow(DRCM).to receive(:wealth).with('Shard').and_return(100)
+            allow(actions).to receive(:buy_supply)
+
+            actions.buy_supplies
+
+            expect(actions).to have_received(:buy_supply).with(hash_including(name: 'wine')).once
+            expect(actions).not_to have_received(:buy_supply).with(hash_including(name: 'flint'))
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: couldn't get 335 copper on hand in Shard for every supply; not buying flint (300 copper), " \
+              'buying the rest with the 100 copper on hand.'
             )
           end
 
@@ -7812,32 +8115,47 @@ RSpec.describe TheurgyActions do
           expect(actions.supplies_taken).to be_empty
         end
 
-        it 'keeps a theurgy_lighter "golden.crocodile" already in hand when, with no read, the GET from the supply container counts it got' do
+        # With no read, the hands are matched by the setting with each "."
+        # read as a space, so the held crocodile is known without a GET.
+        it 'keeps a theurgy_lighter "golden.crocodile" already in hand, with no read, and sends no GET for it' do
           actions.instance_variable_set(:@theurgy_lighter, 'golden.crocodile')
           actions.instance_variable_set(:@snapshot, nil)
           holds('small golden crocodile', '80020', noun: 'crocodile')
 
           expect(actions.get_theurgy_lighter).to eq(ref: '#80020', put_in: :keep)
 
-          expect(DRCI).to have_received(:get_item?).with('golden.crocodile', '#70001')
+          expect(DRCI).not_to have_received(:get_item?)
           expect(actions.supplies_taken).to be_empty
         end
 
-        # "You are already holding that." is GET's reply for an item in
-        # hand (player log, 2026-12-20: `get my throwing club`).
-        it 'counts a flint_lighter "glaes.pasabas" already in hand as got when, with no read, the GET says it is held, and records nothing' do
+        it 'counts a flint_lighter "glaes.pasabas" already in hand as got, with no read, sends no GET and records nothing' do
           actions.instance_variable_set(:@flint_lighter, 'glaes.pasabas')
           actions.instance_variable_set(:@snapshot, nil)
           holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
-          allow(DRC).to receive(:bput).with('get glaes.pasabas', any_args).and_return('You are already holding that.')
 
           expect(actions.get_lighter).to be(true)
 
-          expect(DRC).to have_received(:bput).with('get glaes.pasabas', any_args) do |*args|
+          expect(DRC).not_to have_received(:bput).with(/^get/, any_args)
+          expect(actions.supplies_taken).to be_empty
+          expect(DRC).not_to have_received(:message).with(/skipping the incense ritual/)
+        end
+
+        # "You are already holding that." is GET's reply for an item in
+        # hand (player log, 2026-12-20: `get my throwing club`): a held
+        # lighter the hands' name check misses (a shortened noun, "pasa",
+        # which the game takes) still counts as got.
+        it 'counts a flint_lighter "glaes.pasa" as got, recording nothing, when with no read the GET says it is held' do
+          actions.instance_variable_set(:@flint_lighter, 'glaes.pasa')
+          actions.instance_variable_set(:@snapshot, nil)
+          holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
+          allow(DRC).to receive(:bput).with('get glaes.pasa', any_args).and_return('You are already holding that.')
+
+          expect(actions.get_lighter).to be(true)
+
+          expect(DRC).to have_received(:bput).with('get glaes.pasa', any_args) do |*args|
             expect(args).to include('^You are already holding')
           end
           expect(actions.supplies_taken).to be_empty
-          expect(DRC).not_to have_received(:message).with(/skipping the incense ritual/)
         end
 
         it 'gets no flint_lighter "glaes.pasabas" theurgy got this run and still holds, with no read' do
@@ -7922,6 +8240,25 @@ RSpec.describe TheurgyActions do
           actions = described_class.new(settings)
 
           expect(actions.mat_ids).to eq(['80050'])
+        end
+
+        # DRCI.carried_named lists nothing inside a container lich-5 takes
+        # for a trash can by its noun (a basket), so the read can't say the
+        # mat is missing there: the mat is got by name and its rituals stay.
+        # (Before, the shortened-noun check happened to give nil here too.)
+        it 'keeps the mat rituals, for a get by name, when the prayer_mat_container is a basket' do
+          worn_basket = OpenStruct.new(id: '70006', noun: 'basket', name: 'wicker basket')
+          basket = feed_bag(id: '70006', long: 'a wicker basket')
+          $worn_items = [worn_pack, worn_basket]
+          settings.prayer_mat_container = 'wicker basket'
+          feed_lists(pack, basket,
+                     feed_item('80050', 'a midnight-blue nightsilk prayer tapestry with elegant black fringe', parent: basket, noun: 'tapestry'))
+
+          actions = described_class.new(settings)
+
+          expect(actions.mat_ids).to be_nil
+          expect(actions.instance_variable_get(:@rituals).map { |r| r[:method] }).to include(:kiss_altar, :dance, :incense, :wine)
+          expect(DRC).not_to have_received(:message).with(/prayer mat/)
         end
 
         it 'keeps the mat rituals for a get by name when the prayer_mat "prayer.tap" shortens the noun the feed lists' do
@@ -8195,6 +8532,20 @@ RSpec.describe TheurgyActions do
           expect(DRC).to have_received(:message).with("Theurgy: ending the study_wall ritual: going 'go stair' did not work.")
           expect(actions).not_to have_received(:matchtimeout)
           expect(actions).not_to have_received(:safe_walk_to).with('5846')
+        end
+
+        # Lich's move (5.27.0 lib/common/move.rb) gives up after 10 seconds
+        # with nil, even while a slow climb is still under way; the room
+        # line that comes later decides, as it did before layer 07.
+        it 'finishes the ritual when both stair moves give up (nil) and each room line comes later' do
+          allow(actions).to receive(:move).with('go stair').and_return(nil, nil)
+          allow(actions).to receive(:matchtimeout).and_return('(game line)')
+
+          expect(actions.study_wall).to be(true)
+
+          expect(actions).to have_received(:matchtimeout).with(120, '^[^"]*?Four beautifully detailed figures').once
+          expect(actions).to have_received(:matchtimeout).with(120, '^[^"]*?A low relief has been carefully carved').once
+          expect(DRC).not_to have_received(:message).with(/go stair/)
         end
 
         it 'gives up after 120 seconds, and says so, when the stairway line never shows' do
@@ -8489,6 +8840,27 @@ RSpec.describe TheurgyActions do
         expect(DRC).to have_received(:message).with(
           'Theurgy: skipping the Tamsine commune: COMMUNE SENSE says you communed with Tamsine too recently.'
         ).once
+      end
+
+      # The other startup drops forget the supplies only the dropped step
+      # used (drop_supplies_only_for); this one didn't, so Shard oil (90
+      # copper, base-theurgy.yaml) was still bought for a skipped Kertigen.
+      it 'buys no oil for a Kertigen COMMUNE SENSE says you completed too recently' do
+        sense_says(recent_communes: ['Kertigen'])
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq([:tamsine])
+        expect(actions.instance_variable_get(:@item_info)).not_to have_key('oil')
+      end
+
+      it 'still buys oil for a too-recent Kertigen when theurgy_supply_levels names it' do
+        settings.theurgy_supply_levels = { 'oil' => { 'min' => 1, 'target' => 1 } }
+        sense_says(recent_communes: ['Kertigen'])
+
+        actions = described_class.new(settings)
+
+        expect(actions.instance_variable_get(:@item_info)).to have_key('oil')
       end
 
       it 'holds every commune back, and says why, when COMMUNE SENSE says no divine conduit can be opened yet' do
@@ -8969,6 +9341,36 @@ RSpec.describe TheurgyActions do
           'Theurgy: skipping the Truffenyi commune: Truffenyi answered, but no orb is in your right hand.'
         ).once
         expect(planned).to eq([])
+      end
+
+      # An answer takes the offered berries; the GET and PUT that follow
+      # then fail, and "check your hands" after the right message was false.
+      it 'says nothing of putting the taffelberries back after Truffenyi answered and took them' do
+        allow(actions).to receive(:in_supply_container?).and_return(true)
+        allow(actions).to receive(:get_supply).and_return('#123')
+        allow(actions).to receive(:put_supply).and_return(false)
+        allow(DRCI).to receive(:in_hands?).with('#123').and_return(false)
+        allow(DRC).to receive(:right_hand).and_return(nil)
+        game_replies(actions, 'commune truffenyi', 'The power of Truffenyi has answered your prayer.')
+        actions.instance_variable_set(:@communes, [truffenyi])
+
+        expect(actions.perform_commune(truffenyi)).to be(false)
+
+        expect(DRC).not_to have_received(:message).with(/couldn't put your taffelberries back/)
+      end
+
+      it 'still says the taffelberries could not be put back when Truffenyi did not answer and they are in hand' do
+        allow(actions).to receive(:in_supply_container?).and_return(true)
+        allow(actions).to receive(:get_supply).and_return('#123')
+        allow(actions).to receive(:put_supply).and_return(false)
+        allow(DRCI).to receive(:in_hands?).with('#123').and_return(true)
+        allow(DRC).to receive(:right_hand).and_return('taffelberries')
+        game_replies(actions, 'commune truffenyi', 'You feel like you have completed this commune too recently.')
+        actions.instance_variable_set(:@communes, [truffenyi])
+
+        actions.perform_commune(truffenyi)
+
+        expect(DRC).to have_received(:message).with(/couldn't put your taffelberries back in your .* after the Truffenyi commune; check your hands\./)
       end
 
       describe "Kertigen's reply" do
@@ -9460,6 +9862,18 @@ RSpec.describe TheurgyActions do
       expect(sent).to eq(['prep bless'])
     end
 
+    # Player logs, 2023-12-27 and 2024-03-04: a refresh of the symbiosis
+    # starts like any portion and ends on this line instead.
+    it 'does not restart a symbiosis refresh that finished during the wait' do
+      register_theurgy_flags
+      status_lines("You have completed 82% of a project about the Resolve symbiosis.  You believe that you're 96% complete with a portion of research about the Resolve symbiosis.  You estimate that you will complete it very soon.")
+      allow(actions).to receive(:pause) { deliver('You finish refreshing your knowledge of the Resolve symbiosis.') }
+
+      actions.with_research_paused { sent_messages << 'prep bless' }
+
+      expect(sent).to eq(['prep bless'])
+    end
+
     # Player log, 2023-12-08: hunting-buddy echoing the line is not
     # the game's line, nor is a player repeating it.
     it 'restarts a symbiosis portion when only a script echo or a player repeats the completion line' do
@@ -9690,7 +10104,7 @@ RSpec.describe Theurgy do
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.22 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.23 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate
@@ -9746,6 +10160,32 @@ RSpec.describe Theurgy do
 
       expect(calls.first).to eq('pray meraud')
       expect(DRC).to have_received(:bput).with('pray meraud', 'meraud')
+    end
+
+    # The conduit wait ran before the exp check: with the rituals done, a
+    # shut conduit and Theurgy at theurgy_exp_threshold, the run stood for
+    # up to 90 seconds, then blamed the conduit.
+    it 'waits for no conduit, and blames none, when Theurgy is at theurgy_exp_threshold' do
+      $test_settings = OpenStruct.new(theurgy_exp_threshold: 33)
+      allow(DRSkill).to receive(:getxp).with('Theurgy').and_return(34)
+      allow(actions).to receive(:steps_remain?).and_return(false)
+
+      run_theurgy(theurgy)
+
+      expect(actions).not_to have_received(:waited_for_conduit?)
+      expect(actions).not_to have_received(:perform_next_action)
+      expect(actions).not_to have_received(:report_communes_held_back)
+    end
+
+    it 'still says which communes a shut conduit held back when the threshold is not reached' do
+      $test_settings = OpenStruct.new(theurgy_exp_threshold: 33)
+      allow(DRSkill).to receive(:getxp).with('Theurgy').and_return(10)
+      allow(actions).to receive(:steps_remain?).and_return(false)
+
+      run_theurgy(theurgy)
+
+      expect(actions).to have_received(:waited_for_conduit?)
+      expect(actions).to have_received(:report_communes_held_back)
     end
   end
 
