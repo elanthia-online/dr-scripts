@@ -97,4 +97,54 @@ RSpec.describe MagicTraining do
       expect(DRCMM).not_to have_received(:update_astral_data).with(moonbeam, anything)
     end
   end
+
+  describe '#attune_if_due' do
+    before do
+      allow(DRCMM).to receive(:update_astral_data) { |data, _settings| data }
+      allow(DRC).to receive(:wait_for_script_to_complete)
+    end
+
+    it 'never runs attunement while the setting is off' do
+      magic_training.train_magics?(%w[Warding])
+
+      expect(DRC).not_to have_received(:wait_for_script_to_complete)
+    end
+
+    context 'with magic_training_attunement on' do
+      before { settings.magic_training_attunement = true }
+
+      it 'runs attunement for one perceive in place before the first cast' do
+        magic_training.train_magics?(%w[Warding])
+
+        expect(DRC).to have_received(:wait_for_script_to_complete).with('attunement', %w[here rooms=1]).ordered
+        expect(DRCA).to have_received(:cast_spells).ordered
+      end
+
+      it 'waits 60 to 65 seconds before the next run' do
+        now = Time.now
+        allow(Time).to receive(:now).and_return(now)
+
+        magic_training.train_magics?(%w[Utility Warding])
+
+        expect(DRC).to have_received(:wait_for_script_to_complete).once
+        expect(magic_training.instance_variable_get(:@next_attunement_at) - now).to be_between(60, 65)
+      end
+
+      it 'runs again once the wait has passed' do
+        magic_training.instance_variable_set(:@next_attunement_at, Time.now - 1)
+
+        magic_training.train_magics?(%w[Warding])
+
+        expect(DRC).to have_received(:wait_for_script_to_complete).once
+      end
+
+      it 'does not run again before the wait has passed' do
+        magic_training.instance_variable_set(:@next_attunement_at, Time.now + 30)
+
+        magic_training.train_magics?(%w[Warding])
+
+        expect(DRC).not_to have_received(:wait_for_script_to_complete)
+      end
+    end
+  end
 end

@@ -925,6 +925,12 @@ lumber_use_packet:
   specific_descriptions:
     chop-wood:
 
+magic_training_attunement:
+  description: Also train attunement while training magic, with one perceive every 60-65 seconds between casts.
+  example: true/false
+  referenced_by:
+    - magic-training
+
 magic_training_room:
   description: Designated room for training magic.
   example: 2866

@@ -831,6 +831,9 @@ town_repairer:
 
 # Set a room for spells training via magic-training script.
 magic_training_room:
+# When true, magic-training also runs attunement for one perceive in
+# magic_training_room every 60-65 seconds, between casts.
+magic_training_attunement: false
 # Spellcasting (and Khri) settings
 use_harness_when_arcana_locked: false
 combat_trainer_buffs_force_cambrinth: true
