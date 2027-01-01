@@ -2,61 +2,231 @@
   Documentation: https://elanthipedia.play.net/Lich_script_repository#tithe
 =end
 
+# Tithes 5 silver at the town's almsbox and, for a Paladin with
+# pray_to_chadatru, prays at Chadatru's altar once an hour.
+#
+# The town is fang_cove_override_town, else hometown. Only Clerics and
+# Paladins tithe unless the script is started as `;tithe force`.
 class TitheActions
+  VERSION = '1.0.0'
+
+  # What one tithe puts in the almsbox.
+  TITHE_AMOUNT = '5 silver'
+
+  # Seconds between a Paladin's tithes.
+  PALADIN_TITHE_COOLDOWN = 4 * 60 * 60
+
+  # Seconds between a Cleric's tithes.
+  CLERIC_TITHE_COOLDOWN = 10 * 60
+
+  # Seconds between Chadatru prayers.
+  CHADATRU_PRAYER_COOLDOWN = 3600
+
+  # Seconds to wait for Chadatru's blessing after PRAY CHADATRU. The blessing
+  # came 29-31 s after the prayer in every prayer of a 2025-01 player log.
+  CHADATRU_BLESSING_TIMEOUT = 60
+
+  # The almsbox took the coins: "You drop 5 silver dokoras into the almsbox
+  # and say a soft prayer as the coins clink in." (player log, 2022-01-04;
+  # the same with kronars, player log, 2022-03-20).
+  PUT_SUCCESS = /^You drop #{TITHE_AMOUNT} \w+ into /
+
+  # Replies to the PUT that end the wait without a tithe. "You'll need to hold
+  # it first." came to the PUT in room 9517, which has no almsbox
+  # (player log, 2022-09-20). No log holds the other
+  # two; they are kept from before. Any reply but PUT_SUCCESS, or none, is no
+  # tithe. No quote may come before a phrase, so another player's speech
+  # does not match.
+  PUT_FAILURES = [/^You'll need to hold it first\./, /^[^"]*?But you do not/, /^[^"]*?attend to thy own woes/].freeze
+
+  # Replies to PRAY CHADATRU. "As you kneel down to pray, you feel your head is
+  # not cleared enough to pay proper respect to Chadatru." starts the prayer
+  # (player log, 2022-07); "You start to pay respect to Chadatru again when
+  # you decide it would be inappropriate so soon." means it is too soon
+  # (player log, 2022-05-31). No quote may come before the phrase, so another
+  # player's speech does not match (as crossing-training's copies, ca782235).
+  PRAY_STARTED = /^[^"]*?As you kneel/
+  PRAY_TOO_SOON = /^[^"]*?decide it would be inappropriate/
+
+  # Replies to KNEEL. "You kneel down upon the ground." (player log, 2022-07);
+  # the other two are kept from before.
+  KNEEL_REPLIES = [/^[^"]*?You kneel/, /^[^"]*?You are already/, /^[^"]*?You rise/].freeze
+
+  # Chadatru's blessing, which ends the prayer: "After clearing your thoughts,
+  # you pray deeply toward Chadatru.  A warm, soothing sensation washes over
+  # your soul." (player logs, 2022-07 and 2025-01). The second
+  # sentence alone also comes from praying with a pilgrim's badge, so the
+  # whole line is matched.
+  CHADATRU_BLESSING = /^After clearing your thoughts, you pray deeply toward Chadatru\./
+
+  # Parses the arguments, prints the banner, then tithes and prays.
+  #
+  # @return [TitheActions]
   def initialize
-    arg_definitions = [[]]
+    arg_definitions = [
+      [
+        { name: 'force', regex: /^force$/i, optional: true, description: 'Tithe even when not a Cleric or Paladin' }
+      ]
+    ]
 
     args = parse_args(arg_definitions, true)
+    DRC.message("== Tithe v#{VERSION} ==")
 
+    @force = !args.force.nil?
     @settings = get_settings(args.flex)
-    @hometown = @settings.hometown
+    @town = @settings.fang_cove_override_town || @settings.hometown
     @pray_to_chadatru = @settings.pray_to_chadatru
-    @chadatru_prayer_cooldown = 3600
-    UserVars.chadatru_prayer_last ||= Time.now - @chadatru_prayer_cooldown
+    UserVars.chadatru_prayer_last ||= Time.now - CHADATRU_PRAYER_COOLDOWN
 
     check_tithe
     check_chadatru
   end
 
+  # Tithes when tithe is on, the guild tithes (or force was given), an almsbox
+  # is known and the guild's cooldown is over. Debt is paid before the coins
+  # are withdrawn. UserVars.tithe_timer is set only when the almsbox took the
+  # coins.
+  #
+  # @return [Boolean] true when the almsbox took the coins; false when there
+  #   was no tithe (each failure prints why; tithe off and the cooldown do not)
   def check_tithe
-    return unless @settings.tithe
-    return unless (almsbox = @settings.tithe_almsbox || get_data('town')[@hometown]['almsbox']['id'])
-
-    delta = Time.now - (UserVars.tithe_timer || Time.now - 14_400)
-    return if (delta < 4 * 60 * 60 && DRStats.paladin?) || (delta < 60 * 10 && DRStats.cleric?)
-
-    currency = DRCM.hometown_currency(@hometown)
-    return unless DRCM.withdraw_exact_amount?('5 silver', @settings)
+    return false unless @settings.tithe
+    return false unless tithing_guild?
+    return false unless (almsbox = almsbox_room)
+    return false if tithe_cooling_down?
 
     DRC.wait_for_script_to_complete('pay-debt')
 
-    @almsbox_noun = get_data('town')[@hometown]['almsbox']['noun'] || 'almsbox'
-
-    UserVars.tithe_timer = Time.now
-    DRCT.walk_to(almsbox)
-    DRC.bput("put 5 silver #{currency} in #{@almsbox_noun}", 'You drop', 'But you do not', 'attend to thy own woes')
-  end
-
-  def check_chadatru
-    return unless DRStats.paladin? && @pray_to_chadatru
-    return unless Time.now - UserVars.chadatru_prayer_last > @chadatru_prayer_cooldown
-
-    altar_loc = get_data('theurgy')[@hometown]['chadatru_altar']['id']
-    if altar_loc.nil?
-      echo "***CHADATRU PRAYER SUPPORT NOT YET IMPLEMENTED IN #{@hometown}, REMOVING CHADATRU PRAYER***"
-      @pray_to_chadatru = false
-      return
+    unless DRCM.withdraw_exact_amount?(TITHE_AMOUNT, @settings, @town)
+      DRC.message("Tithe: could not withdraw #{TITHE_AMOUNT} in #{@town}. Not tithing.")
+      return false
     end
 
-    DRCT.walk_to(altar_loc)
+    unless DRCT.walk_to(almsbox)
+      DRC.message("Tithe: could not reach the almsbox at room #{almsbox}. Not tithing; the tithe cooldown is not started.")
+      return false
+    end
 
-    DRC.bput('kneel', 'You kneel', 'You are already', 'You rise')
-    case DRC.bput('pray chadatru', 'As you kneel', 'decide it would be inappropriate')
-    when 'As you kneel'
-      waitfor('soothing sensation washes over your soul')
+    put_tithe(almsbox_noun)
+  end
+
+  # Prays at Chadatru's altar, for a Paladin with pray_to_chadatru, once
+  # CHADATRU_PRAYER_COOLDOWN has passed since the last prayer.
+  #
+  # @return [Boolean] true when Chadatru blessed the prayer or the game said it
+  #   was too soon (both start the cooldown); false otherwise (each failure
+  #   prints why, except not a Paladin, pray_to_chadatru off and the cooldown)
+  def check_chadatru
+    return false unless DRStats.paladin? && @pray_to_chadatru
+    return false if Time.now - UserVars.chadatru_prayer_last < CHADATRU_PRAYER_COOLDOWN
+
+    altar = (get_data('theurgy')[@town] || {}).dig('chadatru_altar', 'id')
+    unless altar
+      DRC.message("Tithe: no Chadatru altar is known in #{@town}. Not praying to Chadatru.")
+      return false
+    end
+
+    unless DRCT.walk_to(altar)
+      DRC.message("Tithe: could not reach Chadatru's altar at room #{altar}. Not praying to Chadatru.")
+      return false
+    end
+
+    pray_at_altar
+  end
+
+  private
+
+  # Whether this character tithes: a Cleric or a Paladin, or anyone with force.
+  # Says how to tithe anyway when not.
+  #
+  # @return [Boolean]
+  def tithing_guild?
+    return true if @force || DRStats.cleric? || DRStats.paladin?
+
+    DRC.message('Tithe: only Clerics and Paladins tithe, so not tithing. Use ;tithe force to tithe anyway.')
+    false
+  end
+
+  # The almsbox room: tithe_almsbox, else the town's almsbox. Says so when
+  # neither is known.
+  #
+  # @return [Integer, nil] the room id, nil when none is known
+  def almsbox_room
+    room = @settings.tithe_almsbox || town_almsbox['id']
+    return room if room
+
+    DRC.message("Tithe: no almsbox is known in #{@town}. Set tithe_almsbox to an almsbox room id to tithe.")
+    nil
+  end
+
+  # The noun to PUT the coins in: the town data's noun only when the room
+  # came from the town data, else 'almsbox'.
+  #
+  # @return [String]
+  def almsbox_noun
+    return 'almsbox' if @settings.tithe_almsbox
+
+    town_almsbox['noun'] || 'almsbox'
+  end
+
+  # The town's almsbox entry in the town data.
+  #
+  # @return [Hash] 'id' and optionally 'noun'; empty when the town has none
+  def town_almsbox
+    (get_data('town')[@town] || {})['almsbox'] || {}
+  end
+
+  # Whether the guild's tithe cooldown is still running. Only Paladins and
+  # Clerics have one; force does not end it.
+  #
+  # @return [Boolean]
+  def tithe_cooling_down?
+    elapsed = Time.now - (UserVars.tithe_timer || Time.now - PALADIN_TITHE_COOLDOWN)
+    (DRStats.paladin? && elapsed < PALADIN_TITHE_COOLDOWN) || (DRStats.cleric? && elapsed < CLERIC_TITHE_COOLDOWN)
+  end
+
+  # Puts the coins in the almsbox and starts the tithe cooldown when it took
+  # them.
+  #
+  # @param noun [String] the almsbox's noun
+  # @return [Boolean] true when the almsbox took the coins; false, with a
+  #   message naming the reply, otherwise
+  def put_tithe(noun)
+    currency = DRCM.hometown_currency(@town)
+    reply = DRC.bput("put #{TITHE_AMOUNT} #{currency} in #{noun}", PUT_SUCCESS, *PUT_FAILURES)
+    if reply.match?(PUT_SUCCESS)
+      UserVars.tithe_timer = Time.now
+      return true
+    end
+
+    DRC.message("Tithe: the #{noun} did not take the coins (#{reply.empty? ? 'no reply' : reply}). The tithe cooldown is not started.")
+    false
+  end
+
+  # Kneels, prays to Chadatru and waits up to CHADATRU_BLESSING_TIMEOUT for
+  # the blessing, then stands whatever happened. The prayer cooldown starts on
+  # the blessing or on the game saying it is too soon.
+  #
+  # @return [Boolean] true when the prayer cooldown was started
+  def pray_at_altar
+    DRC.bput('kneel', *KNEEL_REPLIES)
+    case DRC.bput('pray chadatru', PRAY_STARTED, PRAY_TOO_SOON)
+    when PRAY_STARTED
+      unless matchtimeout(CHADATRU_BLESSING_TIMEOUT, CHADATRU_BLESSING)
+        DRC.message("Tithe: no blessing from Chadatru within #{CHADATRU_BLESSING_TIMEOUT} seconds. The prayer cooldown is not started.")
+        return false
+      end
+    when PRAY_TOO_SOON
+      nil
+    else
+      DRC.message('Tithe: no reply to PRAY CHADATRU. The prayer cooldown is not started.')
+      return false
     end
 
     UserVars.chadatru_prayer_last = Time.now
+    true
+  ensure
+    DRC.fix_standing
   end
 end
 
