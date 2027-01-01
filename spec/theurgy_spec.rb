@@ -3180,10 +3180,10 @@ RSpec.describe TheurgyActions do
           expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
         end
 
-        # flint_lighter is a metal weapon to strike flint on (base.yaml), not
-        # a supply of the pack: the ritual stows it (DRCI.stow_hands), and so
-        # does the end of the run.
-        it 'stows the flint_lighter got by id, as the incense ritual does' do
+        # The user (2026-12-30): a flint_lighter theurgy took out goes back in
+        # theurgy_supply_container on any exit, with the other supplies, not
+        # to wherever STOW puts it.
+        it 'puts the flint_lighter got by id back in the supply container by id' do
           actions.instance_variable_set(:@flint_lighter, 'pasabas')
           feed_shows(feed_item('80012', "a scarlet glaes pasabas inlaid with Eth'ral'khh symbols", parent: pack, noun: 'pasabas'))
           actions.get_lighter
@@ -3191,7 +3191,8 @@ RSpec.describe TheurgyActions do
 
           actions.put_taken_supplies_back
 
-          expect(DRCI).to have_received(:put_away_item?).with('#80012')
+          expect(DRCI).to have_received(:put_away_item?).with('#80012', '#70001')
+          expect(DRCI).not_to have_received(:put_away_item?).with('#80012')
         end
 
         it 'puts the theurgy_lighter back in the container it was got from, by id' do
@@ -7536,7 +7537,7 @@ RSpec.describe TheurgyActions do
           expect(DRCI).to have_received(:put_away_item?).with('#80030', '#70001')
         end
 
-        it 'gets the flint_lighter "glaes.pasa" by name and records it by the id the hand gave, to be stowed at the end' do
+        it 'gets the flint_lighter "glaes.pasa" by name and records it by the id the hand gave, to go back in the supply container at the end' do
           actions.instance_variable_set(:@flint_lighter, 'glaes.pasa')
           actions.instance_variable_set(:@snapshot, nil)
           allow(DRC).to receive(:bput).with('get glaes.pasa', any_args) do
@@ -7546,7 +7547,7 @@ RSpec.describe TheurgyActions do
 
           expect(actions.get_lighter).to be(true)
 
-          expect(actions.supplies_taken).to eq('#80012' => { name: 'glaes.pasa', label: 'glaes.pasa (flint_lighter)', put_in: :stow, snuff: false })
+          expect(actions.supplies_taken).to eq('#80012' => { name: 'glaes.pasa', label: 'glaes.pasa (flint_lighter)', put_in: :supply, snuff: false })
           expect(DRC).not_to have_received(:message).with(/skipping the incense ritual/)
         end
 
@@ -9638,7 +9639,7 @@ RSpec.describe Theurgy do
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.20 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.21 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate

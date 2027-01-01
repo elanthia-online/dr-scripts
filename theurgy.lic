@@ -1346,8 +1346,9 @@ class TheurgyActions
 
     # Puts back every supply theurgy took into a hand this run
     # ({#supplies_taken}) and still holds, by id, where it came from: the
-    # supply container, or the theurgy_lighter's own container, or STOW for
-    # the flint_lighter (the incense ritual stows it too); a worn item a
+    # supply container (the flint_lighter too, at the user's request), the
+    # theurgy_lighter's own container, or STOW for a theurgy_lighter got by
+    # name from elsewhere; a worn item a
     # step took off (the prayer chain, the pilgrim badge) is worn again, and
     # the incense is snuffed first, as it may be burning. The hands decide,
     # by id (DRCI.held_ids, which sends nothing); one recorded by name (the
@@ -4805,7 +4806,7 @@ class TheurgyActions
     return true if ref == :held
 
     if ref
-      took_out(ref, @flint_lighter, put_in: :stow, label: "#{@flint_lighter} (#{LIGHTER_SETTING})")
+      took_out(ref, @flint_lighter, put_in: :supply, label: "#{@flint_lighter} (#{LIGHTER_SETTING})")
       return true
     end
 
@@ -5397,8 +5398,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.20 ==").
-  VERSION = '1.0.20'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.21 ==").
+  VERSION = '1.0.21'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
