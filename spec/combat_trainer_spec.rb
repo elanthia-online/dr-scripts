@@ -8262,7 +8262,8 @@ RSpec.describe AttackProcess do
       end
 
       {
-        "You can't backstab that."                      => ->(gs, _ap, _sent) { expect(gs).to have_received(:unstabbable).with('rat') },
+        # Read back from the buffer, not the attack's reply: no creature can be tied to it.
+        "You can't backstab that."                      => ->(gs, _ap, _sent) { expect(gs).to have_received(:no_stab_current_mob=).with(true) },
         'You need two hands to wield this weapon.'      => ->(_gs, ap, _sent) { expect(ap).to have_received(:fput).with('stow left') },
         "You aren't close enough to attack."            => ->(gs, _ap, _sent) { expect(gs).to have_received(:engage) },
         'It would help if you were closer.'             => ->(gs, _ap, _sent) { expect(gs).to have_received(:engage) },
@@ -8276,6 +8277,7 @@ RSpec.describe AttackProcess do
           player_shapes(game_line).each do |shape, spoof|
             gs, ap, sent = attack_after(spoof)
             expect(gs).not_to have_received(:unstabbable), shape
+            expect(gs).not_to have_received(:no_stab_current_mob=), shape
             expect(ap).not_to have_received(:fput), shape
             expect(gs).not_to have_received(:engage), shape
             expect(sent.grep(/^face/)).to be_empty, shape
@@ -8340,18 +8342,21 @@ RSpec.describe AttackProcess do
     end
 
     describe '#execute' do
-      it 'marks the current creature not stabbable when every creature in the room shares one noun that cannot be stabbed' do
+      # Whether a creature can be backstabbed is judged by #attack_melee for the creature
+      # it attacks, not from the room's noun list.
+      it 'does not mark a creature not stabbable from the noun list, even when one noun fills the room' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'rat', 'giant rat')])
         gs = gs_double(npcs: %w[rat rat], stabbable?: false, 'no_stab_current_mob=': nil, 'loaded=': nil)
         game_answers
 
         build_attack.execute(gs)
 
-        expect(gs).to have_received(:stabbable?).with('rat')
-        expect(gs).to have_received(:no_stab_current_mob=).with(true)
+        expect(gs).not_to have_received(:no_stab_current_mob=)
       end
 
-      it 'does not mark the current creature not stabbable when two different creatures are in the room' do
-        gs = gs_double(npcs: %w[rat goblin], stabbable?: false, 'no_stab_current_mob=': nil, 'loaded=': nil)
+      it 'leaves the not-stabbable mark alone while no creature has died' do
+        gs = gs_double(npcs: %w[rat goblin], mob_died: false, no_stab_current_mob: true,
+                       'no_stab_current_mob=': nil, 'loaded=': nil)
         game_answers
 
         build_attack.execute(gs)
@@ -8367,6 +8372,15 @@ RSpec.describe AttackProcess do
         build_attack.execute(gs)
 
         expect(gs).to have_received(:no_stab_current_mob=).with(false)
+      end
+
+      it 'does not write the not-stabbable mark on a death when none is held' do
+        gs = gs_double(mob_died: true, no_stab_current_mob: false, 'no_stab_current_mob=': nil, 'loaded=': nil)
+        game_answers
+
+        build_attack.execute(gs)
+
+        expect(gs).not_to have_received(:no_stab_current_mob=)
       end
 
       it 'sends the fatigue regen action instead of attacking when fatigue is low' do
@@ -8678,17 +8692,19 @@ RSpec.describe AttackProcess do
         end
       end
 
-      it 'marks only the current creature not stabbable when it refuses a backstab among two kinds of creature' do
+      it 'marks the noun of the creature that refused a backstab, among two kinds of creature' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu'),
+                                                Lich::DragonRealms::CreatureInstance.new(46502890, 'goblin', 'cave goblin')])
         attack = build_attack
         allow(attack).to receive(:hiding?).and_return(true)
-        gs = gs_double(backstab?: true, npcs: %w[rat goblin], unstabbable: nil, 'no_stab_current_mob=': nil)
+        gs = gs_double(backstab?: true, npcs: %w[goblin moradu], unstabbable: nil, 'no_stab_current_mob=': nil)
         sent = game_answers('backstab #46502818' => "You can't backstab that.")
 
         attack.send(:attack_melee, nil, gs)
 
         expect(sent).to eq(['backstab #46502818'])
-        expect(gs).to have_received(:no_stab_current_mob=).with(true)
-        expect(gs).not_to have_received(:unstabbable)
+        expect(gs).to have_received(:unstabbable).with('moradu')
+        expect(gs).not_to have_received(:no_stab_current_mob=)
       end
 
       it 'stows only the right hand when the weapon that needs two hands is in the left' do
@@ -8892,6 +8908,144 @@ RSpec.describe AttackProcess do
         build_attack.send(:attack_melee, 'cleave', gs)
 
         expect(gs).to have_received(:use_charged_maneuver).with('cleave', skip_ids: [])
+      end
+    end
+
+    # Whether to backstab is judged for the creature the attack goes to: a creature whose
+    # noun refused a backstab gets the ambush location form, wherever it stands in the
+    # room. "You can't backstab that." is the script's own wording; no log line is quoted
+    # for it. The ids and the jeol moradu are Gorkus's (2026-12-12).
+    describe '#attack_melee backstab judged for the creature attacked' do
+      let(:refused) { "You can't backstab that." }
+
+      def moradu(id = 46502818)
+        Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
+      end
+
+      def goblin(id = 46502890)
+        Lich::DragonRealms::CreatureInstance.new(id, 'goblin', 'cave goblin')
+      end
+
+      # A hidden attacker set to backstab, with an ambush location for the creatures that
+      # cannot be backstabbed.
+      def hidden_backstabber
+        attack = build_attack(ambush_location: 'back')
+        allow(attack).to receive(:hiding?).and_return(true)
+        attack
+      end
+
+      # A GameState stand-in that keeps the nouns marked not stabbable, as GameState does.
+      def backstab_state(**attrs)
+        no_stab = []
+        gs = gs_double(backstab?: true, 'no_stab_current_mob=': nil, **attrs)
+        allow(gs).to receive(:unstabbable) { |noun| no_stab << noun }
+        allow(gs).to receive(:stabbable?) { |noun| !no_stab.include?(noun) }
+        gs
+      end
+
+      it 'attacks the ambush location of the creature attacked when its noun cannot be stabbed, among two kinds' do
+        Lich::DragonRealms::Creature._set_room([moradu, goblin])
+        gs = backstab_state(npcs: %w[goblin moradu])
+        gs.unstabbable('moradu')
+        sent = game_answers
+
+        hidden_backstabber.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['attack back #46502818'])
+      end
+
+      it 'backstabs the creature attacked when its noun can be stabbed, though another noun in the room cannot' do
+        Lich::DragonRealms::Creature._set_room([moradu, goblin])
+        gs = backstab_state(npcs: %w[goblin moradu])
+        gs.unstabbable('goblin')
+        sent = game_answers
+
+        hidden_backstabber.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['backstab #46502818'])
+      end
+
+      it 'judges the creature the attack goes to when the one first seen died during the hide' do
+        Lich::DragonRealms::Creature._set_room([moradu])
+        allow(DRC).to receive(:hide?) do
+          Lich::DragonRealms::Creature._set_room([goblin])
+          true
+        end
+        gs = backstab_state(backstab?: true)
+        gs.unstabbable('goblin')
+        sent = game_answers
+
+        hidden_backstabber.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['attack back #46502890'])
+      end
+
+      it 'attacks the ambush location after the refusal and backstabs the next kind of creature' do
+        Lich::DragonRealms::Creature._set_room([moradu, goblin])
+        gs = backstab_state
+        attack = hidden_backstabber
+        sent = game_answers('backstab #46502818' => refused)
+
+        attack.send(:attack_melee, nil, gs)
+        $server_buffer = []
+        attack.send(:attack_melee, nil, gs)
+        Lich::DragonRealms::Creature._set_room([goblin])
+        attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['backstab #46502818', 'attack back #46502818', 'backstab #46502890'])
+        expect(gs).to have_received(:unstabbable).with('moradu').once
+        expect(gs).not_to have_received(:no_stab_current_mob=)
+      end
+
+      it 'holds backstabs back, marking no noun, when the refusal arrived but the attack matched another reply' do
+        Lich::DragonRealms::Creature._set_room([moradu])
+        gs = backstab_state
+        sent = []
+        allow(DRC).to receive(:bput) do |command, *_patterns|
+          sent << command
+          $server_buffer << refused
+          'Roundtime'
+        end
+
+        hidden_backstabber.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['backstab #46502818'])
+        expect(gs).to have_received(:no_stab_current_mob=).with(true)
+        expect(gs).not_to have_received(:unstabbable)
+      end
+
+      it 'holds backstabs back, marking no noun, when a refusal line follows a charged maneuver' do
+        Lich::DragonRealms::Creature._set_room([moradu])
+        gs = backstab_state
+        allow(gs).to receive(:use_charged_maneuver).and_return(true)
+        $server_buffer << refused
+
+        hidden_backstabber.send(:attack_melee, 'cleave', gs)
+
+        expect(gs).to have_received(:no_stab_current_mob=).with(true)
+        expect(gs).not_to have_received(:unstabbable)
+      end
+
+      it 'holds backstabs back, marking no noun, when the creature that refused has no noun' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, nil, 'jeol moradu')])
+        gs = backstab_state
+        sent = game_answers('backstab #46502818' => refused)
+
+        hidden_backstabber.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['backstab #46502818'])
+        expect(gs).to have_received(:no_stab_current_mob=).with(true)
+        expect(gs).not_to have_received(:unstabbable)
+      end
+
+      it 'attacks the ambush location of every creature while a refusal no creature was tied to holds' do
+        Lich::DragonRealms::Creature._set_room([goblin])
+        gs = backstab_state(no_stab_current_mob: true)
+        sent = game_answers
+
+        hidden_backstabber.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['attack back #46502890'])
       end
     end
 
