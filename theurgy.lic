@@ -10,6 +10,10 @@ class TheurgyActions
   RITUALS = %i[tithe study_wall refectory carve_bead sirese_seed bathe pray_badge meditate_bead clean_altar
                recite_prayer kiss_altar dance incense wine clean_anloral embarass_myself].freeze
 
+  # Every commune {#get_communes} can plan, as the communes setting names
+  # it.
+  COMMUNES = %w[Eluned Truffenyi Tamsine Kertigen].freeze
+
   # Said once at startup when Lich::Common::Inventory.refresh gives no read.
   FEED_SILENT = "the inventory feed didn't answer; looking for supplies by name instead.".freeze
 
@@ -475,6 +479,7 @@ class TheurgyActions
     @chosen_communes = @settings.communes
     @rituals = get_rituals
     @communes = get_communes
+    say_unplanned_steps
 
     # The one inventory read of the run (a wait of seconds): supplies are
     # counted from it and got by the ids it lists. Never refreshed later.
@@ -1169,6 +1174,33 @@ class TheurgyActions
     DRCI.put_away_item?(ref, supply_ref)
   end
 
+  # Puts an item a step took out back in the supply container
+  # ({#put_supply}), and says so when the PUT fails, naming the item, the
+  # container and the step, so an item left in a hand is not a mystery
+  # later. For an item the step may have used up (the last part of the
+  # oil, the last of the wine), pass may_be_used_up: a failed PUT is then
+  # said only when the item is still in a hand (DRCI.in_hands?, which
+  # sends nothing), as a used-up item has nothing to put back.
+  #
+  # @param ref [String] "#<id>" or a name, as the get gave it
+  # @param name [String] the item as the message names it, e.g. "pilgrim
+  #   badge"
+  # @param step [String] the step that took it out, e.g. "the pray_badge
+  #   ritual"
+  # @param may_be_used_up [Boolean] whether the step may have used the
+  #   item up
+  # @return [Boolean] true when the put worked; false otherwise (message
+  #   printed, unless may_be_used_up and the item is in no hand)
+  # @note Sends PUT.
+  def put_supply_back(ref, name, step, may_be_used_up: false)
+    return true if put_supply(ref)
+    return false if may_be_used_up && !DRCI.in_hands?(ref)
+
+    say("couldn't put your #{name} back in your #{@theurgy_supply_container} (#{SUPPLY_SETTING}) after #{step}; " \
+        'check your hands.')
+    false
+  end
+
   # How to name the held item a name means: "#<id>" when one hand holds
   # it (DRCI.held_id, which sends nothing), else the name.
   #
@@ -1229,6 +1261,194 @@ class TheurgyActions
 
     say("#{setting_name} names #{unknown.join(', ')}, which is no ritual theurgy knows; " \
         "the rituals are #{RITUALS.join(', ')}.")
+  end
+
+  # Says, in one startup line, why steps the settings ask for are not
+  # planned here: each ritual theurgy_whitelist names (and
+  # theurgy_blacklist doesn't) that {#all_rituals} left out, and each
+  # commune the communes setting names that {#get_communes} left out, with
+  # what it needs that is missing ({#ritual_gate_clauses},
+  # {#commune_gate_clauses}). Also says which names in the communes list
+  # are no commune theurgy knows. Says nothing for a blank whitelist, or one
+  # that names every ritual (as profiles/base.yaml's default does), as no
+  # ritual is then picked by name; likewise for a communes setting that
+  # names every commune (base.yaml's default). Says nothing either when
+  # every step asked for is planned.
+  # Call it right after {#get_rituals} and {#get_communes}; the later
+  # startup drops say their own reasons.
+  #
+  # @return [void]
+  def say_unplanned_steps
+    say_unknown_commune_names
+    entries = unplanned_rituals.map { |method| gate_entry(method.to_s, ritual_gate_clauses(method)) } +
+              unplanned_communes.map { |name| gate_entry("#{name} commune", commune_gate_clauses(name)) }
+    return if entries.empty?
+
+    say("these steps theurgy_whitelist or communes names are not planned this run. #{entries.join('; ')}.")
+  end
+
+  # One step of {#say_unplanned_steps}' line: its name and what it needs.
+  #
+  # @param label [String] e.g. "study_wall" or "Truffenyi commune"
+  # @param clauses [Array<String>] what it needs that is missing
+  # @return [String] e.g. "dance: needs circle 10 (you are circle 5)"
+  def gate_entry(label, clauses)
+    "#{label}: #{clauses.empty? ? "theurgy doesn't offer it here" : clauses.join(' and ')}"
+  end
+
+  # The rituals theurgy_whitelist names, theurgy_blacklist doesn't, and
+  # {#all_rituals} left out here (@rituals as {#get_rituals} gave it). None
+  # when the whitelist names every ritual theurgy knows ({RITUALS}):
+  # profiles/base.yaml's default does, so that is no pick by the user, and
+  # every character would otherwise hear at each start of Crossing-only
+  # rituals, town data and the like.
+  #
+  # @return [Array<Symbol>] e.g. [:study_wall, :dance]
+  def unplanned_rituals
+    whitelist = ritual_names(@settings.theurgy_whitelist)
+    return [] if (RITUALS.map(&:to_s) - whitelist).empty?
+
+    asked = whitelist - ritual_names(@settings.theurgy_blacklist)
+    planned = @rituals.map { |ritual| ritual[:method] }
+    RITUALS.select { |method| asked.include?(method.to_s) && !planned.include?(method) }
+  end
+
+  # The communes the communes setting names (as {#get_communes} reads it)
+  # that {#get_communes} left out here. None when it names every commune
+  # ({COMMUNES}), as profiles/base.yaml's default does (see
+  # {#unplanned_rituals}).
+  #
+  # @return [Array<String>] e.g. ["Truffenyi"]
+  def unplanned_communes
+    return [] if COMMUNES.all? { |name| chosen_commune?(name) }
+
+    planned = @communes.map { |commune| commune[:name] }
+    COMMUNES.select { |name| chosen_commune?(name) && !planned.include?(name.downcase.to_sym) }
+  end
+
+  # Whether the communes setting names a commune, as {#get_communes} reads
+  # it (include?, so a String setting works too). An unset setting names
+  # none.
+  #
+  # @param name [String] e.g. "Eluned"
+  # @return [Boolean]
+  def chosen_commune?(name)
+    @chosen_communes.respond_to?(:include?) && @chosen_communes.include?(name) ? true : false
+  end
+
+  # Says which entries of a communes list are no commune theurgy knows
+  # ({COMMUNES}; names are matched exactly, so "eluned" is not Eluned), so
+  # a misspelt commune isn't left out with no word. Says nothing for a
+  # setting that isn't a list.
+  #
+  # @return [void]
+  def say_unknown_commune_names
+    return unless @chosen_communes.is_a?(Array)
+
+    unknown = @chosen_communes.map(&:to_s) - COMMUNES
+    return if unknown.empty?
+
+    say("communes names #{unknown.join(', ')}, #{unknown.size == 1 ? 'which is no commune' : 'which are not communes'} theurgy knows; " \
+        "the communes are #{COMMUNES.join(', ')} (capitalised as here).")
+  end
+
+  # What a ritual needs that {#all_rituals} found missing here: the gates
+  # all_rituals plans it by, each one that fails as a clause. Keep the two
+  # in step (spec/theurgy_observability_spec.rb checks that a ritual is
+  # planned exactly when this gives no clause).
+  #
+  # @param method [Symbol] the ritual, e.g. :study_wall
+  # @return [Array<String>] the clauses, e.g. ["needs circle 30 (you are
+  #   circle 12)"]; empty when nothing is missing
+  def ritual_gate_clauses(method)
+    case method
+    when :tithe then @settings.tithe ? [] : ['needs the tithe setting on']
+    when :study_wall then [crossing_clause, circle_clause(30)].compact
+    when :refectory then [crossing_clause].compact
+    when :carve_bead then carve_bead_clauses
+    when :sirese_seed then @data['gather_sirese'] && @data['plant_sirese'] ? [] : [town_data_clause('sirese seed spots')]
+    when :bathe then @data['bath'] ? [] : [town_data_clause('bath')]
+    when :meditate_bead then [altar_only_clause, ('needs immortal_aspect set' unless @immortal_aspect)].compact
+    when :clean_altar, :recite_prayer then [altar_only_clause].compact
+    when :kiss_altar, :incense, :wine then [worship_spot_clause].compact
+    when :dance then [worship_spot_clause, circle_clause(10)].compact
+    else []
+    end
+  end
+
+  # What a commune needs that {#get_communes} found missing here, each
+  # gate that fails as a clause. Keep the two in step (see
+  # {#ritual_gate_clauses}).
+  #
+  # @param name [String] the commune, as the communes setting names it,
+  #   e.g. "Eluned"
+  # @return [Array<String>] the clauses; empty when nothing is missing
+  def commune_gate_clauses(name)
+    case name
+    when 'Eluned'
+      [circle_clause(4),
+       ("needs Outdoorsmanship above 20 (you have #{DRSkill.getrank('Outdoorsmanship')})" if DRSkill.getrank('Outdoorsmanship') <= 20),
+       (town_data_clause('dirt foraging spot') unless @data['dirt_foraging'])].compact
+    when 'Truffenyi' then [circle_clause(61)].compact
+    when 'Tamsine' then [circle_clause(3)].compact
+    when 'Kertigen' then [circle_clause(9)].compact
+    else []
+    end
+  end
+
+  # What carve_bead needs that is missing: Engineering above 140,
+  # immortal_aspect set and Bless known.
+  #
+  # @return [Array<String>] the clauses; empty when nothing is missing
+  def carve_bead_clauses
+    rank = DRSkill.getrank('Engineering')
+    [("needs Engineering above 140 (you have #{rank})" if rank <= 140),
+     ('needs immortal_aspect set' unless @immortal_aspect),
+     ("needs Bless, which you don't know" unless spell_known?('Bless'))].compact
+  end
+
+  # The clause for a step done only in Crossing, when the hometown isn't.
+  #
+  # @return [String, nil] nil in Crossing
+  def crossing_clause
+    "is only done in Crossing (your hometown is #{town_name})" unless @hometown == 'Crossing'
+  end
+
+  # The clause for a step that needs a circle the character hasn't reached.
+  #
+  # @param circle [Integer] the lowest circle the step is planned at
+  # @return [String, nil] nil at or above that circle
+  def circle_clause(circle)
+    "needs circle #{circle} (you are circle #{DRStats.circle})" if DRStats.circle < circle
+  end
+
+  # The clause for a step that needs a place base-theurgy.yaml doesn't name
+  # for the hometown.
+  #
+  # @param place [String] e.g. "bath"
+  # @return [String]
+  def town_data_clause(place)
+    "base-theurgy.yaml names no #{place} for #{town_name}"
+  end
+
+  # The clause for a step done only at the hometown altar, when there is no
+  # altar or a prayer mat is used in its place.
+  #
+  # @return [String, nil] nil when the altar is used
+  def altar_only_clause
+    return 'is done only at the altar, and theurgy_use_prayer_mat is on' if @prayer_mat
+
+    town_data_clause('altar') unless @data['altar']
+  end
+
+  # The clause for a step done at the altar or on a prayer mat, when there
+  # is neither.
+  #
+  # @return [String, nil] nil when there is an altar or a mat
+  def worship_spot_clause
+    return nil if @data['altar'] || @prayer_mat
+
+    "#{town_data_clause('altar')}, and no prayer mat is in use (theurgy_use_prayer_mat, prayer_mat)"
   end
 
   def all_rituals
@@ -1461,17 +1681,25 @@ class TheurgyActions
   end
 
   # The aspect of the god that granted the last favor, from FAVOR's game
-  # line ({FAVOR_GRANTED}), for the anloral pin to clean.
+  # line ({FAVOR_GRANTED}), for the anloral pin to clean. When there is
+  # none, says why the clean_anloral ritual is skipped.
   #
   # @return [String, nil] e.g. "ox"; nil when not favored, when FAVOR got
   #   no reply theurgy knows, or for a god base-theurgy.yaml has no aspect
-  #   for
+  #   for (message printed)
   # @note Sends FAVOR.
   def last_favor_aspect
-    match = FAVOR_GRANTED.match(DRC.bput('favor', NOT_FAVORED, FAVOR_GRANTED).to_s)
-    return unless match
+    reply = DRC.bput('favor', NOT_FAVORED, FAVOR_GRANTED).to_s
+    match = FAVOR_GRANTED.match(reply)
+    unless match
+      why = NOT_FAVORED.match?(reply) ? 'FAVOR says you are not favored' : "FAVOR got #{game_said(reply)}"
+      say("skipping the clean_anloral ritual: #{why}, so theurgy can't tell which anloral pin to clean.")
+      return
+    end
 
-    @immortal_to_aspect[match[:god]]
+    aspect = @immortal_to_aspect[match[:god]]
+    say("skipping the clean_anloral ritual: base-theurgy.yaml's immortal_to_aspect names no aspect for #{match[:god]}.") unless aspect
+    aspect
   end
 
   # The supplies the planned steps need, and those theurgy_supply_levels
@@ -1924,7 +2152,8 @@ class TheurgyActions
       reply = DRC.bput("combine #{name} with #{name}", '^You combine', 'You can\'t combine', COMBINE_REFUSED)
       if hands_full?
         say("couldn't combine the #{name} you bought with the #{name} from your #{@theurgy_supply_container} " \
-            "(#{SUPPLY_SETTING}); both go back as stacks of their own.")
+            "(#{SUPPLY_SETTING}): after COMBINE (#{game_said(reply)}) both are still in your hands, so both go back " \
+            'as stacks of their own.')
         return put_back(item, bought) && put_back(item, stack)
       end
       return combine_refused(item, reply) if COMBINE_REFUSED.match?(reply.to_s)
@@ -1939,8 +2168,9 @@ class TheurgyActions
 
   # Says COMBINE was refused with a hand free, so one of the two stacks is
   # not in hand ({COMBINE_REFUSED}), and puts back the one that is, when
-  # one is ({#put_back}, which says when that PUT fails). Nothing is
-  # remembered as restocked: where the other stack went is not known.
+  # one is ({#put_supply}); a PUT that fails is said in a line of its own,
+  # without saying again that no more is bought. Nothing is remembered as
+  # restocked: where the other stack went is not known.
   #
   # @param item [Hash] the supply, as in @item_info (uses :name)
   # @param reply [String] what COMBINE's bput returned, for the message
@@ -1950,8 +2180,13 @@ class TheurgyActions
   def combine_refused(item, reply)
     name = item[:name]
     say("couldn't combine the #{name} you bought with the #{name} from your #{@theurgy_supply_container} " \
-        "(#{SUPPLY_SETTING}) (#{game_said(reply)}): one of them is not in your hands; not buying more #{name}.")
-    put_back(item, held_ref(name)) if DRCI.in_hands?(name)
+        "(#{SUPPLY_SETTING}): one of them is not in your hands (#{game_said(reply)}); not buying more #{name}.")
+    return false unless DRCI.in_hands?(name)
+
+    unless put_supply(held_ref(name))
+      say("couldn't put the #{name} in your hands back in your #{@theurgy_supply_container} (#{SUPPLY_SETTING}) either; " \
+          'it is still in your hands.')
+    end
     false
   end
 
@@ -3001,7 +3236,7 @@ class TheurgyActions
     say(commune_skip_message(:truffenyi, 'Truffenyi answered, but no orb is in your right hand.')) if answered == true
     if berries
       fput(berries.start_with?('#') ? "get #{berries}" : 'get taffelberries')
-      put_supply(berries)
+      put_supply_back(berries, 'taffelberries', 'the Truffenyi commune')
     else
       drop_drink(drink)
     end
@@ -3077,7 +3312,7 @@ class TheurgyActions
                           'cast'      => 'cast oil' }, @settings)
       end
       unless blessed
-        say('Bless on the oil failed; skipping the Kertigen commune.')
+        say(commune_skip_message(:kertigen, 'Bless on the oil failed; the oil is stowed.'))
         DRCI.stow_hands
         return false
       end
@@ -3090,7 +3325,8 @@ class TheurgyActions
     end
 
     sprinkled = sprinkled?("sprinkle oil on #{checkname}", SPRINKLED_SELF, 'skipping the Kertigen commune', what: 'holy oil')
-    put_supply(oil.start_with?('#') ? oil : 'oil')
+    # The sprinkle may use the oil's last part, leaving nothing to put back.
+    put_supply_back(oil.start_with?('#') ? oil : 'oil', 'holy oil', 'the Kertigen commune', may_be_used_up: true)
     return false unless sprinkled
 
     communed?(:kertigen, 'The thick smell of ozone fills your nostrils')
@@ -3126,7 +3362,9 @@ class TheurgyActions
   # before waiting, at most {RITUAL_LINE_TIMEOUT} seconds, for its room line
   # ({#arrived?}); either failing ends the ritual. The study
   # waits at most {LONG_RITUAL_LINE_TIMEOUT} seconds for its closing line;
-  # past that it says so and still leaves the chamber and walks on.
+  # past that it says so and still leaves the chamber and walks on. A
+  # candle that doesn't open the hatch, or a STUDY WALL the game warns
+  # would interrupt research, skips the study with a message.
   #
   # @return [Boolean] true when done, or when the candle or the study was
   #   refused (as before); false when a walk, a stair or its room line
@@ -3148,24 +3386,30 @@ class TheurgyActions
     return false unless walked_to?('5846', "ending #{step}")
 
     studied = true
-    case DRC.bput('pull candle',
-                  'You tug at the silver candlestick but it',
-                  '^You grasp hold of the silver candlestick and pull it back')
+    candle = DRC.bput('pull candle',
+                      'You tug at the silver candlestick but it',
+                      '^You grasp hold of the silver candlestick and pull it back')
+    case candle
     when 'You grasp hold of the silver candlestick and pull it back'
       # "Are you sure you want to do that?  You'll interrupt your
       # research!": the phrase follows other text, so only a quote before
       # it is refused; \K keeps the matched text the phrase.
-      case DRC.bput('study wall',
-                    '^Turning your attention to the sigils',
-                    '^[^"]*?\Kinterrupt your research')
+      study = DRC.bput('study wall',
+                       '^Turning your attention to the sigils',
+                       '^[^"]*?\Kinterrupt your research')
+      case study
       when 'Turning your attention to the sigils'
         studied = game_line_within_timeout('as your understanding of the sigils gradually slips away.', LONG_RITUAL_LINE_TIMEOUT)
         say("ending #{step}: the study of the sigils didn't end within #{LONG_RITUAL_LINE_TIMEOUT} seconds.") unless studied
       when 'interrupt your research'
-        echo 'Researching - skipping Study'
+        say("not studying the sigils in #{step}: the game warned STUDY WALL would interrupt your research; leaving the chamber.")
+      else
+        say("not studying the sigils in #{step}: STUDY WALL got #{game_said(study)}; leaving the chamber.")
       end
       pause
       move 'go small hatch'
+    else
+      say("not studying the sigils in #{step}: PULL CANDLE did not open the hatch (#{game_said(candle)}); walking on.")
     end
     return false unless walked_to?('5756', "ending #{step}")
     return false unless moved?('go stair', step) && arrived?('A low relief has been carefully carved', 'go stair', step)
@@ -3286,9 +3530,12 @@ class TheurgyActions
   # Takes the prayer chain in hand: a worn one is removed by the id the
   # startup read lists, one in reach is got by id. When the read shows none
   # on the character, or both hands are full, says so; with no read (or one
-  # only a get by name reaches), gets it by name as before.
+  # only a get by name reaches), gets it by name as before, and says so
+  # when that finds none, or gets no reply with no chain in hand
+  # ({#prayer_chain_in_hand_after_timeout?}).
   #
-  # @return [Boolean] true when the chain is in hand
+  # @return [Boolean] true when the chain is in hand; false otherwise
+  #   (message printed)
   def get_prayer_chain?
     @worn_chain = false
     @prayer_chain = nil
@@ -3314,15 +3561,33 @@ class TheurgyActions
 
     # Replies only match the game's own line, not other players' speech or
     # ESP. \K keeps the returned text equal to the phrase in the `when`.
-    case DRC.bput('get prayer chain', '^You get', '^I could not find',
-                  '^What were you referring to', '^[^"]*?\Kalready in your inventory')
+    reply = DRC.bput('get prayer chain', '^You get', '^I could not find',
+                     '^What were you referring to', '^[^"]*?\Kalready in your inventory')
+    case reply
     when 'I could not find', 'What were you referring to'
-      return false
+      say("skipping the meditate_bead ritual: GET PRAYER CHAIN found no prayer chain (#{game_said(reply)}); " \
+          'carry one, worn or in a container you wear.')
+      false
     when 'already in your inventory'
       fput 'remove my prayer chain'
       @worn_chain = true
+    when 'You get' then true
+    else prayer_chain_in_hand_after_timeout?
     end
-    true
+  end
+
+  # After GET PRAYER CHAIN got no reply theurgy knows (a timeout), whether
+  # the chain is in hand anyway (DRCI.in_hands?, which sends nothing); says
+  # so when it isn't.
+  #
+  # @return [Boolean] true when the chain is in hand; false otherwise
+  #   (message printed)
+  def prayer_chain_in_hand_after_timeout?
+    return true if DRCI.in_hands?('prayer chain')
+
+    say('skipping the meditate_bead ritual: GET PRAYER CHAIN got no reply theurgy knows, and no prayer chain is in ' \
+        'your hands; check where your prayer chain is.')
+    false
   end
 
   # Counts the beads on the prayer chain in hand from LOOK AT MY CHAIN.
@@ -3339,25 +3604,30 @@ class TheurgyActions
     list && DRC.list_to_nouns(list).count
   end
 
-  # Puts the prayer chain back: wears it again when it was worn, else puts
-  # it in the supply container; by id when {#get_prayer_chain?} got it so.
+  # Puts the prayer chain back: wears it again when it was worn
+  # ({#worn_again?}, which says when WEAR doesn't), else puts it in the
+  # supply container ({#put_supply_back}, which says when the PUT fails);
+  # by id when {#get_prayer_chain?} got it so.
   #
-  # @return [void]
+  # @return [Boolean] true when worn again or put back; false otherwise
+  #   (message printed)
   def replace_prayer_chain
     chain = @prayer_chain || 'prayer chain'
     if @worn_chain
       # WEAR's "You attach ..." starts every line logged (game logs,
       # e.g. "You attach a lumpy bundle to your belt."), none for a chain.
-      DRC.bput("wear #{chain}", '^You attach',
-               '^You are already wearing that', '^Wear what\?')
+      reply = DRC.bput("wear #{chain}", '^You attach',
+                       '^You are already wearing that', '^Wear what\?')
+      worn_again?(reply, ['You attach', 'You are already wearing that'], 'prayer chain', 'the meditate_bead ritual')
     else
-      put_supply(chain)
+      put_supply_back(chain, 'prayer chain', 'the meditate_bead ritual')
     end
   end
 
   # Gathers a sirese seed, plants it and sprinkles it with holy water from
   # the water_holder, got and put back ({#with_water_holder}). Exits the
-  # script when an unignored NPC is in the gathering room (an invasion). A
+  # script, saying why and naming the creatures, when an unignored NPC is
+  # in the gathering room (an invasion). A
   # holder that can't be got or has no holy water ({#holy_water_ready?})
   # skips the ritual before walking. GATHER goes again while it comes up
   # empty ({GATHER_EMPTY}); any other reply than a seed ({SEED_GATHERED}),
@@ -3375,7 +3645,13 @@ class TheurgyActions
 
     return false unless walked_to?(@data['gather_sirese']['id'], "skipping #{step}")
 
-    exit unless DRRoom.unignored_npcs(@settings.ignored_npcs).empty? # Invasion check
+    # Invasion check: a creature not in ignored_npcs at the gathering spot.
+    creatures = DRRoom.unignored_npcs(@settings.ignored_npcs)
+    unless creatures.empty?
+      say("stopping theurgy at the sirese seed gathering spot (room #{@data['gather_sirese']['id']}): " \
+          "#{creatures.join(', ')} here may be an invasion. Add any harmless creature (a pet) to ignored_npcs.")
+      exit
+    end
     waitrt? while GATHER_EMPTY.match?(reply = DRC.bput('gather seed', *GATHER_REPLIES).to_s)
     waitrt?
     unless SEED_GATHERED.match?(reply)
@@ -3448,21 +3724,28 @@ class TheurgyActions
     return true if HERB_RUBBED.match?(reply.to_s)
 
     say("ending #{step}: rubbing your #{herb} did not work (#{game_said(reply)}).")
-    put_supply(ref)
+    put_supply_back(ref, herb, step)
     false
   end
 
   # Prays with the pilgrim badge: the worn one, or one got by id
-  # ({#get_badge}) and put in the supply container after.
+  # ({#get_badge}) and put in the supply container after
+  # ({#put_supply_back}, which says when that fails); a worn one is worn
+  # again ({#worn_again?}, which says when WEAR doesn't). A REMOVE with no
+  # reply theurgy knows prays on nothing and says so.
   #
-  # @return [Boolean] true when prayed; false when no badge (message printed)
+  # @return [Boolean] true when prayed, and (as before) when REMOVE got no
+  #   reply theurgy knows (message printed); false when no badge (message
+  #   printed)
   def pray_badge
-    case DRC.bput('remove pilgrim badge', '^You take off', '^Remove what')
+    remove = DRC.bput('remove pilgrim badge', '^You take off', '^Remove what')
+    case remove
     when 'You take off'
       fput 'pray pilgrim badge'
       pause 2
       waitrt?
-      DRC.bput 'wear pilgrim badge', '^You put on a', '^You are already'
+      reply = DRC.bput('wear pilgrim badge', '^You put on a', '^You are already')
+      worn_again?(reply, ['You put on a', 'You are already'], 'pilgrim badge', 'the pray_badge ritual')
     when 'Remove what'
       badge = get_badge
       unless badge
@@ -3473,9 +3756,30 @@ class TheurgyActions
       fput 'pray pilgrim badge'
       pause 2
       waitrt?
-      put_supply(badge)
+      put_supply_back(badge, 'pilgrim badge', 'the pray_badge ritual')
+    else
+      say("not praying on your pilgrim badge: REMOVE PILGRIM BADGE got #{game_said(remove)}; " \
+          'check whether it is still worn or in your hands.')
     end
     true
+  end
+
+  # Whether a WEAR that puts back an item a step took off wore it: its
+  # reply starts with one of worn. Says so when not, as the item is then
+  # left in a hand.
+  #
+  # @param reply [String] what WEAR's bput returned ('' on its timeout)
+  # @param worn [Array<String>] the replies that say it is worn
+  # @param name [String] the item as the message names it, e.g. "pilgrim
+  #   badge"
+  # @param step [String] the step that took it off, e.g. "the pray_badge
+  #   ritual"
+  # @return [Boolean] true when worn; false otherwise (message printed)
+  def worn_again?(reply, worn, name, step)
+    return true if reply.to_s.start_with?(*worn)
+
+    say("couldn't wear your #{name} again after #{step} (#{game_said(reply)}); check your hands.")
+    false
   end
 
   # Gets a pilgrim badge that isn't worn: by an id {#pilgrim_badge_ids}
@@ -3684,7 +3988,7 @@ class TheurgyActions
     # Returns the flint got for the lighting.
     on_ground = false
     if flint
-      put_supply(flint)
+      put_supply_back(flint, 'flint', 'the incense ritual')
       on_ground = !pick_up_incense(incense)
     end
 
@@ -4061,7 +4365,7 @@ class TheurgyActions
     return false unless wine
 
     if @prayer_mat && !kneel_at_worship_target?(:wine)
-      put_supply(wine)
+      put_supply_back(wine, 'wine', 'the wine ritual')
       return false
     end
 
@@ -4074,13 +4378,14 @@ class TheurgyActions
     unless blessed
       say("Bless on the wine failed; not pouring it, it goes back in your #{@theurgy_supply_container}.")
       DRC.fix_standing
-      put_supply(wine)
+      put_supply_back(wine, 'wine', 'the wine ritual')
       return false
     end
 
     reply = DRC.bput("pour wine on #{worship_target}", *POUR_REPLIES)
     DRC.fix_standing
-    put_supply(wine)
+    # The pour may use the last of the wine, leaving nothing to put back.
+    put_supply_back(wine, 'wine', 'the wine ritual', may_be_used_up: true)
     return true if poured?(reply)
 
     say("ending the wine ritual: pouring the wine on #{@prayer_mat ? "your #{@prayer_mat}" : 'the altar'} did not work (#{game_said(reply)}).")
@@ -4213,9 +4518,10 @@ class TheurgyActions
 
   # Cleans the anloral pin of the last favor's aspect with holy water from
   # the water_holder, got and put back ({#with_water_holder}), when LOOK
-  # shows it dirty. A holder that can't be got or has no holy water
-  # ({#holy_water_ready?}) skips the ritual with a message. CLEAN's reply
-  # is not judged (no log holds it).
+  # shows it dirty. No favor to name the pin by ({#last_favor_aspect}), a
+  # pin LOOK shows clean, missing or not at all, or a holder that can't be
+  # got or has no holy water ({#holy_water_ready?}) skips the ritual with a
+  # message. CLEAN's reply is not judged (no log holds it).
   #
   # @return [Boolean] true when cleaned; false when there is no favor, the
   #   pin is clean or missing, or the holder can't be got or has no holy
@@ -4230,7 +4536,10 @@ class TheurgyActions
     match = DRC.bput("look my #{description}",
                      'It is clean', 'I could not find', *dirty_matches)
 
-    return false unless dirty_matches.include?(match)
+    unless dirty_matches.include?(match)
+      say("skipping the clean_anloral ritual: #{anloral_skip_clause(description, match)}.")
+      return false
+    end
 
     step = 'the clean_anloral ritual'
     return false unless holy_water_ready?(step)
@@ -4245,6 +4554,19 @@ class TheurgyActions
     cleaned == true
   end
 
+  # Why the anloral pin is not cleaned, from LOOK's reply.
+  #
+  # @param description [String] the pin, e.g. "ox pin"
+  # @param reply [String] what LOOK's bput returned
+  # @return [String] the clause, with no full stop
+  def anloral_skip_clause(description, reply)
+    case reply
+    when 'It is clean' then "your #{description} is clean"
+    when 'I could not find' then "LOOK MY #{description.upcase} found no #{description} on you (#{game_said(reply)})"
+    else "LOOK MY #{description.upcase} got #{game_said(reply)}"
+    end
+  end
+
   # Invokes the golden parchment in the safe room: one name finds it in the
   # inventory read, taps for it and gets and puts it (by id, see
   # {#get_supply}). Before walking, makes sure there is one: the read lists
@@ -4257,7 +4579,8 @@ class TheurgyActions
   #
   # @return [Boolean] whether the invoke concluded and the parchment went
   #   back in the supply container; false when the walk failed, it couldn't
-  #   be got or the invoke didn't conclude in time (message printed)
+  #   be got, the invoke didn't conclude in time or the PUT back failed
+  #   ({#put_supply_back}) (message printed)
   def embarass_myself
     unless supply_ids('golden parchment')&.any? || DRCI.inside?('golden parchment', supply_ref)
       say("skipping the embarass_myself ritual: #{missing_item_reason('golden parchment')}")
@@ -4274,7 +4597,7 @@ class TheurgyActions
     unless concluded
       say("ending the embarass_myself ritual: the parchment's invocation didn't conclude within #{RITUAL_LINE_TIMEOUT} seconds.")
     end
-    put_back = put_supply(parchment)
+    put_back = put_supply_back(parchment, 'golden parchment', 'the embarass_myself ritual')
     concluded ? put_back : false
   end
 
@@ -4395,7 +4718,7 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.14'
+  VERSION = '1.0.15'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
