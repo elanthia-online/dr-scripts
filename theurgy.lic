@@ -567,7 +567,7 @@ class TheurgyActions
   #   when a commune is planned.
   def initialize(settings)
     @settings = settings
-    @hometown = @settings.fang_cove_override_town || @settings.hometown
+    @hometown = @settings.theurgy_town || @settings.fang_cove_override_town || @settings.hometown
     all_theurgy_data = get_data('theurgy')
     @data = town_data(all_theurgy_data)
     @immortal_to_aspect = all_theurgy_data['immortal_to_aspect']
@@ -598,8 +598,12 @@ class TheurgyActions
     read_commune_readiness
   end
 
-  # The hometown's entry in base-theurgy.yaml. A town with no entry (Leth
-  # Deriel and 16 others) gets an empty one, after one message: the run then
+  # The entry in base-theurgy.yaml for the town theurgy uses (theurgy_town,
+  # else fang_cove_override_town, else hometown; {#town_setting}). Its shops
+  # are where supplies are bought, and the copper for them is drawn at its
+  # bank. A town with no entry (Leth Deriel and others) gets an empty one,
+  # after one message that suggests theurgy_town unless that setting already
+  # chose the town: the run then
   # plans only the steps that need no town data (no altar, shop, bath,
   # sirese or foraging spot) and doesn't refill holy water. The steps that
   # need none (pray_badge, clean_anloral, tithe, carve_bead, Tamsine, and
@@ -613,10 +617,23 @@ class TheurgyActions
     data = all_theurgy_data[@hometown]
     return data if data
 
-    setting = @settings.fang_cove_override_town ? 'fang_cove_override_town' : 'hometown'
+    setting = town_setting
+    fix = setting == 'theurgy_town' ? '' : ' Set theurgy_town to a town it lists to use that town for theurgy.'
     say("base-theurgy.yaml has no theurgy data for #{town_name} (#{setting}): " \
-        'skipping the steps that need its altar, shops, bath or holy water basin.')
+        "skipping the steps that need its altar, shops, bath or holy water basin.#{fix}")
     {}
+  end
+
+  # The setting that chose the town theurgy uses: theurgy_town (theurgy
+  # only, like favor_town for favor.lic), else fang_cove_override_town, else
+  # hometown.
+  #
+  # @return [String] the setting's name, for messages
+  def town_setting
+    return 'theurgy_town' if @settings.theurgy_town
+    return 'fang_cove_override_town' if @settings.fang_cove_override_town
+
+    'hometown'
   end
 
   # The hometown as messages name it, "an unset town" when no setting names
@@ -5743,8 +5760,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.25 ==").
-  VERSION = '1.0.25'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.26 ==").
+  VERSION = '1.0.26'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
