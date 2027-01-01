@@ -542,8 +542,9 @@ module CTTargets
 
   # Whether the creature is engaged with this character: its <crtrStatus> has
   # no disengaged flag. The flag is the game's, per observer, and comes with
-  # each prompt; "engaged" includes a creature still advancing at pole or
-  # missile range.
+  # a creature status update, not with each prompt, so it can lag a creature
+  # that has just closed on this character (see {.pickable}); "engaged"
+  # includes a creature still advancing at pole or missile range.
   #
   # @param creature [Lich::DragonRealms::CreatureInstance]
   # @return [Boolean]
@@ -556,17 +557,31 @@ module CTTargets
   # those one at melee ({.range_of}), then one whose range is not known, then
   # one farther away, each in {.unignored} order. A single-target attack at an
   # engaged creature not at melee drew "You aren't close enough to attack"
-  # 50-62% of the time in the canary logs, against 8-15% at melee. With none, the first creature that nothing ties
-  # to another player ({.engaged_with_another?}), and no creature at all when
-  # every one is fighting someone else: this character waits for one to
-  # engage it instead of taking another player's (the game's own fallback,
-  # the first creature there, took another player's creature 78% of the
-  # time). Only creatures that are not hidden, have the noun +noun+ when one
-  # is given, and whose id is not in +skip_ids+ count, and with +melee+ only
-  # those the range marks put at melee ({.range_of}). The creature with id
-  # +prefer+ comes first while it is engaged with this character, or while
-  # nothing is and nothing ties it to another player. Reads the roster and
-  # the marks only; sends nothing.
+  # 50-62% of the time in the canary logs, against 8-15% at melee. With none, a
+  # creature that nothing ties to another player ({.engaged_with_another?}): one
+  # at melee, then one with any other range mark, then one with no mark
+  # ({.mark_rank}), each in {.unignored} order; and no creature at all when every
+  # one is fighting someone else: this character waits for one to engage it
+  # instead of taking another player's (the game's own fallback, the first
+  # creature there, took another player's creature 78% of the time).
+  #
+  # "None engaged" is often stale rather than an empty fight: the game sends the
+  # engaged flags only with a creature status update, not with each prompt, and
+  # creatures that just arrived read disengaged. In the canary logs none came for
+  # ten seconds while four new arrivals closed to melee on the character, so they
+  # still read disengaged. Every range mark comes from a line naming this
+  # character ("... on you"), so the marks are then the best sign of which
+  # creatures are fighting it, while an unmarked creature may be fighting an ally
+  # (which {.engaged_with_another?} leaves free to take): a reach action there
+  # draws "You must be closer", and ENGAGE draws "You will have to retreat from
+  # your current melee first".
+  #
+  # Only creatures that are not hidden, have the noun +noun+ when one is given,
+  # and whose id is not in +skip_ids+ count, and with +melee+ only those the
+  # range marks put at melee ({.range_of}). The creature with id +prefer+ comes
+  # first while it is engaged with this character, or while nothing is and
+  # nothing ties it to another player. Reads the roster and the marks only;
+  # sends nothing.
   #
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
   # @param skip_ids [Array<Integer>] ids not to pick
@@ -596,7 +611,8 @@ module CTTargets
     return preferred if preferred && (engaged?(preferred) || (engaged.empty? && !engaged_with_another?(preferred)))
 
     engaged.each_with_index.min_by { |creature, index| [range_rank(creature), index] }&.first ||
-      candidates.find { |creature| !engaged_with_another?(creature) }
+      candidates.each_with_index.reject { |creature, _index| engaged_with_another?(creature) }
+                .min_by { |creature, index| [mark_rank(creature), index] }&.first
   end
 
   # Sends a command at a live creature by id, picking the creature right
@@ -1124,6 +1140,22 @@ module CTTargets
     when 'melee' then 0
     when nil then 1
     else 2
+    end
+  end
+
+  # Sort key for {.pickable} when no creature is engaged with this character: at
+  # melee first, then any other range mark (advancing, pole weapon or missile,
+  # each from a line naming this character), then no mark. A mark is not aged
+  # out until more than {RANGE_PRUNE_AT} are held, so an old one can outrank an
+  # unmarked creature that is closer.
+  #
+  # @param creature [Lich::DragonRealms::CreatureInstance]
+  # @return [Integer]
+  def self.mark_rank(creature)
+    case range_of(creature)
+    when 'melee' then 0
+    when nil then 2
+    else 1
     end
   end
 end
@@ -4918,6 +4950,26 @@ class SpellProcess
     CTTargets.unignored(@ignored_npcs).find { |creature| creature.id == @pattern_target_id }&.id
   end
 
+  # The melee verb a Warrior Mage's BARRAGE sends, from GameState#melee_attack_verb. A
+  # combo move goes only to the creature the combo was revealed on
+  # (GameState#analyze_combo_target_id): when the target pattern sits on another creature,
+  # or on none read live (#pattern_target_live_id), the move is put back for the next melee
+  # attack (GameState#put_back_combo_move) and the BARRAGE sends a plain 'attack' at the
+  # pattern's creature.
+  #
+  # @param game_state [GameState]
+  # @return [String] e.g. 'attack', 'jab' or a combo move
+  def barrage_verb(game_state)
+    verb = game_state.melee_attack_verb
+    return verb unless game_state.combo_move?(verb)
+
+    combo_id = game_state.analyze_combo_target_id
+    return verb if combo_id && combo_id == pattern_target_live_id
+
+    game_state.put_back_combo_move(verb)
+    'attack'
+  end
+
   # The command that casts the prepared spell. A plain CAST, or a Warrior
   # Mage's BARRAGE <verb>, names the creature the target pattern sits on by
   # id, last ('cast #<id>', 'barrage jab #<id>'), while that creature is live
@@ -5098,7 +5150,7 @@ class SpellProcess
 
     # Warrior Mage's "elemental barrage" attack
     barrage = @prep == 'target' && @barrage && game_state.can_use_barrage_attack?
-    @custom_cast = "barrage #{game_state.melee_attack_verb}" if barrage
+    @custom_cast = "barrage #{barrage_verb(game_state)}" if barrage
 
     if game_state.is_offense_allowed? || @prepared_spell['harmless']
       snapshot = DRSkill.getxp(@skill)
@@ -7643,11 +7695,11 @@ class TrainerProcess
       # A creature that answered "You must be closer" is still there, so it is engaged first.
       out_of_reach = CTTargets.pickable(@ignored_npcs, gone_ids, prefer: far_ids.first)
       if out_of_reach
-        game_state.engage(prefer: out_of_reach.id, bare_after_lock: true)
+        game_state.engage(prefer: out_of_reach.id, skip_ids: gone_ids, bare_after_lock: true)
         return
       end
 
-      game_state.engage(bare_after_lock: true) unless CTTargets.unignored(@ignored_npcs).any? { |creature| CTTargets.hidden?(creature) }
+      game_state.engage(skip_ids: gone_ids, bare_after_lock: true) unless CTTargets.unignored(@ignored_npcs).any? { |creature| CTTargets.hidden?(creature) }
       warn_nothing_to_analyze
       return
     end
@@ -7671,7 +7723,7 @@ class TrainerProcess
           analyze(game_state, passed_over.empty? ? fail_count : fail_count + 1, gone_ids: gone_ids, far_ids: far_ids + [target.id])
           return
         end
-        game_state.engage(prefer: target.id, bare_after_lock: true)
+        game_state.engage(prefer: target.id, skip_ids: gone_ids, bare_after_lock: true)
       when 'Your analysis reveals a massive opening'
         waitrt?
         return
@@ -7708,7 +7760,7 @@ class TrainerProcess
                           .find { |creature| creature && far_ids.include?(creature.id) }
     return false unless out_of_reach
 
-    game_state.engage(prefer: out_of_reach.id, bare_after_lock: true)
+    game_state.engage(prefer: out_of_reach.id, skip_ids: gone_ids, bare_after_lock: true)
     true
   end
 
@@ -8274,6 +8326,51 @@ class AttackProcess
     CTTargets.pickable(game_state.ignored_npcs, skip_ids) ? skip_ids : locked
   end
 
+  # The creature #attack_melee sends a combo move to: the one the combo was revealed on
+  # (GameState#analyze_combo_target_id), checked right before the send (after the room's
+  # refresh, CTTargets.await_room_roster); nil when it can't be picked at melee
+  # (CTTargets.pickable with melee: true, every other creature passed over): it has left,
+  # died, moved out of melee, is held back in +skip_ids+, or no combo creature is known.
+  # While no range can be known, "at melee" is any creature that can be picked.
+  #
+  # @param game_state [GameState]
+  # @param skip_ids [Array<Integer>] the ids the attack passes over anyway (#melee_skip_ids)
+  # @return [Integer, nil]
+  def combo_target_id(game_state, skip_ids)
+    id = game_state.analyze_combo_target_id
+    return nil if id.nil? || skip_ids.include?(id)
+
+    CTTargets.await_room_roster
+    others = CTTargets.unignored(game_state.ignored_npcs).map(&:id) - [id]
+    CTTargets.pickable(game_state.ignored_npcs, skip_ids | others, melee: true)&.id
+  end
+
+  # The command #attack_melee sends for +verb+: with "left" for the offhand, and while
+  # hidden the ambush, ambush stun or backstab form.
+  #
+  # @param game_state [GameState]
+  # @param verb [String] the attack verb, e.g. 'attack' or a combo move
+  # @return [Array(String, String, Boolean)] the command, the command aimed at
+  #   @ambush_location (sent instead of a backstab at a creature that can't be backstabbed),
+  #   and whether the command is a backstab
+  def melee_command(game_state, verb)
+    command = game_state.offhand? ? "#{verb} left" : verb
+    location_command = "#{command} #{@ambush_location}"
+    backstabbing = false
+
+    if (game_state.backstab? || game_state.ambush? || game_state.ambush_stun_training?) && hiding?
+      if (game_state.backstab? && game_state.no_stab_current_mob) || (game_state.ambush? && !game_state.backstab?)
+        command = location_command
+      elsif (game_state.ambush_stun_training?)
+        command = command.sub(verb, 'ambush stun')
+      else
+        command = command.sub(verb, 'backstab')
+        backstabbing = true
+      end
+    end
+    [command, location_command, backstabbing]
+  end
+
   # Resets the Flags #attack_melee reads its attack's out-of-reach and lock answers from
   # (OUT_OF_REACH_FLAG, MELEE_LOCK_FLAG).
   #
@@ -8351,22 +8448,20 @@ class AttackProcess
         DRC.hide?(@hide_type)
       end
 
-      verb = game_state.melee_attack_verb
-
-      command = game_state.offhand? ? "#{verb} left" : verb
-      location_command = "#{command} #{@ambush_location}"
-      backstabbing = false
-
-      if (game_state.backstab? || game_state.ambush? || game_state.ambush_stun_training?) && hiding?
-        if (game_state.backstab? && game_state.no_stab_current_mob) || (game_state.ambush? && !game_state.backstab?)
-          command = location_command
-        elsif (game_state.ambush_stun_training?)
-          command = command.sub(verb, 'ambush stun')
-        else
-          command = command.sub(verb, 'backstab')
-          backstabbing = true
+      verb = game_state.melee_attack_verb(skip_ids)
+      combo_id = nil
+      if game_state.combo_move?(verb)
+        # A combo move is for the creature the combo was revealed on: sent only to it, while
+        # it can be picked at melee; else the combo is dropped and this attack is plain.
+        combo_id = combo_target_id(game_state, skip_ids)
+        unless combo_id
+          echo("attack_melee: the creature the combo was revealed on can't be attacked at melee, dropping '#{verb}'") if $debug_mode_ct
+          game_state.drop_combo
+          verb = 'attack'
         end
       end
+
+      command, location_command, backstabbing = melee_command(game_state, verb)
 
       # The creature is picked again right before the send, with the id last: hiding and
       # choosing the verb (which can analyze) take time, and it may have died meanwhile.
@@ -8374,13 +8469,36 @@ class AttackProcess
       # goes out without the id, after a turn to the creature (#bare_brawling_attack?);
       # its gone and dead FACE replies are then the ones that pass the creature over.
       bare = bare_brawling_attack?(game_state, command)
-      target, reply = CTTargets.at_live(game_state.ignored_npcs, bare ? 'face' : command.split.first, skip_ids) do |creature|
+      attack_at = lambda do |creature|
         sent = backstabbing && !game_state.stabbable?(creature.noun) ? location_command : command
         face_reply = bare ? face_for_bare_attack(creature) : nil
         next face_reply if face_reply
 
         reset_melee_reply_flags
         DRC.bput(bare ? sent : CTTargets.command_at(sent, creature.id), CTTargets.id_reply_options, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, *(bare ? CTTargets::ID_DROP_REPLIES : CTTargets.drop_replies(command.split.first)))
+      end
+
+      target = reply = nil
+      if combo_id
+        # The combo move goes to its creature once. When that creature answers gone or dead,
+        # the combo is dropped and the attack goes out plain to a creature picked from the
+        # room as it is now, passing over that one: never the combo move at another creature.
+        combo_creature = CTTargets.unignored(game_state.ignored_npcs).find { |creature| creature.id == combo_id }
+        reply = combo_creature && attack_at.call(combo_creature)
+        if combo_creature && !CTTargets::DROP_TARGET.include?(CTTargets.target_reply(bare ? 'face' : command.split.first, reply))
+          target = combo_creature
+        else
+          echo("attack_melee: the creature the combo was revealed on is gone, dropping '#{verb}'") if $debug_mode_ct
+          game_state.drop_combo
+          command, location_command, backstabbing = melee_command(game_state, 'attack')
+          bare = bare_brawling_attack?(game_state, command)
+          skip_ids |= [combo_id]
+        end
+      end
+      unless target
+        target, reply = CTTargets.at_live(game_state.ignored_npcs, bare ? 'face' : command.split.first, skip_ids) do |creature|
+          attack_at.call(creature)
+        end
       end
       unless target
         echo('attack_melee: the creature to attack is gone') if $debug_mode_ct
@@ -11046,17 +11164,17 @@ class GameState
     weapon_name if @equipment_manager.wield_weapon_offhand?(weapon_name)
   end
 
-  def determine_whirlwind_action
+  def determine_whirlwind_action(skip_ids = [])
     if improved_whirlwind_open?
       echo "Performing improved whirlwind" if $debug_mode_ct
       reset_whirlwind_window
       'whirlwind'
     elsif lacking_inner_fire? || (@flame_for_ww_expertise && need_expertise?)
-      update_analyze_array('flame') if @analyze_combo_array.empty?
-      @analyze_combo_array.empty? ? 'attack' : @analyze_combo_array.shift
+      update_analyze_array('flame', skip_ids) if @analyze_combo_array.empty?
+      @analyze_combo_array.empty? ? 'attack' : next_combo_move
     elsif Flags['ct-accuracy-ready']
-      update_analyze_array('accuracy') if @analyze_combo_array.empty?
-      @analyze_combo_array.empty? ? 'attack' : @analyze_combo_array.shift
+      update_analyze_array('accuracy', skip_ids) if @analyze_combo_array.empty?
+      @analyze_combo_array.empty? ? 'attack' : next_combo_move
     elsif (npcs.length > 2) && !balance_low?
       'whirlwind'
     else
@@ -12010,12 +12128,21 @@ class GameState
     true
   end
 
-  def melee_attack_verb
+  # The verb the next melee attack sends: a whirlwind move, the next move of a stored combo
+  # (analyzing for one first when none is stored), the attack override, a weak attack, or
+  # 'attack'.
+  #
+  # @param skip_ids [Array<Integer>] creatures the attack passes over, not analyzed for a
+  #   combo (AttackProcess#melee_skip_ids); empty from a BARRAGE
+  # @return [String]
+  # @note Can send game commands (analyze #<id>, engage) through #update_analyze_array.
+  def melee_attack_verb(skip_ids = [])
+    @combo_move = nil
     if currently_whirlwinding
-      determine_whirlwind_action
+      determine_whirlwind_action(skip_ids)
     elsif (lacking_inner_fire? || need_expertise?) && !brawling?
-      update_analyze_array('flame') if @analyze_combo_array.empty?
-      @analyze_combo_array.empty? ? 'attack' : @analyze_combo_array.shift
+      update_analyze_array('flame', skip_ids) if @analyze_combo_array.empty?
+      @analyze_combo_array.empty? ? 'attack' : next_combo_move
     elsif attack_override
       attack_override
     elsif @use_weak_attacks
@@ -12023,11 +12150,49 @@ class GameState
     # !offhand & !brawling are there because you can't use a weapon for brawling commands
     # This issue will cause problems with the combo array system
     elsif @use_analyze_combos && !offhand? && !brawling? && DRSkill.getxp('Tactics') <= @combat_training_abilities_target
-      update_analyze_array if @analyze_combo_array.empty?
-      @analyze_combo_array.empty? ? 'attack' : @analyze_combo_array.shift
+      update_analyze_array(nil, skip_ids) if @analyze_combo_array.empty?
+      @analyze_combo_array.empty? ? 'attack' : next_combo_move
     else
       'attack'
     end
+  end
+
+  # The creature the stored combo was revealed on: the last #analyze_once that returned
+  # :combo. AttackProcess#attack_melee sends the combo's moves only to it, while it can
+  # still be picked at melee.
+  #
+  # @return [Integer, nil] nil before any combo was found, and after #drop_combo
+  attr_reader :analyze_combo_target_id
+
+  # Whether +verb+ is the combo move the last #melee_attack_verb took from
+  # @analyze_combo_array (rather than a plain attack verb).
+  #
+  # @param verb [String] the verb #melee_attack_verb returned
+  # @return [Boolean]
+  def combo_move?(verb)
+    !@combo_move.nil? && verb == @combo_move
+  end
+
+  # Forgets the stored combo and the creature it was revealed on, so the next melee attack
+  # analyzes again: for AttackProcess#attack_melee when that creature can no longer be
+  # attacked at melee.
+  #
+  # @return [void]
+  def drop_combo
+    @analyze_combo_array = []
+    @combo_move = nil
+    @analyze_combo_target_id = nil
+  end
+
+  # Puts back the combo move the last #melee_attack_verb took, so the next one takes it
+  # again: for SpellProcess#cast_spell when a BARRAGE would send it to a creature other
+  # than the one the combo was revealed on.
+  #
+  # @param move [String] the move #melee_attack_verb returned
+  # @return [void]
+  def put_back_combo_move(move)
+    @analyze_combo_array.unshift(move)
+    @combo_move = nil
   end
 
   def thrown_attack_verb
@@ -12578,11 +12743,13 @@ class GameState
   # @param combo_type [String] the barbarian combo ('accuracy', 'damage', 'balance',
   #   'flame'), or '' for a plain analyze
   # @param expertise_requirement [Integer] the Expertise rank the combo needs
+  # @param skip_ids [Array<Integer>] creatures not to analyze or engage (see
+  #   {#analyze_for_combo})
   # @return [Boolean] true only when a combo was found and stored; false otherwise (the
   #   reason is in {#analyze_for_combo}'s outcome, traced when $debug_mode_ct is on)
   # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
-  def perform_analyze?(combo_type, expertise_requirement)
-    analyze_for_combo(combo_type, expertise_requirement) == :combo
+  def perform_analyze?(combo_type, expertise_requirement, skip_ids = [])
+    analyze_for_combo(combo_type, expertise_requirement, skip_ids) == :combo
   end
 
   # Sends ANALYZE <combo_type> #<id> at a live creature (at most ANALYZE_ATTEMPTS times) and
@@ -12590,7 +12757,10 @@ class GameState
   #
   # "You fail to find any holes" analyzes again. "Analyze what?" means the game no longer
   # knows the id: that id is dropped for the rest of the call and, while another creature
-  # can be picked, that one is analyzed. Both count against ANALYZE_ATTEMPTS, so a reply
+  # can be picked, that one is analyzed. "You must be closer" passes over the creature while
+  # another one is at melee ({#analyze_out_of_reach}), but keeps it apart from the gone
+  # ones: with no creature left at melee it is engaged, at once or, when the attempts run
+  # out, once at the end ({#engage_out_of_reach_at_limit}). Both count against ANALYZE_ATTEMPTS, so a reply
   # that never changes cannot loop, and each retry first checks there is still something to
   # engage. A combo found on any attempt, a retry included, is stored in
   # @analyze_combo_array; every other outcome leaves @analyze_combo_array as it was.
@@ -12598,12 +12768,18 @@ class GameState
   # @param combo_type [String] the barbarian combo ('accuracy', 'damage', 'balance',
   #   'flame'), or '' for a plain analyze
   # @param expertise_requirement [Integer] the Expertise rank the combo needs
+  # @param skip_ids [Array<Integer>] creatures not to analyze or engage, treated like the
+  #   ones that answer "Analyze what?": those the melee attack passes over
+  #   (AttackProcess#melee_skip_ids, held back after a lock line or flown too high), since a
+  #   combo revealed on one of them could never be sent
   # @return [Symbol] one of
   #   - :combo - a combo was revealed and stored in @analyze_combo_array
   #   - :unavailable - nothing sent: a barbarian combo whose ready flag is not set,
   #     Expertise below +expertise_requirement+, or nothing to engage
   #   - :cannot_repeat - the combo was used too recently (its ready flag is reset)
-  #   - :too_far - "You must be closer" (engage was sent)
+  #   - :too_far - no creature at melee, or "You must be closer" with no other creature at
+  #     melee, or the attempts ran out with a creature out of reach and none left at melee:
+  #     a creature was engaged instead (ENGAGE #<id>, and a bare ENGAGE after the lock line)
   #   - :no_weapon - "You need to hold"
   #   - :no_target - no creature to analyze by id (nothing sent on that attempt), or
   #     "Analyze what?" with no other creature to analyze, or every creature tried
@@ -12613,12 +12789,15 @@ class GameState
   #   - :unreadable - a combo reply whose moves could not be read
   #   - :timeout - no recognised reply (bput returned '' and printed what it saw)
   # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
-  def analyze_for_combo(combo_type, expertise_requirement)
+  def analyze_for_combo(combo_type, expertise_requirement, skip_ids = [])
     return :unavailable if combo_type != 'flame' && !Flags["ct-#{combo_type}-ready"] && DRStats.barbarian?
     return :unavailable if DRSkill.getrank('Expertise') < expertise_requirement
 
     outcome = nil
-    gone_ids = []
+    # Creatures the attack passes over (held back after a lock line, flown too high) are
+    # passed over here too: a combo revealed on one could never be sent.
+    gone_ids = skip_ids.dup
+    far_ids = []
     ANALYZE_ATTEMPTS.times do |attempt|
       unless can_engage?
         return :unavailable if attempt.zero?
@@ -12627,32 +12806,54 @@ class GameState
         return :no_target
       end
 
-      outcome = analyze_once(combo_type, gone_ids)
+      outcome = analyze_once(combo_type, gone_ids, far_ids)
       return outcome unless %i[no_holes turned].include?(outcome)
     end
-    outcome = :no_target if outcome == :turned
+    if outcome == :turned
+      return :too_far if engage_out_of_reach_at_limit(gone_ids, far_ids)
+
+      outcome = :no_target
+    end
     echo("analyze #{combo_type}: gave up after #{ANALYZE_ATTEMPTS} tries (#{outcome})") if $debug_mode_ct
     outcome
   end
 
   # Sends one ANALYZE <combo_type> #<id> for {#analyze_for_combo} and handles the reply. The
-  # creature is the first CTTargets.pickable gives (no ignored, hidden or nameless creature,
-  # none in +gone_ids+), picked right before the send; with none to pick nothing is sent.
+  # creature is the first CTTargets.pickable gives at melee (no ignored, hidden or nameless
+  # creature, none in +gone_ids+), picked right before the send, since ANALYZE reaches only
+  # a creature at melee ("You must be closer to use tactical abilities" otherwise), as for
+  # TrainerProcess#analyze. With none at melee but another creature there, that one is
+  # engaged instead (ENGAGE #<id>, and a bare ENGAGE after the lock line) and no ANALYZE
+  # goes out; with no creature at all nothing is sent. While no range can be known
+  # (CTTargets.ranges_known?) the pick is CTTargets.pickable's without the melee filter.
   #
   # @param combo_type [String] the combo to analyze for ('' for a plain analyze)
   # @param gone_ids [Array<Integer>] creature ids that answered "Analyze what?" earlier in
-  #   this {#analyze_for_combo} call, not analyzed again; the creature analyzed here is
-  #   added when it answers "Analyze what?" too
+  #   this {#analyze_for_combo} call: not analyzed or engaged again; the creature analyzed
+  #   here is added when it answers that too
+  # @param far_ids [Array<Integer>] creature ids that answered "You must be closer" earlier
+  #   in the call while another creature was at melee ({#analyze_out_of_reach}): not
+  #   analyzed again, and the first one is engaged first when no creature is at melee
   # @return [Symbol] an {#analyze_for_combo} outcome (:no_target, with nothing sent, when no
-  #   creature can be picked), or :turned when "Analyze what?" dropped the id (analyze again:
-  #   the next try picks another creature, or finds none and returns :no_target)
-  # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
-  def analyze_once(combo_type, gone_ids = [])
+  #   creature can be picked; :too_far when a creature was engaged instead), or :turned when
+  #   the id was dropped (analyze again: the next try picks another creature, or finds none)
+  # @note Sends game commands (analyze #<id>, engage #<id>, and engage after the lock line)
+  #   and waits for roundtime.
+  def analyze_once(combo_type, gone_ids = [], far_ids = [])
     CTTargets.await_room_roster
-    target = CTTargets.pickable(@ignored_npcs, gone_ids)
+    target = CTTargets.pickable(@ignored_npcs, gone_ids + far_ids, melee: true)
     unless target
-      echo("analyze #{combo_type}: no creature to analyze by id") if $debug_mode_ct
-      return :no_target
+      # A creature that answered "You must be closer" earlier in the call comes first.
+      out_of_reach = CTTargets.pickable(@ignored_npcs, gone_ids, prefer: far_ids.first)
+      unless out_of_reach
+        echo("analyze #{combo_type}: no creature to analyze by id") if $debug_mode_ct
+        return :no_target
+      end
+
+      # ANALYZE reaches only a creature at melee: engage one instead of drawing "You must be closer".
+      echo("analyze #{combo_type}: no creature at melee, engaging ##{out_of_reach.id}") if $debug_mode_ct
+      engage(prefer: out_of_reach.id, skip_ids: gone_ids, bare_after_lock: true)
+      return :too_far
     end
 
     reply = DRC.bput(CTTargets.command_at("analyze #{combo_type}", target.id), CTTargets.id_reply_options, *ANALYZE_COMBO_REPLIES)
@@ -12662,8 +12863,9 @@ class GameState
                 gone_ids << target.id
                 :turned
               else
-                analyze_reply_outcome(combo_type, reply)
+                analyze_reply_outcome(combo_type, reply, target.id, gone_ids, far_ids)
               end
+    @analyze_combo_target_id = target.id if outcome == :combo
     echo("analyze #{combo_type} ##{target.id}: #{reply.inspect} -> #{outcome}") if $debug_mode_ct
     outcome
   end
@@ -12673,24 +12875,84 @@ class GameState
   #
   # @param combo_type [String] the combo analyzed for ('' for a plain analyze)
   # @param reply [String] what DRC.bput matched, '' when no reply came in time
-  # @return [Symbol] :cannot_repeat (the combo's ready flag is reset), :too_far (engage was
-  #   sent), :no_weapon, :no_holes, :no_target, :timeout, or {#store_analyze_combo}'s
-  #   :combo or :unreadable
-  # @note Sends a game command (engage) for "You must be closer".
-  def analyze_reply_outcome(combo_type, reply)
+  # @param target_id [Integer, nil] the creature the ANALYZE went to
+  # @param gone_ids [Array<Integer>] the ids that answered "Analyze what?" in this call
+  # @param far_ids [Array<Integer>] the ids that answered "You must be closer" in this call
+  # @return [Symbol] :cannot_repeat (the combo's ready flag is reset), :turned or :too_far
+  #   for "You must be closer" ({#analyze_out_of_reach}), :no_weapon, :no_holes, :no_target,
+  #   :timeout, or {#store_analyze_combo}'s :combo or :unreadable
+  # @note Sends game commands (engage #<id>, and engage after the lock line) for "You must
+  #   be closer" when no other creature is at melee.
+  def analyze_reply_outcome(combo_type, reply, target_id = nil, gone_ids = [], far_ids = [])
     case reply
     when 'cannot repeat'
       Flags.reset("ct-#{combo_type}-ready")
       :cannot_repeat
     when 'You must be closer'
-      engage
-      :too_far
+      analyze_out_of_reach(target_id, gone_ids, far_ids)
     when 'You need to hold' then :no_weapon
     when 'You fail to find any' then :no_holes
     when 'What are you trying to attack?' then :no_target
     when '' then :timeout
     else store_analyze_combo(reply)
     end
+  end
+
+  # Handles "You must be closer" to ANALYZE <combo> #<id> for {#analyze_reply_outcome}: the
+  # creature is out of reach, so its melee mark was stale. The mark is dropped
+  # (CTTargets.forget_range) and, while another creature is marked at melee, the creature
+  # goes into +far_ids+ and that one is analyzed next (:turned, which counts against
+  # ANALYZE_ATTEMPTS). It stays apart from the gone ones, so it can still be engaged later
+  # in the call. With none at melee, the creature is engaged by id (passing over the gone
+  # ones, which may still read engaged), followed by a bare ENGAGE when the game answers
+  # "You will have to retreat from your current melee first", whose answer marks the
+  # creature this character is at melee with.
+  #
+  # @param target_id [Integer, nil] the creature that answered; nil engages the first
+  #   creature CTTargets.pickable gives, as before
+  # @param gone_ids [Array<Integer>] the ids that answered "Analyze what?" in this call
+  # @param far_ids [Array<Integer>] the ids that answered "You must be closer" in this call;
+  #   +target_id+ is added when another creature at melee is analyzed next
+  # @return [Symbol] :turned (analyze another creature) or :too_far (engage was sent)
+  # @note Sends game commands (engage #<id>, and engage after the lock line) when no other
+  #   creature is at melee.
+  def analyze_out_of_reach(target_id, gone_ids, far_ids = [])
+    if target_id
+      CTTargets.forget_range(target_id)
+      if CTTargets.ranges_known? && CTTargets.pickable(@ignored_npcs, gone_ids + far_ids + [target_id], melee: true)
+        far_ids << target_id
+        return :turned
+      end
+    end
+
+    engage(prefer: target_id, skip_ids: gone_ids, bare_after_lock: true)
+    :too_far
+  end
+
+  # When {#analyze_for_combo} has used up ANALYZE_ATTEMPTS, engages a creature that answered
+  # "You must be closer" earlier in the call, so it still gets its ENGAGE #<id> this time
+  # instead of the next: only while no creature is left at melee to analyze (the next call
+  # analyzes that one), and only while that creature itself can still be picked
+  # (CTTargets.pickable). When it has left, nothing is sent, even with another creature
+  # there. No ANALYZE is sent. The same rule as TrainerProcess#engage_out_of_reach_at_limit.
+  #
+  # @param gone_ids [Array<Integer>] ids that answered "Analyze what?" in the call
+  # @param far_ids [Array<Integer>] ids that answered "You must be closer" in the call
+  # @return [Boolean] whether it engaged
+  # @note Sends game commands through #engage (engage #<id>, and engage after the lock line).
+  def engage_out_of_reach_at_limit(gone_ids, far_ids)
+    return false if far_ids.empty? || !can_engage?
+
+    CTTargets.await_room_roster
+    return false if CTTargets.pickable(@ignored_npcs, gone_ids + far_ids, melee: true)
+
+    out_of_reach = far_ids.lazy
+                          .map { |id| CTTargets.pickable(@ignored_npcs, gone_ids, prefer: id) }
+                          .find { |creature| creature && far_ids.include?(creature.id) }
+    return false unless out_of_reach
+
+    engage(prefer: out_of_reach.id, skip_ids: gone_ids, bare_after_lock: true)
+    true
   end
 
   # Stores the moves named in a combo reply in @analyze_combo_array.
@@ -12717,6 +12979,13 @@ class GameState
     moves ? DRC.list_to_nouns(moves[1]) : []
   end
 
+  # Takes the next move of the stored combo and remembers it for #combo_move?.
+  #
+  # @return [String] the move, e.g. 'punch'
+  def next_combo_move
+    @combo_move = @analyze_combo_array.shift
+  end
+
   # Refills @analyze_combo_array by analyzing for a combo.
   #
   # A non-barbarian does one plain analyze. A barbarian tries +type+ first (when given),
@@ -12729,23 +12998,26 @@ class GameState
   #
   # @param type [String, nil] the barbarian combo wanted first ('flame', 'accuracy'), or
   #   nil to let the order in @barb_analyzes decide
+  # @param skip_ids [Array<Integer>] creatures not to analyze or engage: those the melee
+  #   attack passes over (AttackProcess#melee_skip_ids), since a combo revealed on one of
+  #   them could never be sent
   # @return [void]
   # @note Sends game commands (analyze #<id>, engage) and waits for roundtime.
-  def update_analyze_array(type = nil)
+  def update_analyze_array(type = nil, skip_ids = [])
     unless DRStats.barbarian?
-      perform_analyze?('', 0)
+      perform_analyze?('', 0, skip_ids)
       return
     end
 
     if type
-      return unless ANALYZE_TRY_NEXT_COMBO.include?(analyze_for_combo(type, @barb_analyzes[type]))
+      return unless ANALYZE_TRY_NEXT_COMBO.include?(analyze_for_combo(type, @barb_analyzes[type], skip_ids))
       return if currently_whirlwinding
     end
 
     @barb_analyzes.each do |combo, expertise|
       next if combo == type
 
-      break unless ANALYZE_TRY_NEXT_COMBO.include?(analyze_for_combo(combo, expertise))
+      break unless ANALYZE_TRY_NEXT_COMBO.include?(analyze_for_combo(combo, expertise, skip_ids))
     end
   end
 
