@@ -3306,9 +3306,15 @@ class LootProcess
       return false unless retry_fumble && @dissect_retry_once
 
       # The corpse can decay during the fumble's roundtime, so whether it is
-      # still there is read after the wait, right before the retry.
+      # still there is read after the wait, right before the retry. A corpse
+      # gone by then is recorded as gone, so the loot that follows skips it
+      # too (dispose_body), as after "What exactly are you trying to dissect".
       waitrt?
-      return false unless corpse_present?(corpse)
+      unless corpse_present?(corpse)
+        @gone_corpse_ids << corpse.id
+        echo("corpse-track: mark ##{corpse.id} gone (decayed during the fumble's roundtime)") if $debug_mode_ct
+        return false
+      end
 
       return dissected?(corpse, game_state, retry_fumble: false)
     when /This ritual may only be performed on a corpse/, /A failed or completed ritual has rendered/, /You realize after a few seconds/, /prevents a meaningful dissection/
