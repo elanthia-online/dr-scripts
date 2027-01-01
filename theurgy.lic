@@ -313,7 +313,7 @@ class TheurgyActions
   # `get my throwing club` answered "You are already holding that.").
   ALREADY_HOLDING = /^You are already holding/
 
-  # GET's replies to `get <flint_lighter>` ({#flint_lighter_by_name}): got,
+  # GET's replies to `get my <flint_lighter>` ({#flint_lighter_by_name}): got,
   # none found, and one in hand already.
   FLINT_LIGHTER_GET_REPLIES = ['^You get', '^I could not find', '^What were you referring to', '^You are already holding'].freeze
 
@@ -1336,15 +1336,44 @@ class TheurgyActions
     # @return [Boolean] false with no read, or when an item matches the
     #   whole noun
     def shortened_noun_on_person?(name)
-      return false unless @snapshot
+      shortened_noun_items(name).any?
+    end
+
+    # The ids of the items {#shortened_noun_on_person?} finds that a get by
+    # id reaches: held, or directly in an open container
+    # (DRCI.reachable_feed_item?), less {#gone_ids}. A get by id takes the
+    # very item the read lists on the character, where a get by name could
+    # take another (issue #8670: a bare `get sword` picks up a sword lying
+    # in the room).
+    #
+    # @param name [String] e.g. "my swo"
+    # @return [Array<String>, nil] ids without "#"; nil with no read
+    # @example A steel sword in an open worn satchel
+    #   shortened_noun_ids('swo') #=> ["80030"]
+    def shortened_noun_ids(name)
+      return nil unless @snapshot
+
+      shortened_noun_items(name).select { |item| item.held? || DRCI.reachable_feed_item?(item) }.map(&:id) - gone_ids
+    end
+
+    # The items on the character ({#carried_item?}) in the startup read
+    # whose noun starts with the name's last word and whose full name has
+    # each of the name's other words, when none matches the whole noun
+    # ({#feed_named?}); sends nothing.
+    #
+    # @param name [String] e.g. "my swo"
+    # @return [Array<Lich::Common::Inventory::Item>] empty with no read, or
+    #   when an item on the character matches the whole noun
+    def shortened_noun_items(name)
+      return [] unless @snapshot
 
       words = match_name(name).to_s.sub(DRCI::FEED_NAME_ARTICLE, '').downcase.split
-      return false if words.empty?
+      return [] if words.empty?
 
       carried = @snapshot.all.select { |item| carried_item?(item) }
-      return false if carried.any? { |item| feed_named?(item, name) }
+      return [] if carried.any? { |item| feed_named?(item, name) }
 
-      carried.any? do |item|
+      carried.select do |item|
         item.noun.to_s.downcase.start_with?(words.last) && (words[0..-2] - DRCI.feed_full_name(item).split).empty?
       end
     end
@@ -5114,12 +5143,15 @@ class TheurgyActions
 
   # Gets the flint_lighter into a hand, to strike the flint on: nothing when
   # one is in hand already (by the ids theurgy knows for it,
-  # {#held_setting_id}; with no read, the setting with each "." read as a space); by the id
-  # the startup read lists, so one on the floor is never picked up; by
-  # name, as before, with no read, one only a get by name reaches, or a
-  # shortened noun the read can't name ({#shortened_noun_on_person?}; one
-  # only on the floor is never got) ({#flint_lighter_by_name}; GET's "You
-  # are already holding that." is one in hand already). A leading "my" in
+  # {#held_setting_id}, or an item in hand a shortened noun means,
+  # {#shortened_noun_ids}; with no read, the setting with each "." read as
+  # a space); by the ids the startup read lists on the character, those
+  # the setting names and those a shortened noun means, so one on the
+  # floor is never picked up (issue #8670); by name, qualified with "my"
+  # so the game looks only on the character, with no read, or for one
+  # only a get by name reaches (worn, or in a closed or eddy-like
+  # container) ({#flint_lighter_by_name}; GET's "You are already holding
+  # that." is one in hand already). A leading "my" in
   # the setting is no word of the lighter's name ({#match_name}). With both hands full, sends no
   # GET and says so. With flint_lighter unset, says so and gets nothing:
   # the lighting goes ahead with what the hands hold. A lighter got is
@@ -5138,8 +5170,12 @@ class TheurgyActions
     end
     return true if held_setting_id(@flint_lighter)
 
+    shortened = shortened_noun_ids(@flint_lighter)
+    return true if shortened&.intersect?(DRCI.held_ids)
+
     ids = carried_ids(@flint_lighter)
-    by_name = ids.nil? || carried_out_of_reach?(@flint_lighter) || shortened_noun_on_person?(@flint_lighter)
+    ids += shortened if ids
+    by_name = ids.nil? || carried_out_of_reach?(@flint_lighter) || (shortened.empty? && shortened_noun_on_person?(@flint_lighter))
     lighter_record = taken_record(@flint_lighter, label: "#{@flint_lighter} (#{LIGHTER_SETTING})")
     ref = !hands_full? && (get_by_id(ids) { lighter_record } || (by_name && flint_lighter_by_name))
     return true if ref == :held
@@ -5153,7 +5189,11 @@ class TheurgyActions
     false
   end
 
-  # Gets the flint_lighter by name (`get <flint_lighter>`, as before); it
+  # Gets the flint_lighter by name, qualified with "my" (DRCI.item_ref:
+  # `get my <flint_lighter>`), so the game looks only on the character: a
+  # bare `get sword` picks up a sword lying in the room, `get my sword`
+  # doesn't (issue #8670; one at the character's feet is on the character,
+  # and either form gets it). It
   # counts as got when an item is new in hand after the GET, named by the
   # id the hand gave (DRCI.id_into_hand, {#got_by_name}), not on GET's
   # reply: a worn or out-of-reach lighter need not answer "You get", and
@@ -5171,7 +5211,7 @@ class TheurgyActions
   def flint_lighter_by_name
     reply = nil
     got = got_by_name(@flint_lighter) do
-      reply = DRC.bput("get #{@flint_lighter}", *FLINT_LIGHTER_GET_REPLIES)
+      reply = DRC.bput("get #{DRCI.item_ref(@flint_lighter)}", *FLINT_LIGHTER_GET_REPLIES)
       !FLINT_LIGHTER_NOT_GOT.match?(reply.to_s)
     end
     return :held if ALREADY_HOLDING.match?(reply.to_s)
@@ -5766,8 +5806,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.27 ==").
-  VERSION = '1.0.27'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.28 ==").
+  VERSION = '1.0.28'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).

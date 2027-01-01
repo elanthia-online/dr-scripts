@@ -374,7 +374,7 @@ RSpec.describe TheurgyActions do
           seen[command] = patterns
           # The lighter got by name counts by the hand (flint_lighter is
           # "flint" here).
-          if command == 'get flint'
+          if command == 'get my flint'
             $right_hand = 'black flint'
             $hand_ids = { 'black flint' => '80006' }
             $hand_nouns = { 'black flint' => 'flint' }
@@ -384,7 +384,7 @@ RSpec.describe TheurgyActions do
         actions.incense
         # The pick-up off the ground goes through DRCI.get_item?, which
         # checks the hand, not the reply.
-        game = { 'get flint'                  => 'You get a piece of black flint from inside your bag.',
+        game = { 'get my flint'               => 'You get a piece of black flint from inside your bag.',
                  'lower my incense to ground' => 'You lower some incense to the ground.' }
         game.each do |command, reply|
           expect(game_reply([reply], seen.fetch(command))).not_to eq(''), command
@@ -3432,18 +3432,105 @@ RSpec.describe TheurgyActions do
             expect(actions.supplies_taken.keys).to eq(['#80030'])
           end
 
-          it 'gets a flint_lighter "my swo" by name, as the game takes a shortened noun' do
+          it 'gets a flint_lighter "my swo" by the id the read lists, as the game takes a shortened noun, and no GET by name' do
             actions.instance_variable_set(:@flint_lighter, 'my swo')
             feed_shows(satchel, sword)
-            allow(DRC).to receive(:bput).with('get my swo', any_args) do
-              holds('steel sword', '80030', noun: 'sword')
-              'You get'
-            end
 
             expect(actions.get_lighter).to be(true)
 
-            expect(DRC).to have_received(:bput).with('get my swo', any_args)
+            expect(DRCI).to have_received(:get_item?).with('#80030')
+            expect(DRC).not_to have_received(:bput).with(/^get/, any_args)
             expect(actions.supplies_taken.keys).to eq(['#80030'])
+          end
+
+          # Issue #8670: a carried item whose noun starts with the setting
+          # ("swordsman" for "sword") made theurgy send a bare `get sword`,
+          # which picks up a sword lying in the room.
+          describe 'a carried item whose noun is longer than the setting (issue #8670)' do
+            let(:swordsman) { feed_item('80033', 'a plush blue-cloaked swordsman', parent: satchel) }
+            let(:floor_sword) { feed_item('80031', 'a steel sword', parent: nil, relation: 'room') }
+
+            it 'gets the carried item by id and sends no GET by name, with a sword lying in the room' do
+              actions.instance_variable_set(:@flint_lighter, 'sword')
+              feed_shows(satchel, swordsman, floor_sword)
+
+              expect(actions.get_lighter).to be(true)
+
+              expect(DRCI).to have_received(:get_item?).with('#80033')
+              expect(DRCI).not_to have_received(:get_item?).with('#80031')
+              expect(DRC).not_to have_received(:bput).with(/^get/, any_args)
+            end
+
+            it 'sends no GET by name and gets nothing from the room when the carried item cannot be got' do
+              actions.instance_variable_set(:@flint_lighter, 'sword')
+              feed_shows(satchel, swordsman, floor_sword)
+              allow(DRCI).to receive(:get_item?).with('#80033').and_return(false)
+              allow(DRCI).to receive(:exists?).with('#80033').and_return(false)
+
+              expect(actions.get_lighter).to be(false)
+
+              expect(DRCI).not_to have_received(:get_item?).with('#80031')
+              expect(DRC).not_to have_received(:bput).with(/^get/, any_args)
+              expect(actions.supplies_taken).to be_empty
+            end
+
+            it 'counts the carried item as the lighter, sending no GET, when a hand holds it already' do
+              actions.instance_variable_set(:@flint_lighter, 'sword')
+              feed_shows(satchel, swordsman, floor_sword)
+              holds('plush blue-cloaked swordsman', '80033', noun: 'swordsman')
+
+              expect(actions.get_lighter).to be(true)
+
+              expect(DRCI).not_to have_received(:get_item?)
+              expect(DRC).not_to have_received(:bput).with(/^get/, any_args)
+              expect(actions.supplies_taken).to be_empty
+            end
+
+            it 'gets a worn carried item by name, qualified with "my", when no get by id reaches it' do
+              actions.instance_variable_set(:@flint_lighter, 'sword')
+              feed_shows(feed_item('80033', 'a plush blue-cloaked swordsman', parent: nil, relation: 'worn'), floor_sword)
+              allow(DRC).to receive(:bput).with('get my sword', any_args).and_return('What were you referring to?')
+
+              expect(actions.get_lighter).to be(false)
+
+              expect(DRC).to have_received(:bput).with('get my sword', any_args)
+              expect(DRC).not_to have_received(:bput).with('get sword', any_args)
+              expect(DRCI).not_to have_received(:get_item?).with('#80031')
+            end
+
+            it 'gets a flint_lighter "cutlass" by the id of carried cutlasses, which the read names by no whole noun' do
+              actions.instance_variable_set(:@flint_lighter, 'cutlass')
+              feed_shows(satchel, feed_item('80034', 'some miniature cutlasses', parent: satchel),
+                         feed_item('80035', 'a steel cutlass', parent: nil, relation: 'room'))
+
+              expect(actions.get_lighter).to be(true)
+
+              expect(DRCI).to have_received(:get_item?).with('#80034')
+              expect(DRCI).not_to have_received(:get_item?).with('#80035')
+              expect(DRC).not_to have_received(:bput).with(/^get/, any_args)
+            end
+          end
+
+          it 'qualifies the GET by name with "my" when there is no read, so a sword in the room stays there' do
+            actions.instance_variable_set(:@flint_lighter, 'sword')
+            actions.instance_variable_set(:@snapshot, nil)
+            allow(DRC).to receive(:bput).with('get my sword', any_args).and_return('What were you referring to?')
+
+            expect(actions.get_lighter).to be(false)
+
+            expect(DRC).to have_received(:bput).with('get my sword', any_args)
+            expect(DRC).not_to have_received(:bput).with('get sword', any_args)
+          end
+
+          it 'sends a flint_lighter written "my sword" with no read as it is, with no second "my"' do
+            actions.instance_variable_set(:@flint_lighter, 'my sword')
+            actions.instance_variable_set(:@snapshot, nil)
+            allow(DRC).to receive(:bput).with('get my sword', any_args).and_return('What were you referring to?')
+
+            actions.get_lighter
+
+            expect(DRC).to have_received(:bput).with('get my sword', any_args)
+            expect(DRC).not_to have_received(:bput).with('get my my sword', any_args)
           end
 
           it 'gets a theurgy_lighter "swo" by name, as the game takes a shortened noun' do
@@ -4106,7 +4193,7 @@ RSpec.describe TheurgyActions do
           allow(DRC).to receive(:bput).with('wave incense at altar', any_args).and_return('You wave your burnt incense over ')
           # The lighter got by name counts by the hand, so the GET puts it
           # there (2022-01-04 mat run, 21:45:27).
-          allow(DRC).to receive(:bput).with('get pasabas', any_args) do
+          allow(DRC).to receive(:bput).with('get my pasabas', any_args) do
             holds_pasabas
             'You get'
           end
@@ -4132,7 +4219,7 @@ RSpec.describe TheurgyActions do
           expect(actions.incense).to be(true)
 
           expect(DRCI).to have_received(:get_item?).with('#80012')
-          expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+          expect(DRC).not_to have_received(:bput).with('get my pasabas', any_args)
           expect(DRCI).to have_received(:get_item?).with('#80001')
           expect(DRCI).not_to have_received(:inside?)
           expect(DRC).not_to have_received(:bput).with('lower my incense to ground', any_args)
@@ -4297,7 +4384,7 @@ RSpec.describe TheurgyActions do
 
           actions.incense
 
-          expect(DRC).to have_received(:bput).with('get pasabas', any_args)
+          expect(DRC).to have_received(:bput).with('get my pasabas', any_args)
         end
 
         # R-06: with no lighter to strike the flint on, the ritual lit
@@ -4310,7 +4397,7 @@ RSpec.describe TheurgyActions do
           expect(actions.incense).to be(false)
 
           expect(DRCI).not_to have_received(:get_item?).with('#80012')
-          expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+          expect(DRC).not_to have_received(:bput).with('get my pasabas', any_args)
           expect(DRC).to have_received(:message).with('Theurgy: skipping the incense ritual: you carry no pasabas (flint_lighter).')
           expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
         end
@@ -4345,7 +4432,7 @@ RSpec.describe TheurgyActions do
           end
 
           it 'skips the ritual when the lighter got by name does not come to hand' do
-            game_replies('get pasabas', 'What were you referring to?')
+            game_replies('get my pasabas', 'What were you referring to?')
 
             expect(actions.incense).to be(false)
 
@@ -4362,7 +4449,7 @@ RSpec.describe TheurgyActions do
 
             expect(DRCI).not_to have_received(:stow_hands)
             expect(DRCI).not_to have_received(:get_item?).with('#80012')
-            expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+            expect(DRC).not_to have_received(:bput).with('get my pasabas', any_args)
             expect(DRC).to have_received(:message).with(
               "Theurgy: skipping the incense ritual: both your hands are full, so your pasabas (flint_lighter) can't be got."
             )
@@ -4374,7 +4461,7 @@ RSpec.describe TheurgyActions do
 
             expect(actions.incense).to be(false)
 
-            expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+            expect(DRC).not_to have_received(:bput).with('get my pasabas', any_args)
           end
 
           it 'sends no GET for a lighter already in hand' do
@@ -4384,7 +4471,7 @@ RSpec.describe TheurgyActions do
             expect(actions.incense).to be(true)
 
             expect(DRCI).not_to have_received(:get_item?).with('#80012')
-            expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+            expect(DRC).not_to have_received(:bput).with('get my pasabas', any_args)
           end
 
           it 'sends no bare GET and says so when flint_lighter is not set, and still lights' do
@@ -4591,7 +4678,7 @@ RSpec.describe TheurgyActions do
           # "You get", so the hand decides.
           it 'counts a lighter got by name that comes to hand whatever GET says' do
             allow(DRCI).to receive(:exists?).with('flint').and_return(true)
-            allow(DRC).to receive(:bput).with('get pasabas', any_args) do
+            allow(DRC).to receive(:bput).with('get my pasabas', any_args) do
               holds_pasabas
               ''
             end
@@ -4604,7 +4691,7 @@ RSpec.describe TheurgyActions do
           # lich-5 common-items.rb get_item_unsafe: "You get a startling
           # sensation" matches /^You get/.
           it 'does not count a lighter got by name that is not in hand after a GET reply starting "You get"' do
-            game_replies('get pasabas', 'You get a startling sensation as the arcane energy courses through you.')
+            game_replies('get my pasabas', 'You get a startling sensation as the arcane energy courses through you.')
 
             expect(actions.incense).to be(false)
 
@@ -4612,7 +4699,7 @@ RSpec.describe TheurgyActions do
           end
 
           it 'stows the hands when the lighter cannot be got' do
-            game_replies('get pasabas', 'What were you referring to?')
+            game_replies('get my pasabas', 'What were you referring to?')
 
             actions.incense
 
@@ -7295,7 +7382,7 @@ RSpec.describe TheurgyActions do
           expect(actions.incense).to be(false)
 
           expect(DRCI).not_to have_received(:get_item?).with('incense', anything)
-          expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+          expect(DRC).not_to have_received(:bput).with('get my pasabas', any_args)
           expect(actions).not_to have_received(:fput)
         end
 
@@ -8183,7 +8270,7 @@ RSpec.describe TheurgyActions do
         it 'gets the flint_lighter "glaes.pasa" by name and records it by the id the hand gave, to go back in the supply container at the end' do
           actions.instance_variable_set(:@flint_lighter, 'glaes.pasa')
           actions.instance_variable_set(:@snapshot, nil)
-          allow(DRC).to receive(:bput).with('get glaes.pasa', any_args) do
+          allow(DRC).to receive(:bput).with('get my glaes.pasa', any_args) do
             holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
             'You get'
           end
@@ -8208,7 +8295,7 @@ RSpec.describe TheurgyActions do
 
           expect(actions.get_lighter).to be(true)
 
-          expect(DRC).to have_received(:bput).with('get pasabas', any_args)
+          expect(DRC).to have_received(:bput).with('get my pasabas', any_args)
           expect(actions.supplies_taken.keys).to eq(['#80012'])
         end
 
@@ -8293,14 +8380,14 @@ RSpec.describe TheurgyActions do
         it 'gets the flint_lighter "glaes.pasabas" by name, the setting as it is, and counts it got by the id new in hand' do
           actions.instance_variable_set(:@flint_lighter, 'glaes.pasabas')
           actions.instance_variable_set(:@snapshot, nil)
-          allow(DRC).to receive(:bput).with('get glaes.pasabas', any_args) do
+          allow(DRC).to receive(:bput).with('get my glaes.pasabas', any_args) do
             holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
             'You get'
           end
 
           expect(actions.get_lighter).to be(true)
 
-          expect(DRC).to have_received(:bput).with('get glaes.pasabas', any_args)
+          expect(DRC).to have_received(:bput).with('get my glaes.pasabas', any_args)
           expect(actions.supplies_taken.keys).to eq(['#80012'])
         end
 
@@ -8437,11 +8524,11 @@ RSpec.describe TheurgyActions do
           actions.instance_variable_set(:@flint_lighter, 'glaes.pasa')
           actions.instance_variable_set(:@snapshot, nil)
           holds('scarlet glaes pasabas', '80012', noun: 'pasabas')
-          allow(DRC).to receive(:bput).with('get glaes.pasa', any_args).and_return('You are already holding that.')
+          allow(DRC).to receive(:bput).with('get my glaes.pasa', any_args).and_return('You are already holding that.')
 
           expect(actions.get_lighter).to be(true)
 
-          expect(DRC).to have_received(:bput).with('get glaes.pasa', any_args) do |*args|
+          expect(DRC).to have_received(:bput).with('get my glaes.pasa', any_args) do |*args|
             expect(args).to include('^You are already holding')
           end
           expect(actions.supplies_taken).to be_empty
@@ -8472,7 +8559,7 @@ RSpec.describe TheurgyActions do
         it 'says the flint_lighter "pasabas" was not got, without waiting on the hand, when the GET by name finds none' do
           actions.instance_variable_set(:@flint_lighter, 'pasabas')
           actions.instance_variable_set(:@snapshot, nil)
-          allow(DRC).to receive(:bput).with('get pasabas', any_args).and_return('What were you referring to?')
+          allow(DRC).to receive(:bput).with('get my pasabas', any_args).and_return('What were you referring to?')
           looked = nil
           allow(DRCI).to receive(:id_into_hand) do |&get|
             looked = get.call
@@ -10393,7 +10480,7 @@ RSpec.describe Theurgy do
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.27 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.28 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate

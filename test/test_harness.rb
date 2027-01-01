@@ -1826,6 +1826,17 @@ module Harness
         TRASH_STORAGE
       end
 
+      # lich-5's DRCI.item_ref (5.15.0): "my " before a name, once; nil, a
+      # name that starts with "my " and a "#<id>" are left as they are.
+      #
+      # @param value [String, nil]
+      # @return [String, nil]
+      def item_ref(value)
+        return value if value.nil? || value =~ /^(my |#)/i
+
+        "my #{value}"
+      end
+
       # lich-5's DRCI.feed_full_name (5.27.0): a feed item's long name, else
       # its short name, without the leading article, lowercased.
       #
