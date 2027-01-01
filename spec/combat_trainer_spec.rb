@@ -1953,11 +1953,12 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
     end
 
     it 'puts nothing away after a doublestrike when the offhand weapon could not be wielded' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'goblin', 'goblin')])
       allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
       game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' },
                                                  doublestrike_trainables: ['Small Edged', 'Small Blunt']))
       game_state.update_weapon_info('Small Edged')
-      allow(game_state).to receive(:use_charged_maneuver).with('doublestrike').and_return(true)
+      allow(game_state).to receive(:use_charged_maneuver).with('doublestrike', skip_ids: []).and_return(true)
 
       attack_process.send(:attack_melee, 'doublestrike', game_state)
 
@@ -1968,16 +1969,32 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
     # wield_weapon_offhand? also fails after a GET that worked, when the swap to the
     # left hand fails: the mace is then in a hand and must not stay there.
     it 'puts the mace away after a doublestrike when its wield failed but a hand holds it' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'goblin', 'goblin')])
       allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
       allow(DRCI).to receive(:in_hands?).and_return(true)
       game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' },
                                                  doublestrike_trainables: ['Small Edged', 'Small Blunt']))
       game_state.update_weapon_info('Small Edged')
-      allow(game_state).to receive(:use_charged_maneuver).with('doublestrike').and_return(true)
+      allow(game_state).to receive(:use_charged_maneuver).with('doublestrike', skip_ids: []).and_return(true)
 
       attack_process.send(:attack_melee, 'doublestrike', game_state)
 
       expect(equipment_manager).to have_received(:stow_weapon).with('mace').once
+    end
+
+    it 'wields no offhand weapon for a doublestrike when there is no creature to send it to' do
+      Lich::DragonRealms::Creature._set_room([])
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(true)
+      game_state = real_game_state(hunt_settings(weapon_training: { 'Small Edged' => 'sword', 'Small Blunt' => 'mace' },
+                                                 doublestrike_trainables: ['Small Edged', 'Small Blunt']))
+      game_state.update_weapon_info('Small Edged')
+      allow(game_state).to receive(:use_charged_maneuver).and_return(false)
+      allow(DRC).to receive(:bput).and_return('')
+
+      attack_process.send(:attack_melee, 'doublestrike', game_state)
+
+      expect(equipment_manager).not_to have_received(:wield_weapon_offhand?)
+      expect(equipment_manager).not_to have_received(:stow_weapon)
     end
 
     it 'neither throws nor tries to pick up a thrown aiming trainable that could not be wielded' do
@@ -4002,7 +4019,7 @@ RSpec.describe GameState do
       gs = ready_rusher
 
       expect(gs.rush).to be true
-      expect(gs).to have_received(:use_charged_maneuver).with('rush')
+      expect(gs).to have_received(:use_charged_maneuver).with('rush', skip_ids: [], prefer: nil)
     end
 
     it 'does not rush with something in the left hand, where the shield goes' do
@@ -4058,6 +4075,8 @@ RSpec.describe GameState do
     include GameLineFeed
 
     def rush_state
+      # The rush goes to a live creature by id.
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'goblin', 'goblin')])
       gs = GameState.allocate
       gs.instance_variable_set(:@charged_maneuvers, { 'Shield Usage' => 'rush' })
       gs.instance_variable_set(:@cooldown_timers, {})
@@ -4150,18 +4169,18 @@ RSpec.describe GameState do
 
     it 'sends at most 3 rushes when every rush is out of range' do
       gs = maneuver_state
-      sent = game_replies('maneuver rush' => out_of_range, 'engage #901' => advancing)
+      sent = game_replies('maneuver rush #901' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('rush')
 
       expect(result).to be false
-      expect(sent.count('maneuver rush')).to eq(3)
+      expect(sent.count('maneuver rush #901')).to eq(3)
       expect(displayed_messages).to be_empty
     end
 
     it 'gives up silently outside debug mode, as base did, for an ordinary maneuver' do
       gs = maneuver_state
-      game_replies('maneuver cleave' => ['You must rest a bit longer before attempting that maneuver again.'] * 3)
+      game_replies('maneuver cleave #901' => ['You must rest a bit longer before attempting that maneuver again.'] * 3)
 
       3.times { gs.use_charged_maneuver('cleave', 3) }
 
@@ -4171,7 +4190,7 @@ RSpec.describe GameState do
     it 'says it gave up, once per maneuver, only in debug mode' do
       $debug_mode_ct = true
       gs = maneuver_state
-      game_replies('maneuver rush' => out_of_range, 'engage #901' => advancing)
+      game_replies('maneuver rush #901' => out_of_range, 'engage #901' => advancing)
 
       gs.use_charged_maneuver('rush')
 
@@ -4183,37 +4202,61 @@ RSpec.describe GameState do
 
     it 'sends at most 3 rushes and 3 cleaves when a cleave and every rush after it are out of range' do
       gs = maneuver_state
-      sent = game_replies('maneuver cleave' => out_of_range, 'maneuver rush' => out_of_range, 'engage #901' => advancing)
+      sent = game_replies('maneuver cleave #901' => out_of_range, 'maneuver rush #901' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('cleave')
 
       expect(result).to be false
-      expect(sent.count('maneuver rush')).to eq(3)
-      expect(sent.count('maneuver cleave')).to eq(3)
+      expect(sent.count('maneuver rush #901')).to eq(3)
+      expect(sent.count('maneuver cleave #901')).to eq(3)
       expect(displayed_messages).to be_empty
     end
 
     it 'retries the cleave once a rush has closed the distance' do
       gs = maneuver_state
-      sent = game_replies('maneuver cleave' => [out_of_range, cleave_lands], 'maneuver rush' => rush_lands)
+      sent = game_replies('maneuver cleave #901' => [out_of_range, cleave_lands], 'maneuver rush #901' => rush_lands)
 
       result = gs.use_charged_maneuver('cleave')
 
       expect(result).to be true
-      expect(sent).to eq(['maneuver cleave', 'maneuver rush', 'maneuver cleave'])
+      expect(sent).to eq(['maneuver cleave #901', 'maneuver rush #901', 'maneuver cleave #901'])
+    end
+
+    it 'rushes the creature that was out of reach, not one the caller skips' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(801, 'goblin', 'goblin'),
+                                              Lich::DragonRealms::CreatureInstance.new(902, 'goblin', 'goblin')])
+      gs = maneuver_state
+      sent = game_replies('maneuver cleave #902' => [out_of_range, cleave_lands], 'maneuver rush #902' => rush_lands)
+
+      result = gs.use_charged_maneuver('cleave', skip_ids: [801])
+
+      expect(result).to be true
+      expect(sent).to eq(['maneuver cleave #902', 'maneuver rush #902', 'maneuver cleave #902'])
+    end
+
+    it 'rushes the creature that was out of reach when it is not the first in the room' do
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'goblin', 'goblin'),
+                                              Lich::DragonRealms::CreatureInstance.new(902, 'goblin', 'goblin')])
+      gs = maneuver_state
+      sent = game_replies('maneuver cleave #902' => [out_of_range, cleave_lands], 'maneuver rush #902' => rush_lands)
+
+      result = gs.use_charged_maneuver('cleave', prefer: 902)
+
+      expect(result).to be true
+      expect(sent).to eq(['maneuver cleave #902', 'maneuver rush #902', 'maneuver cleave #902'])
     end
 
     it 'stops when the rush that engage sent lands, instead of rushing again on cooldown' do
       gs = maneuver_state
       sent = game_replies(
-        'maneuver rush' => [out_of_range, rush_lands, 'You must rest a bit longer before attempting that maneuver again.'],
-        'engage #901'   => advancing
+        'maneuver rush #901' => [out_of_range, rush_lands, 'You must rest a bit longer before attempting that maneuver again.'],
+        'engage #901'        => advancing
       )
 
       result = gs.use_charged_maneuver('rush')
 
       expect(result).to be true
-      expect(sent).to eq(['maneuver rush', 'maneuver rush'])
+      expect(sent).to eq(['maneuver rush #901', 'maneuver rush #901'])
       expect(gs.instance_variable_get(:@cooldown_timers)['rush']).to be_within(2).of(Time.now + 90)
     end
 
@@ -4223,83 +4266,83 @@ RSpec.describe GameState do
       # without any rush landing.
       gs.instance_variable_get(:@cooldown_timers)['rush'] = Time.now - 5
       rest_longer = 'You must rest a bit longer before attempting that maneuver again.'
-      sent = game_replies('maneuver rush' => [out_of_range, rest_longer, rest_longer], 'engage #901' => advancing)
+      sent = game_replies('maneuver rush #901' => [out_of_range, rest_longer, rest_longer], 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('rush')
 
       expect(result).to be false
-      expect(sent).to eq(['maneuver rush', 'maneuver rush', 'engage #901', 'maneuver rush'])
+      expect(sent).to eq(['maneuver rush #901', 'maneuver rush #901', 'engage #901', 'maneuver rush #901'])
     end
 
     it 'stops when the rush that engage sent is deferred by rush_retreat_skip, and returns true' do
       gs = maneuver_state
       gs.instance_variable_set(:@rush_retreat_skip, true)
-      sent = game_replies('maneuver rush' => [out_of_range, 'You are already engaged to a goblin.'], 'engage #901' => advancing)
+      sent = game_replies('maneuver rush #901' => [out_of_range, 'You are already engaged to a goblin.'], 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('rush')
 
       expect(result).to be true
-      expect(sent).to eq(['maneuver rush', 'maneuver rush'])
+      expect(sent).to eq(['maneuver rush #901', 'maneuver rush #901'])
       expect(gs.instance_variable_get(:@cooldown_timers)['rush']).to be_within(2).of(Time.now + 10)
     end
 
     it 'counts a capitalised maneuver name against the same cap' do
       gs = maneuver_state
       gs.instance_variable_get(:@charged_maneuvers)['Shield Usage'] = 'Rush'
-      sent = game_replies('maneuver Rush' => out_of_range, 'engage #901' => advancing)
+      sent = game_replies('maneuver Rush #901' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('Rush')
 
       expect(result).to be false
-      expect(sent.count('maneuver Rush')).to eq(3)
+      expect(sent.count('maneuver Rush #901')).to eq(3)
     end
 
     it 'gives the next call its own 3 attempts after one used them all' do
       gs = maneuver_state
-      game_replies('maneuver rush' => out_of_range, 'engage #901' => advancing)
+      game_replies('maneuver rush #901' => out_of_range, 'engage #901' => advancing)
       gs.use_charged_maneuver('rush')
-      sent = game_replies('maneuver rush' => rush_lands)
+      sent = game_replies('maneuver rush #901' => rush_lands)
 
       result = gs.use_charged_maneuver('rush')
 
       expect(result).to be true
-      expect(sent).to eq(['maneuver rush'])
+      expect(sent).to eq(['maneuver rush #901'])
     end
 
     it 'does not let a rush that landed in one call stop the next call\'s out-of-range retry' do
       gs = maneuver_state
-      game_replies('maneuver rush' => [out_of_range, rush_lands], 'engage #901' => advancing)
+      game_replies('maneuver rush #901' => [out_of_range, rush_lands], 'engage #901' => advancing)
       gs.use_charged_maneuver('rush')
       # Still on cooldown from that landing, so engage does not rush this time.
-      sent = game_replies('maneuver rush' => out_of_range, 'engage #901' => advancing)
+      sent = game_replies('maneuver rush #901' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('rush')
 
       expect(result).to be false
-      expect(sent.count('maneuver rush')).to eq(3)
+      expect(sent.count('maneuver rush #901')).to eq(3)
     end
 
     it 'gives the next call its own 3 attempts after a call raised part way' do
       gs = maneuver_state
       allow(DRC).to receive(:bput).and_raise(RuntimeError, 'connection lost')
       expect { gs.use_charged_maneuver('rush') }.to raise_error(RuntimeError, 'connection lost')
-      sent = game_replies('maneuver rush' => out_of_range, 'engage #901' => advancing)
+      sent = game_replies('maneuver rush #901' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('rush')
 
       expect(result).to be false
-      expect(sent.count('maneuver rush')).to eq(3)
+      expect(sent.count('maneuver rush #901')).to eq(3)
     end
 
     it 'counts the attempts the caller passes as already used' do
       gs = maneuver_state
       gs.instance_variable_get(:@cooldown_timers)['rush'] = Time.now + 60
-      sent = game_replies('maneuver cleave' => out_of_range, 'engage #901' => advancing)
+      sent = game_replies('maneuver cleave #901' => out_of_range, 'engage #901' => advancing)
 
       result = gs.use_charged_maneuver('cleave', 2)
 
       expect(result).to be false
-      expect(sent).to eq(['maneuver cleave', 'engage #901'])
+      expect(sent).to eq(['maneuver cleave #901', 'engage #901'])
     end
   end
 
@@ -4310,6 +4353,8 @@ RSpec.describe GameState do
     # A Large Blunt trainer with cleave and doublestrike set up; the cooldown timers are
     # the start time, as #initialize sets them, so both are ready.
     def maneuver_state(started: Time.now - 120, weapon_skill: 'Large Blunt')
+      # The maneuver goes to a live creature by id.
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46518186, 'moradu', 'jeol moradu')])
       gs = GameState.allocate
       gs.instance_variable_set(:@charged_maneuvers, { 'Large Blunt' => 'cleave', 'Dual Wield' => 'doublestrike' })
       gs.instance_variable_set(:@cooldown_timers, { 'cleave' => started, 'doublestrike' => started })
@@ -4506,6 +4551,430 @@ RSpec.describe GameState do
         gs.use_charged_maneuver('cleave')
 
         expect(told).to be_empty
+      end
+    end
+  end
+
+  # A charged maneuver went out as a bare 'maneuver <name>', which acts on whatever the
+  # character faces: a pet, or a creature the ignored_npcs setting leaves alone. It now
+  # names a live creature by id, last ('maneuver cleave #46518186' works; an id in the
+  # middle draws 'You cannot figure out how to do that.').
+  describe '#use_charged_maneuver at a creature by id' do
+    include GameLineFeed
+
+    before(:each) do
+      # The real AttackProcess matchers, so the out-of-range and 'Face what?' flags are
+      # set the way the game stream sets them.
+      AttackProcess.new(OpenStruct.new)
+      DRStats.guild = 'Paladin'
+      $left_hand = nil
+    end
+
+    def moradu(id, **flags)
+      Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **flags)
+    end
+
+    # A Large Edged trainer with cleave ready and no rush shield, so engaging sends a
+    # plain ENGAGE #<id> (no stomp, pounce or rush first).
+    def cleaver(ignored_npcs: [])
+      gs = GameState.allocate
+      { charged_maneuvers: { 'Large Edged' => 'cleave', 'Shield Usage' => 'rush' }, cooldown_timers: {},
+        rush_shield: nil, rush_to_engage: false, rush_retreat_skip: false, retreating: false, loaded: false,
+        innocence_mode: false, is_empath: false, ignored_npcs: ignored_npcs, use_charged_maneuvers: true,
+        cached_npcs: ['moradu'], equipment_manager: double('EquipmentManager', stow_weapon: nil) }
+        .each { |name, value| gs.instance_variable_set(:"@#{name}", value) }
+      allow(gs).to receive(:waitrt?)
+      gs
+    end
+
+    # A shield-rush user with the rush ready; wielding the shield is stubbed.
+    def rusher
+      gs = cleaver
+      gs.instance_variable_set(:@rush_shield, 'target shield')
+      allow(gs).to receive(:wield_specific_weapon)
+      gs
+    end
+
+    # DRC.bput as lich-5 runs it: each send of a command gets the next list of lines
+    # given for that command (the last list repeats). Every line passes the Flags
+    # matchers, and bput returns the first pattern match, or '' when none matches.
+    # Returns the commands sent, in order.
+    def maneuver_replies(replies)
+      sent = []
+      allow(DRC).to receive(:bput) do |command, *patterns|
+        sent << command
+        raise "runaway: #{sent.size} commands sent" if sent.size > 40
+
+        lists = replies.fetch(command) { raise "no reply listed for #{command}" }
+        lines = lists.size > 1 ? lists.shift : lists.first
+        lines.each { |line| deliver(line) }
+        game_reply(lines, patterns)
+      end
+      sent
+    end
+
+    # Gorkus, 2026-12-10 00:00:50 UTC: a cleave that landed.
+    let(:cleave_lands) do
+      ['You lower your shoulders and steady your weapon.',
+       'Swiftly, you attempt to cleave through a jeol moradu with your greatsword!',
+       'Roundtime: 3 sec.']
+    end
+    # Gorkus, 2026-12-10 00:03:28 UTC: a cleave out of reach. The set-up line comes
+    # first (it is what ends the bput), then the refusal and the game's own advance.
+    let(:cleave_out_of_range) do
+      ['You take a step back and ready your greatsword behind you.',
+       "You aren't close enough to attack.",
+       'You begin to advance on a jeol moradu.']
+    end
+    # Gorkus, 2026-12-10 00:03:28 UTC: the ENGAGE right after it.
+    let(:already_advancing) { ['You are already advancing on a jeol moradu.'] }
+
+    it 'sends MANEUVER CLEAVE with the creature id last' do
+      Lich::DragonRealms::Creature._set_room([moradu(46518186)])
+      gs = cleaver
+      sent = maneuver_replies('maneuver cleave #46518186' => [cleave_lands])
+
+      result = gs.use_charged_maneuver('cleave')
+
+      expect(result).to be true
+      expect(sent).to eq(['maneuver cleave #46518186'])
+      expect(gs.instance_variable_get(:@cooldown_timers)['cleave']).to be_within(2).of(Time.now + 90)
+    end
+
+    # The game's answer to a command with the id where it cannot go (a real line). If a
+    # maneuver refuses the id form, the refusal must end the wait at once, not after 15 s.
+    context 'when the game cannot make out the maneuver with an id' do
+      let(:refusal) { ['You cannot figure out how to do that.'] }
+
+      it 'holds the maneuver back for a full cooldown and says so, without trying another creature' do
+        Lich::DragonRealms::Creature._set_room([moradu(46518186), moradu(46518190)])
+        gs = cleaver
+        allow(DRC).to receive(:message)
+        sent = maneuver_replies('maneuver cleave #46518186' => [refusal])
+
+        result = gs.use_charged_maneuver('cleave')
+
+        expect(result).to be false
+        expect(sent).to eq(['maneuver cleave #46518186'])
+        expect(gs.instance_variable_get(:@cooldown_timers)['cleave']).to be_within(2).of(Time.now + 90)
+        expect(DRC).to have_received(:message).with('*** combat-trainer: maneuver cleave failed ("You cannot figure out how to do that"); ' \
+                                                    'trying it again every 90 seconds until it works.').once
+      end
+
+      it 'does not hold it back when another player says it' do
+        Lich::DragonRealms::Creature._set_room([moradu(46518186)])
+        gs = cleaver
+        sent = maneuver_replies('maneuver cleave #46518186' => [['Evro says, "You cannot figure out how to do that."', *cleave_lands]])
+
+        result = gs.use_charged_maneuver('cleave')
+
+        expect(result).to be true
+        expect(sent).to eq(['maneuver cleave #46518186'])
+      end
+    end
+
+    context 'when no creature can be picked' do
+      {
+        'the room is empty'                         => [],
+        'the only creature is ignored'              => [Lich::DragonRealms::CreatureInstance.new(905, 'warrior', 'lean alfar warrior')],
+        'the only creature is hidden'               => [Lich::DragonRealms::CreatureInstance.new(46518190, 'moradu', 'jeol moradu', statuses: ['hidden'])],
+        'the only creature is dead'                 => [Lich::DragonRealms::CreatureInstance.new(46518190, 'moradu', 'jeol moradu', dead: true)],
+        'the only creature is one the caller skips' => [Lich::DragonRealms::CreatureInstance.new(801, 'bat', 'cave bat')]
+      }.each do |why, roster|
+        it "sends nothing, returns false and leaves the ready time alone (#{why})" do
+          Lich::DragonRealms::Creature._set_room(roster)
+          gs = cleaver(ignored_npcs: ['alfar warrior'])
+          sent = maneuver_replies({})
+
+          result = gs.use_charged_maneuver('cleave', skip_ids: [801])
+
+          expect(result).to be false
+          expect(sent).to be_empty
+          expect(gs.instance_variable_get(:@cooldown_timers)).not_to have_key('cleave')
+        end
+      end
+
+      it 'does not wield the rush shield' do
+        gs = rusher
+        sent = maneuver_replies({})
+
+        result = gs.use_charged_maneuver('rush')
+
+        expect(result).to be false
+        expect(sent).to be_empty
+        expect(gs).not_to have_received(:wield_specific_weapon)
+      end
+    end
+
+    it 'passes over the creatures the caller skips' do
+      Lich::DragonRealms::Creature._set_room([moradu(801), moradu(46518186)])
+      gs = cleaver
+      sent = maneuver_replies('maneuver cleave #46518186' => [cleave_lands])
+
+      gs.use_charged_maneuver('cleave', skip_ids: [801])
+
+      expect(sent).to eq(['maneuver cleave #46518186'])
+    end
+
+    it 'sends to the creature the caller prefers while it can be picked' do
+      Lich::DragonRealms::Creature._set_room([moradu(46518190), moradu(46518186)])
+      gs = cleaver
+      sent = maneuver_replies('maneuver cleave #46518186' => [cleave_lands])
+
+      gs.use_charged_maneuver('cleave', prefer: 46518186)
+
+      expect(sent).to eq(['maneuver cleave #46518186'])
+    end
+
+    context 'when the creature dies while the rush shield is wielded' do
+      it 'rushes the next live creature' do
+        Lich::DragonRealms::Creature._set_room([moradu(46518190), moradu(46518186)])
+        gs = rusher
+        allow(gs).to receive(:wield_specific_weapon) do
+          Lich::DragonRealms::Creature._set_room([moradu(46518190, dead: true), moradu(46518186)])
+        end
+        sent = maneuver_replies('maneuver rush #46518186' => [['You lower your shoulders and rush at the moradu.']])
+
+        result = gs.use_charged_maneuver('rush')
+
+        expect(result).to be true
+        expect(sent).to eq(['maneuver rush #46518186'])
+      end
+
+      it 'sends nothing, stows the shield and leaves the ready time alone when it was the only one' do
+        Lich::DragonRealms::Creature._set_room([moradu(46518190)])
+        gs = rusher
+        allow(gs).to receive(:wield_specific_weapon) do
+          Lich::DragonRealms::Creature._set_room([moradu(46518190, dead: true)])
+        end
+        sent = maneuver_replies({})
+
+        result = gs.use_charged_maneuver('rush')
+
+        expect(result).to be false
+        expect(sent).to be_empty
+        expect(gs.instance_variable_get(:@equipment_manager)).to have_received(:stow_weapon).with('target shield')
+        expect(gs.instance_variable_get(:@cooldown_timers)).not_to have_key('rush')
+      end
+    end
+
+    # The game's replies to a bare MANEUVER with nothing faced, which the method has
+    # always waited for. Its replies to MANEUVER at an id that is gone have not been
+    # seen yet; until they have, these are read as the id being gone.
+    context 'when the game says there is nothing there to attack or face' do
+      ['What are you trying to attack?', 'Face what?'].each do |gone|
+        it "drops that id and sends to the next creature (#{gone})" do
+          Lich::DragonRealms::Creature._set_room([moradu(46518190), moradu(46518186)])
+          gs = cleaver
+          sent = maneuver_replies('maneuver cleave #46518190' => [[gone]], 'maneuver cleave #46518186' => [cleave_lands])
+
+          result = gs.use_charged_maneuver('cleave')
+
+          expect(result).to be true
+          expect(sent).to eq(['maneuver cleave #46518190', 'maneuver cleave #46518186'])
+        end
+
+        it "names at most 3 creatures, then returns false and leaves the ready time alone (#{gone})" do
+          ids = [46518187, 46518188, 46518189, 46518190]
+          Lich::DragonRealms::Creature._set_room(ids.map { |id| moradu(id) })
+          gs = cleaver
+          sent = maneuver_replies(ids.to_h { |id| ["maneuver cleave ##{id}", [[gone]]] })
+
+          result = gs.use_charged_maneuver('cleave')
+
+          expect(result).to be false
+          expect(sent).to eq(['maneuver cleave #46518187', 'maneuver cleave #46518188', 'maneuver cleave #46518189'])
+          expect(gs.instance_variable_get(:@cooldown_timers)).not_to have_key('cleave')
+        end
+      end
+
+      it "clears the 'Face what?' flag, so the next tick does not engage on a gone id" do
+        Lich::DragonRealms::Creature._set_room([moradu(46518190), moradu(46518186)])
+        gs = cleaver
+        maneuver_replies('maneuver cleave #46518190' => [['Face what?']], 'maneuver cleave #46518186' => [cleave_lands])
+
+        gs.use_charged_maneuver('cleave')
+
+        expect(Flags['ct-face-what']).to be_falsey
+      end
+
+      it 'does not drop the id when another player says it' do
+        Lich::DragonRealms::Creature._set_room([moradu(46518190), moradu(46518186)])
+        gs = cleaver
+        sent = maneuver_replies('maneuver cleave #46518190' => [['Evro says, "What are you trying to attack?"', *cleave_lands]])
+
+        result = gs.use_charged_maneuver('cleave')
+
+        expect(result).to be true
+        expect(sent).to eq(['maneuver cleave #46518190'])
+      end
+    end
+
+    context 'when the creature is out of reach' do
+      it 'engages that creature by id and sends the maneuver to it again' do
+        Lich::DragonRealms::Creature._set_room([moradu(801), moradu(46518186)])
+        gs = cleaver
+        sent = maneuver_replies('maneuver cleave #46518186' => [cleave_out_of_range, cleave_lands],
+                                'engage #46518186'          => [already_advancing])
+
+        result = gs.use_charged_maneuver('cleave', skip_ids: [801])
+
+        expect(result).to be true
+        expect(sent).to eq(['maneuver cleave #46518186', 'engage #46518186', 'maneuver cleave #46518186'])
+      end
+
+      it 'sends the maneuver to the same creature again when another comes first in the room meanwhile' do
+        Lich::DragonRealms::Creature._set_room([moradu(46518186)])
+        gs = cleaver
+        sent = []
+        replies = { 'maneuver cleave #46518186' => [cleave_out_of_range, cleave_lands], 'engage #46518186' => [already_advancing] }
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          raise "runaway: #{sent.size} commands sent" if sent.size > 40
+
+          lines = replies.fetch(command) { raise "no reply listed for #{command}" }.shift
+          # A new creature arrives, first in the room, while the character advances.
+          Lich::DragonRealms::Creature._set_room([moradu(46518190), moradu(46518186)]) if command.start_with?('engage')
+          lines.each { |line| deliver(line) }
+          game_reply(lines, patterns)
+        end
+
+        gs.use_charged_maneuver('cleave')
+
+        expect(sent).to eq(['maneuver cleave #46518186', 'engage #46518186', 'maneuver cleave #46518186'])
+      end
+
+      it 'keeps passing over the creatures the caller skips when that creature dies during the advance' do
+        Lich::DragonRealms::Creature._set_room([moradu(801), moradu(46518186), moradu(46518190)])
+        gs = cleaver
+        sent = []
+        replies = { 'maneuver cleave #46518186' => [cleave_out_of_range], 'engage #46518186' => [already_advancing],
+                    'maneuver cleave #46518190' => [cleave_lands] }
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          raise "runaway: #{sent.size} commands sent" if sent.size > 40
+
+          lines = replies.fetch(command) { raise "no reply listed for #{command}" }.first
+          # The creature advanced on dies before the maneuver is sent again.
+          Lich::DragonRealms::Creature._set_room([moradu(801), moradu(46518186, dead: true), moradu(46518190)]) if command.start_with?('engage')
+          lines.each { |line| deliver(line) }
+          game_reply(lines, patterns)
+        end
+
+        result = gs.use_charged_maneuver('cleave', skip_ids: [801])
+
+        expect(result).to be true
+        expect(sent).to eq(['maneuver cleave #46518186', 'engage #46518186', 'maneuver cleave #46518190'])
+      end
+
+      it 'advances on the next creature, still passing over the ones the caller skips, when that creature dies first' do
+        Lich::DragonRealms::Creature._set_room([moradu(801), moradu(46518186), moradu(46518190)])
+        gs = cleaver
+        sent = []
+        replies = { 'maneuver cleave #46518186' => [cleave_out_of_range], 'engage #46518190' => [already_advancing],
+                    'maneuver cleave #46518190' => [cleave_lands] }
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          raise "runaway: #{sent.size} commands sent" if sent.size > 40
+
+          lines = replies.fetch(command) { raise "no reply listed for #{command}" }.first
+          lines.each { |line| deliver(line) }
+          # The creature out of reach dies before the ENGAGE goes out.
+          Lich::DragonRealms::Creature._set_room([moradu(801), moradu(46518186, dead: true), moradu(46518190)]) if command == 'maneuver cleave #46518186'
+          game_reply(lines, patterns)
+        end
+
+        result = gs.use_charged_maneuver('cleave', skip_ids: [801])
+
+        expect(result).to be true
+        expect(sent).to eq(['maneuver cleave #46518186', 'engage #46518190', 'maneuver cleave #46518190'])
+      end
+
+      it 'does not send the maneuver again to creatures the game already said were gone' do
+        Lich::DragonRealms::Creature._set_room([moradu(46518187), moradu(46518188), moradu(46518189)])
+        gs = cleaver
+        gone = ['What are you trying to attack?']
+        sent = maneuver_replies('maneuver cleave #46518187' => [gone], 'maneuver cleave #46518188' => [gone],
+                                # Out of reach, then gone by the time the maneuver is sent again.
+                                'maneuver cleave #46518189' => [cleave_out_of_range, gone, gone],
+                                'engage #46518189'          => [already_advancing])
+
+        result = gs.use_charged_maneuver('cleave')
+
+        expect(result).to be false
+        expect(sent).to eq(['maneuver cleave #46518187', 'maneuver cleave #46518188', 'maneuver cleave #46518189',
+                            'engage #46518189', 'maneuver cleave #46518189'])
+      end
+
+      it 'still sends the maneuver at most 3 times, engaging after each' do
+        Lich::DragonRealms::Creature._set_room([moradu(46518186)])
+        gs = cleaver
+        sent = maneuver_replies('maneuver cleave #46518186' => [cleave_out_of_range], 'engage #46518186' => [already_advancing])
+
+        result = gs.use_charged_maneuver('cleave')
+
+        expect(result).to be false
+        expect(sent).to eq(['maneuver cleave #46518186', 'engage #46518186'] * 3)
+      end
+    end
+
+    # The engaged reply is the method's own stem; no log line is quoted for it.
+    context 'when a shield rush is told the creature is already engaged' do
+      let(:engaged) { ['You are already engaged to a jeol moradu.'] }
+      let(:rush_lands) { ['You lower your shoulders and rush at the moradu.'] }
+
+      it 'retreats and rushes the same creature again' do
+        Lich::DragonRealms::Creature._set_room([moradu(46518190), moradu(46518186)])
+        gs = rusher
+        allow(DRC).to receive(:retreat)
+        sent = maneuver_replies('maneuver rush #46518186' => [engaged, rush_lands])
+
+        result = gs.use_charged_maneuver('rush', prefer: 46518186)
+
+        expect(result).to be true
+        expect(sent).to eq(['maneuver rush #46518186', 'maneuver rush #46518186'])
+      end
+
+      it 'keeps passing over the creatures the caller skips when that creature dies during the retreat' do
+        Lich::DragonRealms::Creature._set_room([moradu(801), moradu(46518186), moradu(46518190)])
+        gs = rusher
+        allow(DRC).to receive(:retreat) do
+          Lich::DragonRealms::Creature._set_room([moradu(801), moradu(46518186, dead: true), moradu(46518190)])
+        end
+        sent = maneuver_replies('maneuver rush #46518186' => [engaged], 'maneuver rush #46518190' => [rush_lands])
+
+        result = gs.use_charged_maneuver('rush', skip_ids: [801])
+
+        expect(result).to be true
+        expect(sent).to eq(['maneuver rush #46518186', 'maneuver rush #46518190'])
+      end
+    end
+
+    context 'with debug mode on' do
+      around(:each) do |example|
+        $debug_mode_ct = true
+        example.run
+      ensure
+        $debug_mode_ct = false
+      end
+
+      it 'says when there is no creature to send the maneuver to' do
+        gs = cleaver
+        maneuver_replies({})
+
+        gs.use_charged_maneuver('cleave')
+
+        expect(displayed_messages).to include('maneuver cleave: no creature to send it to by id')
+      end
+
+      it 'says when the creature it was sent to was gone and none was left' do
+        Lich::DragonRealms::Creature._set_room([moradu(46518190)])
+        gs = cleaver
+        maneuver_replies('maneuver cleave #46518190' => [['What are you trying to attack?']])
+
+        gs.use_charged_maneuver('cleave')
+
+        expect(displayed_messages).to include('maneuver cleave: the creature to send it to is gone')
       end
     end
   end
@@ -7552,7 +8021,7 @@ RSpec.describe AttackProcess do
         Lich::DragonRealms::Creature._set_room([])
         $server_buffer = ["You aren't close enough to attack."]
         gs = gs_double
-        allow(gs).to receive(:use_charged_maneuver).with('cleave').and_return(false)
+        allow(gs).to receive(:use_charged_maneuver).with('cleave', skip_ids: []).and_return(false)
         sent = game_answers
 
         build_attack.send(:attack_melee, 'cleave', gs)
@@ -7621,6 +8090,56 @@ RSpec.describe AttackProcess do
         attack.send(:attack_melee, nil, gs_double(ambush?: true))
 
         expect(sent).to eq(['attack #46513978'])
+      end
+    end
+
+    describe '#attack_melee charged maneuver at a creature by id' do
+      def moradu(id)
+        Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu')
+      end
+
+      def flying_bat(id)
+        Lich::DragonRealms::CreatureInstance.new(id, 'bat', 'cave bat', statuses: ['flying'])
+      end
+
+      # An attack that drew 'flying too high' marked the bat (#too_high_ids).
+      def attack_after_too_high(id)
+        attack = build_attack
+        attack.instance_variable_set(:@too_high_ids, [id])
+        attack
+      end
+
+      it 'passes over a creature that flew too high for the maneuver while another can be picked, as for the attack' do
+        Lich::DragonRealms::Creature._set_room([flying_bat(801), moradu(46518186)])
+        gs = gs_double
+        allow(gs).to receive(:use_charged_maneuver).and_return(true)
+        game_answers
+
+        attack_after_too_high(801).send(:attack_melee, 'cleave', gs)
+
+        expect(gs).to have_received(:use_charged_maneuver).with('cleave', skip_ids: [801])
+      end
+
+      it 'passes over no creature for the maneuver when the only one flew too high' do
+        Lich::DragonRealms::Creature._set_room([flying_bat(801)])
+        gs = gs_double
+        allow(gs).to receive(:use_charged_maneuver).and_return(true)
+        game_answers
+
+        attack_after_too_high(801).send(:attack_melee, 'cleave', gs)
+
+        expect(gs).to have_received(:use_charged_maneuver).with('cleave', skip_ids: [])
+      end
+
+      it 'does not pass over a creature for the maneuver only because its status says it flies' do
+        Lich::DragonRealms::Creature._set_room([flying_bat(801), moradu(46518186)])
+        gs = gs_double
+        allow(gs).to receive(:use_charged_maneuver).and_return(true)
+        game_answers
+
+        build_attack.send(:attack_melee, 'cleave', gs)
+
+        expect(gs).to have_received(:use_charged_maneuver).with('cleave', skip_ids: [])
       end
     end
 
