@@ -60,11 +60,7 @@ RSpec.describe TheurgyActions do
 
     describe 'commune cooldown flags' do
       before do
-        theurgy = Theurgy.allocate
-        allow(theurgy).to receive(:pray)
-        allow(TheurgyActions).to receive(:new)
-          .and_return(double('actions', buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false, report_communes_held_back: nil, roll_prayer_mat: nil))
-        theurgy.send(:initialize)
+        Theurgy.register_flags
       end
 
       def ready
@@ -150,6 +146,15 @@ RSpec.describe TheurgyActions do
         heard << 'Both your hands are full!'
         expect(actions.commune_truffenyi).to be(false)
         expect(DRC).not_to have_received(:bput).with('commune truffenyi', any_args)
+      end
+
+      # R-25: the drink flag was deleted only after a cast that returned.
+      it 'deletes the drink flag when the cast raises' do
+        allow(DRCA).to receive(:cast_spell).and_raise(RuntimeError, 'cast broke')
+
+        expect { actions.commune_truffenyi }.to raise_error(RuntimeError, 'cast broke')
+
+        expect(Flags.matchers).not_to have_key('theurgy-gg-drink')
       end
 
       it "does not take a drink named in other players' ESP, speech or whispers" do
@@ -4535,12 +4540,15 @@ RSpec.describe TheurgyActions do
           )
         end
 
+        # No hand holds the mat after UNROLL, and both ROLLs get no reply:
+        # it may lie on the ground here, so it still counts as laid out and
+        # no walk leaves it behind (safe_walk_to).
         it 'skips the mat rituals when the unroll gets no reply theurgy knows' do
           allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args).and_return('')
 
           expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(false)
 
-          expect(actions.instance_variable_get(:@mat_unrolled)).to be_falsey
+          expect(actions.instance_variable_get(:@mat_unrolled)).to be(true)
           expect(DRC).to have_received(:message).with(/did not unroll \(no reply theurgy knows\)/)
         end
 
@@ -4602,13 +4610,14 @@ RSpec.describe TheurgyActions do
             expect(DRC).to have_received(:message).with(/It had left your hand, and rolling it back up did not work\./)
           end
 
-          it 'puts a mat still in hand back, and rolls nothing' do
+          it 'puts a mat still in hand back, rolls nothing, and no longer counts it as laid out' do
             allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args).and_return('')
 
             actions.walk_to_altar_or_prayer_mat(:dance)
 
             expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
             expect(DRC).not_to have_received(:bput).with('roll prayer tapestry', any_args)
+            expect(actions.instance_variable_get(:@mat_unrolled)).to be_falsey
           end
 
           # DRCI.held_id('prayer tap') is nil: the noun in hand is
@@ -4669,6 +4678,53 @@ RSpec.describe TheurgyActions do
 
           expect(DRC).not_to have_received(:bput).with('roll prayer tapestry', any_args)
           expect(DRCI).not_to have_received(:put_away_item?)
+          expect(actions.instance_variable_get(:@mat_unrolled)).to be_falsey
+        end
+
+        # The game lays the mat out as UNROLL goes; a run stopped while
+        # bput waits for the reply (a kill, or the missed reply of
+        # 2023-12-01 in a player log) left @mat_unrolled false, and the
+        # clean-up sent no ROLL.
+        describe 'a run stopped while UNROLL waits for its reply' do
+          let(:theurgy) { Theurgy.allocate.tap { |t| t.instance_variable_set(:@actions, actions) } }
+
+          before do
+            feed_shows(silk_bag, mat_in_bag)
+            allow(DRCI).to receive(:get_item?).with('#80050') do
+              $right_hand = 'prayer tapestry'
+              $hand_ids = { 'prayer tapestry' => '80050' }
+              true
+            end
+          end
+
+          it 'leaves the mat counted as laid out, so the clean-up rolls it up off the ground and puts it away' do
+            allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args) do
+              $right_hand = nil
+              raise Interrupt
+            end
+            allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args) do
+              $right_hand = 'prayer tapestry'
+              'You carefully gather up'
+            end
+
+            expect { actions.walk_to_altar_or_prayer_mat(:dance) }.to raise_error(Interrupt)
+            theurgy.clean_up
+
+            expect(DRC).to have_received(:bput).with('roll prayer tapestry', any_args).once
+            expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+            expect(actions.instance_variable_get(:@mat_unrolled)).to be(false)
+          end
+
+          it 'puts a mat still in hand away by its id, with no ROLL' do
+            allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args).and_raise(Interrupt)
+
+            expect { actions.walk_to_altar_or_prayer_mat(:dance) }.to raise_error(Interrupt)
+            theurgy.clean_up
+
+            expect(DRC).not_to have_received(:bput).with('roll prayer tapestry', any_args)
+            expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+            expect(actions.instance_variable_get(:@mat_unrolled)).to be(false)
+          end
         end
 
         it 'lists only the mat rituals still planned, and the one running' do
@@ -4967,7 +5023,9 @@ RSpec.describe TheurgyActions do
           expect(seen.any? { |p| p.match?("You can't roll that.") }).to be(true)
         end
 
-        it 'says so and puts nothing away when the roll is refused' do
+        # A refused ROLL means no mat of that name is here, and the walk
+        # goes on, so the message does not say it may be on the ground.
+        it 'says no mat is here to roll up and puts nothing away when the roll is refused' do
           actions.instance_variable_set(:@mat_unrolled, true)
           allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args).and_return("You can't roll that.")
 
@@ -4976,8 +5034,9 @@ RSpec.describe TheurgyActions do
           expect(DRCI).not_to have_received(:put_away_item?)
           expect(actions.instance_variable_get(:@mat_unrolled)).to be(false)
           expect(DRC).to have_received(:message).with(
-            "Theurgy: couldn't roll up your prayer tapestry (the game said \"You can't roll that.\"); it may still be on the ground here."
+            "Theurgy: found no prayer tapestry here to roll up (the game said \"You can't roll that.\")."
           )
+          expect(DRC).not_to have_received(:message).with(/may still be on the ground/)
         end
 
         it 'says so when the rolled mat does not go back in its container' do
@@ -4990,6 +5049,94 @@ RSpec.describe TheurgyActions do
           expect(DRC).to have_received(:message).with(
             "Theurgy: couldn't put your prayer tapestry back in your watersilk bag (prayer_mat_container); it is still in your hand."
           )
+        end
+
+        # R-11 (layer 04 review): the mat counted as rolled after any
+        # failed ROLL, and the next walk left it behind.
+        it 'still counts the mat as laid out when both ROLLs get no reply theurgy knows and it is not in hand' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args).and_return('')
+
+          expect(actions.roll_prayer_mat).to be(false)
+
+          expect(DRC).to have_received(:bput).with('roll prayer tapestry', any_args).twice
+          expect(actions.instance_variable_get(:@mat_unrolled)).to be(true)
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't roll up your prayer tapestry (no reply theurgy knows); it may still be on the ground here."
+          )
+        end
+
+        it 'does not walk away from a mat both ROLLs got no reply for, and says why' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args).and_return('')
+
+          expect(actions.walked_to?(2, 'skipping the bathe ritual')).to be(false)
+
+          expect(DRCT).not_to have_received(:walk_to)
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: not walking to room 2, so as not to leave your prayer tapestry behind.'
+          )
+          expect(DRC).to have_received(:message).with('Theurgy: skipping the bathe ritual: couldn\'t walk to room 2.')
+        end
+
+        it 'tries the roll again at the next walk, and walks once the mat is gathered up' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          replies = ['', '', 'You carefully gather up']
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args) { replies.shift }
+
+          expect(actions.safe_walk_to(2)).to be(false)
+          expect(actions.safe_walk_to(2)).to be(true)
+
+          expect(DRCT).to have_received(:walk_to).with(2).once
+          expect(actions.instance_variable_get(:@mat_unrolled)).to be(false)
+        end
+
+        it 'walks on after a refused ROLL: nothing of that name is here to roll' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args).and_return("You can't roll that.")
+
+          expect(actions.safe_walk_to(2)).to be(true)
+
+          expect(DRCT).to have_received(:walk_to).with(2)
+        end
+
+        it 'walks on with the rolled mat in hand when it does not go back in its container' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args).and_return('You carefully gather up')
+          allow(DRCI).to receive(:put_away_item?).and_return(false)
+
+          expect(actions.safe_walk_to(2)).to be(true)
+
+          expect(DRCT).to have_received(:walk_to).with(2)
+        end
+
+        # A run stopped after ROLL gathered the mat up, before it was marked
+        # rolled: STOW would put the mat in another container.
+        it 'puts a mat already in hand away by its id, with no STOW or ROLL' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          actions.instance_variable_set(:@mat_id, '80050')
+          $right_hand = 'prayer tapestry'
+          $hand_ids = { 'prayer tapestry' => '80050' }
+          allow(DRCI).to receive(:stow_hands)
+
+          expect(actions.roll_prayer_mat).to be(true)
+
+          expect(DRCI).not_to have_received(:stow_hands)
+          expect(DRC).not_to have_received(:bput).with('roll prayer tapestry', any_args)
+          expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+          expect(actions.instance_variable_get(:@mat_unrolled)).to be(false)
+        end
+
+        it 'still counts the mat as laid out when the roll is cut short, so the clean-up rolls it' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          allow(DRCI).to receive(:stow_hands).and_raise(RuntimeError, 'cut short')
+          expect { actions.roll_prayer_mat }.to raise_error(RuntimeError, 'cut short')
+          allow(DRCI).to receive(:stow_hands)
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args).and_return('You carefully gather up')
+
+          expect(actions.roll_prayer_mat).to be(true)
+
+          expect(DRC).to have_received(:bput).with('roll prayer tapestry', any_args).once
         end
 
         it 'sends nothing when no mat was laid out' do
@@ -6391,16 +6538,11 @@ RSpec.describe TheurgyActions do
       allow(DRC).to receive(:bput).with('research status', any_args) { |_command, *patterns| game_reply(lines, patterns) }
     end
 
-    # Registers the flags Theurgy#initialize registers, research_done among
-    # them, so lines delivered during a wait reach the real patterns; what
-    # its start-up sends is dropped.
+    # Registers the flags a run registers (Theurgy.register_flags),
+    # research_done among them, so lines delivered during a wait reach the
+    # real patterns.
     def register_theurgy_flags
-      theurgy = Theurgy.allocate
-      allow(theurgy).to receive(:pray)
-      allow(TheurgyActions).to receive(:new)
-        .and_return(double('actions', buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false, report_communes_held_back: nil, roll_prayer_mat: nil))
-      theurgy.send(:initialize)
-      sent
+      Theurgy.register_flags
     end
 
     before do
@@ -6658,7 +6800,225 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.8 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.9 ==')
+  end
+
+  # R-11, R-25, Q-15: the mat was rolled up and the flags deleted only on
+  # a normal finish (flags also in a top-level before_dying no spec could
+  # load), and theurgy-gg-drink in neither.
+  describe 'however the run ends' do
+    let(:theurgy) { described_class.allocate }
+    let(:actions) do
+      double('actions', buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false,
+                        report_communes_held_back: nil, roll_prayer_mat: true, perform_next_action: nil)
+    end
+    let(:theurgy_flags) { -> { Flags.matchers.keys & described_class::FLAG_NAMES } }
+
+    before do
+      allow(DRC).to receive(:message)
+      allow(theurgy).to receive(:pray)
+      allow(theurgy).to receive(:fput)
+      allow(TheurgyActions).to receive(:new).and_return(actions)
+      $test_settings = OpenStruct.new
+    end
+
+    it 'names the six contract flags and the Glythtide\'s Gift drink flag, frozen' do
+      expect(described_class::FLAG_NAMES).to eq(%w[theurgy-commune theurgy-eluned theurgy-tamsine theurgy-truffenyi
+                                                   theurgy-kertigen research_done theurgy-gg-drink])
+      expect(described_class::FLAG_NAMES).to be_frozen
+    end
+
+    it 'names every flag theurgy.lic adds, so none outlives the run' do
+      added = File.read(lic_path('theurgy.lic')).scan(/Flags\.add\(\s*'([^']+)'/).flatten.uniq
+
+      expect(added).to contain_exactly(*described_class::FLAG_NAMES)
+    end
+
+    # The clean-up's own roll after the COMMUNE finds no mat laid out and
+    # sends nothing (TheurgyActions#roll_prayer_mat).
+    it 'rolls up the mat, then sends the closing COMMUNE, then deletes the flags on a normal finish' do
+      calls = []
+      allow(actions).to receive(:roll_prayer_mat) { calls << :roll }
+      allow(theurgy).to receive(:fput) { |command| calls << command }
+
+      theurgy.send(:initialize)
+
+      expect(calls.first(2)).to eq([:roll, 'commune'])
+      expect(theurgy_flags.call).to be_empty
+    end
+
+    it 'rolls up the mat and deletes the flags, sending no closing COMMUNE, when the run raises' do
+      allow(actions).to receive(:steps_remain?).and_return(true)
+      allow(actions).to receive(:perform_next_action).and_raise(RuntimeError, 'lost link')
+
+      expect { theurgy.send(:initialize) }.to raise_error(RuntimeError, 'lost link')
+
+      expect(actions).to have_received(:roll_prayer_mat).once
+      expect(theurgy).not_to have_received(:fput).with('commune')
+      expect(theurgy_flags.call).to be_empty
+    end
+
+    it 'deletes the flags when the run raises before the actions are built' do
+      allow(TheurgyActions).to receive(:new).and_raise(RuntimeError, 'no data')
+
+      expect { theurgy.send(:initialize) }.to raise_error(RuntimeError, 'no data')
+
+      expect(theurgy_flags.call).to be_empty
+    end
+
+    it 'deletes the flags even when rolling up the mat raises' do
+      allow(actions).to receive(:roll_prayer_mat).and_raise(RuntimeError, 'roll broke')
+      theurgy.instance_variable_set(:@actions, actions)
+      described_class.register_flags
+      Flags.add('theurgy-gg-drink', /chuckle/)
+
+      expect { theurgy.clean_up }.to raise_error(RuntimeError, 'roll broke')
+
+      expect(theurgy_flags.call).to be_empty
+    end
+
+    # ;kill theurgy: lich-5 Script#kill kills the script thread (its
+    # ensure sees status 'aborting'), then runs the before_dying blocks on
+    # its cleanup thread.
+    it 'leaves a killed run to before_dying, which rolls up the mat and deletes the flags' do
+      dying = nil
+      allow(theurgy).to receive(:before_dying) { |&block| dying = block }
+      started = Queue.new
+      allow(actions).to receive(:buy_supplies) do
+        started << true
+        sleep
+      end
+      run = Thread.new { theurgy.send(:initialize) }
+      started.pop
+
+      run.kill
+      run.join
+
+      expect(actions).not_to have_received(:roll_prayer_mat)
+      expect(theurgy_flags.call).not_to be_empty
+      expect(theurgy).not_to have_received(:fput).with('commune')
+
+      dying.call
+
+      expect(actions).to have_received(:roll_prayer_mat).once
+      expect(theurgy_flags.call).to be_empty
+    end
+
+    # The killed thread still runs its ensure blocks: with_research_paused
+    # restarts research (fput) there, which must not cross before_dying's
+    # STOW and ROLL replies.
+    it 'has before_dying wait for the killed run thread\'s ensure blocks before it rolls up the mat' do
+      dying = nil
+      allow(theurgy).to receive(:before_dying) { |&block| dying = block }
+      started = Queue.new
+      order = Queue.new
+      allow(actions).to receive(:buy_supplies) do
+        started << true
+        sleep
+      ensure
+        sleep 0.2
+        order << :research_restarted
+      end
+      allow(actions).to receive(:roll_prayer_mat) { order << :rolled }
+      run = Thread.new { theurgy.send(:initialize) }
+      started.pop
+
+      run.kill
+      dying.call
+
+      expect(Array.new(order.size) { order.pop }).to eq(%i[research_restarted rolled])
+    ensure
+      run&.join
+    end
+
+    it 'waits a bounded time for a run thread that does not end' do
+      stub_const('Theurgy::RUN_THREAD_WAIT_SECONDS', 0.1)
+      stuck = Thread.new { sleep }
+      theurgy.instance_variable_set(:@run_thread, stuck)
+      theurgy.instance_variable_set(:@actions, actions)
+
+      theurgy.clean_up
+
+      expect(actions).to have_received(:roll_prayer_mat).once
+    ensure
+      stuck&.kill
+    end
+
+    it 'tries the roll again in before_dying when the ensure\'s roll raised' do
+      dying = nil
+      allow(theurgy).to receive(:before_dying) { |&block| dying = block }
+      rolls = 0
+      allow(actions).to receive(:roll_prayer_mat) do
+        rolls += 1
+        raise RuntimeError, 'roll broke' if rolls == 1
+
+        true
+      end
+
+      expect { theurgy.send(:initialize) }.to raise_error(RuntimeError, 'roll broke')
+      dying.call
+      dying.call
+
+      expect(rolls).to eq(2)
+    end
+
+    # R-11 left a mat whose ROLLs get no reply counted as laid out; the
+    # finish roll, the ensure and before_dying (which lich-5 also runs on
+    # a normal finish) each rolled it: 6 ROLLs, 3 STOWs, 3 messages.
+    describe 'a mat whose ROLL gets no reply' do
+      let(:actions) do
+        TheurgyActions.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new)
+          a.instance_variable_set(:@rituals, [])
+          a.instance_variable_set(:@communes, [])
+          a.instance_variable_set(:@prayer_mat, 'prayer tapestry')
+          a.instance_variable_set(:@prayer_mat_container, 'watersilk bag')
+          a.instance_variable_set(:@mat_id, '80050')
+          a.instance_variable_set(:@mat_unrolled, true)
+        end
+      end
+      let(:dying) { [] }
+
+      before do
+        allow(theurgy).to receive(:before_dying) { |&block| dying << block }
+        allow(actions).to receive(:buy_supplies)
+        allow(DRCI).to receive(:stow_hands)
+        allow(DRC).to receive(:bput).and_return('')
+      end
+
+      def expect_one_roll_attempt
+        expect(DRC).to have_received(:bput).with('roll prayer tapestry', any_args).twice
+        expect(DRCI).to have_received(:stow_hands).once
+        expect(DRC).to have_received(:message).with(/couldn't roll up your prayer tapestry/).once
+      end
+
+      it 'tries the roll once on a normal finish, then before_dying, then sends the closing COMMUNE once' do
+        theurgy.send(:initialize)
+        dying.each(&:call)
+
+        expect_one_roll_attempt
+        expect(theurgy).to have_received(:fput).with('commune').once
+        expect(theurgy_flags.call).to be_empty
+      end
+
+      it 'tries the roll once when the run raises, then before_dying' do
+        allow(actions).to receive(:report_communes_held_back).and_raise(RuntimeError, 'lost link')
+
+        expect { theurgy.send(:initialize) }.to raise_error(RuntimeError, 'lost link')
+        dying.each(&:call)
+
+        expect_one_roll_attempt
+      end
+    end
+
+    it 'registers before_dying before any flag, so a run killed at startup still deletes them' do
+      flags_when_registered = nil
+      allow(theurgy).to receive(:before_dying) { flags_when_registered = theurgy_flags.call }
+
+      theurgy.send(:initialize)
+
+      expect(flags_when_registered).to eq([])
+    end
   end
 
   # R-36: communes ran only while rituals remained, so a plan with none
