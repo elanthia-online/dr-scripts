@@ -15662,9 +15662,9 @@ RSpec.describe SpellProcess do
   # target_enemy -> live-creature migration. An offensive spell's configured
   # target_enemy stays a NOUN in config (ids are not stable across hunts), but at
   # runtime we resolve that noun to a LIVE + HOSTILE Lich::DragonRealms::Creature
-  # and face it by #<id>, falling back to the noun when no live creature matches
-  # (e.g. the name-less crtrStatus window). This branch's harness Creature stub
-  # has no `targets`, so it is stubbed per-example (verify_partial_doubles is off).
+  # and face it by #<id>. When no live creature matches, nothing is faced and the
+  # spell is not prepared: FACE <noun> could turn to an ignored creature with that
+  # noun. Creature.targets is stubbed per-example (verify_partial_doubles is off).
   # ===========================================================================
   describe 'target_enemy live-creature targeting' do
     def build_prep_state(**attrs)
@@ -15673,54 +15673,176 @@ RSpec.describe SpellProcess do
       gs
     end
 
+    # FACE #<id> goes out through DRC.bput, so its reply decides whether the
+    # spell is prepared: only once the game says it turned to that creature
+    # (or already faces it). Any other reply, or none, prepares nothing; the
+    # game would otherwise put the pattern on whatever it chooses.
     describe '#prepare_spell' do
+      include GameLineFeed
+
+      let(:sent) { [] }
+
       before(:each) do
         # prepare_spell continues into DRCA.prepare? after facing; stop it there
         # so these examples isolate the face command.
         allow(DRCA).to receive(:prepare?).and_return(false)
       end
 
-      it 'faces the live creature by id (#111) when a matching noun is on the roster' do
-        allow(Lich::DragonRealms::Creature).to receive(:targets)
-          .and_return([OpenStruct.new(id: 111, noun: 'kobold', name: 'a kobold')])
+      def kobold(id = 111, **opts) = Lich::DragonRealms::CreatureInstance.new(id, 'kobold', 'a kobold', **opts)
 
-        instance = build_spell_process
-        allow(instance).to receive(:fput)
-        gs = build_prep_state
-        data = { 'abbrev' => 'FIRE', 'name' => 'Fire Spirit', 'mana' => 3, 'target_enemy' => 'kobold' }
+      def fire_spirit(noun = 'kobold') = { 'abbrev' => 'FIRE', 'name' => 'Fire Spirit', 'mana' => 3, 'target_enemy' => noun }
 
-        instance.send(:prepare_spell, data, gs)
-
-        expect(instance).to have_received(:fput).with('face #111')
-        expect(instance).not_to have_received(:fput).with('face kobold')
+      # FACE #<id> gets the lines +replies+ lists for that command.
+      def face_replies(replies)
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          game_reply(replies.fetch(command, []), patterns)
+        end
       end
 
-      it 'falls back to the configured noun when no live creature matches' do
-        allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([])
+      it 'faces the live creature by id (#111), waiting FACE_REPLY_TIMEOUT for the FACE replies, then prepares' do
+        Lich::DragonRealms::Creature._set_room([kobold])
+        face_replies('face #111' => ['You turn to face a kobold.'])
 
-        instance = build_spell_process
-        allow(instance).to receive(:fput)
+        build_spell_process.send(:prepare_spell, fire_spirit, build_prep_state)
+
+        expect(sent).to eq(['face #111'])
+        expect(DRC).to have_received(:bput).with('face #111', { 'timeout' => 3 }, CTTargets::FACE_TURNED_REPLY, CTTargets::FACE_ALREADY_REPLY,
+                                                 CTTargets::FACE_GONE_REPLY, CTTargets::FACE_DEAD_REPLY)
+        expect(DRCA).to have_received(:prepare?)
+      end
+
+      it 'prepares when the game says it already faces that creature' do
+        Lich::DragonRealms::Creature._set_room([kobold])
+        face_replies('face #111' => ['You are already facing a kobold.'])
+
+        build_spell_process.send(:prepare_spell, fire_spirit, build_prep_state)
+
+        expect(DRCA).to have_received(:prepare?)
+      end
+
+      it 'faces nothing and prepares nothing when no live creature matches' do
+        Lich::DragonRealms::Creature._set_room([])
+        face_replies({})
         gs = build_prep_state
-        data = { 'abbrev' => 'FIRE', 'name' => 'Fire Spirit', 'mana' => 3, 'target_enemy' => 'kobold' }
 
-        instance.send(:prepare_spell, data, gs)
+        build_spell_process.send(:prepare_spell, fire_spirit, gs)
 
-        expect(instance).to have_received(:fput).with('face kobold')
+        expect(sent).to be_empty
+        expect(DRCA).not_to have_received(:prepare?)
+        expect(gs.casting).to be false
+        expect(gs.cast_timer).to be_nil
       end
 
       it 'faces the creature, not an ignored pet that shares the noun' do
         pet = Lich::DragonRealms::CreatureInstance.new(901, 'spawn', 'plague spawn')
         mob = Lich::DragonRealms::CreatureInstance.new(904, 'spawn', 'forest spawn')
-        allow(Lich::DragonRealms::Creature).to receive(:targets).and_return([pet, mob])
+        Lich::DragonRealms::Creature._set_room([pet, mob])
+        face_replies('face #904' => ['You turn to face a forest spawn.'])
+
+        build_spell_process(ignored_npcs: ['plague spawn']).send(:prepare_spell, fire_spirit('spawn'), build_prep_state)
+
+        expect(sent).to eq(['face #904'])
+      end
+
+      it 'passes over a creature of another noun and a hidden one with the noun' do
+        goblin = Lich::DragonRealms::CreatureInstance.new(100, 'goblin', 'a goblin')
+        Lich::DragonRealms::Creature._set_room([goblin, kobold(110, statuses: ['hidden']), kobold])
+        face_replies('face #111' => ['You turn to face a kobold.'])
+
+        build_spell_process.send(:prepare_spell, fire_spirit, build_prep_state)
+
+        expect(sent).to eq(['face #111'])
+        expect(DRCA).to have_received(:prepare?)
+      end
+
+      it 'faces nothing and prepares nothing when the only creature with the noun is hidden' do
+        Lich::DragonRealms::Creature._set_room([kobold(statuses: ['hidden'])])
+        face_replies({})
+
+        build_spell_process.send(:prepare_spell, fire_spirit, build_prep_state)
+
+        expect(sent).to be_empty
+        expect(DRCA).not_to have_received(:prepare?)
+      end
+
+      it "turns to the next creature with the noun when the first is gone, and clears the 'Face what?' flag" do
+        Lich::DragonRealms::Creature._set_room([kobold, kobold(112)])
+        face_replies('face #111' => ['Face what?'], 'face #112' => ['You turn to face a kobold.'])
+        Flags['ct-face-what'] = true
+
+        build_spell_process.send(:prepare_spell, fire_spirit, build_prep_state)
+
+        expect(sent).to eq(['face #111', 'face #112'])
+        expect(Flags['ct-face-what']).to be_falsey
+        expect(DRCA).to have_received(:prepare?)
+      end
+
+      it "prepares nothing when the only creature with the noun is gone, and clears the 'Face what?' flag" do
+        Lich::DragonRealms::Creature._set_room([kobold])
+        face_replies('face #111' => ['Face what?'])
+        Flags['ct-face-what'] = true
+        gs = build_prep_state(casting_cyclic: true)
+
+        build_spell_process.send(:prepare_spell, fire_spirit, gs)
+
+        expect(Flags['ct-face-what']).to be_falsey
+        expect(DRCA).not_to have_received(:prepare?)
+        expect(gs.casting_cyclic).to be false
+      end
+
+      it 'prepares nothing when the game says the creature is dead' do
+        Lich::DragonRealms::Creature._set_room([kobold])
+        face_replies('face #111' => ["What's the point in facing a dead kobold?"])
+
+        build_spell_process.send(:prepare_spell, fire_spirit, build_prep_state)
+
+        expect(DRCA).not_to have_received(:prepare?)
+      end
+
+      it 'prepares nothing when no FACE reply comes in time' do
+        Lich::DragonRealms::Creature._set_room([kobold])
+        face_replies({})
+
+        build_spell_process.send(:prepare_spell, fire_spirit, build_prep_state)
+
+        expect(sent).to eq(['face #111'])
+        expect(DRCA).not_to have_received(:prepare?)
+      end
+    end
+
+    describe '#prepare_spell when the target_enemy creature is not there' do
+      before(:each) do
+        allow(DRCA).to receive(:prepare?).and_return(false)
+        allow(DRC).to receive(:bput).and_return('')
+      end
+
+      it 'faces nothing and prepares nothing when the only creature with the noun is ignored' do
+        pet = Lich::DragonRealms::CreatureInstance.new(901, 'spawn', 'plague spawn')
+        Lich::DragonRealms::Creature._set_room([pet])
 
         instance = build_spell_process(ignored_npcs: ['plague spawn'])
-        allow(instance).to receive(:fput)
         data = { 'abbrev' => 'FIRE', 'name' => 'Fire Spirit', 'mana' => 3, 'target_enemy' => 'spawn' }
 
         instance.send(:prepare_spell, data, build_prep_state)
 
-        expect(instance).to have_received(:fput).with('face #904')
-        expect(instance).not_to have_received(:fput).with('face #901')
+        expect(DRC).not_to have_received(:bput)
+        expect(DRCA).not_to have_received(:prepare?)
+      end
+
+      it 'faces nothing when the creature with the noun died since the spell was chosen' do
+        dead = Lich::DragonRealms::CreatureInstance.new(111, 'kobold', 'a kobold', dead: true)
+        Lich::DragonRealms::Creature._set_room([dead])
+
+        instance = build_spell_process
+        gs = build_prep_state(casting_cyclic: true)
+        data = { 'abbrev' => 'FIRE', 'name' => 'Fire Spirit', 'mana' => 3, 'target_enemy' => 'kobold' }
+
+        instance.send(:prepare_spell, data, gs)
+
+        expect(DRC).not_to have_received(:bput)
+        expect(DRCA).not_to have_received(:prepare?)
+        expect(gs.casting_cyclic).to be false
       end
     end
 
@@ -15757,12 +15879,26 @@ RSpec.describe SpellProcess do
       it 'keeps the spell when a live creature matches the configured noun' do
         DRStats.mana = 100
         allow(Lich::DragonRealms::Creature).to receive(:targets)
-          .and_return([OpenStruct.new(id: 111, noun: 'kobold', name: 'a kobold')])
+          .and_return([Lich::DragonRealms::CreatureInstance.new(111, 'kobold', 'a kobold')])
 
         instance = build_target_enemy_process
         gs = build_offensive_state
 
         expect(instance).to receive(:prepare_spell).with(hash_including('target_enemy' => 'kobold'), gs)
+        instance.send(:check_offensive, gs)
+      end
+
+      # prepare_spell faces only a creature it can pick (not hidden), so the
+      # gate uses the same rule: a spell it chose for a hidden creature would
+      # be chosen again on every tick and never prepared.
+      it 'rejects the spell when the only noun match is hidden' do
+        DRStats.mana = 100
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(111, 'kobold', 'a kobold', statuses: ['hidden'])])
+
+        instance = build_target_enemy_process
+        gs = build_offensive_state
+
+        expect(instance).not_to receive(:prepare_spell)
         instance.send(:check_offensive, gs)
       end
 
@@ -17048,8 +17184,70 @@ RSpec.describe SpellProcess do
       gs = GameState.allocate
       gs.casting = false
       allow(gs).to receive(:npcs).and_return(['an orc'])
+      # A live creature, so the spell gets past the target check to the
+      # disabled-spell guard.
+      Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46_600_001, 'orc', 'an orc')])
 
       instance.send(:check_consume, gs)
+
+      expect(DRCA).not_to have_received(:prepare?)
+    end
+  end
+
+  # Siphon Vitality is a target spell: its pattern needs a live creature to sit
+  # on, so it is prepared only when one can be picked from the creature roster
+  # (live, not ignored, not hidden), not whenever the room lists a creature noun.
+  describe '#check_consume Siphon Vitality needs a creature to target' do
+    def siphon_process(**overrides)
+      build_spell_process(
+        necromancer_healing: { 'Siphon Vitality' => { 'abbrev' => 'sv', 'name' => 'Siphon Vitality', 'mana' => 5 } },
+        siphon_vit_threshold: '100', disabled_spells: Set.new, ignored_npcs: [], **overrides
+      )
+    end
+
+    def low_health_state
+      gs = GameState.allocate
+      gs.casting = false
+      allow(gs).to receive(:npcs).and_return(['orc'])
+      gs
+    end
+
+    def room(*creatures) = Lich::DragonRealms::Creature._set_room(creatures)
+
+    before(:each) do
+      DRStats.guild = 'Necromancer'
+      DRStats.health = 1
+      allow(DRCA).to receive(:prepare?).and_return(false)
+    end
+
+    it 'prepares it as a target spell when a live creature can be picked' do
+      room(Lich::DragonRealms::CreatureInstance.new(46_600_001, 'orc', 'an orc'))
+
+      siphon_process.send(:check_consume, low_health_state)
+
+      expect(DRCA).to have_received(:prepare?).with('sv', 5, nil, 'target', nil, nil, nil, nil)
+    end
+
+    it 'prepares nothing when the room lists a creature noun but no live creature can be picked' do
+      room(Lich::DragonRealms::CreatureInstance.new(46_600_001, 'orc', 'an orc', dead: true))
+
+      siphon_process.send(:check_consume, low_health_state)
+
+      expect(DRCA).not_to have_received(:prepare?)
+    end
+
+    it 'prepares nothing when the only creature is one ignored_npcs leaves alone' do
+      room(Lich::DragonRealms::CreatureInstance.new(46_600_002, 'warrior', 'alfar warrior'))
+
+      siphon_process(ignored_npcs: ['alfar warrior']).send(:check_consume, low_health_state)
+
+      expect(DRCA).not_to have_received(:prepare?)
+    end
+
+    it 'prepares nothing when the only creature is hidden' do
+      room(Lich::DragonRealms::CreatureInstance.new(46_600_001, 'orc', 'an orc', statuses: ['hidden']))
+
+      siphon_process.send(:check_consume, low_health_state)
 
       expect(DRCA).not_to have_received(:prepare?)
     end
@@ -18261,7 +18459,7 @@ RSpec.describe 'Spell and ability flags match only the game line' do
       expect(game_state.casting).to be false
     end
 
-    it 'casts as before when the pattern creature is alive' do
+    it 'casts at the pattern creature by id when it is alive' do
       process = necromancer_spell_process
       game_state = hunting_game_state
       prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
@@ -18270,7 +18468,7 @@ RSpec.describe 'Spell and ability flags match only the game line' do
 
       process.execute(game_state)
 
-      expect(sent).to eq(['cast'])
+      expect(sent).to eq(['cast #45813252'])
     end
 
     it 'casts as before when the creature registry does not know the pattern creature' do
@@ -18350,6 +18548,449 @@ RSpec.describe 'Spell and ability flags match only the game line' do
       necromancer_spell_process
 
       expect(DownstreamHook._hook_persist['combat-trainer-pattern-target']).to be(false)
+    end
+
+    # The cast names the pattern creature by id, last ('cast #<id>', 'barrage
+    # <verb> #<id>'), read when the cast command is built, right before
+    # DRCA.cast?. The game's reply to a cast at an id has not been seen; the
+    # replies the cast waits for are lich-5's.
+    context 'naming the pattern creature in the cast' do
+      it 'leaves a cast the spell aims itself as it is' do
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality.merge('cast' => 'cast my sword'), moth_pattern_started)
+        creatures(moth(dead: false))
+        Flags['ct-spellcast'] = true
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['cast my sword'])
+      end
+
+      it 'names the pattern creature last in a barrage' do
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        allow(game_state).to receive(:can_use_barrage_attack?).and_return(true)
+        allow(game_state).to receive(:melee_attack_verb).and_return('jab')
+        prepare_while_game_sends(process, game_state, siphon_vitality.merge('barrage' => true), moth_pattern_started)
+        creatures(moth(dead: false))
+        Flags['ct-spellcast'] = true
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['barrage jab #45813252'])
+      end
+
+      it 'names no id when the pattern creature dies while the barrage verb is chosen' do
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        allow(game_state).to receive(:can_use_barrage_attack?).and_return(true)
+        allow(game_state).to receive(:melee_attack_verb) do
+          creatures(moth(dead: true))
+          'jab'
+        end
+        prepare_while_game_sends(process, game_state, siphon_vitality.merge('barrage' => true), moth_pattern_started)
+        creatures(moth(dead: false))
+        Flags['ct-spellcast'] = true
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['barrage jab'])
+      end
+
+      it 'casts with no id for a spell prepared after one whose creature was read' do
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: false))
+        Flags['ct-spellcast'] = true
+        process.execute(game_state)
+        sent.clear
+
+        prepare_while_game_sends(process, game_state, siphon_vitality, 'Your target pattern has finished forming around the area.')
+        Flags['ct-spellcast'] = true
+        process.execute(game_state)
+
+        expect(sent).to eq(['cast'])
+      end
+    end
+
+    # When the pattern creature has died and another live creature is there,
+    # TARGET #<id> moves the pattern to it instead of dropping the spell. What
+    # the game answers to TARGET #<id> with a spell prepared has not been seen;
+    # these examples feed it the pattern line TARGET gets at preparation, with
+    # the new creature's link, and nothing at all.
+    context 'moving the pattern off a dead creature' do
+      moradu_raw = 'You begin to weave mana lines into a target pattern around ' \
+                   '<pushBold/>a <a exist="46502830" noun="moradu">jeol moradu</a><popBold/>.'
+      moradu_text = 'You begin to weave mana lines into a target pattern around a jeol moradu.'
+
+      def live_moradu(id = 46_502_830, dead: false, statuses: []) = Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', dead: dead, statuses: statuses)
+
+      # TARGET #<id> gets +lines+ (raw XML; the hook reads them, bput the
+      # text in +text+); release commands get the release reply.
+      def target_replies(raw_lines: [], text: [])
+        allow(DRC).to receive(:bput) do |command, *patterns|
+          sent << command
+          if command.start_with?('target ')
+            raw_lines.each { |raw| deliver(raw) }
+            game_reply(text, patterns)
+          else
+            'You let your concentration lapse'
+          end
+        end
+      end
+
+      it 'sends TARGET #<id> at the next live creature, keeps the spell, and casts at that creature once the game names it' do
+        target_replies(raw_lines: [moradu_raw], text: [moradu_text])
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu)
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830'])
+        expect(game_state.casting).to be true
+        expect(DRC).to have_received(:message).with('Re-targeting spell SV at jeol moradu (#46502830): the creature its target pattern was on is dead.')
+        expect(DRC).not_to have_received(:message).with('Dropping spell SV: the creature its target pattern is on is dead.')
+
+        Flags['ct-spellcast'] = true
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830', 'cast #46502830'])
+      end
+
+      # The first pattern's formed line set ct-spellcast before its creature
+      # died. A cast on the next tick would go out before the game has said
+      # the moved pattern is ready.
+      it 'waits for the moved pattern to form before casting, though the first pattern had formed' do
+        target_replies(raw_lines: [moradu_raw], text: [moradu_text])
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        Flags['ct-spellcast'] = true # the pattern around the moth has formed
+        creatures(moth(dead: true), live_moradu)
+
+        2.times { process.execute(game_state) }
+
+        expect(sent).to eq(['target #46502830'])
+        expect(game_state.casting).to be true
+
+        Flags['ct-spellcast'] = true # the pattern around the moradu has formed
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830', 'cast #46502830'])
+      end
+
+      it 'counts prep_time again from the move, not from the first prep' do
+        now = Time.now
+        allow(Time).to receive(:now) { now }
+        target_replies(raw_lines: [moradu_raw], text: [moradu_text])
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality.merge('prep_time' => 3), moth_pattern_started)
+        game_state.cast_timer = now - 10 # prep_time ran out long ago
+        creatures(moth(dead: true), live_moradu)
+
+        2.times { process.execute(game_state) }
+
+        expect(sent).to eq(['target #46502830'])
+
+        now += 4
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830', 'cast #46502830'])
+      end
+
+      it 'says the pattern did not move when TARGET drew no pattern line' do
+        target_replies(text: ['There is nothing else to face!'])
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu)
+
+        process.execute(game_state)
+
+        expect(DRC).to have_received(:message)
+          .with("Spell SV: TARGET #46502830 moved no pattern (got 'There is nothing else to face'); the creature its target pattern is on is dead, trying again next tick.")
+        expect(DRC).not_to have_received(:message).with(/Re-targeting/)
+      end
+
+      it 'says so when TARGET got no reply in time' do
+        target_replies
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu)
+
+        process.execute(game_state)
+
+        expect(DRC).to have_received(:message)
+          .with('Spell SV: TARGET #46502830 moved no pattern (no reply in 3 seconds); the creature its target pattern is on is dead, trying again next tick.')
+      end
+
+      # ignored_npcs means combat-trainer never acts on that creature; a bare
+      # 'target' prep lets the game put the pattern on it all the same.
+      it 'moves the pattern off a live creature that ignored_npcs leaves alone' do
+        target_replies(raw_lines: [moradu_raw], text: [moradu_text])
+        process = necromancer_spell_process
+        process.instance_variable_set(:@ignored_npcs, ['umbral moth'])
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: false), live_moradu)
+        Flags['ct-spellcast'] = true
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830'])
+        expect(DRC).to have_received(:message)
+          .with('Re-targeting spell SV at jeol moradu (#46502830): the creature its target pattern was on is one ignored_npcs leaves alone.')
+
+        Flags['ct-spellcast'] = true
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830', 'cast #46502830'])
+      end
+
+      # A target_enemy spell is for one kind of creature only: prepare_spell
+      # faces a creature with that noun, and the move keeps to that noun too.
+      # The roster here lists a creature of another kind first.
+      context 'for a target_enemy spell' do
+        second_moth_raw = 'You begin to weave mana lines into a target pattern around ' \
+                          '<pushBold/>a <a exist="45813999" noun="moth">void-black umbral moth</a><popBold/>.'
+        second_moth_text = 'You begin to weave mana lines into a target pattern around a void-black umbral moth.'
+
+        def moth_spell = siphon_vitality.merge('target_enemy' => 'moth')
+
+        # Prepares the moth spell at the live moth (#45813252), whose FACE
+        # answers that you turn to it, with +pattern_line+ as the game's line
+        # during the prep, then hands TARGET #<id> +raw_lines+ as
+        # target_replies does.
+        def prepare_moth_spell(process, game_state, pattern_line, raw_lines: [], text: [])
+          creatures(moth(dead: false))
+          allow(DRC).to receive(:bput) do |command, *patterns|
+            sent << command
+            if command.start_with?('face ')
+              game_reply(['You turn to face a void-black umbral moth.'], patterns)
+            elsif command.start_with?('target ')
+              raw_lines.each { |raw| deliver(raw) }
+              game_reply(text, patterns)
+            else
+              'You let your concentration lapse'
+            end
+          end
+          prepare_while_game_sends(process, game_state, moth_spell, pattern_line)
+          sent.clear
+        end
+
+        it 'moves the pattern to a live creature with the noun, passing over one of another kind listed first' do
+          process = necromancer_spell_process
+          game_state = hunting_game_state
+          prepare_moth_spell(process, game_state, moth_pattern_started, raw_lines: [second_moth_raw], text: [second_moth_text])
+          creatures(moth(dead: true), live_moradu,
+                    Lich::DragonRealms::CreatureInstance.new(45_813_999, 'moth', 'void-black umbral moth'))
+
+          process.execute(game_state)
+
+          expect(sent).to eq(['target #45813999'])
+          expect(game_state.casting).to be true
+          expect(DRC).to have_received(:message)
+            .with('Re-targeting spell SV at void-black umbral moth (#45813999): the creature its target pattern was on is dead.')
+        end
+
+        it 'drops the spell, sending no TARGET, when only creatures of another kind are left' do
+          process = necromancer_spell_process
+          game_state = hunting_game_state
+          prepare_moth_spell(process, game_state, moth_pattern_started)
+          creatures(moth(dead: true), live_moradu)
+
+          process.execute(game_state)
+
+          expect(sent).not_to include(a_string_starting_with('target '))
+          expect(sent).to include('release spell')
+          expect(DRC).to have_received(:message).with('Dropping spell SV: the creature its target pattern is on is dead.')
+        end
+      end
+
+      # A creature's <crtrStatus> can come before the room names it. With no
+      # name it is not known to be one ignored_npcs leaves alone, so the cast
+      # goes out bare to the pattern as before.
+      it 'casts bare, moving nothing, while the pattern creature has no name yet' do
+        target_replies
+        process = necromancer_spell_process
+        process.instance_variable_set(:@ignored_npcs, ['moth'])
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(Lich::DragonRealms::CreatureInstance.new(45_813_252, 'moth', ''), live_moradu)
+        Flags['ct-spellcast'] = true
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['cast'])
+      end
+
+      it 'drops the spell rather than cast at a creature ignored_npcs leaves alone when no other can be picked' do
+        target_replies
+        process = necromancer_spell_process
+        process.instance_variable_set(:@ignored_npcs, ['umbral moth'])
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: false))
+        Flags['ct-spellcast'] = true
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['release spell', 'release mana'])
+        expect(game_state.casting).to be false
+        expect(DRC).to have_received(:message).with('Dropping spell SV: the creature its target pattern is on is one ignored_npcs leaves alone.')
+      end
+
+      it 'waits RETARGET_REPLY_TIMEOUT (3) seconds for one of the pattern replies' do
+        target_replies(raw_lines: [moradu_raw], text: [moradu_text])
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu)
+
+        process.execute(game_state)
+
+        expect(DRC).to have_received(:bput).with('target #46502830', { 'timeout' => 3 }, *SpellProcess::RETARGET_REPLIES)
+      end
+
+      it 'passes over an ignored creature and a hidden one' do
+        target_replies
+        process = necromancer_spell_process
+        process.instance_variable_set(:@ignored_npcs, ['alfar warrior'])
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        warrior = Lich::DragonRealms::CreatureInstance.new(46_502_001, 'warrior', 'alfar warrior')
+        creatures(moth(dead: true), warrior, live_moradu(46_502_002, statuses: ['hidden']), live_moradu)
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830'])
+      end
+
+      it 'drops the spell when only an ignored or a hidden creature is left' do
+        target_replies
+        process = necromancer_spell_process
+        process.instance_variable_set(:@ignored_npcs, ['alfar warrior'])
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        warrior = Lich::DragonRealms::CreatureInstance.new(46_502_001, 'warrior', 'alfar warrior')
+        creatures(moth(dead: true), warrior, live_moradu(statuses: ['hidden']))
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['release spell', 'release mana'])
+        expect(game_state.casting).to be false
+      end
+
+      it 'tries again on each tick while no pattern line names a new creature, three times, then drops the spell' do
+        target_replies
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu)
+
+        4.times { process.execute(game_state) }
+
+        expect(sent).to eq(['target #46502830', 'target #46502830', 'target #46502830', 'release spell', 'release mana'])
+        expect(game_state.casting).to be false
+      end
+
+      it 'moves the pattern again when the creature it moved to dies too, within the same three moves' do
+        third_raw = 'You begin to weave mana lines into a target pattern around ' \
+                    '<pushBold/>a <a exist="46502894" noun="moradu">jeol moradu</a><popBold/>.'
+        target_replies(raw_lines: [moradu_raw], text: [moradu_text])
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu, live_moradu(46_502_894))
+        process.execute(game_state)
+
+        creatures(moth(dead: true), live_moradu(dead: true), live_moradu(46_502_894))
+        target_replies(raw_lines: [third_raw], text: [moradu_text])
+        process.execute(game_state)
+        Flags['ct-spellcast'] = true
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830', 'target #46502894', 'cast #46502894'])
+      end
+
+      it 'moves to another creature on the next tick when the one it sent TARGET at died before any pattern line named it' do
+        target_replies
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu, live_moradu(46_502_894))
+        process.execute(game_state)
+
+        creatures(moth(dead: true), live_moradu(dead: true), live_moradu(46_502_894))
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830', 'target #46502894'])
+        expect(game_state.casting).to be true
+      end
+
+      it 'gives the next spell three moves of its own' do
+        target_replies
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu)
+        4.times { process.execute(game_state) }
+        sent.clear
+
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830'])
+      end
+
+      it 'drops the spell without a TARGET when offensive magic is not allowed' do
+        target_replies
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        allow(game_state).to receive(:is_offense_allowed?).and_return(false)
+        prepare_while_game_sends(process, game_state, siphon_vitality, moth_pattern_started)
+        creatures(moth(dead: true), live_moradu)
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['release spell', 'release mana'])
+      end
+
+      it 'moves the pattern of a harmless spell while offensive magic is not allowed' do
+        target_replies
+        process = necromancer_spell_process
+        game_state = hunting_game_state
+        allow(game_state).to receive(:is_offense_allowed?).and_return(false)
+        prepare_while_game_sends(process, game_state, siphon_vitality.merge('harmless' => true), moth_pattern_started)
+        creatures(moth(dead: true), live_moradu)
+
+        process.execute(game_state)
+
+        expect(sent).to eq(['target #46502830'])
+      end
+    end
+
+    describe 'SpellProcess::RETARGET_REPLIES' do
+      def matches?(line) = SpellProcess::RETARGET_REPLIES.any? { |pattern| pattern.match?(line) }
+
+      it 'matches the pattern lines as bput reads them, a combat line marker included' do
+        expect(matches?('You begin to weave mana lines into a target pattern around a void-black umbral moth.')).to be true
+        expect(matches?('Your formation of a targeting pattern around a jeol moradu has completed.')).to be true
+        expect(matches?('There is nothing else to face!')).to be true
+        expect(matches?('< You begin to weave mana lines into a target pattern around a jeol moradu.')).to be true
+      end
+
+      it 'does not match another player quoting them in speech or ESP' do
+        expect(matches?('Qizhan says, "You begin to weave mana lines into a target pattern around a moth."')).to be false
+        expect(matches?('[General][Qizhan] "Your formation of a targeting pattern around a moth has completed."')).to be false
+        expect(matches?('Qizhan asks, "There is nothing else to face?"')).to be false
+      end
     end
   end
 
@@ -23426,17 +24067,6 @@ RSpec.describe 'CTTargets creature picks and FACE/ENGAGE sends' do
     end
   end
 
-  describe '.face_command' do
-    it 'faces the first selectable creature with the noun by id' do
-      expect(CTTargets.face_command([], 'moradu')).to eq('face #902')
-    end
-
-    it 'faces by noun when no selectable creature has it' do
-      expect(CTTargets.face_command([], 'kobold')).to eq('face kobold')
-      expect(CTTargets.face_command(['jeol moradu'], 'moradu')).to eq('face moradu')
-    end
-  end
-
   describe '.face_next' do
     it "sends 'face next' with the caller's replies and returns what bput matched" do
       allow(DRC).to receive(:bput).and_return('You turn')
@@ -23829,6 +24459,38 @@ RSpec.describe 'CTTargets picking a preferred creature' do
       Lich::DragonRealms::Creature._set_room([moradu(901), moradu(902)])
 
       expect(CTTargets.pickable([], prefer: nil).id).to eq(901)
+    end
+  end
+
+  describe '.pickable and .at_live with noun:' do
+    def goblin(id) = Lich::DragonRealms::CreatureInstance.new(id, 'goblin', 'a goblin')
+
+    it 'picks only a creature with exactly that noun' do
+      Lich::DragonRealms::Creature._set_room([goblin(900), moradu(901)])
+
+      expect(CTTargets.pickable([], noun: 'moradu').id).to eq(901)
+      expect(CTTargets.pickable([], noun: 'gob')).to be_nil
+    end
+
+    it 'drops a gone id and sends to the next creature with the noun only' do
+      Lich::DragonRealms::Creature._set_room([moradu(901), goblin(902), moradu(903)])
+      sent = []
+
+      target, = CTTargets.at_live([], 'face', noun: 'moradu') { |creature| sent << creature.id; creature.id == 901 ? 'Face what?' : 'You turn to face' }
+
+      expect(sent).to eq([901, 903])
+      expect(target.id).to eq(903)
+    end
+  end
+
+  describe '.ignored?' do
+    it 'is true for an entry that is the noun or matches the name, false otherwise' do
+      warrior = Lich::DragonRealms::CreatureInstance.new(905, 'warrior', 'lean alfar warrior')
+
+      expect(CTTargets.ignored?(['warrior'], warrior)).to be true
+      expect(CTTargets.ignored?(['alfar warrior'], warrior)).to be true
+      expect(CTTargets.ignored?(['moradu'], warrior)).to be false
+      expect(CTTargets.ignored?(nil, warrior)).to be false
     end
   end
 
