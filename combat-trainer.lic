@@ -5078,11 +5078,53 @@ class SpellProcess
   # @return [void]
   # @note Sends game commands.
   def drop_spell_at_pattern_target(game_state, reason)
+    release_spell_at_pattern_target(reason)
+    abandon_spell(game_state)
+  end
+
+  # Releases the prepared spell, its harnessed mana and any symbiosis, and
+  # says why: the creature its target pattern is on cannot be cast at.
+  #
+  # @param reason [Symbol] a key of PATTERN_TARGET_UNUSABLE
+  # @return [void]
+  # @note Sends game commands.
+  def release_spell_at_pattern_target(reason)
     DRC.message("Dropping spell #{@abbrev}: the creature its target pattern is on #{PATTERN_TARGET_UNUSABLE.fetch(reason)}.")
     DRC.bput('release spell', 'You let your concentration lapse', "You aren't preparing a spell")
     DRC.bput('release mana', 'You release all', "You aren't harnessing any mana")
     DRC.bput('release symb', 'You release the', "But you haven't prepared a symbiosis") if @symbiosis
-    abandon_spell(game_state)
+  end
+
+  # Casts the prepared spell through DRCA.cast?, asking it to keep the spell
+  # when the cast meets a creature that has died ("Your target pattern
+  # dissipates because <creature> is dead, but the main spell remains
+  # intact."): the spell is still prepared then, and lich-5's cast? would
+  # otherwise release it. Lich versions whose cast? has no
+  # keep_on_target_dead keyword release it as before, and nothing is kept.
+  #
+  # @param barrage [Boolean] whether the cast is a Warrior Mage barrage
+  # @return [Array(Boolean, Boolean)] what DRCA.cast? returned, and whether
+  #   the spell is still prepared after the target-dead line
+  # @note Sends game commands (the cast, and whatever DRCA.cast? sends).
+  def cast_keeping_target_dead_spell(barrage)
+    command = cast_command(barrage)
+    return [DRCA.cast?(command, @symbiosis, @before, @after), false] unless cast_keeps_target_dead_spell?
+
+    Flags.reset('ct-spell-target-dead')
+    success = DRCA.cast?(command, @symbiosis, @before, @after, keep_on_target_dead: true)
+    kept = !success && Flags['ct-spell-target-dead'] ? true : false
+    Flags.reset('ct-spell-target-dead') if kept
+    [success, kept]
+  end
+
+  # Whether the running lich-5's DRCA.cast? takes the keep_on_target_dead
+  # keyword. Read once per run.
+  #
+  # @return [Boolean]
+  def cast_keeps_target_dead_spell?
+    return @cast_keeps_target_dead_spell unless @cast_keeps_target_dead_spell.nil?
+
+    @cast_keeps_target_dead_spell = DRCA.method(:cast?).parameters.any? { |_type, name| name == :keep_on_target_dead }
   end
 
   def check_invoke(game_state)
@@ -5154,8 +5196,15 @@ class SpellProcess
 
     if game_state.is_offense_allowed? || @prepared_spell['harmless']
       snapshot = DRSkill.getxp(@skill)
-      success = DRCA.cast?(cast_command(barrage), @symbiosis, @before, @after)
-      if (@symbiosis || spell_is_sorcery?(@prepared_spell)) && @use_auto_mana
+      success, kept = cast_keeping_target_dead_spell(barrage)
+      if kept
+        # The cast met a creature that had died: the spell is still prepared.
+        # Its pattern moves to another creature and it is cast there on a
+        # later tick; with none to move to, it is released here.
+        return if retarget_pattern(game_state, :dead)
+
+        release_spell_at_pattern_target(:dead)
+      elsif (@symbiosis || spell_is_sorcery?(@prepared_spell)) && @use_auto_mana
         if !success
           adjust_discern_more(@abbrev, -1)
           @prepared_spell['failed'] = true
