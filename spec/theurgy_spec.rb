@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'ostruct'
+require 'timeout'
 require 'yaml'
 
 load_lic_class('theurgy.lic', 'TheurgyActions')
@@ -7601,7 +7602,7 @@ RSpec.describe TheurgyActions do
       end
 
       # The theurgy-commune flag reads this line as the shared conduit shut
-      # (Theurgy#initialize), open again on 'fully prepared'.
+      # (Theurgy.register_flags), open again on 'fully prepared'.
       describe 'a COMMUNE refused because the divine conduit is shut' do
         let(:conduit_line) { 'You stop as you realize that you have attempted a commune too recently in the past.' }
 
@@ -8380,7 +8381,76 @@ RSpec.describe TheurgyActions do
   end
 end
 
+# Lich keeps TheurgyActions between runs and evaluates the class body again
+# on each start (reload_lic_class). An older theurgy.lic (v1.0.16 and
+# before) defined every method on the class itself; such a method must not
+# win over the unit that holds it now.
+RSpec.describe 'TheurgyActions started in Lich after an older theurgy.lic ran' do
+  unit_methods = { count: TheurgyActions::Supplies, holy_water?: TheurgyActions::WaterHolder,
+                   roll_prayer_mat: TheurgyActions::WorshipSpot, continue_research: TheurgyActions::Research }
+
+  def owner_of(name)
+    TheurgyActions.instance_method(name).owner
+  end
+
+  around do |example|
+    verbose = $VERBOSE
+    $VERBOSE = nil # the second run re-assigns every constant, which only warns
+    example.run
+  ensure
+    $VERBOSE = verbose
+    unit_methods.each_key do |name|
+      TheurgyActions.send(:remove_method, name) if owner_of(name) == TheurgyActions
+    end
+  end
+
+  unit_methods.each do |name, unit|
+    it "runs #{unit.name.split('::').last}'s #{name}, not the copy the older run defined on the class" do
+      TheurgyActions.class_eval { define_method(name) { |*| :older_body } }
+      expect(owner_of(name)).to eq(TheurgyActions)
+
+      reload_lic_class('theurgy.lic', 'TheurgyActions')
+
+      expect(owner_of(name)).to eq(unit)
+      expect(TheurgyActions.instance_method(name).source_location.first).to end_with('theurgy.lic')
+    end
+  end
+
+  it 'runs the unit body of a method the older run defined as private on the class' do
+    TheurgyActions.class_eval do
+      define_method(:count) { |*| :older_body }
+      private :count
+    end
+
+    reload_lic_class('theurgy.lic', 'TheurgyActions')
+
+    expect(owner_of(:count)).to eq(TheurgyActions::Supplies)
+    expect(TheurgyActions.public_method_defined?(:count)).to be(true)
+  end
+end
+
 RSpec.describe Theurgy do
+  # Builds and runs theurgy as the script's last line does
+  # (Theurgy.new.run), on an instance allocated first so an example can stub
+  # it before it is built. Every game wait is stubbed, so a run that has not
+  # ended within the bound never would: the example fails rather than hangs.
+  def run_theurgy(theurgy, within: 5)
+    theurgy.send(:initialize)
+    Timeout.timeout(within, Timeout::Error, "theurgy's run did not end within #{within} s") { theurgy.run }
+  end
+
+  # Building theurgy only registers before_dying; the script's last line
+  # must also run it, or ;theurgy does nothing.
+  it 'builds theurgy and runs it once from the script\'s entry point' do
+    theurgy = instance_double(described_class, run: nil)
+    allow(described_class).to receive(:new).and_return(theurgy)
+
+    run_lic_entry('theurgy.lic', 'Theurgy')
+
+    expect(described_class).to have_received(:new).once
+    expect(theurgy).to have_received(:run).once
+  end
+
   it 'announces its version when it starts' do
     allow(DRC).to receive(:message)
     theurgy = described_class.allocate
@@ -8389,9 +8459,25 @@ RSpec.describe Theurgy do
     allow(TheurgyActions).to receive(:new)
       .and_return(instance_double(TheurgyActions, buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false, report_communes_held_back: nil, roll_prayer_mat: nil))
 
+    run_theurgy(theurgy)
+
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.17 ==')
+  end
+
+  # R-40: building theurgy ran the whole script, so a spec had to allocate
+  # it and send :initialize.
+  it 'only registers before_dying when it is built; run starts the run' do
+    allow(DRC).to receive(:message)
+    allow(TheurgyActions).to receive(:new)
+    dying = []
+    theurgy = described_class.allocate
+    allow(theurgy).to receive(:before_dying) { |&block| dying << block }
+
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.16 ==')
+    expect(dying.size).to eq(1)
+    expect(DRC).not_to have_received(:message)
+    expect(TheurgyActions).not_to have_received(:new)
   end
 
   # R-22: a run prays (to favor_god, else Meraud), then shops, then works
@@ -8417,7 +8503,7 @@ RSpec.describe Theurgy do
     it 'prays to favor_god, then buys supplies, then works through the steps' do
       $test_settings = OpenStruct.new(favor_god: 'Hodierna')
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(calls).to eq(['pray Hodierna', :buy_supplies, :perform_next_action])
       expect(DRC).to have_received(:bput).with('pray Hodierna', 'Hodierna', any_args)
@@ -8426,7 +8512,7 @@ RSpec.describe Theurgy do
     it 'prays to Meraud when favor_god is not set' do
       $test_settings = OpenStruct.new
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(calls.first).to eq('pray meraud')
       expect(DRC).to have_received(:bput).with('pray meraud', 'meraud')
@@ -8471,7 +8557,7 @@ RSpec.describe Theurgy do
       allow(actions).to receive(:roll_prayer_mat) { calls << :roll }
       allow(theurgy).to receive(:fput) { |command| calls << command }
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(calls.first(2)).to eq([:roll, 'commune'])
       expect(theurgy_flags.call).to be_empty
@@ -8481,7 +8567,7 @@ RSpec.describe Theurgy do
       allow(actions).to receive(:steps_remain?).and_return(true)
       allow(actions).to receive(:perform_next_action).and_raise(RuntimeError, 'lost link')
 
-      expect { theurgy.send(:initialize) }.to raise_error(RuntimeError, 'lost link')
+      expect { run_theurgy(theurgy) }.to raise_error(RuntimeError, 'lost link')
 
       expect(actions).to have_received(:roll_prayer_mat).once
       expect(theurgy).not_to have_received(:fput).with('commune')
@@ -8491,7 +8577,7 @@ RSpec.describe Theurgy do
     it 'deletes the flags when the run raises before the actions are built' do
       allow(TheurgyActions).to receive(:new).and_raise(RuntimeError, 'no data')
 
-      expect { theurgy.send(:initialize) }.to raise_error(RuntimeError, 'no data')
+      expect { run_theurgy(theurgy) }.to raise_error(RuntimeError, 'no data')
 
       expect(theurgy_flags.call).to be_empty
     end
@@ -8518,7 +8604,7 @@ RSpec.describe Theurgy do
         started << true
         sleep
       end
-      run = Thread.new { theurgy.send(:initialize) }
+      run = Thread.new { run_theurgy(theurgy) }
       expect(started.pop(timeout: 5)).to be(true)
 
       run.kill
@@ -8552,7 +8638,34 @@ RSpec.describe Theurgy do
         order << :research_restarted
       end
       allow(actions).to receive(:roll_prayer_mat) { order << :rolled }
-      run = Thread.new { theurgy.send(:initialize) }
+      run = Thread.new { run_theurgy(theurgy) }
+      expect(started.pop(timeout: 5)).to be(true)
+
+      run.kill
+      dying.call
+
+      expect(Array.new(order.size) { order.pop }).to eq(%i[research_restarted rolled])
+    ensure
+      run&.kill&.join
+    end
+
+    # The thread that runs theurgy, not the one that built it, is the one
+    # before_dying waits for.
+    it 'has before_dying wait for the thread theurgy runs on when another thread built it' do
+      dying = nil
+      allow(theurgy).to receive(:before_dying) { |&block| dying = block }
+      started = Queue.new
+      order = Queue.new
+      allow(actions).to receive(:buy_supplies) do
+        started << true
+        sleep
+      ensure
+        sleep 0.2
+        order << :research_restarted
+      end
+      allow(actions).to receive(:roll_prayer_mat) { order << :rolled }
+      theurgy.send(:initialize)
+      run = Thread.new { theurgy.run }
       expect(started.pop(timeout: 5)).to be(true)
 
       run.kill
@@ -8587,7 +8700,7 @@ RSpec.describe Theurgy do
         true
       end
 
-      expect { theurgy.send(:initialize) }.to raise_error(RuntimeError, 'roll broke')
+      expect { run_theurgy(theurgy) }.to raise_error(RuntimeError, 'roll broke')
       dying.call
       dying.call
 
@@ -8625,7 +8738,7 @@ RSpec.describe Theurgy do
       end
 
       it 'tries the roll once on a normal finish, then before_dying, then sends the closing COMMUNE once' do
-        theurgy.send(:initialize)
+        run_theurgy(theurgy)
         dying.each(&:call)
 
         expect_one_roll_attempt
@@ -8636,7 +8749,7 @@ RSpec.describe Theurgy do
       it 'tries the roll once when the run raises, then before_dying' do
         allow(actions).to receive(:report_communes_held_back).and_raise(RuntimeError, 'lost link')
 
-        expect { theurgy.send(:initialize) }.to raise_error(RuntimeError, 'lost link')
+        expect { run_theurgy(theurgy) }.to raise_error(RuntimeError, 'lost link')
         dying.each(&:call)
 
         expect_one_roll_attempt
@@ -8647,7 +8760,7 @@ RSpec.describe Theurgy do
       flags_when_registered = nil
       allow(theurgy).to receive(:before_dying) { flags_when_registered = theurgy_flags.call }
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(flags_when_registered).to eq([])
     end
@@ -8686,7 +8799,7 @@ RSpec.describe Theurgy do
     it 'communes when planning leaves no ritual, waiting a bounded time for the conduit after an answer' do
       allow(actions).to receive(:commune_kertigen).and_return(true)
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(actions).to have_received(:commune_kertigen).once
       expect(theurgy).to have_received(:fput).with('commune')
@@ -8711,7 +8824,7 @@ RSpec.describe Theurgy do
         allow(Flags).to receive(:[]).with('theurgy-commune').and_return(open_flag) if pauses == 60
       end
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(actions).to have_received(:commune_kertigen).once
       expect(actions).to have_received(:commune_tamsine).once
@@ -8731,7 +8844,7 @@ RSpec.describe Theurgy do
         result
       end
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(DRC).to have_received(:message).with(/\ATheurgy: waiting up to 90 seconds/).twice
       expect(DRC).to have_received(:message).with(/did not run: Kertigen, Tamsine\.\z/).once
@@ -8750,7 +8863,7 @@ RSpec.describe Theurgy do
       allow(actions).to receive(:commune_kertigen).and_return(false)
       allow(actions).to receive(:commune_tamsine).and_return(false)
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(actions).to have_received(:commune_kertigen).once
       expect(actions).to have_received(:commune_tamsine).once
@@ -8763,7 +8876,7 @@ RSpec.describe Theurgy do
       allow(actions).to receive(:commune_kertigen)
       allow(actions).to receive(:commune_tamsine)
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(DRC).to have_received(:message).with(
         'Theurgy: waiting up to 90 seconds for a divine conduit to open, for these communes: Kertigen, Tamsine.'
@@ -8781,7 +8894,7 @@ RSpec.describe Theurgy do
       allow(actions).to receive(:perform_next_ritual) { actions.instance_variable_get(:@rituals).clear }
       allow(actions).to receive(:commune_kertigen)
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(actions).to have_received(:perform_next_ritual).once
       expect(actions).not_to have_received(:commune_kertigen)
@@ -8794,7 +8907,7 @@ RSpec.describe Theurgy do
       allow(actions).to receive(:commune_kertigen).and_return(false)
       allow(actions).to receive(:commune_tamsine).and_return(false)
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(DRC).not_to have_received(:message).with(/did not run/)
     end
@@ -8804,7 +8917,7 @@ RSpec.describe Theurgy do
       allow(DRSkill).to receive(:getxp).with('Theurgy').and_return(10)
       allow(actions).to receive(:commune_kertigen).and_return(true)
 
-      theurgy.send(:initialize)
+      run_theurgy(theurgy)
 
       expect(actions).not_to have_received(:commune_kertigen)
       # The conduit is open, so the communes were not held back by it.
