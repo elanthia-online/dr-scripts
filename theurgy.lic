@@ -93,6 +93,95 @@ class TheurgyActions
   # timeout ({#poured?}).
   POUR_REPLIES = [POURED, *POUR_REFUSALS].freeze
 
+  # The setting that names the metal item flint is struck on to light the
+  # incense.
+  LIGHTER_SETTING = 'flint_lighter'.freeze
+
+  # How many times the incense ritual sends LIGHT while it gets "nothing
+  # happens" before giving up (DRCTH.wave_incense?'s cap).
+  LIGHT_ATTEMPTS = 5
+
+  # LIGHT's reply when the incense catches (2026-12-29 14:54:26: "You strike
+  # a piece of black flint against a scarlet glaes pasabas inlaid with
+  # Eth'ral'khh symbols, causing a shower of sparks over the burnt incense
+  # which smolders, then bursts into flames."; the 2022-01-04 mat run has
+  # the same line with "a steel pasabas"). Anchored, so another player's
+  # speech can't pass for it.
+  INCENSE_LIT = /^You strike .*bursts into flames/
+
+  # LIGHT's reply when a strike lights nothing, so it goes again. No log
+  # holds the line, so the old words stay as they were; bput matches them
+  # in any case and gives the game's own, so they are compared that way.
+  LIGHT_FIZZLED = 'nothing happens'.freeze
+
+  # LIGHT's refusals, which prove the incense unlit: the dark (no log holds
+  # it; the old words), and nothing to light or strike
+  # (DRCTH.wave_incense?'s list in lich-5 v5.27.0; no log holds it either).
+  LIGHT_REFUSALS = [/much too dark in here to do that/i, /^What were you referring to\?/].freeze
+
+  # LIGHT's replies: lit, then a strike that lit nothing, then the refusals.
+  LIGHT_REPLIES = [INCENSE_LIT, LIGHT_FIZZLED, *LIGHT_REFUSALS].freeze
+
+  # WAVE's reply over the prayer mat (2022-01-04 mat run: "You wave your
+  # burnt incense over a woven dark green pine-needle prayer mat ...";
+  # player log, 2026-12-29: "You wave your burnt incense over a
+  # shadowy black silk prayer mat ...").
+  INCENSE_WAVED = /^You wave your /
+
+  # WAVE's refusal with no mat laid out (2026-12-29 14:54:29: "I do not
+  # understand what you mean.").
+  WAVE_REFUSALS = [/^I do not understand what you mean\./].freeze
+
+  # WAVE's replies: waved, then the refusals. No log holds WAVE's line at
+  # an altar, so a wave there ends on a refusal or the timeout
+  # ({#waved?}).
+  WAVE_REPLIES = [INCENSE_WAVED, *WAVE_REFUSALS].freeze
+
+  # The steps that use holy water from the water_holder, each tapping it
+  # for holy water first ({#holy_water?}): rituals by method name, communes
+  # by name. Without a water_holder, or with an empty one and no holy water
+  # in the town to refill it from, none of them can work.
+  HOLY_WATER_STEPS = %i[sirese_seed clean_altar clean_anloral tamsine].freeze
+
+  # The steps that hold the water_holder: the holy water steps, and Eluned,
+  # which holds it for the commune without tapping it ({#commune_eluned}).
+  # The startup holy water check and refill run only when one is planned.
+  WATER_HOLDER_STEPS = [*HOLY_WATER_STEPS, :eluned].freeze
+
+  # The setting that names the container holy water is carried in.
+  WATER_HOLDER_SETTING = 'water_holder'.freeze
+
+  # SPRINKLE <water_holder> ON <self>'s reply (2022-01-04 mat run, 21:46:13:
+  # "You sprinkle yourself with some holy water.").
+  SPRINKLED_SELF = /^You sprinkle yourself/
+
+  # SPRINKLE <water_holder> ON ROOM's reply over the planted sirese seed
+  # (2022-01-04 mat run, 21:44:34: "You sprinkle some holy water over the
+  # spot where the seed is planted.").
+  SPRINKLED_SEED = /^You sprinkle some holy water/
+
+  # GATHER SEED's reply with a seed (2022-01-04 mat run, 21:44:25: "You
+  # find a tiny sirese seed and carefully collect it.").
+  SEED_GATHERED = /^You find a tiny/
+
+  # GATHER SEED's reply with none found this time, so it goes again
+  # (2022-01-04 mat run, 21:43:55-21:44:20: "You come up empty handed.").
+  GATHER_EMPTY = /^You come up empty/
+
+  # GATHER SEED's replies: a seed, none this time, then the refusals: "There
+  # is nothing you can gather here." in a room that is no gathering spot
+  # (player log, 2026-12-29, Tamsine's Rest North Lawn); 'This is not a
+  # good' is the old pattern, which no log holds.
+  GATHER_REPLIES = [SEED_GATHERED, GATHER_EMPTY, /^There is nothing you can gather here\./, 'This is not a good'].freeze
+
+  # PLANT SEED's reply (2022-01-04 mat run, 21:44:33: "You carefully dig a
+  # hole and cover your seed gently.").
+  SEED_PLANTED = /^You carefully dig a hole/
+
+  # The startup holy water check ({#ensure_holy_water}) as messages name
+  # it.
+  HOLY_WATER_CHECK = 'the holy water check'.freeze
+
   def initialize(settings)
     @settings = settings
     @hometown = @settings.fang_cove_override_town || @settings.hometown
@@ -123,6 +212,7 @@ class TheurgyActions
     drop_mat_rituals_when_unusable
     drop_steps_missing_items
     drop_steps_needing_unknown_spells
+    drop_steps_needing_water_holder
   end
 
   # The hometown's entry in base-theurgy.yaml. A town with no entry (Leth
@@ -287,6 +377,68 @@ class TheurgyActions
     dropped.flat_map { |step| step[:items].map { |i| i[:name] } }
            .reject { |name| keep.include?(name) }
            .each { |name| @item_info.delete(name) }
+  end
+
+  # Drops, with one message, the planned steps that need holy water
+  # ({HOLY_WATER_STEPS}) when water_holder is not set: with nothing to hold
+  # holy water in, none can work.
+  #
+  # @return [void]
+  def drop_steps_needing_water_holder
+    return if water_holder_set?
+
+    drop_holy_water_steps("#{WATER_HOLDER_SETTING} is not set; set it to the container you carry holy water in.")
+  end
+
+  # Takes the planned steps that need holy water ({HOLY_WATER_STEPS}) out
+  # of the plan for the run, with one message naming them and why. Says
+  # nothing when none is planned.
+  #
+  # @param reason [String] why, a sentence ending in a full stop
+  # @return [Array<Hash>] the steps taken out of the plan
+  def drop_holy_water_steps(reason)
+    dropped = (@rituals + @communes).select { |step| HOLY_WATER_STEPS.include?(step_key(step)) }
+    return dropped if dropped.empty?
+
+    @rituals -= dropped
+    @communes -= dropped
+    drop_supplies_only_for(dropped)
+    say("skipping the steps that need holy water (#{dropped.map { |step| step_label(step) }.join(', ')}): #{reason}")
+    dropped
+  end
+
+  # Whether any of these steps is planned.
+  #
+  # @param keys [Array<Symbol>] ritual method names and commune names, as
+  #   {#step_key} gives them
+  # @return [Boolean]
+  def planned?(keys)
+    (@rituals + @communes).any? { |step| keys.include?(step_key(step)) }
+  end
+
+  # A planned step's key: a commune's name, a ritual's method name.
+  #
+  # @param step [Hash] a ritual (:method) or commune (:name)
+  # @return [Symbol] e.g. :tamsine or :clean_altar
+  def step_key(step)
+    step[:name] || step[:method]
+  end
+
+  # A planned step as one message names it in a list: a ritual by the
+  # method name the theurgy_whitelist and theurgy_blacklist settings use,
+  # a commune by its immortal.
+  #
+  # @param step [Hash] a ritual (:method) or commune (:name)
+  # @return [String] e.g. "clean_altar" or "Tamsine commune"
+  def step_label(step)
+    step[:name] ? "#{step[:name].to_s.capitalize} commune" : step[:method].to_s
+  end
+
+  # Whether water_holder names a container.
+  #
+  # @return [Boolean]
+  def water_holder_set?
+    !@water_holder.to_s.strip.empty?
   end
 
   # Whether the character knows a spell.
@@ -974,49 +1126,122 @@ class TheurgyActions
     end
   end
 
-  # Gets the water_holder from the supply container: by the id the startup
-  # read lists there, else by name ({#get_by_name}: no read, or the id's
-  # get failed). The result isn't checked, as before: the command that uses
-  # the holder answers.
+  # Gets the water_holder from the supply container ({#get_supply}): by the
+  # id the startup read lists there, else by name (no read, or the id's get
+  # failed). When it can't be got, says so, naming the step.
   #
+  # @param step [String] the step that needs it, for the message, e.g.
+  #   "the clean_altar ritual"
   # @return [String, nil] "#<id>" or the setting when in hand; nil when not
-  def get_water_holder
-    @water_holder_ref = get_by_id(supply_ids(@water_holder)) || get_by_name(@water_holder)
+  #   (message printed)
+  # @note Sends GET (and TAP for an id whose get fails, see {#get_by_id}).
+  def get_water_holder(step)
+    @water_holder_ref = get_supply(@water_holder, step)
   end
 
   # Puts the water_holder back in the supply container: by the id
-  # {#get_water_holder} got it by, else by name.
+  # {#get_water_holder} got it by, else by name. Says so when the PUT fails.
   #
-  # @return [Boolean] true when the put worked
-  def put_water_holder
-    put_supply(@water_holder_ref || @water_holder)
+  # @param step [String] the step that held it, for the message
+  # @return [Boolean] true when the put worked; false otherwise (message
+  #   printed)
+  def put_water_holder(step)
+    return true if put_supply(@water_holder_ref || @water_holder)
+
+    say("couldn't put your #{@water_holder} (#{WATER_HOLDER_SETTING}) back in your #{@theurgy_supply_container} " \
+        "(#{SUPPLY_SETTING}) after #{step}.")
+    false
   end
 
-  # Whether the water_holder holds holy water: gets it from the supply
-  # container ({#get_water_holder}), taps for holy water in it and puts it
-  # back ({#put_water_holder}).
+  # Gets the water_holder ({#get_water_holder}), runs the block with it in
+  # hand, and puts it back ({#put_water_holder}).
   #
-  # @return [Boolean] true when the TAP finds holy water
-  def holy_water?
-    get_water_holder
-    result = DRCI.inside?('holy water', @water_holder)
-    put_water_holder
+  # @param step [String] the step that holds it, for messages
+  # @yield the step's commands, with the holder in hand
+  # @yieldreturn [Object] the step's result with the holder in hand
+  # @return [Object, nil] what the block returned; nil when the holder
+  #   couldn't be got (message printed; the block didn't run)
+  def with_water_holder(step)
+    return nil unless get_water_holder(step)
+
+    result = yield
+    put_water_holder(step)
     result
   end
 
-  # Buys the supplies to restock (see {#collect_item_info}), after making
-  # sure the water holder has holy water, and puts each one bought back in
-  # the supply container by the id it has in hand ({#held_ref}).
+  # Whether the water_holder holds holy water: gets it from the supply
+  # container, taps for holy water in it and puts it back
+  # ({#with_water_holder}).
+  #
+  # @param step [String] the step that asks, for messages
+  # @return [Boolean, nil] true when the TAP finds holy water; false when
+  #   it doesn't; nil when the holder couldn't be got (message printed)
+  # @note Sends GET, TAP and PUT.
+  def holy_water?(step)
+    with_water_holder(step) { DRCI.inside?('holy water', @water_holder) }
+  end
+
+  # Whether the startup read proves the water_holder is not in the supply
+  # container: the read answers and lists none there (less {#gone_ids}),
+  # and the hands were free, so the get by id and by name were both tried
+  # ({#fetch_supply}). Sends nothing.
+  #
+  # @return [Boolean]
+  def water_holder_absent?
+    !hands_full? && supply_ids(@water_holder)&.empty? == true
+  end
+
+  # Whether a step that uses holy water can go ahead ({#holy_water?}):
+  # says why not when the holder can't be got or has no holy water.
+  #
+  # @param step [String] the step, for the message, e.g.
+  #   "the clean_altar ritual"
+  # @return [Boolean] true when the holder holds holy water; false otherwise
+  #   (message printed)
+  def holy_water_ready?(step)
+    found = holy_water?(step)
+    say("skipping #{step}: your #{@water_holder} (#{WATER_HOLDER_SETTING}) has no holy water.") if found == false
+    found == true
+  end
+
+  # Makes sure the water_holder holds holy water when a planned step holds
+  # it ({WATER_HOLDER_STEPS}); sends nothing otherwise, or with no
+  # water_holder. A holder that can't be got is named ({#holy_water?}) and
+  # not refilled; when the startup read shows none in the supply container
+  # ({#water_holder_absent?}), the steps that need holy water are skipped
+  # for the run, as that can't change mid-run. An empty one is refilled
+  # ({#refill_holy_water}); when the town names no holy water to refill it
+  # from, the steps that need holy water are skipped for the run
+  # ({#drop_holy_water_steps}).
+  #
+  # @return [void]
+  # @note Sends GET, TAP and PUT, then the refill's commands when empty.
+  def ensure_holy_water
+    return unless water_holder_set? && planned?(WATER_HOLDER_STEPS)
+
+    found = holy_water?(HOLY_WATER_CHECK)
+    return drop_holy_water_steps(missing_item_reason(@water_holder)) if found.nil? && water_holder_absent?
+    return unless found == false
+    return refill_holy_water if @data['holy_water'] || !planned?(HOLY_WATER_STEPS)
+
+    drop_holy_water_steps("your #{@water_holder} (#{WATER_HOLDER_SETTING}) has no holy water, and " \
+                          "base-theurgy.yaml names no holy water for #{town_name} to refill it from.")
+  end
+
+  # Buys the supplies to restock (see {#collect_item_info}), after the holy
+  # water check ({#ensure_holy_water}), which runs first, before the bank
+  # and shop walks, and puts each one bought back in the supply container
+  # by the id it has in hand ({#held_ref}).
   #
   # @return [void]
   def buy_supplies
+    ensure_holy_water
+
     items_to_buy = @item_info.values.select { |item| item[:restock] && item[:shop] }
     items_to_buy.sort_by! { |item| item[:shop]['id'] }
 
     total_cost = items_to_buy.map { |i| i[:shop]['price'] }.reduce(:+)
     DRCM.ensure_copper_on_hand(total_cost + 300, @settings, @hometown) unless items_to_buy.empty?
-
-    refill_holy_water unless holy_water?
 
     items_to_buy.each do |item|
       shop = item[:shop]
@@ -1058,7 +1283,8 @@ class TheurgyActions
   end
 
   # Fills the water_holder at the hometown's holy water (base-theurgy.yaml's
-  # holy_water room and noun), then puts it back in the supply container.
+  # holy_water room and noun), then puts it back in the supply container
+  # ({#with_water_holder}: a holder that can't be got or put back is named).
   # With no water_holder set (blank by default in profiles/base.yaml) there
   # is nothing to fill: does nothing and says nothing. When the town names
   # no holy water (a town with no entry, or one like Aesry whose entry has
@@ -1066,19 +1292,19 @@ class TheurgyActions
   #
   # @return [void]
   def refill_holy_water
-    return if @water_holder.to_s.strip.empty?
+    return unless water_holder_set?
 
     basin = @data['holy_water']
     unless basin
-      say("not refilling your #{@water_holder} (water_holder) with holy water: " \
+      say("not refilling your #{@water_holder} (#{WATER_HOLDER_SETTING}) with holy water: " \
           "base-theurgy.yaml names no holy water for #{town_name}.")
       return
     end
 
     DRCT.walk_to(basin['id'])
-    get_water_holder
-    pause 0.1 while DRC.bput("fill #{@water_holder} with water from #{basin['noun']}", 'You fill', 'There is no more room') == 'You fill'
-    put_water_holder
+    with_water_holder('the holy water refill') do
+      pause 0.1 while DRC.bput("fill #{@water_holder} with water from #{basin['noun']}", 'You fill', 'There is no more room') == 'You fill'
+    end
     DRCI.stow_hands
   end
 
@@ -1521,21 +1747,23 @@ class TheurgyActions
   end
 
   # Forages dirt at the foraging room and communes with Eluned, the
-  # water_holder in hand (got and put back as {#get_water_holder} and
-  # {#put_water_holder} do); drops any dirt left over.
+  # water_holder in hand when one is set. A holder that can't be got is
+  # named and the commune goes ahead without it, as before (whether Eluned
+  # needs it is unverified); one got is put back ({#put_water_holder}).
+  # Drops any dirt left over.
   #
   # @return [Boolean] true when Eluned answered; false when no dirt was
   #   foraged or the commune failed
   def commune_eluned
     safe_walk_to @data['dirt_foraging']['id']
     if DRC.forage?('dirt', 5)
-      get_water_holder
+      holder = water_holder_set? && fetch_water_holder_for_eluned
       match = DRC.bput('commune eluned',
                        'completed this commune too recently',
                        /^You struggle to commune/,
                        'you have attempted a commune too recently in the past',
                        'You grind some dirt in your fist')
-      put_water_holder
+      put_water_holder('the Eluned commune') if holder
       if [DRC.left_hand, DRC.right_hand].include?('dirt')
         DRC.bput('drop dirt', 'You drop some',
                  'But you aren\'t holding',
@@ -1547,28 +1775,72 @@ class TheurgyActions
     end
   end
 
-  # Sprinkles holy water from the water_holder (got and put back as
-  # {#get_water_holder} and {#put_water_holder} do) and communes with
-  # Tamsine.
+  # Gets the water_holder for the Eluned commune, saying nothing
+  # ({#fetch_supply}); when it can't be got, says the commune goes ahead
+  # without it.
   #
-  # @return [Boolean] true when Tamsine answered; false when the holder has
-  #   no holy water or the commune failed
+  # @return [String, nil] "#<id>" or the setting when in hand; nil when not
+  #   (message printed)
+  def fetch_water_holder_for_eluned
+    @water_holder_ref = fetch_supply(@water_holder)
+    return @water_holder_ref if @water_holder_ref
+
+    say("communing with Eluned without your #{@water_holder} (#{WATER_HOLDER_SETTING}): " \
+        "#{unget_reason(@water_holder, supply_ids(@water_holder))}")
+    nil
+  end
+
+  # Sprinkles holy water from the water_holder on the character and
+  # communes with Tamsine, the holder got and put back
+  # ({#with_water_holder}). A holder that can't be got, or a sprinkle that
+  # doesn't say so ({SPRINKLED_SELF}), skips this attempt with a message.
+  # A holder with no holy water drops the commune for the run
+  # ({#drop_commune_for_run}): it is only refilled at startup. That takes
+  # two TAPs, as a TAP whose reply is lost reads as empty.
+  #
+  # @return [Boolean] true when Tamsine answered; false when the holder
+  #   can't be got or has no holy water, the sprinkle didn't work (message
+  #   printed), or the commune failed
+  # @note Sends GET, TAP and PUT (twice when the first TAP finds no holy
+  #   water), then GET, SPRINKLE, COMMUNE and PUT.
   def commune_tamsine
-    return false unless holy_water?
+    step = 'the Tamsine commune'
+    found = holy_water?(step)
+    found = holy_water?(step) if found == false
+    return drop_commune_for_run(:tamsine, "your #{@water_holder} (#{WATER_HOLDER_SETTING}) has no holy water.") if found == false
+    return false unless found
 
     pause 1
     waitrt?
-    get_water_holder
-    DRC.bput("sprinkle #{@water_holder} on #{checkname}", 'You sprinkle yourself',
-             'Sprinkle what?')
-    match = DRC.bput('commune tamsine',
-                     'completed this commune too recently',
-                     /^You struggle to commune/,
-                     'you have attempted a commune too recently in the past',
-                     'You feel warmth spread throughout your body')
-    put_water_holder
+    match = with_water_holder(step) do
+      next unless sprinkled?("sprinkle #{@water_holder} on #{checkname}", SPRINKLED_SELF, "skipping #{step}")
+
+      DRC.bput('commune tamsine',
+               'completed this commune too recently',
+               /^You struggle to commune/,
+               'you have attempted a commune too recently in the past',
+               'You feel warmth spread throughout your body')
+    end
 
     match == 'You feel warmth spread throughout your body'
+  end
+
+  # Sprinkles holy water from the water_holder in hand and says whether the
+  # game said so; says why not when it didn't.
+  #
+  # @param command [String] the SPRINKLE command
+  # @param sprinkled [Regexp] the reply that says it worked
+  #   ({SPRINKLED_SELF}, {SPRINKLED_SEED})
+  # @param outcome [String] what a failure means, starting the message,
+  #   e.g. "skipping the Tamsine commune"
+  # @return [Boolean] true on the sprinkle's own line; false otherwise
+  #   (message printed)
+  def sprinkled?(command, sprinkled, outcome)
+    reply = DRC.bput(command, sprinkled, 'Sprinkle what?')
+    return true if sprinkled.match?(reply.to_s)
+
+    say("#{outcome}: sprinkling holy water from your #{@water_holder} did not work (#{game_said(reply)}).")
+    false
   end
 
   # Offers Truffenyi taffelberries from the supply container (got by id,
@@ -1873,29 +2145,43 @@ class TheurgyActions
   end
 
   # Gathers a sirese seed, plants it and sprinkles it with holy water from
-  # the water_holder (got and put back as {#get_water_holder} and
-  # {#put_water_holder} do). Exits the script when an unignored NPC is in
-  # the gathering room (an invasion).
+  # the water_holder, got and put back ({#with_water_holder}). Exits the
+  # script when an unignored NPC is in the gathering room (an invasion). A
+  # holder that can't be got or has no holy water ({#holy_water_ready?})
+  # skips the ritual before walking. GATHER goes again while it comes up
+  # empty ({GATHER_EMPTY}); any other reply than a seed ({SEED_GATHERED}),
+  # a PLANT that doesn't say so ({SEED_PLANTED}), or a sprinkle that
+  # doesn't ({SPRINKLED_SEED}) ends it with a message: no seed means no
+  # plant and no holy water.
   #
-  # @return [Boolean] true when planted; false when the holder has no holy
-  #   water
+  # @return [Boolean] true when sprinkled; false when the holder can't be
+  #   got or has no holy water, no seed was gathered, the plant or the
+  #   sprinkle didn't work (message printed)
   def sirese_seed
-    return false unless holy_water?
+    step = 'the sirese_seed ritual'
+    return false unless holy_water_ready?(step)
 
     safe_walk_to @data['gather_sirese']['id']
 
     exit unless DRRoom.unignored_npcs(@settings.ignored_npcs).empty? # Invasion check
-    waitrt? while DRC.bput('gather seed',
-                           'You find a tiny',
-                           'This is not a good',
-                           'You come up empty') == 'You come up empty'
+    waitrt? while GATHER_EMPTY.match?(reply = DRC.bput('gather seed', *GATHER_REPLIES).to_s)
     waitrt?
+    unless SEED_GATHERED.match?(reply)
+      say("ending #{step}: no seed was gathered (#{game_said(reply)}).")
+      return false
+    end
+
     safe_walk_to @data['plant_sirese']['id']
-    DRC.bput('plant seed', 'You carefully dig a hole')
-    get_water_holder
-    DRC.bput("sprinkle #{@water_holder} on room", 'You sprinkle some holy water')
-    put_water_holder
-    true
+    reply = DRC.bput('plant seed', SEED_PLANTED)
+    unless SEED_PLANTED.match?(reply.to_s)
+      say("ending #{step}: planting the seed did not work (#{game_said(reply)}).")
+      return false
+    end
+
+    sprinkled = with_water_holder(step) do
+      sprinkled?("sprinkle #{@water_holder} on room", SPRINKLED_SEED, "ending #{step}")
+    end
+    sprinkled == true
   end
 
   # Walks into the bath and rubs each herb (got by id, see {#get_supply}),
@@ -2025,17 +2311,29 @@ class TheurgyActions
   end
 
   # Lights incense (got by id, see {#get_incense}) at the altar or prayer
-  # mat and waves it. Flint out of reach is got from the supply container
-  # for the lighting and put back. Incense or flint that can't be got is
-  # named and the ritual skipped.
+  # mat and waves it. The flint_lighter is got first ({#get_lighter}); flint
+  # out of reach is got from the supply container for the lighting and put
+  # back. A lighter, incense or flint that can't be got is named and the
+  # ritual skipped; incense that doesn't light ({#light_incense}) or a wave
+  # that doesn't work ({#waved?}) ends it, with the incense put back. The
+  # incense is snuffed unless LIGHT proved it unlit: one whose LIGHT got no
+  # reply theurgy knows may be burning. Incense lowered for the flint that
+  # can't be picked up again is not waved (empty hands; at the altar any
+  # WAVE reply but a refusal would count) and is named as left on the
+  # ground.
   #
-  # @return [Boolean] true when waved; false when incense or flint is
-  #   missing, or the prayer mat can't be laid out
-  #   ({#walk_to_altar_or_prayer_mat}, message printed)
+  # @return [Boolean] true when waved; false when the lighter, incense or
+  #   flint is missing, the incense doesn't light or can't be picked up, the
+  #   wave doesn't work, or the prayer mat can't be laid out
+  #   ({#walk_to_altar_or_prayer_mat}) (message printed)
   def incense
     return false unless walk_to_altar_or_prayer_mat(:incense)
 
-    get_lighter
+    unless get_lighter
+      DRCI.stow_hands unless hands_full?
+      return false
+    end
+
     incense = get_incense
     unless incense
       DRCI.stow_hands
@@ -2045,50 +2343,197 @@ class TheurgyActions
     # The flint may be at hand, or stowed in an eddy a get by id or a TAP
     # doesn't reach. Flint the read lists in reach counts as at hand, so
     # only a get by name can find it here (no ids to try).
+    flint = nil
     unless at_hand?('flint')
       DRC.bput('lower my incense to ground', '^[^"]*?You')
       flint = get_supply('flint', 'the incense ritual', ids: [])
       unless flint
-        pick_up_incense(incense)
-        put_supply(incense.start_with?('#') ? incense : 'incense')
+        put_incense_away(incense, on_ground: !pick_up_incense(incense))
         DRCI.stow_hands
         return false
       end
     end
 
-    waitrt? while DRC.bput('light my incense with flint',
-                           'nothing happens',
-                           'bursts into flames',
-                           'much too dark in here to do that') == 'nothing happens'
-    waitrt?
+    lit = light_incense
 
     # Returns the flint got for the lighting.
+    on_ground = false
     if flint
       put_supply(flint)
-      pick_up_incense(incense)
+      on_ground = !pick_up_incense(incense)
     end
 
-    fput "wave incense at #{worship_target}"
-    fput 'snuff incense'
-    put_supply(incense.start_with?('#') ? incense : 'incense')
+    waved = lit == true && !on_ground && wave_incense
+    snuffed = lit != false
+    fput 'snuff incense' if snuffed
+    put_incense_away(incense, snuffed: snuffed, on_ground: on_ground)
     DRCI.stow_hands
     pause 1
-    true
+    waved
   end
 
-  # Gets the flint_lighter: by the id the startup read lists, so one on the
-  # floor is never picked up; by name, as before, with no read or one only
-  # a get by name reaches. The result isn't checked: the lighting's reply
-  # is.
+  # Gets the flint_lighter into a hand, to strike the flint on: nothing when
+  # one is in hand already (DRCI.held_id); by the id the startup read lists,
+  # so one on the floor is never picked up; by name, as before, with no
+  # read or one only a get by name reaches. With both hands full, sends no
+  # GET and says so. With flint_lighter unset, says so and gets nothing:
+  # the lighting goes ahead with what the hands hold.
   #
-  # @return [void]
+  # @return [Boolean] true when the lighter is in hand, or none is set;
+  #   false when it could not be got (message printed)
+  # @note Sends GET (and TAP for an id whose get fails, see {#get_by_id}),
+  #   or nothing.
   def get_lighter
-    ids = carried_ids(@flint_lighter) if @flint_lighter
-    return if get_by_id(ids)
-    return unless ids.nil? || carried_out_of_reach?(@flint_lighter)
+    if @flint_lighter.to_s.strip.empty?
+      say("#{LIGHTER_SETTING} is not set, so no lighter is got for the incense ritual: lighting it with what you hold.")
+      return true
+    end
+    return true if DRCI.held_id(@flint_lighter)
 
-    DRC.bput("get #{@flint_lighter}",
-             '^You get', '^I could not find', '^What were you referring to')
+    ids = carried_ids(@flint_lighter)
+    by_name = ids.nil? || carried_out_of_reach?(@flint_lighter)
+    return true if !hands_full? && (get_by_id(ids) || (by_name && lighter_got_by_name?))
+
+    say("skipping the incense ritual: #{lighter_unget_reason(ids, by_name)}")
+    false
+  end
+
+  # Gets the flint_lighter by name (`get <flint_lighter>`, as before); it
+  # counts as got when one is in hand after the GET (DRCI.held_id), not on
+  # GET's reply: a worn or out-of-reach lighter need not answer "You get",
+  # and "You get a startling sensation" is no lighter (lich-5
+  # common-items.rb get_item_unsafe).
+  #
+  # @return [Boolean] true when the lighter is in hand after the GET
+  def lighter_got_by_name?
+    DRC.bput("get #{@flint_lighter}", '^You get', '^I could not find', '^What were you referring to')
+    !DRCI.held_id(@flint_lighter).nil?
+  end
+
+  # Why the flint_lighter couldn't be got ({#get_lighter}): both hands are
+  # full; the startup read shows none on the character (no get was sent);
+  # or the get failed, naming where it was tried: the container the read
+  # lists the lighter in, and the get by name.
+  #
+  # @param ids [Array<String>, nil] the ids that were tried
+  # @param by_name [Boolean] whether a get by name was tried too
+  # @return [String] the reason, ending in a full stop
+  def lighter_unget_reason(ids, by_name)
+    lighter = "your #{@flint_lighter} (#{LIGHTER_SETTING})"
+    return "both your hands are full, so #{lighter} can't be got." if hands_full?
+    return "you carry no #{@flint_lighter} (#{LIGHTER_SETTING})." if !by_name && Array(ids).empty?
+
+    tried = [lighter_container(ids)&.then { |bag| " from #{bag}" }, (' by name' if by_name)].compact
+    "couldn't get #{lighter}#{tried.join(', or')}."
+  end
+
+  # The name of the container the startup read lists the flint_lighter
+  # in, for the first of the ids that has one (sends nothing).
+  #
+  # @param ids [Array<String>, nil] the lighter's ids from the read
+  # @return [String, nil] e.g. "a scuffed traveler's pack"; nil with no
+  #   read, no ids, or none in a container
+  def lighter_container(ids)
+    return nil unless @snapshot
+
+    Array(ids).each do |id|
+      parent = @snapshot.all.find { |item| item.id == id }&.parent_item
+      return parent.name if parent
+    end
+    nil
+  end
+
+  # Lights the incense with flint (LIGHT MY INCENSE WITH FLINT): again while
+  # a strike lights nothing ({LIGHT_FIZZLED}), at most {LIGHT_ATTEMPTS}
+  # times. Only LIGHT's own line ({INCENSE_LIT}) counts as lit; only a
+  # strike that lit nothing or a refusal ({LIGHT_REFUSALS}) proves it unlit.
+  #
+  # @return [Boolean, nil] true when lit; false when proven unlit; nil when
+  #   the last LIGHT got no reply theurgy knows, so it may be burning
+  #   (message printed unless lit)
+  # @note Sends LIGHT up to {LIGHT_ATTEMPTS} times, waiting out roundtime
+  #   after each.
+  def light_incense
+    reply = nil
+    LIGHT_ATTEMPTS.times do
+      reply = DRC.bput('light my incense with flint', *LIGHT_REPLIES).to_s
+      waitrt?
+      return true if INCENSE_LIT.match?(reply)
+      break unless reply.casecmp?(LIGHT_FIZZLED)
+    end
+    fizzled = reply.casecmp?(LIGHT_FIZZLED)
+    tries = " after #{LIGHT_ATTEMPTS} tries" if fizzled
+    say("ending the incense ritual: the incense did not light#{tries} (#{game_said(reply)}).")
+    fizzled || LIGHT_REFUSALS.any? { |refusal| refusal.match?(reply) } ? false : nil
+  end
+
+  # Waves the lit incense at the prayer mat or altar ({#worship_target}).
+  #
+  # @return [Boolean] true when the wave worked ({#waved?}); false otherwise
+  #   (message printed)
+  def wave_incense
+    reply = DRC.bput("wave incense at #{worship_target}", *WAVE_REPLIES)
+    return true if waved?(reply)
+
+    target = @prayer_mat ? "your #{@prayer_mat}" : 'the altar'
+    say("ending the incense ritual: waving the incense at #{target} did not work (#{game_said(reply)}).")
+    false
+  end
+
+  # Whether WAVE's reply says the incense was waved. Over the prayer mat
+  # only its own line does ({INCENSE_WAVED}). At the altar only a refusal
+  # ({WAVE_REFUSALS}) says it was not: no log holds the altar's own line,
+  # so any other reply, or none, counts as waved, as it did before the
+  # reply was checked.
+  #
+  # @param reply [String] what WAVE's bput returned
+  # @return [Boolean]
+  def waved?(reply)
+    return INCENSE_WAVED.match?(reply.to_s) if @prayer_mat
+
+    WAVE_REFUSALS.none? { |refusal| refusal.match?(reply.to_s) }
+  end
+
+  # Puts the incense back in the supply container. After a snuff, a PUT
+  # that fails with the incense gone from the hands is not a failure: the
+  # last part burns away with the snuff (player log, 2026-12-29:
+  # the PUT got "What were you referring to?"), so the stack is used up and
+  # its id is not tried again ({#gone_ids}). With no snuff nothing burned
+  # away, so a failed PUT is always named: one lowered to the ground that
+  # couldn't be picked up is said to be on the ground here.
+  #
+  # @param incense [String] "#<id>" or a name, as {#get_incense} gave it
+  # @param snuffed [Boolean] whether SNUFF was sent first
+  # @param on_ground [Boolean] whether it was lowered to the ground and the
+  #   pick-up failed ({#pick_up_incense})
+  # @return [Boolean] true when put back, or used up after the snuff; false
+  #   otherwise (message printed)
+  def put_incense_away(incense, snuffed: false, on_ground: false)
+    by_id = incense.start_with?('#')
+    return true if put_supply(by_id ? incense : 'incense')
+
+    where = "your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
+    if incense_in_hand?(incense)
+      say("couldn't put your incense back in #{where}.")
+    elsif on_ground
+      say("left your incense on the ground here: it couldn't be picked up and put back in #{where}.")
+    elsif snuffed
+      gone_ids << incense.delete_prefix('#') if by_id
+      return true
+    else
+      say("couldn't put your incense back in #{where}, and it is not in your hands.")
+    end
+    false
+  end
+
+  # Whether the incense is in a hand (sends nothing).
+  #
+  # @param incense [String] "#<id>" or a name, as {#get_incense} gave it
+  # @return [Boolean]
+  def incense_in_hand?(incense)
+    return DRCI.held_ids.include?(incense.delete_prefix('#')) if incense.start_with?('#')
+
+    DRCI.in_hands?('incense')
   end
 
   # Gets the incense to light, the burnt stack first when there are both:
@@ -2117,13 +2562,15 @@ class TheurgyActions
     carried_ids(name)&.any? || DRCI.exists?(name)
   end
 
-  # Picks the lowered incense up off the ground: by its id when it was got
-  # by id, else `get my incense` as before.
+  # Picks the lowered incense up off the ground with DRCI.get_item?: by its
+  # id when it was got by id, else by name (`get my incense`, as before).
+  # It counts as picked up only when it is in hand after the GET, whatever
+  # the reply (bput would match a bare "You" anywhere in a refusal).
   #
   # @param incense [String] "#<id>" or a name, as {#get_incense} gave it
-  # @return [void]
+  # @return [Boolean] true when the incense is in hand after the GET
   def pick_up_incense(incense)
-    DRC.bput(incense.start_with?('#') ? "get #{incense}" : 'get my incense', '^[^"]*?You', '^What were')
+    DRCI.get_item?(incense.start_with?('#') ? incense : 'incense')
   end
 
   # Blesses a wine from the supply container (got by id, see
@@ -2194,19 +2641,25 @@ class TheurgyActions
     waitrt?
   end
 
-  # Cleans the altar with holy water from the water_holder (got and put
-  # back as {#get_water_holder} and {#put_water_holder} do).
+  # Cleans the altar with holy water from the water_holder, got and put
+  # back ({#with_water_holder}). No log holds CLEAN's reply, so the clean
+  # itself is not checked. A holder that can't be got or has no holy water
+  # ({#holy_water_ready?}) skips the ritual, before the walk.
   #
-  # @return [Boolean] true when cleaned; false when the holder has no holy
-  #   water
+  # @return [Boolean] true when cleaned; false when the holder can't be got
+  #   or has no holy water (message printed)
   def clean_altar
-    return false unless holy_water?
+    step = 'the clean_altar ritual'
+    return false unless holy_water_ready?(step)
 
     safe_walk_to @data['altar']['id']
-    get_water_holder
-    DRC.bput('clean altar with holy water', 'Roundtime')
-    waitfor_game_line 'You finish your job'
-    put_water_holder
+    cleaned = with_water_holder(step) do
+      DRC.bput('clean altar with holy water', 'Roundtime')
+      waitfor_game_line 'You finish your job'
+      true
+    end
+    return false unless cleaned
+
     waitrt?
     true
   end
@@ -2256,11 +2709,14 @@ class TheurgyActions
   end
 
   # Cleans the anloral pin of the last favor's aspect with holy water from
-  # the water_holder (got and put back as {#get_water_holder} and
-  # {#put_water_holder} do), when LOOK shows it dirty.
+  # the water_holder, got and put back ({#with_water_holder}), when LOOK
+  # shows it dirty. A holder that can't be got or has no holy water
+  # ({#holy_water_ready?}) skips the ritual with a message. CLEAN's reply
+  # is not judged (no log holds it).
   #
   # @return [Boolean] true when cleaned; false when there is no favor, the
-  #   pin is clean or missing, or the holder has no holy water
+  #   pin is clean or missing, or the holder can't be got or has no holy
+  #   water (message printed)
   def clean_anloral
     aspect = last_favor_aspect
     return false unless aspect
@@ -2272,15 +2728,18 @@ class TheurgyActions
                      'It is clean', 'I could not find', *dirty_matches)
 
     return false unless dirty_matches.include?(match)
-    return false unless holy_water?
 
-    get_water_holder
-    DRC.bput("clean #{description} with holy water",
-             'You pour some holy water', 'You need to be holding',
-             'The immaculate anloral', 'That doesn\'t appear')
-    waitrt?
-    put_water_holder
-    true
+    step = 'the clean_anloral ritual'
+    return false unless holy_water_ready?(step)
+
+    cleaned = with_water_holder(step) do
+      DRC.bput("clean #{description} with holy water",
+               'You pour some holy water', 'You need to be holding',
+               'The immaculate anloral', 'That doesn\'t appear')
+      waitrt?
+      true
+    end
+    cleaned == true
   end
 
   # Invokes the golden parchment in the safe room: one name finds it in the
@@ -2344,7 +2803,7 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.3'
+  VERSION = '1.0.4'
 
   def pray
     waitrt?
