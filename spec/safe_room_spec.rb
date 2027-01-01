@@ -612,6 +612,30 @@ RSpec.describe SafeRoom do
       pauses_in_queue({ 1 => player_shapes('you have been idle too long'), 2 => 'Kaiva crosses your name off the waiting list.' })
       expect(drain_sent_messages).not_to include('tdp')
     end
+
+    context "at Fang Cove's waiting list" do
+      # Quoted from a game log. Nothing else follows the refusal, so the wait used to run forever.
+      council_refusal = %(You start to join the list, but at unseen hand grips your shoulder...firmly.  "The Council doesn't allow Yrisa to work for free.  Your debts to Ilithi are great enough to be known to us.  Settle them, then seek her services."  Continuing with an inflection that wavers between sinister and sarcastic, "It'd be a real shame for you to meet your end while in debt.")
+      yrisa_done = %(Yrisa reaches into a pocket and produces a bite-sized piece of cebi root and a similar amount of hisan salve.  Before you can even begin to protest, she says simply, "Medicine.  It's good for you.  Now move along, I can't do anything more for you now.")
+
+      before { allow(Room).to receive(:current).and_return(Map.new(id: 8393, wayto: {})) }
+
+      it 'joins the list and leaves when Yrisa is done' do
+        expect(pauses_in_queue({ 1 => yrisa_done })).to eq(1)
+        expect(drain_sent_messages).to eq(['join list'])
+      end
+
+      it 'stops waiting and says why when the Council turns you away for debt' do
+        expect(pauses_in_queue({ 1 => council_refusal })).to eq(1)
+        expect(drain_sent_messages).to eq(['join list'])
+        expect($displayed_messages).to include("***STATUS*** The healer won't see you until your debt to Ilithi is paid; leaving unhealed.")
+      end
+
+      it 'stays on the list when another player repeats the refusal' do
+        expect(pauses_in_queue({ 1 => player_shapes(council_refusal), 3 => yrisa_done })).to eq(3)
+        expect($displayed_messages.grep(/won't see you/)).to be_empty
+      end
+    end
   end
 
   describe 'PC empath done-healing flag' do

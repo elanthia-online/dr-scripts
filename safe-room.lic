@@ -100,6 +100,8 @@ class SafeRoom
               /#{NO_QUOTE_BEFORE}grabs you and drags you/i,
               /#{NO_QUOTE_BEFORE}grabs your arm and drags you .* with/i)
     Flags.add('idle', /#{LINE_START}you have been idle too long/i)
+    # Fang Cove's Council keeps you off Yrisa's list while you owe enough debt.
+    Flags.add('refused', /#{LINE_START}You start to join the list, but .*Your debts to (?<province>\w+) are great enough/i)
   end
 
   # Lines the NPC healer sends when it is done with you. Each one only matches
@@ -224,14 +226,19 @@ class SafeRoom
   def wait_for_healing
     Flags.reset('healthy')
     Flags.reset('moved')
+    Flags.reset('refused')
 
     if Room.current.id == 6870 || Room.current.id == 8393 # Fang Cove Healer fix
       fput "join list"
-      until Flags['healthy'] || Flags['moved']
+      until Flags['healthy'] || Flags['moved'] || Flags['refused']
         pause 1
         check_idle
       end
-      wait_for_healing if Flags['moved']
+      if Flags['refused']
+        echo "***STATUS*** The healer won't see you until your debt to #{Flags['refused'][:province]} is paid; leaving unhealed."
+      elsif Flags['moved']
+        wait_for_healing
+      end
     else # all others
       lie_down
       start_script('tendme')
@@ -454,6 +461,7 @@ before_dying do
   Flags.delete('healthy')
   Flags.delete('moved')
   Flags.delete('idle')
+  Flags.delete('refused')
 end
 
 SafeRoom.new
