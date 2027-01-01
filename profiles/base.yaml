@@ -14,6 +14,8 @@ favor_town:
 burgle_town:
 athletics_town:
 trade_town:
+# Town whose base-theurgy.yaml data (altar, shops, holy water) theurgy uses; shopping copper comes from its bank.
+theurgy_town:
 
 # Cap on time crossing-training runs
 training_manager_town_duration:

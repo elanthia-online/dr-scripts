@@ -544,8 +544,9 @@ class TheurgyActions
   # stopped.
   RESEARCH_WAIT_FROM = 60
 
-  # Reads the settings and the hometown's base-theurgy.yaml entry
-  # ({#town_data}; the hometown is fang_cove_override_town, else hometown),
+  # Reads the settings and the base-theurgy.yaml entry for the town theurgy
+  # uses ({#town_data}; theurgy_town, else fang_cove_override_town, else
+  # hometown; {#town_setting}),
   # plans the rituals and communes ({#get_rituals}, {#get_communes}) and
   # says which steps asked for are not planned ({#say_unplanned_steps}).
   # Then takes the run's one inventory read, counts the supplies the plan
@@ -567,7 +568,10 @@ class TheurgyActions
   #   when a commune is planned.
   def initialize(settings)
     @settings = settings
-    @hometown = @settings.fang_cove_override_town || @settings.hometown
+    # The town theurgy uses ({#town_setting}). It is not always the
+    # character's hometown: where comments below say "hometown", they mean
+    # this town.
+    @hometown = @settings.theurgy_town || @settings.fang_cove_override_town || @settings.hometown
     all_theurgy_data = get_data('theurgy')
     @data = town_data(all_theurgy_data)
     @immortal_to_aspect = all_theurgy_data['immortal_to_aspect']
@@ -598,8 +602,12 @@ class TheurgyActions
     read_commune_readiness
   end
 
-  # The hometown's entry in base-theurgy.yaml. A town with no entry (Leth
-  # Deriel and 16 others) gets an empty one, after one message: the run then
+  # The entry in base-theurgy.yaml for the town theurgy uses (theurgy_town,
+  # else fang_cove_override_town, else hometown; {#town_setting}). Its shops
+  # are where supplies are bought, and the copper for them is drawn at its
+  # bank. A town with no entry (Leth Deriel and others) gets an empty one,
+  # after one message that suggests theurgy_town unless that setting already
+  # chose the town: the run then
   # plans only the steps that need no town data (no altar, shop, bath,
   # sirese or foraging spot) and doesn't refill holy water. The steps that
   # need none (pray_badge, clean_anloral, tithe, carve_bead, Tamsine, and
@@ -613,14 +621,27 @@ class TheurgyActions
     data = all_theurgy_data[@hometown]
     return data if data
 
-    setting = @settings.fang_cove_override_town ? 'fang_cove_override_town' : 'hometown'
+    setting = town_setting
+    fix = setting == 'theurgy_town' ? '' : ' Set theurgy_town to a town it lists to use that town for theurgy.'
     say("base-theurgy.yaml has no theurgy data for #{town_name} (#{setting}): " \
-        'skipping the steps that need its altar, shops, bath or holy water basin.')
+        "skipping the steps that need its altar, shops, bath or holy water basin.#{fix}")
     {}
   end
 
-  # The hometown as messages name it, "an unset town" when no setting names
-  # one.
+  # The setting that chose the town theurgy uses: theurgy_town (theurgy
+  # only, like favor_town for favor.lic), else fang_cove_override_town, else
+  # hometown.
+  #
+  # @return [String] the setting's name, for messages
+  def town_setting
+    return 'theurgy_town' if @settings.theurgy_town
+    return 'fang_cove_override_town' if @settings.fang_cove_override_town
+
+    'hometown'
+  end
+
+  # The town theurgy uses as messages name it, "an unset town" when no
+  # setting names one.
   #
   # @return [String]
   def town_name
@@ -2016,11 +2037,13 @@ class TheurgyActions
      ("needs Bless, which you don't know" unless spell_known?('Bless'))].compact
   end
 
-  # The clause for a step done only in Crossing, when the hometown isn't.
+  # The clause for a step done only in Crossing, when the town theurgy uses
+  # isn't Crossing. It names that town and the setting that chose it
+  # ({#town_setting}), since with theurgy_town set it is not the hometown.
   #
   # @return [String, nil] nil in Crossing
   def crossing_clause
-    "is only done in Crossing (your hometown is #{town_name})" unless @hometown == 'Crossing'
+    "is only done in Crossing (theurgy uses #{town_name}, from #{town_setting})" unless @hometown == 'Crossing'
   end
 
   # The clause for a step that needs a circle the character hasn't reached.
@@ -5743,8 +5766,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.25 ==").
-  VERSION = '1.0.25'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.27 ==").
+  VERSION = '1.0.27'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).

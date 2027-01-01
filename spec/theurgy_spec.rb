@@ -1370,7 +1370,8 @@ RSpec.describe TheurgyActions do
         expect(planned_rituals(actions)).to eq(%i[pray_badge clean_anloral])
         expect(DRC).to have_received(:message).with(
           'Theurgy: base-theurgy.yaml has no theurgy data for Leth Deriel (hometown): ' \
-          'skipping the steps that need its altar, shops, bath or holy water basin.'
+          'skipping the steps that need its altar, shops, bath or holy water basin. ' \
+          'Set theurgy_town to a town it lists to use that town for theurgy.'
         ).once
       end
 
@@ -1381,8 +1382,31 @@ RSpec.describe TheurgyActions do
 
         expect(DRC).to have_received(:message).with(
           "Theurgy: base-theurgy.yaml has no theurgy data for Hara'jaal (fang_cove_override_town): " \
+          'skipping the steps that need its altar, shops, bath or holy water basin. ' \
+          'Set theurgy_town to a town it lists to use that town for theurgy.'
+        ).once
+      end
+
+      it 'names theurgy_town when that setting chose a town with no data, and suggests no other fix' do
+        settings.theurgy_town = 'Leth Deriel'
+        settings.fang_cove_override_town = 'Shard'
+
+        described_class.new(settings)
+
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: base-theurgy.yaml has no theurgy data for Leth Deriel (theurgy_town): ' \
           'skipping the steps that need its altar, shops, bath or holy water basin.'
         ).once
+      end
+
+      it 'uses theurgy_town before fang_cove_override_town and hometown' do
+        settings.theurgy_town = 'Shard'
+        settings.fang_cove_override_town = 'Leth Deriel'
+
+        actions = described_class.new(settings)
+
+        expect(actions.instance_variable_get(:@data)).to eq($test_data.theurgy['Shard'])
+        expect(DRC).not_to have_received(:message).with(/no theurgy data/)
       end
 
       it 'does not walk to a holy water basin it has no room for, and says so' do
@@ -1409,7 +1433,8 @@ RSpec.describe TheurgyActions do
 
         expect(DRC).to have_received(:message).with(
           'Theurgy: base-theurgy.yaml has no theurgy data for an unset town (hometown): ' \
-          'skipping the steps that need its altar, shops, bath or holy water basin.'
+          'skipping the steps that need its altar, shops, bath or holy water basin. ' \
+          'Set theurgy_town to a town it lists to use that town for theurgy.'
         ).once
         expect(DRC).to have_received(:message).with(
           "Theurgy: skipping the embarass_myself ritual: you have no golden parchment in your traveler's pack " \
@@ -2270,6 +2295,21 @@ RSpec.describe TheurgyActions do
 
         it 'still buys oil for Kertigen when Bless is a known spell' do
           DRSpells._set_known_spells({ 'Bless' => true })
+
+          actions = shop_ready(described_class.new(settings))
+          actions.buy_supplies
+
+          expect(DRCM).to have_received(:ensure_copper_on_hand).with(1300, settings, 'Shard')
+          expect(DRCT).to have_received(:buy_item).with(5, 'oil')
+        end
+
+        # theurgy_town lets theurgy use another town's shops while the
+        # hometown (bank, debt, tannery) stays elsewhere, as favor_town does
+        # for favor.lic; the copper is drawn at that town's bank.
+        it "shops in theurgy_town, drawing copper at its bank, while the hometown stays elsewhere" do
+          DRSpells._set_known_spells({ 'Bless' => true })
+          settings.hometown = 'Leth Deriel'
+          settings.theurgy_town = 'Shard'
 
           actions = shop_ready(described_class.new(settings))
           actions.buy_supplies
@@ -10353,7 +10393,7 @@ RSpec.describe Theurgy do
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.25 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.27 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate
