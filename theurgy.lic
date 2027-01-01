@@ -12,6 +12,12 @@ class TheurgyActions
   # player knows what to fix.
   SUPPLY_SETTING = 'theurgy_supply_container'.freeze
 
+  # The setting that names the supplies to keep stocked, and the shape each
+  # of its entries should have, quoted when one is ignored
+  # ({#check_supply_levels}).
+  SUPPLY_LEVELS_SETTING = 'theurgy_supply_levels'.freeze
+  SUPPLY_LEVEL_SHAPE = "{'min' => n, 'target' => n}".freeze
+
   # How far up the feed's container tree {#carried_item?} climbs: lich-5's
   # Inventory::MAX_TREE_DEPTH, so a malformed tree can't loop.
   MAX_TREE_DEPTH = 64
@@ -178,6 +184,13 @@ class TheurgyActions
   # hole and cover your seed gently.").
   SEED_PLANTED = /^You carefully dig a hole/
 
+  # Copper asked for beyond the shop prices before shopping, the margin
+  # theurgy has always added: base-theurgy.yaml's prices are not kept in
+  # step with the shops (Shard's incense is listed at 45; the shop asked 42
+  # on 2026-12-29). Asked for, not needed: without it, theurgy shops with
+  # what the prices add up to ({#copper_for_shopping?}).
+  SHOPPING_MARGIN = 300
+
   # The startup holy water check ({#ensure_holy_water}) as messages name
   # it.
   HOLY_WATER_CHECK = 'the holy water check'.freeze
@@ -207,7 +220,7 @@ class TheurgyActions
     # counted from it and got by the ids it lists. Never refreshed later.
     @snapshot = Lich::Common::Inventory.refresh
     say(FEED_SILENT) unless @snapshot
-    @item_info = collect_item_info(@rituals + @communes)
+    @item_info = collect_item_info(@rituals + @communes, stock: supply_level_items)
 
     drop_mat_rituals_when_unusable
     drop_steps_missing_items
@@ -372,7 +385,7 @@ class TheurgyActions
   # @param dropped [Array<Hash>] the rituals and communes taken out of the plan
   # @return [void]
   def drop_supplies_only_for(dropped)
-    keep = @settings.theurgy_supply_levels.keys +
+    keep = supply_levels.keys +
            (@rituals + @communes).flat_map { |step| step[:items].map { |i| i[:name] } }
     dropped.flat_map { |step| step[:items].map { |i| i[:name] } }
            .reject { |name| keep.include?(name) }
@@ -890,10 +903,9 @@ class TheurgyActions
       }
     end
     if @data['bath']
-      herbs = @data['herbs'] || %w[sage lavender]
       rituals << {
         method: :bathe,
-        items: herbs.map { |h| { name: h, shop: @data['herb_shop'] } }
+        items: herb_items
       }
     end
     rituals << {
@@ -926,29 +938,11 @@ class TheurgyActions
       end
       rituals << {
         method: :incense,
-        items: [
-          {
-            name: 'incense',
-            shop: @data['incense_shop'],
-            stackable: true,
-            parts: 10
-          }, {
-            # The ritual lights with flint at hand anywhere, and gets it
-            # from the supply container only when none is (#incense).
-            name: 'flint',
-            shop: @data['flint_shop'],
-            at_hand: true
-          }
-        ]
+        items: [supply_item('incense'), supply_item('flint')]
       }
       rituals << {
         method: :wine,
-        items: [
-          {
-            name: 'wine',
-            shop: @data['wine_shop']
-          }
-        ]
+        items: [supply_item('wine')]
       }
     end
     rituals << {
@@ -956,17 +950,7 @@ class TheurgyActions
     }
     rituals << {
       method: :embarass_myself,
-      items: [
-        {
-          # One name finds the "pale golden prayer parchment" in the
-          # inventory read and gets and puts it (the parser takes one
-          # adjective). Only the by-name count needs the full wording:
-          # DRCI.count_items_in_container counts the phrase word for word.
-          name: 'golden parchment',
-          count_name: 'golden prayer parchment',
-          shop: @data['parchment_shop']
-        }
-      ]
+      items: [supply_item('golden parchment')]
     }
 
     rituals
@@ -987,11 +971,7 @@ class TheurgyActions
         items: []
       }
       unless spell_known?("Glythtide's Gift")
-        truffenyi_commune[:items] << {
-          name: 'taffelberries',
-          shop: @data['taffelberry_shop'],
-          without: "Glythtide's Gift"
-        }
+        truffenyi_commune[:items] << supply_item('taffelberries').merge(without: "Glythtide's Gift")
       end
       communes << truffenyi_commune
     end
@@ -1005,17 +985,119 @@ class TheurgyActions
       communes << {
         name: :kertigen,
         method: :commune_kertigen,
-        items: [
-          {
-            name: 'oil',
-            shop: @data['oil_shop'],
-            stackable: true,
-            parts: 5
-          }
-        ]
+        items: [supply_item('oil')]
       }
     end
     communes
+  end
+
+  # Every supply theurgy buys, as the steps that use it and
+  # theurgy_supply_levels name it, with the hometown's shop from
+  # base-theurgy.yaml (nil when the town sells it nowhere). The one place
+  # each supply is described, so a supply level finds the same item a step
+  # uses (Q-10).
+  #
+  # @return [Array<Hash>] each with :name and :shop, and optionally
+  #   :stackable and :parts (a stack of parts, counted by part), :at_hand
+  #   (flint: used from wherever it is at hand) and :count_name (the
+  #   wording the by-name count needs)
+  def supply_items
+    herb_items + [
+      { name: 'incense', shop: @data['incense_shop'], stackable: true, parts: 10 },
+      # The ritual lights with flint at hand anywhere, and gets it from the
+      # supply container only when none is (#incense).
+      { name: 'flint', shop: @data['flint_shop'], at_hand: true },
+      { name: 'wine', shop: @data['wine_shop'] },
+      # One name finds the "pale golden prayer parchment" in the inventory
+      # read and gets and puts it (the parser takes one adjective). Only the
+      # by-name count needs the full wording: DRCI.count_items_in_container
+      # counts the phrase word for word.
+      { name: 'golden parchment', count_name: 'golden prayer parchment', shop: @data['parchment_shop'] },
+      { name: 'taffelberries', shop: @data['taffelberry_shop'] },
+      { name: 'oil', shop: @data['oil_shop'], stackable: true, parts: 5 }
+    ]
+  end
+
+  # The bath herbs: base-theurgy.yaml's herbs for the hometown (sage and
+  # lavender when it names none), each sold at its herb_shop.
+  #
+  # @return [Array<Hash>] each with :name and :shop
+  def herb_items
+    (@data['herbs'] || %w[sage lavender]).map { |h| { name: h, shop: @data['herb_shop'] } }
+  end
+
+  # The supply of that name ({#supply_items}), as a new Hash the caller may
+  # change.
+  #
+  # @param name [String] e.g. "wine"
+  # @return [Hash, nil] nil when theurgy buys no supply by that name
+  def supply_item(name)
+    supply_items.find { |item| item[:name] == name }
+  end
+
+  # The theurgy_supply_levels setting: {name => {'min', 'target'}}. Blank
+  # in profiles/base.yaml, which YAML reads as nil; that, or anything but a
+  # Hash, counts as no supply levels. The first call says what it ignores
+  # ({#check_supply_levels}).
+  #
+  # @return [Hash{String => Object}] the setting as it is; an entry that
+  #   isn't a Hash (e.g. "wine: 3") is ignored by {#supply_levels_for}
+  def supply_levels
+    levels = @settings.theurgy_supply_levels
+    check_supply_levels(levels) unless @supply_levels_checked
+    @supply_levels_checked = true
+    levels.is_a?(Hash) ? levels : {}
+  end
+
+  # Says what of the theurgy_supply_levels setting is ignored, and the
+  # shape it should have: the whole setting when it is set to anything but
+  # supplies by name (a Hash), else each entry that isn't a Hash (e.g.
+  # "wine: 3"), whose supply then counts as min 1, target 1
+  # ({#supply_levels_for}). Says nothing for a blank (nil) setting.
+  #
+  # @param levels [Object] the setting as it is
+  # @return [void]
+  def check_supply_levels(levels)
+    return if levels.nil?
+
+    unless levels.is_a?(Hash)
+      say("ignoring #{SUPPLY_LEVELS_SETTING} (#{levels.inspect}): it should name each supply with #{SUPPLY_LEVEL_SHAPE}, " \
+          "e.g. wine: {'min' => 3, 'target' => 4}.")
+      return
+    end
+
+    levels.each do |name, level|
+      next if level.is_a?(Hash)
+
+      say("ignoring the #{name} entry of #{SUPPLY_LEVELS_SETTING} (#{level.inspect}): it should look like #{SUPPLY_LEVEL_SHAPE}; " \
+          "#{name} counts as min 1, target 1.")
+    end
+  end
+
+  # The supplies theurgy_supply_levels names that the hometown sells, so
+  # they are restocked whether or not a planned step uses them (Q-10). Says
+  # why for each name it can't restock: theurgy buys no supply by that name
+  # (naming those it does), or base-theurgy.yaml names no hometown shop for
+  # it.
+  #
+  # @return [Array<Hash>] the items, as {#supply_item} gives them
+  def supply_level_items
+    supply_levels.keys.filter_map do |name|
+      item = supply_item(name)
+      next item if item&.dig(:shop)
+
+      say("not restocking #{name} (theurgy_supply_levels): #{item ? "base-theurgy.yaml names no #{name} shop in #{town_name}" : unknown_supply_clause}.")
+      nil
+    end
+  end
+
+  # Why a supply level's name can't be restocked when theurgy buys nothing
+  # by that name, naming every supply it does buy.
+  #
+  # @return [String] the clause, with no full stop
+  def unknown_supply_clause
+    names = supply_items.map { |item| item[:name] }
+    "theurgy buys no supply by that name; its supplies are #{names[0..-2].join(', ')} and #{names.last}"
   end
 
   def last_favor_aspect
@@ -1027,21 +1109,26 @@ class TheurgyActions
     @immortal_to_aspect[last_favor_god]
   end
 
-  # The supplies the planned steps need, each with its count ({#count}) and
-  # whether to restock it: under its theurgy_supply_levels min (1 when
-  # unset), up to its target (1 when unset).
+  # The supplies the planned steps need, and those theurgy_supply_levels
+  # names that the hometown sells ({#supply_level_items}), each with its
+  # count ({#count}) and whether to restock it: under its
+  # theurgy_supply_levels min (1 when unset), up to its target (1 when
+  # unset).
   #
   # @param data [Array<Hash>] planned rituals and communes; each gets an
   #   :items array when it has none
+  # @param stock [Array<Hash>] supplies to count and restock though no
+  #   planned step uses them, as {#supply_item} gives them; a step's own
+  #   item of the same name wins
   # @return [Hash{String => Hash}] by item name: :name, :shop, :stackable,
   #   :parts, :count, :on_hand, :restock, :target
-  def collect_item_info(data)
+  def collect_item_info(data, stock: [])
     data.each { |datum| datum[:items] ||= [] }
-    items = data.map { |d| d[:items] }.flatten.uniq { |i| i[:name] }
+    items = (data.flat_map { |d| d[:items] } + stock).uniq { |i| i[:name] }
     item_info = {}
     items.each do |i|
       item_count = count(i)
-      supply_levels = @settings.theurgy_supply_levels[i[:name]] || {}
+      level = supply_levels_for(i[:name])
       item_info[i[:name]] = {
         name: i[:name],
         shop: i[:shop],
@@ -1049,12 +1136,23 @@ class TheurgyActions
         parts: (i[:shop] && i[:shop]['parts']) || i[:parts] || 1,
         count: item_count,
         on_hand: item_count > 0,
-        restock: item_count < (supply_levels['min'] || 1),
-        target: supply_levels['target'] || 1
+        restock: item_count < (level['min'] || 1),
+        target: level['target'] || 1
       }
     end
 
     item_info
+  end
+
+  # One supply's theurgy_supply_levels entry: {'min', 'target'}, either
+  # optional; empty when the setting doesn't name the supply, or names it
+  # with anything but a Hash (said once, {#check_supply_levels}).
+  #
+  # @param name [String] e.g. "wine"
+  # @return [Hash{String => Integer}]
+  def supply_levels_for(name)
+    level = supply_levels[name]
+    level.is_a?(Hash) ? level : {}
   end
 
   def rituals_remain?
@@ -1092,7 +1190,20 @@ class TheurgyActions
     return count_by_name(item) if ids.nil?
     return 1 if ids.empty? && item[:any_container] && carried_out_of_reach?(item[:name])
 
-    item[:stackable] ? ids.sum { |id| DRCI.count_item_parts("##{id}") } : ids.size
+    item[:stackable] ? ids.sum { |id| stack_parts(id) } : ids.size
+  end
+
+  # The parts left in one stack the startup read lists
+  # (DRCI.count_item_parts("#<id>"), which reads "There are seven parts left
+  # of the burnt incense."), counted once a run: the startup count's
+  # number, so shopping can take one stack's parts out of it.
+  #
+  # @param id [String] the stack's id, without "#"
+  # @return [Integer]
+  # @note Sends COUNT the first time for an id.
+  def stack_parts(id)
+    @stack_parts ||= {}
+    @stack_parts[id] ||= DRCI.count_item_parts("##{id}")
   end
 
   # The ids of the items a name means in reach or worn, in the startup read.
@@ -1228,58 +1339,372 @@ class TheurgyActions
                           "base-theurgy.yaml names no holy water for #{town_name} to refill it from.")
   end
 
-  # Buys the supplies to restock (see {#collect_item_info}), after the holy
-  # water check ({#ensure_holy_water}), which runs first, before the bank
-  # and shop walks, and puts each one bought back in the supply container
-  # by the id it has in hand ({#held_ref}).
+  # Buys the supplies to restock ({#supplies_to_buy}), after the holy water
+  # check ({#ensure_holy_water}), which runs first, before the bank and shop
+  # walks. First makes sure there is copper on hand for every purchase
+  # ({#copper_for_shopping?}); without it, buys nothing. Each one bought is
+  # named in hand as {#buy_into_hand} gives it, and put back in the supply
+  # container by {#stow_bought}.
   #
   # @return [void]
+  # @note Sends the holy water check's commands, then (with anything to
+  #   buy) the bank walk and withdrawal, and each shop's walk and purchases.
   def buy_supplies
     ensure_holy_water
 
-    items_to_buy = @item_info.values.select { |item| item[:restock] && item[:shop] }
-    items_to_buy.sort_by! { |item| item[:shop]['id'] }
+    items_to_buy = supplies_to_buy
+    return if items_to_buy.empty?
+    return unless copper_for_shopping?(items_to_buy)
 
-    total_cost = items_to_buy.map { |i| i[:shop]['price'] }.reduce(:+)
-    DRCM.ensure_copper_on_hand(total_cost + 300, @settings, @hometown) unless items_to_buy.empty?
+    items_to_buy.each { |item| buy_supply(item) }
+  end
 
-    items_to_buy.each do |item|
-      shop = item[:shop]
-      if shop['method'] &&
-         !purchase_method_whitelist.include?(shop['method'])
-        echo "method #{shop['method']} not whitelisted"
-        next
-      end
+  # Whether there is copper on hand to buy the supplies: asks
+  # DRCM.ensure_copper_on_hand for what they cost ({#shopping_copper}) plus
+  # {SHOPPING_MARGIN}, then, when that can't be got, for what they cost
+  # alone, which is all a purchase needs. Says when it shops without the
+  # margin, and when it can't get even the cost (nothing is bought).
+  #
+  # @param items [Array<Hash>] the supplies to buy, as {#supplies_to_buy}
+  #   gives them
+  # @return [Boolean]
+  # @note Sends the bank walk and withdrawals DRCM.ensure_copper_on_hand
+  #   makes, up to twice.
+  def copper_for_shopping?(items)
+    cost = shopping_copper(items)
+    return true if DRCM.ensure_copper_on_hand(cost + SHOPPING_MARGIN, @settings, @hometown)
 
-      if item[:name] == 'incense' && (burnt = get_burnt_incense)
-        # Otherwise this will mess up counting/stacking
-        DRCI.dispose_trash('burnt incense')
-        gone_ids << burnt.delete_prefix('#') if burnt.start_with?('#')
-        item[:count] = 0
-      end
-
-      num_to_buy = ((item[:target] - item[:count]) / item[:parts].to_f).ceil
-      say("buying #{item[:name]} unblessed: it needs Bless, which you don't know.") if shop['needs_bless'] && !spell_known?('Bless')
-
-      safe_walk_to shop['id']
-      if item[:stackable]
-        num_to_buy.times do
-          buy_single_supply(item, shop)
-          get_by_id(supply_ids(item[:name])) || get_by_name(item[:name])
-          DRC.bput("combine #{item[:name]} with #{item[:name]}",
-                   'You combine', 'You can\'t combine', 'You must be holding')
-          # Put this back in the container so it doesn't interfere with bless.
-          put_supply(held_ref(item[:name]))
-        end
-      else
-        (item[:target] - item[:count]).times do
-          buy_single_supply(item, shop)
-          put_supply(held_ref(item[:name]))
-        end
-      end
-
-      item[:count] += num_to_buy * item[:parts]
+    if DRCM.ensure_copper_on_hand(cost, @settings, @hometown)
+      say("couldn't get the #{SHOPPING_MARGIN} copper margin on hand in #{town_name}; shopping with the #{cost} copper " \
+          "base-theurgy.yaml's prices add up to, so a shop asking more may sell less.")
+      return true
     end
+
+    say("not shopping: couldn't get #{cost} copper on hand in #{town_name} to buy " \
+        "#{items.map { |item| item[:name] }.join(', ')}; nothing bought.")
+    false
+  end
+
+  # Buys one supply up to its target at its shop and puts each one bought in
+  # the supply container. Incense first throws away the burnt stack
+  # ({#throw_away_burnt_incense}). Once at the shop, says when it is bought
+  # unblessed ({#unblessed_purchase?}). Says why and buys no more of it when the
+  # shop can't be walked to, a purchase puts none in hand
+  # ({#buy_into_hand}), or what was bought can't be put away
+  # ({#stow_bought}).
+  #
+  # @param item [Hash] the supply, as in @item_info; its :count grows by
+  #   what was bought
+  # @return [void]
+  # @note Sends the walk, each purchase (and Bless), and the GET, COMBINE
+  #   and PUT that stow it.
+  def buy_supply(item)
+    shop = item[:shop]
+    throw_away_burnt_incense(item) if item[:name] == 'incense'
+    needed = purchases_needed(item)
+    return if needed.zero?
+
+    unless safe_walk_to(shop['id'])
+      say("not buying #{item[:name]}: couldn't walk to its shop (room #{shop['id']}) in #{town_name}.")
+      return
+    end
+    say("buying #{item[:name]} unblessed: it needs Bless, which you don't know.") if unblessed_purchase?(item)
+
+    bought = 0
+    needed.times do
+      ref = buy_into_hand(item, shop)
+      break unless ref && stow_bought(item, ref)
+
+      bought += 1
+    end
+    item[:count] += bought * (item[:stackable] ? item[:parts] : 1)
+  end
+
+  # Buys one of a supply ({#buy_single_supply}) and gives how to name it in
+  # hand: judged by the hand, not the merchant's words, as the item new in
+  # hand that the supply's name means (DRCI.id_into_hand), else by name when
+  # the hand shows one that wasn't held before (no id on the hand). Blesses
+  # it ({#bless_bought}) only once it is in hand. Says why when both hands
+  # are full (nothing is bought) or none came to hand (nothing is blessed).
+  #
+  # @param item [Hash] the supply, as in @item_info (uses :name)
+  # @param shop [Hash] its shop data, as {#buy_single_supply} takes it
+  # @return [String, nil] "#<id>", or the name; nil when none is in hand
+  #   (message printed)
+  def buy_into_hand(item, shop)
+    name = item[:name]
+    if hands_full?
+      say("not buying #{name}: both your hands are full.")
+      return nil
+    end
+
+    held_before = DRCI.in_hands?(name)
+    id = DRCI.id_into_hand(name: name) do
+      buy_single_supply(item, shop)
+      true
+    end
+    ref = id ? "##{id}" : (name if !held_before && DRCI.in_hands?(name))
+    unless ref
+      say("couldn't buy #{name} at its shop (room #{shop['id']}) in #{town_name}: no #{name} came to hand; not buying more #{name}.")
+      return nil
+    end
+
+    bless_bought(item, shop)
+    ref
+  end
+
+  # Puts a supply just bought in the supply container. A stackable one
+  # (incense, oil) is first combined with the stack already there
+  # ({#fetch_stack}), so the bless of the next purchase doesn't take the
+  # wrong one and the parts stay in one stack. Says why when the stack
+  # can't be got or the COMBINE leaves both in hand (each goes back as a
+  # stack of its own), and when a PUT fails ({#put_back}). Remembers how the
+  # stack went back, so the next purchase gets it by that id.
+  #
+  # @param item [Hash] the supply, as in @item_info (uses :name, :stackable)
+  # @param bought [String] how to name it in hand, as {#buy_into_hand} gave it
+  # @return [Boolean] true when all of it went back in; false otherwise
+  #   (message printed)
+  # @note Sends GET, COMBINE and PUT for a stackable supply; PUT otherwise.
+  def stow_bought(item, bought)
+    return put_back(item, bought) unless item[:stackable]
+
+    name = item[:name]
+    stack = fetch_stack(item)
+    ref = bought
+    if stack
+      DRC.bput("combine #{name} with #{name}", 'You combine', 'You can\'t combine', 'You must be holding')
+      if hands_full?
+        say("couldn't combine the #{name} you bought with the #{name} from your #{@theurgy_supply_container} " \
+            "(#{SUPPLY_SETTING}); both go back as stacks of their own.")
+        return put_back(item, bought) && put_back(item, stack)
+      end
+      ref = held_ref(name)
+    end
+    return false unless put_back(item, ref)
+
+    restocked[name] = ref
+    true
+  end
+
+  # Gets the stack a stackable supply just bought is combined with: the one
+  # put back after the last purchase, by the id it went back with; else the
+  # stacks the startup read lists in the supply container (not burnt
+  # incense, which isn't combined with); else, with no read, by name when
+  # the startup count found some. Never by name once a burnt incense stack
+  # couldn't be thrown away ({#burnt_incense_in_the_way}). Sends nothing
+  # when there is none to get.
+  # Says why when there is one but it can't be got: both hands are full
+  # (nothing is sent), or the GET failed.
+  #
+  # @param item [Hash] the supply, as in @item_info (uses :name, :count)
+  # @return [String, nil] how to name the stack in hand; nil when there is
+  #   none or it couldn't be got (message printed)
+  # @note Sends GET (and TAP for an id whose get fails, {#get_by_id}).
+  def fetch_stack(item)
+    name = item[:name]
+    last = restocked[name]
+    ids = if last
+            last.start_with?('#') ? [last.delete_prefix('#')] : []
+          else
+            stack_ids(item)
+          end
+    return nil unless last || (ids.nil? ? item[:count].positive? : ids.any?)
+    return burnt_incense_in_the_way(name) if @burnt_incense_kept && name == 'incense' && Array(ids).empty?
+
+    stack = fetch_supply(name, ids: ids)
+    return stack if stack
+
+    where = "your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
+    if hands_full?
+      say("both your hands are full, so the #{name} in #{where} can't be got to combine with the #{name} you bought; " \
+          'it goes in as a stack of its own.')
+    else
+      say("couldn't get the #{name} in #{where} to combine with the #{name} you bought; it goes in as a stack of its own.")
+    end
+    nil
+  end
+
+  # Says why the incense bought isn't combined: the burnt stack couldn't be
+  # thrown away ({#throw_away_burnt_incense}), and the stack to combine with
+  # could only be got by name, which could take the burnt one. Sends
+  # nothing.
+  #
+  # @param name [String] the supply ("incense")
+  # @return [nil]
+  def burnt_incense_in_the_way(name)
+    say("not combining the #{name} you bought: the burnt incense wasn't thrown away, and a GET of the #{name} by name " \
+        'could take it; it goes in as a stack of its own.')
+    nil
+  end
+
+  # The ids of a stackable supply's stacks in the supply container, in the
+  # startup read ({#supply_ids}), less any burnt incense.
+  #
+  # @param item [Hash] the supply (uses :name)
+  # @return [Array<String>, nil] nil when the read can't answer
+  def stack_ids(item)
+    ids = supply_ids(item[:name])
+    return ids unless ids && item[:name] == 'incense'
+
+    ids - supply_ids('burnt incense')
+  end
+
+  # Puts a supply in hand back in the supply container ({#put_supply}).
+  # Says why when the PUT fails.
+  #
+  # @param item [Hash] the supply (uses :name)
+  # @param ref [String] how to name it in hand: "#<id>" or a name
+  # @return [Boolean] true when the put worked; false otherwise (message
+  #   printed)
+  def put_back(item, ref)
+    return true if put_supply(ref)
+
+    say("couldn't put the #{item[:name]} in your #{@theurgy_supply_container} (#{SUPPLY_SETTING}); not buying more #{item[:name]}.")
+    false
+  end
+
+  # How each stackable supply bought this run went back in the supply
+  # container, by name: "#<id>", or the name with no id in hand.
+  #
+  # @return [Hash{String => String}]
+  def restocked
+    @restocked ||= {}
+  end
+
+  # Throws away the burnt incense stack before new incense is bought, so
+  # the new incense isn't combined with it ({#get_burnt_incense}), and then
+  # takes its parts ({#stack_parts}) out of the count; the other stacks'
+  # parts stay. Got by name (no read), the burnt stack may be any part of
+  # the count, so the incense counts none. When the burnt stack is still in
+  # hand after DRCI.dispose_trash, puts it back and says so (or that the PUT
+  # failed), and its parts still count; the incense bought is then never
+  # combined with a stack got by name ({#fetch_stack}), which could be the
+  # burnt one.
+  #
+  # @param item [Hash] the incense, as in @item_info; :count less the burnt
+  #   stack's parts (never below 0) when it is gone
+  # @return [void]
+  # @note Sends GET, the disposal's commands, and PUT when it stays.
+  def throw_away_burnt_incense(item)
+    burnt = get_burnt_incense
+    return unless burnt
+
+    DRCI.dispose_trash('burnt incense')
+    if DRCI.in_hands?(burnt)
+      @burnt_incense_kept = true
+      where = "your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
+      say("couldn't throw away the burnt incense; #{put_supply(burnt) ? "it goes back in #{where}" : "it stays in hand: it couldn't be put in #{where}"}.")
+      return
+    end
+
+    unless burnt.start_with?('#')
+      item[:count] = 0
+      return
+    end
+
+    id = burnt.delete_prefix('#')
+    gone_ids << id
+    item[:count] = [item[:count] - stack_parts(id), 0].max
+  end
+
+  # The supplies to buy, by shop room: those to restock ({#collect_item_info})
+  # that the hometown sells and that are short of their target as the shop
+  # will see it ({#purchases_needed}, {#count_before_buying}), then of
+  # those, the ones a purchase method theurgy allows can buy
+  # ({#purchase_method_allowed?}) and that Bless lets it buy
+  # ({#blessing_allows_buying?}). Says why for each one left out by the
+  # method or Bless; says nothing of a supply with nothing to buy.
+  #
+  # @return [Array<Hash>] the items, as in @item_info
+  def supplies_to_buy
+    @item_info.values
+              .select { |item| item[:restock] && item[:shop] && purchases_needed(item, count_before_buying(item)).positive? }
+              .select { |item| purchase_method_allowed?(item) && blessing_allows_buying?(item) }
+              .sort_by { |item| item[:shop]['id'] }
+  end
+
+  # Whether a supply's shop is bought from the usual way (DRCT.buy_item) or
+  # by a purchase method in {#purchase_method_whitelist}. Says why not, naming
+  # the supply, the shop and the method.
+  #
+  # @param item [Hash] the supply, as in @item_info (uses :name, :shop)
+  # @return [Boolean]
+  def purchase_method_allowed?(item)
+    method = item[:shop]['method']
+    return true if method.nil? || purchase_method_whitelist.include?(method)
+
+    say("not buying #{item[:name]}: base-theurgy.yaml's #{item[:name]} shop in #{town_name} (room #{item[:shop]['id']}) " \
+        "names the purchase method #{method}, which theurgy doesn't allow.")
+    false
+  end
+
+  # How many purchases bring a supply up to its target: for a stack of parts
+  # (incense, oil), stacks of :parts each, rounded up; otherwise one per item
+  # short. None when the count already meets the target.
+  #
+  # @param item [Hash] the supply, as in @item_info (uses :target,
+  #   :stackable, :parts, :count)
+  # @param count [Integer] how many it has; its :count unless given
+  # @return [Integer] zero or more
+  def purchases_needed(item, count = item[:count])
+    short = [item[:target] - count, 0].max
+    item[:stackable] ? (short / item[:parts].to_f).ceil : short
+  end
+
+  # A supply's count as #buy_supplies will see it at the shop, at most:
+  # incense less the parts of each burnt stack the startup read lists in
+  # the supply container ({#stack_parts}), as those parts were in the count
+  # and the burnt stack is thrown away first ({#throw_away_burnt_incense},
+  # which throws away one: with more, this counts fewer than there will be,
+  # never more); none with no read, where a burnt stack may be any part of
+  # the count. Any other supply, its count.
+  #
+  # @param item [Hash] the supply, as in @item_info (uses :name, :count)
+  # @return [Integer] zero or more
+  def count_before_buying(item)
+    return item[:count] unless item[:name] == 'incense'
+
+    burnt = supply_ids('burnt incense')
+    return 0 if burnt.nil?
+
+    [item[:count] - burnt.sum { |id| stack_parts(id) }, 0].max
+  end
+
+  # What the supplies to buy cost: each supply's shop price times the
+  # purchases it needs, counted as the shop will see it (incense less only
+  # its burnt stacks' parts, {#count_before_buying}), so never fewer than
+  # are made. {#copper_for_shopping?} asks for {SHOPPING_MARGIN} more.
+  #
+  # @param items [Array<Hash>] the supplies to buy, as {#supplies_to_buy}
+  #   gives them
+  # @return [Integer] copper
+  def shopping_copper(items)
+    items.sum { |item| item[:shop]['price'].to_i * purchases_needed(item, count_before_buying(item)) }
+  end
+
+  # Whether a supply to restock may be bought as far as Bless goes: yes when
+  # it isn't bought unblessed ({#unblessed_purchase?}). Without Bless, only
+  # when theurgy_supply_levels names it (Q-10): then it is bought unblessed
+  # ({#buy_supply} says so at the shop); otherwise says it isn't bought.
+  #
+  # @param item [Hash] the supply, as in @item_info (uses :name, :shop)
+  # @return [Boolean]
+  def blessing_allows_buying?(item)
+    return true unless unblessed_purchase?(item)
+    return true if supply_levels.key?(item[:name])
+
+    say("not buying #{item[:name]}: it needs Bless, which you don't know, and theurgy_supply_levels doesn't ask for it.")
+    false
+  end
+
+  # Whether a supply would be bought unblessed: its shop says it needs
+  # blessing and Bless isn't known.
+  #
+  # @param item [Hash] the supply, as in @item_info (uses :shop)
+  # @return [Boolean]
+  def unblessed_purchase?(item)
+    item[:shop]['needs_bless'] && !spell_known?('Bless') ? true : false
   end
 
   # Fills the water_holder at the hometown's holy water (base-theurgy.yaml's
@@ -1318,13 +1743,13 @@ class TheurgyActions
     ids ? get_by_id(ids) : get_by_name('burnt incense')
   end
 
-  # Buys one of a supply item, and blesses it when the shop says it needs
-  # blessing and Bless is known (#buy_supplies says once per item when it
-  # isn't). When Bless fails, the item stays unblessed and the player is told.
+  # Buys one of a supply item: by the shop's purchase method when it names
+  # one, else DRCT.buy_item. {#buy_into_hand} judges by the hand whether it
+  # came, and only then has it blessed ({#bless_bought}).
   #
   # @param item [Hash] the item, as in @item_info (uses :name)
-  # @param shop [Hash] its shop data: 'id', optional 'method' (a whitelisted
-  #   purchase method) and 'needs_bless'
+  # @param shop [Hash] its shop data: 'id' and optional 'method' (a
+  #   whitelisted purchase method)
   # @return [void]
   def buy_single_supply(item, shop)
     if shop['method']
@@ -1332,7 +1757,21 @@ class TheurgyActions
     else
       DRCT.buy_item(shop['id'], item[:name])
     end
+  end
 
+  # Blesses a supply just bought, held in hand, when the shop says it needs
+  # blessing and Bless is known: finishes or interrupts research, casts
+  # Bless on "my <name>" (the one in hand, before it is stowed), then
+  # resumes research. Without Bless, such an item is bought only when
+  # theurgy_supply_levels names it ({#blessing_allows_buying?}), and
+  # {#buy_supply} says once that it is bought unblessed. When Bless fails,
+  # the item stays unblessed and the player is told.
+  #
+  # @param item [Hash] the item, as in @item_info (uses :name)
+  # @param shop [Hash] its shop data (uses 'needs_bless')
+  # @return [void]
+  # @note Sends the research commands and the Bless cast when it blesses.
+  def bless_bought(item, shop)
     return unless shop['needs_bless'] && spell_known?('Bless')
 
     complete_or_interrupt_research
@@ -2803,7 +3242,7 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.4'
+  VERSION = '1.0.5'
 
   def pray
     waitrt?
