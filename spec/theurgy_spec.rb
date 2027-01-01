@@ -462,4 +462,489 @@ RSpec.describe TheurgyActions do
       expect(DRCI).to have_received(:put_away_item?).with('golden parchment', 'vruna rugursora')
     end
   end
+
+  # Theurgy only casts a spell the character knows (DRSpells.known_spells),
+  # and says what it skipped. A character's 2026-12-29 14:54 run shows what
+  # happened before: wine prepped Bless with
+  # "You have no idea how to cast that spell." and poured anyway.
+  describe 'known spells' do
+    before do
+      allow(DRC).to receive(:message)
+    end
+
+    describe 'planning' do
+      let(:settings) do
+        OpenStruct.new(hometown: 'Shard', theurgy_supply_container: 'pack', theurgy_blacklist: [],
+                       theurgy_whitelist: [], communes: ['Kertigen'], theurgy_supply_levels: {}, tithe: false)
+      end
+
+      before do
+        $test_data.theurgy = {
+          'Shard'              => { 'altar'      => { 'id' => 1 }, 'incense_shop' => { 'id' => 2, 'price' => 10 },
+                                    'flint_shop' => { 'id' => 3, 'price' => 10 }, 'wine_shop' => { 'id' => 4, 'price' => 10 },
+                                    'oil_shop'   => { 'id' => 5, 'price' => 90, 'needs_bless' => true } },
+          'immortal_to_aspect' => {}
+        }
+        DRStats.circle = 20
+        # Every supply is on hand, so only the spell gate can drop a step.
+        allow(DRCI).to receive(:count_items_in_container).and_return(1)
+        allow(DRCI).to receive(:count_item_parts).and_return(5)
+        allow(DRCI).to receive(:inside?).and_return(false)
+      end
+
+      def planned_rituals(actions)
+        actions.instance_variable_get(:@rituals).map { |r| r[:method] }
+      end
+
+      def planned_communes(actions)
+        actions.instance_variable_get(:@communes).map { |c| c[:name] }
+      end
+
+      it 'drops the wine ritual and says why when Bless is not a known spell' do
+        DRSpells._set_known_spells({})
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).not_to include(:wine)
+        expect(planned_rituals(actions)).to include(:kiss_altar, :incense)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the wine ritual: it needs Bless, which you don't know.")
+      end
+
+      it 'keeps the wine ritual when Bless is a known spell' do
+        DRSpells._set_known_spells({ 'Bless' => true })
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).to include(:wine)
+      end
+
+      it 'drops Kertigen and says why when Bless is unknown and no holy oil is in the supply container' do
+        DRSpells._set_known_spells({})
+        allow(DRCI).to receive(:inside?).with('holy oil', 'pack').and_return(false)
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq([])
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the Kertigen commune: you have no holy oil in your pack, and you don't know Bless."
+        )
+      end
+
+      it 'keeps Kertigen when Bless is unknown but holy oil is already in the supply container' do
+        DRSpells._set_known_spells({})
+        allow(DRCI).to receive(:inside?).with('holy oil', 'pack').and_return(true)
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq([:kertigen])
+      end
+
+      it 'keeps Kertigen without looking for holy oil when Bless is a known spell' do
+        DRSpells._set_known_spells({ 'Bless' => true })
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq([:kertigen])
+        expect(DRCI).not_to have_received(:inside?).with('holy oil', anything)
+      end
+
+      it "marks Truffenyi's taffelberries as the stand-in for an unknown Glythtide's Gift" do
+        DRSpells._set_known_spells({})
+        DRStats.circle = 61
+        settings.communes = ['Truffenyi']
+        $test_data.theurgy['Shard']['taffelberry_shop'] = { 'id' => 6, 'price' => 10 }
+
+        actions = described_class.new(settings)
+
+        expect(actions.instance_variable_get(:@communes).first[:items])
+          .to eq([{ name: 'taffelberries', shop: { 'id' => 6, 'price' => 10 }, without: "Glythtide's Gift" }])
+      end
+
+      # A step dropped for an unknown spell takes its supplies with it, so
+      # theurgy never pays for oil it can't bless (base-theurgy.yaml's oil is
+      # needs_bless at 22-1000 copper) or wine it won't pour. Items the
+      # player names in theurgy_supply_levels are still stocked.
+      describe 'supplies of dropped steps' do
+        before do
+          $test_data.theurgy['Shard']['oil_shop']['price'] = 1000
+          allow(DRCI).to receive(:count_item_parts).with('oil in my pack').and_return(0)
+          allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+          allow(DRCT).to receive(:buy_item)
+          allow(DRCT).to receive(:walk_to)
+          allow(DRCI).to receive(:get_item_safe).and_return(true)
+          allow(DRCI).to receive(:put_away_item?).and_return(true)
+          allow(DRCA).to receive(:cast_spell).and_return(true)
+          allow(DRC).to receive(:bput).and_return('You combine')
+        end
+
+        def shop_ready(actions)
+          allow(actions).to receive(:holy_water?).and_return(true)
+          allow(actions).to receive(:complete_or_interrupt_research)
+          allow(actions).to receive(:continue_research)
+          actions
+        end
+
+        it 'buys no oil and draws no copper for it when Kertigen is dropped for unknown Bless' do
+          DRSpells._set_known_spells({})
+
+          actions = shop_ready(described_class.new(settings))
+          actions.buy_supplies
+
+          expect(planned_communes(actions)).to eq([])
+          expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+          expect(DRCT).not_to have_received(:buy_item).with(5, 'oil')
+        end
+
+        it 'buys no wine when the wine ritual is dropped for unknown Bless' do
+          DRSpells._set_known_spells({})
+          allow(DRCI).to receive(:count_items_in_container).with('wine', 'pack').and_return(0)
+
+          actions = shop_ready(described_class.new(settings))
+          actions.buy_supplies
+
+          expect(DRCT).not_to have_received(:buy_item).with(4, 'wine')
+        end
+
+        it 'still buys oil the player names in theurgy_supply_levels, though Kertigen is dropped' do
+          DRSpells._set_known_spells({})
+          settings.theurgy_supply_levels = { 'oil' => { 'min' => 1, 'target' => 5 } }
+
+          actions = shop_ready(described_class.new(settings))
+          actions.buy_supplies
+
+          expect(DRCT).to have_received(:buy_item).with(5, 'oil')
+        end
+
+        # buy_single_supply runs once per unit bought; the line is said once.
+        it 'says once, not once per unit bought, that oil from theurgy_supply_levels is bought unblessed' do
+          DRSpells._set_known_spells({})
+          settings.theurgy_supply_levels = { 'oil' => { 'min' => 1, 'target' => 15 } }
+
+          actions = shop_ready(described_class.new(settings))
+          actions.buy_supplies
+
+          expect(DRCT).to have_received(:buy_item).with(5, 'oil').exactly(3).times
+          expect(DRCA).not_to have_received(:cast_spell)
+          expect(DRC).to have_received(:message).with("Theurgy: buying oil unblessed: it needs Bless, which you don't know.").once
+        end
+
+        it 'still buys oil for Kertigen when Bless is a known spell' do
+          DRSpells._set_known_spells({ 'Bless' => true })
+
+          actions = shop_ready(described_class.new(settings))
+          actions.buy_supplies
+
+          expect(DRCM).to have_received(:ensure_copper_on_hand).with(1300, settings, 'Shard')
+          expect(DRCT).to have_received(:buy_item).with(5, 'oil')
+        end
+      end
+    end
+
+    describe '#wine' do
+      let(:actions) do
+        described_class.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new)
+          a.instance_variable_set(:@theurgy_supply_container, "traveler's pack")
+          a.instance_variable_set(:@prayer_mat, 'prayer tapestry')
+        end
+      end
+
+      before do
+        allow(actions).to receive(:walk_to_altar_or_prayer_mat)
+        allow(actions).to receive(:complete_or_interrupt_research)
+        allow(actions).to receive(:continue_research)
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRCI).to receive(:put_away_item?).and_return(true)
+        allow(DRC).to receive(:bput).and_return('')
+        allow(DRC).to receive(:fix_standing)
+      end
+
+      it 'does not prep Bless, pour or touch research, and says why, when Bless is not a known spell' do
+        DRSpells._set_known_spells({ 'Minor Physical Protection' => true, "Glythtide's Gift" => true })
+        # What lich-5 cast_spell returns after "You have no idea how to cast that spell."
+        allow(DRCA).to receive(:cast_spell).and_return(nil)
+
+        result = actions.wine
+
+        expect(result).to be(false)
+        expect(DRCA).not_to have_received(:cast_spell)
+        expect(actions).not_to have_received(:complete_or_interrupt_research)
+        expect(DRC).not_to have_received(:bput).with('pour wine on prayer tapestry', any_args)
+        expect(DRCI).not_to have_received(:get_item?)
+        expect(DRC).to have_received(:message).with("Theurgy: skipping the wine ritual: it needs Bless, which you don't know.")
+      end
+
+      it 'blesses and pours the wine when Bless is a known spell' do
+        DRSpells._set_known_spells({ 'Bless' => true })
+        allow(DRCA).to receive(:cast_spell).and_return(true)
+
+        result = actions.wine
+
+        expect(result).to be(true)
+        expect(DRCA).to have_received(:cast_spell).with(hash_including('abbrev' => 'bless', 'cast' => 'cast my wine'), anything)
+        expect(DRC).to have_received(:bput).with('pour wine on prayer tapestry', any_args)
+      end
+
+      # Unblessed wine on a prayer mat does nothing (59389b7c), and the pour
+      # then waits 15 s on a reply it doesn't know.
+      it 'does not pour, puts the wine away and returns false when a known Bless does not cast' do
+        DRSpells._set_known_spells({ 'Bless' => true })
+        # lich-5 cast_spell: nil when the prep fails, false when the cast does.
+        allow(DRCA).to receive(:cast_spell).and_return(nil)
+
+        result = actions.wine
+
+        expect(result).to be(false)
+        expect(DRC).not_to have_received(:bput).with('pour wine on prayer tapestry', any_args)
+        expect(DRCI).to have_received(:put_away_item?).with('wine', "traveler's pack")
+        expect(DRC).to have_received(:fix_standing).twice
+        expect(DRC).to have_received(:message).with("Theurgy: Bless on the wine failed; not pouring it, it goes back in your traveler's pack.")
+      end
+    end
+
+    describe '#buy_single_supply' do
+      let(:actions) do
+        described_class.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new)
+        end
+      end
+      let(:holy_oil_shop) { { 'id' => 5, 'needs_bless' => true } }
+
+      before do
+        allow(DRCT).to receive(:buy_item)
+        allow(actions).to receive(:complete_or_interrupt_research)
+        allow(actions).to receive(:continue_research)
+        allow(DRCA).to receive(:cast_spell).and_return(true)
+      end
+
+      # buy_supplies says, once per item, that it is bought unblessed.
+      it 'buys the oil without casting, touching research or saying anything when Bless is not a known spell' do
+        DRSpells._set_known_spells({})
+
+        actions.buy_single_supply({ name: 'oil' }, holy_oil_shop)
+
+        expect(DRCT).to have_received(:buy_item).with(5, 'oil')
+        expect(DRCA).not_to have_received(:cast_spell)
+        expect(actions).not_to have_received(:complete_or_interrupt_research)
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'blesses the oil it bought when Bless is a known spell' do
+        DRSpells._set_known_spells({ 'Bless' => true })
+
+        actions.buy_single_supply({ name: 'oil' }, holy_oil_shop)
+
+        expect(DRCA).to have_received(:cast_spell).with(hash_including('abbrev' => 'bless', 'cast' => 'cast my oil'), anything)
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'says the Bless failed when a known Bless does not cast on the bought oil' do
+        DRSpells._set_known_spells({ 'Bless' => true })
+        allow(DRCA).to receive(:cast_spell).and_return(nil)
+
+        actions.buy_single_supply({ name: 'oil' }, holy_oil_shop)
+
+        expect(DRC).to have_received(:message).with('Theurgy: Bless on the oil you bought failed; it stays unblessed.')
+      end
+
+      it 'neither casts nor says anything for a shop item that needs no blessing' do
+        DRSpells._set_known_spells({})
+
+        actions.buy_single_supply({ name: 'flint' }, { 'id' => 3 })
+
+        expect(DRCA).not_to have_received(:cast_spell)
+        expect(DRC).not_to have_received(:message)
+      end
+    end
+
+    describe '#commune_kertigen' do
+      let(:actions) do
+        described_class.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new)
+          a.instance_variable_set(:@theurgy_supply_container, 'pack')
+          a.instance_variable_set(:@communes, [])
+        end
+      end
+
+      before do
+        allow(actions).to receive(:complete_or_interrupt_research)
+        allow(actions).to receive(:continue_research)
+        allow(DRCI).to receive(:inside?).with('holy oil', 'pack').and_return(false)
+        allow(DRCI).to receive(:get_item_safe)
+        allow(DRCA).to receive(:cast_spell)
+      end
+
+      it 'does not get oil or cast, and says why, when there is no holy oil and Bless is not a known spell' do
+        DRSpells._set_known_spells({})
+
+        result = actions.commune_kertigen
+
+        expect(result).to be(false)
+        expect(DRCI).to have_received(:inside?).with('holy oil', 'pack').twice
+        expect(DRCI).not_to have_received(:get_item_safe)
+        expect(DRCA).not_to have_received(:cast_spell)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the Kertigen commune: you have no holy oil in your pack, and you don't know Bless."
+        )
+      end
+
+      it 'drops Kertigen for the run when it skips for unknown Bless, so the reason is said once' do
+        DRSpells._set_known_spells({})
+        actions.instance_variable_set(:@communes, [{ name: :kertigen }, { name: :tamsine }])
+
+        actions.commune_kertigen
+
+        expect(actions.instance_variable_get(:@communes)).to eq([{ name: :tamsine }])
+      end
+
+      # A TAP whose reply is lost reads as a miss; without Bless that miss
+      # would drop Kertigen for the run.
+      it 'taps again before dropping Kertigen, and uses the holy oil the second TAP finds' do
+        DRSpells._set_known_spells({})
+        allow(DRCI).to receive(:inside?).with('holy oil', 'pack').and_return(false, true)
+        allow(DRC).to receive(:right_hand).and_return('holy oil')
+        allow(DRC).to receive(:bput).and_return('The thick smell of ozone fills your nostrils')
+        allow(DRCI).to receive(:put_away_item?)
+        actions.instance_variable_set(:@communes, [{ name: :kertigen }])
+
+        result = actions.commune_kertigen
+
+        expect(result).to be(true)
+        expect(DRCI).to have_received(:get_item_safe).with('holy oil', 'pack')
+        expect(actions.instance_variable_get(:@communes)).to eq([{ name: :kertigen }])
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'says the Bless failed, stows and does not sprinkle or commune when a known Bless does not cast' do
+        DRSpells._set_known_spells({ 'Bless' => true })
+        allow(DRCA).to receive(:cast_spell).and_return(false)
+        allow(DRCI).to receive(:stow_hands)
+        allow(DRC).to receive(:right_hand).and_return('oil')
+        allow(DRC).to receive(:bput)
+
+        result = actions.commune_kertigen
+
+        expect(result).to be(false)
+        expect(DRC).not_to have_received(:bput)
+        expect(DRCI).to have_received(:stow_hands)
+        expect(DRC).to have_received(:message).with('Theurgy: Bless on the oil failed; skipping the Kertigen commune.')
+      end
+    end
+
+    # perform_commune rechecks each commune's items before calling it, so a
+    # missing item is where most skips really happen.
+    describe '#perform_next_commune' do
+      let(:truffenyi) do
+        { name: :truffenyi, method: :commune_truffenyi, items: [{ name: 'taffelberries', without: "Glythtide's Gift" }] }
+      end
+      let(:kertigen) { { name: :kertigen, method: :commune_kertigen, items: [{ name: 'oil', stackable: true }] } }
+      let(:actions) do
+        described_class.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new)
+          a.instance_variable_set(:@theurgy_supply_container, 'pack')
+        end
+      end
+
+      before do
+        DRSpells._set_known_spells({})
+        allow(DRCI).to receive(:stow_hands)
+        allow(DRCI).to receive(:count_items_in_container).with('taffelberries', 'pack').and_return(0)
+        allow(DRCI).to receive(:count_item_parts).with('oil in my pack').and_return(0)
+        allow(Flags).to receive(:[]).and_return(nil)
+        allow(actions).to receive(:commune_truffenyi)
+        allow(actions).to receive(:commune_kertigen)
+      end
+
+      it "says the taffelberries are gone and Glythtide's Gift is unknown, once, and drops Truffenyi for the run" do
+        actions.instance_variable_set(:@communes, [truffenyi])
+
+        2.times { expect(actions.perform_next_commune).to be(false) }
+
+        expect(actions).not_to have_received(:commune_truffenyi)
+        expect(actions.instance_variable_get(:@communes)).to eq([])
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the Truffenyi commune: you have no taffelberries in your pack, and you don't know Glythtide's Gift."
+        ).once
+      end
+
+      # count_item_parts adds nothing for a reply that times out, so one zero
+      # is not proof the oil is gone.
+      it 'counts again before dropping Kertigen, and communes when the second count finds oil' do
+        allow(DRCI).to receive(:count_item_parts).with('oil in my pack').and_return(0, 5)
+        allow(actions).to receive(:commune_kertigen).and_return(true)
+        actions.instance_variable_set(:@communes, [kertigen])
+
+        expect(actions.perform_next_commune).to be(true)
+
+        expect(actions).to have_received(:commune_kertigen)
+        expect(actions.instance_variable_get(:@communes)).to eq([kertigen])
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'says the oil is gone and drops Kertigen for the run, without trying the next commune twice' do
+        actions.instance_variable_set(:@communes, [kertigen, truffenyi])
+
+        actions.perform_next_commune
+
+        expect(actions.instance_variable_get(:@communes)).to eq([])
+        expect(DRC).to have_received(:message).with('Theurgy: skipping the Kertigen commune: you have no oil in your pack.').once
+        expect(DRC).to have_received(:message).with(/skipping the Truffenyi commune/).once
+      end
+    end
+
+    describe '#commune_truffenyi' do
+      let(:actions) do
+        described_class.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new)
+          a.instance_variable_set(:@theurgy_supply_container, 'pack')
+          a.instance_variable_set(:@communes, [])
+        end
+      end
+
+      before do
+        allow(DRCI).to receive(:stow_hands)
+        allow(DRCI).to receive(:inside?).with('taffelberries', 'pack').and_return(false)
+        allow(actions).to receive(:complete_or_interrupt_research)
+        allow(DRCA).to receive(:cast_spell)
+      end
+
+      it "does not cast, and says why, when there are no taffelberries and Glythtide's Gift is not a known spell" do
+        DRSpells._set_known_spells({})
+
+        result = actions.commune_truffenyi
+
+        expect(result).to be(false)
+        expect(DRCA).not_to have_received(:cast_spell)
+        expect(actions).not_to have_received(:complete_or_interrupt_research)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the Truffenyi commune: you have no taffelberries in your pack, and you don't know Glythtide's Gift."
+        )
+      end
+
+      it "drops Truffenyi for the run when there are no taffelberries and Glythtide's Gift is not a known spell" do
+        DRSpells._set_known_spells({})
+        actions.instance_variable_set(:@communes, [{ name: :tamsine }, { name: :truffenyi }])
+
+        actions.commune_truffenyi
+
+        expect(actions.instance_variable_get(:@communes)).to eq([{ name: :tamsine }])
+        expect(DRCI).to have_received(:inside?).with('taffelberries', 'pack').twice
+      end
+    end
+  end
+end
+
+RSpec.describe Theurgy do
+  it 'announces its version when it starts' do
+    allow(DRC).to receive(:message)
+    theurgy = described_class.allocate
+    allow(theurgy).to receive(:pray)
+    allow(theurgy).to receive(:fput)
+    allow(TheurgyActions).to receive(:new)
+      .and_return(double('actions', buy_supplies: nil, rituals_remain?: false, roll_prayer_mat: nil))
+
+    theurgy.send(:initialize)
+
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.0 ==')
+  end
 end

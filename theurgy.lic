@@ -3,6 +3,8 @@
 =end
 
 class TheurgyActions
+  WINE_WITHOUT_BLESS = "skipping the wine ritual: it needs Bless, which you don't know.".freeze
+
   def initialize(settings)
     @settings = settings
     @hometown = @settings.fang_cove_override_town || @settings.hometown
@@ -32,6 +34,126 @@ class TheurgyActions
     @communes.reject! do |c|
       c[:items].any? { |i| !i[:on_hand] && !i[:shop] }
     end
+
+    drop_steps_needing_unknown_spells
+  end
+
+  # Drops, with a message, the planned steps that can't work because they
+  # need a spell the character doesn't know (DRSpells.known_spells): the wine
+  # ritual needs Bless; Kertigen needs holy oil, so without Bless it only stays
+  # when holy oil is already in the supply container. Then drops the supplies
+  # only those steps used (see #drop_supplies_only_for).
+  #
+  # @note Sends TAP for the holy oil (twice when the first misses) when
+  #   Kertigen is planned and Bless is unknown.
+  # @return [void]
+  def drop_steps_needing_unknown_spells
+    return if spell_known?('Bless')
+
+    dropped = @rituals.select { |r| r[:method] == :wine }
+    say(WINE_WITHOUT_BLESS) unless dropped.empty?
+    kertigen = @communes.select { |c| c[:name] == :kertigen }
+    unless kertigen.empty? || in_supply_container?('holy oil', without: 'Bless')
+      say(commune_skip_message(:kertigen, missing_item_reason('holy oil', 'Bless')))
+      dropped.concat(kertigen)
+    end
+    return if dropped.empty?
+
+    @rituals -= dropped
+    @communes -= dropped
+    drop_supplies_only_for(dropped)
+  end
+
+  # Forgets the supplies of the dropped steps, so #buy_supplies doesn't pay
+  # for them (Kertigen's oil is needs_bless and costs up to 1000 copper). An
+  # item named in theurgy_supply_levels stays: the player asked for that
+  # stock. No planned step shares an item with wine or Kertigen.
+  #
+  # @param dropped [Array<Hash>] the rituals and communes taken out of the plan
+  # @return [void]
+  def drop_supplies_only_for(dropped)
+    keep = @settings.theurgy_supply_levels.keys
+    dropped.flat_map { |step| step[:items].map { |i| i[:name] } }
+           .reject { |name| keep.include?(name) }
+           .each { |name| @item_info.delete(name) }
+  end
+
+  # Whether the character knows a spell.
+  #
+  # @param spell [String] the spell name as DRSpells.known_spells keys it,
+  #   e.g. "Bless" or "Glythtide's Gift"
+  # @return [Boolean] true when the spell is known
+  def spell_known?(spell)
+    DRSpells.known_spells.include?(spell)
+  end
+
+  # Whether an item is in the supply container, by TAP. When the spell that
+  # could stand in for it is unknown, a miss is tapped again before it
+  # counts: a TAP whose reply is lost reads as a miss, and that miss drops
+  # the step for the whole run.
+  #
+  # @param item_name [String] the item, e.g. "holy oil"
+  # @param without [String] the spell that would do without the item
+  # @return [Boolean] true when TAP finds the item
+  def in_supply_container?(item_name, without:)
+    return true if DRCI.inside?(item_name, @theurgy_supply_container)
+    return false if spell_known?(without)
+
+    DRCI.inside?(item_name, @theurgy_supply_container)
+  end
+
+  # Whether a commune's item is used up. Counts a second time before saying
+  # so: a count whose reply times out adds nothing, and a yes drops the
+  # commune for the whole run.
+  #
+  # @param item [Hash] a commune item, as in #count
+  # @return [Boolean] true when both counts find none
+  def item_used_up?(item)
+    2.times.all? { count(item).zero? }
+  end
+
+  # Prints a line for the player, with the "Theurgy: " prefix.
+  #
+  # @param text [String] the message, without the prefix
+  # @return [void]
+  def say(text)
+    DRC.message("Theurgy: #{text}")
+  end
+
+  # Why a commune can't go ahead without an item: none is in the supply
+  # container, and, for an item a spell can stand in for, the spell is
+  # unknown.
+  #
+  # @param item_name [String] the missing item, e.g. "holy oil"
+  # @param without [String, nil] the spell that would do without the item
+  # @return [String] the reason, ending in a full stop
+  def missing_item_reason(item_name, without = nil)
+    reason = "you have no #{item_name} in your #{@theurgy_supply_container}"
+    reason += ", and you don't know #{without}" if without
+    "#{reason}."
+  end
+
+  # The line saying a commune is skipped and why.
+  #
+  # @param name [Symbol] the commune, e.g. :kertigen
+  # @param reason [String] why it is skipped
+  # @return [String] the message, without the "Theurgy: " prefix
+  def commune_skip_message(name, reason)
+    "skipping the #{name.to_s.capitalize} commune: #{reason}"
+  end
+
+  # Says why a commune is skipped and takes it out of the plan for the rest
+  # of the run, so it is not retried (and the reason not repeated) before
+  # every ritual. Only for reasons that can't change mid-run: supplies are
+  # bought once at startup and known spells don't change.
+  #
+  # @param name [Symbol] the commune, e.g. :kertigen
+  # @param reason [String] why it is skipped
+  # @return [false]
+  def drop_commune_for_run(name, reason)
+    say(commune_skip_message(name, reason))
+    @communes.reject! { |c| c[:name] == name }
+    false
   end
 
   def get_rituals
@@ -60,7 +182,7 @@ class TheurgyActions
         method: :refectory
       }
     end
-    if DRSkill.getrank('Engineering') > 140 && @immortal_aspect && DRSpells.known_spells.include?('Bless')
+    if DRSkill.getrank('Engineering') > 140 && @immortal_aspect && spell_known?('Bless')
       rituals << {
         method: :carve_bead
       }
@@ -162,10 +284,11 @@ class TheurgyActions
         method: :commune_truffenyi,
         items: []
       }
-      unless DRSpells.known_spells.include? 'Glythtide\'s Gift'
+      unless spell_known?("Glythtide's Gift")
         truffenyi_commune[:items] << {
           name: 'taffelberries',
-          shop: @data['taffelberry_shop']
+          shop: @data['taffelberry_shop'],
+          without: "Glythtide's Gift"
         }
       end
       communes << truffenyi_commune
@@ -279,6 +402,7 @@ class TheurgyActions
       end
 
       num_to_buy = ((item[:target] - item[:count]) / item[:parts].to_f).ceil
+      say("buying #{item[:name]} unblessed: it needs Bless, which you don't know.") if shop['needs_bless'] && !spell_known?('Bless')
 
       safe_walk_to shop['id']
       if item[:stackable]
@@ -301,6 +425,14 @@ class TheurgyActions
     end
   end
 
+  # Buys one of a supply item, and blesses it when the shop says it needs
+  # blessing and Bless is known (#buy_supplies says once per item when it
+  # isn't). When Bless fails, the item stays unblessed and the player is told.
+  #
+  # @param item [Hash] the item, as in @item_info (uses :name)
+  # @param shop [Hash] its shop data: 'id', optional 'method' (a whitelisted
+  #   purchase method) and 'needs_bless'
+  # @return [void]
   def buy_single_supply(item, shop)
     if shop['method']
       send(shop['method'])
@@ -308,14 +440,15 @@ class TheurgyActions
       DRCT.buy_item(shop['id'], item[:name])
     end
 
-    return unless shop['needs_bless'] && DRSpells.known_spells.include?('Bless')
+    return unless shop['needs_bless'] && spell_known?('Bless')
 
     complete_or_interrupt_research
-    DRCA.cast_spell({ 'abbrev'    => 'bless',
-                      'mana'      => 1,
-                      'prep_time' => 2,
-                      'cast'      => "cast my #{item[:name]}" }, @settings)
+    blessed = DRCA.cast_spell({ 'abbrev'    => 'bless',
+                                'mana'      => 1,
+                                'prep_time' => 2,
+                                'cast'      => "cast my #{item[:name]}" }, @settings)
     continue_research
+    say("Bless on the #{item[:name]} you bought failed; it stays unblessed.") unless blessed
   end
 
   def purchase_method_whitelist
@@ -424,10 +557,18 @@ class TheurgyActions
     )
   end
 
+  # Runs one commune, after checking its items are still there. An item
+  # used up (see #item_used_up?) drops the commune for the run with a
+  # message naming the item (and the spell that could have stood in for
+  # it): supplies are only bought at startup, so it won't come back.
+  #
+  # @param commune [Hash] a planned commune (:name, :method, :items)
+  # @return [Boolean] true when the commune went through
   def perform_commune(commune)
     DRCI.stow_hands
     # Recheck item presence since supplies may have been used up.
-    return false if commune[:items].any? { |i| count(i).zero? }
+    missing = commune[:items].find { |i| item_used_up?(i) }
+    return drop_commune_for_run(commune[:name], missing_item_reason(missing[:name], missing[:without])) if missing
 
     send(commune[:method])
   end
@@ -471,13 +612,18 @@ class TheurgyActions
     match == 'You feel warmth spread throughout your body'
   end
 
+  # Offers Truffenyi taffelberries from the supply container or, without
+  # them, a drink conjured with Glythtide's Gift. With neither, drops the
+  # commune for the run with a message.
+  #
+  # @return [Boolean] true when Truffenyi answered (an orb was received)
   def commune_truffenyi
     DRCI.stow_hands
     offered_item = nil
-    if DRCI.inside?('taffelberries', @theurgy_supply_container)
+    if in_supply_container?('taffelberries', without: "Glythtide's Gift")
       offered_item = 'taffelberries'
       DRCI.get_item_safe('taffelberries', @theurgy_supply_container)
-    elsif DRSpells.known_spells.include? 'Glythtide\'s Gift'
+    elsif spell_known?("Glythtide's Gift")
       complete_or_interrupt_research
       # Only the game's own lines, not other players' speech or ESP: no
       # quote before the chuckle, and the hands-full reply starts the line.
@@ -498,7 +644,7 @@ class TheurgyActions
 
       continue_research
     else
-      return false
+      return drop_commune_for_run(:truffenyi, missing_item_reason('taffelberries', "Glythtide's Gift"))
     end
     DRC.bput('commune truffenyi',
              'completed this commune too recently',
@@ -519,19 +665,30 @@ class TheurgyActions
     false
   end
 
+  # Sprinkles holy oil (from the supply container, or plain oil blessed on
+  # the spot) and communes with Kertigen. Without holy oil or Bless, drops
+  # the commune for the run with a message; a Bless that fails says so and
+  # skips this attempt.
+  #
+  # @return [Boolean] true when Kertigen answered
   def commune_kertigen
-    if DRCI.inside?('holy oil', @theurgy_supply_container)
+    if in_supply_container?('holy oil', without: 'Bless')
       DRCI.get_item_safe('holy oil', @theurgy_supply_container)
-    elsif DRSpells.known_spells.include? 'Bless'
+    elsif spell_known?('Bless')
       DRCI.get_item_safe('some oil', @theurgy_supply_container)
       complete_or_interrupt_research
-      DRCA.cast_spell({ 'abbrev'    => 'bless',
-                        'mana'      => 1,
-                        'prep_time' => 2,
-                        'cast'      => 'cast oil' }, @settings)
+      blessed = DRCA.cast_spell({ 'abbrev'    => 'bless',
+                                  'mana'      => 1,
+                                  'prep_time' => 2,
+                                  'cast'      => 'cast oil' }, @settings)
       continue_research
+      unless blessed
+        say('Bless on the oil failed; skipping the Kertigen commune.')
+        DRCI.stow_hands
+        return false
+      end
     else
-      return false
+      return drop_commune_for_run(:kertigen, missing_item_reason('holy oil', 'Bless'))
     end
 
     if DRC.right_hand.include? 'holy oil'
@@ -543,7 +700,7 @@ class TheurgyActions
                        'completed this commune too recently',
                        'you have attempted a commune too recently in the past',
                        'The thick smell of ozone fills your nostrils')
-      return match =~ /ozone/
+      return match.include?('ozone')
     else
       DRCI.stow_hands
       return false
@@ -773,7 +930,18 @@ class TheurgyActions
     true
   end
 
+  # Blesses a wine from the supply container and pours it on the altar or
+  # prayer mat. Needs Bless: without it, refuses before walking; when Bless
+  # fails, puts the wine back unpoured (unblessed wine on a mat does nothing).
+  #
+  # @return [Boolean, nil] true when poured; false when Bless is unknown or
+  #   fails; nil when the wine can't be got
   def wine
+    unless spell_known?('Bless')
+      say(WINE_WITHOUT_BLESS)
+      return false
+    end
+
     walk_to_altar_or_prayer_mat
     return unless DRCI.get_item?("wine", @theurgy_supply_container)
 
@@ -782,11 +950,18 @@ class TheurgyActions
       DRC.bput("kneel #{@prayer_mat}", 'You humbly kneel')
     end
     complete_or_interrupt_research
-    DRCA.cast_spell({ 'abbrev'    => 'bless',
-                      'mana'      => 1,
-                      'prep_time' => 2,
-                      'cast'      => "cast my wine" }, @settings)
+    blessed = DRCA.cast_spell({ 'abbrev'    => 'bless',
+                                'mana'      => 1,
+                                'prep_time' => 2,
+                                'cast'      => "cast my wine" }, @settings)
     continue_research
+    unless blessed
+      say("Bless on the wine failed; not pouring it, it goes back in your #{@theurgy_supply_container}.")
+      DRC.fix_standing
+      DRCI.put_away_item?('wine', @theurgy_supply_container)
+      return false
+    end
+
     DRC.bput("pour wine on #{@prayer_mat || 'altar'}",
              'You quietly pour', 'Pour what')
     DRC.fix_standing
@@ -888,6 +1063,8 @@ class TheurgyActions
 end
 
 class Theurgy
+  VERSION = '1.0.0'
+
   def pray
     waitrt?
     if @favor_god
@@ -898,7 +1075,10 @@ class Theurgy
     waitrt?
   end
 
+  # Announces the version, registers the commune flags, then prays, shops
+  # and works through the planned rituals and communes.
   def initialize
+    DRC.message("== Theurgy v#{Theurgy::VERSION} ==")
     settings = get_settings
 
     @favor_god = settings.favor_god
