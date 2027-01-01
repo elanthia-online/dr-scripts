@@ -2742,22 +2742,29 @@ class TheurgyActions
   end
 
   # Buys one supply up to its target at its shop and puts each one bought in
-  # the supply container. Incense first throws away the burnt stack
-  # ({#throw_away_burnt_incense}). Once at the shop, says when it is bought
-  # unblessed ({#unblessed_purchase?}). Says why and buys no more of it when the
+  # the supply container. Incense is bought as if the burnt stack were
+  # already replaced ({#count_to_buy_against}), and that stack is thrown
+  # away ({#throw_away_burnt_incense}) only once the first incense bought
+  # is in the supply container, so a walk, a purchase or a PUT that fails
+  # leaves the burnt stack where it was, for the incense ritual to light.
+  # Once at the shop, says when it is bought unblessed
+  # ({#unblessed_purchase?}). Says why and buys no more of it when the
   # shop can't be walked to, a purchase puts none in hand
   # ({#buy_into_hand}), or what was bought can't be put away
   # ({#stow_bought}).
   #
   # @param item [Hash] the supply, as in @item_info; its :count grows by
-  #   what was bought
+  #   what was bought (incense: less the burnt stack's parts once it is
+  #   thrown away)
   # @return [void]
   # @note Sends the walk, each purchase (and Bless), and the GET, COMBINE
-  #   and PUT that stow it.
+  #   and PUT that stow it; for incense, the TAP for burnt incense with no
+  #   startup read, and the burnt stack's GET and disposal after the
+  #   first one is stowed.
   def buy_supply(item)
     shop = item[:shop]
-    throw_away_burnt_incense(item) if item[:name] == 'incense'
-    needed = purchases_needed(item)
+    replaces_burnt = item[:name] == 'incense'
+    needed = purchases_needed(item, count_to_buy_against(item))
     return if needed.zero?
 
     unless safe_walk_to(shop['id'])
@@ -2772,8 +2779,41 @@ class TheurgyActions
       break unless ref && stow_bought(item, ref)
 
       bought += 1
+      throw_away_burnt_incense(item) if replaces_burnt && bought == 1
     end
     item[:count] += bought * (item[:stackable] ? item[:parts] : 1)
+  end
+
+  # What a supply's purchases are counted against at the shop: for incense
+  # with a burnt stack in the supply container ({#burnt_incense_in_supply?}),
+  # its count less the burnt stacks' parts ({#count_before_buying}, as
+  # {#shopping_copper} priced it), as the incense bought replaces them;
+  # otherwise its count.
+  #
+  # @param item [Hash] the supply, as in @item_info (uses :name, :count)
+  # @return [Integer] zero or more
+  # @note Sends the TAP of {#burnt_incense_in_supply?} for incense with no
+  #   startup read.
+  def count_to_buy_against(item)
+    return item[:count] unless item[:name] == 'incense' && burnt_incense_in_supply?
+
+    count_before_buying(item)
+  end
+
+  # Whether burnt incense may be in the supply container, so a GET of
+  # "incense" by name could take it: with a startup read, whether it lists
+  # a burnt stack there that no get found gone ({#supply_ids}); with no
+  # read, as the throw-away left it ({#throw_away_burnt_incense}), else a
+  # TAP for burnt incense there, once a run (as {#get_incense} taps).
+  #
+  # @return [Boolean]
+  # @note Sends TAP the first time with no startup read.
+  def burnt_incense_in_supply?
+    ids = supply_ids('burnt incense')
+    return ids.any? if ids
+
+    @burnt_incense_in_supply = DRCI.inside?('burnt incense', supply_ref) if @burnt_incense_in_supply.nil?
+    @burnt_incense_in_supply
   end
 
   # Buys one of a supply ({#buy_single_supply}) and gives how to name it in
@@ -2815,9 +2855,10 @@ class TheurgyActions
   # Puts a supply just bought in the supply container. A stackable one
   # (incense, oil) is first combined with the stack already there
   # ({#fetch_stack}), so the bless of the next purchase doesn't take the
-  # wrong one and the parts stay in one stack. No log holds a COMBINE that
-  # worked for incense or oil, so the hands decide: both still held means
-  # it didn't. Says why when the stack can't be got or the COMBINE leaves
+  # wrong one and the parts stay in one stack. COMBINE's reply is not
+  # what decides ("You combine a stick of fragrant incense with a stick of
+  # fragrant incense.", player log, 2026-12-30; no log holds one for oil):
+  # the hands do, and both still held means it didn't. Says why when the stack can't be got or the COMBINE leaves
   # both in hand (each goes back as a stack of its own), and when a PUT
   # fails ({#put_back}). COMBINE's refusal ({COMBINE_REFUSED}) with a hand
   # free means one of the two is not in hand: says so, puts back the one
@@ -2885,8 +2926,11 @@ class TheurgyActions
   # put back after the last purchase, by the id it went back with; else the
   # stacks the startup read lists in the supply container (not burnt
   # incense, which isn't combined with); else, with no read, by name when
-  # the startup count found some. Never by name once a burnt incense stack
-  # couldn't be thrown away ({#burnt_incense_in_the_way}). Sends nothing
+  # the startup count found some. Incense is never got by name while burnt
+  # incense may be in the supply container ({#burnt_incense_in_supply?}:
+  # before the burnt stack is thrown away, or when it couldn't be), as the
+  # GET could take the burnt stack: only by id then, and with no id to get
+  # it by it isn't combined ({#burnt_incense_in_the_way}). Sends nothing
   # when there is none to get.
   # Says why when there is one but it can't be got: both hands are full
   # (nothing is sent), or the GET failed.
@@ -2904,9 +2948,15 @@ class TheurgyActions
             stack_ids(item)
           end
     return nil unless last || (ids.nil? ? item[:count].positive? : ids.any?)
-    return burnt_incense_in_the_way(name) if @burnt_incense_kept && name == 'incense' && Array(ids).empty?
 
-    stack = fetch_supply(name, ids: ids)
+    by_id_only = name == 'incense' && burnt_incense_in_supply?
+    return burnt_incense_in_the_way(name) if by_id_only && Array(ids).empty?
+
+    stack = if by_id_only
+              get_by_id(ids) { taken_record(name) }&.tap { |ref| took_out(ref, name) }
+            else
+              fetch_supply(name, ids: ids)
+            end
     return stack if stack
 
     where = "your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
@@ -2919,16 +2969,16 @@ class TheurgyActions
     nil
   end
 
-  # Says why the incense bought isn't combined: the burnt stack couldn't be
-  # thrown away ({#throw_away_burnt_incense}), and the stack to combine with
-  # could only be got by name, which could take the burnt one. Sends
-  # nothing.
+  # Says why the incense bought isn't combined: burnt incense may be in the
+  # supply container ({#burnt_incense_in_supply?}: not thrown away yet, or
+  # it couldn't be), and the stack to combine with could only be got by
+  # name, which could take the burnt one. Sends nothing.
   #
   # @param name [String] the supply ("incense")
   # @return [nil]
   def burnt_incense_in_the_way(name)
-    say("not combining the #{name} you bought: the burnt incense wasn't thrown away, and a GET of the #{name} by name " \
-        'could take it; it goes in as a stack of its own.')
+    say("not combining the #{name} you bought: burnt incense may be in your #{@theurgy_supply_container} " \
+        "(#{SUPPLY_SETTING}), and a GET of the #{name} by name could take it; it goes in as a stack of its own.")
     nil
   end
 
@@ -2966,18 +3016,23 @@ class TheurgyActions
     @restocked ||= {}
   end
 
-  # Throws away the burnt incense stack before new incense is bought, so
-  # the new incense isn't combined with it ({#get_burnt_incense}), and then
-  # takes its parts out of the count; the other stacks' parts stay. With a
-  # read the count is by id, so the burnt stack's parts ({#stack_parts}) are
-  # measured before it goes: a COUNT by its id after the disposal finds
-  # nothing. With no read the count was by name ({#count_by_name}), and the
-  # burnt stack may be any part of it, so the incense counts none, as
-  # {#count_before_buying} priced it, even when the get by name gave the
-  # stack an id. When the burnt stack is still in hand after
-  # DRCI.dispose_trash, puts it back and says so (or that the PUT failed),
-  # and its parts still count; the incense bought is then never combined
-  # with a stack got by name ({#fetch_stack}), which could be the burnt one.
+  # Throws away the burnt incense stack once the first incense bought is in
+  # the supply container ({#buy_supply}), so a failed walk, purchase or PUT
+  # never leaves the character with none, and the new incense is never
+  # combined with it ({#fetch_stack} gets incense only by id until then).
+  # Tries nothing when no burnt incense is there ({#burnt_incense_in_supply?});
+  # the hands are as they were before the purchase, so the GET has the
+  # hand the purchase used ({#get_burnt_incense}). Then takes its parts out
+  # of the count; the other stacks' parts stay. With a read the count is by
+  # id, so the burnt stack's parts ({#stack_parts}) are measured before it
+  # goes: a COUNT by its id after the disposal finds nothing. With no read
+  # the count was by name ({#count_by_name}), and the burnt stack may be
+  # any part of it, so the incense counts none, as {#count_before_buying}
+  # priced it, even when the get by name gave the stack an id. When the
+  # burnt stack is still in hand after DRCI.dispose_trash, puts it back and
+  # says so (or that the PUT failed), and its parts still count; the
+  # incense bought is then never combined with a stack got by name
+  # ({#fetch_stack}), which could be the burnt one.
   #
   # @param item [Hash] the incense, as in @item_info; :count less the burnt
   #   stack's parts (never below 0) when it is gone
@@ -2985,14 +3040,17 @@ class TheurgyActions
   # @note Sends GET, COUNT (by id, unless counted already), the disposal's
   #   commands, and PUT when it stays.
   def throw_away_burnt_incense(item)
+    return unless burnt_incense_in_supply?
+
     counted_by_id = !supply_ids('burnt incense').nil?
     burnt = get_burnt_incense
+    @burnt_incense_in_supply = false
     return unless burnt
 
     parts = stack_parts(burnt.delete_prefix('#')) if counted_by_id && burnt.start_with?('#')
     DRCI.dispose_trash('burnt incense')
     if DRCI.in_hands?(burnt)
-      @burnt_incense_kept = true
+      @burnt_incense_in_supply = true
       where = "your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
       say("couldn't throw away the burnt incense; #{put_supply(burnt) ? "it goes back in #{where}" : "it stays in hand: it couldn't be put in #{where}"}.")
       return
@@ -3049,10 +3107,11 @@ class TheurgyActions
   # A supply's count as #buy_supplies will see it at the shop, at most:
   # incense less the parts of each burnt stack the startup read lists in
   # the supply container ({#stack_parts}), as those parts were in the count
-  # and the burnt stack is thrown away first ({#throw_away_burnt_incense},
-  # which throws away one: with more, this counts fewer than there will be,
-  # never more); none with no read, where a burnt stack may be any part of
-  # the count. Any other supply, its count.
+  # and the incense bought replaces the burnt stack
+  # ({#count_to_buy_against}; {#throw_away_burnt_incense} then throws away
+  # one: with more, this counts fewer than there will be, never more); none
+  # with no read, where a burnt stack may be any part of the count. Any
+  # other supply, its count.
   #
   # @param item [Hash] the supply, as in @item_info (uses :name, :count)
   # @return [Integer] zero or more
@@ -5780,8 +5839,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.29 ==").
-  VERSION = '1.0.29'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.30 ==").
+  VERSION = '1.0.30'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
