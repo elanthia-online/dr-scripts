@@ -5283,7 +5283,10 @@ class AbilityProcess
     @battle_cries = settings.battle_cries
     echo("  @battle_cries: #{@battle_cries}") if $debug_mode_ct
 
-    @battle_cry_cycle = settings.battle_cry_cycle || @battle_cries.map { |battle_cry| battle_cry['name'] }
+    # An unset battle_cry_cycle arrives as [] (profiles/base-empty.yaml), not nil: either way
+    # the cries go round in their battle_cries order, as profiles/base.yaml documents.
+    @battle_cry_cycle = Array(settings.battle_cry_cycle)
+    @battle_cry_cycle = @battle_cries.map { |battle_cry| battle_cry['name'] } if @battle_cry_cycle.empty?
     echo("  @battle_cry_cycle: #{@battle_cry_cycle}") if $debug_mode_ct
 
     @battle_cry_cooldown = settings.battle_cry_cooldown
@@ -5865,7 +5868,8 @@ class AbilityProcess
   # target_enemy noun when it sets one, any creature otherwise, as long as it is live, hostile,
   # not ignored, not hidden and named (CTTargets.pickable); and when the creature count from
   # game_state.npcs is within its min_threshold and max_threshold. Of the ready cries, the
-  # first in battle_cry_cycle is used. With roar_helm_noun set, the character screams into the
+  # first in battle_cry_cycle is used; with battle_cry_cycle unset or empty, the cycle is the
+  # battle_cries order. With roar_helm_noun set, the character screams into the
   # helm once before the cry. The creature is picked again right before the cry goes out
   # (CTTargets.at_live), since the scream takes time; when it is gone by then, nothing more
   # is sent this tick.
@@ -5928,7 +5932,8 @@ class AbilityProcess
     end
 
     # Move past the cry just used, so the next one is the cry after it.
-    # A nameless cry picked with an empty cycle is not in it: nothing to move.
+    # A nameless cry picked because no named cry in the cycle was ready may not be in it:
+    # nothing to move then.
     used_at = @battle_cry_cycle.index(battle_cry_name)
     @battle_cry_cycle.rotate!(used_at + 1) if used_at
   end
