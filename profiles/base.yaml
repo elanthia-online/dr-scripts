@@ -276,7 +276,9 @@ dance_actions:
   - weave
 
 # how many times to retry a failed analyze when using Analyze in training_abilities
-# (no holes found, or the creature's id is gone; the first gone id in a tick moves on to the next creature for free, any later one counts)
+# (no holes found, or the creature's id is gone). Each tick has one free pass, shared by a gone creature and one out of reach while
+# another is at melee: the first of either moves on to the next creature for free, any later one counts. A creature out of reach is
+# still engaged when the retries run out.
 combat_analyze_retry_count: 3
 # Empath setting for using script empathylink script for combat. True means you have Hodierna to use that linking method. False means you use the standard linking method.
 has_hodierna: false
