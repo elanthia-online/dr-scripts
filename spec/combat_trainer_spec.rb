@@ -6989,11 +6989,12 @@ RSpec.describe AttackProcess do
         attack = build_attack(firing_check: 2)
         gs = gs_double(thrown_skill?: true, thrown_attack_verb: 'throw', thrown_retrieve_verb: 'get my dart',
                        weapon_name: 'dart', 'loaded=': nil)
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
         sent = game_answers('get my dart' => 'You pick up a dart.')
 
         attack.execute(gs)
 
-        expect(sent).to eq(['throw', 'get my dart'])
+        expect(sent).to eq(['throw #46502818', 'get my dart'])
         expect(gs).to have_received(:loaded=).with(false)
         expect(attack.instance_variable_get(:@firing_check)).to eq(0)
       end
@@ -7448,13 +7449,18 @@ RSpec.describe AttackProcess do
     end
 
     describe '#attack_thrown' do
+      # The throw goes to a live creature by id, last in the command.
+      before(:each) do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
+      end
+
       it "throws with '<verb> left' from the left hand, then sends the retrieve verb" do
         gs = gs_double(thrown_attack_verb: 'throw', offhand?: true, thrown_retrieve_verb: 'get my dart', weapon_name: 'dart')
         sent = game_answers('get my dart' => 'You pick up a dart.')
 
         build_attack.send(:attack_thrown, gs)
 
-        expect(sent).to eq(['throw left', 'get my dart'])
+        expect(sent).to eq(['throw left #46502818', 'get my dart'])
         expect(gs).to have_received(:action_taken)
       end
 
@@ -7464,7 +7470,7 @@ RSpec.describe AttackProcess do
 
         build_attack.send(:attack_thrown, gs)
 
-        expect(sent).to eq(['whip'])
+        expect(sent).to eq(['whip #46502818'])
         expect(gs).to have_received(:action_taken)
       end
 
@@ -7475,7 +7481,7 @@ RSpec.describe AttackProcess do
 
         build_attack.send(:attack_thrown, gs)
 
-        expect(sent).to eq(['lob', 'get my dart', 'get dart'])
+        expect(sent).to eq(['lob #46502818', 'get my dart', 'get dart'])
       end
 
       it 'swaps the invoked weapon back to the left hand when throwing from the left' do
@@ -7484,7 +7490,7 @@ RSpec.describe AttackProcess do
 
         build_attack.send(:attack_thrown, gs)
 
-        expect(sent).to eq(['hurl left', 'invoke', 'swap'])
+        expect(sent).to eq(['hurl left #46502818', 'invoke', 'swap'])
       end
 
       it 'does not swap the invoked weapon when throwing from the right' do
@@ -7493,7 +7499,7 @@ RSpec.describe AttackProcess do
 
         build_attack.send(:attack_thrown, gs)
 
-        expect(sent).to eq(['hurl', 'invoke'])
+        expect(sent).to eq(['hurl #46502818', 'invoke'])
       end
     end
 
@@ -7503,6 +7509,11 @@ RSpec.describe AttackProcess do
     # held the throwing club lying at the thrower's feet), so the name stays the fallback.
     # The ids and names are fixtures in the shape lich-5 gives them.
     describe '#attack_thrown picking the weapon up from the ground by id' do
+      # The throw goes to a live creature by id, last in the command.
+      before(:each) do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502818, 'moradu', 'jeol moradu')])
+      end
+
       # One object on the ground, as GameObj.loot lists it.
       def ground_object(id, noun, name)
         OpenStruct.new(id: id, noun: noun, name: name)
@@ -7518,7 +7529,7 @@ RSpec.describe AttackProcess do
 
         build_attack.send(:attack_thrown, lobbed_dart)
 
-        expect(sent).to eq(['lob', 'get my dart', 'get #38901225'])
+        expect(sent).to eq(['lob #46502818', 'get my dart', 'get #38901225'])
       end
 
       it 'finds a weapon of several words by its whole name, words between: "throwing club" picks up the steel throwing club' do
@@ -7528,7 +7539,7 @@ RSpec.describe AttackProcess do
 
         build_attack.send(:attack_thrown, gs)
 
-        expect(sent).to eq(['lob', 'get my throwing club', 'get #38684527'])
+        expect(sent).to eq(['lob #46502818', 'get my throwing club', 'get #38684527'])
       end
 
       it 'finds the weapon with other words between its own: "light spear" picks up the light steel-tipped spear' do
@@ -7591,7 +7602,7 @@ RSpec.describe AttackProcess do
 
         build_attack.send(:attack_thrown, lobbed_dart)
 
-        expect(sent).to eq(['lob', 'get my dart', 'get dart'])
+        expect(sent).to eq(['lob #46502818', 'get my dart', 'get dart'])
       end
 
       it 'picks the object whose words match, not another of the same noun: "diamondique hhr\'ata" leaves a plain hhr\'ata' do
@@ -7623,7 +7634,7 @@ RSpec.describe AttackProcess do
 
         build_attack.send(:attack_thrown, lobbed_dart)
 
-        expect(sent).to eq(['lob', 'get my dart', 'get dart'])
+        expect(sent).to eq(['lob #46502818', 'get my dart', 'get dart'])
       end
 
       it 'picks the dart up by name when GameObj.loot is nil, before any room object list arrived' do
@@ -7632,7 +7643,7 @@ RSpec.describe AttackProcess do
 
         build_attack.send(:attack_thrown, lobbed_dart)
 
-        expect(sent).to eq(['lob', 'get my dart', 'get dart'])
+        expect(sent).to eq(['lob #46502818', 'get my dart', 'get dart'])
       end
 
       it 'reads the ground again on every throw: the next throw picks up the dart lying there now' do
@@ -7644,7 +7655,7 @@ RSpec.describe AttackProcess do
 
         attack.send(:attack_thrown, lobbed_dart)
 
-        expect(sent).to eq(['lob', 'get my dart', 'get #38901225', 'lob', 'get my dart', 'get #38902000'])
+        expect(sent).to eq(['lob #46502818', 'get my dart', 'get #38901225', 'lob #46502818', 'get my dart', 'get #38902000'])
       end
 
       it "leaves the ground alone when 'get my dart' picks the dart up from your feet" do
@@ -7653,7 +7664,113 @@ RSpec.describe AttackProcess do
 
         build_attack.send(:attack_thrown, lobbed_dart)
 
-        expect(sent).to eq(['lob', 'get my dart'])
+        expect(sent).to eq(['lob #46502818', 'get my dart'])
+      end
+    end
+
+    # The throw names a live creature by id, last in the command, picked right before the
+    # send from the same roster as the other targeted commands. The ids are fixtures.
+    describe '#attack_thrown naming the target id' do
+      def moradu(id, **attrs)
+        Lich::DragonRealms::CreatureInstance.new(id, 'moradu', 'jeol moradu', **attrs)
+      end
+
+      def thrown_dart(**attrs)
+        gs_double(thrown_attack_verb: 'throw', thrown_retrieve_verb: 'get my dart', weapon_name: 'dart', **attrs)
+      end
+
+      it 'passes over a creature the ignored_npcs setting names and throws at the next one' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502829, 'warrior', 'alfar warrior'),
+                                                moradu(46513978)])
+        sent = game_answers('get my dart' => 'You pick up a dart.')
+
+        build_attack.send(:attack_thrown, thrown_dart(ignored_npcs: ['warrior']))
+
+        expect(sent).to eq(['throw #46513978', 'get my dart'])
+      end
+
+      it 'passes over a hidden creature' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513970, statuses: ['hidden']), moradu(46513978)])
+        sent = game_answers('get my dart' => 'You pick up a dart.')
+
+        build_attack.send(:attack_thrown, thrown_dart)
+
+        expect(sent.first).to eq('throw #46513978')
+      end
+
+      it 'passes over a creature flagged dead' do
+        Lich::DragonRealms::Creature._set_room([moradu(46513970, dead: true), moradu(46513978)])
+        sent = game_answers('get my dart' => 'You pick up a dart.')
+
+        build_attack.send(:attack_thrown, thrown_dart)
+
+        expect(sent.first).to eq('throw #46513978')
+      end
+
+      it 'picks the creature again on every throw: the next throw goes to a live one once the first has died' do
+        attack = build_attack
+        Lich::DragonRealms::Creature._set_room([moradu(46513970), moradu(46513978)])
+        sent = game_answers('get my dart' => 'You pick up a dart.')
+        attack.send(:attack_thrown, thrown_dart)
+        Lich::DragonRealms::Creature._set_room([moradu(46513970, dead: true), moradu(46513978)])
+
+        attack.send(:attack_thrown, thrown_dart)
+
+        expect(sent).to eq(['throw #46513970', 'get my dart', 'throw #46513978', 'get my dart'])
+      end
+
+      it 'sends nothing, retrieves nothing and counts no attack when no creature can be picked' do
+        Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(46502829, 'warrior', 'alfar warrior'),
+                                                moradu(46513970, statuses: ['hidden'])])
+        gs = thrown_dart(ignored_npcs: ['warrior'])
+        sent = game_answers
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent).to be_empty
+        expect(gs).not_to have_received(:action_taken)
+      end
+
+      it "sends no 'stow blade' for blades when no creature can be picked" do
+        gs = gs_double(thrown_attack_verb: 'throw', thrown_retrieve_verb: 'get my blades', weapon_name: 'blades')
+        sent = game_answers
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent).to be_empty
+      end
+
+      it 'says why nothing was thrown, only in debug mode' do
+        $debug_mode_ct = true
+        game_answers
+
+        build_attack.send(:attack_thrown, thrown_dart)
+
+        expect(displayed_messages).to include('attack_thrown: no creature to throw at by id')
+      ensure
+        $debug_mode_ct = false
+      end
+
+      it 'sends no whip and counts no attack when no creature can be picked' do
+        gs = gs_double(thrown_attack_verb: 'whip', thrown_retrieve_verb: 'get my leather whip', weapon_name: 'leather whip')
+        sent = game_answers
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent).to be_empty
+        expect(gs).not_to have_received(:action_taken)
+      end
+
+      # 'What are you trying to' is the script's own pattern; the game's reply to a throw at
+      # a dead or departed id has not been seen, so no reply sends the throw on to another
+      # creature.
+      it "does not throw again at another creature after a 'What are you trying to' reply" do
+        Lich::DragonRealms::Creature._set_room([moradu(46513970), moradu(46513978)])
+        sent = game_answers('throw #46513970' => 'What are you trying to', 'get my dart' => 'You pick up a dart.')
+
+        build_attack.send(:attack_thrown, thrown_dart)
+
+        expect(sent).to eq(['throw #46513970', 'get my dart'])
       end
     end
 
