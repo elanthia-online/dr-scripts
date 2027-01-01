@@ -483,6 +483,45 @@ RSpec.describe Pick do
       expect(messages.last).to include('Unrecognized item')
       expect(disposed_items).to include('rock')
     end
+
+    # A lootable written as a Regexp (a !ruby/regexp entry in loot_additions)
+    # keeps every item whose name it matches; a string entry is looked for in
+    # the name, as before.
+    context 'with a Regexp lootable for items made of senci or tyrium' do
+      let(:by_material) { /\b(?:senci|tyrium)\b/i }
+
+      it 'keeps a senci nugget the Regexp matches' do
+        instance = build_instance(loot_nouns: ['coin', by_material])
+        allow(instance).to receive(:stow_gem)
+        allow(DRC).to receive(:bput).and_return('You get a senci nugget from inside')
+
+        instance.send(:loot_item, 'nugget', 'strongbox')
+
+        expect(instance).to have_received(:stow_gem).with('nugget')
+        expect(disposed_items).to be_empty
+      end
+
+      it 'throws away a copper nugget the Regexp does not match' do
+        instance = build_instance(loot_nouns: ['coin', by_material])
+        allow(instance).to receive(:stow_gem)
+        allow(DRC).to receive(:bput).and_return('You get a copper nugget from inside')
+
+        instance.send(:loot_item, 'nugget', 'strongbox')
+
+        expect(instance).not_to have_received(:stow_gem)
+        expect(disposed_items).to include('nugget')
+      end
+
+      it 'still keeps an item a string entry names (unchanged): "coin" keeps a bronze coin' do
+        instance = build_instance(loot_nouns: [by_material, 'coin'])
+        allow(instance).to receive(:stow_gem)
+        allow(DRC).to receive(:bput).and_return('You get a bronze coin from inside')
+
+        instance.send(:loot_item, 'coin', 'strongbox')
+
+        expect(instance).to have_received(:stow_gem).with('coin')
+      end
+    end
   end
 
   # ---------------------------------------------------------------------------

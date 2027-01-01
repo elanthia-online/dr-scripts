@@ -1436,6 +1436,16 @@ RSpec.describe GameState, 'readers and helpers' do
       expect(game_state.lootable?('BOLT')).to be false
       expect(game_state.lootable?('arrow')).to be true
     end
+
+    # A !ruby/regexp loot_additions entry names no item; the objects it finds
+    # are checked by their nouns instead.
+    it 'takes a Regexp lootable as lootable, even once a noun it matches is marked' do
+      game_state = profile_game_state(profile_settings)
+
+      game_state.unlootable('nugget')
+
+      expect(game_state.lootable?(/\b(?:senci|tyrium)\b/i)).to be true
+    end
   end
 
   describe '#use_stealth?' do
@@ -23635,6 +23645,112 @@ RSpec.describe LootProcess do
         loot_with_replies(instance, build_game_state)
 
         expect(sent).to eq([])
+      end
+    end
+
+    # A loot_additions entry written with the !ruby/regexp tag is a Regexp in
+    # the lootables list: "any item made of these materials". It names no
+    # item, so it takes the GameObj.loot objects whose names it matches, each
+    # by id and looted as its noun, and never sends a stow by name.
+    context 'with a Regexp lootable for items made of senci or tyrium' do
+      let(:by_material) { /\b(?:senci|tyrium)\b/i }
+
+      it 'stows each object on the ground whose name the Regexp matches, by its id, and leaves the others' do
+        room_holds(ground_item('38900536', 'senci nugget'), ground_item('38900810', 'copper nugget'),
+                   ground_item('38901225', 'smooth tyrium stone'))
+        instance = build_loot_process(lootables: [by_material])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900536', 'stow #38901225'])
+      end
+
+      it 'sends no stow by name for the copies only DRRoom.room_objs lists past the cut' do
+        $room_loot = [ground_item('38900536', 'senci nugget')]
+        DRRoom.room_objs = ['senci nugget', 'senci bar', 'tyrium stone']
+        instance = build_loot_process(lootables: [by_material])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900536'])
+      end
+
+      it 'sends nothing when GameObj.loot links nothing, though DRRoom.room_objs lists a match' do
+        $room_loot = []
+        DRRoom.room_objs = ['senci nugget']
+        instance = build_loot_process(lootables: [by_material])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq([])
+      end
+
+      it 'stows an object a string entry and the Regexp both find once, the string entry first' do
+        room_holds(ground_item('38900536', 'senci nugget'))
+        instance = build_loot_process(lootables: ['nugget', by_material])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900536'])
+      end
+
+      it 'stows an object the Regexp and a string entry both find once, the Regexp first' do
+        room_holds(ground_item('38900536', 'senci nugget'))
+        instance = build_loot_process(lootables: [by_material, 'nugget'])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900536'])
+      end
+
+      it 'stows string entries as before beside it: by id, in list order' do
+        room_holds(ground_item('38900536', 'senci nugget'), ground_item('38900810', 'tiny pink sapphire'))
+        instance = build_loot_process(lootables: ['sapphire', by_material])
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38900810', 'stow #38900536'])
+      end
+
+      it 'still skips nil and blank entries beside it' do
+        room_holds(ground_item('38900536', 'senci nugget'))
+        instance = build_loot_process(lootables: [nil, '', '  ', by_material])
+
+        expect { loot_with_replies(instance, build_game_state) }.not_to raise_error
+        expect(sent).to eq(['stow #38900536'])
+      end
+
+      it 'leaves an object whose noun GameState marked unlootable, and still stows the rest' do
+        room_holds(ground_item('38900536', 'senci nugget'), ground_item('38901225', 'smooth tyrium stone'))
+        instance = build_loot_process(lootables: [by_material])
+        game_state = build_game_state
+        allow(game_state).to receive(:lootable?) { |item| item != 'nugget' }
+
+        loot_with_replies(instance, game_state)
+
+        expect(sent).to eq(['stow #38901225'])
+      end
+
+      it 'drops the object by id on a full container and marks its noun, not the Regexp, unlootable' do
+        room_holds(ground_item('38900536', 'senci nugget'))
+        instance = build_loot_process(lootables: [by_material])
+        game_state = build_game_state
+
+        loot_with_replies(instance, game_state, 'stow #38900536' => "There isn't any more room in the backpack for that.") do |command|
+          Flags['container-full'] = true if command == 'stow #38900536'
+        end
+
+        expect(sent).to eq(['stow #38900536', 'drop #38900536'])
+        expect(game_state).to have_received(:unlootable).with('nugget').once
+      end
+
+      it 'leaves a strongbox it matches on the ground once box_loot_limit is reached, as the box noun would' do
+        room_holds(ground_item('38900536', 'senci strongbox'), ground_item('38901225', 'senci nugget'))
+        instance = build_loot_process(lootables: [by_material], box_nouns: ['strongbox'], box_loot_limit: 30, current_box_count: 30)
+
+        loot_with_replies(instance, build_game_state)
+
+        expect(sent).to eq(['stow #38901225'])
       end
     end
   end

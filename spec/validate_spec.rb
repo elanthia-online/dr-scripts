@@ -783,4 +783,92 @@ RSpec.describe DRYamlValidator do
       expect($warn_msgs).to be_empty
     end
   end
+
+  # loot_additions takes item names as text and, with the !ruby/regexp tag,
+  # Regexps that match item names as patterns. A text entry written as a
+  # pattern matches no item, so validate warns about it and shows the tagged
+  # form.
+  describe '#assert_that_loot_additions_strings_are_not_regexps' do
+    let(:instance) { build }
+
+    # The entries as a profile's YAML gives them, so the Regexp is the object
+    # the !ruby/regexp tag makes.
+    def additions(yaml)
+      OpenStruct.new(loot_additions: YAML.unsafe_load("loot_additions:\n#{yaml}")['loot_additions'])
+    end
+
+    it 'accepts a !ruby/regexp entry without a warning' do
+      settings = additions("  - !ruby/regexp '/\\b(?:senci|telothian|tyrium)\\b/i'\n  - nugget\n")
+
+      instance.assert_that_loot_additions_strings_are_not_regexps(settings)
+
+      expect(settings.loot_additions.first).to be_a(Regexp)
+      expect($warn_msgs).to be_empty
+    end
+
+    it 'warns about a text entry written as a regular expression and shows the !ruby/regexp form' do
+      instance.assert_that_loot_additions_strings_are_not_regexps(additions("  - '(?:senci|tyrium) \\w+'\n  - nugget\n"))
+
+      expect($warn_msgs.size).to eq(1)
+      expect($warn_msgs.join).to include("'(?:senci|tyrium) \\w+'").and include("!ruby/regexp '/(?:senci|tyrium) \\w+/i'")
+    end
+
+    # The suggested line is copied into a profile, so it must load as the Regexp it
+    # names, apostrophes and backslashes included.
+    it 'suggests a line that loads as the Regexp it names, even with an apostrophe in the entry' do
+      instance.assert_that_loot_additions_strings_are_not_regexps(OpenStruct.new(loot_additions: ["ju'ladan oil|tooth", '(?:senci|tyrium) \\w+']))
+
+      lines = $warn_msgs.map { |message| message[%r{- !ruby/regexp '/.*/i'}] }
+      loaded = lines.map { |line| YAML.unsafe_load("loot_additions:\n  #{line}\n")['loot_additions'].first }
+
+      expect(loaded).to all(be_a(Regexp))
+      expect(loaded.first).to match("ju'ladan oil").and match('tooth')
+      expect(loaded.last).to match('senci shard')
+    end
+
+    it 'warns about an alternation alone: "senci|tyrium"' do
+      instance.assert_that_loot_additions_strings_are_not_regexps(OpenStruct.new(loot_additions: ['senci|tyrium']))
+
+      expect($warn_msgs.join).to include("'senci|tyrium'")
+    end
+
+    it 'does not warn about plain item names, hyphens, apostrophes and parentheses included' do
+      names = ['nugget', 'yellowed ivory wolf tooth', 'blow-dart', "dragon's tear", 'sapphire (cut)']
+
+      instance.assert_that_loot_additions_strings_are_not_regexps(OpenStruct.new(loot_additions: names))
+
+      expect($warn_msgs).to be_empty
+    end
+
+    it 'does not raise when loot_additions is unset' do
+      expect { instance.assert_that_loot_additions_strings_are_not_regexps(OpenStruct.new) }.not_to raise_error
+      expect($warn_msgs).to be_empty
+    end
+  end
+
+  describe '#assert_that_sell_loot_metals_and_stones_is_correct' do
+    let(:instance) { build }
+
+    def settings(loot_additions)
+      OpenStruct.new(sell_loot_metals_and_stones: true, sell_loot_metals_and_stones_container: 'sack', loot_additions: loot_additions)
+    end
+
+    it 'does not warn when a !ruby/regexp entry matches nugget' do
+      instance.assert_that_sell_loot_metals_and_stones_is_correct(settings([/\b(?:nugget|bar)\b/]))
+
+      expect($warn_msgs).to be_empty
+    end
+
+    it 'warns when no entry names or matches nugget or bar, a Regexp entry included' do
+      instance.assert_that_sell_loot_metals_and_stones_is_correct(settings([/\bsenci\b/, 'sapphire']))
+
+      expect($warn_msgs.join).to include('"nugget" and "bar"')
+    end
+
+    it 'does not warn when the text entry "bar" is listed (unchanged)' do
+      instance.assert_that_sell_loot_metals_and_stones_is_correct(settings(['bar']))
+
+      expect($warn_msgs).to be_empty
+    end
+  end
 end
