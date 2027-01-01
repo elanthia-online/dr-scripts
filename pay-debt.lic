@@ -3,6 +3,21 @@
 =end
 
 class PayDebt
+  # Parses the arguments, reads the settings and pays the debt owed in the
+  # province given, else in the hometown's province; with `sack`, then
+  # collects the sack of confiscated items from that town's guard house.
+  #
+  # Any other argument names a settings file, as in tithe:
+  # `;pay-debt hunting` also reads <Character>-hunting.yaml, so the
+  # hometown, bank and coins it pays with are that profile's. tithe passes
+  # its own settings files on, so a `;tithe hunting` run pays the debt owed
+  # in the hunting profile's hometown, not the default profile's.
+  #
+  # @return [PayDebt]
+  # @raise [SystemExit] when an argument is neither `sack`, a province nor
+  #   a settings file (the help is shown first), or the debt cannot be paid
+  # @note Sends WEALTH, the bank and EXCHANGE commands, PAY and GET, and
+  #   walks, as each step needs them.
   def initialize
     arg_definitions = [
       [
@@ -11,10 +26,21 @@ class PayDebt
       ]
     ]
 
-    args = parse_args(arg_definitions)
+    args = parse_args(arg_definitions, true)
+
+    # get_settings skips a missing file, so a mistyped province
+    # (`;pay-debt zolren`) would otherwise be read as a settings file, ignored,
+    # and the hometown's debt paid instead. Stop, as the argument check did
+    # before settings files were taken.
+    unknown = args.flex.reject { |word| settings_file_exists?(word) }
+    unless unknown.empty?
+      DRC.message("pay-debt: not a province or a settings file: #{unknown.join(', ')}")
+      display_args(arg_definitions)
+      exit
+    end
 
     Flags.add('debt-collector', 'With a resigned sigh, you hand your coins to the collector.', 'A town official approaches you.')
-    @settings = get_settings
+    @settings = get_settings(args.flex)
     town_data = get_data('town')
 
     forf = { town_data['Hibarnhvidar']['debt_office']['id'] => 'Hibarnhvidar', town_data['Boar Clan']['debt_office']['id'] => 'Boar Clan' }
@@ -47,6 +73,18 @@ class PayDebt
 
     DRCT.walk_to(@debt_town_info['guard_house']['id'])
     DRC.bput("get #{checkname} sack", 'you reach for your sack')
+  end
+
+  # Whether <Character>-<word>.yaml exists where Lich reads settings files:
+  # the profiles folder, or the game-instance folder under DATA_DIR.
+  #
+  # @param word [String] a script argument
+  # @return [Boolean]
+  def settings_file_exists?(word)
+    name = "#{checkname}-#{word}.yaml"
+    dirs = [File.join(SCRIPT_DIR, 'profiles')]
+    dirs << File.join(DATA_DIR, XMLData.game) if defined?(DATA_DIR) && XMLData.game
+    dirs.any? { |dir| File.exist?(File.join(dir, name)) }
   end
 
   def pay_debt(debt_town)

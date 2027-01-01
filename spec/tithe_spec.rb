@@ -96,7 +96,7 @@ RSpec.describe TitheActions do
 
       tithe.send(:initialize)
 
-      expect(shown.first).to eq('== Tithe v1.0.2 ==')
+      expect(shown.first).to eq('== Tithe v1.0.3 ==')
     end
   end
 
@@ -207,7 +207,7 @@ RSpec.describe TitheActions do
 
       tithe.send(:initialize)
 
-      expect(DRC).not_to have_received(:wait_for_script_to_complete).with('pay-debt')
+      expect(DRC).not_to have_received(:wait_for_script_to_complete).with('pay-debt', anything)
       expect(DRCM).not_to have_received(:withdraw_exact_amount?)
     end
 
@@ -274,7 +274,7 @@ RSpec.describe TitheActions do
       DRStats.guild = 'Cleric'
       $test_settings = OpenStruct.new(hometown: 'Shard', tithe: true)
       order = []
-      allow(DRC).to receive(:wait_for_script_to_complete).with('pay-debt') { order << :pay_debt }
+      allow(DRC).to receive(:wait_for_script_to_complete).with('pay-debt', anything) { order << :pay_debt }
       allow(DRCM).to receive(:withdraw_exact_amount?) { order << :withdraw }
 
       tithe.send(:initialize)
@@ -286,7 +286,7 @@ RSpec.describe TitheActions do
       DRStats.guild = 'Cleric'
       $test_settings = OpenStruct.new(hometown: 'Shard', tithe: true)
       order = []
-      allow(DRC).to receive(:wait_for_script_to_complete).with('pay-debt') { order << :pay_debt }
+      allow(DRC).to receive(:wait_for_script_to_complete).with('pay-debt', anything) { order << :pay_debt }
       allow(DRCM).to receive(:debt) { order << :debt; 0 }
       allow(DRCM).to receive(:withdraw_exact_amount?) { order << :withdraw }
 
@@ -294,6 +294,20 @@ RSpec.describe TitheActions do
 
       expect(order).to eq(%i[pay_debt debt withdraw])
       expect(DRCM).to have_received(:debt).with('Shard')
+    end
+
+    # dr-scripts#8666: pay-debt read the default profile's hometown, not the
+    # one `;tithe hunting` tithes in. spec/pay_debt_spec.rb checks pay-debt's side.
+    it 'passes the settings files it was started with on to pay-debt' do
+      DRStats.guild = 'Cleric'
+      $test_settings = OpenStruct.new(hometown: 'Shard', tithe: true)
+      $parse_args_model = true
+      $script_vars = ArgParserModel.script_vars('force hunting')
+
+      tithe.send(:initialize)
+
+      expect($settings_called_with).to eq(['hunting'])
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('pay-debt', ['hunting'])
     end
 
     context 'with fang_cove_override_town and a debt owed only there' do
