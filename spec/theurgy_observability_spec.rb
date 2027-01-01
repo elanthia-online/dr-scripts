@@ -476,11 +476,26 @@ RSpec.describe TheurgyActions, 'saying why steps asked for are not planned' do
 
     expect(lines).to eq(
       ['Theurgy: these steps theurgy_whitelist or communes names are not planned this run. ' \
-       'study_wall: is only done in Crossing (your hometown is Shard) and needs circle 30 (you are circle 5); ' \
-       'refectory: is only done in Crossing (your hometown is Shard); ' \
+       'study_wall: is only done in Crossing (theurgy uses Shard, from hometown) and needs circle 30 (you are circle 5); ' \
+       'refectory: is only done in Crossing (theurgy uses Shard, from hometown); ' \
        'carve_bead: needs Engineering above 140 (you have 50); ' \
        'bathe: base-theurgy.yaml names no bath for Shard; ' \
        'dance: needs circle 10 (you are circle 5).']
+    )
+  end
+
+  # With theurgy_town set, the town theurgy uses is not the hometown: the
+  # clause names the town and the setting that chose it (review on #8669).
+  it 'names the town theurgy uses and its setting, not the hometown, when theurgy_town picks a town' do
+    settings.hometown = 'Crossing'
+    settings.theurgy_town = 'Shard'
+    settings.theurgy_whitelist = %w[pray_badge refectory]
+
+    lines = unplanned_lines { described_class.new(settings) }
+
+    expect(lines).to eq(
+      ['Theurgy: these steps theurgy_whitelist or communes names are not planned this run. ' \
+       'refectory: is only done in Crossing (theurgy uses Shard, from theurgy_town).']
     )
   end
 
@@ -529,8 +544,8 @@ RSpec.describe TheurgyActions, 'saying why steps asked for are not planned' do
 
       expect(lines).to eq(
         ['Theurgy: these steps theurgy_whitelist or communes names are not planned this run. ' \
-         'study_wall: is only done in Crossing (your hometown is Shard); ' \
-         'refectory: is only done in Crossing (your hometown is Shard); ' \
+         'study_wall: is only done in Crossing (theurgy uses Shard, from hometown); ' \
+         'refectory: is only done in Crossing (theurgy uses Shard, from hometown); ' \
          'carve_bead: needs Engineering above 140 (you have 50) and needs immortal_aspect set; ' \
          'bathe: base-theurgy.yaml names no bath for Shard; ' \
          'meditate_bead: needs immortal_aspect set; ' \
