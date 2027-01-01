@@ -290,6 +290,66 @@ class TheurgyActions
   # 15:33:44, open 15:34:45. Half as long again for margin.
   CONDUIT_WAIT = 90
 
+  # RESEARCH STATUS while a portion of research is under way: one line,
+  # the project's progress first once an earlier portion is done (player log,
+  # 2023-12-08 23:40:51: "You have completed 82% of a project about the
+  # Resolve symbiosis.  You believe that you're 10% complete with a portion
+  # of research about the Resolve symbiosis.  You estimate that you will
+  # complete it about a minute from now."), or alone (player log,
+  # 2023-11-30 11:46:35: "You believe that you're 6% complete with a
+  # portion of research about the Resolve symbiosis.  You estimate that
+  # you will complete it a few minutes from now."). The estimate also
+  # reads "very soon" (player log, 2023-12-08). Whole line, so a
+  # player repeating it can't pass for it.
+  RESEARCH_PORTION = /\A(?:You have completed \d+% of a project about [^.]+\.\s+)?You believe that you're (?<percent>\d+)% complete with a portion of research about (?<topic>[^.]+)\.\s+You estimate that you will complete it [^.]+\.\s*\z/
+
+  # RESEARCH STATUS for a project with no portion under way: the project
+  # line alone (player log, 2026-06-01, six seconds after RESEARCH
+  # STOP: "You have completed 11% of a project about the Resolve
+  # symbiosis."). Whole line.
+  RESEARCH_PROJECT_IDLE = /\AYou have completed (?<percent>\d+)% of a project about (?<topic>[^.]+)\.\s*\z/
+
+  # RESEARCH STATUS with no project at all ("You're not researching
+  # anything!", as logged). Whole line.
+  NOT_RESEARCHING = /\AYou're not researching anything!\s*\z/
+
+  # RESEARCH STATUS replies {#complete_or_interrupt_research} reads.
+  RESEARCH_STATUS_REPLIES = [RESEARCH_PORTION, RESEARCH_PROJECT_IDLE, NOT_RESEARCHING].freeze
+
+  # The research fields RESEARCH <field> takes, each named in its project's
+  # topic: "Mana Stream Theory" for RESEARCH STREAM (attres sends `research
+  # stream 240`), "Augmentation Patterns Research" for RESEARCH
+  # AUGMENTATION (researcher sends `research augmentation 300`),
+  # "Fundamental Research" for RESEARCH FUNDAMENTAL (player log, 2023-01-07
+  # 01:47:28: "You make definite progress in your project about Fundamental
+  # Research and decide to take a break."). Sorcery, Utility and Warding
+  # topics hold no log line; they are matched by name, as before.
+  RESEARCH_FIELDS = %w[Fundamental Augmentation Stream Sorcery Utility Warding].freeze
+
+  # A symbiosis project's topic, for RESEARCH SYMBIOSIS <name> ("the
+  # Resolve symbiosis" while researcher sends `research symbiosis resolve
+  # 300`).
+  SYMBIOSIS_TOPIC = /\Athe (?<name>\w+) symbiosis\z/
+
+  # The game's lines saying a research project is done, for the
+  # research_done flag {#continue_research} reads: a field project breaks
+  # through ("Breakthrough!"); a symbiosis project ends on "You complete
+  # reviewing your knowledge of the Resolve symbiosis and commit the details
+  # to memory." (player log, 2022-04-13, after `research symbiosis
+  # resolve 300`; Harness and Discern alike in the game logs), with no "Breakthrough!".
+  # Each must start the line (the symbiosis line after any leading tags), so
+  # a script echo or a player repeating it can't pass for it.
+  RESEARCH_DONE = ['^Breakthrough!',
+                   '^(?:<[^>]+>)*You complete reviewing your knowledge of the \w+ symbiosis and commit the details to memory\.\s*$'].freeze
+
+  # Seconds to wait per percent a portion has left before a cast, when the
+  # portion is at least {RESEARCH_WAIT_FROM} percent through.
+  RESEARCH_SECONDS_PER_PERCENT = 3
+
+  # A portion at least this many percent through is waited for, not
+  # stopped.
+  RESEARCH_WAIT_FROM = 60
+
   def initialize(settings)
     @settings = settings
     @hometown = @settings.fang_cove_override_town || @settings.hometown
@@ -3713,7 +3773,7 @@ class TheurgyActions
   # @yieldreturn [Object] the block's result, e.g. what DRCA.cast_spell
   #   returned
   # @return [Object] what the block returned
-  # @note Sends RESEARCH STATUS (and RESEARCH CANCEL, or waits for a project
+  # @note Sends RESEARCH STATUS (and RESEARCH CANCEL, or waits for a portion
   #   near its end) before the block, and RESEARCH <topic> after it when
   #   research was interrupted.
   def with_research_paused
@@ -3723,36 +3783,103 @@ class TheurgyActions
     continue_research
   end
 
+  # Reads RESEARCH STATUS before a cast and gets research out of its way:
+  # a portion under way at least {RESEARCH_WAIT_FROM}% through is waited
+  # for, one less far along is stopped with RESEARCH CANCEL, and a project
+  # with no portion under way, or no project, is left alone. Each call
+  # starts afresh: the topic to restart ({#continue_research}) and the
+  # research_done flag are cleared first, so neither carries over from an
+  # earlier cast.
+  #
+  # @return [void]
+  # @note Sends RESEARCH STATUS, then RESEARCH CANCEL or pauses (with a
+  #   message either way) when a portion is under way, or says so when the
+  #   reply can't be read.
   def complete_or_interrupt_research
-    research_types = %w[Fundamental Augmentation Stream Sorcery Utility Warding]
-    project_match = DRC.bput('research status',
-                             / (\d+)% complete with a portion .*\./,
-                             'not researching anything', 'project about')
-    return if project_match =~ /not researching anything/
-
-    @research_topic = research_types.find { |r| project_match =~ /#{r}/i }
-    return unless project_match =~ /complete with a portion/
-
-    percent_complete = project_match[1, 2].to_i
-    if percent_complete >= 60
-      wait_time = (101 - project_match[1, 2].to_i) * 3
-      Flags.reset('research_done')
-      pause wait_time
-    else
-      echo 'stopping research'
-      fput 'RESEARCH CANCEL'
+    @research_topic = nil
+    Flags.reset('research_done')
+    status = research_status(DRC.bput('research status', *RESEARCH_STATUS_REPLIES))
+    case status[:state]
+    when :unknown
+      say("couldn't read RESEARCH STATUS, so research is left as it is for a cast.")
+    when :portion
+      interrupt_research_portion(status[:topic], status[:percent])
     end
   end
 
+  # Restarts the research {#complete_or_interrupt_research} stopped or
+  # waited for, unless the project broke through or, for a symbiosis, was
+  # committed to memory meanwhile ({RESEARCH_DONE}), or there is no
+  # RESEARCH command for its topic.
+  #
+  # @return [void]
+  # @note Sends RESEARCH <topic> 300.
   def continue_research
     return unless @research_topic && !Flags['research_done']
 
-    fput "RESEARCH #{@research_topic.upcase} 300"
+    fput "RESEARCH #{@research_topic} 300"
+  end
+
+  # What a RESEARCH STATUS reply says.
+  #
+  # @param line [String, nil] the reply bput returned (empty or nil when
+  #   no known reply came)
+  # @return [Hash] :state is :portion (a portion under way, with :topic
+  #   and :percent through the portion), :idle (a project with no portion
+  #   under way, with :topic and :percent of the project), :none (no
+  #   project) or :unknown (no known reply)
+  def research_status(line)
+    if (match = RESEARCH_PORTION.match(line.to_s))
+      { state: :portion, topic: match[:topic], percent: match[:percent].to_i }
+    elsif (match = RESEARCH_PROJECT_IDLE.match(line.to_s))
+      { state: :idle, topic: match[:topic], percent: match[:percent].to_i }
+    elsif NOT_RESEARCHING.match?(line.to_s)
+      { state: :none }
+    else
+      { state: :unknown }
+    end
+  end
+
+  # The words after RESEARCH that work on a project's topic.
+  #
+  # @param topic [String] the topic as RESEARCH STATUS names it, e.g.
+  #   "Mana Stream Theory" or "the Resolve symbiosis"
+  # @return [String, nil] e.g. "STREAM" or "SYMBIOSIS RESOLVE"; nil when
+  #   the topic names no field or symbiosis theurgy knows
+  def research_command(topic)
+    if (match = SYMBIOSIS_TOPIC.match(topic))
+      return "SYMBIOSIS #{match[:name].upcase}"
+    end
+
+    RESEARCH_FIELDS.find { |field| topic.match?(/\b#{field}\b/i) }&.upcase
+  end
+
+  # Waits for a portion near its end, or stops one further from it, and
+  # keeps the RESEARCH command that restarts it for {#continue_research}.
+  # Either way it says so, and says to restart research by hand when the
+  # topic has no RESEARCH command theurgy knows.
+  #
+  # @param topic [String] the topic as RESEARCH STATUS names it
+  # @param percent [Integer] how far through the portion it is
+  # @return [void]
+  # @note Pauses, or sends RESEARCH CANCEL.
+  def interrupt_research_portion(topic, percent)
+    @research_topic = research_command(topic)
+    progress = "your research about #{topic} (#{percent}% through this portion)"
+    by_hand = "; theurgy can't tell which RESEARCH command restarts it, so restart it yourself" unless @research_topic
+    if percent >= RESEARCH_WAIT_FROM
+      wait_time = (101 - percent) * RESEARCH_SECONDS_PER_PERCENT
+      say("waiting #{wait_time} seconds for #{progress} to finish before a cast#{by_hand}.")
+      pause wait_time
+    else
+      say("stopping #{progress} for a cast#{by_hand || '; it restarts after'}.")
+      fput 'RESEARCH CANCEL'
+    end
   end
 end
 
 class Theurgy
-  VERSION = '1.0.7'
+  VERSION = '1.0.8'
 
   def pray
     waitrt?
@@ -3788,7 +3915,7 @@ class Theurgy
     Flags.add('theurgy-tamsine', "#{starts}You feel warmth spread throughout your body", "#{starts}You have been recently enlightened by Tamsine")
     Flags.add('theurgy-truffenyi', "#{starts}The power of Truffenyi has answered your prayer", "#{starts}You are still captivated by Truffenyi's favor")
     Flags.add('theurgy-kertigen', "#{starts}The thick smell of ozone fills your nostrils", "#{starts}The sounds of Kertigen's forge still ring in your ears")
-    Flags.add('research_done', '^Breakthrough!')
+    Flags.add('research_done', *TheurgyActions::RESEARCH_DONE)
 
     @actions = TheurgyActions.new(settings)
 
