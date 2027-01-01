@@ -3227,14 +3227,15 @@ RSpec.describe TheurgyActions do
           expect(DRCI).to have_received(:put_away_item?).with('#80002', '#70001')
         end
 
-        it 'gets the wine by name when the id the feed gave is gone' do
+        # The read lists what is in the pack, and this run's purchases are
+        # known by id, so a GET by name could only miss.
+        it 'sends no GET by name when the id the feed gave is gone' do
           feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
           allow(DRCI).to receive(:get_item?).with('#80002').and_return(false)
 
-          expect(actions.wine).to be(true)
+          expect(actions.wine).to be(false)
 
-          expect(DRCI).to have_received(:get_item?).with('wine', '#70001')
-          expect(DRCI).to have_received(:put_away_item?).with('wine', '#70001')
+          expect(DRCI).not_to have_received(:get_item?).with('wine', anything)
         end
 
         it 'says what is missing, where it looked and which setting, and neither blesses nor pours' do
@@ -3747,26 +3748,27 @@ RSpec.describe TheurgyActions do
           expect(actions).not_to have_received(:matchtimeout)
         end
 
-        it 'does not walk to the safe room when the feed lists no golden parchment and a TAP finds none' do
+        it 'does not walk to the safe room, and sends no TAP, when the feed lists no golden parchment' do
           feed_shows
 
           expect(actions.embarass_myself).to be(false)
 
-          expect(DRCI).to have_received(:inside?).with('golden parchment', '#70001')
+          expect(DRCI).not_to have_received(:inside?)
           expect(actions).not_to have_received(:safe_walk_to)
           expect(DRC).to have_received(:message).with(
             "Theurgy: skipping the embarass_myself ritual: you have no golden parchment in your traveler's pack (theurgy_supply_container)."
           )
         end
 
-        it 'walks and gets by name a parchment bought after the read, which a TAP finds' do
+        it 'walks and gets by id a parchment bought after the read, with no TAP' do
           feed_shows
-          allow(DRCI).to receive(:inside?).with('golden parchment', '#70001').and_return(true)
+          actions.took_out('#80020', 'golden parchment')
 
           actions.embarass_myself
 
           expect(actions).to have_received(:safe_walk_to).with(3)
-          expect(DRCI).to have_received(:get_item?).with('golden parchment', '#70001')
+          expect(DRCI).not_to have_received(:inside?)
+          expect(DRCI).to have_received(:get_item?).with('#80020')
           expect(fput_commands).to include('invoke my parchment')
         end
       end
@@ -4570,7 +4572,7 @@ RSpec.describe TheurgyActions do
 
           it 'puts the flint got for the lighting back and picks the incense up when the light fails' do
             feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack))
-            allow(DRCI).to receive(:exists?).with('flint').and_return(false)
+            flint_bought_with_no_id
             allow(DRC).to receive(:bput).with('light my incense with flint', any_args).and_return('much too dark in here to do that')
 
             expect(actions.incense).to be(false)
@@ -4627,11 +4629,17 @@ RSpec.describe TheurgyActions do
             expect(actions.gone_ids).not_to include('80001')
           end
 
+          # Flint this run bought, with no id from the hand: the read lists
+          # none, so only a get by name for the lighting finds it.
+          def flint_bought_with_no_id
+            actions.took_out('flint', 'flint')
+          end
+
           # The flint got for the lighting: the incense is lowered to the
           # ground first, and its pick-up (the second GET by its id) fails.
           def incense_left_on_ground
             feed_shows(pasabas, feed_item('80001', 'some burnt incense', parent: pack))
-            allow(DRCI).to receive(:exists?).with('flint').and_return(false)
+            flint_bought_with_no_id
             allow(DRCI).to receive(:get_item?).with('#80001').and_return(true, false)
             allow(DRCI).to receive(:put_away_item?).with('#80001', '#70001').and_return(false)
             allow(actions).to receive(:fput)
@@ -4908,7 +4916,7 @@ RSpec.describe TheurgyActions do
           before do
             actions.instance_variable_set(:@theurgy_lighter, 'crocodile')
             allow(actions).to receive(:fput)
-            allow(DRCI).to receive(:exists?).with('flint').and_return(true)
+            allow(actions).to receive(:at_hand?).with('flint').and_return(true)
           end
 
           # The crocodile as the feed lists it ("a small golden crocodile,
@@ -5419,10 +5427,9 @@ RSpec.describe TheurgyActions do
 
         it 'blesses plain oil on the same attempt when the holy oil the feed lists is gone and Bless is known' do
           DRSpells._set_known_spells({ 'Bless' => true })
-          feed_shows(feed_item('80015', 'some holy oil', parent: pack))
+          feed_shows(feed_item('80015', 'some holy oil', parent: pack), feed_item('80016', 'some oil', parent: pack))
           allow(DRCI).to receive(:get_item?).with('#80015').and_return(false)
-          allow(DRCI).to receive(:get_item?).with('holy oil', '#70001').and_return(false)
-          allow(DRCI).to receive(:get_item?).with('some oil', '#70001').and_return(true)
+          allow(DRCI).to receive(:get_item?).with('#80016').and_return(true)
 
           expect(actions.commune_kertigen).to be(true)
 
@@ -5447,19 +5454,22 @@ RSpec.describe TheurgyActions do
         end
       end
 
-      # Shopping after the read adds stock the read doesn't list, so the
-      # recheck before each commune counts by name.
+      # Shopping after the read adds stock the read doesn't list; the hand
+      # gave each purchase's id, so the recheck before each commune needs
+      # no count by name.
       describe '#perform_commune' do
-        it 'communes with oil bought after the startup read, which the read does not list' do
+        it 'communes with oil bought after the startup read, which the read does not list, with no COUNT' do
           feed_shows
           kertigen = { name: :kertigen, method: :commune_kertigen, items: [{ name: 'oil', stackable: true }] }
           actions.instance_variable_set(:@communes, [kertigen])
-          allow(DRCI).to receive(:count_item_parts).with("oil in my traveler's pack").and_return(5)
+          actions.took_out('#90003', 'oil')
+          allow(DRCI).to receive(:count_item_parts)
           allow(actions).to receive(:commune_kertigen).and_return(true)
 
           expect(actions.perform_commune(kertigen)).to be(true)
 
           expect(actions.instance_variable_get(:@communes)).to eq([kertigen])
+          expect(DRCI).not_to have_received(:count_item_parts)
         end
       end
 
@@ -5517,14 +5527,14 @@ RSpec.describe TheurgyActions do
             )
           end
 
-          it 'keeps the steps when the read lists the holder but it cannot be got' do
-            feed_shows(feed_item('80040', 'a silver chalice', parent: pack))
-            allow(DRCI).to receive(:get_item?).with('#80040').and_return(false)
-            allow(DRCI).to receive(:exists?).with('#80040').and_return(true)
+          it 'keeps the steps, getting nothing, when the read shows holy water in the holder' do
+            chalice = feed_item('80040', 'a silver chalice', parent: pack)
+            feed_shows(chalice, feed_item('80041', 'some holy water', parent: chalice))
 
             actions.ensure_holy_water
 
             expect(planned_steps).to eq(%i[clean_altar tithe tamsine])
+            expect(DRCI).not_to have_received(:get_item?)
           end
 
           it 'keeps the steps when the feed does not answer' do
@@ -5555,7 +5565,7 @@ RSpec.describe TheurgyActions do
             allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(true)
             allow(DRCI).to receive(:exists?).and_return(true)
             allow(actions).to receive(:checkname).and_return('Tester')
-            feed_shows(chalice)
+            feed_shows(chalice, feed_item('80041', 'some holy water', parent: chalice))
           end
 
           # bput as lich-5 runs it: the line ends the wait only when one of
@@ -5572,7 +5582,7 @@ RSpec.describe TheurgyActions do
             allow(DRCI).to receive(:get_item?).with('chalice', '#70001').and_return(false)
           end
 
-          it 'skips clean_altar, before walking, when the holder cannot be got' do
+          it 'skips clean_altar when the holder cannot be got' do
             holder_cannot_be_got
 
             expect(actions.clean_altar).to be(false)
@@ -5580,12 +5590,11 @@ RSpec.describe TheurgyActions do
             expect(DRC).to have_received(:message).with(
               "Theurgy: skipping the clean_altar ritual: couldn't get the chalice from your traveler's pack (theurgy_supply_container)."
             )
-            expect(actions).not_to have_received(:safe_walk_to)
             expect(DRC).not_to have_received(:bput).with('clean altar with holy water', any_args)
           end
 
           it 'skips clean_altar, before walking, when the holder has no holy water' do
-            allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(false)
+            feed_shows(chalice)
 
             expect(actions.clean_altar).to be(false)
 
@@ -5593,9 +5602,9 @@ RSpec.describe TheurgyActions do
             expect(actions).not_to have_received(:safe_walk_to)
           end
 
-          it 'skips clean_altar when the holder cannot be got again after the check' do
-            allow(DRCI).to receive(:get_item?).with('#80040').and_return(true, false)
-            allow(DRCI).to receive(:get_item?).with('chalice', '#70001').and_return(false)
+          it 'skips clean_altar when the holder cannot be got again after the check, with no read' do
+            actions.instance_variable_set(:@snapshot, nil)
+            allow(DRCI).to receive(:get_item?).with('chalice', '#70001').and_return(true, false)
 
             expect(actions.clean_altar).to be(false)
 
@@ -5604,7 +5613,7 @@ RSpec.describe TheurgyActions do
           end
 
           it 'says so when the holder does not go back after clean_altar, and still counts the clean' do
-            allow(DRCI).to receive(:put_away_item?).with('#80040', '#70001').and_return(true, false)
+            allow(DRCI).to receive(:put_away_item?).with('#80040', '#70001').and_return(false)
             # Player log, 2022-03-20, verbatim.
             game_replies('clean altar with holy water', 'You begin to wash a black obsidian altar with your holy water.')
             allow(actions).to receive(:matchtimeout)
@@ -5630,11 +5639,11 @@ RSpec.describe TheurgyActions do
             expect(DRC).not_to have_received(:bput).with('clean ox pin with holy water', any_args)
           end
 
-          it 'does not count clean_anloral when the holder cannot be got again after the check' do
+          it 'does not count clean_anloral when the holder cannot be got again after the check, with no read' do
+            actions.instance_variable_set(:@snapshot, nil)
             allow(actions).to receive(:last_favor_aspect).and_return('ox')
             allow(DRC).to receive(:bput).with('look my ox pin', any_args).and_return('A thin layer of dust')
-            allow(DRCI).to receive(:get_item?).with('#80040').and_return(true, false)
-            allow(DRCI).to receive(:get_item?).with('chalice', '#70001').and_return(false)
+            allow(DRCI).to receive(:get_item?).with('chalice', '#70001').and_return(true, false)
 
             expect(actions.clean_anloral).to be(false)
 
@@ -5649,7 +5658,7 @@ RSpec.describe TheurgyActions do
 
             expect(actions.commune_tamsine).to be(true)
 
-            expect(DRCI).to have_received(:put_away_item?).with('#80040', '#70001').twice
+            expect(DRCI).to have_received(:put_away_item?).with('#80040', '#70001').once
           end
 
           it 'does not commune with Tamsine, and says why, when the sprinkle gets no reply theurgy knows' do
@@ -5659,16 +5668,16 @@ RSpec.describe TheurgyActions do
             expect(DRC).to have_received(:message).with(
               'Theurgy: skipping the Tamsine commune: sprinkling holy water from your chalice did not work (no reply theurgy knows).'
             )
-            expect(DRCI).to have_received(:put_away_item?).with('#80040', '#70001').twice
+            expect(DRCI).to have_received(:put_away_item?).with('#80040', '#70001').once
           end
 
-          it 'drops Tamsine for the run, after a second TAP, when the holder has no holy water' do
+          it 'drops Tamsine for the run, with no TAP, when the read shows no holy water in the holder' do
             actions.instance_variable_set(:@communes, [{ name: :tamsine, method: :commune_tamsine, items: [] }])
-            allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(false)
+            feed_shows(chalice)
 
             expect(actions.commune_tamsine).to be(false)
 
-            expect(DRCI).to have_received(:inside?).with('holy water', 'chalice').twice
+            expect(DRCI).not_to have_received(:inside?)
             expect(actions.instance_variable_get(:@communes)).to eq([])
             expect(DRC).to have_received(:message).with('Theurgy: skipping the Tamsine commune: your chalice (water_holder) has no holy water.').once
             expect(DRC).not_to have_received(:bput).with(/^sprinkle/, any_args)
@@ -5684,7 +5693,8 @@ RSpec.describe TheurgyActions do
             expect(DRC).not_to have_received(:bput).with(/^sprinkle/, any_args)
           end
 
-          it 'keeps Tamsine when the second TAP finds the holy water the first missed' do
+          it 'keeps Tamsine when the second TAP finds the holy water the first missed, with no read' do
+            actions.instance_variable_set(:@snapshot, nil)
             actions.instance_variable_set(:@communes, [{ name: :tamsine, method: :commune_tamsine, items: [] }])
             allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(false, true)
             game_replies('sprinkle chalice on Tester', 'You sprinkle yourself with some holy water.')
@@ -5867,7 +5877,7 @@ RSpec.describe TheurgyActions do
             expect(DRC).to have_received(:message).with(
               'Theurgy: ending the sirese_seed ritual: sprinkling holy water from your chalice did not work (no reply theurgy knows).'
             )
-            expect(DRCI).to have_received(:put_away_item?).with('#80040', '#70001').twice
+            expect(DRCI).to have_received(:put_away_item?).with('#80040', '#70001').once
           end
         end
       end
@@ -10493,7 +10503,7 @@ RSpec.describe Theurgy do
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.33 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.34 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate
