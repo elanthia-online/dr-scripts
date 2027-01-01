@@ -9,6 +9,8 @@
   aspect - Forces a particular animal aspect to carve (i.e. boar, ram, etc.)
 
   YAML:
+  theurgy_town, else fang_cove_override_town, else hometown: the town whose
+    limb foraging room (base-theurgy.yaml limb_foraging) a limb is foraged in
   theurgy_supply_container
   immortal_aspect
   water_holder
@@ -49,7 +51,13 @@ class CarveBead
     @use_primer = args.primer || @settings['carve-bead']['primer'] || false
     @knife_adjective = @settings['carve-bead']['knife-adjective'] || 'carving'
     all_theurgy_data = get_data('theurgy')
-    @hometown_theurgy_data = all_theurgy_data[@hometown]
+    # Mirrors theurgy.lic's town choice (TheurgyActions#initialize and
+    # #town_setting): theurgy runs carve-bead with no arguments, so the two
+    # must pick the same town. Keep them in step.
+    @town = @settings.theurgy_town || @settings.fang_cove_override_town || @settings.hometown
+    @town_setting = town_setting
+    @town_theurgy_data = (@town && all_theurgy_data[@town]) || {}
+    @limb_foraging_towns = limb_foraging_towns(all_theurgy_data)
     @use_held_block = false
 
     @training_spells = @settings.crafting_training_spells
@@ -78,6 +86,15 @@ class CarveBead
     exit
   end
 
+  # Shapes a block held in either hand, or else makes one first
+  # ({#make_block}) in the town's limb foraging room ({#limb_foraging_room},
+  # which stops the script, before the hands are emptied, when the town has
+  # none). Stops, with a message, when the block can't be made.
+  #
+  # @return [void]
+  # @note Sends SWAP for a block in the left hand, STOW for the hands, the
+  #   primer's commands with the primer arg or setting, and the commands of
+  #   {#make_block} and {#carve_bead}.
   def main
     if DRCI.in_right_hand?('block')
       @use_held_block = true
@@ -87,15 +104,66 @@ class CarveBead
       DRC.bput('swap', 'You move a')
       DRCI.stow_hand('left') if DRC.left_hand
     else
+      room = limb_foraging_room
       DRCI.stow_hands
     end
 
     read_primer if @use_primer
 
-    if !@use_held_block
-      make_block
-    end
+    make_block(room) unless @use_held_block
     carve_bead
+  end
+
+  # The setting that chose the town, for messages, in the order the town
+  # is read (theurgy_town, else fang_cove_override_town, else hometown).
+  #
+  # @return [String] the setting's name
+  def town_setting
+    return 'theurgy_town' if @settings.theurgy_town
+    return 'fang_cove_override_town' if @settings.fang_cove_override_town
+
+    'hometown'
+  end
+
+  # The towns base-theurgy.yaml names a limb foraging room for, to suggest
+  # one when the town has none.
+  #
+  # @param all_theurgy_data [OpenStruct, Hash] base-theurgy.yaml as get_data
+  #   gives it: each town's Hash by name, beside non-town keys
+  # @return [Array<String>] e.g. ["Crossing", "Shard"]
+  def limb_foraging_towns(all_theurgy_data)
+    all_theurgy_data.to_h.select { |_town, data| data.is_a?(Hash) && data['limb_foraging'] }.keys.map(&:to_s)
+  end
+
+  # The room a limb is foraged in: the town's limb_foraging entry in
+  # base-theurgy.yaml. Stops the script, naming the town and the setting
+  # that chose it, when the town has no theurgy data or no such room.
+  #
+  # @return [Integer] the room id, e.g. 1030 in Crossing
+  def limb_foraging_room
+    room = @town_theurgy_data.dig('limb_foraging', 'id')
+    return room if room
+
+    town = @town ? "#{@town} (#{@town_setting})" : 'an unset town (theurgy_town, fang_cove_override_town and hometown are all unset)'
+    stop("base-theurgy.yaml names no limb foraging room for #{town}, so there is no limb to carve a block from. " \
+         "Set theurgy_town to a town it names one for (#{@limb_foraging_towns.join(', ')}), or hold a block when carve-bead starts.")
+  end
+
+  # Says why carve-bead is stopping, then stops it.
+  #
+  # @param reason [String] what happened and what to do about it
+  # @return [void] never returns
+  def stop(reason)
+    DRC.message("carve-bead: stopping: #{reason}")
+    exit
+  end
+
+  # Lets go of the prepared Bless when the block can't be made.
+  #
+  # @return [void]
+  # @note Sends RELEASE SPELL.
+  def release_spell
+    DRC.bput('release spell', 'You let your concentration lapse', "You aren't preparing a spell")
   end
 
   def read_primer
@@ -136,28 +204,57 @@ class CarveBead
     DRC.bput('turn my primer', 'You flip forward a page', 'You flip to the end of your primer') == 'You flip forward a page'
   end
 
-  def make_block
-    return false unless DRCTH.has_holy_water?(@theurgy_supply_container, @water_holder)
+  # Makes a block to shape: walks to the limb foraging room, forages a limb
+  # while Bless prepares, sprinkles it with holy water, casts Bless on it
+  # and carves it down to a block. Stops the script, with a message and
+  # with the prepared Bless released and any other foraged item stowed,
+  # when there is no holy water, the walk fails, foraging fails or brings
+  # no limb, or the carving leaves no block in the right hand.
+  #
+  # @param room [Integer] the limb foraging room ({#limb_foraging_room})
+  # @return [void]
+  # @note Sends GET and PUT for the water_holder, the walk (go2), PREPARE
+  #   BLESS, FORAGE LIMB, SWAP for a limb in the left hand, SPRINKLE, CAST,
+  #   the knife's GET and STOW and CARVE; RELEASE SPELL and STOW when the
+  #   forage fails.
+  def make_block(room)
+    unless DRCTH.has_holy_water?(@theurgy_supply_container, @water_holder)
+      stop("found no holy water in your #{@water_holder} (water_holder) in your #{@theurgy_supply_container} " \
+           '(theurgy_supply_container). Fill it with holy water, or hold a block when carve-bead starts.')
+    end
+    stop("could not walk to the limb foraging room in #{@town} (room #{room}).") unless DRCT.walk_to(room)
 
-    DRCT.walk_to(@hometown_theurgy_data['limb_foraging']['id'])
     DRCA.prepare?('bless', 1)
-    DRC.forage?('limb')
+    # forage? is false when the room has no limbs ("You survey the area and
+    # realize that any foraging efforts would be futile.", player log,
+    # 2022-03-07) and Bless stays prepared, so it is released.
+    unless DRC.forage?('limb')
+      release_spell
+      stop("could not forage a limb in room #{room}.")
+    end
+    DRC.bput('swap', 'You move a') if DRCI.in_left_hand?('limb')
+    unless DRCI.in_right_hand?('limb')
+      release_spell
+      DRCI.stow_hands
+      stop("foraging brought no limb to hand in room #{room}.")
+    end
     DRCI.get_item?(@water_holder, @theurgy_supply_container)
     DRC.bput("sprinkle #{@water_holder} on my limb", 'You sprinkle')
     DRCI.put_away_item?(@water_holder, @theurgy_supply_container)
     pause 1
     DRCA.cast?('cast my limb')
     DRCC.get_crafting_item("#{@knife_adjective} knife", @crafting_container, @crafting_container_items, @belt)
-    while DRC.right_hand.include?('limb')
+    while DRCI.in_right_hand?('limb')
       DRC.bput('carve my limb with my knife', 'You begin to hack', 'With fluid strokes, you', 'You continue to whittle', 'narrowing the connection', 'With a final deep cut')
       waitrt?
     end
     DRCC.stow_crafting_item("#{@knife_adjective} knife", @crafting_container, @belt)
+    stop('carving the limb left no block in your right hand, so there is nothing to shape.') unless DRCI.in_right_hand?('block')
   end
 
   def carve_bead
     DRCC.get_crafting_item('shaper', @crafting_container, @crafting_container_items, @belt)
-    while DRC.right_hand.include?('block')
+    while DRCI.in_right_hand?('block')
       DRC.bput("shape my block to #{@immortal_aspect}", "block suddenly cracks and breaks", "Roundtime")
       waitrt?
     end

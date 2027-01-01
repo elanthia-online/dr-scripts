@@ -649,8 +649,8 @@ class TheurgyActions
   # chose the town: the run then
   # plans only the steps that need no town data (no altar, shop, bath,
   # sirese or foraging spot) and doesn't refill holy water. The steps that
-  # need none (pray_badge, clean_anloral, tithe, carve_bead, Tamsine, and
-  # items already on hand) still run, as they did with no entry before.
+  # need none (pray_badge, clean_anloral, tithe, Tamsine, and items already
+  # on hand) still run, as they did with no entry before.
   #
   # @param all_theurgy_data [OpenStruct, #[]] base-theurgy.yaml as get_data
   #   gives it (an OpenStruct in Lich): each town's Hash by town name, beside
@@ -2041,14 +2041,16 @@ class TheurgyActions
   end
 
   # What carve_bead needs that is missing: Engineering above 140,
-  # immortal_aspect set and Bless known.
+  # immortal_aspect set, Bless known and a limb foraging room in the town's
+  # base-theurgy.yaml entry.
   #
   # @return [Array<String>] the clauses; empty when nothing is missing
   def carve_bead_clauses
     rank = DRSkill.getrank('Engineering')
     [("needs Engineering above 140 (you have #{rank})" if rank <= 140),
      ('needs immortal_aspect set' unless @immortal_aspect),
-     ("needs Bless, which you don't know" unless spell_known?('Bless'))].compact
+     ("needs Bless, which you don't know" unless spell_known?('Bless')),
+     (town_data_clause('limb foraging room') unless @data['limb_foraging'])].compact
   end
 
   # The clause for a step done only in Crossing, when the town theurgy uses
@@ -2111,7 +2113,9 @@ class TheurgyActions
   # theurgy_whitelist and theurgy_blacklist ({#get_rituals}), in the order
   # the run does them: tithe when the tithe setting is on; in Crossing only,
   # study_wall (circle 30 and up) and refectory; carve_bead with
-  # Engineering above 140, immortal_aspect set and Bless known; sirese_seed
+  # Engineering above 140, immortal_aspect set, Bless known and a limb
+  # foraging room named in base-theurgy.yaml (carve-bead forages its limb
+  # there); sirese_seed
   # when base-theurgy.yaml names the town's gathering and planting spots;
   # bathe when it names a bath; pray_badge; at the altar only, when the town
   # has one and no prayer mat is used ({#prayer_mat_on?}), meditate_bead
@@ -2146,7 +2150,7 @@ class TheurgyActions
         method: :refectory
       }
     end
-    if DRSkill.getrank('Engineering') > 140 && @immortal_aspect && spell_known?('Bless')
+    if DRSkill.getrank('Engineering') > 140 && @immortal_aspect && spell_known?('Bless') && @data['limb_foraging']
       rituals << {
         method: :carve_bead
       }
@@ -4253,8 +4257,9 @@ class TheurgyActions
 
   # Runs carve-bead.lic and waits for it to finish; what it does is
   # carve-bead's own business, and its outcome is not judged here. Planned
-  # only with Engineering above 140, immortal_aspect set and Bless known
-  # ({#all_rituals}).
+  # only with Engineering above 140, immortal_aspect set, Bless known and a
+  # limb foraging room for the town ({#all_rituals}); carve-bead picks the
+  # same town ({#town_setting}) and forages its limb there.
   #
   # @return [Script, nil] the carve-bead script's handle; nil when it could
   #   not be started (lich-5 DRC.wait_for_script_to_complete)
@@ -5914,8 +5919,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.32 ==").
-  VERSION = '1.0.32'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.33 ==").
+  VERSION = '1.0.33'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
