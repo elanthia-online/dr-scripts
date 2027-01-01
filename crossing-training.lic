@@ -710,19 +710,12 @@ class CrossingTraining
       return
     end
 
-    room_list = get_data('town')[@hometown]['perceive_health_rooms']
-    room_list.each do |room_id|
-      DRCT.walk_to(room_id)
-      5.times do
-        break if DRC.bput('perceive health', 'You fail to sense', 'You sense:', 'You\'re not ready to do that again, yet') == 'You sense:'
+    # attunement owns the perceive health walk (room list, retries, rotation),
+    # so crossing-training only says how far to take Empathy: up to 30.
+    mindstates = 30 - DRSkill.getxp('Empathy')
+    return unless mindstates.positive?
 
-        pause 1
-        pause 5 unless waitrt?
-        check_research
-      end
-      waitrt?
-      break if DRSkill.getxp('Empathy') >= 30
-    end
+    DRC.wait_for_script_to_complete('attunement', ['health', mindstates.to_s])
   end
 
   def train_scouting

@@ -543,3 +543,43 @@ RSpec.describe 'CrossingTraining runs outdoorsmanship for the skill it picked' d
     expect(DRC).to have_received(:wait_for_script_to_complete).with('outdoorsmanship', ['perception'])
   end
 end
+
+RSpec.describe 'CrossingTraining#train_empathy hands the perceive health walk to attunement' do
+  let(:trainer) do
+    instance = CrossingTraining.allocate
+    instance.instance_variable_set(:@settings, OpenStruct.new(crossing_training: %w[Empathy Attunement]))
+    instance
+  end
+
+  before do
+    allow(DRC).to receive(:wait_for_script_to_complete)
+    DRSkill._set_rank('Empathy', 100)
+    DRSkill._set_rank('Attunement', 100)
+  end
+
+  it 'asks attunement for the mindstates left up to 30' do
+    DRSkill._set_xp('Empathy', 18)
+
+    trainer.train_empathy
+
+    expect(DRC).to have_received(:wait_for_script_to_complete).with('attunement', %w[health 12])
+  end
+
+  it 'does not run attunement once Empathy is at 30' do
+    DRSkill._set_xp('Empathy', 30)
+
+    trainer.train_empathy
+
+    expect(DRC).not_to have_received(:wait_for_script_to_complete)
+  end
+
+  it 'still drops Empathy from the list below rank 75' do
+    DRSkill._set_rank('Empathy', 60)
+    DRSkill._set_rank('Attunement', 60)
+
+    trainer.train_empathy
+
+    expect(trainer.instance_variable_get(:@settings).crossing_training).to eq(%w[Attunement])
+    expect(DRC).not_to have_received(:wait_for_script_to_complete)
+  end
+end
