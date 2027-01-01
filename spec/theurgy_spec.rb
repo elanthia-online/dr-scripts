@@ -1053,6 +1053,32 @@ RSpec.describe TheurgyActions do
       actions.instance_variable_get(:@communes).map { |c| c[:name] }
     end
 
+    def incense_items(actions)
+      actions.instance_variable_get(:@rituals).find { |r| r[:method] == :incense }[:items].map { |item| item[:name] }
+    end
+
+    # theurgy_lighter: the lighter replaces flint and the metal to strike it
+    # on (player log, 2026-12-29: the lighter-lit incense taught
+    # Theurgy 12/34 -> 18/34), so the incense ritual is planned, and its
+    # supplies bought, without flint.
+    it 'plans the incense ritual with incense alone when theurgy_lighter is set' do
+      settings.theurgy_lighter = 'crocodile'
+
+      actions = described_class.new(settings)
+
+      expect(incense_items(actions)).to eq(%w[incense])
+    end
+
+    [nil, '', '  '].each do |blank|
+      it "plans the incense ritual with incense and flint when theurgy_lighter is #{blank.inspect}" do
+        settings.theurgy_lighter = blank
+
+        actions = described_class.new(settings)
+
+        expect(incense_items(actions)).to eq(%w[incense flint])
+      end
+    end
+
     # R-27: a blank theurgy_whitelist (YAML null) is no whitelist. Before,
     # `whitelist.empty?` on nil was nil in game (lich-5 nilclass.rb: nil
     # answers any method it lacks with nil), so the select ran, nil.include?
@@ -3704,6 +3730,434 @@ RSpec.describe TheurgyActions do
           expect(DRCI).to have_received(:get_item?).with('burnt incense', '#70001')
           expect(DRCI).not_to have_received(:get_item?).with('incense', anything)
           expect(DRCI).to have_received(:put_away_item?).with('incense', '#70001')
+        end
+
+        # theurgy_lighter: a lighter (Elanthipedia [[Item type is::Lighter]],
+        # e.g. a crocodile) lights the incense in place of flint. Verbatim
+        # game lines from the 2026-12-29 tests:
+        describe 'with theurgy_lighter set' do
+          include GameLineFeed
+
+          # Player log, 2026-12-29.
+          croc_lit_burnt = "You quickly flick the switch on the back of the crocodile, pointing it at some burnt incense as flames " \
+                           "shoot out the creature's mouth, making the incense quickly catch fire."
+          # Player log, 2026-12-29.
+          croc_lit_fragrant = 'You quickly flick the switch on the back of the crocodile, pointing it at a stick of fragrant incense as ' \
+                              "flames shoot out the creature's mouth, making the incense quickly catch fire."
+          # Player log, 2026-12-29.
+          already_burning = "That's already burning!"
+          # Player log, 2026-12-29.
+          not_holding = 'It might help if you were holding it.'
+          # Another player lighting in the same room, as the room sees it
+          # (a player log, 2026-12-29).
+          other_player_lit = 'Mallory points his golden crocodile at some burnt incense and a flame shoots from the ' \
+                             "creature's mouth, making the incense quickly catch fire."
+          # Player log, 2026-12-29, the wave after the lighting.
+          silk_mat_wave = 'You wave your burnt incense over a shadowy black silk prayer mat painted with the image of a brilliant ' \
+                          'silver wolf.  Wisps of smoke trail down onto the prayer mat, joining together to form a light haze ' \
+                          'before fading out entirely.'
+
+          let(:point) { 'point my crocodile at my incense' }
+
+          before do
+            actions.instance_variable_set(:@theurgy_lighter, 'crocodile')
+            allow(actions).to receive(:fput)
+            allow(DRCI).to receive(:exists?).with('flint').and_return(true)
+          end
+
+          # The crocodile as the feed lists it ("a small golden crocodile,
+          # which is in a scuffed traveler's pack", a player log).
+          def crocodile(parent:, id: '80020')
+            feed_item(id, 'a small golden crocodile', parent: parent)
+          end
+
+          def burnt_incense
+            feed_item('80001', 'some burnt incense', parent: pack)
+          end
+
+          # POINT gets +line+ back as lich-5's bput reads it ('' when no
+          # pattern matches it: the timeout).
+          def point_replies(line)
+            allow(DRC).to receive(:bput).with(point, any_args) { |_command, *patterns| game_reply([line], patterns) }
+          end
+
+          it 'lights the incense with the crocodile got by id from the pack, puts it back by id, and waves' do
+            feed_shows(crocodile(parent: pack), burnt_incense)
+            point_replies(croc_lit_burnt)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRCI).to have_received(:get_item?).with('#80020')
+            expect(DRC).to have_received(:bput).with(point, any_args)
+            expect(DRCI).to have_received(:put_away_item?).with('#80020', '#70001')
+            expect(DRC).to have_received(:bput).with('wave incense at altar', any_args)
+            expect(actions).to have_received(:fput).with('snuff incense')
+            expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+          end
+
+          it 'neither gets the flint_lighter nor strikes flint when the crocodile lights the incense' do
+            feed_shows(pasabas, crocodile(parent: pack), burnt_incense)
+            point_replies(croc_lit_burnt)
+
+            actions.incense
+
+            expect(DRCI).not_to have_received(:get_item?).with('#80012')
+            expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
+            expect(DRC).not_to have_received(:bput).with('lower my incense to ground', any_args)
+          end
+
+          {
+            'the burnt incense catching'           => croc_lit_burnt,
+            'a stick of fragrant incense catching' => croc_lit_fragrant,
+            'incense already burning'              => already_burning
+          }.each do |label, line|
+            it "counts #{label} as lit and waves it on the mat" do
+              actions.instance_variable_set(:@prayer_mat, 'prayer mat')
+              feed_shows(crocodile(parent: pack), burnt_incense)
+              point_replies(line)
+              allow(DRC).to receive(:bput).with('wave incense at prayer mat', any_args) { |_c, *p| game_reply([silk_mat_wave], p) }
+
+              expect(actions.incense).to be(true)
+
+              expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
+            end
+          end
+
+          [not_holding, 'What were you referring to?'].each do |refusal|
+            it "says so and lights the incense with flint, without a snuff first, when POINT gets #{refusal.inspect}" do
+              feed_shows(pasabas, crocodile(parent: pack), burnt_incense)
+              point_replies(refusal)
+
+              expect(actions.incense).to be(true)
+
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: trying flint for the incense instead: it did not light with your crocodile (theurgy_lighter) (the game said \"#{refusal}\")."
+              )
+              expect(DRCI).to have_received(:put_away_item?).with('#80020', '#70001')
+              expect(DRCI).to have_received(:get_item?).with('#80012')
+              expect(DRC).to have_received(:bput).with('light my incense with flint', any_args)
+              expect(actions).to have_received(:fput).with('snuff incense').once
+            end
+          end
+
+          # The burnt incense got by id, in the left hand.
+          def holds_burnt_incense
+            allow(DRCI).to receive(:get_item?).with('#80001') do
+              $left_hand = 'burnt incense'
+              $hand_ids = { 'burnt incense' => '80001' }
+              $hand_nouns = { 'burnt incense' => 'incense' }
+              true
+            end
+          end
+
+          # Anchored on "You": the room line of another player's lighter
+          # names the same "making the incense quickly catch fire".
+          it "does not count another player's lighting in the room as lit: snuffs in case, then lights the incense still in hand with flint" do
+            feed_shows(pasabas, crocodile(parent: pack), burnt_incense)
+            holds_burnt_incense
+            point_replies(other_player_lit)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: trying flint for the incense instead: it did not light with your crocodile (theurgy_lighter) (no reply theurgy knows).'
+            )
+            expect(actions).to have_received(:fput).with('snuff incense').twice
+            expect(DRC).to have_received(:bput).with('light my incense with flint', any_args)
+          end
+
+          it 'sends no GET for the crocodile when the feed shows none carried, and lights with flint' do
+            feed_shows(pasabas, burnt_incense)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRC).not_to have_received(:bput).with(point, any_args)
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: trying flint for the incense instead: you carry no crocodile (theurgy_lighter).'
+            )
+            expect(DRC).to have_received(:bput).with('light my incense with flint', any_args)
+          end
+
+          it 'names the container when the crocodile the feed lists cannot be got, and lights with flint' do
+            feed_shows(pasabas, crocodile(parent: pack), burnt_incense)
+            allow(DRCI).to receive(:get_item?).with('#80020').and_return(false)
+            allow(DRCI).to receive(:exists?).with('#80020').and_return(true)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRC).not_to have_received(:bput).with(point, any_args)
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: trying flint for the incense instead: couldn't get your crocodile (theurgy_lighter) from a scuffed traveler's pack."
+            )
+            expect(DRC).to have_received(:bput).with('light my incense with flint', any_args)
+          end
+
+          [%w[pouch pack], %w[pack pouch]].each do |order|
+            it "gets the crocodile from the supply container before one carried elsewhere (feed lists the #{order.join(' one, then the ')} one)" do
+              pouch = feed_bag(id: '70005', long: 'a leather pouch')
+              crocodiles = { 'pouch' => crocodile(parent: pouch, id: '80021'), 'pack' => crocodile(parent: pack) }
+              feed_shows(pouch, *crocodiles.values_at(*order), burnt_incense)
+              point_replies(croc_lit_burnt)
+
+              actions.incense
+
+              expect(DRCI).to have_received(:get_item?).with('#80020')
+              expect(DRCI).not_to have_received(:get_item?).with('#80021')
+            end
+          end
+
+          it 'gets a crocodile carried in another container by id and puts it back there' do
+            pouch = feed_bag(id: '70005', long: 'a leather pouch')
+            feed_shows(pouch, crocodile(parent: pouch, id: '80021'), burnt_incense)
+            point_replies(croc_lit_burnt)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRCI).to have_received(:get_item?).with('#80021')
+            expect(DRCI).to have_received(:put_away_item?).with('#80021', '#70005')
+          end
+
+          it 'gets no crocodile lying in an open crate in the room' do
+            crate = feed_box('70009', 'a wooden crate')
+            feed_shows(crate, crocodile(parent: crate), burnt_incense)
+
+            actions.incense
+
+            expect(DRCI).not_to have_received(:get_item?).with('#80020')
+            expect(DRC).not_to have_received(:bput).with(point, any_args)
+          end
+
+          it 'sends no GET and puts nothing back for a crocodile already in hand' do
+            feed_shows(burnt_incense)
+            $right_hand = 'small golden crocodile'
+            $hand_ids = { 'small golden crocodile' => '80020' }
+            $hand_nouns = { 'small golden crocodile' => 'crocodile' }
+            point_replies(croc_lit_burnt)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRCI).not_to have_received(:get_item?).with('#80020')
+            expect(DRCI).not_to have_received(:put_away_item?).with('#80020', anything)
+          end
+
+          it 'says so and still waves when the crocodile cannot be put back' do
+            feed_shows(crocodile(parent: pack), burnt_incense)
+            point_replies(croc_lit_burnt)
+            allow(DRCI).to receive(:put_away_item?).with('#80020', '#70001').and_return(false)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: couldn't put your crocodile (theurgy_lighter) back in a scuffed traveler's pack."
+            )
+          end
+
+          context 'when the feed does not answer' do
+            it 'gets the crocodile by name from the supply container and puts it back there' do
+              point_replies(croc_lit_burnt)
+
+              expect(actions.incense).to be(true)
+
+              expect(DRCI).to have_received(:get_item?).with('crocodile', '#70001')
+              expect(DRCI).to have_received(:put_away_item?).with('crocodile', '#70001')
+            end
+
+            it 'gets a crocodile kept elsewhere by name and stows it after' do
+              allow(DRCI).to receive(:get_item?).with('crocodile', '#70001').and_return(false)
+              point_replies(croc_lit_burnt)
+
+              expect(actions.incense).to be(true)
+
+              expect(DRCI).to have_received(:get_item?).with('crocodile')
+              expect(DRCI).to have_received(:put_away_item?).with('crocodile')
+            end
+
+            it 'names the supply container when the crocodile got from it by name cannot be put back' do
+              point_replies(croc_lit_burnt)
+              allow(DRCI).to receive(:put_away_item?).with('crocodile', '#70001').and_return(false)
+
+              expect(actions.incense).to be(true)
+
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: couldn't put your crocodile (theurgy_lighter) back in your traveler's pack (theurgy_supply_container)."
+              )
+            end
+
+            it 'says so when the crocodile got by name from elsewhere cannot be stowed' do
+              allow(DRCI).to receive(:get_item?).with('crocodile', '#70001').and_return(false)
+              allow(DRCI).to receive(:put_away_item?).with('crocodile').and_return(false)
+              point_replies(croc_lit_burnt)
+
+              expect(actions.incense).to be(true)
+
+              expect(DRC).to have_received(:message).with("Theurgy: couldn't stow your crocodile (theurgy_lighter).")
+            end
+
+            it 'sends no GET by name for the crocodile with both hands full' do
+              $right_hand = 'broadsword'
+              allow(DRCI).to receive(:get_item?).with('incense', '#70001') do
+                $left_hand = 'burnt incense'
+                true
+              end
+
+              expect(actions.incense).to be(false)
+
+              expect(DRCI).not_to have_received(:get_item?).with('crocodile', anything)
+              expect(DRCI).not_to have_received(:get_item?).with('crocodile')
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: trying flint for the incense instead: both your hands are full, so your crocodile (theurgy_lighter) can't be got."
+              )
+            end
+
+            # Once lit, the "fragrant incense" is "burnt incense" (player log, 2026-12-29
+            # 17:22): the stick got by name is named by its id in hand after.
+            it 'puts the incense got by name back by the id in hand after the lighting' do
+              allow(DRCI).to receive(:get_item?).with('incense', '#70001') do
+                $left_hand = 'burnt incense'
+                $hand_ids = { 'burnt incense' => '80009' }
+                $hand_nouns = { 'burnt incense' => 'incense' }
+                true
+              end
+              point_replies(croc_lit_fragrant)
+
+              expect(actions.incense).to be(true)
+
+              expect(DRCI).to have_received(:put_away_item?).with('#80009', '#70001')
+            end
+          end
+
+          # The last part burns away with the snuff (player log, 2026-12-29:
+          # the PUT got "What were you referring to?").
+          it 'counts the put-away done, and says nothing, when the snuff used the incense up' do
+            feed_shows(crocodile(parent: pack), burnt_incense)
+            point_replies(croc_lit_burnt)
+            allow(DRCI).to receive(:put_away_item?).with('#80001', '#70001').and_return(false)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRC).not_to have_received(:message)
+            expect(actions.gone_ids).to include('80001')
+          end
+
+          # The snuff after a POINT reply theurgy doesn't know can burn the
+          # last part away too: the stick is used up, so neither a put-back
+          # alarm nor a flint lighting of incense that is gone.
+          it 'counts incense the snuff after an unknown POINT reply used up as done, and lights no flint' do
+            feed_shows(pasabas, crocodile(parent: pack), burnt_incense)
+            point_replies(other_player_lit)
+            allow(DRCI).to receive(:put_away_item?).with('#80001', '#70001').and_return(false)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:message).once
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the incense ritual: it did not light with your crocodile (theurgy_lighter) (no reply theurgy knows), and the snuff used the incense up.'
+            )
+            expect(DRCI).not_to have_received(:get_item?).with('#80012')
+            expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
+            expect(actions.gone_ids).to include('80001')
+          end
+
+          it 'says nothing false when the snuff used the incense up and no flint_lighter is carried' do
+            feed_shows(crocodile(parent: pack), burnt_incense)
+            point_replies(other_player_lit)
+            allow(DRCI).to receive(:put_away_item?).with('#80001', '#70001').and_return(false)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).not_to have_received(:message).with(/skipping|couldn't put your incense|did not light \(/)
+            expect(actions.gone_ids).to include('80001')
+          end
+
+          it 'walks to the altar or prayer mat first, and gets nothing and points nothing when the walk fails' do
+            feed_shows(crocodile(parent: pack), burnt_incense)
+            allow(actions).to receive(:walk_to_altar_or_prayer_mat).with(:incense).and_return(false)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRCI).not_to have_received(:get_item?)
+            expect(DRC).not_to have_received(:bput).with(point, any_args)
+          end
+
+          it 'stows the hands and points nothing when there is no incense' do
+            feed_shows(crocodile(parent: pack))
+            allow(DRCI).to receive(:get_item?).with('incense', '#70001').and_return(false)
+            allow(DRCI).to receive(:stow_hands)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRCI).to have_received(:stow_hands)
+            expect(DRC).not_to have_received(:bput).with(point, any_args)
+          end
+
+          it 'puts the incense back and stows the hands when neither the crocodile nor the flint_lighter is carried' do
+            feed_shows(burnt_incense)
+            allow(DRCI).to receive(:stow_hands)
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: skipping the incense ritual: you carry no pasabas (flint_lighter).'
+            )
+            expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+            expect(DRCI).to have_received(:stow_hands)
+          end
+
+          # A closed bag: the feed lists what is in it, but only a get by
+          # name reaches it.
+          it 'gets a crocodile the feed lists in a closed bag by name' do
+            closed = feed_bag(id: '70002', long: 'a black leather backpack', closed: true)
+            feed_shows(closed, crocodile(parent: closed), burnt_incense)
+            point_replies(croc_lit_burnt)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRCI).to have_received(:get_item?).with('crocodile', '#70001')
+          end
+
+          # supply_items: the parser takes one adjective; the read and the
+          # hands match the setting by its last word, the noun.
+          it 'points the crocodile by its noun when theurgy_lighter names it with adjectives' do
+            actions.instance_variable_set(:@theurgy_lighter, 'small golden crocodile')
+            feed_shows(crocodile(parent: pack), burnt_incense)
+            point_replies(croc_lit_burnt)
+
+            expect(actions.incense).to be(true)
+
+            expect(DRCI).to have_received(:get_item?).with('#80020')
+            expect(DRC).to have_received(:bput).with(point, any_args)
+          end
+
+          it 'gets no lighter of either kind with both hands full, puts the incense back and skips the ritual' do
+            feed_shows(pasabas, crocodile(parent: pack), burnt_incense)
+            $right_hand = 'broadsword'
+            allow(DRCI).to receive(:get_item?).with('#80001') do
+              $left_hand = 'burnt incense'
+              true
+            end
+
+            expect(actions.incense).to be(false)
+
+            expect(DRCI).not_to have_received(:get_item?).with('#80020')
+            expect(DRCI).not_to have_received(:get_item?).with('#80012')
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: trying flint for the incense instead: both your hands are full, so your crocodile (theurgy_lighter) can't be got."
+            )
+            expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+          end
+
+          ['', '  ', nil].each do |blank|
+            it "lights with flint as before, and sends no POINT, when theurgy_lighter is #{blank.inspect}" do
+              actions.instance_variable_set(:@theurgy_lighter, blank)
+              feed_shows(pasabas, crocodile(parent: pack), burnt_incense)
+
+              expect(actions.incense).to be(true)
+
+              expect(DRC).not_to have_received(:bput).with(/^point/, any_args)
+              expect(DRCI).not_to have_received(:get_item?).with('#80020')
+              expect(DRC).to have_received(:bput).with('light my incense with flint', any_args)
+            end
+          end
         end
       end
 
@@ -7545,7 +7999,7 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.13 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.14 ==')
   end
 
   # R-11, R-25, Q-15: the mat was rolled up and the flags deleted only on

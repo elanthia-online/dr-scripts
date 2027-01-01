@@ -1022,8 +1022,13 @@ crossing_training:
 use_research: false
 research_skills:
 water_holder:
-# a metal weapon to light flint with, lighters dont work
+# a metal weapon to strike flint on (lighters don't strike flint: set theurgy_lighter for a lighter)
 flint_lighter:
+# theurgy: a lighter (e.g. crocodile) to light the incense ritual's incense with, in place of flint.
+# Got from theurgy_supply_container, else wherever you carry it, and put back after.
+# Blank lights with flint and flint_lighter; flint is also the fallback when the lighter fails.
+# Name it by its noun, or one adjective and the noun (e.g. golden crocodile): POINT uses the noun.
+theurgy_lighter:
 scouting_buffs:
 crossing_training_stationary_skills_only: false
 outdoor_room: 793
