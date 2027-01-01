@@ -260,14 +260,14 @@ RSpec.describe TheurgyActions do
 
       it 'does not pray with a badge it did not get when a player thinks "You get"' do
         replies('remove pilgrim badge' => [nil, 'Remove what?'],
-                'get badge'            => ['[General][Mallory] "You get used to it."', 'What were you referring to?'])
+                'get my pilgrim badge' => ['[General][Mallory] "You get used to it."', 'What were you referring to?'])
         expect(actions.pray_badge).to be(false)
         expect(sent).not_to include('pray pilgrim badge')
       end
 
       it 'prays with the badge the game handed over' do
         replies('remove pilgrim badge' => [nil, 'Remove what?'],
-                'get badge'            => [nil, 'You get a pilgrim badge from inside your bag.'])
+                'get my pilgrim badge' => [nil, 'You get a pilgrim badge from inside your bag.'])
         allow(actions).to receive(:waitrt?)
         expect(actions.pray_badge).to be(true)
         expect(sent).to include('pray pilgrim badge')
@@ -449,16 +449,17 @@ RSpec.describe TheurgyActions do
       expect(parchment[:name]).to eq('golden parchment')
     end
 
-    it 'gets and puts away the parchment by its one-adjective name' do
-      allow(DRCI).to receive(:inside?).and_return(true)
-      allow(DRCI).to receive(:get_item_safe)
+    it 'taps for, gets and puts away the parchment by its one-adjective name when the inventory feed does not answer' do
+      allow(DRCI).to receive(:inside?).and_return(false)
+      allow(DRCI).to receive(:inside?).with('golden parchment', 'vruna rugursora').and_return(true)
+      allow(DRCI).to receive(:get_item?).and_return(true)
       allow(DRCI).to receive(:put_away_item?)
       allow(actions).to receive(:safe_walk_to)
       allow(actions).to receive(:fput)
       allow(actions).to receive(:waitfor_game_line)
       actions.instance_variable_set(:@safe_room, 1)
       actions.embarass_myself
-      expect(DRCI).to have_received(:get_item_safe).with('golden parchment', 'vruna rugursora')
+      expect(DRCI).to have_received(:get_item?).with('golden parchment', 'vruna rugursora')
       expect(DRCI).to have_received(:put_away_item?).with('golden parchment', 'vruna rugursora')
     end
   end
@@ -526,7 +527,7 @@ RSpec.describe TheurgyActions do
 
         expect(planned_communes(actions)).to eq([])
         expect(DRC).to have_received(:message).with(
-          "Theurgy: skipping the Kertigen commune: you have no holy oil in your pack, and you don't know Bless."
+          "Theurgy: skipping the Kertigen commune: you have no holy oil in your pack (theurgy_supply_container), and you don't know Bless."
         )
       end
 
@@ -770,7 +771,7 @@ RSpec.describe TheurgyActions do
         allow(actions).to receive(:complete_or_interrupt_research)
         allow(actions).to receive(:continue_research)
         allow(DRCI).to receive(:inside?).with('holy oil', 'pack').and_return(false)
-        allow(DRCI).to receive(:get_item_safe)
+        allow(DRCI).to receive(:get_item?).and_return(true)
         allow(DRCA).to receive(:cast_spell)
       end
 
@@ -781,10 +782,10 @@ RSpec.describe TheurgyActions do
 
         expect(result).to be(false)
         expect(DRCI).to have_received(:inside?).with('holy oil', 'pack').twice
-        expect(DRCI).not_to have_received(:get_item_safe)
+        expect(DRCI).not_to have_received(:get_item?)
         expect(DRCA).not_to have_received(:cast_spell)
         expect(DRC).to have_received(:message).with(
-          "Theurgy: skipping the Kertigen commune: you have no holy oil in your pack, and you don't know Bless."
+          "Theurgy: skipping the Kertigen commune: you have no holy oil in your pack (theurgy_supply_container), and you don't know Bless."
         )
       end
 
@@ -810,7 +811,7 @@ RSpec.describe TheurgyActions do
         result = actions.commune_kertigen
 
         expect(result).to be(true)
-        expect(DRCI).to have_received(:get_item_safe).with('holy oil', 'pack')
+        expect(DRCI).to have_received(:get_item?).with('holy oil', 'pack')
         expect(actions.instance_variable_get(:@communes)).to eq([{ name: :kertigen }])
         expect(DRC).not_to have_received(:message)
       end
@@ -863,7 +864,7 @@ RSpec.describe TheurgyActions do
         expect(actions).not_to have_received(:commune_truffenyi)
         expect(actions.instance_variable_get(:@communes)).to eq([])
         expect(DRC).to have_received(:message).with(
-          "Theurgy: skipping the Truffenyi commune: you have no taffelberries in your pack, and you don't know Glythtide's Gift."
+          "Theurgy: skipping the Truffenyi commune: you have no taffelberries in your pack (theurgy_supply_container), and you don't know Glythtide's Gift."
         ).once
       end
 
@@ -887,7 +888,7 @@ RSpec.describe TheurgyActions do
         actions.perform_next_commune
 
         expect(actions.instance_variable_get(:@communes)).to eq([])
-        expect(DRC).to have_received(:message).with('Theurgy: skipping the Kertigen commune: you have no oil in your pack.').once
+        expect(DRC).to have_received(:message).with('Theurgy: skipping the Kertigen commune: you have no oil in your pack (theurgy_supply_container).').once
         expect(DRC).to have_received(:message).with(/skipping the Truffenyi commune/).once
       end
     end
@@ -917,7 +918,7 @@ RSpec.describe TheurgyActions do
         expect(DRCA).not_to have_received(:cast_spell)
         expect(actions).not_to have_received(:complete_or_interrupt_research)
         expect(DRC).to have_received(:message).with(
-          "Theurgy: skipping the Truffenyi commune: you have no taffelberries in your pack, and you don't know Glythtide's Gift."
+          "Theurgy: skipping the Truffenyi commune: you have no taffelberries in your pack (theurgy_supply_container), and you don't know Glythtide's Gift."
         )
       end
 
@@ -929,6 +930,1016 @@ RSpec.describe TheurgyActions do
 
         expect(actions.instance_variable_get(:@communes)).to eq([{ name: :tamsine }])
         expect(DRCI).to have_received(:inside?).with('taffelberries', 'pack').twice
+      end
+    end
+  end
+
+  # Brief item 1: theurgy reads the inventory feed once, at startup
+  # (Lich::Common::Inventory.refresh, a wait of seconds), counts its
+  # supplies from that read and gets and puts them by id, as alchemy.lic
+  # and forge.lic do. When the feed doesn't answer it finds them by name,
+  # as before. Feed names are from a character's 2026-12-29 14:53 run ("In
+  # the pack: ... a flute of silver wine some burnt incense ... a piece of
+  # black flint") and the GG/badge/parchment lines quoted in the ledger.
+  describe 'supplies from the startup inventory read' do
+    # The worn traveler's pack, as GameObj.inv lists it.
+    let(:worn_pack) { OpenStruct.new(id: '70001', noun: 'pack', name: "scuffed traveler's pack") }
+    let(:pack) { feed_bag }
+
+    before do
+      $worn_items = [worn_pack]
+      allow(DRC).to receive(:message)
+      allow(DRCI).to receive(:stow_hands)
+    end
+
+    # A container as the feed lists it: worn and open unless an example
+    # says otherwise.
+    def feed_bag(id: '70001', long: "a scuffed traveler's pack", closed: false, locked: false, in_selector: nil)
+      double("feed #{long}", id: id, long: long, name: long, noun: long.split.last, relation: 'worn', parent_item: nil,
+                             container?: true, closed?: closed, opaque?: locked, in_selector: in_selector, worn?: true, held?: false)
+    end
+
+    # An item as the feed lists it: in +parent+, or worn (parent nil). The
+    # noun is the long name's last word unless given.
+    def feed_item(id, long, parent:, relation: 'in', noun: long.split.last)
+      double("feed #{long}", id: id, long: long, name: long, noun: noun, relation: relation, parent_item: parent,
+                             container?: false, closed?: false, opaque?: false, in_selector: nil,
+                             worn?: relation == 'worn', held?: false)
+    end
+
+    # A container that is not worn: in +parent+, or lying in the room when
+    # +parent+ is nil (lich-5's feed lists the room's ground loot too).
+    def feed_box(id, long, parent: nil, closed: false)
+      double("feed #{long}", id: id, long: long, name: long, noun: long.split.last, relation: parent ? 'in' : 'room',
+                             parent_item: parent, container?: true, closed?: closed, opaque?: false, in_selector: nil,
+                             worn?: false, held?: false)
+    end
+
+    # The commands sent with fput so far (the harness queues them).
+    def fput_commands
+      Array.new(sent_messages.size) { sent_messages.pop }
+    end
+
+    # The feed answers with these items; returns the snapshot.
+    def feed_lists(*items)
+      snapshot = double('feed snapshot', all: items, worn: items.select(&:worn?))
+      allow(snapshot).to receive(:[]) { |id| items.find { |item| item.id == id.to_s } }
+      allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
+      snapshot
+    end
+
+    describe 'counting at startup' do
+      let(:settings) do
+        OpenStruct.new(hometown: 'Shard', theurgy_supply_container: "traveler's pack", theurgy_blacklist: [],
+                       theurgy_whitelist: [], communes: [], theurgy_supply_levels: {}, tithe: false)
+      end
+
+      before do
+        $test_data.theurgy = {
+          'Shard'              => { 'altar'      => { 'id' => 1 }, 'incense_shop' => { 'id' => 2, 'price' => 10 },
+                                    'flint_shop' => { 'id' => 3, 'price' => 10 }, 'wine_shop' => { 'id' => 4, 'price' => 10 } },
+          'immortal_to_aspect' => {}
+        }
+        DRStats.circle = 20
+        DRSpells._set_known_spells({ 'Bless' => true })
+        allow(DRCI).to receive(:count_item_parts).and_return(0)
+        allow(DRCI).to receive(:count_items_in_container).and_return(0)
+      end
+
+      def item_info(actions)
+        actions.instance_variable_get(:@item_info)
+      end
+
+      it 'reads the feed once and counts every supply from it, with no rummage or count by name' do
+        feed_lists(pack,
+                   feed_item('80001', 'some burnt incense', parent: pack),
+                   feed_item('80002', 'a flute of silver wine', parent: pack),
+                   feed_item('80003', 'a flute of silver wine', parent: pack),
+                   feed_item('80004', 'a flute of silver wine', parent: pack),
+                   feed_item('80005', 'a flute of silver wine', parent: pack),
+                   feed_item('80006', 'a piece of black flint', parent: pack),
+                   feed_item('80007', 'a piece of black flint', parent: pack),
+                   feed_item('80008', 'a pale golden prayer parchment', parent: pack))
+        # "There are seven parts left of the burnt incense." (log 13)
+        allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(7)
+
+        actions = described_class.new(settings)
+
+        expect(Lich::Common::Inventory).to have_received(:refresh).once
+        expect(item_info(actions)['incense']).to include(count: 7, on_hand: true, restock: false)
+        expect(item_info(actions)['wine']).to include(count: 4, on_hand: true, restock: false)
+        expect(item_info(actions)['flint']).to include(count: 2, on_hand: true, restock: false)
+        expect(item_info(actions)['golden parchment']).to include(count: 1, on_hand: true, restock: false)
+        expect(DRCI).not_to have_received(:count_items_in_container)
+        expect(DRCI).not_to have_received(:count_item_parts).with(/in my/)
+      end
+
+      it 'adds up the parts of every incense stack in the supply container, each counted by its id' do
+        feed_lists(pack, feed_item('80001', 'some burnt incense', parent: pack), feed_item('80009', 'some incense', parent: pack))
+        allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(7)
+        allow(DRCI).to receive(:count_item_parts).with('#80009').and_return(10)
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['incense'][:count]).to eq(17)
+      end
+
+      it 'does not count wine kept in another container' do
+        backpack = feed_bag(id: '70002', long: 'a black leather backpack')
+        feed_lists(pack, backpack, feed_item('80002', 'a flute of silver wine', parent: backpack))
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine']).to include(count: 0, on_hand: false, restock: true)
+      end
+
+      it 'counts by name, as before, when the feed does not answer, and says so once' do
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(nil)
+        allow(DRCI).to receive(:count_items_in_container).with('wine', "traveler's pack").and_return(4)
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine'][:count]).to eq(4)
+        expect(Lich::Common::Inventory).to have_received(:refresh).once
+        expect(DRC).to have_received(:message)
+          .with("Theurgy: the inventory feed didn't answer; looking for supplies by name instead.").once
+      end
+
+      it 'counts by name when the feed shows the supply container closed, and says so once' do
+        feed_lists(feed_bag(closed: true))
+        allow(DRCI).to receive(:count_items_in_container).with('wine', "traveler's pack").and_return(4)
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine'][:count]).to eq(4)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: the inventory feed can't see into your traveler's pack (theurgy_supply_container): it is closed; " \
+          'looking for supplies by name instead.'
+        ).once
+      end
+
+      # A locked container lists no contents in the feed (lich-5's
+      # Inventory::Item#opaque?), so an empty listing proves nothing.
+      it 'counts by name when the feed shows the supply container locked, and says so' do
+        feed_lists(feed_bag(locked: true))
+        allow(DRCI).to receive(:count_items_in_container).with('wine', "traveler's pack").and_return(4)
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine'][:count]).to eq(4)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: the inventory feed can't see into your traveler's pack (theurgy_supply_container): it is locked; " \
+          'looking for supplies by name instead.'
+        )
+      end
+
+      it 'counts by name, and says so, when the feed shows no worn supply container' do
+        feed_lists(feed_item('80002', 'a flute of silver wine', parent: nil, relation: 'atfeet'))
+        $worn_items = []
+        allow(DRCI).to receive(:count_items_in_container).with('wine', "traveler's pack").and_return(2)
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine'][:count]).to eq(2)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: the inventory feed shows no single worn traveler's pack (theurgy_supply_container); " \
+          'looking for supplies by name instead.'
+        )
+      end
+
+      # A get by id doesn't reach into an eddy (the feed gives it an
+      # in_selector), so its contents are found by name.
+      it 'counts by name when the supply container is reached another way, like an eddy' do
+        settings.theurgy_supply_container = 'eddy'
+        $worn_items = [OpenStruct.new(id: '70003', noun: 'eddy', name: 'eddy')]
+        eddy = feed_bag(id: '70003', long: 'an eddy', in_selector: 'portal')
+        feed_lists(eddy, feed_item('80002', 'a flute of silver wine', parent: eddy))
+        allow(DRCI).to receive(:count_items_in_container).with('wine', 'eddy').and_return(3)
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine'][:count]).to eq(3)
+      end
+
+      it 'says the supply setting is not set, and counts by name, when it is blank' do
+        settings.theurgy_supply_container = ''
+        feed_lists(pack, feed_item('80002', 'a flute of silver wine', parent: pack))
+
+        described_class.new(settings)
+
+        expect(DRCI).to have_received(:count_items_in_container).with('wine', '')
+        expect(DRC).to have_received(:message)
+          .with('Theurgy: theurgy_supply_container is not set; looking for supplies by name instead.').once
+      end
+
+      it 'restocks to the supply-level target when the feed count is under its minimum' do
+        settings.theurgy_supply_levels = { 'wine' => { 'min' => 3, 'target' => 5 } }
+        feed_lists(pack, feed_item('80002', 'a flute of silver wine', parent: pack), feed_item('80003', 'a flute of silver wine', parent: pack))
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['wine']).to include(count: 2, restock: true, target: 5, parts: 1)
+      end
+    end
+
+    # R-37: count_items needs "inside your" in the TAP reply, so a worn chain
+    # counted 0. Real chain: "a pale silver prayer bead chain (worn)" (run 853).
+    describe 'a worn prayer chain' do
+      let(:chain) { { name: 'prayer chain', any_container: true } }
+      let(:actions) do
+        described_class.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new(theurgy_supply_levels: {}))
+          a.instance_variable_set(:@theurgy_supply_container, "traveler's pack")
+        end
+      end
+
+      it 'counts as on hand from the feed' do
+        actions.instance_variable_set(:@snapshot, feed_lists(pack, feed_item('80011', 'a pale silver prayer bead chain', parent: nil, relation: 'worn')))
+
+        info = actions.collect_item_info([{ items: [chain] }])
+
+        expect(info['prayer chain']).to include(count: 1, on_hand: true)
+      end
+
+      it 'does not count a worn chain that is not a prayer chain' do
+        actions.instance_variable_set(:@snapshot, feed_lists(pack, feed_item('80016', 'a heavy steel chain', parent: nil, relation: 'worn')))
+
+        info = actions.collect_item_info([{ items: [chain] }])
+
+        expect(info['prayer chain']).to include(count: 0, on_hand: false)
+      end
+
+      it 'does not count a prayer chain in an open container lying in the room' do
+        crate = feed_box('70009', 'a wooden crate')
+        actions.instance_variable_set(:@snapshot, feed_lists(pack, crate, feed_item('80011', 'a pale silver prayer bead chain', parent: crate)))
+
+        info = actions.collect_item_info([{ items: [chain] }])
+
+        expect(info['prayer chain']).to include(count: 0, on_hand: false)
+      end
+
+      it 'counts a prayer chain two containers deep in the worn pack' do
+        pouch = feed_box('70010', 'a small pouch', parent: pack)
+        actions.instance_variable_set(:@snapshot, feed_lists(pack, pouch, feed_item('80011', 'a pale silver prayer bead chain', parent: pouch)))
+
+        info = actions.collect_item_info([{ items: [chain] }])
+
+        expect(info['prayer chain']).to include(count: 1, on_hand: true)
+      end
+
+      # get_prayer_chain? gets a chain in a closed bag by name, so it counts.
+      it 'counts a prayer chain in a closed worn bag, which only a get by name reaches' do
+        closed = feed_bag(id: '70002', long: 'a black leather backpack', closed: true)
+        actions.instance_variable_set(:@snapshot, feed_lists(pack, closed, feed_item('80011', 'a pale silver prayer bead chain', parent: closed)))
+
+        info = actions.collect_item_info([{ items: [chain] }])
+
+        expect(info['prayer chain']).to include(count: 1, on_hand: true)
+      end
+
+      it 'counts as on hand by name when the feed does not answer' do
+        allow(DRCI).to receive(:count_items).with('prayer chain').and_return(0)
+        allow(DRCI).to receive(:wearing?).with('prayer chain').and_return(true)
+
+        info = actions.collect_item_info([{ items: [chain] }])
+
+        expect(info['prayer chain']).to include(count: 1, on_hand: true)
+      end
+    end
+
+    describe 'getting and putting away by id' do
+      let(:actions) do
+        described_class.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new(theurgy_supply_levels: {}))
+          a.instance_variable_set(:@theurgy_supply_container, "traveler's pack")
+          a.instance_variable_set(:@communes, [])
+          a.instance_variable_set(:@data, { 'bath' => { 'id' => 2, 'path_out' => ['out'] } })
+          a.instance_variable_set(:@safe_room, 3)
+        end
+      end
+
+      before do
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRCI).to receive(:put_away_item?).and_return(true)
+        allow(DRCI).to receive(:inside?).and_return(false)
+        allow(DRC).to receive(:bput).and_return('')
+        allow(DRC).to receive(:fix_standing)
+        allow(actions).to receive(:walk_to_altar_or_prayer_mat)
+        allow(actions).to receive(:safe_walk_to)
+        allow(actions).to receive(:complete_or_interrupt_research)
+        allow(actions).to receive(:continue_research)
+        allow(actions).to receive(:pause)
+        allow(actions).to receive(:waitrt?)
+        allow(actions).to receive(:waitfor_game_line)
+        allow(DRCA).to receive(:cast_spell).and_return(true)
+      end
+
+      def feed_shows(*items)
+        actions.instance_variable_set(:@snapshot, feed_lists(pack, *items))
+      end
+
+      describe '#wine' do
+        before { DRSpells._set_known_spells({ 'Bless' => true }) }
+
+        it 'gets the wine by its id and puts it back in the worn pack by id' do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+
+          expect(actions.wine).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80002')
+          expect(DRCI).not_to have_received(:get_item?).with('wine', anything)
+          expect(DRCI).to have_received(:put_away_item?).with('#80002', '#70001')
+        end
+
+        it 'gets the wine by name when the id the feed gave is gone' do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+          allow(DRCI).to receive(:get_item?).with('#80002').and_return(false)
+
+          expect(actions.wine).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('wine', '#70001')
+          expect(DRCI).to have_received(:put_away_item?).with('wine', '#70001')
+        end
+
+        it 'says what is missing, where it looked and which setting, and neither blesses nor pours' do
+          allow(DRCI).to receive(:get_item?).and_return(false)
+
+          expect(actions.wine).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the wine ritual: you have no wine in your traveler's pack (theurgy_supply_container)."
+          )
+          expect(DRCA).not_to have_received(:cast_spell)
+          expect(DRC).not_to have_received(:bput).with(/^pour/, any_args)
+        end
+
+        it 'tries no get, keeps the id and says the hands are full when both hands hold something' do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+          $left_hand = 'steel broadsword'
+          $right_hand = 'target shield'
+
+          expect(actions.wine).to be(false)
+
+          expect(DRCI).not_to have_received(:get_item?)
+          expect(actions.gone_ids).to be_empty
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the wine ritual: both your hands are full, so the wine can't be got."
+          )
+        end
+
+        # lich-5's get reports only whether the item reached a hand, so a
+        # failed get proves nothing until a TAP of the id misses too.
+        it "says it couldn't get the wine, not that there is none, and keeps the id, when a TAP still finds it" do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+          allow(DRCI).to receive(:get_item?).and_return(false)
+          allow(DRCI).to receive(:exists?).with('#80002').and_return(true)
+
+          expect(actions.wine).to be(false)
+
+          expect(actions.gone_ids).to be_empty
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the wine ritual: couldn't get the wine from your traveler's pack (theurgy_supply_container)."
+          )
+        end
+
+        it 'says there is no wine when every id the feed gave is gone and the get by name fails' do
+          feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
+          allow(DRCI).to receive(:get_item?).and_return(false)
+
+          expect(actions.wine).to be(false)
+
+          expect(actions.gone_ids).to eq(['80002'])
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the wine ritual: you have no wine in your traveler's pack (theurgy_supply_container)."
+          )
+        end
+
+        it 'says the supply container is closed, not that there is no wine, when the feed shows it closed' do
+          actions.instance_variable_set(:@snapshot, feed_lists(feed_bag(closed: true)))
+          allow(DRCI).to receive(:get_item?).and_return(false)
+
+          expect(actions.wine).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the wine ritual: couldn't get the wine from your traveler's pack (theurgy_supply_container): it is closed."
+          )
+        end
+      end
+
+      # R-30: the parchment had three names; a TAP for any parchment let the
+      # ritual go on to a GET of "golden parchment" that could miss, then
+      # wait for "You conclude" forever.
+      describe '#embarass_myself' do
+        it 'gets the golden parchment by id, with no TAP for any parchment' do
+          feed_shows(feed_item('80008', 'a pale golden prayer parchment', parent: pack))
+
+          actions.embarass_myself
+
+          expect(DRCI).not_to have_received(:inside?)
+          expect(DRCI).to have_received(:get_item?).with('#80008')
+          expect(fput_commands).to include('invoke my parchment')
+          expect(DRCI).to have_received(:put_away_item?).with('#80008', '#70001')
+        end
+
+        it 'says so and neither invokes nor waits when no golden parchment can be got' do
+          allow(DRCI).to receive(:get_item?).and_return(false)
+
+          expect(actions.embarass_myself).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the embarass_myself ritual: you have no golden parchment in your traveler's pack (theurgy_supply_container)."
+          )
+          expect(fput_commands).not_to include('invoke my parchment')
+          expect(actions).not_to have_received(:waitfor_game_line)
+        end
+
+        it 'does not walk to the safe room when the feed lists no golden parchment and a TAP finds none' do
+          feed_shows
+
+          expect(actions.embarass_myself).to be(false)
+
+          expect(DRCI).to have_received(:inside?).with('golden parchment', '#70001')
+          expect(actions).not_to have_received(:safe_walk_to)
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the embarass_myself ritual: you have no golden parchment in your traveler's pack (theurgy_supply_container)."
+          )
+        end
+
+        it 'walks and gets by name a parchment bought after the read, which a TAP finds' do
+          feed_shows
+          allow(DRCI).to receive(:inside?).with('golden parchment', '#70001').and_return(true)
+
+          actions.embarass_myself
+
+          expect(actions).to have_received(:safe_walk_to).with(3)
+          expect(DRCI).to have_received(:get_item?).with('golden parchment', '#70001')
+          expect(fput_commands).to include('invoke my parchment')
+        end
+      end
+
+      # R-39: GETs with no "my" or id let the game pick the object, possibly
+      # off the floor.
+      describe '#pray_badge' do
+        before do
+          allow(DRC).to receive(:bput).with('remove pilgrim badge', any_args).and_return('Remove what')
+          allow(DRC).to receive(:bput).with('get my pilgrim badge', any_args).and_return('You get')
+        end
+
+        it "gets the pilgrim's badge by id when it isn't worn" do
+          feed_shows(feed_item('80010', "a pilgrim's badge", parent: pack))
+
+          expect(actions.pray_badge).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80010')
+          expect(DRC).not_to have_received(:bput).with('get my pilgrim badge', any_args)
+          expect(DRCI).to have_received(:put_away_item?).with('#80010', '#70001')
+        end
+
+        it 'sends no bare GET, and says so, when the feed shows no badge carried' do
+          feed_shows
+
+          expect(actions.pray_badge).to be(false)
+
+          expect(DRC).not_to have_received(:bput).with('get my pilgrim badge', any_args)
+          expect(DRC).to have_received(:message).with('Theurgy: skipping the pray_badge ritual: you carry no pilgrim badge.')
+        end
+
+        it 'still gets the badge by name, as before, when the feed does not answer' do
+          expect(actions.pray_badge).to be(true)
+
+          expect(DRC).to have_received(:bput).with('get my pilgrim badge', any_args)
+        end
+
+        it 'gets the pilgrim badge, not the guild badge the feed lists before it' do
+          backpack = feed_bag(id: '70002', long: 'a black leather backpack')
+          feed_shows(backpack, feed_item('80030', 'a copper guild badge', parent: backpack), feed_item('80010', "a pilgrim's badge", parent: pack))
+
+          expect(actions.pray_badge).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80010')
+          expect(DRCI).not_to have_received(:get_item?).with('#80030')
+          expect(DRCI).to have_received(:put_away_item?).with('#80010', '#70001')
+        end
+
+        it 'gets no other badge, moves none into the supply container and says so when no pilgrim badge is carried' do
+          backpack = feed_bag(id: '70002', long: 'a black leather backpack')
+          feed_shows(backpack, feed_item('80030', 'a copper guild badge', parent: backpack))
+
+          expect(actions.pray_badge).to be(false)
+
+          expect(DRCI).not_to have_received(:get_item?)
+          expect(DRCI).not_to have_received(:put_away_item?)
+          expect(DRC).not_to have_received(:bput).with('get my pilgrim badge', any_args)
+          expect(DRC).to have_received(:message).with('Theurgy: skipping the pray_badge ritual: you carry no pilgrim badge.')
+        end
+
+        # R-39: a bare GET could pick the badge up off the floor.
+        it 'sends no GET for a badge on the room floor' do
+          feed_shows(feed_item('80010', "a pilgrim's badge", parent: nil, relation: 'atfeet'))
+
+          expect(actions.pray_badge).to be(false)
+
+          expect(DRC).not_to have_received(:bput).with('get my pilgrim badge', any_args)
+          expect(DRCI).not_to have_received(:get_item?)
+        end
+
+        it 'gets the badge by name, as before, when the feed shows it in a closed container' do
+          closed = feed_bag(id: '70002', long: 'a black leather backpack', closed: true)
+          feed_shows(closed, feed_item('80010', "a pilgrim's badge", parent: closed))
+
+          expect(actions.pray_badge).to be(true)
+
+          expect(DRC).to have_received(:bput).with('get my pilgrim badge', any_args)
+        end
+
+        # A bare 'get badge' here could hand over the guild badge.
+        it 'asks for the pilgrim badge by name when it is in a closed bag and a guild badge is in reach' do
+          backpack = feed_bag(id: '70002', long: 'a black leather backpack')
+          sack = feed_bag(id: '70003', long: 'a canvas sack', closed: true)
+          feed_shows(backpack, sack, feed_item('80030', 'a copper guild badge', parent: backpack),
+                     feed_item('80010', "a pilgrim's badge", parent: sack))
+
+          expect(actions.pray_badge).to be(true)
+
+          expect(DRCI).not_to have_received(:get_item?)
+          expect(DRC).to have_received(:bput).with('get my pilgrim badge', any_args)
+          expect(DRC).not_to have_received(:bput).with('get badge', any_args)
+        end
+
+        it 'sends no GET when the only badge out of reach is not a pilgrim badge' do
+          sack = feed_bag(id: '70003', long: 'a canvas sack', closed: true)
+          feed_shows(sack, feed_item('80030', 'a copper guild badge', parent: sack))
+
+          expect(actions.pray_badge).to be(false)
+
+          expect(DRC).not_to have_received(:bput).with('get my pilgrim badge', any_args)
+          expect(DRC).to have_received(:message).with('Theurgy: skipping the pray_badge ritual: you carry no pilgrim badge.')
+        end
+
+        it 'gets no pilgrim badge from an open container lying in the room' do
+          crate = feed_box('70009', 'a wooden crate')
+          feed_shows(crate, feed_item('80010', "a pilgrim's badge", parent: crate))
+
+          expect(actions.pray_badge).to be(false)
+
+          expect(DRCI).not_to have_received(:get_item?)
+          expect(DRCI).not_to have_received(:put_away_item?)
+          expect(DRC).not_to have_received(:bput).with('get my pilgrim badge', any_args)
+        end
+
+        it 'tries no get, keeps the id and says the hands are full when both hands hold something' do
+          feed_shows(feed_item('80010', "a pilgrim's badge", parent: pack))
+          $left_hand = 'steel broadsword'
+          $right_hand = 'target shield'
+
+          expect(actions.pray_badge).to be(false)
+
+          expect(DRCI).not_to have_received(:get_item?)
+          expect(actions.gone_ids).to be_empty
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the pray_badge ritual: both your hands are full, so the pilgrim badge can't be got."
+          )
+        end
+
+        it "says it couldn't get the pilgrim badge when its get fails but a TAP still finds it" do
+          feed_shows(feed_item('80010', "a pilgrim's badge", parent: pack))
+          allow(DRCI).to receive(:get_item?).with('#80010').and_return(false)
+          allow(DRCI).to receive(:exists?).with('#80010').and_return(true)
+
+          expect(actions.pray_badge).to be(false)
+
+          expect(DRC).to have_received(:message).with("Theurgy: skipping the pray_badge ritual: couldn't get your pilgrim badge.")
+        end
+      end
+
+      describe '#get_prayer_chain?' do
+        it 'removes the worn prayer chain by id and wears it again by id, with no bare GET' do
+          feed_shows(feed_item('80011', 'a pale silver prayer bead chain', parent: nil, relation: 'worn'))
+
+          expect(actions.get_prayer_chain?).to be(true)
+          actions.replace_prayer_chain
+
+          expect(fput_commands).to include('remove #80011')
+          expect(DRC).not_to have_received(:bput).with('get prayer chain', any_args)
+          expect(DRC).to have_received(:bput).with('wear #80011', any_args)
+        end
+
+        it 'gets a prayer chain kept in a container by id' do
+          feed_shows(feed_item('80011', 'a pale silver prayer bead chain', parent: pack))
+
+          expect(actions.get_prayer_chain?).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80011')
+          expect(DRC).not_to have_received(:bput).with('get prayer chain', any_args)
+        end
+
+        it 'gets a prayer chain kept in a closed bag by name, as before' do
+          closed = feed_bag(id: '70002', long: 'a black leather backpack', closed: true)
+          feed_shows(closed, feed_item('80011', 'a pale silver prayer bead chain', parent: closed))
+          allow(DRC).to receive(:bput).with('get prayer chain', any_args).and_return('You get')
+
+          expect(actions.get_prayer_chain?).to be(true)
+
+          expect(DRC).to have_received(:bput).with('get prayer chain', any_args)
+        end
+
+        it 'sends no GET for a prayer chain on the room floor, and says no chain is carried' do
+          feed_shows(feed_item('80011', 'a pale silver prayer bead chain', parent: nil, relation: 'atfeet'))
+
+          expect(actions.get_prayer_chain?).to be(false)
+
+          expect(DRC).not_to have_received(:bput).with('get prayer chain', any_args)
+          expect(DRCI).not_to have_received(:get_item?)
+          expect(DRC).to have_received(:message).with('Theurgy: skipping the meditate_bead ritual: you carry no prayer chain.')
+        end
+
+        it "says it couldn't get the prayer chain when its get fails but a TAP still finds it" do
+          feed_shows(feed_item('80011', 'a pale silver prayer bead chain', parent: pack))
+          allow(DRCI).to receive(:get_item?).with('#80011').and_return(false)
+          allow(DRCI).to receive(:exists?).with('#80011').and_return(true)
+
+          expect(actions.get_prayer_chain?).to be(false)
+
+          expect(DRC).to have_received(:message).with("Theurgy: skipping the meditate_bead ritual: couldn't get your prayer chain.")
+        end
+
+        # lich-5's carried_named takes an item in any open container, even
+        # one lying in the room.
+        it 'gets no prayer chain from an open container lying in the room, and moves none into the supply container' do
+          crate = feed_box('70009', 'a wooden crate')
+          feed_shows(crate, feed_item('80011', 'a pale silver prayer bead chain', parent: crate))
+
+          expect(actions.get_prayer_chain?).to be(false)
+
+          expect(DRCI).not_to have_received(:get_item?)
+          expect(DRC).not_to have_received(:bput).with('get prayer chain', any_args)
+          expect(DRC).to have_received(:message).with('Theurgy: skipping the meditate_bead ritual: you carry no prayer chain.')
+        end
+
+        it 'gets by id a prayer chain two containers deep in the worn pack' do
+          pouch = feed_box('70010', 'a small pouch', parent: pack)
+          feed_shows(pouch, feed_item('80011', 'a pale silver prayer bead chain', parent: pouch))
+
+          expect(actions.get_prayer_chain?).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80011')
+        end
+
+        it 'removes nothing and says so when both hands are full and the chain is worn' do
+          feed_shows(feed_item('80011', 'a pale silver prayer bead chain', parent: nil, relation: 'worn'))
+          $left_hand = 'steel broadsword'
+          $right_hand = 'target shield'
+
+          expect(actions.get_prayer_chain?).to be(false)
+
+          expect(fput_commands).not_to include('remove #80011')
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the meditate_bead ritual: both your hands are full, so the prayer chain can't be got."
+          )
+        end
+      end
+
+      describe '#incense' do
+        before do
+          actions.instance_variable_set(:@flint_lighter, 'pasabas')
+          allow(DRC).to receive(:bput).with('light my incense with flint', any_args).and_return('bursts into flames')
+        end
+
+        it 'gets the lighter and the burnt incense by id, and finds the flint at hand without a TAP' do
+          feed_shows(feed_item('80012', "a scarlet glaes pasabas inlaid with Eth'ral'khh symbols", parent: pack, noun: 'pasabas'),
+                     feed_item('80001', 'some burnt incense', parent: pack),
+                     feed_item('80006', 'a piece of black flint', parent: pack))
+
+          expect(actions.incense).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80012')
+          expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+          expect(DRCI).to have_received(:get_item?).with('#80001')
+          expect(DRCI).not_to have_received(:inside?)
+          expect(DRC).not_to have_received(:bput).with('lower my incense to ground', any_args)
+          expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+        end
+
+        it 'picks the lowered incense up by id, puts it back and lights nothing when no flint can be got' do
+          feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+          allow(DRCI).to receive(:exists?).with('flint').and_return(false)
+          allow(DRCI).to receive(:get_item?).with('flint', '#70001').and_return(false)
+
+          expect(actions.incense).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the incense ritual: you have no flint in your traveler's pack (theurgy_supply_container)."
+          )
+          expect(DRC).to have_received(:bput).with('get #80001', any_args)
+          expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+          expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
+        end
+
+        it 'tries a gone id once: the burnt stack whose get fails is not tried again for the fresh incense' do
+          feed_shows(feed_item('80001', 'some burnt incense', parent: pack), feed_item('80009', 'some incense', parent: pack),
+                     feed_item('80006', 'a piece of black flint', parent: pack))
+          allow(DRCI).to receive(:get_item?).with('#80001').and_return(false)
+
+          expect(actions.incense).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80001').once
+          expect(DRCI).to have_received(:get_item?).with('#80009')
+          expect(DRCI).to have_received(:put_away_item?).with('#80009', '#70001')
+        end
+
+        it 'says so and lights nothing when no incense can be got' do
+          feed_shows
+          allow(DRCI).to receive(:get_item?).and_return(false)
+
+          expect(actions.incense).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the incense ritual: you have no incense in your traveler's pack (theurgy_supply_container)."
+          )
+          expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
+        end
+
+        it 'gets a lighter kept in a closed bag by name, as before' do
+          closed = feed_bag(id: '70002', long: 'a black leather backpack', closed: true)
+          feed_shows(closed, feed_item('80012', 'a scarlet glaes pasabas', parent: closed, noun: 'pasabas'),
+                     feed_item('80001', 'some burnt incense', parent: pack), feed_item('80006', 'a piece of black flint', parent: pack))
+
+          actions.incense
+
+          expect(DRC).to have_received(:bput).with('get pasabas', any_args)
+        end
+
+        it 'sends no GET for the lighter when the feed shows none carried, only one in a crate in the room' do
+          crate = feed_box('70009', 'a wooden crate')
+          feed_shows(crate, feed_item('80012', 'a scarlet glaes pasabas', parent: crate, noun: 'pasabas'),
+                     feed_item('80001', 'some burnt incense', parent: pack), feed_item('80006', 'a piece of black flint', parent: pack))
+
+          expect(actions.incense).to be(true)
+
+          expect(DRCI).not_to have_received(:get_item?).with('#80012')
+          expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+        end
+
+        it 'taps for burnt incense and gets it first, by name, when the feed does not answer' do
+          allow(DRCI).to receive(:inside?).with('burnt incense', '#70001').and_return(true)
+          allow(DRCI).to receive(:exists?).with('flint').and_return(true)
+
+          expect(actions.incense).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('burnt incense', '#70001')
+          expect(DRCI).not_to have_received(:get_item?).with('incense', anything)
+          expect(DRCI).to have_received(:put_away_item?).with('incense', '#70001')
+        end
+      end
+
+      describe '#commune_truffenyi' do
+        it 'gets the taffelberries by id, and picks them up again by id after a refused commune' do
+          DRSpells._set_known_spells({})
+          feed_shows(feed_item('80013', 'some sugar-dipped taffelberries', parent: pack))
+          allow(DRC).to receive(:bput).with('commune truffenyi', any_args).and_return('completed this commune too recently')
+          allow(DRC).to receive(:right_hand).and_return('sugar-dipped taffelberries')
+
+          expect(actions.commune_truffenyi).to be(false)
+
+          expect(DRCI).not_to have_received(:inside?)
+          expect(DRCI).to have_received(:get_item?).with('#80013')
+          commands = fput_commands
+          expect(commands).to include('get #80013')
+          expect(commands).not_to include('get taffelberries')
+          expect(DRCI).to have_received(:put_away_item?).with('#80013', '#70001')
+        end
+
+        it "says it couldn't get the taffelberries and skips the attempt when Glythtide's Gift is unknown" do
+          DRSpells._set_known_spells({})
+          feed_shows(feed_item('80013', 'some sugar-dipped taffelberries', parent: pack))
+          allow(DRCI).to receive(:get_item?).and_return(false)
+          allow(DRCI).to receive(:exists?).with('#80013').and_return(true)
+
+          expect(actions.commune_truffenyi).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the Truffenyi commune: couldn't get the taffelberries from your traveler's pack (theurgy_supply_container)."
+          )
+          expect(DRCA).not_to have_received(:cast_spell)
+          expect(DRC).not_to have_received(:bput).with('commune truffenyi', any_args)
+        end
+
+        it "casts Glythtide's Gift on the same attempt when the taffelberries the feed lists can't be got" do
+          DRSpells._set_known_spells({ "Glythtide's Gift" => true })
+          feed_shows(feed_item('80013', 'some sugar-dipped taffelberries', parent: pack))
+          allow(DRCI).to receive(:get_item?).and_return(false)
+          allow(DRCI).to receive(:exists?).with('#80013').and_return(true)
+
+          actions.commune_truffenyi
+
+          expect(DRCA).to have_received(:cast_spell).with(hash_including('cast' => 'cast drink'), anything)
+          expect(DRC).not_to have_received(:message).with(/taffelberries/)
+        end
+      end
+
+      describe '#commune_kertigen' do
+        before do
+          allow(DRC).to receive(:right_hand).and_return('holy oil')
+          allow(DRC).to receive(:bput).with('commune kertigen', any_args).and_return('The thick smell of ozone fills your nostrils')
+        end
+
+        it 'gets plain oil to bless by id, not by the name "some oil"' do
+          DRSpells._set_known_spells({ 'Bless' => true })
+          feed_shows(feed_item('80014', 'some oil', parent: pack))
+
+          expect(actions.commune_kertigen).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80014')
+          expect(DRCI).not_to have_received(:get_item?).with('some oil', anything)
+          expect(DRCI).to have_received(:put_away_item?).with('#80014', '#70001')
+        end
+
+        it 'uses the holy oil the feed lists, with no TAP for it' do
+          DRSpells._set_known_spells({})
+          feed_shows(feed_item('80015', 'some holy oil', parent: pack))
+
+          expect(actions.commune_kertigen).to be(true)
+
+          expect(DRCI).not_to have_received(:inside?)
+          expect(DRCI).to have_received(:get_item?).with('#80015')
+          expect(DRCA).not_to have_received(:cast_spell)
+        end
+
+        it 'taps for holy oil in the worn pack by its id when the feed does not answer' do
+          DRSpells._set_known_spells({})
+          allow(DRCI).to receive(:inside?).with('holy oil', '#70001').and_return(true)
+
+          expect(actions.commune_kertigen).to be(true)
+
+          expect(DRCI).not_to have_received(:inside?).with('holy oil', "traveler's pack")
+          expect(DRCI).to have_received(:get_item?).with('holy oil', '#70001')
+        end
+
+        it 'says so and casts nothing when no plain oil can be got' do
+          DRSpells._set_known_spells({ 'Bless' => true })
+          feed_shows
+          allow(DRCI).to receive(:get_item?).and_return(false)
+
+          expect(actions.commune_kertigen).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the Kertigen commune: you have no oil in your traveler's pack (theurgy_supply_container)."
+          )
+          expect(DRCA).not_to have_received(:cast_spell)
+        end
+
+        it 'blesses plain oil on the same attempt when the holy oil the feed lists is gone and Bless is known' do
+          DRSpells._set_known_spells({ 'Bless' => true })
+          feed_shows(feed_item('80015', 'some holy oil', parent: pack))
+          allow(DRCI).to receive(:get_item?).with('#80015').and_return(false)
+          allow(DRCI).to receive(:get_item?).with('holy oil', '#70001').and_return(false)
+          allow(DRCI).to receive(:get_item?).with('some oil', '#70001').and_return(true)
+
+          expect(actions.commune_kertigen).to be(true)
+
+          expect(DRCA).to have_received(:cast_spell).with(hash_including('cast' => 'cast oil'), anything)
+          expect(DRC).not_to have_received(:message).with(/holy oil/)
+        end
+      end
+
+      describe '#bathe' do
+        it 'says which herb is missing, walks back out and does not wait for the bath' do
+          allow(DRCI).to receive(:get_item?).with('sage', '#70001').and_return(false)
+          allow(actions).to receive(:move)
+
+          expect(actions.bathe).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the bathe ritual: you have no sage in your traveler's pack (theurgy_supply_container)."
+          )
+          expect(actions).to have_received(:move).with('out')
+          expect(actions).not_to have_received(:waitfor_game_line)
+          expect(DRCI).to have_received(:stow_hands)
+        end
+      end
+
+      # Shopping after the read adds stock the read doesn't list, so the
+      # recheck before each commune counts by name.
+      describe '#perform_commune' do
+        it 'communes with oil bought after the startup read, which the read does not list' do
+          feed_shows
+          kertigen = { name: :kertigen, method: :commune_kertigen, items: [{ name: 'oil', stackable: true }] }
+          actions.instance_variable_set(:@communes, [kertigen])
+          allow(DRCI).to receive(:count_item_parts).with("oil in my traveler's pack").and_return(5)
+          allow(actions).to receive(:commune_kertigen).and_return(true)
+
+          expect(actions.perform_commune(kertigen)).to be(true)
+
+          expect(actions.instance_variable_get(:@communes)).to eq([kertigen])
+        end
+      end
+
+      describe 'the water holder' do
+        it 'gets the water holder by the id the feed lists and puts it back by id' do
+          actions.instance_variable_set(:@water_holder, 'chalice')
+          actions.instance_variable_set(:@data, { 'altar' => { 'id' => 1 } })
+          allow(actions).to receive(:holy_water?).and_return(true)
+          feed_shows(feed_item('80040', 'a silver chalice', parent: pack))
+
+          expect(actions.clean_altar).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80040')
+          expect(DRCI).not_to have_received(:get_item?).with('chalice', anything)
+          expect(DRCI).to have_received(:put_away_item?).with('#80040', '#70001')
+        end
+
+        it 'gets and puts the water holder by name when the feed does not answer' do
+          actions.instance_variable_set(:@water_holder, 'chalice')
+
+          actions.holy_water?
+
+          expect(DRCI).to have_received(:get_item?).with('chalice', '#70001')
+          expect(DRCI).to have_received(:put_away_item?).with('chalice', '#70001')
+        end
+      end
+
+      describe 'naming feed items' do
+        it 'drops a leading article from the name, as DRCI.carried_named does' do
+          item = feed_item('80012', 'a scarlet glaes pasabas', parent: nil, relation: 'worn', noun: 'pasabas')
+
+          expect(actions.feed_named?(item, 'a scarlet pasabas')).to be(true)
+        end
+
+        it "matches a noun that differs from the name's last word only by a trailing s" do
+          item = feed_item('80010', "a pilgrim's badge", parent: nil, relation: 'worn')
+
+          expect(actions.feed_named?(item, 'badges')).to be(true)
+        end
+
+        it 'leaves out of the carried ids those a get found gone' do
+          feed_shows(feed_item('80011', 'a pale silver prayer bead chain', parent: pack))
+          actions.gone_ids << '80011'
+
+          expect(actions.carried_ids('prayer chain')).to eq([])
+        end
+      end
+
+      describe '#buy_supplies' do
+        it 'throws away the burnt incense stack the feed lists, got by its id, before buying incense' do
+          incense_shop = { 'id' => 2, 'price' => 10 }
+          actions.instance_variable_set(:@item_info, { 'incense' => { name: 'incense', shop: incense_shop, stackable: true, parts: 10, count: 3, restock: true, target: 1 } })
+          feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
+          allow(actions).to receive(:holy_water?).and_return(true)
+          allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+          allow(DRCT).to receive(:buy_item)
+          allow(DRCI).to receive(:dispose_trash)
+
+          actions.buy_supplies
+
+          expect(DRCI).to have_received(:get_item?).with('#80001').once
+          expect(DRCI).to have_received(:dispose_trash).with('burnt incense')
+          expect(DRCI).to have_received(:get_item?).with('incense', '#70001')
+        end
+
+        it 'puts a bought wine away by the id it has in hand' do
+          wine_shop = { 'id' => 4, 'price' => 10 }
+          actions.instance_variable_set(:@item_info, { 'wine' => { name: 'wine', shop: wine_shop, parts: 1, count: 0, restock: true, target: 1 } })
+          allow(actions).to receive(:holy_water?).and_return(true)
+          allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+          allow(DRCT).to receive(:buy_item) do
+            $right_hand = 'flute of silver wine'
+            $hand_ids = { 'flute of silver wine' => '80020' }
+            $hand_nouns = { 'flute of silver wine' => 'wine' }
+          end
+
+          actions.buy_supplies
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80020', '#70001')
+        end
+
+        describe 'stackable incense' do
+          before do
+            incense_shop = { 'id' => 2, 'price' => 10 }
+            actions.instance_variable_set(:@item_info, { 'incense' => { name: 'incense', shop: incense_shop, stackable: true, parts: 10, count: 0, restock: true, target: 10 } })
+            allow(actions).to receive(:holy_water?).and_return(true)
+            allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
+            allow(DRCT).to receive(:buy_item)
+            allow(DRCI).to receive(:dispose_trash)
+          end
+
+          it 'gets the incense stack the feed lists by its id to combine the bought incense with' do
+            feed_shows(feed_item('80009', 'some incense', parent: pack))
+
+            actions.buy_supplies
+
+            expect(DRCI).to have_received(:get_item?).with('#80009')
+            expect(DRCI).not_to have_received(:get_item?).with('incense', anything)
+          end
+
+          it 'gets and throws away no burnt incense when the feed lists none' do
+            feed_shows(feed_item('80009', 'some incense', parent: pack))
+
+            actions.buy_supplies
+
+            expect(DRCI).not_to have_received(:get_item?).with('burnt incense', anything)
+            expect(DRCI).not_to have_received(:dispose_trash)
+          end
+        end
       end
     end
   end
@@ -945,6 +1956,6 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.0 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.1 ==')
   end
 end

@@ -1937,6 +1937,10 @@ module Harness
       def get_item_list(*_args); []; end
       def get_box_list_in_container(*_args); []; end
       def count_items_in_container(*_args); 0; end
+
+      # lich-5's DRCI.count_items(item): TAPs the item and counts it in the
+      # container the reply names; 0 here. Specs stub the count they need.
+      def count_items(*_args); 0; end
       def count_item_parts(*_args); 0; end
       def count_all_boxes(*_args); 0; end
       def count_lockpick_container(*_args); 0; end

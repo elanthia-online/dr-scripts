@@ -5,6 +5,17 @@
 class TheurgyActions
   WINE_WITHOUT_BLESS = "skipping the wine ritual: it needs Bless, which you don't know.".freeze
 
+  # Said once at startup when Lich::Common::Inventory.refresh gives no read.
+  FEED_SILENT = "the inventory feed didn't answer; looking for supplies by name instead.".freeze
+
+  # The setting that names the supply container, quoted in messages so the
+  # player knows what to fix.
+  SUPPLY_SETTING = 'theurgy_supply_container'.freeze
+
+  # How far up the feed's container tree {#carried_item?} climbs: lich-5's
+  # Inventory::MAX_TREE_DEPTH, so a malformed tree can't loop.
+  MAX_TREE_DEPTH = 64
+
   def initialize(settings)
     @settings = settings
     @hometown = @settings.fang_cove_override_town || @settings.hometown
@@ -26,6 +37,10 @@ class TheurgyActions
     @rituals = get_rituals
     @communes = get_communes
 
+    # The one inventory read of the run (a wait of seconds): supplies are
+    # counted from it and got by the ids it lists. Never refreshed later.
+    @snapshot = Lich::Common::Inventory.refresh
+    say(FEED_SILENT) unless @snapshot
     @item_info = collect_item_info(@rituals + @communes)
 
     @rituals.reject! do |r|
@@ -44,8 +59,9 @@ class TheurgyActions
   # when holy oil is already in the supply container. Then drops the supplies
   # only those steps used (see #drop_supplies_only_for).
   #
-  # @note Sends TAP for the holy oil (twice when the first misses) when
-  #   Kertigen is planned and Bless is unknown.
+  # @note When Kertigen is planned and Bless is unknown, sends nothing if
+  #   the startup inventory read lists holy oil in the supply container,
+  #   else TAP for it (twice when the first misses).
   # @return [void]
   def drop_steps_needing_unknown_spells
     return if spell_known?('Bless')
@@ -87,29 +103,33 @@ class TheurgyActions
     DRSpells.known_spells.include?(spell)
   end
 
-  # Whether an item is in the supply container, by TAP. When the spell that
-  # could stand in for it is unknown, a miss is tapped again before it
-  # counts: a TAP whose reply is lost reads as a miss, and that miss drops
-  # the step for the whole run.
+  # Whether an item is in the supply container: yes, with no command, when
+  # the startup inventory read lists one there ({#supply_ids}); else by TAP,
+  # as the read can't see what shopping added. When the spell that could
+  # stand in for it is unknown, a miss is tapped again before it counts: a
+  # TAP whose reply is lost reads as a miss, and that miss drops the step
+  # for the whole run.
   #
   # @param item_name [String] the item, e.g. "holy oil"
   # @param without [String] the spell that would do without the item
-  # @return [Boolean] true when TAP finds the item
+  # @return [Boolean] true when the read lists the item or TAP finds it
   def in_supply_container?(item_name, without:)
-    return true if DRCI.inside?(item_name, @theurgy_supply_container)
+    return true if supply_ids(item_name)&.any?
+    return true if DRCI.inside?(item_name, supply_ref)
     return false if spell_known?(without)
 
-    DRCI.inside?(item_name, @theurgy_supply_container)
+    DRCI.inside?(item_name, supply_ref)
   end
 
-  # Whether a commune's item is used up. Counts a second time before saying
-  # so: a count whose reply times out adds nothing, and a yes drops the
-  # commune for the whole run.
+  # Whether a commune's item is used up. Counts by name ({#count_by_name}):
+  # the startup inventory read can't see what shopping bought since. Counts
+  # a second time before saying so: a count whose reply times out adds
+  # nothing, and a yes drops the commune for the whole run.
   #
   # @param item [Hash] a commune item, as in #count
   # @return [Boolean] true when both counts find none
   def item_used_up?(item)
-    2.times.all? { count(item).zero? }
+    2.times.all? { count_by_name(item).zero? }
   end
 
   # Prints a line for the player, with the "Theurgy: " prefix.
@@ -120,15 +140,15 @@ class TheurgyActions
     DRC.message("Theurgy: #{text}")
   end
 
-  # Why a commune can't go ahead without an item: none is in the supply
-  # container, and, for an item a spell can stand in for, the spell is
-  # unknown.
+  # Why a step can't go ahead without an item: none is in the supply
+  # container (named with the setting that chooses it), and, for an item a
+  # spell can stand in for, the spell is unknown.
   #
   # @param item_name [String] the missing item, e.g. "holy oil"
   # @param without [String, nil] the spell that would do without the item
   # @return [String] the reason, ending in a full stop
   def missing_item_reason(item_name, without = nil)
-    reason = "you have no #{item_name} in your #{@theurgy_supply_container}"
+    reason = "you have no #{item_name} in your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
     reason += ", and you don't know #{without}" if without
     "#{reason}."
   end
@@ -154,6 +174,298 @@ class TheurgyActions
     say(commune_skip_message(name, reason))
     @communes.reject! { |c| c[:name] == name }
     false
+  end
+
+  # The supply container as the startup inventory read lists it: the one
+  # worn container theurgy_supply_container names (DRCI.worn_ref), when it
+  # is open and a get by id reaches into it. Nil sends lookups back to the
+  # name-based commands: no read, a setting that names no single worn
+  # container, or a closed, locked or eddy-like container (its contents
+  # unknown, or out of reach of a get by id). With a read, says once why it
+  # is nil ({#supply_bag_unusable}).
+  #
+  # @return [Lich::Common::Inventory::Item, nil]
+  def supply_bag
+    return nil unless @snapshot
+
+    bag = feed_supply_bag
+    reason = supply_bag_unusable(bag)
+    return bag unless reason
+
+    say("#{reason}; looking for supplies by name instead.") unless @supply_bag_reason_said
+    @supply_bag_reason_said = true
+    nil
+  end
+
+  # The startup read's item for the one worn container
+  # theurgy_supply_container names (DRCI.worn_ref), usable or not.
+  #
+  # @return [Lich::Common::Inventory::Item, nil] nil with no read, or when
+  #   the setting names no single worn container
+  def feed_supply_bag
+    id = DRCI.worn_ref(@theurgy_supply_container).to_s[/\A#(\d+)\z/, 1]
+    id && @snapshot && @snapshot[id]
+  end
+
+  # Whether the read shows a container shut, so nothing in it can be got
+  # until it is opened.
+  #
+  # @param bag [Lich::Common::Inventory::Item, nil]
+  # @return [String, nil] "closed" or "locked"; nil when it is open (or nil)
+  def bag_shut(bag)
+    return nil unless bag
+    return 'closed' if bag.closed?
+
+    'locked' if bag.opaque?
+  end
+
+  # Why the startup read's supply container can't answer lookups.
+  #
+  # @param bag [Lich::Common::Inventory::Item, nil] the read's item for the
+  #   worn container the setting names; nil when none is
+  # @return [String, nil] the reason, without a full stop; nil when it can
+  def supply_bag_unusable(bag)
+    where = "your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
+    if @theurgy_supply_container.to_s.strip.empty?
+      "#{SUPPLY_SETTING} is not set"
+    elsif bag.nil?
+      "the inventory feed shows no single worn #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
+    elsif (shut = bag_shut(bag))
+      "the inventory feed can't see into #{where}: it is #{shut}"
+    elsif !bag.in_selector.nil?
+      "the inventory feed can't reach into #{where}: it is reached another way, like an eddy"
+    end
+  end
+
+  # The ids of the items a name means directly in the supply container, in
+  # the startup read (lich-5's DRCI.carried_named rule: the name's last
+  # word is the noun, each other word a word of the item's full name), less
+  # the ids a get has found gone ({#gone_ids}). As old as that read: it
+  # can't list what shopping bought.
+  #
+  # @param name [String] e.g. "golden parchment"
+  # @return [Array<String>, nil] ids without "#"; nil when the read can't
+  #   answer ({#supply_bag})
+  def supply_ids(name)
+    bag = supply_bag
+    return nil unless bag
+
+    DRCI.carried_named(name, snapshot: @snapshot).select { |item| item.parent_item&.id == bag.id }.map(&:id) - gone_ids
+  end
+
+  # The ids of the items a name means that a get by id reaches anywhere on
+  # the character ({#carried_named_on_person}), in the startup read, less
+  # {#gone_ids}.
+  #
+  # @param name [String] e.g. "prayer chain"
+  # @return [Array<String>, nil] ids without "#"; nil with no read
+  def carried_ids(name)
+    return nil unless @snapshot
+
+    carried_named_on_person(name).map(&:id) - gone_ids
+  end
+
+  # The items a name means that a get by id reaches on the character, in
+  # the startup read: lich-5's DRCI.carried_named (in hand, or directly in
+  # an open container), less those not on the character ({#carried_item?}).
+  # carried_named takes an item in any open container, one lying in the
+  # room too, and a get by id would pick that one up.
+  #
+  # @param name [String] e.g. "prayer chain"
+  # @return [Array<Lich::Common::Inventory::Item>]
+  def carried_named_on_person(name)
+    DRCI.carried_named(name, snapshot: @snapshot).select { |item| carried_item?(item) }
+  end
+
+  # The ids of the worn items a name means, in the startup read.
+  #
+  # @param name [String] e.g. "prayer chain"
+  # @return [Array<String>, nil] ids without "#"; nil with no read
+  def worn_ids(name)
+    return nil unless @snapshot
+
+    @snapshot.worn.select { |item| feed_named?(item, name) }.map(&:id)
+  end
+
+  # Whether a name means a feed item, by the name rule of lich-5's
+  # DRCI.carried_named, for any item in the read (carried_named only returns
+  # items in hand or in reach): a leading article is dropped, the name's
+  # last word is the item's noun, a trailing "s" aside, and each other word
+  # is a word of its full name (DRCI.feed_full_name). "prayer chain" means
+  # "a pale silver prayer bead chain".
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @param name [String]
+  # @return [Boolean]
+  def feed_named?(item, name)
+    words = name.to_s.strip.sub(DRCI::FEED_NAME_ARTICLE, '').downcase.split
+    return false if words.empty?
+
+    item.noun.to_s.downcase.delete_suffix('s') == words.last.delete_suffix('s') &&
+      (words[0..-2] - DRCI.feed_full_name(item).split).empty?
+  end
+
+  # Whether the startup read shows an item by that name on the character
+  # where a get by id doesn't reach it (worn, or in a closed or eddy-like
+  # container), so only a get by name can find it.
+  #
+  # @param name [String]
+  # @yieldparam item [Lich::Common::Inventory::Item] a candidate, when a
+  #   block is given
+  # @yieldreturn [Boolean] whether it is the item wanted (e.g. a pilgrim
+  #   badge, not any badge)
+  # @return [Boolean] false with no read
+  def carried_out_of_reach?(name)
+    return false unless @snapshot
+
+    reached = carried_named_on_person(name).map(&:id)
+    @snapshot.all.any? do |item|
+      feed_named?(item, name) && (!block_given? || yield(item)) && !reached.include?(item.id) && carried_item?(item)
+    end
+  end
+
+  # Whether a feed item is on the character: its outermost container (or
+  # the item itself) is worn or held, not on the ground.
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @return [Boolean]
+  def carried_item?(item)
+    root = item
+    MAX_TREE_DEPTH.times do
+      break unless root.parent_item
+
+      root = root.parent_item
+    end
+    root.worn? || root.held?
+  end
+
+  # Ids from the startup read that a get found gone (used up, or merged
+  # into another stack), so nothing tries them again this run.
+  #
+  # @return [Array<String>] ids without "#"
+  def gone_ids
+    @gone_ids ||= []
+  end
+
+  # How commands name the supply container: by the id of the one worn
+  # container theurgy_supply_container names (DRCI.worn_ref), so another
+  # container of that name can't take its place; else the setting as it is.
+  #
+  # @return [String, nil] "#<id>", or the setting
+  def supply_ref
+    ref = DRCI.worn_ref(@theurgy_supply_container)
+    ref.to_s.start_with?('#') ? ref : @theurgy_supply_container
+  end
+
+  # Whether both hands hold something, so no get can work (DRC.left_hand
+  # and DRC.right_hand; sends nothing).
+  #
+  # @return [Boolean]
+  def hands_full?
+    !DRC.left_hand.nil? && !DRC.right_hand.nil?
+  end
+
+  # Gets the first item of these ids into a hand. An id whose get fails is
+  # added to {#gone_ids} only when a TAP of it then misses too
+  # (DRCI.exists?): lich-5's get only reports whether the item reached a
+  # hand, and a get can fail with the item still there. Tries nothing when
+  # both hands are full ({#hands_full?}).
+  #
+  # @param ids [Array<String>, nil] ids without "#"
+  # @return [String, nil] "#<id>" of the item got; nil when none was
+  def get_by_id(ids)
+    return nil if hands_full?
+
+    Array(ids).each do |id|
+      return "##{id}" if DRCI.get_item?("##{id}")
+
+      gone_ids << id unless DRCI.exists?("##{id}")
+    end
+    nil
+  end
+
+  # Gets an item by name from the supply container ({#supply_ref}).
+  #
+  # @param name [String] e.g. "wine"
+  # @return [String, nil] the name when the get worked; nil when it didn't
+  def get_by_name(name)
+    DRCI.get_item?(name, supply_ref) ? name : nil
+  end
+
+  # Gets a supply into a hand, saying nothing: by each id the startup read
+  # lists in the supply container, then by name from it (what shopping
+  # bought, or no read). Tries nothing when both hands are full.
+  #
+  # @param name [String] the item, e.g. "wine"
+  # @param ids [Array<String>, nil] the ids to try; {#supply_ids} of +name+
+  #   unless given
+  # @param by_name [String] the name the get by name uses
+  # @return [String, nil] how to name the item in hand: "#<id>", or +name+;
+  #   nil when it could not be got
+  def fetch_supply(name, ids: supply_ids(name), by_name: name)
+    return nil if hands_full?
+
+    get_by_id(ids) || (get_by_name(by_name) && name)
+  end
+
+  # Gets a supply into a hand ({#fetch_supply}). When that fails, says why:
+  # both hands are full; or the read lists the item there but it couldn't be
+  # got; or there is none. Each names where theurgy looked and the setting
+  # that names that place.
+  #
+  # @param name [String] the item, e.g. "wine"
+  # @param step [String] the step that needs it, for the message, e.g.
+  #   "the wine ritual"
+  # @param ids [Array<String>, nil] the ids to try; {#supply_ids} of +name+
+  #   unless given
+  # @param by_name [String] the name the get by name uses
+  # @return [String, nil] how to name the item in hand: "#<id>", or +name+;
+  #   nil when it could not be got (message printed)
+  # @example
+  #   get_supply('wine', 'the wine ritual') #=> "#80002"
+  def get_supply(name, step, ids: supply_ids(name), by_name: name)
+    ref = fetch_supply(name, ids: ids, by_name: by_name)
+    return ref if ref
+
+    say("skipping #{step}: #{unget_reason(name, ids)}")
+    nil
+  end
+
+  # Why a supply couldn't be got ({#get_supply}): both hands are full; the
+  # read shows the supply container closed or locked (open it, don't
+  # restock); every id is gone, or there were none (there is none); or the
+  # read lists it there but the get failed.
+  #
+  # @param name [String] the item, e.g. "wine"
+  # @param ids [Array<String>, nil] the ids that were tried
+  # @return [String] the reason, ending in a full stop
+  def unget_reason(name, ids)
+    return "both your hands are full, so the #{name} can't be got." if hands_full?
+
+    where = "your #{@theurgy_supply_container} (#{SUPPLY_SETTING})"
+    shut = bag_shut(feed_supply_bag)
+    return "couldn't get the #{name} from #{where}: it is #{shut}." if shut
+    return missing_item_reason(name) if (Array(ids) - gone_ids).empty?
+
+    "couldn't get the #{name} from #{where}."
+  end
+
+  # Puts an item in hand back in the supply container ({#supply_ref}).
+  #
+  # @param ref [String] "#<id>" or a name, as {#get_supply} gave it
+  # @return [Boolean] true when the put worked
+  def put_supply(ref)
+    DRCI.put_away_item?(ref, supply_ref)
+  end
+
+  # How to name the held item a name means: "#<id>" when one hand holds
+  # it (DRCI.held_id, which sends nothing), else the name.
+  #
+  # @param name [String] e.g. "wine"
+  # @return [String]
+  def held_ref(name)
+    id = DRCI.held_id(name)
+    id ? "##{id}" : name
   end
 
   def get_rituals
@@ -258,8 +570,10 @@ class TheurgyActions
       method: :embarass_myself,
       items: [
         {
-          # The parser takes one adjective, so commands use "golden parchment";
-          # the count matches the full "pale golden prayer parchment" description.
+          # One name finds the "pale golden prayer parchment" in the
+          # inventory read and gets and puts it (the parser takes one
+          # adjective). Only the by-name count needs the full wording:
+          # DRCI.count_items_in_container counts the phrase word for word.
           name: 'golden parchment',
           count_name: 'golden prayer parchment',
           shop: @data['parchment_shop']
@@ -325,6 +639,14 @@ class TheurgyActions
     @immortal_to_aspect[last_favor_god]
   end
 
+  # The supplies the planned steps need, each with its count ({#count}) and
+  # whether to restock it: under its theurgy_supply_levels min (1 when
+  # unset), up to its target (1 when unset).
+  #
+  # @param data [Array<Hash>] planned rituals and communes; each gets an
+  #   :items array when it has none
+  # @return [Hash{String => Hash}] by item name: :name, :shop, :stackable,
+  #   :parts, :count, :on_hand, :restock, :target
   def collect_item_info(data)
     data.each { |datum| datum[:items] ||= [] }
     items = data.map { |d| d[:items] }.flatten.uniq { |i| i[:name] }
@@ -351,7 +673,43 @@ class TheurgyActions
     !@rituals.empty?
   end
 
+  # How many of a supply there are, from the startup inventory read: the
+  # parts of each stack in the supply container, each counted by its id
+  # (DRCI.count_item_parts("#<id>"), which reads "There are seven parts
+  # left of the burnt incense."), or the number of items there; for an
+  # item kept anywhere (the prayer chain), those in reach plus those worn,
+  # or 1 when there are none of those but the read shows one where only a
+  # get by name reaches it (a closed bag), as {#get_prayer_chain?} would.
+  # Counts by name ({#count_by_name}) when the read can't answer.
+  #
+  # @param item [Hash] :name, and optionally :stackable, :any_container,
+  #   :count_name
+  # @return [Integer]
   def count(item)
+    ids = item[:any_container] ? on_person_ids(item[:name]) : supply_ids(item[:name])
+    return count_by_name(item) if ids.nil?
+    return 1 if ids.empty? && item[:any_container] && carried_out_of_reach?(item[:name])
+
+    item[:stackable] ? ids.sum { |id| DRCI.count_item_parts("##{id}") } : ids.size
+  end
+
+  # The ids of the items a name means in reach or worn, in the startup read.
+  #
+  # @param name [String]
+  # @return [Array<String>, nil] nil with no read
+  def on_person_ids(name)
+    carried = carried_ids(name)
+    carried && (carried + worn_ids(name)).uniq
+  end
+
+  # How many of a supply there are, by name: COUNT for stackables, RUMMAGE
+  # of the supply container otherwise, TAP then RUMMAGE for an item kept
+  # anywhere, which counts 1 when that finds none but it is worn (a worn
+  # prayer chain's TAP doesn't say "inside your").
+  #
+  # @param item [Hash] as in {#count}
+  # @return [Integer]
+  def count_by_name(item)
     if item[:stackable]
       if item[:any_container]
         DRCI.count_item_parts(item[:name])
@@ -359,19 +717,48 @@ class TheurgyActions
         DRCI.count_item_parts("#{item[:name]} in my #{@theurgy_supply_container}")
       end
     elsif item[:any_container]
-      DRCI.count_items(item[:name])
+      found = DRCI.count_items(item[:name])
+      found.zero? && DRCI.wearing?(item[:name]) ? 1 : found
     else
       DRCI.count_items_in_container(item[:count_name] || item[:name], @theurgy_supply_container)
     end
   end
 
+  # Gets the water_holder from the supply container: by the id the startup
+  # read lists there, else by name ({#get_by_name}: no read, or the id's
+  # get failed). The result isn't checked, as before: the command that uses
+  # the holder answers.
+  #
+  # @return [String, nil] "#<id>" or the setting when in hand; nil when not
+  def get_water_holder
+    @water_holder_ref = get_by_id(supply_ids(@water_holder)) || get_by_name(@water_holder)
+  end
+
+  # Puts the water_holder back in the supply container: by the id
+  # {#get_water_holder} got it by, else by name.
+  #
+  # @return [Boolean] true when the put worked
+  def put_water_holder
+    put_supply(@water_holder_ref || @water_holder)
+  end
+
+  # Whether the water_holder holds holy water: gets it from the supply
+  # container ({#get_water_holder}), taps for holy water in it and puts it
+  # back ({#put_water_holder}).
+  #
+  # @return [Boolean] true when the TAP finds holy water
   def holy_water?
-    DRCI.get_item_safe(@water_holder, @theurgy_supply_container)
+    get_water_holder
     result = DRCI.inside?('holy water', @water_holder)
-    DRCI.put_away_item?(@water_holder, @theurgy_supply_container)
+    put_water_holder
     result
   end
 
+  # Buys the supplies to restock (see {#collect_item_info}), after making
+  # sure the water holder has holy water, and puts each one bought back in
+  # the supply container by the id it has in hand ({#held_ref}).
+  #
+  # @return [void]
   def buy_supplies
     items_to_buy = @item_info.values.select { |item| item[:restock] && item[:shop] }
     items_to_buy.sort_by! { |item| item[:shop]['id'] }
@@ -381,9 +768,9 @@ class TheurgyActions
 
     unless holy_water?
       DRCT.walk_to(@data['holy_water']['id'])
-      DRCI.get_item_safe(@water_holder, @theurgy_supply_container)
+      get_water_holder
       pause 0.1 while DRC.bput("fill #{@water_holder} with water from #{@data['holy_water']['noun']}", 'You fill', 'There is no more room') == 'You fill'
-      DRCI.put_away_item?(@water_holder, @theurgy_supply_container)
+      put_water_holder
       DRCI.stow_hands
     end
 
@@ -395,9 +782,10 @@ class TheurgyActions
         next
       end
 
-      if item[:name] == 'incense' && DRCI.get_item_safe('burnt incense', @theurgy_supply_container)
+      if item[:name] == 'incense' && (burnt = get_burnt_incense)
         # Otherwise this will mess up counting/stacking
         DRCI.dispose_trash('burnt incense')
+        gone_ids << burnt.delete_prefix('#') if burnt.start_with?('#')
         item[:count] = 0
       end
 
@@ -408,21 +796,31 @@ class TheurgyActions
       if item[:stackable]
         num_to_buy.times do
           buy_single_supply(item, shop)
-          DRCI.get_item_safe(item[:name], @theurgy_supply_container)
+          get_by_id(supply_ids(item[:name])) || get_by_name(item[:name])
           DRC.bput("combine #{item[:name]} with #{item[:name]}",
                    'You combine', 'You can\'t combine', 'You must be holding')
           # Put this back in the container so it doesn't interfere with bless.
-          DRCI.put_away_item?(item[:name], @theurgy_supply_container)
+          put_supply(held_ref(item[:name]))
         end
       else
         (item[:target] - item[:count]).times do
           buy_single_supply(item, shop)
-          DRCI.put_away_item?(item[:name], @theurgy_supply_container)
+          put_supply(held_ref(item[:name]))
         end
       end
 
       item[:count] += num_to_buy * item[:parts]
     end
+  end
+
+  # Gets the burnt incense stack before new incense is bought, to throw it
+  # away: by the id the startup read lists, else by name when there is no
+  # read (a read that lists none means there is none).
+  #
+  # @return [String, nil] "#<id>" or "burnt incense" when got; nil when none
+  def get_burnt_incense
+    ids = supply_ids('burnt incense')
+    ids ? get_by_id(ids) : get_by_name('burnt incense')
   end
 
   # Buys one of a supply item, and blesses it when the shop says it needs
@@ -573,16 +971,22 @@ class TheurgyActions
     send(commune[:method])
   end
 
+  # Forages dirt at the foraging room and communes with Eluned, the
+  # water_holder in hand (got and put back as {#get_water_holder} and
+  # {#put_water_holder} do); drops any dirt left over.
+  #
+  # @return [Boolean] true when Eluned answered; false when no dirt was
+  #   foraged or the commune failed
   def commune_eluned
     safe_walk_to @data['dirt_foraging']['id']
     if DRC.forage?('dirt', 5)
-      DRCI.get_item_safe(@water_holder, @theurgy_supply_container)
+      get_water_holder
       match = DRC.bput('commune eluned',
                        'completed this commune too recently',
                        /^You struggle to commune/,
                        'you have attempted a commune too recently in the past',
                        'You grind some dirt in your fist')
-      DRCI.put_away_item?(@water_holder, @theurgy_supply_container)
+      put_water_holder
       if [DRC.left_hand, DRC.right_hand].include?('dirt')
         DRC.bput('drop dirt', 'You drop some',
                  'But you aren\'t holding',
@@ -594,12 +998,18 @@ class TheurgyActions
     end
   end
 
+  # Sprinkles holy water from the water_holder (got and put back as
+  # {#get_water_holder} and {#put_water_holder} do) and communes with
+  # Tamsine.
+  #
+  # @return [Boolean] true when Tamsine answered; false when the holder has
+  #   no holy water or the commune failed
   def commune_tamsine
     return false unless holy_water?
 
     pause 1
     waitrt?
-    DRCI.get_item_safe(@water_holder, @theurgy_supply_container)
+    get_water_holder
     DRC.bput("sprinkle #{@water_holder} on #{checkname}", 'You sprinkle yourself',
              'Sprinkle what?')
     match = DRC.bput('commune tamsine',
@@ -607,23 +1017,33 @@ class TheurgyActions
                      /^You struggle to commune/,
                      'you have attempted a commune too recently in the past',
                      'You feel warmth spread throughout your body')
-    DRCI.put_away_item?(@water_holder, @theurgy_supply_container)
+    put_water_holder
 
     match == 'You feel warmth spread throughout your body'
   end
 
-  # Offers Truffenyi taffelberries from the supply container or, without
-  # them, a drink conjured with Glythtide's Gift. With neither, drops the
-  # commune for the run with a message.
+  # Offers Truffenyi taffelberries from the supply container (got by id,
+  # see {#get_supply}) or, without them, a drink conjured with Glythtide's
+  # Gift. Taffelberries that are there but can't be got give way to the
+  # drink when Glythtide's Gift is known. With neither, drops the commune
+  # for the run with a message; when the taffelberries can't be got and the
+  # spell is unknown, says so and skips this attempt.
   #
   # @return [Boolean] true when Truffenyi answered (an orb was received)
   def commune_truffenyi
     DRCI.stow_hands
     offered_item = nil
+    gg = spell_known?("Glythtide's Gift")
     if in_supply_container?('taffelberries', without: "Glythtide's Gift")
+      berries = gg ? fetch_supply('taffelberries') : get_supply('taffelberries', 'the Truffenyi commune')
+      return false unless berries || gg
+    elsif !gg
+      return drop_commune_for_run(:truffenyi, missing_item_reason('taffelberries', "Glythtide's Gift"))
+    end
+
+    if berries
       offered_item = 'taffelberries'
-      DRCI.get_item_safe('taffelberries', @theurgy_supply_container)
-    elsif spell_known?("Glythtide's Gift")
+    else
       complete_or_interrupt_research
       # Only the game's own lines, not other players' speech or ESP: no
       # quote before the chuckle, and the hands-full reply starts the line.
@@ -643,8 +1063,6 @@ class TheurgyActions
       return false unless offered_item
 
       continue_research
-    else
-      return drop_commune_for_run(:truffenyi, missing_item_reason('taffelberries', "Glythtide's Gift"))
     end
     DRC.bput('commune truffenyi',
              'completed this commune too recently',
@@ -656,8 +1074,8 @@ class TheurgyActions
       fput 'drop orb'
       return true
     elsif offered_item == 'taffelberries'
-      fput 'get taffelberries'
-      DRCI.put_away_item?('taffelberries', @theurgy_supply_container)
+      fput(berries.start_with?('#') ? "get #{berries}" : 'get taffelberries')
+      put_supply(berries)
     else
       DRC.bput("drop #{offered_item}", 'You drop',
                'What were you referring', 'But you aren\'t holding')
@@ -666,16 +1084,29 @@ class TheurgyActions
   end
 
   # Sprinkles holy oil (from the supply container, or plain oil blessed on
-  # the spot) and communes with Kertigen. Without holy oil or Bless, drops
-  # the commune for the run with a message; a Bless that fails says so and
-  # skips this attempt.
+  # the spot; both got by id, see {#get_supply}) and communes with
+  # Kertigen. Holy oil that is there but can't be got gives way to plain oil
+  # when Bless is known. Without holy oil or Bless, drops the commune for
+  # the run with a message; an oil that can't be got, or a Bless that fails,
+  # says so and skips this attempt.
   #
   # @return [Boolean] true when Kertigen answered
   def commune_kertigen
+    bless = spell_known?('Bless')
     if in_supply_container?('holy oil', without: 'Bless')
-      DRCI.get_item_safe('holy oil', @theurgy_supply_container)
-    elsif spell_known?('Bless')
-      DRCI.get_item_safe('some oil', @theurgy_supply_container)
+      oil = bless ? fetch_supply('holy oil') : get_supply('holy oil', 'the Kertigen commune')
+      return false unless oil || bless
+    elsif !bless
+      return drop_commune_for_run(:kertigen, missing_item_reason('holy oil', 'Bless'))
+    end
+
+    unless oil
+      # Holy oil whose get failed is in gone_ids now, or still there (a TAP
+      # found it), in which case its id is tried once more before the plain
+      # oil's.
+      oil = get_supply('oil', 'the Kertigen commune', by_name: 'some oil')
+      return false unless oil
+
       complete_or_interrupt_research
       blessed = DRCA.cast_spell({ 'abbrev'    => 'bless',
                                   'mana'      => 1,
@@ -687,14 +1118,12 @@ class TheurgyActions
         DRCI.stow_hands
         return false
       end
-    else
-      return drop_commune_for_run(:kertigen, missing_item_reason('holy oil', 'Bless'))
     end
 
     if DRC.right_hand.include? 'holy oil'
       DRC.bput("sprinkle oil on #{checkname}", 'You sprinkle yourself',
                'Sprinkle what?')
-      DRCI.put_away_item?('oil', @theurgy_supply_container)
+      put_supply(oil.start_with?('#') ? oil : 'oil')
       match = DRC.bput('commune kertigen',
                        /^You struggle to commune/,
                        'completed this commune too recently',
@@ -791,7 +1220,35 @@ class TheurgyActions
     true
   end
 
+  # Takes the prayer chain in hand: a worn one is removed by the id the
+  # startup read lists, one in reach is got by id. When the read shows none
+  # on the character, or both hands are full, says so; with no read (or one
+  # only a get by name reaches), gets it by name as before.
+  #
+  # @return [Boolean] true when the chain is in hand
   def get_prayer_chain?
+    @worn_chain = false
+    @prayer_chain = nil
+    worn = worn_ids('prayer chain')
+    if worn&.any?
+      if hands_full?
+        say("skipping the meditate_bead ritual: #{carried_skip_reason('prayer chain', worn)}")
+        return false
+      end
+
+      @prayer_chain = "##{worn.first}"
+      @worn_chain = true
+      fput "remove #{@prayer_chain}"
+      return true
+    end
+    carried = carried_ids('prayer chain')
+    return true if (@prayer_chain = get_by_id(carried))
+
+    if carried && !carried_out_of_reach?('prayer chain')
+      say("skipping the meditate_bead ritual: #{carried_skip_reason('prayer chain', carried_ids('prayer chain'))}")
+      return false
+    end
+
     # Replies only match the game's own line, not other players' speech or
     # ESP. \K keeps the returned text equal to the phrase in the `when`.
     case DRC.bput('get prayer chain', '^You get', '^I could not find',
@@ -814,15 +1271,27 @@ class TheurgyActions
     ).count
   end
 
+  # Puts the prayer chain back: wears it again when it was worn, else puts
+  # it in the supply container; by id when {#get_prayer_chain?} got it so.
+  #
+  # @return [void]
   def replace_prayer_chain
+    chain = @prayer_chain || 'prayer chain'
     if @worn_chain
-      DRC.bput('wear prayer chain', 'You attach',
+      DRC.bput("wear #{chain}", 'You attach',
                'You are already wearing that', 'Wear what?')
     else
-      DRCI.put_away_item?('prayer chain', @theurgy_supply_container)
+      put_supply(chain)
     end
   end
 
+  # Gathers a sirese seed, plants it and sprinkles it with holy water from
+  # the water_holder (got and put back as {#get_water_holder} and
+  # {#put_water_holder} do). Exits the script when an unignored NPC is in
+  # the gathering room (an invasion).
+  #
+  # @return [Boolean] true when planted; false when the holder has no holy
+  #   water
   def sirese_seed
     return false unless holy_water?
 
@@ -836,17 +1305,26 @@ class TheurgyActions
     waitrt?
     safe_walk_to @data['plant_sirese']['id']
     DRC.bput('plant seed', 'You carefully dig a hole')
-    DRCI.get_item_safe(@water_holder, @theurgy_supply_container)
+    get_water_holder
     DRC.bput("sprinkle #{@water_holder} on room", 'You sprinkle some holy water')
-    DRCI.put_away_item?(@water_holder, @theurgy_supply_container)
+    put_water_holder
     true
   end
 
+  # Walks into the bath and rubs each herb (got by id, see {#get_supply}),
+  # then waits to wake. A herb that can't be got is named, and theurgy
+  # stows what it holds and walks back out without waiting.
+  #
+  # @return [Boolean] true when bathed; false when a herb was missing
   def bathe
     safe_walk_to @data['bath']['id']
     (@data['bath']['path_in'] || []).each { |dir| move(dir) }
     (@data['herbs'] || %w[sage lavender]).each do |herb|
-      DRCI.get_item_safe(herb, @theurgy_supply_container)
+      unless get_supply(herb, 'the bathe ritual')
+        DRCI.stow_hands
+        (@data['bath']['path_out'] || []).each { |dir| move(dir) }
+        return false
+      end
       fput "rub my #{herb}"
       pause 1
     end
@@ -857,6 +1335,10 @@ class TheurgyActions
     true
   end
 
+  # Prays with the pilgrim badge: the worn one, or one got by id
+  # ({#get_badge}) and put in the supply container after.
+  #
+  # @return [Boolean] true when prayed; false when no badge (message printed)
   def pray_badge
     case DRC.bput('remove pilgrim badge', 'You take off', 'Remove what')
     when 'You take off'
@@ -865,14 +1347,72 @@ class TheurgyActions
       waitrt?
       DRC.bput 'wear pilgrim badge', 'You put on a', 'You are already'
     when 'Remove what'
-      return false if DRC.bput('get badge', '^You get', '^I could not find', '^What were you referring to') != 'You get'
+      badge = get_badge
+      unless badge
+        say("skipping the pray_badge ritual: #{carried_skip_reason('pilgrim badge', pilgrim_badge_ids)}")
+        return false
+      end
 
       fput 'pray pilgrim badge'
       pause 2
       waitrt?
-      DRCI.put_away_item?('pilgrim badge', @theurgy_supply_container)
+      put_supply(badge)
     end
     true
+  end
+
+  # Gets a pilgrim badge that isn't worn: by an id {#pilgrim_badge_ids}
+  # gives, so neither a badge on the floor nor another badge (a guild badge,
+  # which can't be prayed at) is picked up and then put in the supply
+  # container. With no read, or a pilgrim badge only a get by name reaches,
+  # sends `get my pilgrim badge` (the game takes "pilgrim" for "pilgrim's":
+  # "remove pilgrim badge" gets "You take off a pilgrim's badge."); when the
+  # read shows no pilgrim badge on the character, sends nothing.
+  #
+  # @return [String, nil] "#<id>" or "pilgrim badge" when in hand; nil when not
+  def get_badge
+    ids = pilgrim_badge_ids
+    badge = get_by_id(ids)
+    return badge if badge
+    return nil unless ids.nil? || carried_out_of_reach?('badge') { |item| pilgrim_badge?(item) }
+
+    reply = DRC.bput('get my pilgrim badge', '^You get', '^I could not find', '^What were you referring to')
+    'pilgrim badge' if reply == 'You get'
+  end
+
+  # The ids of the badges in reach on the character
+  # ({#carried_named_on_person}) that are pilgrim badges
+  # ({#pilgrim_badge?}), in the startup read, less {#gone_ids}.
+  #
+  # @return [Array<String>, nil] ids without "#"; nil with no read
+  def pilgrim_badge_ids
+    return nil unless @snapshot
+
+    carried_named_on_person('badge').select { |item| pilgrim_badge?(item) }.map(&:id) - gone_ids
+  end
+
+  # Whether a feed item's full name has "pilgrim" in it ("a pilgrim's
+  # badge"): the name rule can't tell, as "pilgrim's" is not the word
+  # "pilgrim".
+  #
+  # @param item [Lich::Common::Inventory::Item]
+  # @return [Boolean]
+  def pilgrim_badge?(item)
+    DRCI.feed_full_name(item).include?('pilgrim')
+  end
+
+  # Why an item kept anywhere on the character couldn't be got: both hands
+  # are full; or the read lists it in reach but the get failed; or the
+  # character carries none.
+  #
+  # @param name [String] the item, e.g. "pilgrim badge"
+  # @param ids [Array<String>, nil] the read's ids for it still thought there
+  # @return [String] the reason, ending in a full stop
+  def carried_skip_reason(name, ids)
+    return "both your hands are full, so the #{name} can't be got." if hands_full?
+    return "couldn't get your #{name}." if ids&.any?
+
+    "you carry no #{name}."
   end
 
   def dance
@@ -892,22 +1432,33 @@ class TheurgyActions
     true
   end
 
+  # Lights incense (got by id, see {#get_incense}) at the altar or prayer
+  # mat and waves it. Flint out of reach is got from the supply container
+  # for the lighting and put back. Incense or flint that can't be got is
+  # named and the ritual skipped.
+  #
+  # @return [Boolean] true when waved; false when incense or flint is missing
   def incense
     walk_to_altar_or_prayer_mat
-    DRC.bput("get #{@flint_lighter}",
-             '^You get', '^I could not find', '^What were you referring to')
-    if DRCI.inside?('burnt incense', @theurgy_supply_container)
-      # If we have multiple stacks, use the burnt stack first.
-      DRCI.get_item_safe('burnt incense', @theurgy_supply_container)
-    else
-      DRCI.get_item_safe('incense', @theurgy_supply_container)
+    get_lighter
+    incense = get_incense
+    unless incense
+      DRCI.stow_hands
+      return false
     end
 
-    # tap test is to determine if flint is available for use or stowed in an eddy
-    unless DRCI.exists?('flint')
+    # The flint may be at hand, or stowed in an eddy a get by id or a TAP
+    # doesn't reach. Flint the read lists in reach counts as at hand, so
+    # only a get by name can find it here (no ids to try).
+    unless flint_at_hand?
       DRC.bput('lower my incense to ground', '^[^"]*?You')
-      DRCI.get_item_safe('flint', @theurgy_supply_container)
-      dropped = true
+      flint = get_supply('flint', 'the incense ritual', ids: [])
+      unless flint
+        pick_up_incense(incense)
+        put_supply(incense.start_with?('#') ? incense : 'incense')
+        DRCI.stow_hands
+        return false
+      end
     end
 
     waitrt? while DRC.bput('light my incense with flint',
@@ -916,26 +1467,75 @@ class TheurgyActions
                            'much too dark in here to do that') == 'nothing happens'
     waitrt?
 
-    # based on tap test, returns flint to eddy if required
-    if dropped
-      DRCI.put_away_item?('flint', @theurgy_supply_container)
-      DRC.bput('get my incense', '^[^"]*?You', '^What were')
+    # Returns the flint got for the lighting.
+    if flint
+      put_supply(flint)
+      pick_up_incense(incense)
     end
 
     fput "wave incense at #{@prayer_mat || 'altar'}"
     fput 'snuff incense'
-    DRCI.put_away_item?('incense', @theurgy_supply_container)
+    put_supply(incense.start_with?('#') ? incense : 'incense')
     DRCI.stow_hands
     pause 1
     true
   end
 
-  # Blesses a wine from the supply container and pours it on the altar or
-  # prayer mat. Needs Bless: without it, refuses before walking; when Bless
-  # fails, puts the wine back unpoured (unblessed wine on a mat does nothing).
+  # Gets the flint_lighter: by the id the startup read lists, so one on the
+  # floor is never picked up; by name, as before, with no read or one only
+  # a get by name reaches. The result isn't checked: the lighting's reply
+  # is.
   #
-  # @return [Boolean, nil] true when poured; false when Bless is unknown or
-  #   fails; nil when the wine can't be got
+  # @return [void]
+  def get_lighter
+    ids = carried_ids(@flint_lighter) if @flint_lighter
+    return if get_by_id(ids)
+    return unless ids.nil? || carried_out_of_reach?(@flint_lighter)
+
+    DRC.bput("get #{@flint_lighter}",
+             '^You get', '^I could not find', '^What were you referring to')
+  end
+
+  # Gets the incense to light, the burnt stack first when there are both:
+  # by the ids the startup read lists, else (no read) by a TAP for burnt
+  # incense and a get by name.
+  #
+  # @return [String, nil] "#<id>" or the name got; nil when none (message
+  #   printed)
+  def get_incense
+    burnt = supply_ids('burnt incense')
+    if burnt.nil?
+      found = DRCI.inside?('burnt incense', supply_ref) && get_by_name('burnt incense')
+      return found || get_supply('incense', 'the incense ritual')
+    end
+
+    get_by_id(burnt) || get_supply('incense', 'the incense ritual')
+  end
+
+  # Whether flint is at hand for lighting: the startup read lists it in
+  # reach, or, failing that, a TAP finds it (it may have been bought since).
+  #
+  # @return [Boolean]
+  def flint_at_hand?
+    carried_ids('flint')&.any? || DRCI.exists?('flint')
+  end
+
+  # Picks the lowered incense up off the ground: by its id when it was got
+  # by id, else `get my incense` as before.
+  #
+  # @param incense [String] "#<id>" or a name, as {#get_incense} gave it
+  # @return [void]
+  def pick_up_incense(incense)
+    DRC.bput(incense.start_with?('#') ? "get #{incense}" : 'get my incense', '^[^"]*?You', '^What were')
+  end
+
+  # Blesses a wine from the supply container (got by id, see
+  # {#get_supply}) and pours it on the altar or prayer mat. Needs Bless:
+  # without it, refuses before walking; when Bless fails, puts the wine back
+  # unpoured (unblessed wine on a mat does nothing).
+  #
+  # @return [Boolean] true when poured; false when Bless is unknown or
+  #   fails, or the wine can't be got (message printed)
   def wine
     unless spell_known?('Bless')
       say(WINE_WITHOUT_BLESS)
@@ -943,7 +1543,8 @@ class TheurgyActions
     end
 
     walk_to_altar_or_prayer_mat
-    return unless DRCI.get_item?("wine", @theurgy_supply_container)
+    wine = get_supply('wine', 'the wine ritual')
+    return false unless wine
 
     if @prayer_mat
       DRC.fix_standing
@@ -958,14 +1559,14 @@ class TheurgyActions
     unless blessed
       say("Bless on the wine failed; not pouring it, it goes back in your #{@theurgy_supply_container}.")
       DRC.fix_standing
-      DRCI.put_away_item?('wine', @theurgy_supply_container)
+      put_supply(wine)
       return false
     end
 
     DRC.bput("pour wine on #{@prayer_mat || 'altar'}",
              'You quietly pour', 'Pour what')
     DRC.fix_standing
-    DRCI.put_away_item?('wine', @theurgy_supply_container)
+    put_supply(wine)
     true
   end
 
@@ -976,14 +1577,19 @@ class TheurgyActions
     waitrt?
   end
 
+  # Cleans the altar with holy water from the water_holder (got and put
+  # back as {#get_water_holder} and {#put_water_holder} do).
+  #
+  # @return [Boolean] true when cleaned; false when the holder has no holy
+  #   water
   def clean_altar
     return false unless holy_water?
 
     safe_walk_to @data['altar']['id']
-    DRCI.get_item_safe(@water_holder, @theurgy_supply_container)
+    get_water_holder
     DRC.bput('clean altar with holy water', 'Roundtime')
     waitfor_game_line 'You finish your job'
-    DRCI.put_away_item?(@water_holder, @theurgy_supply_container)
+    put_water_holder
     waitrt?
     true
   end
@@ -1001,6 +1607,12 @@ class TheurgyActions
     true
   end
 
+  # Cleans the anloral pin of the last favor's aspect with holy water from
+  # the water_holder (got and put back as {#get_water_holder} and
+  # {#put_water_holder} do), when LOOK shows it dirty.
+  #
+  # @return [Boolean] true when cleaned; false when there is no favor, the
+  #   pin is clean or missing, or the holder has no holy water
   def clean_anloral
     aspect = last_favor_aspect
     return false unless aspect
@@ -1014,23 +1626,37 @@ class TheurgyActions
     return false unless dirty_matches.include?(match)
     return false unless holy_water?
 
-    DRCI.get_item_safe(@water_holder, @theurgy_supply_container)
+    get_water_holder
     DRC.bput("clean #{description} with holy water",
              'You pour some holy water', 'You need to be holding',
              'The immaculate anloral', 'That doesn\'t appear')
     waitrt?
-    DRCI.put_away_item?(@water_holder, @theurgy_supply_container)
+    put_water_holder
     true
   end
 
+  # Invokes the golden parchment in the safe room: one name finds it in the
+  # inventory read, taps for it and gets and puts it (by id, see
+  # {#get_supply}). Before walking, makes sure there is one: the read lists
+  # it, or else (the read can't see what shopping bought) a TAP finds it. A
+  # parchment that isn't there or can't be got is named, with no invoke and
+  # no wait.
+  #
+  # @return [Boolean] whether the parchment went back in the supply
+  #   container; false when it couldn't be got (message printed)
   def embarass_myself
-    return unless DRCI.inside?('parchment', @theurgy_supply_container)
+    unless supply_ids('golden parchment')&.any? || DRCI.inside?('golden parchment', supply_ref)
+      say("skipping the embarass_myself ritual: #{missing_item_reason('golden parchment')}")
+      return false
+    end
 
     safe_walk_to @safe_room
-    DRCI.get_item_safe('golden parchment', @theurgy_supply_container)
+    parchment = get_supply('golden parchment', 'the embarass_myself ritual')
+    return false unless parchment
+
     fput 'invoke my parchment'
     waitfor_game_line 'You conclude'
-    DRCI.put_away_item?('golden parchment', @theurgy_supply_container)
+    put_supply(parchment)
   end
 
   ### RESEARCH ###
@@ -1063,7 +1689,7 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.0'
+  VERSION = '1.0.1'
 
   def pray
     waitrt?
