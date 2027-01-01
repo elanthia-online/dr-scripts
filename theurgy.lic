@@ -157,6 +157,10 @@ class TheurgyActions
   # The game names it "a pilgrim's badge", and DRCI.held_id wants each word
   # of a name as a whole word of the item's, which "pilgrim" is not.
   PILGRIM_BADGE_NOUN = 'badge'
+  # What PRAY names the pilgrim badge by. Every logged badge prayer is
+  # `pray pilgrim badge`; none goes by id, so PRAY stays by name and finds
+  # the badge in hand, which REMOVE or GET (by id) just put there.
+  PILGRIM_BADGE_PRAYER = 'pilgrim badge'
 
   # POUR's reply when the wine is poured on the prayer mat (2022-01-04 mat
   # run: "You quietly pour some of the silver wine onto the prayer mat.
@@ -4332,39 +4336,93 @@ class TheurgyActions
   # Prays with the pilgrim badge: the worn one, or one got by id
   # ({#get_badge}) and put in the supply container after
   # ({#put_supply_back}, which says when that fails); a worn one is worn
-  # again ({#worn_again?}, which says when WEAR doesn't). A worn one taken
-  # off is recorded ({#took_out}), so it is worn again however the run
-  # ends. A REMOVE with no reply theurgy knows prays on nothing and says so.
+  # again ({#worn_again?}, which says when WEAR doesn't). With the startup
+  # read, the read decides: a worn pilgrim badge ({#worn_pilgrim_badge_ids})
+  # is taken off and worn again by id (PRAY goes by name, the only form the
+  # game logs show, and finds the badge in hand), and with none worn no
+  # REMOVE is sent at all (one that could only answer "Remove what?"). With
+  # no read, REMOVE by name decides, as before. A worn one taken off is
+  # recorded ({#took_out}), so it is worn again however the run ends.
   #
-  # @return [Boolean] true when prayed, and (as before) when REMOVE got no
-  #   reply theurgy knows (message printed); false when no badge (message
-  #   printed)
+  # @return [Boolean] true when prayed, and (as before) when REMOVE by name
+  #   got no reply theurgy knows (message printed); false when there is no
+  #   badge, or the worn one won't come off by id (message printed)
   def pray_badge
+    worn = worn_pilgrim_badge_ids
+    if worn
+      return pray_on_worn_badge("##{worn.first}") if worn.any?
+
+      return pray_on_carried_badge
+    end
+
     remove = DRC.bput('remove pilgrim badge', '^You take off', '^Remove what')
     case remove
-    when 'You take off'
-      took_out('pilgrim badge', PILGRIM_BADGE_NOUN, put_in: :wear, label: 'pilgrim badge')
-      fput 'pray pilgrim badge'
-      pause 2
-      waitrt?
-      reply = DRC.bput('wear pilgrim badge', '^You put on a', '^You are already')
-      worn_again?(reply, ['You put on a', 'You are already'], 'pilgrim badge', 'the pray_badge ritual')
-    when 'Remove what'
-      badge = get_badge
-      unless badge
-        say("skipping the pray_badge ritual: #{carried_skip_reason('pilgrim badge', pilgrim_badge_ids)}")
-        return false
-      end
-
-      fput 'pray pilgrim badge'
-      pause 2
-      waitrt?
-      put_supply_back(badge, 'pilgrim badge', 'the pray_badge ritual')
+    when 'You take off' then pray_on_worn_badge('pilgrim badge', taken_off: true)
+    when 'Remove what' then pray_on_carried_badge
     else
       say("not praying on your pilgrim badge: REMOVE PILGRIM BADGE got #{game_said(remove)}; " \
           'check whether it is still worn or in your hands.')
+      true
     end
+  end
+
+  # Takes off the worn pilgrim badge (unless already taken off), prays on
+  # it and wears it again ({#worn_again?}). The badge is recorded
+  # ({#took_out}) once off, so it is worn again however the run ends.
+  #
+  # @param ref [String] "#<id>" from the read, or "pilgrim badge" (no read)
+  # @param taken_off [Boolean] true when REMOVE by name already took it off
+  # @return [Boolean] true when prayed; false when REMOVE by id didn't take
+  #   it off (message printed)
+  # @note Sends REMOVE and WEAR (by id) and PRAY (by name).
+  def pray_on_worn_badge(ref, taken_off: false)
+    unless taken_off
+      remove = DRC.bput("remove #{ref}", '^You take off', '^Remove what')
+      unless remove == 'You take off'
+        say("not praying on your pilgrim badge: REMOVE #{ref} got #{game_said(remove)}; " \
+            'check whether it is still worn or in your hands.')
+        return false
+      end
+    end
+    took_out(ref, PILGRIM_BADGE_NOUN, put_in: :wear, label: 'pilgrim badge')
+    fput "pray #{PILGRIM_BADGE_PRAYER}"
+    pause 2
+    waitrt?
+    reply = DRC.bput("wear #{ref}", '^You put on a', '^You are already')
+    worn_again?(reply, ['You put on a', 'You are already'], 'pilgrim badge', 'the pray_badge ritual')
     true
+  end
+
+  # Prays with a pilgrim badge that isn't worn: got by id ({#get_badge}),
+  # prayed on, and put in the supply container after ({#put_supply_back}).
+  #
+  # @return [Boolean] true when prayed; false when no badge could be got
+  #   (message printed)
+  # @note Sends GET and PUT (by id when the read has it) and PRAY (by name),
+  #   or nothing when no badge is carried.
+  def pray_on_carried_badge
+    badge = get_badge
+    unless badge
+      say("skipping the pray_badge ritual: #{carried_skip_reason('pilgrim badge', pilgrim_badge_ids)}")
+      return false
+    end
+
+    fput "pray #{PILGRIM_BADGE_PRAYER}"
+    pause 2
+    waitrt?
+    put_supply_back(badge, 'pilgrim badge', 'the pray_badge ritual')
+    true
+  end
+
+  # The ids of the worn pilgrim badges in the startup read: worn items a
+  # "badge" means ({#feed_named?}) whose full name has "pilgrim" in it
+  # ({#pilgrim_badge?}), so a worn guild badge is never taken off.
+  #
+  # @return [Array<String>, nil] ids without "#"; nil with no read
+  def worn_pilgrim_badge_ids
+    return nil unless @snapshot
+
+    @snapshot.worn.select { |item| feed_named?(item, 'badge') && pilgrim_badge?(item) }.map(&:id)
   end
 
   # Whether a WEAR that puts back an item a step took off wore it: its
@@ -5398,8 +5456,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.21 ==").
-  VERSION = '1.0.21'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.22 ==").
+  VERSION = '1.0.22'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
