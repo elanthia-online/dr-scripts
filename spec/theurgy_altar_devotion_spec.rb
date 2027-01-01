@@ -24,19 +24,9 @@ load_lic_class('theurgy.lic', 'TheurgyActions')
 #   kneeling.)" (player log, 2026-03-02). The KISS reply at an altar has no
 #   log line, so it still decides nothing.
 RSpec.describe TheurgyActions, 'altar devotions' do
-  # lich-5 DRC.bput: Strings become /x/i; the first line that matches any
-  # pattern ends the wait and bput returns the matched text; '' when no
-  # line matches (the timeout).
-  def lich_bput(patterns, lines)
-    regexes = patterns.flatten.grep_v(Hash).map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
-    lines.each do |line|
-      regexes.each do |regex|
-        match = line.match(regex)
-        return match.to_a.first if match
-      end
-    end
-    ''
-  end
+  # DRC.bput picks its reply as lich-5 does: '' when no line matches
+  # (the timeout).
+  include GameLineFeed
 
   # Stripped forms of another player's speech, whisper and ESP, as bput
   # and matchtimeout see them.
@@ -84,7 +74,7 @@ RSpec.describe TheurgyActions, 'altar devotions' do
     # into /x/i, the first line that matches returned, false when none does).
     def clean_with(clean_lines, job_lines = [])
       allow(DRC).to receive(:bput).with('clean altar with holy water', any_args) do |_command, *patterns|
-        lich_bput(patterns, clean_lines)
+        game_reply(clean_lines, patterns)
       end
       allow(actions).to receive(:matchtimeout) do |seconds, *strings|
         regex = /#{strings.flatten.join('|')}/i
@@ -169,7 +159,7 @@ RSpec.describe TheurgyActions, 'altar devotions' do
 
     def wave_reply(target, *lines)
       allow(DRC).to receive(:bput).with("wave incense at #{target}", any_args) do |_command, *patterns|
-        lich_bput(patterns, lines)
+        game_reply(lines, patterns)
       end
     end
 
@@ -243,7 +233,7 @@ RSpec.describe TheurgyActions, 'altar devotions' do
     end
 
     def kneel_reply(*lines)
-      allow(DRC).to receive(:bput).with('kneel', any_args) { |_command, *patterns| lich_bput(patterns, lines) }
+      allow(DRC).to receive(:bput).with('kneel', any_args) { |_command, *patterns| game_reply(lines, patterns) }
       allow(DRC).to receive(:bput).with('kiss altar', any_args).and_return('')
     end
 

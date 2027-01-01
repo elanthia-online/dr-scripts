@@ -1678,6 +1678,23 @@ module Harness
     end
   end
 
+  # Runs the block with lich-5's NilClass#method_missing in place (v5.27.0
+  # lib/common/class_exts/nilclass.rb: nil answers any method it lacks with
+  # nil), as scripts see nil in game, then takes it out again. A
+  # method_missing NilClass already has, public or private, is left as it is.
+  #
+  # @yield the code to run under Lich's nil
+  # @return [Object] the block's value
+  # @example
+  #   with_lich_nil_patch { expect(nil.include?('oil')).to be_nil }
+  def with_lich_nil_patch
+    added = !(NilClass.method_defined?(:method_missing, false) || NilClass.private_method_defined?(:method_missing, false))
+    NilClass.class_eval { def method_missing(*_args) = nil } if added
+    yield
+  ensure
+    NilClass.send(:remove_method, :method_missing) if added
+  end
+
   # ---------------------------------------------------------------------------
   # Commons command-module stubs (DRC, DRCI, DRCC, ...).
   #

@@ -32,31 +32,9 @@ RSpec.describe TheurgyActions do
       [%([General][Mallory] "#{text}"), %(Mallory says, "#{text}"), %(Mallory whispers, "#{text}")]
     end
 
-    # Feed a server line through the registered Flags matchers, the way
-    # lich-5's DRParser.check_events does for every downstream line.
-    def deliver(line)
-      Flags.matchers.each do |key, regexes|
-        regexes.each do |regex|
-          if (match = line.match(regex))
-            Flags[key] = match
-            break
-          end
-        end
-      end
-    end
-
-    # lich-5 DRC.bput: Strings become /x/i; the first line that matches any
-    # pattern ends the wait and bput returns the matched text.
-    def lich_bput(patterns, lines)
-      regexes = patterns.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
-      lines.each do |line|
-        regexes.each do |regex|
-          match = line.match(regex)
-          return match.to_a.first if match
-        end
-      end
-      nil
-    end
+    # Server lines reach Flags, and DRC.bput picks its reply, as lich-5
+    # does them (GameLineFeed#deliver strips object links first, R-48).
+    include GameLineFeed
 
     describe 'commune cooldown flags' do
       before do
@@ -349,7 +327,7 @@ RSpec.describe TheurgyActions do
       def replies(map)
         allow(DRC).to receive(:bput) do |command, *patterns|
           player, game = map.fetch(command)
-          lich_bput(patterns, [player, game].compact)
+          game_reply([player, game].compact, patterns)
         end
       end
 
@@ -408,9 +386,9 @@ RSpec.describe TheurgyActions do
         game = { 'get flint'                  => 'You get a piece of black flint from inside your bag.',
                  'lower my incense to ground' => 'You lower some incense to the ground.' }
         game.each do |command, reply|
-          expect(lich_bput(seen.fetch(command), [reply])).not_to be_nil, command
+          expect(game_reply([reply], seen.fetch(command))).not_to eq(''), command
           player_lines('you get the idea, you lower it and you put it back').each do |line|
-            expect(lich_bput(seen.fetch(command), [line])).to be_nil, "#{command}: #{line}"
+            expect(game_reply([line], seen.fetch(command))).to eq(''), "#{command}: #{line}"
           end
         end
       end
@@ -430,7 +408,7 @@ RSpec.describe TheurgyActions do
         seen = {}
         allow(DRC).to receive(:bput) do |command, *patterns|
           seen[command] = patterns.grep_v(Hash)
-          lich_bput(seen[command], Array(left.delete(command))) || ''
+          game_reply(Array(left.delete(command)), seen[command])
         end
         seen
       end
@@ -438,8 +416,8 @@ RSpec.describe TheurgyActions do
       # The game line ends the wait with +text+; the same line in another
       # player's ESP, speech or whisper does not.
       def expect_game_line_only(patterns, game_line, text)
-        expect(lich_bput(patterns, [game_line])).to eq(text)
-        player_lines(game_line).each { |line| expect(lich_bput(patterns, [line])).to be_nil, line }
+        expect(game_reply([game_line], patterns)).to eq(text)
+        player_lines(game_line).each { |line| expect(game_reply([line], patterns)).to eq(''), line }
       end
 
       before do
@@ -665,7 +643,7 @@ RSpec.describe TheurgyActions do
          'You begin to wash a living wood altar with your holy water.'].each do |line|
           expect_game_line_only(seen['clean altar with holy water'], line, line)
         end
-        expect(lich_bput(seen['clean altar with holy water'], ['Roundtime: 10 sec.'])).to be_nil
+        expect(game_reply(['Roundtime: 10 sec.'], seen['clean altar with holy water'])).to eq('')
       end
 
       # KNEEL / KISS at the altar: "You kneel down upon the ground."
@@ -715,7 +693,7 @@ RSpec.describe TheurgyActions do
 
         expect(actions.dance).to be(true)
 
-        player_lines(game_line).each { |line| expect(lich_bput(seen['dance prayer mat'], [line])).to be_nil, line }
+        player_lines(game_line).each { |line| expect(game_reply([line], seen['dance prayer mat'])).to eq(''), line }
       end
 
       it 'dances on after the game says the dance goes on, not after a player says so' do
@@ -1089,11 +1067,7 @@ RSpec.describe TheurgyActions do
       # lich-5 v5.27.0 lib/common/class_exts/nilclass.rb's method_missing,
       # for this example only.
       around do |example|
-        added = !NilClass.private_method_defined?(:method_missing, false)
-        NilClass.class_eval { def method_missing(*_args) = nil } if added
-        example.run
-      ensure
-        NilClass.send(:remove_method, :method_missing) if added
+        with_lich_nil_patch { example.run }
       end
 
       it 'plans every ritual when theurgy_whitelist is left blank (YAML null)' do
@@ -1305,6 +1279,19 @@ RSpec.describe TheurgyActions do
           "Theurgy: skipping the Truffenyi commune: you have no taffelberries in your traveler's pack " \
           "(theurgy_supply_container), and base-theurgy.yaml names no taffelberries shop in Shard, and you don't know Glythtide's Gift."
         ).once
+      end
+
+      # The taffelberries only stand in for the spell: a caster needs none,
+      # so Shard selling none drops nothing and nothing is bought.
+      it "keeps Truffenyi outside Crossing, and counts no taffelberries, when Glythtide's Gift is known and none are on hand" do
+        DRStats.circle = 70
+        DRSpells._set_known_spells({ 'Bless' => true, "Glythtide's Gift" => true })
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq([:truffenyi])
+        expect(actions.instance_variable_get(:@item_info)).not_to have_key('taffelberries')
+        expect(DRC).not_to have_received(:message).with(/Truffenyi/)
       end
     end
 
@@ -1771,6 +1758,124 @@ RSpec.describe TheurgyActions do
     end
   end
 
+  # R-20: what a run plans from base-theurgy.yaml and the settings. Each
+  # example names the town data it plans from.
+  describe 'planning from the town data and the settings' do
+    let(:settings) do
+      OpenStruct.new(hometown: 'Shard', theurgy_supply_container: "traveler's pack", water_holder: 'chalice',
+                     immortal_aspect: 'ox', theurgy_blacklist: [], theurgy_whitelist: [], communes: [],
+                     theurgy_supply_levels: {}, tithe: false)
+    end
+
+    before do
+      DRStats.circle = 20
+      DRSpells._set_known_spells({ 'Bless' => true })
+      allow(DRC).to receive(:message)
+      allow(DRCI).to receive(:count_items).and_return(0)
+      allow(DRCI).to receive(:count_items_in_container).and_return(0)
+      allow(DRCI).to receive(:count_item_parts).and_return(0)
+      allow(DRCI).to receive(:wearing?).and_return(false)
+    end
+
+    def planned_rituals(actions)
+      actions.instance_variable_get(:@rituals).map { |r| r[:method] }
+    end
+
+    def planned_communes(actions)
+      actions.instance_variable_get(:@communes).map { |c| c[:name] }
+    end
+
+    def supplies(actions)
+      actions.instance_variable_get(:@item_info)
+    end
+
+    def real_theurgy_data
+      YAML.unsafe_load_file(File.expand_path('../data/base-theurgy.yaml', __dir__))
+    end
+
+    it 'plans no sirese_seed when the town names a gathering spot but no planting spot' do
+      $test_data.theurgy = { 'Shard' => { 'gather_sirese' => { 'id' => 1 } }, 'immortal_to_aspect' => {} }
+
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).not_to include(:sirese_seed)
+    end
+
+    it 'plans no sirese_seed when the town names a planting spot but no gathering spot' do
+      $test_data.theurgy = { 'Shard' => { 'plant_sirese' => { 'id' => 2 } }, 'immortal_to_aspect' => {} }
+
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).not_to include(:sirese_seed)
+    end
+
+    it 'plans sirese_seed when the town names both its gathering and its planting spot' do
+      $test_data.theurgy = { 'Shard'              => { 'gather_sirese' => { 'id' => 1 }, 'plant_sirese' => { 'id' => 2 } },
+                             'immortal_to_aspect' => {} }
+
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).to include(:sirese_seed)
+    end
+
+    it "counts and restocks the bath herbs base-theurgy.yaml names for the town (Ratha's chamomile and lavender)" do
+      $test_data.theurgy = real_theurgy_data
+      settings.hometown = 'Ratha'
+
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).to include(:bathe)
+      expect(supplies(actions)['chamomile']).to include(shop: { 'id' => 13_108, 'price' => 80 }, restock: true)
+      expect(supplies(actions)['lavender']).to include(shop: { 'id' => 13_108, 'price' => 80 }, restock: true)
+    end
+
+    it 'counts sage and lavender for the bath when the town names a bath but no herbs' do
+      $test_data.theurgy = { 'Shard'              => { 'bath' => { 'id' => 5 }, 'herb_shop' => { 'id' => 6, 'price' => 50 } },
+                             'immortal_to_aspect' => {} }
+
+      actions = described_class.new(settings)
+
+      expect(supplies(actions).keys).to include('sage', 'lavender')
+      expect(supplies(actions)['sage']).to include(shop: { 'id' => 6, 'price' => 50 })
+    end
+
+    it 'plans the altar rituals, not the mat ones, when prayer_mat is set but theurgy_use_prayer_mat is off' do
+      $test_data.theurgy = real_theurgy_data
+      settings.prayer_mat = 'prayer tapestry'
+      settings.theurgy_use_prayer_mat = false
+
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).to include(:clean_altar, :recite_prayer)
+      expect(DRC).not_to have_received(:message).with(/prayer mat/)
+    end
+
+    it 'plans no Truffenyi commune at circle 70 when the communes setting names only Tamsine' do
+      $test_data.theurgy = real_theurgy_data
+      DRStats.circle = 70
+      DRSpells._set_known_spells({ 'Bless' => true, "Glythtide's Gift" => true })
+      settings.communes = %w[Tamsine]
+
+      actions = described_class.new(settings)
+
+      expect(planned_communes(actions)).to eq([:tamsine])
+    end
+
+    # FAVOR's line: "Your most recent favor was granted by Urrem'tier."
+    # (spec/theurgy_observability_spec.rb); base-theurgy.yaml gives
+    # Urrem'tier the scorpion.
+    it "looks at the anloral pin of the aspect base-theurgy.yaml's immortal_to_aspect gives the favor's god" do
+      $test_data.theurgy = real_theurgy_data
+      actions = described_class.new(settings)
+      allow(DRC).to receive(:bput).and_return('')
+      allow(DRC).to receive(:bput).with('favor', any_args).and_return("Your most recent favor was granted by Urrem'tier.")
+
+      actions.clean_anloral
+
+      expect(DRC).to have_received(:bput).with('look my scorpion pin', any_args)
+    end
+  end
+
   # meditate_bead and embarass_myself were dropped at startup from 2017
   # until layer 03 (R-03), and no log holds the replies they wait for (the
   # game logs were searched in full for MEDITATE MY PRAYER CHAIN, LOOK AT MY
@@ -1838,6 +1943,16 @@ RSpec.describe TheurgyActions do
 
       describe 'at the altar' do
         before { allow(actions).to receive(:count_prayer_beads).and_return(3) }
+
+        it 'kneels at the altar before it meditates on the chain' do
+          sent = []
+          allow(actions).to receive(:fput) { |command| sent << command }
+          allow(DRC).to receive(:bput).with('meditate my prayer chain', any_args) { sent << 'meditate my prayer chain' and '' }
+
+          actions.meditate_bead
+
+          expect(sent).to eq(['kneel', 'meditate my prayer chain'])
+        end
 
         it 'waits for no bead, stands and puts the chain back when MEDITATE gets a reply it does not know' do
           allow(DRC).to receive(:bput).with('meditate my prayer chain', any_args).and_return('')
@@ -2668,6 +2783,25 @@ RSpec.describe TheurgyActions do
           .with('Theurgy: theurgy_supply_container is not set; looking for supplies by name instead.').once
       end
 
+      # base-theurgy.yaml names no parts for any incense or oil shop today,
+      # so incense comes in stacks of 10 parts.
+      it 'counts incense in stacks of 10 parts when the shop data names none' do
+        feed_lists(pack)
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['incense']).to include(stackable: true, parts: 10)
+      end
+
+      it 'counts a stackable supply in the parts its shop data names, over the default' do
+        $test_data.theurgy['Shard']['incense_shop'] = { 'id' => 2, 'price' => 10, 'parts' => 5 }
+        feed_lists(pack)
+
+        actions = described_class.new(settings)
+
+        expect(item_info(actions)['incense']).to include(stackable: true, parts: 5)
+      end
+
       it 'restocks to the supply-level target when the feed count is under its minimum' do
         settings.theurgy_supply_levels = { 'wine' => { 'min' => 3, 'target' => 5 } }
         feed_lists(pack, feed_item('80002', 'a flute of silver wine', parent: pack), feed_item('80003', 'a flute of silver wine', parent: pack))
@@ -3234,7 +3368,7 @@ RSpec.describe TheurgyActions do
           expect(DRCI).to have_received(:put_away_item?).with('#80009', '#70001')
         end
 
-        it 'says so and lights nothing when no incense can be got' do
+        it 'says so, lights nothing and stows the lighter when no incense can be got' do
           holds_pasabas
           feed_shows
           allow(DRCI).to receive(:get_item?).and_return(false)
@@ -3245,6 +3379,17 @@ RSpec.describe TheurgyActions do
             "Theurgy: skipping the incense ritual: you have no incense in your traveler's pack (theurgy_supply_container)."
           )
           expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
+          expect(DRCI).to have_received(:stow_hands)
+        end
+
+        it 'gets the burnt stack before the fresh incense, whatever order the feed lists them in' do
+          feed_shows(pasabas, feed_item('80009', 'some incense', parent: pack), feed_item('80001', 'some burnt incense', parent: pack),
+                     feed_item('80006', 'a piece of black flint', parent: pack))
+
+          expect(actions.incense).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('#80001')
+          expect(DRCI).not_to have_received(:get_item?).with('#80009')
         end
 
         it 'gets a lighter kept in a closed bag by name, as before' do
@@ -3310,13 +3455,14 @@ RSpec.describe TheurgyActions do
             expect(DRC).not_to have_received(:bput).with('light my incense with flint', any_args)
           end
 
-          it 'sends no GET for the lighter, and says so, when both hands are full' do
+          it 'sends no GET for the lighter, stows nothing, and says so, when both hands are full' do
             feed_shows(pasabas, *incense_and_flint)
             $left_hand = 'steel shield'
             $right_hand = 'broadsword'
 
             expect(actions.incense).to be(false)
 
+            expect(DRCI).not_to have_received(:stow_hands)
             expect(DRCI).not_to have_received(:get_item?).with('#80012')
             expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
             expect(DRC).to have_received(:message).with(
@@ -6530,6 +6676,18 @@ RSpec.describe TheurgyActions do
           expect(planned_at_start(actions)).to include(:kiss_altar, :dance, :incense, :wine)
         end
 
+        it 'looks for the mat in the supply container, and names that setting, when prayer_mat_container is unset' do
+          settings.prayer_mat_container = nil
+          feed_lists(pack, silk_bag, mat_in_bag)
+
+          actions = described_class.new(settings)
+
+          expect(planned_at_start(actions)).not_to include(:kiss_altar, :dance, :incense, :wine)
+          expect(DRC).to have_received(:message).with(
+            /you have no prayer tapestry in your traveler's pack \(theurgy_supply_container\)\./
+          ).once
+        end
+
         {
           'closed'                        => { closed: true },
           'locked'                        => { locked: true },
@@ -7717,6 +7875,241 @@ RSpec.describe TheurgyActions do
     end
   end
 
+  # R-22: one step of the run. A commune that goes through takes the turn;
+  # otherwise the next ritual runs.
+  describe 'one step of the run' do
+    include GameLineFeed
+
+    let(:tamsine) { { name: :tamsine, method: :commune_tamsine, items: [] } }
+    let(:kertigen) { { name: :kertigen, method: :commune_kertigen, items: [] } }
+    let(:actions) do
+      described_class.allocate.tap do |a|
+        a.instance_variable_set(:@settings, OpenStruct.new)
+        a.instance_variable_set(:@rituals, [{ method: :pray_badge }, { method: :clean_anloral }])
+        a.instance_variable_set(:@communes, [])
+      end
+    end
+
+    before do
+      allow(DRC).to receive(:message)
+      allow(Flags).to receive(:[]).and_return(nil)
+      allow(DRCI).to receive(:stow_hands)
+      allow(actions).to receive(:pray_badge)
+      allow(actions).to receive(:clean_anloral)
+    end
+
+    def planned_rituals
+      actions.instance_variable_get(:@rituals).map { |r| r[:method] }
+    end
+
+    it 'runs no ritual on a turn a commune went through' do
+      allow(actions).to receive(:perform_next_commune).and_return(true)
+
+      actions.perform_next_action
+
+      expect(actions).not_to have_received(:pray_badge)
+      expect(planned_rituals).to eq(%i[pray_badge clean_anloral])
+    end
+
+    it 'runs the first planned ritual, and takes it out of the plan, on a turn no commune went through' do
+      allow(actions).to receive(:perform_next_commune).and_return(false)
+
+      actions.perform_next_action
+
+      expect(actions).to have_received(:pray_badge).once
+      expect(actions).not_to have_received(:clean_anloral)
+      expect(planned_rituals).to eq(%i[clean_anloral])
+    end
+
+    it "passes over a commune whose immortal is cooling down and runs the next one that's ready" do
+      actions.instance_variable_set(:@communes, [kertigen, tamsine])
+      allow(Flags).to receive(:[]).and_call_original
+      Theurgy.register_flags
+      deliver("The sounds of Kertigen's forge still ring in your ears.")
+      allow(actions).to receive(:commune_kertigen).and_return(true)
+      allow(actions).to receive(:commune_tamsine).and_return(true)
+
+      expect(actions.perform_next_commune).to be(true)
+
+      expect(actions).not_to have_received(:commune_kertigen)
+      expect(actions).to have_received(:commune_tamsine).once
+    end
+
+    it 'says no divine conduit can be opened when no commune is planned, even with the conduit open' do
+      actions.instance_variable_set(:@conduit_closed, false)
+
+      expect(actions.can_commune?).to be(false)
+    end
+
+    it "stows the hands before a commune's own steps" do
+      order = []
+      allow(DRCI).to receive(:stow_hands) { order << :stow_hands }
+      allow(actions).to receive(:commune_tamsine) { order << :commune_tamsine }
+      actions.instance_variable_set(:@communes, [tamsine])
+
+      actions.perform_commune(tamsine)
+
+      expect(order).to eq(%i[stow_hands commune_tamsine])
+    end
+
+    it 'runs tithe.lic for the tithe ritual and gives back its script handle' do
+      handle = double('tithe script')
+      allow(DRC).to receive(:wait_for_script_to_complete).with('tithe').and_return(handle)
+
+      expect(actions.tithe).to be(handle)
+    end
+
+    it 'runs carve-bead.lic for the carve_bead ritual' do
+      allow(DRC).to receive(:wait_for_script_to_complete)
+
+      actions.carve_bead
+
+      expect(DRC).to have_received(:wait_for_script_to_complete).with('carve-bead')
+    end
+  end
+
+  # R-23: each commune's own body, past the failures 'communes' pins.
+  describe 'each commune body' do
+    let(:actions) do
+      described_class.allocate.tap do |a|
+        a.instance_variable_set(:@settings, OpenStruct.new)
+        a.instance_variable_set(:@theurgy_supply_container, "traveler's pack")
+        a.instance_variable_set(:@data, { 'dirt_foraging' => { 'id' => 5 } })
+        a.instance_variable_set(:@communes, [])
+      end
+    end
+
+    before do
+      DRSpells._set_known_spells({})
+      allow(DRC).to receive(:message)
+      allow(Flags).to receive(:[]).and_return(nil)
+      allow(DRCI).to receive(:stow_hands)
+      allow(DRCI).to receive(:get_item?).and_return(true)
+      allow(DRCI).to receive(:put_away_item?).and_return(true)
+      allow(DRCI).to receive(:inside?).and_return(false)
+      allow(DRCI).to receive(:exists?).and_return(false)
+      allow(DRCT).to receive(:walk_to).and_return(true)
+      allow(DRC).to receive(:forage?).and_return(true)
+      allow(DRC).to receive(:bput).and_return('')
+      allow(actions).to receive(:pause)
+      allow(actions).to receive(:waitrt?)
+      allow(actions).to receive(:fput)
+      allow(actions).to receive(:checkname).and_return('Tester')
+    end
+
+    include GameLineFeed
+
+    # DRC.bput answers +command+ with +line+ as lich-5 picks the reply.
+    def game_says(command, line)
+      allow(DRC).to receive(:bput).with(command, any_args) { |_command, *patterns| game_reply([line], patterns) }
+    end
+
+    describe 'Eluned' do
+      # Elanthipedia, "Eluned's commune (1)" (LEDGER.md, data answers).
+      let(:eluned_answer) do
+        "You grind some dirt in your fist, allowing the particles to slowly trickle out over your oracle's amphora. " \
+          'The grains seem to melt into water, which overflow from your amphora.'
+      end
+
+      it 'forages for dirt up to five times before it communes' do
+        game_says('commune eluned', eluned_answer)
+
+        expect(actions.commune_eluned).to be(true)
+
+        expect(DRC).to have_received(:forage?).with('dirt', 5)
+      end
+
+      it 'drops the dirt left in the right hand after the commune' do
+        game_says('commune eluned', eluned_answer)
+        allow(DRC).to receive(:left_hand).and_return(nil)
+        allow(DRC).to receive(:right_hand).and_return('dirt')
+
+        actions.commune_eluned
+
+        expect(DRC).to have_received(:bput).with('drop dirt', any_args)
+      end
+    end
+
+    describe 'Tamsine' do
+      before { actions.instance_variable_set(:@water_holder, 'chalice') }
+
+      it 'gives false, not nil, and sprinkles nothing, when the holder the TAP found holy water in cannot be got again' do
+        allow(DRCI).to receive(:get_item?).with('chalice', "traveler's pack").and_return(true, false)
+        allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(true)
+
+        expect(actions.commune_tamsine).to be(false)
+
+        expect(DRC).not_to have_received(:bput).with(/\Asprinkle /, any_args)
+        expect(DRC).not_to have_received(:bput).with('commune tamsine', any_args)
+      end
+    end
+
+    describe 'Truffenyi' do
+      before do
+        DRSpells._set_known_spells({ "Glythtide's Gift" => true })
+        allow(actions).to receive(:complete_or_interrupt_research)
+        allow(actions).to receive(:continue_research)
+        allow(DRCA).to receive(:cast_spell)
+      end
+
+      it 'stows the hands before it looks for taffelberries' do
+        order = []
+        allow(DRCI).to receive(:stow_hands) { order << :stow_hands }
+        allow(DRCI).to receive(:inside?) { order << :inside? and false }
+
+        actions.commune_truffenyi
+
+        expect(order.first).to eq(:stow_hands)
+      end
+
+      it "casts Glythtide's Gift with 5 mana and CAST DRINK for the offering" do
+        actions.commune_truffenyi
+
+        expect(DRCA).to have_received(:cast_spell)
+          .with({ 'abbrev' => 'gg', 'mana' => 5, 'prep_time' => 2, 'cast' => 'cast drink' }, actions.instance_variable_get(:@settings))
+      end
+    end
+
+    describe 'Kertigen' do
+      before do
+        DRSpells._set_known_spells({ 'Bless' => true })
+        allow(DRCA).to receive(:cast_spell).and_return(true)
+      end
+
+      it 'pauses research for the Bless on the plain oil, casting it with 1 mana and CAST OIL' do
+        order = []
+        allow(actions).to receive(:complete_or_interrupt_research) { order << :research_paused }
+        allow(actions).to receive(:continue_research) { order << :research_resumed }
+        allow(DRCA).to receive(:cast_spell) do |spell, _settings|
+          order << spell
+          true
+        end
+        allow(DRC).to receive(:right_hand).and_return('holy oil')
+
+        actions.commune_kertigen
+
+        expect(order).to eq([:research_paused,
+                             { 'abbrev' => 'bless', 'mana' => 1, 'prep_time' => 2, 'cast' => 'cast oil' },
+                             :research_resumed])
+      end
+
+      # An empty hand is nil (lich-5 DRC.right_hand), and in Lich nil
+      # answers include? with nil (lib/common/class_exts/nilclass.rb,
+      # v5.27.0), modelled here for this example only.
+      it 'stows the hands, and sprinkles nothing, when the right hand is empty after the Bless' do
+        allow(actions).to receive(:complete_or_interrupt_research)
+        allow(actions).to receive(:continue_research)
+        allow(DRC).to receive(:right_hand).and_return(nil)
+
+        with_lich_nil_patch { expect(actions.commune_kertigen).to be(false) }
+
+        expect(DRCI).to have_received(:stow_hands)
+        expect(DRC).not_to have_received(:bput).with(/\Asprinkle /, any_args)
+        expect(DRC).to have_received(:message).with('Theurgy: skipping the Kertigen commune: no holy oil in your right hand to sprinkle.')
+      end
+    end
+  end
+
   # R-24, R-38: RESEARCH STATUS replies (real game logs). A portion under way
   # reads as one line, alone or after the project's progress; a project
   # whose portion is not under way reads as the project line alone.
@@ -7994,11 +8387,50 @@ RSpec.describe Theurgy do
     allow(theurgy).to receive(:pray)
     allow(theurgy).to receive(:fput)
     allow(TheurgyActions).to receive(:new)
-      .and_return(double('actions', buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false, report_communes_held_back: nil, roll_prayer_mat: nil))
+      .and_return(instance_double(TheurgyActions, buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false, report_communes_held_back: nil, roll_prayer_mat: nil))
 
     theurgy.send(:initialize)
 
     expect(DRC).to have_received(:message).with('== Theurgy v1.0.16 ==')
+  end
+
+  # R-22: a run prays (to favor_god, else Meraud), then shops, then works
+  # through its steps.
+  describe 'the start of a run' do
+    let(:theurgy) { described_class.allocate }
+    let(:calls) { [] }
+    let(:actions) do
+      instance_double(TheurgyActions, report_communes_held_back: nil, roll_prayer_mat: nil, waited_for_conduit?: false)
+    end
+
+    before do
+      allow(DRC).to receive(:message)
+      allow(theurgy).to receive(:fput)
+      allow(theurgy).to receive(:waitrt?)
+      allow(DRC).to receive(:bput) { |command, *_patterns| calls << command }
+      allow(actions).to receive(:buy_supplies) { calls << :buy_supplies }
+      allow(actions).to receive(:steps_remain?).and_return(true, false)
+      allow(actions).to receive(:perform_next_action) { calls << :perform_next_action }
+      allow(TheurgyActions).to receive(:new).and_return(actions)
+    end
+
+    it 'prays to favor_god, then buys supplies, then works through the steps' do
+      $test_settings = OpenStruct.new(favor_god: 'Hodierna')
+
+      theurgy.send(:initialize)
+
+      expect(calls).to eq(['pray Hodierna', :buy_supplies, :perform_next_action])
+      expect(DRC).to have_received(:bput).with('pray Hodierna', 'Hodierna', any_args)
+    end
+
+    it 'prays to Meraud when favor_god is not set' do
+      $test_settings = OpenStruct.new
+
+      theurgy.send(:initialize)
+
+      expect(calls.first).to eq('pray meraud')
+      expect(DRC).to have_received(:bput).with('pray meraud', 'meraud')
+    end
   end
 
   # R-11, R-25, Q-15: the mat was rolled up and the flags deleted only on
@@ -8007,7 +8439,7 @@ RSpec.describe Theurgy do
   describe 'however the run ends' do
     let(:theurgy) { described_class.allocate }
     let(:actions) do
-      double('actions', buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false,
+      instance_double(TheurgyActions, buy_supplies: nil, steps_remain?: false, waited_for_conduit?: false,
                         report_communes_held_back: nil, roll_prayer_mat: true, perform_next_action: nil)
     end
     let(:theurgy_flags) { -> { Flags.matchers.keys & described_class::FLAG_NAMES } }
@@ -8087,7 +8519,7 @@ RSpec.describe Theurgy do
         sleep
       end
       run = Thread.new { theurgy.send(:initialize) }
-      started.pop
+      expect(started.pop(timeout: 5)).to be(true)
 
       run.kill
       run.join
@@ -8100,6 +8532,8 @@ RSpec.describe Theurgy do
 
       expect(actions).to have_received(:roll_prayer_mat).once
       expect(theurgy_flags.call).to be_empty
+    ensure
+      run&.kill
     end
 
     # The killed thread still runs its ensure blocks: with_research_paused
@@ -8119,14 +8553,14 @@ RSpec.describe Theurgy do
       end
       allow(actions).to receive(:roll_prayer_mat) { order << :rolled }
       run = Thread.new { theurgy.send(:initialize) }
-      started.pop
+      expect(started.pop(timeout: 5)).to be(true)
 
       run.kill
       dying.call
 
       expect(Array.new(order.size) { order.pop }).to eq(%i[research_restarted rolled])
     ensure
-      run&.join
+      run&.kill&.join
     end
 
     it 'waits a bounded time for a run thread that does not end' do
