@@ -194,8 +194,17 @@ class TheurgyActions
   WATER_HOLDER_SETTING = 'water_holder'.freeze
 
   # SPRINKLE <water_holder> ON <self>'s reply (2022-01-04 mat run, 21:46:13:
-  # "You sprinkle yourself with some holy water.").
+  # "You sprinkle yourself with some holy water."), and SPRINKLE OIL ON
+  # <self>'s (player log, 2022-03-07, 2022-03-08 and
+  # 2022-03-09 23:46:02, each right after theurgy's `sprinkle oil on
+  # Tester`: "You sprinkle yourself with some holy oil.").
   SPRINKLED_SELF = /^You sprinkle yourself/
+
+  # SPRINKLE's refusal when the item isn't in hand (player log, 2025-12-08
+  # 15:22:07, after theurgy's `sprinkle chalice on room`: "Sprinkle what?",
+  # then a USAGE line). Anchored; the escaped "?" keeps it in the text a
+  # message quotes.
+  SPRINKLE_REFUSED = /^Sprinkle what\?/
 
   # SPRINKLE <water_holder> ON ROOM's reply over the planted sirese seed
   # (2022-01-04 mat run, 21:44:34: "You sprinkle some holy water over the
@@ -231,6 +240,56 @@ class TheurgyActions
   # it.
   HOLY_WATER_CHECK = 'the holy water check'.freeze
 
+  # COMMUNE <immortal>'s reply when that immortal was communed with too
+  # recently (2022-01-04 mat run, 21:46:10 and 21:47:45, and a player log,
+  # 2025-12-08 15:31:19, each after `commune eluned`: "You feel like you
+  # have completed this commune too recently."; it arrives alone).
+  # Anchored, so another player's speech can't pass for it.
+  COMMUNE_TOO_RECENT = /^You feel like you have completed this commune too recently\..*/
+
+  # COMMUNE <immortal>'s reply when the shared divine conduit is shut, not
+  # that one immortal: the theurgy-commune flag reads the same line as the
+  # conduit shut, open again on {CONDUIT_OPEN} ({#can_commune?}). It
+  # arrives alone, as the whole line: player log, 2025-12-08, after
+  # theurgy's `commune eluned`, 33 s after a Meraud commune;
+  # player log, 2023-11-30, after `commune meraud`; another player log,
+  # 2023-06-04 18:22:50 ("You stop as you realize that you have attempted
+  # a commune too recently in the past."). Anchored.
+  COMMUNE_CONDUIT_SHUT = /^You stop as you realize that you have attempted a commune too recently in the past\..*/
+
+  # COMMUNE <immortal>'s refusals: too recently ({COMMUNE_TOO_RECENT}), the
+  # conduit shut ({COMMUNE_CONDUIT_SHUT}), and "You struggle to commune"
+  # (player log, 2023-11-29, after `commune eluned`: "You
+  # struggle to commune, but feel somehow too hollow to channel Eluned's
+  # waters."; 19:19:58, after `commune truffenyi`: "...too hollow to
+  # channel Truffenyi's power."). Each is anchored and runs to the end of
+  # its line, so the reply a message quotes ({#communed?}) is the game's
+  # whole line, not a fragment.
+  COMMUNE_REFUSALS = [COMMUNE_TOO_RECENT, COMMUNE_CONDUIT_SHUT, /^You struggle to commune.*/].freeze
+
+  # The words of the game line saying a divine conduit can be opened again.
+  # The line arrives on its own (2022-01-04 mat run, 21:44:23 and 21:47:13:
+  # "You feel fully prepared to seek assistance from the Immortals once
+  # again."), and the theurgy-commune flag keeps it ({#can_commune?}).
+  CONDUIT_OPEN = 'fully prepared to seek assistance from the Immortals once again'.freeze
+
+  # Said at startup when DRCTH.commune_sense gives no full reply
+  # ({#read_commune_readiness}).
+  SENSE_UNKNOWN = 'COMMUNE SENSE gave no full reply, so commune readiness is unknown; trying each planned commune.'.freeze
+
+  # Said at startup when COMMUNE SENSE says no divine conduit can be opened
+  # yet ({#read_commune_readiness}).
+  CONDUIT_SHUT = "COMMUNE SENSE says you can't open another divine conduit yet; communes go ahead only if it opens before the run ends.".freeze
+
+  # How many seconds the run waits, once no ritual is left, for a shut
+  # divine conduit to open for the communes still planned
+  # ({#waited_for_conduit?}). The game said it was open again 59 to 61 s
+  # after each answer: 2022-01-04 mat run, Tamsine 21:46:14, open 21:47:13;
+  # player log, 2025-12-08, Truffenyi 15:22:27, open 15:23:27; Truffenyi
+  # 15:31:24, open 15:32:25; Meraud 15:32:33, open 15:33:34; Truffenyi
+  # 15:33:44, open 15:34:45. Half as long again for margin.
+  CONDUIT_WAIT = 90
+
   def initialize(settings)
     @settings = settings
     @hometown = @settings.fang_cove_override_town || @settings.hometown
@@ -262,6 +321,7 @@ class TheurgyActions
     drop_steps_missing_items
     drop_steps_needing_unknown_spells
     drop_steps_needing_water_holder
+    read_commune_readiness
   end
 
   # The hometown's entry in base-theurgy.yaml. A town with no entry (Leth
@@ -558,8 +618,9 @@ class TheurgyActions
 
   # Says why a commune is skipped and takes it out of the plan for the rest
   # of the run, so it is not retried (and the reason not repeated) before
-  # every ritual. Only for reasons that can't change mid-run: supplies are
-  # bought once at startup and known spells don't change.
+  # every ritual: an item used up or a spell unknown (supplies are bought
+  # once at startup and known spells don't change), or COMMUNE SENSE saying
+  # the immortal was communed with too recently ({#read_commune_readiness}).
   #
   # @param name [Symbol] the commune, e.g. :kertigen
   # @param reason [String] why it is skipped
@@ -568,6 +629,57 @@ class TheurgyActions
     say(commune_skip_message(name, reason))
     @communes.reject! { |c| c[:name] == name }
     false
+  end
+
+  # Takes a commune that failed out of the plan for the rest of the run,
+  # saying so, so its setup (a walk, a forage, holy water, a Bless, a cast)
+  # is not repeated before every ritual. The failed attempt has said why
+  # (or the game reply, {#communed?}). Says nothing when the commune is
+  # already out of the plan ({#drop_commune_for_run}).
+  #
+  # @param name [Symbol] the commune, e.g. :eluned
+  # @return [false]
+  def drop_failed_commune(name)
+    return false unless @communes.any? { |c| c[:name] == name }
+
+    say("not trying the #{name.to_s.capitalize} commune again this run.")
+    @communes.reject! { |c| c[:name] == name }
+    false
+  end
+
+  # Reads, once at startup, which planned communes can go ahead
+  # (DRCTH.commune_sense, which sends COMMUNE SENSE). A commune it says was
+  # completed too recently is dropped for the run with a message
+  # ({#drop_commune_for_run}); when it says no divine conduit can be opened
+  # yet, says so, and the communes wait until the game says the conduit is
+  # open again ({#can_commune?}); once no ritual is left the run waits for
+  # that only a bounded time ({#waited_for_conduit?}), and says at the end
+  # which communes it held back ({#report_communes_held_back}). When it gives no full reply, says so and
+  # treats every commune as ready, as theurgy did before it read COMMUNE
+  # SENSE. Sends nothing when no commune is planned.
+  #
+  # @return [void]
+  # @note Sends COMMUNE SENSE and waits out its roundtime.
+  def read_commune_readiness
+    return if @communes.empty?
+
+    sense = DRCTH.commune_sense
+    waitrt?
+    unless sense.captured?
+      say(SENSE_UNKNOWN)
+      return
+    end
+
+    sense.recent_communes.each do |immortal|
+      name = immortal.downcase.to_sym
+      next unless @communes.any? { |c| c[:name] == name }
+
+      drop_commune_for_run(name, "COMMUNE SENSE says you communed with #{immortal} too recently.")
+    end
+    return if sense.commune_ready? || @communes.empty?
+
+    @conduit_closed = true
+    say(CONDUIT_SHUT)
   end
 
   # The supply container as the startup inventory read lists it: the one
@@ -1195,6 +1307,80 @@ class TheurgyActions
     !@rituals.empty?
   end
 
+  # Whether the run has more to do: a ritual left, or a commune that can be
+  # tried now ({#communes_remain?}). Communes run even when no ritual is
+  # left, or none was planned.
+  #
+  # @return [Boolean]
+  def steps_remain?
+    rituals_remain? || communes_remain?
+  end
+
+  # Whether a commune can be tried now: the divine conduit is open
+  # ({#can_commune?}) and a planned commune is ready ({#commune_ready?}).
+  # Every attempt takes a commune out of the plan (it failed,
+  # {#drop_failed_commune}), makes it not ready (it answered), or shuts the
+  # conduit until the game says it is open again (it answered, or was
+  # refused for the conduit, {#conduit_shut_now}), so a loop on this ends.
+  #
+  # @return [Boolean]
+  def communes_remain?
+    can_commune? && @communes.any? { |c| commune_ready?(c) }
+  end
+
+  # Once no ritual is left, waits up to {CONDUIT_WAIT} seconds for a shut
+  # divine conduit to open ({#can_commune?}) while a planned commune is
+  # ready ({#commune_ready?}), saying so first, and says whether it opened.
+  # Waits at most once per commune planned when it first waits, so a
+  # conduit the game keeps refusing can't keep the run going. Waits for
+  # nothing, and says nothing, while rituals are left (they run in the
+  # meantime), when the conduit is open, or when no commune is waiting.
+  #
+  # @return [Boolean] true when the conduit opened in time
+  # @note Pauses up to {CONDUIT_WAIT} seconds.
+  def waited_for_conduit?
+    return false if rituals_remain? || can_commune?
+
+    held = held_communes
+    return false if held.empty?
+
+    @conduit_waits_left ||= @communes.size
+    return false unless @conduit_waits_left.positive?
+
+    @conduit_waits_left -= 1
+    say("waiting up to #{CONDUIT_WAIT} seconds for a divine conduit to open, for these communes: #{held.join(', ')}.")
+    CONDUIT_WAIT.times do
+      return true if can_commune?
+
+      pause 1
+    end
+    can_commune?
+  end
+
+  # Says which planned communes did not run because the divine conduit
+  # stayed shut ({#can_commune?}), after the bounded wait for it once no
+  # ritual was left ({#waited_for_conduit?}). Communes that answered, or
+  # whose immortal is cooling down ({#commune_ready?}), are not named. Says
+  # nothing when the conduit is open or no commune is left.
+  #
+  # @return [void]
+  def report_communes_held_back
+    return if can_commune?
+
+    held = held_communes
+    return if held.empty?
+
+    say("no divine conduit could be opened before the run ended, so these communes did not run: #{held.join(', ')}.")
+  end
+
+  # The planned communes that are ready ({#commune_ready?}), as messages
+  # name them, e.g. "Tamsine".
+  #
+  # @return [Array<String>]
+  def held_communes
+    @communes.select { |c| commune_ready?(c) }.map { |c| c[:name].to_s.capitalize }
+  end
+
   # How many of a supply there are, from the startup inventory read: the
   # parts of each stack in the supply container, each counted by its id
   # (DRCI.count_item_parts("#<id>"), which reads "There are seven parts
@@ -1816,12 +2002,12 @@ class TheurgyActions
   def bless_bought(item, shop)
     return unless shop['needs_bless'] && spell_known?('Bless')
 
-    complete_or_interrupt_research
-    blessed = DRCA.cast_spell({ 'abbrev'    => 'bless',
-                                'mana'      => 1,
-                                'prep_time' => 2,
-                                'cast'      => "cast my #{item[:name]}" }, @settings)
-    continue_research
+    blessed = with_research_paused do
+      DRCA.cast_spell({ 'abbrev'    => 'bless',
+                        'mana'      => 1,
+                        'prep_time' => 2,
+                        'cast'      => "cast my #{item[:name]}" }, @settings)
+    end
     say("Bless on the #{item[:name]} you bought failed; it stays unblessed.") unless blessed
   end
 
@@ -2218,33 +2404,134 @@ class TheurgyActions
     false
   end
 
+  # Whether a commune's immortal can be communed with: no per-immortal
+  # cooldown line in its flag (theurgy-<name>), and it has not answered
+  # already this run. The second mirrors the flag, which the answer's own
+  # line sets, so a line the flag missed can't send the commune again.
+  #
+  # @param commune [Hash] a planned commune (:name)
+  # @return [Boolean]
   def commune_ready?(commune)
-    !Flags["theurgy-#{commune[:name]}"]
+    !Flags["theurgy-#{commune[:name]}"] && !answered_communes.include?(commune[:name])
   end
 
+  # The communes that answered this run ({#perform_commune}).
+  #
+  # @return [Array<Symbol>]
+  def answered_communes
+    @answered_communes ||= []
+  end
+
+  # Whether a divine conduit can be opened now. The theurgy-commune flag's
+  # last line since the last COMMUNE decides when it has one: open only on
+  # the line saying so ({CONDUIT_OPEN}); shut on a commune's answer or a
+  # cooldown line. With no such line, the conduit is as it last stood
+  # (@conduit_closed): shut when COMMUNE SENSE said so at startup
+  # ({#read_commune_readiness}), a commune answered ({#perform_commune}),
+  # or the game refused a COMMUNE for the conduit ({#conduit_shut_now});
+  # otherwise as the flag read before the last COMMUNE
+  # ({#settle_conduit_flag}), and open when nothing has said otherwise.
+  #
+  # @return [Boolean] false too when no commune is planned
   def can_commune?
     return false if @communes.empty?
-    return true unless Flags['theurgy-commune']
 
-    Flags['theurgy-commune'].to_a.include?(
-      'fully prepared to seek assistance from the Immortals once again'
-    )
+    flag = Flags['theurgy-commune']
+    return !@conduit_closed unless flag
+
+    flag.to_a.include?(CONDUIT_OPEN)
   end
 
   # Runs one commune, after checking its items are still there. An item
   # used up (see #item_used_up?) drops the commune for the run with a
   # message naming the item (and the spell that could have stood in for
-  # it): supplies are only bought at startup, so it won't come back.
+  # it): supplies are only bought at startup, so it won't come back. A
+  # commune that fails is not tried again this run
+  # ({#drop_failed_commune}); one that answers is not ready again this run
+  # ({#commune_ready?}), and the conduit counts as shut until the game says
+  # it is open ({#can_commune?}). A COMMUNE refused because the shared
+  # conduit is shut ({COMMUNE_CONDUIT_SHUT}) keeps the commune planned and
+  # shuts the conduit ({#conduit_shut_now}).
   #
   # @param commune [Hash] a planned commune (:name, :method, :items)
-  # @return [Boolean] true when the commune went through
+  # @return [Boolean] true when the commune went through; false otherwise
+  #   (message printed)
   def perform_commune(commune)
     DRCI.stow_hands
     # Recheck item presence since supplies may have been used up.
     missing = commune[:items].find { |i| item_used_up?(i) }
     return drop_commune_for_run(commune[:name], missing_item_reason(missing[:name], missing[:without])) if missing
 
-    send(commune[:method])
+    result = send(commune[:method])
+    return conduit_shut_now if result == :conduit_shut
+    return drop_failed_commune(commune[:name]) unless result
+
+    answered_communes << commune[:name]
+    @conduit_closed = true
+    true
+  end
+
+  # Counts the divine conduit as shut after the game refused a COMMUNE for
+  # it ({COMMUNE_CONDUIT_SHUT}), until the game says it is open again
+  # ({CONDUIT_OPEN}, {#can_commune?}). An open line the theurgy-commune
+  # flag kept from before the refusal was cleared when the COMMUNE was sent
+  # ({#communed?}), so it can't send the communes again (and again) at
+  # once.
+  #
+  # @return [false]
+  def conduit_shut_now
+    @conduit_closed = true
+    false
+  end
+
+  # Keeps what the theurgy-commune flag's last line says of the divine
+  # conduit (open on {CONDUIT_OPEN}, shut on any other) in @conduit_closed,
+  # then clears the flag, before a COMMUNE. An open line from before the
+  # COMMUNE is stale once an immortal answers (the answer shuts the
+  # conduit, {#perform_commune}) or the game refuses it for the conduit
+  # ({#conduit_shut_now}), but one that comes after it is news
+  # ({#can_commune?}; player log, 2025-12-08: Eluned answered at 15:21:54,
+  # the open line came at 15:21:55, and Truffenyi answered at 15:22:27). A
+  # refusal for one immortal leaves the conduit as it was (2022-01-04 mat
+  # run: Eluned refused at 21:46:10, Tamsine answered at 21:46:14).
+  #
+  # @return [void]
+  def settle_conduit_flag
+    flag = Flags['theurgy-commune']
+    @conduit_closed = !flag.to_a.include?(CONDUIT_OPEN) if flag
+    Flags.reset('theurgy-commune')
+  end
+
+  # Sends COMMUNE <immortal> and says whether the immortal answered: the
+  # reply is +answer+. The conduit's state is read off the theurgy-commune
+  # flag first ({#settle_conduit_flag}), so only lines that come after the
+  # COMMUNE decide it from then on. Otherwise says why not, quoting the
+  # game's line: the shared divine conduit is shut
+  # ({COMMUNE_CONDUIT_SHUT}; the commune waits for it to open), the
+  # immortal was communed with too recently ({COMMUNE_TOO_RECENT}), or it
+  # did not answer ({COMMUNE_REFUSALS}, or no reply theurgy knows).
+  #
+  # @param name [Symbol] the commune, e.g. :eluned
+  # @param answer [String] the start of the immortal's answer, e.g. "You
+  #   grind some dirt in your fist"
+  # @return [Boolean, Symbol] true when the immortal answered; :conduit_shut
+  #   when the conduit is shut; false otherwise (message printed for both)
+  # @note Sends COMMUNE.
+  def communed?(name, answer)
+    settle_conduit_flag
+    reply = DRC.bput("commune #{name}", *COMMUNE_REFUSALS, answer).to_s
+    return true if reply.casecmp?(answer)
+
+    if COMMUNE_CONDUIT_SHUT.match?(reply)
+      say("holding the #{name.to_s.capitalize} commune back: no divine conduit can be opened yet (#{game_said(reply)}); " \
+          'it goes ahead if you feel fully prepared again before the run ends.')
+      return :conduit_shut
+    end
+
+    immortal = name.to_s.capitalize
+    why = COMMUNE_TOO_RECENT.match?(reply) ? "you communed with #{immortal} too recently" : "#{immortal} did not answer"
+    say(commune_skip_message(name, "#{why} (#{game_said(reply)})."))
+    false
   end
 
   # Forages dirt at the foraging room and communes with Eluned, the
@@ -2252,30 +2539,31 @@ class TheurgyActions
   # named and the commune goes ahead without it, as before (whether Eluned
   # needs it is unverified); one got is put back ({#put_water_holder}).
   # Drops any dirt left over. A walk to the foraging room that fails
-  # ({#walked_to?}) skips the commune with a message.
+  # ({#walked_to?}), or a forage that finds no dirt, skips the commune with
+  # a message; so does a COMMUNE Eluned doesn't answer ({#communed?}).
   #
-  # @return [Boolean] true when Eluned answered; false when the walk
-  #   failed (message printed), no dirt was foraged or the commune failed
+  # @return [Boolean, Symbol] true when Eluned answered; :conduit_shut when
+  #   the COMMUNE was refused for the shared conduit ({#communed?}); false
+  #   when the walk failed, no dirt was foraged or Eluned did not answer
+  #   (message printed)
   def commune_eluned
-    return false unless walked_to?(@data['dirt_foraging']['id'], 'skipping the Eluned commune')
+    room = @data['dirt_foraging']['id']
+    return false unless walked_to?(room, 'skipping the Eluned commune')
 
-    if DRC.forage?('dirt', 5)
-      holder = water_holder_set? && fetch_water_holder_for_eluned
-      match = DRC.bput('commune eluned',
-                       'completed this commune too recently',
-                       /^You struggle to commune/,
-                       'you have attempted a commune too recently in the past',
-                       'You grind some dirt in your fist')
-      put_water_holder('the Eluned commune') if holder
-      if [DRC.left_hand, DRC.right_hand].include?('dirt')
-        DRC.bput('drop dirt', 'You drop some',
-                 'But you aren\'t holding',
-                 'What were you referring')
-      end
-      return match == 'You grind some dirt in your fist'
-    else
+    unless DRC.forage?('dirt', 5)
+      say(commune_skip_message(:eluned, "couldn't forage any dirt in room #{room}."))
       return false
     end
+
+    holder = water_holder_set? && fetch_water_holder_for_eluned
+    answered = communed?(:eluned, 'You grind some dirt in your fist')
+    put_water_holder('the Eluned commune') if holder
+    if [DRC.left_hand, DRC.right_hand].include?('dirt')
+      DRC.bput('drop dirt', 'You drop some',
+               'But you aren\'t holding',
+               'What were you referring')
+    end
+    answered
   end
 
   # Gets the water_holder for the Eluned commune, saying nothing
@@ -2295,15 +2583,17 @@ class TheurgyActions
 
   # Sprinkles holy water from the water_holder on the character and
   # communes with Tamsine, the holder got and put back
-  # ({#with_water_holder}). A holder that can't be got, or a sprinkle that
-  # doesn't say so ({SPRINKLED_SELF}), skips this attempt with a message.
-  # A holder with no holy water drops the commune for the run
-  # ({#drop_commune_for_run}): it is only refilled at startup. That takes
-  # two TAPs, as a TAP whose reply is lost reads as empty.
+  # ({#with_water_holder}). A holder that can't be got, a sprinkle that
+  # doesn't say so ({SPRINKLED_SELF}), or a COMMUNE Tamsine doesn't answer
+  # ({#communed?}) fails the attempt with a message. A holder with no holy
+  # water drops the commune for the run ({#drop_commune_for_run}): it is
+  # only refilled at startup. That takes two TAPs, as a TAP whose reply is
+  # lost reads as empty.
   #
-  # @return [Boolean] true when Tamsine answered; false when the holder
-  #   can't be got or has no holy water, the sprinkle didn't work (message
-  #   printed), or the commune failed
+  # @return [Boolean, Symbol] true when Tamsine answered; :conduit_shut
+  #   when the COMMUNE was refused for the shared conduit ({#communed?});
+  #   false when the holder can't be got or has no holy water, the sprinkle
+  #   didn't work, or Tamsine did not answer (message printed)
   # @note Sends GET, TAP and PUT (twice when the first TAP finds no holy
   #   water), then GET, SPRINKLE, COMMUNE and PUT.
   def commune_tamsine
@@ -2315,45 +2605,49 @@ class TheurgyActions
 
     pause 1
     waitrt?
-    match = with_water_holder(step) do
-      next unless sprinkled?("sprinkle #{@water_holder} on #{checkname}", SPRINKLED_SELF, "skipping #{step}")
+    answered = with_water_holder(step) do
+      next false unless sprinkled?("sprinkle #{@water_holder} on #{checkname}", SPRINKLED_SELF, "skipping #{step}")
 
-      DRC.bput('commune tamsine',
-               'completed this commune too recently',
-               /^You struggle to commune/,
-               'you have attempted a commune too recently in the past',
-               'You feel warmth spread throughout your body')
+      communed?(:tamsine, 'You feel warmth spread throughout your body')
     end
 
-    match == 'You feel warmth spread throughout your body'
+    answered || false
   end
 
-  # Sprinkles holy water from the water_holder in hand and says whether the
-  # game said so; says why not when it didn't.
+  # Sprinkles what is in hand (by default holy water from the
+  # water_holder) and says whether the game said so; says why not when it
+  # didn't, quoting a refusal whole ({SPRINKLE_REFUSED}).
   #
   # @param command [String] the SPRINKLE command
   # @param sprinkled [Regexp] the reply that says it worked
   #   ({SPRINKLED_SELF}, {SPRINKLED_SEED})
   # @param outcome [String] what a failure means, starting the message,
   #   e.g. "skipping the Tamsine commune"
+  # @param what [String, nil] what is sprinkled, as the message names it;
+  #   nil for holy water from the water_holder
   # @return [Boolean] true on the sprinkle's own line; false otherwise
   #   (message printed)
-  def sprinkled?(command, sprinkled, outcome)
-    reply = DRC.bput(command, sprinkled, 'Sprinkle what?')
+  def sprinkled?(command, sprinkled, outcome, what: nil)
+    reply = DRC.bput(command, sprinkled, SPRINKLE_REFUSED)
     return true if sprinkled.match?(reply.to_s)
 
-    say("#{outcome}: sprinkling holy water from your #{@water_holder} did not work (#{game_said(reply)}).")
+    say("#{outcome}: sprinkling #{what || "holy water from your #{@water_holder}"} did not work (#{game_said(reply)}).")
     false
   end
 
   # Offers Truffenyi taffelberries from the supply container (got by id,
   # see {#get_supply}) or, without them, a drink conjured with Glythtide's
-  # Gift. Taffelberries that are there but can't be got give way to the
-  # drink when Glythtide's Gift is known. With neither, drops the commune
-  # for the run with a message; when the taffelberries can't be got and the
-  # spell is unknown, says so and skips this attempt.
+  # Gift, research paused for the cast ({#with_research_paused}).
+  # Taffelberries that are there but can't be got give way to the drink
+  # when Glythtide's Gift is known. With neither, drops the commune for the
+  # run with a message. Taffelberries that can't be got with the spell
+  # unknown, a cast that conjures no drink, a COMMUNE Truffenyi doesn't
+  # answer ({#communed?}), or an answer with no orb in the right hand fail
+  # the attempt with a message.
   #
-  # @return [Boolean] true when Truffenyi answered (an orb was received)
+  # @return [Boolean, Symbol] true when Truffenyi answered (an orb was
+  #   received); :conduit_shut when the COMMUNE was refused for the shared
+  #   conduit ({#communed?}); false otherwise (message printed)
   def commune_truffenyi
     DRCI.stow_hands
     offered_item = nil
@@ -2368,53 +2662,57 @@ class TheurgyActions
     if berries
       offered_item = 'taffelberries'
     else
-      complete_or_interrupt_research
-      # Only the game's own lines, not other players' speech or ESP: no
-      # quote before the chuckle, and the hands-full reply starts the line.
-      # \K keeps the matched text equal to the phrase checked below.
-      Flags.add('theurgy-gg-drink',
-                /^(?:<[^>]*>|[^"<])*?hearty chuckle as .*?(\w+) appears in your (?:right|left) hand!/,
-                '^(?:<[^>]+>)*\KBoth your hands are full!')
-      DRCA.cast_spell({ 'abbrev'    => 'gg',
-                        'mana'      => 5,
-                        'prep_time' => 2,
-                        'cast'      => 'cast drink' }, @settings)
-      if Flags['theurgy-gg-drink'] &&
-         !Flags['theurgy-gg-drink'].to_a.include?('Both your hands are full!')
-        offered_item = Flags['theurgy-gg-drink'][1]
+      offered_item = with_research_paused do
+        # Only the game's own lines, not other players' speech or ESP: no
+        # quote before the chuckle, and the hands-full reply starts the
+        # line. \K keeps the matched text equal to the phrase checked below.
+        Flags.add('theurgy-gg-drink',
+                  /^(?:<[^>]*>|[^"<])*?hearty chuckle as .*?(\w+) appears in your (?:right|left) hand!/,
+                  '^(?:<[^>]+>)*\KBoth your hands are full!')
+        DRCA.cast_spell({ 'abbrev'    => 'gg',
+                          'mana'      => 5,
+                          'prep_time' => 2,
+                          'cast'      => 'cast drink' }, @settings)
+        drink = Flags['theurgy-gg-drink']
+        Flags.delete('theurgy-gg-drink')
+        drink[1] if drink && !drink.to_a.include?('Both your hands are full!')
       end
-      Flags.delete('theurgy-gg-drink')
-      return false unless offered_item
-
-      continue_research
+      unless offered_item
+        say(commune_skip_message(:truffenyi, "Glythtide's Gift gave you no drink to offer."))
+        return false
+      end
     end
-    DRC.bput('commune truffenyi',
-             'completed this commune too recently',
-             /^You struggle to commune/,
-             'you have attempted a commune too recently in the past',
-             'The power of Truffenyi has answered your prayer')
+    answered = communed?(:truffenyi, 'The power of Truffenyi has answered your prayer')
     pause 1
     if DRC.right_hand.include? 'orb'
       fput 'drop orb'
       return true
-    elsif offered_item == 'taffelberries'
+    end
+
+    say(commune_skip_message(:truffenyi, 'Truffenyi answered, but no orb is in your right hand.')) if answered == true
+    if offered_item == 'taffelberries'
       fput(berries.start_with?('#') ? "get #{berries}" : 'get taffelberries')
       put_supply(berries)
     else
       DRC.bput("drop #{offered_item}", 'You drop',
                'What were you referring', 'But you aren\'t holding')
     end
-    false
+    answered == :conduit_shut ? answered : false
   end
 
   # Sprinkles holy oil (from the supply container, or plain oil blessed on
-  # the spot; both got by id, see {#get_supply}) and communes with
-  # Kertigen. Holy oil that is there but can't be got gives way to plain oil
-  # when Bless is known. Without holy oil or Bless, drops the commune for
-  # the run with a message; an oil that can't be got, or a Bless that fails,
-  # says so and skips this attempt.
+  # the spot, research paused for the cast, {#with_research_paused}; both
+  # got by id, see {#get_supply}) and communes with Kertigen. Holy oil that
+  # is there but can't be got gives way to plain oil when Bless is known.
+  # Without holy oil or Bless, drops the commune for the run with a
+  # message. An oil that can't be got, a Bless that fails, no holy oil in
+  # the right hand to sprinkle, a sprinkle the game doesn't confirm
+  # ({#sprinkled?}; the oil is put back), or a COMMUNE Kertigen doesn't
+  # answer ({#communed?}) fail the attempt with a message.
   #
-  # @return [Boolean] true when Kertigen answered
+  # @return [Boolean, Symbol] true when Kertigen answered; :conduit_shut
+  #   when the COMMUNE was refused for the shared conduit ({#communed?});
+  #   false otherwise (message printed)
   def commune_kertigen
     bless = spell_known?('Bless')
     if in_supply_container?('holy oil', without: 'Bless')
@@ -2431,12 +2729,12 @@ class TheurgyActions
       oil = get_supply('oil', 'the Kertigen commune', by_name: 'some oil')
       return false unless oil
 
-      complete_or_interrupt_research
-      blessed = DRCA.cast_spell({ 'abbrev'    => 'bless',
-                                  'mana'      => 1,
-                                  'prep_time' => 2,
-                                  'cast'      => 'cast oil' }, @settings)
-      continue_research
+      blessed = with_research_paused do
+        DRCA.cast_spell({ 'abbrev'    => 'bless',
+                          'mana'      => 1,
+                          'prep_time' => 2,
+                          'cast'      => 'cast oil' }, @settings)
+      end
       unless blessed
         say('Bless on the oil failed; skipping the Kertigen commune.')
         DRCI.stow_hands
@@ -2444,20 +2742,17 @@ class TheurgyActions
       end
     end
 
-    if DRC.right_hand.include? 'holy oil'
-      DRC.bput("sprinkle oil on #{checkname}", 'You sprinkle yourself',
-               'Sprinkle what?')
-      put_supply(oil.start_with?('#') ? oil : 'oil')
-      match = DRC.bput('commune kertigen',
-                       /^You struggle to commune/,
-                       'completed this commune too recently',
-                       'you have attempted a commune too recently in the past',
-                       'The thick smell of ozone fills your nostrils')
-      return match.include?('ozone')
-    else
+    unless DRC.right_hand.include? 'holy oil'
+      say(commune_skip_message(:kertigen, 'no holy oil in your right hand to sprinkle.'))
       DRCI.stow_hands
       return false
     end
+
+    sprinkled = sprinkled?("sprinkle oil on #{checkname}", SPRINKLED_SELF, 'skipping the Kertigen commune', what: 'holy oil')
+    put_supply(oil.start_with?('#') ? oil : 'oil')
+    return false unless sprinkled
+
+    communed?(:kertigen, 'The thick smell of ozone fills your nostrils')
   end
 
   ### RITUALS ###
@@ -3205,12 +3500,12 @@ class TheurgyActions
       return false
     end
 
-    complete_or_interrupt_research
-    blessed = DRCA.cast_spell({ 'abbrev'    => 'bless',
-                                'mana'      => 1,
-                                'prep_time' => 2,
-                                'cast'      => "cast my wine" }, @settings)
-    continue_research
+    blessed = with_research_paused do
+      DRCA.cast_spell({ 'abbrev'    => 'bless',
+                        'mana'      => 1,
+                        'prep_time' => 2,
+                        'cast'      => "cast my wine" }, @settings)
+    end
     unless blessed
       say("Bless on the wine failed; not pouring it, it goes back in your #{@theurgy_supply_container}.")
       DRC.fix_standing
@@ -3408,6 +3703,26 @@ class TheurgyActions
   end
 
   ### RESEARCH ###
+
+  # Finishes or interrupts research ({#complete_or_interrupt_research}),
+  # runs the block (a cast research would get in the way of), then resumes
+  # the research ({#continue_research}) on every way out of the block: its
+  # result, an early end, or an exception.
+  #
+  # @yield the commands to run with research paused
+  # @yieldreturn [Object] the block's result, e.g. what DRCA.cast_spell
+  #   returned
+  # @return [Object] what the block returned
+  # @note Sends RESEARCH STATUS (and RESEARCH CANCEL, or waits for a project
+  #   near its end) before the block, and RESEARCH <topic> after it when
+  #   research was interrupted.
+  def with_research_paused
+    complete_or_interrupt_research
+    yield
+  ensure
+    continue_research
+  end
+
   def complete_or_interrupt_research
     research_types = %w[Fundamental Augmentation Stream Sorcery Utility Warding]
     project_match = DRC.bput('research status',
@@ -3437,7 +3752,7 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.6'
+  VERSION = '1.0.7'
 
   def pray
     waitrt?
@@ -3450,7 +3765,12 @@ class Theurgy
   end
 
   # Announces the version, registers the commune flags, then prays, shops
-  # and works through the planned rituals and communes.
+  # and works through the planned rituals and communes, until neither a
+  # ritual nor a commune that can be tried now is left
+  # (TheurgyActions#steps_remain?), and a shut conduit did not open within
+  # the bounded wait for it (TheurgyActions#waited_for_conduit?), or the
+  # Theurgy exp threshold is reached; then says which communes a shut
+  # conduit held back (TheurgyActions#report_communes_held_back).
   def initialize
     DRC.message("== Theurgy v#{Theurgy::VERSION} ==")
     settings = get_settings
@@ -3474,7 +3794,8 @@ class Theurgy
 
     pray
     @actions.buy_supplies
-    @actions.perform_next_action while @actions.rituals_remain? && should_continue?
+    @actions.perform_next_action while (@actions.steps_remain? || @actions.waited_for_conduit?) && should_continue?
+    @actions.report_communes_held_back
     @actions.roll_prayer_mat
 
     fput 'commune'

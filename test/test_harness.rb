@@ -2351,10 +2351,40 @@ module Harness
   end
 
   module DRCTH
+    # lich-5's DRCTH::CommuneSenseResult (common-theurgy.rb, v5.27.0): the
+    # parsed COMMUNE SENSE reply. captured false means no full reply was
+    # read (commune_ready is then false too, and the lists may be partial).
+    class CommuneSenseResult
+      attr_reader :active_communes, :recent_communes, :commune_ready, :captured
+
+      def initialize(active_communes: [], recent_communes: [], commune_ready: true, captured: true)
+        @active_communes = active_communes.freeze
+        @recent_communes = recent_communes.freeze
+        @commune_ready = commune_ready
+        @captured = captured
+      end
+
+      def commune_ready?
+        @commune_ready
+      end
+
+      def captured?
+        @captured
+      end
+
+      def [](key)
+        send(key.to_sym)
+      end
+    end
+
     class << self
       def sprinkle_holy_water?(*_args); true; end
       def wave_incense?(*_args); true; end
       def empty_cleric_hands(*_args); end
+
+      # A full COMMUNE SENSE reply that says every commune is ready; a spec
+      # that needs another reading stubs it.
+      def commune_sense; CommuneSenseResult.new; end
     end
   end
 
