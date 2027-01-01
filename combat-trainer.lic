@@ -61,12 +61,76 @@ end
 # The FACE and ENGAGE commands go out through DRC.bput here, with the reply
 # patterns each caller waits for. A caller that sends FACE without waiting
 # for a reply (fput) takes the command from here and sends it itself.
+#
+# A command aimed at a creature names it by id, last: `<verb> [modifiers]
+# #<id>` (the game refuses an id in the middle). {.at_live} picks the
+# creature right before each send and, when the game answers that the id is
+# gone or dead, drops it and tries the next one, a few times at most.
+# {.target_reply} reads those answers from {TARGET_REPLIES}.
 module CTTargets
   # The command that turns to whichever creature the game picks next.
   FACE_NEXT = 'face next'
 
+  # FACE #<id> turned to the creature: 'You turn to face a jeol moradu,
+  # leaving the jeol moradu on your flank at melee!'. The reply patterns here
+  # admit other game text before the message but no quote, so another
+  # player's speech or ESP quoting the line does not match.
+  FACE_TURNED_REPLY = /^[^"]*?You turn to face/.freeze
+
+  # FACE #<id> at an id that is gone (melted away, left) or never was there:
+  # 'Face what?'.
+  FACE_GONE_REPLY = /^[^"]*?Face what\?/.freeze
+
+  # FACE #<id> at a dead creature: "What's the point in facing a dead moradu?".
+  FACE_DEAD_REPLY = /^[^"]*?What's the point in facing a dead/.freeze
+
+  # ENGAGE #<id> at a dead creature: 'The jeol moradu is already quite dead.'.
+  ENGAGE_DEAD_REPLY = /^[^"]*?is already quite dead/.freeze
+
+  # ANALYZE, BOB, WEAVE or CIRCLE #<id> at a creature out of reach: 'You must
+  # be closer to use tactical abilities on your opponent.'.
+  TACTICS_OUT_OF_RANGE_REPLY = /^[^"]*?You must be closer to use tactical abilities on your opponent/.freeze
+
+  # Any command with the id somewhere other than last: 'You cannot figure
+  # out how to do that.'.
+  SYNTAX_REPLY = /^[^"]*?You cannot figure out how to do that/.freeze
+
+  # What a reply to a command aimed at a creature id says about the target,
+  # by command verb: :gone (not there), :dead, or :out_of_range (there, but
+  # too far away). Only replies seen in game are listed; {SYNTAX_REPLY}
+  # applies to every verb and is not repeated here.
+  TARGET_REPLIES = {
+    'face'    => { FACE_GONE_REPLY => :gone, FACE_DEAD_REPLY => :dead }.freeze,
+    'engage'  => { ENGAGE_DEAD_REPLY => :dead }.freeze,
+    'analyze' => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'bob'     => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'weave'   => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze,
+    'circle'  => { TACTICS_OUT_OF_RANGE_REPLY => :out_of_range }.freeze
+  }.freeze
+
+  # The {.target_reply} answers that mean the id is no use any more, so
+  # {.at_live} drops it and tries the next creature. :out_of_range is not
+  # one: the creature is still there, so {.at_live} hands that reply back
+  # and the caller engages, as it does for the plain out-of-reach replies.
+  # :syntax is not one either: it is a fault in the command, which another
+  # id would not fix.
+  DROP_TARGET = %i[gone dead].freeze
+
+  # How many creatures {.at_live} sends to in one call when each answers
+  # gone or dead, so a roster that lags the game cannot hold the caller.
+  RETARGET_LIMIT = 3
+
+  # How many seconds {.face_live} waits for a reply to FACE #<id>. The game
+  # answers FACE at once, so a reply it does not list is not worth the
+  # default 15 seconds of DRC.bput, which in TrainerProcess#analyze can
+  # come several times in one tick.
+  FACE_REPLY_TIMEOUT = 3
+
   # Every reply ENGAGE waits for: advancing or already at melee, nothing to
-  # advance on, or a dead target.
+  # advance on, or a dead target. The dead pattern here is still the
+  # unanchored one, so a quoted line can end the wait; it moves to
+  # {ENGAGE_DEAD_REPLY} with the rest of this list once every pattern in it
+  # is anchored, which changes the text the bput returns.
   ENGAGE_REPLIES = [/^You (are already|begin to) (stealthily )?(advanc(e|ing)|at melee)/, /^There is nothing else/, /is already quite dead/, /^What do you want to advance towards/].freeze
 
   # The ENGAGE replies that mean the advance is under way, as the bput
@@ -139,6 +203,122 @@ module CTTargets
   # @note Sends a game command.
   def self.face_next(*replies)
     DRC.bput(FACE_NEXT, *replies)
+  end
+
+  # A command aimed at a creature: +command+ (verb and any modifiers) with
+  # the id last, extra spaces dropped.
+  #
+  # @param command [String] the verb and modifiers, e.g. 'face' or 'jab left'
+  # @param id [Integer] the creature id
+  # @return [String] e.g. "face #111" or "jab left #111"
+  # @example
+  #   CTTargets.command_at('analyze  ', 111) # => "analyze #111"
+  def self.command_at(command, id)
+    [*command.to_s.split, "##{id}"].join(' ')
+  end
+
+  # What the game's reply to a command aimed at a creature id says about
+  # that creature.
+  #
+  # @param verb [String] the command's verb, e.g. 'face'
+  # @param reply [String] what DRC.bput matched
+  # @return [Symbol, nil] :gone, :dead or :out_of_range from
+  #   {TARGET_REPLIES}, :syntax for {SYNTAX_REPLY}; nil for any other reply,
+  #   including '' (no reply in time)
+  def self.target_reply(verb, reply)
+    return :syntax if SYNTAX_REPLY.match?(reply)
+
+    TARGET_REPLIES.fetch(verb, {}).find { |pattern, _meaning| pattern.match?(reply) }&.last
+  end
+
+  # Whether the creature's <crtrStatus> says it is hidden. The game will not
+  # turn to a hidden creature (FACE NEXT answers 'Face what?' when only
+  # hidden ones are left), so it is not picked to act on.
+  #
+  # @param creature [Lich::DragonRealms::CreatureInstance]
+  # @return [Boolean]
+  def self.hidden?(creature)
+    creature.flag_active?('hidden')
+  end
+
+  # Whether the creature's <crtrStatus> says it is flying, as a creature
+  # that is 'flying too high for you to attack' should be.
+  #
+  # @param creature [Lich::DragonRealms::CreatureInstance]
+  # @return [Boolean]
+  def self.flying?(creature)
+    creature.flag_active?('flying')
+  end
+
+  # The ids of the live creatures that are flying, for a caller that must
+  # turn away from them (as skip_ids to {.face_live}).
+  #
+  # @return [Array<Integer>]
+  def self.flying_ids
+    Lich::DragonRealms::Creature.targets.select { |creature| flying?(creature) }.map(&:id)
+  end
+
+  # Sends a command at a live creature by id, picking the creature right
+  # before each send: the first in {.unignored} that is not hidden and not
+  # in +skip_ids+. When {.target_reply} says the creature is gone or dead,
+  # drops its id and sends to the next one, up to {RETARGET_LIMIT} sends.
+  #
+  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
+  # @param verb [String] the command's verb, which picks the replies in
+  #   {TARGET_REPLIES}
+  # @param skip_ids [Array<Integer>] ids the caller already dealt with; not
+  #   changed
+  # @yieldparam creature [Lich::DragonRealms::CreatureInstance] the creature
+  #   to send to
+  # @yieldreturn [String] the reply (what DRC.bput matched)
+  # @return [Array(Lich::DragonRealms::CreatureInstance, String), nil] the
+  #   creature last sent to and its reply, which can still be a gone or dead
+  #   reply when the last allowed send got one; nil when no creature was left
+  #   to send to. An out-of-reach (:out_of_range) or :syntax reply comes back
+  #   here as it is, with no other creature tried: an out-of-reach creature
+  #   is there to engage, and the caller does that.
+  # @example
+  #   target, reply = CTTargets.at_live(@ignored_npcs, 'face') do |creature|
+  #     DRC.bput(CTTargets.command_at('face', creature.id), CTTargets::FACE_TURNED_REPLY)
+  #   end
+  def self.at_live(ignored_npcs, verb, skip_ids = [])
+    tried = Array(skip_ids).dup
+    RETARGET_LIMIT.times do |send_number|
+      target = unignored(ignored_npcs).find { |creature| !tried.include?(creature.id) && !hidden?(creature) }
+      return nil unless target
+
+      reply = yield(target)
+      return [target, reply] if send_number == RETARGET_LIMIT - 1 || !DROP_TARGET.include?(target_reply(verb, reply))
+
+      tried << target.id
+    end
+  end
+
+  # Turns to a live creature by id (FACE #<id>) through {.at_live}, so a
+  # gone or dead creature is passed over for the next one. A 'Face what?'
+  # reply also sets the 'ct-face-what' flag AttackProcess engages on; that
+  # reply only means the id was gone, so the flag is cleared.
+  #
+  # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
+  # @param skip_ids [Array<Integer>] ids not to turn to, e.g. ones already
+  #   turned to in this call
+  # @return [Array(Symbol, Integer), Array(Symbol, nil)] the outcome and the
+  #   id turned to: [:faced, id] when the game says it turned; [:hidden, nil]
+  #   when no creature is left to turn to and a hidden one is in the room
+  #   (skipped or not), so FACE would not help; [:none, nil] when there is
+  #   nothing to turn to, every send drew a gone or dead reply, or no reply
+  #   it knows came within {FACE_REPLY_TIMEOUT} seconds
+  # @note Sends game commands (FACE #<id>).
+  def self.face_live(ignored_npcs, skip_ids = [])
+    target, reply = at_live(ignored_npcs, 'face', skip_ids) do |creature|
+      face_reply = DRC.bput(command_at('face', creature.id), { 'timeout' => FACE_REPLY_TIMEOUT }, FACE_TURNED_REPLY, FACE_GONE_REPLY, FACE_DEAD_REPLY)
+      Flags.reset('ct-face-what') if FACE_GONE_REPLY.match?(face_reply)
+      face_reply
+    end
+    return [:faced, target.id] if target && FACE_TURNED_REPLY.match?(reply)
+    return [:hidden, nil] if target.nil? && unignored(ignored_npcs).any? { |creature| hidden?(creature) }
+
+    [:none, nil]
   end
 
   # Sends ENGAGE and waits for one of {ENGAGE_REPLIES}. Pausing while the
@@ -6010,14 +6190,14 @@ class TrainerProcess
   # times within this one call (one tick).
   #
   # A failed analyze is "You fail to find any holes", or "Analyze what?" (no target faced),
-  # which tries FACE NEXT first (engaging when there is nothing else to face). Both kinds
-  # count against the same limit, so hidden creatures that answer "Analyze what?" and then
-  # "Face what?" no longer loop until the reply changes, holding SafetyProcess and a stop
-  # request back. The first FACE NEXT in a call that turns to a new target is progress, not
-  # a failed try, so that target is analyzed even with a limit of 0; any later turn in the
-  # same call counts, even after a weakness or "no holes" in between, so turning cannot loop
-  # either. A revealed weakness or opening is the analyze combo: it continues with the same
-  # count until the game reports the massive opening.
+  # which first turns to a live creature by id (CTTargets.face_live), engaging when there is
+  # none to turn to. Both kinds count against the same limit, so hidden creatures (which are
+  # not turned to) no longer loop until the reply changes, holding SafetyProcess and a stop
+  # request back. Each turn in a call goes to a creature not yet turned to in that call. The
+  # first turn in a call is progress, not a failed try, so that target is analyzed even with
+  # a limit of 0; any later turn in the same call counts, even after a weakness or "no holes"
+  # in between, so turning cannot loop either. A revealed weakness or opening is the analyze
+  # combo: it continues with the same count until the game reports the massive opening.
   #
   # Giving up after "no holes" is routine and silent. Giving up on "Analyze what?" (nothing
   # to face, or every turn landed on something that cannot be analyzed) says so once per run
@@ -6025,11 +6205,11 @@ class TrainerProcess
   #
   # @param game_state [GameState] the shared combat state (can_engage?, engage)
   # @param fail_count [Integer] failed analyzes so far in this call; callers pass 0
-  # @param turned [Boolean] whether FACE NEXT already turned to a new target in this call;
-  #   callers leave the default
+  # @param faced_ids [Array<Integer>] creature ids already turned to in this call, which are
+  #   not turned to again; callers leave the default
   # @return [void]
-  # @note Sends game commands (analyze, face next, engage) and waits for roundtime.
-  def analyze(game_state, fail_count, turned: false)
+  # @note Sends game commands (analyze, face #<id>, engage) and waits for roundtime.
+  def analyze(game_state, fail_count, faced_ids: [])
     return unless game_state.can_engage?
     if fail_count > @analyze_retry_count
       echo("analyze: no target or no holes after #{fail_count} tries, trying again next time") if $debug_mode_ct
@@ -6039,29 +6219,28 @@ class TrainerProcess
 
     case DRC.bput('analyze', 'roundtime', 'Analyze what', 'Your analysis reveals a massive opening', /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/, 'You fail to find any holes', 'There is nothing else', 'Face what', 'You must be closer', 'You must be standing', 'Strangely, you don\'t feel like fighting right now', 'flying too high for you to attack', 'Bumbling, you slip') # unless
     when 'Analyze what'
-      face_reply = CTTargets.face_next('There is nothing else', 'You turn', 'What are you trying', 'Face what')
-      game_state.engage if ['There is nothing else', 'What are you trying'].include?(face_reply)
-      new_target = face_reply == 'You turn'
-      next_count = new_target && !turned ? fail_count : fail_count + 1
+      outcome, faced_id = CTTargets.face_live(@ignored_npcs, faced_ids)
+      game_state.engage if outcome == :none
+      new_target = outcome == :faced
+      next_count = new_target && faced_ids.empty? ? fail_count : fail_count + 1
       warn_nothing_to_analyze(next_count) if next_count > @analyze_retry_count
-      analyze(game_state, next_count, turned: turned || new_target)
+      analyze(game_state, next_count, faced_ids: new_target ? faced_ids + [faced_id] : faced_ids)
     when 'You must be closer'
       game_state.engage
     when 'Your analysis reveals a massive opening'
       waitrt?
       return
     when 'You fail to find any holes'
-      analyze(game_state, fail_count + 1, turned: turned)
+      analyze(game_state, fail_count + 1, faced_ids: faced_ids)
     when /You reveal an? .* (?:weakness|opening)/, /Your analysis reveals an? .* (?:weakness|opening)/
-      analyze(game_state, fail_count, turned: turned)
+      analyze(game_state, fail_count, faced_ids: faced_ids)
     end
     waitrt?
   end
 
   # Tells the player, once per run, that #analyze gave up on "Analyze what?" because it found
-  # no target it could analyze (nothing to face, usually hidden creatures, or every FACE NEXT
-  # turned to something that still answered "Analyze what?"), so a hunt with no Tactics shows
-  # a reason.
+  # no target it could analyze (nothing to face, usually hidden creatures, or every creature
+  # it turned to still answered "Analyze what?"), so a hunt with no Tactics shows a reason.
   #
   # @param tries [Integer] how many tries the failed call made, for the message
   # @return [void]
@@ -6498,11 +6677,11 @@ class AttackProcess
     waitrt?
 
     # reget patterns only match the game's own lines, not other players' speech/ESP.
+    # Out of reach in the air: turn to a live creature that is not flying, by id, and wait
+    # 5 seconds when there is none to turn to.
     if reget(5, '^[^"]*?flying too high for you to attack')
-      case CTTargets.face_next('There is nothing', 'You turn to face', 'Face what')
-      when 'There is nothing'
-        pause 5
-      end
+      outcome, = CTTargets.face_live(game_state.ignored_npcs, CTTargets.flying_ids)
+      pause 5 unless outcome == :faced
     end
 
     if reget(5, '^You can\'t backstab that')
@@ -6921,6 +7100,16 @@ class AttackProcess
     game_state.action_taken(99)
   end
 
+  # Sends one aiming-time action (an aiming trainable's attack, or a filler) and reads its
+  # reply. Out of reach, it engages when it may and goes on. When there is nothing to attack,
+  # a whip turns to a live creature by id (CTTargets.face_live) for the next action; either
+  # way the actions stop for this aim.
+  #
+  # @param action [String] the command to send, e.g. 'jab left' or 'whip left'
+  # @param game_state [GameState] the shared combat state (can_engage?, engage, ignored_npcs)
+  # @return [Boolean] false when the actions should stop (nothing to attack, or out of reach
+  #   with engaging not allowed); true otherwise
+  # @note Sends game commands (the action, and engage or face #<id>).
   def execute_aiming_action?(action, game_state)
     case DRC.bput(action, 'Roundtime', 'close enough', 'What are you', 'There is nothing', 'must be closer', 'Bumbling, you slip')
     when 'close enough', 'must be closer'
@@ -6930,7 +7119,7 @@ class AttackProcess
     when 'What are you', 'There is nothing'
       return false unless action.include?('whip')
 
-      fput(CTTargets::FACE_NEXT)
+      CTTargets.face_live(game_state.ignored_npcs)
       return false
     end
     true
