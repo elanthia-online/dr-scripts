@@ -434,4 +434,90 @@ RSpec.describe TheurgyActions, 'answering item questions from the startup read' 
       expect(actions.supply_ids('incense')).to eq([])
     end
   end
+
+  describe 'what this run records, kept right' do
+    # Which id a merged stack keeps isn't known, so the case where it gets
+    # a new one is covered. Blessed oil is "holy oil" in hand, as
+    # commune_kertigen reads it.
+    it 'counts holy oil merged into a new id by a COMBINE as holy oil, with no TAP' do
+      feed_shows(feed_item('80050', 'some holy oil', parent: pack))
+      item = { name: 'oil', stackable: true, parts: 5, count: 5 }
+      allow(actions).to receive(:fetch_stack).and_return('#80050')
+      allow(actions).to receive(:hands_full?).and_return(false)
+      allow(actions).to receive(:put_back).and_return(true)
+      allow(DRC).to receive(:bput).with('combine oil with oil', any_args).and_return('You combine')
+      allow(DRCI).to receive(:held_id).and_return('90099')
+      allow(DRCI).to receive(:held_ids).and_return(['90099'])
+      allow(DRCI).to receive(:in_hands?).and_call_original
+      allow(DRCI).to receive(:in_hands?).with('holy oil').and_return(true)
+
+      actions.stow_bought(item, '#90004')
+
+      expect(actions.in_supply_container?('holy oil', without: 'Bless')).to be(true)
+      expect(DRCI).not_to have_received(:inside?)
+    end
+
+    it 'keeps a blessed stack blessed when it is got again, for a COMBINE' do
+      feed_shows
+      DRSpells._set_known_spells({ 'Bless' => true })
+      allow(actions).to receive(:buy_single_supply).and_return(true)
+      allow(actions).to receive(:cast_bless).and_return(true)
+      allow(DRCI).to receive(:id_into_hand) do |**_opts, &purchase|
+        purchase.call
+        '90004'
+      end
+      actions.buy_into_hand({ name: 'oil' }, { 'id' => 11_609, 'needs_bless' => true })
+
+      actions.took_out('#90004', 'oil')
+
+      expect(actions.in_supply_container?('holy oil', without: 'Bless')).to be(true)
+    end
+
+    # When the hand gives no id, the purchase is recorded by name.
+    it 'counts a supply bought with no id as there, so the commune is not dropped' do
+      feed_shows
+      allow(DRCI).to receive(:count_items_in_container)
+      actions.took_out('taffelberries', 'taffelberries')
+
+      expect(actions.item_used_up?({ name: 'taffelberries' })).to be(false)
+      expect(DRCI).not_to have_received(:count_items_in_container)
+    end
+
+    describe 'a PUT back that fails with the item in no hand' do
+      before do
+        feed_shows
+        allow(actions).to receive(:put_supply).and_return(false)
+        allow(DRCI).to receive(:in_hands?).and_return(false)
+      end
+
+      it 'keeps the item when a TAP by id still finds it (the PUT worked, its reply was lost)' do
+        allow(DRCI).to receive(:exists?).with('#90004').and_return(true)
+
+        actions.put_supply_back('#90004', 'oil', 'the Kertigen commune', may_be_used_up: true)
+
+        expect(actions.gone_ids).not_to include('90004')
+        expect(DRCI).to have_received(:exists?).with('#90004').once
+      end
+
+      it 'records it used up when the TAP by id finds none' do
+        allow(DRCI).to receive(:exists?).with('#90004').and_return(false)
+
+        actions.put_supply_back('#90004', 'oil', 'the Kertigen commune', may_be_used_up: true)
+
+        expect(actions.gone_ids).to include('90004')
+      end
+    end
+
+    # With no read, a burnt stack whose GET failed, or a second one, may
+    # still be in the pack: a later GET of the incense by name could take it.
+    it 'taps again for burnt incense, with no read, after the burnt stack could not be got' do
+      allow(DRCI).to receive(:inside?).with('burnt incense', anything).and_return(true)
+      allow(actions).to receive(:get_burnt_incense).and_return(nil)
+
+      actions.throw_away_burnt_incense({ name: 'incense', count: 3 })
+
+      expect(actions.burnt_incense_in_supply?).to be(true)
+      expect(DRCI).to have_received(:inside?).with('burnt incense', anything).twice
+    end
+  end
 end

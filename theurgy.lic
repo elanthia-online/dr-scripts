@@ -1450,8 +1450,9 @@ class TheurgyActions
 
     # Whether the supply container holds an item, as the startup read and
     # this run's own record tell it: an id the read lists there
-    # ({#supply_ids}), or one this run bought or got and put there
-    # ({#stocked_ids}), less the ids found gone. Sends nothing.
+    # ({#supply_ids}), one this run bought or got and put there
+    # ({#stocked_ids}), less the ids found gone, or one it put there with
+    # no id to name it by ({#stocked_by_name?}). Sends nothing.
     #
     # @param name [String] the item, e.g. "golden parchment"
     # @return [Boolean, nil] nil when the read can't see into the supply
@@ -1460,7 +1461,7 @@ class TheurgyActions
       ids = supply_ids(name)
       return nil unless ids
 
-      ids.any? || stocked_ids(name).any?
+      ids.any? || stocked_ids(name).any? || stocked_by_name?(name)
     end
 
     # The ids of the supplies this run took into a hand under a name and
@@ -1580,7 +1581,11 @@ class TheurgyActions
     # @return [Hash] the record, as {#taken_record} made it
     def took_out(ref, name, put_in: :supply, label: name, snuff: false)
       ref = held_ref_by_name(name) unless ref.start_with?('#')
-      supplies_taken[ref] = taken_record(name, put_in: put_in, label: label, snuff: snuff)
+      record = taken_record(name, put_in: put_in, label: label, snuff: snuff)
+      # The same id taken again (the stack a purchase is combined with) is
+      # the same item: it stays blessed ({#stocked_as?}).
+      record[:blessed] = true if supplies_taken.dig(ref, :blessed) == true
+      supplies_taken[ref] = record
     end
 
     # One entry of {#supplies_taken}, as {#took_out} records it.
@@ -1883,9 +1888,10 @@ class TheurgyActions
     # oil, the last of the wine), pass may_be_used_up: a failed PUT is then
     # said only when the item is still in a hand (DRCI.in_hands?, which
     # sends nothing: by id for "#<id>", else the name as written), as a
-    # used-up item has nothing to put back; one used up by id is recorded
-    # gone ({#gone_ids}), so no later check counts it in the supply
-    # container ({#stocked_ids}, {#supply_ids}).
+    # used-up item has nothing to put back; one by id that a TAP
+    # (DRCI.exists?) no longer finds is recorded gone ({#gone_ids}), so no
+    # later check counts it in the supply container ({#stocked_ids},
+    # {#supply_ids}).
     #
     # @param ref [String] "#<id>" or a name, as the get gave it
     # @param name [String] the item as the message names it, e.g. "pilgrim
@@ -1896,12 +1902,15 @@ class TheurgyActions
     #   item up
     # @return [Boolean] true when the put worked; false otherwise (message
     #   printed, unless may_be_used_up and the item is in no hand)
-    # @note Sends PUT.
+    # @note Sends PUT, and TAP by id when a may_be_used_up item is in no hand.
     def put_supply_back(ref, name, step, may_be_used_up: false)
       return true if put_supply(ref)
 
       if may_be_used_up && !DRCI.in_hands?(ref)
-        gone_ids << ref.delete_prefix('#') if ref.start_with?('#')
+        # A PUT whose reply was lost may still have put it away: one TAP by
+        # id (DRCI.exists?) decides before it is recorded used up, as
+        # {#get_by_id} does for a failed GET.
+        gone_ids << ref.delete_prefix('#') if ref.start_with?('#') && !DRCI.exists?(ref)
         return false
       end
 
@@ -3150,6 +3159,12 @@ class TheurgyActions
 
       ref = held_ref_by_name(name)
       merged_away([bought, stack])
+      # Which id the merged stack keeps (either one, or a new one) isn't
+      # known, so the id the hand shows now is recorded: it goes back
+      # however the run ends and counts in the supply container, holy as
+      # the hand names it (blessed oil is "holy oil", as commune_kertigen
+      # reads it).
+      took_out(ref, name)[:blessed] = DRCI.in_hands?("holy #{name}") if ref.start_with?('#')
     end
     return false unless put_back(item, ref)
 
@@ -3317,7 +3332,11 @@ class TheurgyActions
 
     counted_by_id = !supply_ids('burnt incense').nil?
     burnt = get_burnt_incense
-    @burnt_incense_in_supply = false
+    # Unknown now, not "none left": the GET may have failed, or another
+    # burnt stack may still be in the supply container. With no read, the
+    # next purchase TAPs again ({#burnt_incense_in_supply?}), so a GET of
+    # the incense by name never takes a burnt stack.
+    @burnt_incense_in_supply = nil
     return unless burnt
 
     parts = stack_parts(burnt.delete_prefix('#')) if counted_by_id && burnt.start_with?('#')
@@ -6186,8 +6205,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.34 ==").
-  VERSION = '1.0.34'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.35 ==").
+  VERSION = '1.0.35'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
