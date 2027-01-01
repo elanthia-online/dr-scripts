@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'ostruct'
+require 'yaml'
 
 load_lic_class('theurgy.lic', 'TheurgyActions')
 load_lic_class('theurgy.lic', 'Theurgy')
@@ -197,13 +198,27 @@ RSpec.describe TheurgyActions do
                               'A low relief has been carefully carved (game line)'])
       end
 
-      it 'waits for the game line when a bead detaches' do
+      # lich-5 matchtimeout: the same /x/i as waitfor, but it gives up
+      # (false) after the seconds given. No log holds the bead or parchment
+      # line, so the game line here is the matched text, marked as such.
+      def bounded_wait_through(text)
+        feed = player_lines(text) + ["#{text} (game line)"]
+        allow(actions).to receive(:matchtimeout) do |seconds, *strings|
+          expect(seconds).to eq(TheurgyActions::RITUAL_LINE_TIMEOUT)
+          regex = /#{strings.flatten.join('|')}/i
+          waited << feed.find { |line| line =~ regex }
+          waited.last
+        end
+      end
+
+      it 'waits, with a time limit, for the game line when a bead detaches' do
         allow(actions).to receive(:get_prayer_chain?).and_return(true)
         allow(actions).to receive(:count_prayer_beads).and_return(3)
         allow(actions).to receive(:replace_prayer_chain)
-        wait_through('suddenly detaches from your prayer bead chain', 'A bead suddenly detaches from your prayer bead chain.')
-        actions.meditate_bead
-        expect(waited).to eq(['A bead suddenly detaches from your prayer bead chain.'])
+        allow(DRC).to receive(:bput).with('meditate my prayer chain', any_args).and_return('You clutch')
+        bounded_wait_through('suddenly detaches from your prayer bead chain')
+        expect(actions.meditate_bead).to be(true)
+        expect(waited).to eq(['suddenly detaches from your prayer bead chain (game line)'])
       end
 
       it 'waits for the game line after the bath' do
@@ -219,11 +234,11 @@ RSpec.describe TheurgyActions do
         expect(waited).to eq(['You finish your job.'])
       end
 
-      it 'waits for the game line when invoking the parchment' do
+      it 'waits, with a time limit, for the game line when invoking the parchment' do
         allow(DRCI).to receive(:inside?).and_return(true)
-        wait_through('You conclude', 'You conclude your recitation.')
+        bounded_wait_through('You conclude')
         actions.embarass_myself
-        expect(waited).to eq(['You conclude your recitation.'])
+        expect(waited).to eq(['You conclude (game line)'])
       end
     end
 
@@ -420,8 +435,9 @@ RSpec.describe TheurgyActions do
     let(:actions) do
       described_class.allocate.tap do |a|
         a.instance_variable_set(:@settings, OpenStruct.new(tithe: false, theurgy_supply_levels: {}))
-        a.instance_variable_set(:@hometown, 'Shard')
-        a.instance_variable_set(:@data, { 'parchment_shop' => { 'id' => 1, 'method' => 'buy_parchment' } })
+        # Crossing is the one town base-theurgy.yaml gives a parchment shop.
+        a.instance_variable_set(:@hometown, 'Crossing')
+        a.instance_variable_set(:@data, { 'parchment_shop' => { 'id' => 5735, 'price' => 6000, 'method' => 'buy_parchment' } })
         a.instance_variable_set(:@theurgy_supply_container, 'vruna rugursora')
       end
     end
@@ -431,6 +447,8 @@ RSpec.describe TheurgyActions do
     end
 
     before do
+      # Crossing plans study_wall from circle 30.
+      DRStats.circle = 20
       allow(DRCI).to receive(:count_items_in_container) do |item, _container|
         rummage_line.scan(/ #{item}\W/).size
       end
@@ -456,11 +474,441 @@ RSpec.describe TheurgyActions do
       allow(DRCI).to receive(:put_away_item?)
       allow(actions).to receive(:safe_walk_to)
       allow(actions).to receive(:fput)
-      allow(actions).to receive(:waitfor_game_line)
+      allow(actions).to receive(:matchtimeout).and_return('You conclude (game line)')
       actions.instance_variable_set(:@safe_room, 1)
       actions.embarass_myself
       expect(DRCI).to have_received(:get_item?).with('golden parchment', 'vruna rugursora')
       expect(DRCI).to have_received(:put_away_item?).with('golden parchment', 'vruna rugursora')
+    end
+  end
+
+  # R-03: a step is dropped at startup only when one of its items is not on
+  # hand (the startup count) and the hometown sells it nowhere. Before, the
+  # check read :on_hand off the raw item hashes, where it has been nil since
+  # 2017, so meditate_bead was dropped everywhere, embarass_myself outside
+  # Crossing and Truffenyi without Glythtide's Gift outside Crossing, with
+  # the item on hand and no message. Town data is the real base-theurgy.yaml.
+  describe 'planning around missing items' do
+    let(:settings) do
+      OpenStruct.new(hometown: 'Shard', theurgy_supply_container: "traveler's pack", immortal_aspect: 'ox',
+                     theurgy_blacklist: [], theurgy_whitelist: [], communes: [], theurgy_supply_levels: {}, tithe: false)
+    end
+
+    before do
+      $test_data.theurgy = YAML.unsafe_load_file(File.expand_path('../data/base-theurgy.yaml', __dir__))
+      DRStats.circle = 20
+      DRSpells._set_known_spells({ 'Bless' => true })
+      allow(DRC).to receive(:message)
+      allow(DRCI).to receive(:count_items).and_return(0)
+      allow(DRCI).to receive(:count_items_in_container).and_return(0)
+      allow(DRCI).to receive(:count_item_parts).and_return(0)
+      allow(DRCI).to receive(:wearing?).and_return(false)
+    end
+
+    def planned_rituals(actions)
+      actions.instance_variable_get(:@rituals).map { |r| r[:method] }
+    end
+
+    def planned_communes(actions)
+      actions.instance_variable_get(:@communes).map { |c| c[:name] }
+    end
+
+    it 'keeps meditate_bead when a prayer chain is carried, though no shop sells one' do
+      allow(DRCI).to receive(:count_items).with('prayer chain').and_return(1)
+
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).to include(:meditate_bead)
+    end
+
+    it 'keeps meditate_bead when the inventory read shows a worn prayer chain' do
+      worn = double('feed chain', id: '80011', long: 'a pale silver prayer bead chain', name: 'a pale silver prayer bead chain',
+                                  noun: 'chain', relation: 'worn', parent_item: nil, container?: false, worn?: true, held?: false)
+      snapshot = double('feed snapshot', all: [worn], worn: [worn])
+      allow(snapshot).to receive(:[]) { |id| [worn].find { |item| item.id == id.to_s } }
+      allow(Lich::Common::Inventory).to receive(:refresh).and_return(snapshot)
+      $worn_items = []
+
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).to include(:meditate_bead)
+    end
+
+    it 'drops meditate_bead and says why when no prayer chain is carried' do
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).not_to include(:meditate_bead)
+      expect(DRC).to have_received(:message).with(
+        'Theurgy: skipping the meditate_bead ritual: you carry no prayer chain.'
+      ).once
+    end
+
+    it 'keeps embarass_myself in Shard when the golden parchment is in the supply container' do
+      allow(DRCI).to receive(:count_items_in_container).with('golden prayer parchment', "traveler's pack").and_return(1)
+
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).to include(:embarass_myself)
+    end
+
+    it 'drops embarass_myself in Shard and says why when there is no golden parchment' do
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).not_to include(:embarass_myself)
+      expect(DRC).to have_received(:message).with(
+        "Theurgy: skipping the embarass_myself ritual: you have no golden parchment in your traveler's pack " \
+        '(theurgy_supply_container), and base-theurgy.yaml names no golden parchment shop in Shard.'
+      ).once
+    end
+
+    it 'keeps embarass_myself in Crossing with no parchment, as the parchment can be bought there' do
+      settings.hometown = 'Crossing'
+
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).to include(:embarass_myself)
+      expect(DRC).not_to have_received(:message).with(/embarass_myself/)
+    end
+
+    it 'keeps every ritual whose items can be bought, with no message, when none is on hand' do
+      actions = described_class.new(settings)
+
+      expect(planned_rituals(actions)).to include(:incense, :wine)
+      expect(DRC).not_to have_received(:message).with(/skipping the (incense|wine) ritual/)
+    end
+
+    describe 'Truffenyi without Glythtide\'s Gift' do
+      before do
+        DRStats.circle = 61
+        settings.communes = ['Truffenyi']
+      end
+
+      it 'keeps Truffenyi outside Crossing when taffelberries are in the supply container' do
+        allow(DRCI).to receive(:count_items_in_container).with('taffelberries', "traveler's pack").and_return(2)
+
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq([:truffenyi])
+      end
+
+      it 'drops Truffenyi outside Crossing and says why when there are no taffelberries' do
+        actions = described_class.new(settings)
+
+        expect(planned_communes(actions)).to eq([])
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the Truffenyi commune: you have no taffelberries in your traveler's pack " \
+          "(theurgy_supply_container), and base-theurgy.yaml names no taffelberries shop in Shard, and you don't know Glythtide's Gift."
+        ).once
+      end
+    end
+
+    # Throne City's entry has no oil shop. The item gate runs first, so the
+    # commune is named once, for its oil, with no TAP for holy oil.
+    it 'drops Kertigen for its oil, sending no TAP for holy oil, when none is on hand and the town sells none' do
+      settings.hometown = 'Throne City'
+      settings.communes = ['Kertigen']
+      DRSpells._set_known_spells({})
+      allow(DRCI).to receive(:inside?).and_return(false)
+
+      actions = described_class.new(settings)
+
+      expect(planned_communes(actions)).to eq([])
+      expect(DRCI).not_to have_received(:inside?)
+      expect(DRC).to have_received(:message).with(/skipping the Kertigen commune/).once
+      expect(DRC).to have_received(:message).with(
+        "Theurgy: skipping the Kertigen commune: you have no oil in your traveler's pack " \
+        '(theurgy_supply_container), and base-theurgy.yaml names no oil shop in Throne City.'
+      )
+    end
+
+    # A hypothetical town (no real town sells incense but not flint): the
+    # incense ritual is dropped for its flint, so its incense is not bought.
+    it 'buys nothing for a ritual dropped for a missing item' do
+      $test_data.theurgy['Testville'] = { 'altar' => { 'id' => 1 }, 'incense_shop' => { 'id' => 2, 'price' => 10 },
+                                          'holy_water' => { 'id' => 9, 'noun' => 'basin' } }
+      settings.hometown = 'Testville'
+      settings.immortal_aspect = nil
+      DRSpells._set_known_spells({})
+      allow(DRCT).to receive(:buy_item)
+      allow(DRCM).to receive(:ensure_copper_on_hand)
+
+      actions = described_class.new(settings)
+      allow(actions).to receive(:holy_water?).and_return(true)
+      actions.buy_supplies
+
+      expect(planned_rituals(actions)).not_to include(:incense)
+      expect(actions.instance_variable_get(:@item_info)).not_to have_key('incense')
+      expect(DRCT).not_to have_received(:buy_item)
+      expect(DRCM).not_to have_received(:ensure_copper_on_hand)
+    end
+
+    # No real step shares an item with another today; this guards the day
+    # one does, as both the item and the spell gates drop supplies.
+    it 'keeps the supplies a step still planned uses when another step that uses them is dropped' do
+      actions = described_class.allocate
+      actions.instance_variable_set(:@settings, settings)
+      wine = { name: 'wine', shop: { 'id' => 4, 'price' => 10 } }
+      actions.instance_variable_set(:@rituals, [{ method: :wine, items: [wine] }])
+      actions.instance_variable_set(:@communes, [])
+      actions.instance_variable_set(:@item_info, { 'wine' => { name: 'wine', count: 0, restock: true } })
+
+      actions.drop_supplies_only_for([{ method: :hypothetical_pour, items: [wine] }])
+
+      expect(actions.instance_variable_get(:@item_info)).to have_key('wine')
+    end
+
+    # R-13: 17 hometowns (e.g. Leth Deriel) have no entry in
+    # base-theurgy.yaml. Before, @data was nil and the run planned silently
+    # and, with no holy water, walked to a nil room.
+    describe 'a hometown base-theurgy.yaml does not list' do
+      before do
+        settings.hometown = 'Leth Deriel'
+        allow(DRCT).to receive(:walk_to)
+      end
+
+      it 'says the town has no theurgy data and plans only steps that need none' do
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).to eq(%i[pray_badge clean_anloral])
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: base-theurgy.yaml has no theurgy data for Leth Deriel (hometown): ' \
+          'skipping the steps that need its altar, shops, bath or holy water basin.'
+        ).once
+      end
+
+      it 'names fang_cove_override_town when that setting chose the town' do
+        settings.fang_cove_override_town = 'Hara\'jaal'
+
+        described_class.new(settings)
+
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: base-theurgy.yaml has no theurgy data for Hara'jaal (fang_cove_override_town): " \
+          'skipping the steps that need its altar, shops, bath or holy water basin.'
+        ).once
+      end
+
+      it 'does not walk to a holy water basin it has no room for, and says so' do
+        settings.water_holder = 'chalice'
+        actions = described_class.new(settings)
+        allow(actions).to receive(:holy_water?).and_return(false)
+
+        actions.buy_supplies
+
+        expect(DRCT).not_to have_received(:walk_to)
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: not refilling your chalice (water_holder) with holy water: ' \
+          'base-theurgy.yaml names no holy water for Leth Deriel.'
+        )
+      end
+
+      it 'names an unset hometown as such, in the town line and in each skip line' do
+        settings.hometown = nil
+        settings.water_holder = 'chalice'
+
+        actions = described_class.new(settings)
+        allow(actions).to receive(:holy_water?).and_return(false)
+        actions.buy_supplies
+
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: base-theurgy.yaml has no theurgy data for an unset town (hometown): ' \
+          'skipping the steps that need its altar, shops, bath or holy water basin.'
+        ).once
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the embarass_myself ritual: you have no golden parchment in your traveler's pack " \
+          '(theurgy_supply_container), and base-theurgy.yaml names no golden parchment shop in an unset town.'
+        ).once
+        expect(DRC).to have_received(:message).with(
+          'Theurgy: not refilling your chalice (water_holder) with holy water: ' \
+          'base-theurgy.yaml names no holy water for an unset town.'
+        )
+      end
+    end
+
+    # water_holder is blank by default (profiles/base.yaml), and Aesry's
+    # entry names no holy water: with no holder there is nothing to fill.
+    it 'says nothing about holy water when no water_holder is set' do
+      settings.hometown = 'Aesry'
+      actions = described_class.new(settings)
+      allow(actions).to receive(:holy_water?).and_return(false)
+      allow(actions).to receive(:buy_single_supply)
+      allow(DRCM).to receive(:ensure_copper_on_hand)
+
+      actions.buy_supplies
+
+      expect(DRC).not_to have_received(:message).with(/holy water/)
+    end
+
+    # The incense ritual lights with flint at hand anywhere (at_hand?),
+    # and gets it from the supply container only when there is none at hand.
+    # Throne City sells incense and wine but no flint.
+    describe 'flint in a town with no flint shop' do
+      before do
+        settings.hometown = 'Throne City'
+        settings.theurgy_use_prayer_mat = true
+        settings.prayer_mat = 'tapestry'
+        allow(DRCI).to receive(:count_item_parts).with("incense in my traveler's pack").and_return(10)
+      end
+
+      it 'keeps the incense ritual when flint is carried outside the supply container' do
+        allow(DRCI).to receive(:exists?).with('flint').and_return(true)
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).to include(:incense)
+        expect(DRC).not_to have_received(:message).with(/skipping the incense ritual/)
+      end
+
+      it 'drops the incense ritual and says where it looked when there is no flint anywhere' do
+        allow(DRCI).to receive(:exists?).with('flint').and_return(false)
+
+        actions = described_class.new(settings)
+
+        expect(planned_rituals(actions)).not_to include(:incense)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the incense ritual: you have no flint at hand or in your traveler's pack " \
+          '(theurgy_supply_container), and base-theurgy.yaml names no flint shop in Throne City.'
+        ).once
+      end
+
+      it 'names both the incense and the flint in one line when neither is on hand' do
+        allow(DRCI).to receive(:count_item_parts).with("incense in my traveler's pack").and_return(0)
+        allow(DRCI).to receive(:exists?).with('flint').and_return(false)
+
+        described_class.new(settings)
+
+        expect(DRC).to have_received(:message).with(/skipping the incense ritual/).once
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the incense ritual: you have no incense in your traveler's pack " \
+          '(theurgy_supply_container), and base-theurgy.yaml names no incense shop in Throne City; ' \
+          "you have no flint at hand or in your traveler's pack " \
+          '(theurgy_supply_container), and base-theurgy.yaml names no flint shop in Throne City.'
+        )
+      end
+    end
+  end
+
+  # meditate_bead and embarass_myself were dropped at startup from 2017
+  # until layer 03 (R-03), and no log holds the replies they wait for (the
+  # game logs were searched in full for MEDITATE MY PRAYER CHAIN, LOOK AT MY
+  # CHAIN, INVOKE MY PARCHMENT and their expected lines). So every reply
+  # they don't know, and every closing line that doesn't come, ends the
+  # ritual with a message instead of hanging the run (R-05 for these two).
+  describe 'revived rituals with unverified replies' do
+    let(:actions) do
+      described_class.allocate.tap do |a|
+        a.instance_variable_set(:@data, { 'altar' => { 'id' => 1 } })
+        a.instance_variable_set(:@safe_room, 3)
+        a.instance_variable_set(:@theurgy_supply_container, "traveler's pack")
+      end
+    end
+
+    before do
+      allow(DRC).to receive(:message)
+      allow(DRC).to receive(:fix_standing)
+      allow(actions).to receive(:safe_walk_to)
+      allow(actions).to receive(:fput)
+      allow(actions).to receive(:waitrt?)
+      allow(actions).to receive(:matchtimeout).and_return(false)
+    end
+
+    describe '#count_prayer_beads' do
+      it 'counts no beads, without raising, when the chain has none' do
+        allow(DRC).to receive(:bput).with('look at my chain', any_args).and_return('There are currently no beads on it.')
+
+        expect(actions.count_prayer_beads).to eq(0)
+      end
+
+      it 'gives nil, without raising, when LOOK AT MY CHAIN gets neither known reply' do
+        allow(DRC).to receive(:bput).with('look at my chain', any_args).and_return('')
+
+        expect(actions.count_prayer_beads).to be_nil
+      end
+    end
+
+    describe '#meditate_bead' do
+      before do
+        allow(actions).to receive(:get_prayer_chain?).and_return(true)
+        allow(actions).to receive(:replace_prayer_chain)
+      end
+
+      it 'puts the chain back and says so when it has no beads, without walking' do
+        allow(actions).to receive(:count_prayer_beads).and_return(0)
+
+        expect(actions.meditate_bead).to be(false)
+
+        expect(actions).to have_received(:replace_prayer_chain)
+        expect(actions).not_to have_received(:safe_walk_to)
+        expect(DRC).to have_received(:message).with('Theurgy: skipping the meditate_bead ritual: your prayer chain has no beads on it.')
+      end
+
+      it 'puts the chain back and says so when the look reply is unknown' do
+        allow(actions).to receive(:count_prayer_beads).and_return(nil)
+
+        expect(actions.meditate_bead).to be(false)
+
+        expect(actions).to have_received(:replace_prayer_chain)
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: skipping the meditate_bead ritual: LOOK AT MY CHAIN got a reply theurgy doesn't know."
+        )
+      end
+
+      describe 'at the altar' do
+        before { allow(actions).to receive(:count_prayer_beads).and_return(3) }
+
+        it 'waits for no bead, stands and puts the chain back when MEDITATE gets a reply it does not know' do
+          allow(DRC).to receive(:bput).with('meditate my prayer chain', any_args).and_return('')
+
+          expect(actions.meditate_bead).to be(false)
+
+          expect(actions).not_to have_received(:matchtimeout)
+          expect(DRC).to have_received(:fix_standing)
+          expect(actions).to have_received(:replace_prayer_chain)
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: ending the meditate_bead ritual: MEDITATE MY PRAYER CHAIN got a reply theurgy doesn't know."
+          )
+        end
+
+        it 'gives up after the time limit, stands and puts the chain back when no bead detaches' do
+          allow(DRC).to receive(:bput).with('meditate my prayer chain', any_args).and_return('You clutch')
+
+          expect(actions.meditate_bead).to be(false)
+
+          expect(actions).to have_received(:matchtimeout)
+            .with(TheurgyActions::RITUAL_LINE_TIMEOUT, '^[^"]*?suddenly detaches from your prayer bead chain')
+          expect(DRC).to have_received(:fix_standing)
+          expect(actions).to have_received(:replace_prayer_chain)
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: ending the meditate_bead ritual: no bead detached from your prayer chain within 120 seconds.'
+          )
+        end
+      end
+    end
+
+    describe '#embarass_myself' do
+      before do
+        allow(actions).to receive(:supply_ids).and_return(['80008'])
+        allow(actions).to receive(:get_supply).and_return('#80008')
+        allow(actions).to receive(:put_supply).and_return(true)
+      end
+
+      it 'gives up after the time limit, puts the parchment back and says so when the invoke does not conclude' do
+        expect(actions.embarass_myself).to be(false)
+
+        expect(actions).to have_received(:matchtimeout).with(TheurgyActions::RITUAL_LINE_TIMEOUT, '^[^"]*?You conclude')
+        expect(actions).to have_received(:put_supply).with('#80008')
+        expect(DRC).to have_received(:message).with(
+          "Theurgy: ending the embarass_myself ritual: the parchment's invocation didn't conclude within 120 seconds."
+        )
+      end
+
+      it 'puts the parchment back and says nothing when the invoke concludes' do
+        allow(actions).to receive(:matchtimeout).and_return('You conclude (game line)')
+
+        expect(actions.embarass_myself).to be(true)
+
+        expect(actions).to have_received(:put_supply).with('#80008')
+        expect(DRC).not_to have_received(:message)
+      end
     end
   end
 
@@ -1231,6 +1679,7 @@ RSpec.describe TheurgyActions do
         allow(actions).to receive(:pause)
         allow(actions).to receive(:waitrt?)
         allow(actions).to receive(:waitfor_game_line)
+        allow(actions).to receive(:matchtimeout).and_return('You conclude (game line)')
         allow(DRCA).to receive(:cast_spell).and_return(true)
       end
 
@@ -1350,7 +1799,7 @@ RSpec.describe TheurgyActions do
             "Theurgy: skipping the embarass_myself ritual: you have no golden parchment in your traveler's pack (theurgy_supply_container)."
           )
           expect(fput_commands).not_to include('invoke my parchment')
-          expect(actions).not_to have_received(:waitfor_game_line)
+          expect(actions).not_to have_received(:matchtimeout)
         end
 
         it 'does not walk to the safe room when the feed lists no golden parchment and a TAP finds none' do
@@ -1956,6 +2405,6 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.1 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.2 ==')
   end
 end
