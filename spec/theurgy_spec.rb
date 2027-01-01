@@ -289,7 +289,7 @@ RSpec.describe TheurgyActions do
       end
 
       it 'ends the incense waits on the game replies, not on player speech' do
-        allow(actions).to receive(:walk_to_altar_or_prayer_mat)
+        allow(actions).to receive(:walk_to_altar_or_prayer_mat).and_return(true)
         allow(actions).to receive(:pause)
         allow(DRCI).to receive(:exists?).and_return(false)
         seen = {}
@@ -746,6 +746,7 @@ RSpec.describe TheurgyActions do
         settings.hometown = 'Throne City'
         settings.theurgy_use_prayer_mat = true
         settings.prayer_mat = 'tapestry'
+        settings.theurgy_prayer_mat_room = 1900
         allow(DRCI).to receive(:count_item_parts).with("incense in my traveler's pack").and_return(10)
       end
 
@@ -1099,12 +1100,16 @@ RSpec.describe TheurgyActions do
       end
 
       before do
-        allow(actions).to receive(:walk_to_altar_or_prayer_mat)
+        allow(actions).to receive(:walk_to_altar_or_prayer_mat).and_return(true)
         allow(actions).to receive(:complete_or_interrupt_research)
         allow(actions).to receive(:continue_research)
         allow(DRCI).to receive(:get_item?).and_return(true)
         allow(DRCI).to receive(:put_away_item?).and_return(true)
         allow(DRC).to receive(:bput).and_return('')
+        # "You humbly kneel in the center of the prayer mat." (2022-01-04)
+        allow(DRC).to receive(:bput).with('kneel prayer tapestry', any_args).and_return('You humbly kneel')
+        # "You quietly pour some of the silver wine onto the prayer mat. ..." (2022-01-04)
+        allow(DRC).to receive(:bput).with('pour wine on prayer tapestry', any_args).and_return('You quietly pour')
         allow(DRC).to receive(:fix_standing)
       end
 
@@ -1672,7 +1677,7 @@ RSpec.describe TheurgyActions do
         allow(DRCI).to receive(:inside?).and_return(false)
         allow(DRC).to receive(:bput).and_return('')
         allow(DRC).to receive(:fix_standing)
-        allow(actions).to receive(:walk_to_altar_or_prayer_mat)
+        allow(actions).to receive(:walk_to_altar_or_prayer_mat).and_return(true)
         allow(actions).to receive(:safe_walk_to)
         allow(actions).to receive(:complete_or_interrupt_research)
         allow(actions).to receive(:continue_research)
@@ -1688,7 +1693,30 @@ RSpec.describe TheurgyActions do
       end
 
       describe '#wine' do
-        before { DRSpells._set_known_spells({ 'Bless' => true }) }
+        before do
+          DRSpells._set_known_spells({ 'Bless' => true })
+          # No log holds POUR's own line for the altar (only other players'
+          # "Mallory pours some of her wine onto the altar. ...",
+          # a player log, 2022-10-24), so the pour ends on the timeout ("").
+          allow(DRC).to receive(:bput).with('pour wine on altar', any_args).and_return('')
+        end
+
+        it 'counts a pour on the altar with no reply theurgy knows as poured, and says nothing about it' do
+          expect(actions.wine).to be(true)
+
+          expect(DRC).not_to have_received(:message).with(/pouring the wine/)
+        end
+
+        # Player log, 2025-03-30: "Pour what?"
+        it 'ends the wine ritual on a refusal of the pour on the altar' do
+          allow(DRC).to receive(:bput).with('pour wine on altar', any_args).and_return('Pour what?')
+
+          expect(actions.wine).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: ending the wine ritual: pouring the wine on the altar did not work (the game said "Pour what?").'
+          )
+        end
 
         it 'gets the wine by its id and puts it back in the worn pack by id' do
           feed_shows(feed_item('80002', 'a flute of silver wine', parent: pack))
@@ -2391,6 +2419,913 @@ RSpec.describe TheurgyActions do
         end
       end
     end
+
+    # R-01: a missing prayer mat was marked unrolled, and every mat ritual
+    # then ran against nothing (2026-12-29 14:53: four 15 s timeouts, no
+    # theurgy line). Q-02 (user): a missing mat skips the mat rituals for
+    # the run with one message naming the mat, the container looked in and
+    # the settings; no altar fallback, no exit. Replies verbatim from the
+    # 2022-01-04 mat run and the 2026-12-29 14:53 run.
+    describe 'the prayer mat' do
+      let(:worn_silk_bag) { OpenStruct.new(id: '70005', noun: 'bag', name: 'watersilk bag') }
+      let(:silk_bag) { feed_bag(id: '70005', long: 'a watersilk bag') }
+      let(:mat_rituals) { %i[kiss_altar dance incense wine].map { |m| { method: m, items: [] } } }
+      let(:actions) do
+        described_class.allocate.tap do |a|
+          a.instance_variable_set(:@settings, OpenStruct.new(prayer_mat_container: 'watersilk bag', theurgy_supply_levels: {}))
+          a.instance_variable_set(:@theurgy_supply_container, "traveler's pack")
+          a.instance_variable_set(:@prayer_mat, 'prayer tapestry')
+          a.instance_variable_set(:@prayer_mat_container, 'watersilk bag')
+          a.instance_variable_set(:@prayer_mat_room, 1900)
+          a.instance_variable_set(:@data, { 'altar' => { 'id' => 1 } })
+          a.instance_variable_set(:@rituals, mat_rituals + [{ method: :clean_anloral, items: [] }])
+          a.instance_variable_set(:@communes, [])
+        end
+      end
+
+      before do
+        $worn_items = [worn_pack, worn_silk_bag]
+        allow(DRCT).to receive(:walk_to).and_return(true)
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(DRCI).to receive(:put_away_item?).and_return(true)
+        allow(DRCI).to receive(:exists?).and_return(false)
+        allow(DRC).to receive(:bput).and_return('')
+        # Ends the dance loop at once, so a dance that should not happen
+        # can't spin (R-04 bounds it in its own layer).
+        allow(DRC).to receive(:bput).with(/^dance/, any_args).and_return('Your dance reaches its conclusion')
+        allow(DRC).to receive(:fix_standing)
+      end
+
+      def planned
+        actions.instance_variable_get(:@rituals).map { |r| r[:method] }
+      end
+
+      def feed_shows(*items)
+        actions.instance_variable_set(:@snapshot, feed_lists(pack, *items))
+      end
+
+      def mat_in_bag
+        feed_item('80050', 'a midnight-blue nightsilk prayer tapestry with elegant black fringe', parent: silk_bag, noun: 'tapestry')
+      end
+
+      def unroll_reply(reply)
+        allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args) do |_command, *patterns|
+          patterns.find { |p| reply.match?(p.is_a?(Regexp) ? p : /#{p}/i) } ? reply[/\A[^.]*/] : ''
+        end
+      end
+
+      describe 'laying it out' do
+        it 'walks to the mat room, gets the mat by its id and marks it unrolled on the verified reply' do
+          feed_shows(silk_bag, mat_in_bag)
+          allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args)
+                                      .and_return('You reverently lay your')
+
+          expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(true)
+
+          expect(DRCT).to have_received(:walk_to).with(1900)
+          expect(DRCI).to have_received(:get_item?).with('#80050')
+          expect(DRCI).not_to have_received(:get_item?).with('prayer tapestry', anything)
+          expect(actions.instance_variable_get(:@mat_unrolled)).to be(true)
+          expect(DRC).not_to have_received(:message)
+        end
+
+        it 'reads the room from a Hash setting' do
+          actions.instance_variable_set(:@prayer_mat_room, { 'id' => 2071 })
+          allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args).and_return('You reverently lay your')
+
+          expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(true)
+
+          expect(DRCT).to have_received(:walk_to).with(2071)
+        end
+
+        it 'reads a Hash setting whose id is a string of digits as that room' do
+          actions.instance_variable_set(:@prayer_mat_room, { 'id' => '1900' })
+          allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args).and_return('You reverently lay your')
+
+          expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(true)
+
+          expect(DRCT).to have_received(:walk_to).with(1900)
+        end
+
+        it 'gets the mat by name from the mat container by its id when the feed does not answer' do
+          allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args).and_return('You reverently lay your')
+
+          expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('prayer tapestry', '#70005')
+        end
+
+        it 'stows its hands before getting the mat' do
+          feed_shows(silk_bag, mat_in_bag)
+          allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args).and_return('You reverently lay your')
+          expect(DRCI).to receive(:stow_hands).ordered
+          expect(DRCI).to receive(:get_item?).with('#80050').ordered.and_return(true)
+
+          actions.walk_to_altar_or_prayer_mat(:dance)
+        end
+
+        it 'ends only this ritual, and gets nothing, when both hands are still full after stowing' do
+          feed_shows(silk_bag, mat_in_bag)
+          $right_hand = 'broadsword'
+          $left_hand = 'target shield'
+
+          expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(false)
+
+          expect(DRCI).not_to have_received(:get_item?)
+          expect(planned).to include(:kiss_altar, :incense, :wine)
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the dance ritual: your hands are still full after stowing (broadsword, target shield), ' \
+            "so your prayer tapestry can't be got out."
+          )
+        end
+
+        it 'reaches the mat by the get by name when the setting shortens its noun ("prayer tap")' do
+          actions.instance_variable_set(:@prayer_mat, 'prayer tap')
+          feed_shows(silk_bag, mat_in_bag)
+          allow(DRC).to receive(:bput).with('unroll prayer tap', any_args).and_return('You reverently lay your')
+
+          expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(true)
+
+          expect(DRCI).to have_received(:get_item?).with('prayer tap', '#70005')
+        end
+
+        it 'matches only the verified unroll line: "You reverently lay your prayer mat at your feet, smoothing out its corners."' do
+          seen = nil
+          allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args) do |_command, *patterns|
+            seen = patterns
+            'You reverently lay your'
+          end
+
+          actions.walk_to_altar_or_prayer_mat(:dance)
+
+          success = seen.first
+          expect(success).to match('You reverently lay your prayer mat at your feet, smoothing out its corners.')
+          expect(success).not_to match('Mallory says, "You reverently lay your mat down."')
+          expect(seen.any? { |p| p.match?('What were you referring to?') }).to be(true)
+        end
+
+        it 'does not lay the mat out again once it is unrolled' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+
+          expect(actions.walk_to_altar_or_prayer_mat(:incense)).to be(true)
+
+          expect(DRCT).not_to have_received(:walk_to)
+          expect(DRC).not_to have_received(:bput)
+        end
+      end
+
+      describe 'when the mat is missing' do
+        # 2026-12-29 14:54:08: "get my prayer tapestry from my watersilk
+        # bag" -> "What were you referring to?"
+        it 'skips the mat rituals for the run with one message when the get fails, and never unrolls' do
+          allow(DRCI).to receive(:get_item?).and_return(false)
+
+          expect(actions.walk_to_altar_or_prayer_mat(:kiss_altar)).to be(false)
+
+          expect(DRC).not_to have_received(:bput).with('unroll prayer tapestry', any_args)
+          expect(actions.instance_variable_get(:@mat_unrolled)).to be_falsey
+          expect(planned).to eq([:clean_anloral])
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the prayer mat rituals (kiss_altar, dance, incense, wine) for this run: ' \
+            "couldn't get your prayer tapestry from your watersilk bag (prayer_mat_container). " \
+            'Check the prayer_mat and prayer_mat_container settings.'
+          ).once
+        end
+
+        it 'says there is none when the feed lists the mat but its id is gone and the get by name fails' do
+          feed_shows(silk_bag, mat_in_bag)
+          allow(DRCI).to receive(:get_item?).and_return(false)
+
+          expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the prayer mat rituals (kiss_altar, dance, incense, wine) for this run: ' \
+            'you have no prayer tapestry in your watersilk bag (prayer_mat_container). ' \
+            'Check the prayer_mat and prayer_mat_container settings.'
+          )
+        end
+
+        it 'names theurgy_supply_container and suggests prayer_mat_container when that is unset' do
+          actions.instance_variable_set(:@settings, OpenStruct.new(theurgy_supply_levels: {}))
+          actions.instance_variable_set(:@prayer_mat_container, "traveler's pack")
+          allow(DRCI).to receive(:get_item?).and_return(false)
+
+          actions.walk_to_altar_or_prayer_mat(:wine)
+
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the prayer mat rituals (kiss_altar, dance, incense, wine) for this run: ' \
+            "couldn't get your prayer tapestry from your traveler's pack (theurgy_supply_container). " \
+            'Check the prayer_mat setting, or set prayer_mat_container to the container the mat is in.'
+          )
+        end
+
+        # 2026-12-29 14:54:09: "unroll prayer tapestry" -> "What were you
+        # referring to?", then a 15 s wait, and the mat was marked unrolled.
+        it 'skips the mat rituals, puts a held mat back and is not unrolled when the unroll is refused' do
+          unroll_reply('What were you referring to?')
+          $right_hand = 'prayer tapestry'
+          $hand_ids = { 'prayer tapestry' => '80050' }
+
+          expect(actions.walk_to_altar_or_prayer_mat(:incense)).to be(false)
+
+          expect(actions.instance_variable_get(:@mat_unrolled)).to be_falsey
+          expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+          expect(planned).to eq([:clean_anloral])
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the prayer mat rituals (kiss_altar, dance, incense, wine) for this run: ' \
+            'your prayer tapestry from your watersilk bag (prayer_mat_container) did not unroll ' \
+            '(the game said "What were you referring to?"). Check the prayer_mat and prayer_mat_container settings.'
+          )
+        end
+
+        it 'skips the mat rituals when the unroll gets no reply theurgy knows' do
+          allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args).and_return('')
+
+          expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(false)
+
+          expect(actions.instance_variable_get(:@mat_unrolled)).to be_falsey
+          expect(DRC).to have_received(:message).with(/did not unroll \(no reply theurgy knows\)/)
+        end
+
+        # Player log, 2023-12-01: the script was paused while
+        # UNROLL waited, "You reverently lay your prayer tapestry at your
+        # feet, smoothing out its corners." came and was missed, and bput
+        # timed out with the mat on the ground.
+        describe 'with no reply theurgy knows' do
+          before do
+            feed_shows(silk_bag, mat_in_bag)
+            allow(DRCI).to receive(:get_item?).with('#80050') do
+              $right_hand = 'prayer tapestry'
+              $hand_ids = { 'prayer tapestry' => '80050' }
+              true
+            end
+          end
+
+          def unroll_lays_it_down
+            allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args) do
+              $right_hand = nil
+              ''
+            end
+          end
+
+          def roll_picks_it_up
+            allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args) do
+              $right_hand = 'prayer tapestry'
+              'You carefully gather up'
+            end
+          end
+
+          it 'rolls a mat gone from the hand back up off the ground and puts it away, then skips the mat rituals' do
+            unroll_lays_it_down
+            roll_picks_it_up
+            expect(DRCI).to receive(:stow_hands).ordered.twice
+            expect(DRC).to receive(:bput).with('roll prayer tapestry', any_args).ordered
+
+            expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(false)
+
+            expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+            expect(actions.instance_variable_get(:@mat_unrolled)).to be(false)
+            expect(planned).to eq([:clean_anloral])
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: skipping the prayer mat rituals (kiss_altar, dance, incense, wine) for this run: ' \
+              'your prayer tapestry from your watersilk bag (prayer_mat_container) did not unroll (no reply theurgy knows). ' \
+              'It had left your hand, so it was rolled back up and put away. Check the prayer_mat and prayer_mat_container settings.'
+            )
+          end
+
+          it 'says the mat may still be on the ground when rolling it back up does not work either' do
+            unroll_lays_it_down
+
+            actions.walk_to_altar_or_prayer_mat(:dance)
+
+            expect(DRC).to have_received(:bput).with('roll prayer tapestry', any_args).twice
+            expect(DRC).to have_received(:message).with(
+              "Theurgy: couldn't roll up your prayer tapestry (no reply theurgy knows); it may still be on the ground here."
+            )
+            expect(DRC).to have_received(:message).with(/It had left your hand, and rolling it back up did not work\./)
+          end
+
+          it 'puts a mat still in hand back, and rolls nothing' do
+            allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args).and_return('')
+
+            actions.walk_to_altar_or_prayer_mat(:dance)
+
+            expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+            expect(DRC).not_to have_received(:bput).with('roll prayer tapestry', any_args)
+          end
+
+          # DRCI.held_id('prayer tap') is nil: the noun in hand is
+          # "tapestry". Only the id the get put in hand tells the mat is
+          # still there, not on the ground.
+          it 'puts back by id, and rolls nothing, a mat still in hand that the setting names by a shortened noun ("prayer tap")' do
+            actions.instance_variable_set(:@prayer_mat, 'prayer tap')
+            allow(DRCI).to receive(:get_item?).with('prayer tap', '#70005') do
+              $right_hand = 'prayer tapestry'
+              $hand_ids = { 'prayer tapestry' => '80050' }
+              true
+            end
+            allow(DRC).to receive(:bput).with('unroll prayer tap', any_args).and_return('')
+
+            expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(false)
+
+            expect(DRCI).to have_received(:get_item?).with('prayer tap', '#70005')
+            expect(DRC).not_to have_received(:bput).with('roll prayer tap', any_args)
+            expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+            expect(DRC).to have_received(:message).with(/did not unroll \(no reply theurgy knows\)\. Check the prayer_mat/)
+          end
+
+          # STOW left a sword in the right hand; the get by name put the mat
+          # in the left. The mat's id is the one new in hand after the get.
+          it 'tracks the mat got by name by the id new in hand, not by one held before the get' do
+            actions.instance_variable_set(:@snapshot, nil)
+            $right_hand = 'steel broadsword'
+            $hand_ids = { 'steel broadsword' => '90001' }
+            allow(DRCI).to receive(:get_item?).with('prayer tapestry', '#70005') do
+              $left_hand = 'prayer tapestry'
+              $hand_ids = { 'steel broadsword' => '90001', 'prayer tapestry' => '80050' }
+              true
+            end
+            allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args).and_return('')
+
+            actions.walk_to_altar_or_prayer_mat(:dance)
+
+            expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+            expect(DRCI).not_to have_received(:put_away_item?).with('#90001', anything)
+          end
+
+          it 'says the mat is still in hand when it does not go back in its container' do
+            allow(DRC).to receive(:bput).with('unroll prayer tapestry', any_args).and_return('')
+            allow(DRCI).to receive(:put_away_item?).and_return(false)
+
+            actions.walk_to_altar_or_prayer_mat(:dance)
+
+            expect(DRC).to have_received(:message).with(
+              /did not unroll \(no reply theurgy knows\)\. It is still in your hand: it did not go back in your watersilk bag \(prayer_mat_container\)\./
+            )
+          end
+        end
+
+        it 'rolls nothing after a refusal when the mat is not in hand' do
+          unroll_reply('What were you referring to?')
+
+          actions.walk_to_altar_or_prayer_mat(:dance)
+
+          expect(DRC).not_to have_received(:bput).with('roll prayer tapestry', any_args)
+          expect(DRCI).not_to have_received(:put_away_item?)
+        end
+
+        it 'lists only the mat rituals still planned, and the one running' do
+          actions.instance_variable_set(:@rituals, [{ method: :wine, items: [] }, { method: :clean_anloral, items: [] }])
+          allow(DRCI).to receive(:get_item?).and_return(false)
+
+          actions.walk_to_altar_or_prayer_mat(:incense)
+
+          expect(DRC).to have_received(:message).with(/\Atheurgy: skipping the prayer mat rituals \(incense, wine\) for this run/i)
+        end
+
+        it 'sends nothing and says nothing more for a later mat ritual' do
+          allow(DRCI).to receive(:get_item?).and_return(false)
+          actions.walk_to_altar_or_prayer_mat(:kiss_altar)
+
+          expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(false)
+
+          expect(DRCT).to have_received(:walk_to).once
+          expect(DRCI).to have_received(:get_item?).at_most(2).times
+          expect(DRC).to have_received(:message).once
+        end
+
+        it 'does not fall back to the altar' do
+          allow(DRCI).to receive(:get_item?).and_return(false)
+
+          actions.walk_to_altar_or_prayer_mat(:kiss_altar)
+
+          expect(DRCT).not_to have_received(:walk_to).with(1)
+          expect(planned).not_to include(:clean_altar, :recite_prayer, :meditate_bead)
+        end
+      end
+
+      describe 'theurgy_prayer_mat_room' do
+        [nil, 'chapel', { 'room' => 1900 }, { 'id' => nil }].each do |setting|
+          it "skips the mat rituals and unrolls nothing in the current room when it is #{setting.inspect}" do
+            actions.instance_variable_set(:@prayer_mat_room, setting)
+
+            expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(false)
+
+            expect(DRCT).not_to have_received(:walk_to)
+            expect(DRCI).not_to have_received(:get_item?)
+            expect(DRC).not_to have_received(:bput).with('unroll prayer tapestry', any_args)
+            expect(planned).to eq([:clean_anloral])
+            expect(DRC).to have_received(:message).with(
+              /\ATheurgy: skipping the prayer mat rituals \(kiss_altar, dance, incense, wine\) for this run: theurgy_prayer_mat_room/
+            ).once
+          end
+        end
+
+        it 'says it is not set when it is nil' do
+          actions.instance_variable_set(:@prayer_mat_room, nil)
+
+          actions.walk_to_altar_or_prayer_mat(:dance)
+
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the prayer mat rituals (kiss_altar, dance, incense, wine) for this run: ' \
+            'theurgy_prayer_mat_room, the room to lay out your prayer tapestry in, is not set. ' \
+            'A valid setting looks like "theurgy_prayer_mat_room: 1900".'
+          )
+        end
+
+        it 'ends the ritual with a message, and gets nothing, when the walk to the mat room fails' do
+          allow(DRCT).to receive(:walk_to).with(1900).and_return(false)
+
+          expect(actions.walk_to_altar_or_prayer_mat(:dance)).to be(false)
+
+          expect(DRCI).not_to have_received(:get_item?)
+          expect(DRC).not_to have_received(:bput).with('unroll prayer tapestry', any_args)
+          expect(planned).to include(:incense, :wine)
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: skipping the dance ritual: couldn't walk to room 1900 (theurgy_prayer_mat_room) to lay out your prayer tapestry."
+          )
+        end
+      end
+
+      describe 'the mat rituals' do
+        before { allow(DRCI).to receive(:get_item?).with('prayer tapestry', '#70005').and_return(false) }
+
+        it 'dance returns false and never dances' do
+          expect(actions.dance).to be(false)
+
+          expect(DRC).not_to have_received(:bput).with(/^dance/, any_args)
+        end
+
+        it 'incense returns false and gets no lighter or incense' do
+          actions.instance_variable_set(:@flint_lighter, 'pasabas')
+          allow(actions).to receive(:fput)
+
+          expect(actions.incense).to be(false)
+
+          expect(DRCI).not_to have_received(:get_item?).with('incense', anything)
+          expect(DRC).not_to have_received(:bput).with('get pasabas', any_args)
+          expect(actions).not_to have_received(:fput)
+        end
+
+        it 'wine returns false and neither gets the wine nor casts Bless' do
+          DRSpells._set_known_spells({ 'Bless' => true })
+          allow(DRCA).to receive(:cast_spell)
+
+          expect(actions.wine).to be(false)
+
+          expect(DRCI).not_to have_received(:get_item?).with('wine', anything)
+          expect(DRCA).not_to have_received(:cast_spell)
+        end
+
+        it 'kiss_altar returns false and neither kneels nor kisses' do
+          expect(actions.kiss_altar).to be(false)
+
+          expect(DRC).not_to have_received(:bput).with(/^kneel|^kiss/, any_args)
+        end
+      end
+
+      # R-29: kneel-on-mat was copied into kiss_altar and wine with the
+      # unverified 'You humbly kneel' as its only pattern, so the no-mat
+      # reply "You kneel down upon the ground." waited 15 s and the ritual
+      # went on (2026-12-29 14:54:31-46). Replies verbatim from the
+      # 2022-01-04 mat run and the 2026-12-29 run.
+      describe 'kneeling on the mat' do
+        before { actions.instance_variable_set(:@mat_unrolled, true) }
+
+        def kneel_reply(reply)
+          allow(DRC).to receive(:bput).with('kneel prayer tapestry', any_args).and_return(reply)
+        end
+
+        it 'kneels on the mat and kisses it on the verified reply' do
+          kneel_reply('You humbly kneel')
+
+          expect(actions.kiss_altar).to be(true)
+
+          expect(DRC).to have_received(:bput).with('kiss prayer tapestry', any_args)
+        end
+
+        # No log holds this reply: the words come from combat-trainer
+        # (d50584a2, 2018, "Handle kneeling in water with prayer mats"),
+        # which counts it as kneeling for the same ritual.
+        it 'counts "You kneel in the water" as kneeling and kisses the mat, without the 15 s wait' do
+          seen = nil
+          allow(DRC).to receive(:bput).with('kneel prayer tapestry', any_args) do |_command, *patterns|
+            seen = patterns
+            'You kneel in the water'
+          end
+
+          expect(actions.kiss_altar).to be(true)
+
+          expect(seen.any? { |p| p.match?('You kneel in the water') }).to be(true)
+          expect(DRC).to have_received(:bput).with('kiss prayer tapestry', any_args)
+        end
+
+        it 'matches "You humbly kneel in the center of the prayer mat." as kneeling on the mat, and ends the wait on "You kneel down upon the ground." as a failure' do
+          seen = nil
+          allow(DRC).to receive(:bput).with('kneel prayer tapestry', any_args) do |_command, *patterns|
+            seen = patterns
+            'You humbly kneel'
+          end
+
+          actions.kiss_altar
+
+          regexes = seen.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
+          expect(regexes.first).to match('You humbly kneel in the center of the prayer mat.')
+          expect(regexes.first).not_to match('You kneel down upon the ground.')
+          expect(regexes.drop(1).any? { |r| r.match?('You kneel down upon the ground.') }).to be(true)
+          expect(regexes.first).not_to match('Mallory says, "You humbly kneel, I see."')
+        end
+
+        it 'does not kiss, stands and says why when the kneel lands on the ground' do
+          kneel_reply('You kneel down upon the ground.')
+
+          expect(actions.kiss_altar).to be(false)
+
+          expect(DRC).not_to have_received(:bput).with('kiss prayer tapestry', any_args)
+          expect(DRC).to have_received(:fix_standing).twice
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: ending the kiss_altar ritual: kneeling on your prayer tapestry did not work ' \
+            '(the game said "You kneel down upon the ground.").'
+          )
+        end
+
+        it 'does not cast Bless or pour, and puts the wine back, when the kneel lands on the ground' do
+          DRSpells._set_known_spells({ 'Bless' => true })
+          allow(DRCA).to receive(:cast_spell).and_return(true)
+          allow(actions).to receive(:complete_or_interrupt_research)
+          kneel_reply('You kneel down upon the ground.')
+
+          expect(actions.wine).to be(false)
+
+          expect(DRCA).not_to have_received(:cast_spell)
+          expect(DRC).not_to have_received(:bput).with('pour wine on prayer tapestry', any_args)
+          expect(DRCI).to have_received(:put_away_item?).with('wine', '#70001')
+          expect(DRC).to have_received(:message).with(/\ATheurgy: ending the wine ritual: kneeling on your prayer tapestry did not work/)
+        end
+
+        it 'ends the pour wait on "You don\'t need to POUR that.  Just PUT that where you\'d like it to go." (2026-12-29 14:54:48)' do
+          DRSpells._set_known_spells({ 'Bless' => true })
+          allow(DRCA).to receive(:cast_spell).and_return(true)
+          allow(actions).to receive(:complete_or_interrupt_research)
+          allow(actions).to receive(:continue_research)
+          kneel_reply('You humbly kneel')
+          seen = nil
+          allow(DRC).to receive(:bput).with('pour wine on prayer tapestry', any_args) do |_command, *patterns|
+            seen = patterns
+            'You quietly pour'
+          end
+
+          expect(actions.wine).to be(true)
+
+          regexes = seen.map { |p| p.is_a?(Regexp) ? p : /#{p}/i }
+          expect(regexes.any? { |r| r.match?("You don't need to POUR that.  Just PUT that where you'd like it to go.") }).to be(true)
+          expect(regexes.any? { |r| r.match?('You quietly pour some of the silver wine onto the prayer mat.') }).to be(true)
+        end
+
+        describe 'a pour that does not work' do
+          before do
+            DRSpells._set_known_spells({ 'Bless' => true })
+            allow(DRCA).to receive(:cast_spell).and_return(true)
+            allow(actions).to receive(:complete_or_interrupt_research)
+            allow(actions).to receive(:continue_research)
+            kneel_reply('You humbly kneel')
+          end
+
+          def pour_reply(reply)
+            allow(DRC).to receive(:bput).with('pour wine on prayer tapestry', any_args) do |_command, *patterns|
+              patterns.find { |p| reply.match?(p.is_a?(Regexp) ? p : /#{p}/i) } ? reply : ''
+            end
+          end
+
+          # 2026-12-29 14:54:48
+          it 'returns false, puts the wine back and says why on "You don\'t need to POUR that.  Just PUT that where you\'d like it to go."' do
+            pour_reply("You don't need to POUR that.  Just PUT that where you'd like it to go.")
+
+            expect(actions.wine).to be(false)
+
+            expect(DRCI).to have_received(:put_away_item?).with('wine', '#70001')
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the wine ritual: pouring the wine on your prayer tapestry did not work ' \
+              "(the game said \"You don't need to POUR that.  Just PUT that where you'd like it to go.\")."
+            )
+          end
+
+          # Player log, 2024-05-07
+          it 'ends the wait on "Maybe you should kneel." and returns false' do
+            pour_reply('Maybe you should kneel.')
+
+            expect(actions.wine).to be(false)
+
+            expect(DRC).to have_received(:message).with(/pouring the wine on your prayer tapestry did not work \(the game said "Maybe you should kneel\."\)/)
+          end
+
+          it 'returns false on no reply theurgy knows' do
+            pour_reply('')
+
+            expect(actions.wine).to be(false)
+
+            expect(DRC).to have_received(:message).with(/pouring the wine on your prayer tapestry did not work \(no reply theurgy knows\)/)
+          end
+        end
+
+        it 'kneels on the ground and kisses the altar when there is no mat' do
+          actions.instance_variable_set(:@prayer_mat, nil)
+          actions.instance_variable_set(:@mat_unrolled, nil)
+
+          expect(actions.kiss_altar).to be(true)
+
+          expect(DRC).to have_received(:bput).with('kneel', any_args)
+          expect(DRC).to have_received(:bput).with('kiss altar', any_args)
+        end
+      end
+
+      describe 'rolling it up' do
+        # 2022-01-04: "You carefully gather up the delicate folds of a woven
+        # dark green pine-needle prayer mat ..."
+        it 'rolls the unrolled mat and puts it back in the mat container by the id it has in hand' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args) do
+            $right_hand = 'prayer tapestry'
+            $hand_ids = { 'prayer tapestry' => '80050' }
+            'You carefully gather up'
+          end
+
+          expect(actions.roll_prayer_mat).to be(true)
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+          expect(actions.instance_variable_get(:@mat_unrolled)).to be(false)
+        end
+
+        it 'matches the verified roll line and the 2026-12-29 refusal "You can\'t roll that."' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          seen = nil
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args) do |_command, *patterns|
+            seen = patterns
+            ''
+          end
+
+          actions.roll_prayer_mat
+
+          expect(seen.first).to match('You carefully gather up the delicate folds of a woven dark green pine-needle prayer mat.')
+          expect(seen.any? { |p| p.match?("You can't roll that.") }).to be(true)
+        end
+
+        it 'says so and puts nothing away when the roll is refused' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args).and_return("You can't roll that.")
+
+          expect(actions.roll_prayer_mat).to be(false)
+
+          expect(DRCI).not_to have_received(:put_away_item?)
+          expect(actions.instance_variable_get(:@mat_unrolled)).to be(false)
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't roll up your prayer tapestry (the game said \"You can't roll that.\"); it may still be on the ground here."
+          )
+        end
+
+        it 'says so when the rolled mat does not go back in its container' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args).and_return('You carefully gather up')
+          allow(DRCI).to receive(:put_away_item?).and_return(false)
+
+          expect(actions.roll_prayer_mat).to be(false)
+
+          expect(DRC).to have_received(:message).with(
+            "Theurgy: couldn't put your prayer tapestry back in your watersilk bag (prayer_mat_container); it is still in your hand."
+          )
+        end
+
+        it 'sends nothing when no mat was laid out' do
+          expect(actions.roll_prayer_mat).to be(true)
+
+          expect(DRC).not_to have_received(:bput)
+          expect(DRCI).not_to have_received(:put_away_item?)
+        end
+
+        it 'stows its hands before the roll' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          expect(DRCI).to receive(:stow_hands).ordered
+          expect(DRC).to receive(:bput).with('roll prayer tapestry', any_args).ordered.and_return('You carefully gather up')
+
+          actions.roll_prayer_mat
+        end
+
+        it 'rolls once more when the roll gets no reply theurgy knows and the mat is not in hand' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          replies = ['', 'You carefully gather up']
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args) { replies.shift }
+
+          expect(actions.roll_prayer_mat).to be(true)
+
+          expect(DRC).to have_received(:bput).with('roll prayer tapestry', any_args).twice
+          expect(DRCI).to have_received(:put_away_item?)
+        end
+
+        it 'puts the mat away, rolling no more, when it is in hand after a roll with no reply theurgy knows' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          actions.instance_variable_set(:@mat_id, '80050')
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args) do
+            $right_hand = 'prayer tapestry'
+            $hand_ids = { 'prayer tapestry' => '80050' }
+            ''
+          end
+
+          expect(actions.roll_prayer_mat).to be(true)
+
+          expect(DRC).to have_received(:bput).with('roll prayer tapestry', any_args).once
+          expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+        end
+
+        it 'does not take another player\'s speech for a refusal of UNROLL, ROLL or POUR' do
+          speech = ['Mallory says, "You need to be holding that first."', 'Mallory says, "It is not on the ground."',
+                    'Mallory says, "Pour what?"', 'Mallory asks, "Pour what?"']
+          lists = [described_class::MAT_UNROLL_REPLIES, described_class::MAT_ROLL_REPLIES, described_class::POUR_REPLIES]
+
+          lists.product(speech).each do |patterns, line|
+            expect(patterns.none? { |p| line.match?(p) }).to be(true), "#{line} matched #{patterns.inspect}"
+          end
+          # Player logs, 2022-04-17 and 2022-03-28
+          ['You need to be holding that first.', 'You need to be holding that first!'].each do |line|
+            expect(lists.take(2).all? { |patterns| patterns.any? { |p| line.match?(p) } }).to be(true)
+          end
+          # Player log, 2025-03-30
+          expect(described_class::POUR_REPLIES.any? { |p| 'Pour what?'.match?(p) }).to be(true)
+        end
+
+        # The mat is put back by the id it had when got: with a second
+        # tapestry in the other hand, DRCI.held_id('prayer tapestry')
+        # answers nil, and a put by name could take either.
+        it 'puts the rolled mat back by the id it had when got, not by its name, with another tapestry in the other hand' do
+          actions.instance_variable_set(:@mat_unrolled, true)
+          actions.instance_variable_set(:@mat_id, '80050')
+          allow(DRC).to receive(:bput).with('roll prayer tapestry', any_args) do
+            $right_hand = 'prayer tapestry'
+            $left_hand = 'frayed prayer tapestry'
+            $hand_ids = { 'prayer tapestry' => '80050', 'frayed prayer tapestry' => '80060' }
+            'You carefully gather up'
+          end
+
+          expect(actions.roll_prayer_mat).to be(true)
+
+          expect(DRCI).to have_received(:put_away_item?).with('#80050', '#70005')
+        end
+      end
+
+      # The 2026-12-29 14:53 run, replayed: no tapestry in the bag. Before
+      # the fix it sent wave, kneel, pour and roll against nothing.
+      it 'runs no mat ritual command after a failed get, and says why once' do
+        allow(DRCI).to receive(:get_item?).and_return(false)
+        allow(actions).to receive(:fput)
+        DRSpells._set_known_spells({ 'Bless' => true })
+
+        actions.perform_next_action while actions.rituals_remain? && actions.instance_variable_get(:@rituals).first[:method] != :clean_anloral
+        actions.roll_prayer_mat
+
+        expect(DRC).not_to have_received(:bput).with(/^(unroll|kneel|kiss|pour|roll|dance)/, any_args)
+        expect(actions).not_to have_received(:fput).with(/^wave/)
+        expect(DRC).to have_received(:message).with(/skipping the prayer mat rituals/).once
+      end
+
+      describe 'planning at startup' do
+        let(:settings) do
+          OpenStruct.new(hometown: 'Shard', theurgy_supply_container: "traveler's pack", theurgy_blacklist: [],
+                         theurgy_whitelist: [], communes: [], theurgy_supply_levels: {}, tithe: false,
+                         theurgy_use_prayer_mat: true, prayer_mat: 'prayer tapestry',
+                         prayer_mat_container: 'watersilk bag', theurgy_prayer_mat_room: 1900)
+        end
+
+        before do
+          $test_data.theurgy = {
+            'Shard'              => { 'altar'      => { 'id' => 1 }, 'incense_shop' => { 'id' => 2, 'price' => 10 },
+                                      'flint_shop' => { 'id' => 3, 'price' => 10 }, 'wine_shop' => { 'id' => 4, 'price' => 10 } },
+            'immortal_to_aspect' => {}
+          }
+          DRStats.circle = 20
+          DRSpells._set_known_spells({ 'Bless' => true })
+          allow(DRCI).to receive(:count_item_parts).and_return(0)
+          allow(DRCI).to receive(:count_items_in_container).and_return(0)
+        end
+
+        def planned_at_start(actions)
+          actions.instance_variable_get(:@rituals).map { |r| r[:method] }
+        end
+
+        it 'drops the mat rituals and their supplies, with one message, when the feed shows no mat in the mat container' do
+          feed_lists(pack, silk_bag)
+
+          actions = described_class.new(settings)
+
+          expect(planned_at_start(actions)).not_to include(:kiss_altar, :dance, :incense, :wine)
+          expect(planned_at_start(actions)).not_to include(:clean_altar, :recite_prayer)
+          expect(actions.instance_variable_get(:@item_info).keys).not_to include('incense', 'wine', 'flint')
+          expect(DRC).to have_received(:message).with(
+            'Theurgy: skipping the prayer mat rituals (kiss_altar, dance, incense, wine) for this run: ' \
+            'you have no prayer tapestry in your watersilk bag (prayer_mat_container). ' \
+            'Check the prayer_mat and prayer_mat_container settings.'
+          ).once
+          expect(DRC).not_to have_received(:message).with(/skipping the (incense|wine) ritual/)
+        end
+
+        # The feed lists the mat on the character, but not directly in the
+        # mat container: theurgy gets it only from there, so the message
+        # says where the read shows it.
+        {
+          'in your hand'      => -> { [feed_item('80050', 'a prayer tapestry', parent: nil, relation: 'righthand', noun: 'tapestry')] },
+          'in a velvet pouch' => lambda {
+            pouch = feed_bag(id: '70009', long: 'a velvet pouch')
+            [pouch, feed_item('80050', 'a prayer tapestry', parent: pouch, noun: 'tapestry')]
+          },
+          'in a linen sack'   => lambda {
+            sack = feed_box('70010', 'a linen sack', parent: silk_bag)
+            [sack, feed_item('80050', 'a prayer tapestry', parent: sack, noun: 'tapestry')]
+          }
+        }.each do |place, items|
+          it "drops the mat rituals and says the feed shows the mat #{place}" do
+            elsewhere = instance_exec(&items)
+            allow(elsewhere.last).to receive(:held?).and_return(true) if place == 'in your hand'
+            feed_lists(pack, silk_bag, *elsewhere)
+
+            actions = described_class.new(settings)
+
+            expect(planned_at_start(actions)).not_to include(:kiss_altar, :dance, :incense, :wine)
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: skipping the prayer mat rituals (kiss_altar, dance, incense, wine) for this run: ' \
+              "you have no prayer tapestry in your watersilk bag (prayer_mat_container). The startup read shows one #{place}. " \
+              'Check the prayer_mat and prayer_mat_container settings.'
+            ).once
+          end
+        end
+
+        it 'names no place for a mat the feed shows off the character, in a box on the ground' do
+          box = feed_box('70011', 'a wooden box')
+          feed_lists(pack, silk_bag, box, feed_item('80050', 'a prayer tapestry', parent: box, noun: 'tapestry'))
+
+          described_class.new(settings)
+
+          expect(DRC).to have_received(:message).with(
+            /you have no prayer tapestry in your watersilk bag \(prayer_mat_container\)\. Check the prayer_mat/
+          ).once
+        end
+
+        it 'keeps the mat rituals when the feed shows the mat in the mat container' do
+          feed_lists(pack, silk_bag, mat_in_bag)
+
+          actions = described_class.new(settings)
+
+          expect(planned_at_start(actions)).to include(:kiss_altar, :dance, :incense, :wine)
+          expect(DRC).not_to have_received(:message).with(/prayer mat/)
+        end
+
+        it 'keeps the mat rituals for a get by name when the feed does not answer' do
+          actions = described_class.new(settings)
+
+          expect(planned_at_start(actions)).to include(:kiss_altar, :dance, :incense, :wine)
+        end
+
+        {
+          'closed'                        => { closed: true },
+          'locked'                        => { locked: true },
+          'reached another way (an eddy)' => { in_selector: 'eddy' }
+        }.each do |shape, flags|
+          it "keeps the mat rituals, and says nothing, when the feed shows the mat container #{shape}" do
+            feed_lists(pack, feed_bag(id: '70005', long: 'a watersilk bag', **flags))
+
+            actions = described_class.new(settings)
+
+            expect(planned_at_start(actions)).to include(:kiss_altar, :dance, :incense, :wine)
+            expect(DRC).not_to have_received(:message).with(/prayer mat/)
+          end
+        end
+
+        it 'keeps the mat rituals when the setting shortens the noun the feed lists ("prayer tap")' do
+          settings.prayer_mat = 'prayer tap'
+          feed_lists(pack, silk_bag, mat_in_bag)
+
+          actions = described_class.new(settings)
+
+          expect(planned_at_start(actions)).to include(:kiss_altar, :dance, :incense, :wine)
+          expect(DRC).not_to have_received(:message).with(/prayer mat/)
+        end
+
+        it 'drops the mat rituals with one message when theurgy_prayer_mat_room is not set' do
+          settings.theurgy_prayer_mat_room = nil
+
+          actions = described_class.new(settings)
+
+          expect(planned_at_start(actions)).not_to include(:kiss_altar, :dance, :incense, :wine)
+          expect(DRC).to have_received(:message).with(/theurgy_prayer_mat_room, the room to lay out your prayer tapestry in, is not set/).once
+        end
+
+        it 'keeps restocking wine named in theurgy_supply_levels after dropping the mat rituals' do
+          settings.theurgy_prayer_mat_room = nil
+          settings.theurgy_supply_levels = { 'wine' => { 'min' => 2, 'target' => 4 } }
+
+          actions = described_class.new(settings)
+
+          expect(actions.instance_variable_get(:@item_info).keys).to include('wine')
+        end
+      end
+    end
   end
 end
 
@@ -2405,6 +3340,6 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.2 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.3 ==')
   end
 end

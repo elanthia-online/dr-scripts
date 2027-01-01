@@ -23,6 +23,76 @@ class TheurgyActions
   # the run.
   RITUAL_LINE_TIMEOUT = 120
 
+  # The rituals done on the prayer mat when theurgy_use_prayer_mat is on:
+  # none can run when the mat is missing, and none falls back to the altar
+  # (Q-02).
+  MAT_RITUALS = %i[kiss_altar dance incense wine].freeze
+
+  # The setting that names the room the prayer mat is laid out in.
+  MAT_ROOM_SETTING = 'theurgy_prayer_mat_room'.freeze
+
+  # UNROLL's reply when the mat is laid out (2022-01-04 mat run): "You
+  # reverently lay your prayer mat at your feet, smoothing out its corners."
+  # The same with a tapestry (player log, 2023-12-01): "You
+  # reverently lay your prayer tapestry at your feet, smoothing out its
+  # corners."
+  MAT_UNROLLED = /^You reverently lay your/
+
+  # The refusal UNROLL and ROLL share with no mat in hand: "You need to be
+  # holding that first." (player log, 2022-04-17) and "You need to be
+  # holding that first!" (player log, 2022-03-28). Anchored, so another
+  # player's speech can't pass for it.
+  NOT_HOLDING_MAT = /^You need to be holding that first/
+
+  # UNROLL's replies: laid out, then the refusals. "What were you referring
+  # to?" is the reply with no mat (2026-12-29 14:54:10).
+  MAT_UNROLL_REPLIES = [MAT_UNROLLED, /^What were you referring to\?/, NOT_HOLDING_MAT].freeze
+
+  # ROLL's reply when the mat is gathered up (2022-01-04 mat run): "You
+  # carefully gather up the delicate folds of a woven dark green
+  # pine-needle prayer mat ..."
+  MAT_ROLLED = /^You carefully gather up/
+
+  # ROLL's replies: gathered up, then the refusals. "You can't roll that."
+  # is the reply with no mat on the ground (2026-12-29 14:55:04). No log
+  # holds the "not on the ground" line (kept from the old pattern list), so
+  # its start is unknown: it only has to come before any quote, which every
+  # line of player speech has.
+  MAT_ROLL_REPLIES = [MAT_ROLLED, /^You can't roll that\./, NOT_HOLDING_MAT, /^[^"]*not on the ground/].freeze
+
+  # KNEEL <mat>'s reply on the mat (2022-01-04 mat run): "You humbly kneel
+  # in the center of the prayer mat."
+  KNELT_ON_MAT = /^You humbly kneel/
+
+  # KNEEL <mat>'s reply in a room of water. No log holds it: the words come
+  # from combat-trainer, which has counted it as kneeling for the same mat
+  # ritual since d50584a2 (2018, "Handle kneeling in water with prayer
+  # mats"). Counted as kneeling here too, as it was before this check (the
+  # ritual went on after the wait).
+  KNELT_IN_WATER = /^You kneel in the water/
+
+  # KNEEL <mat>'s replies: on the mat, in water, then on the ground, the
+  # reply with no mat laid out (2026-12-29 14:54:32: "You kneel down upon
+  # the ground.").
+  MAT_KNEEL_REPLIES = [KNELT_ON_MAT, KNELT_IN_WATER, /^You kneel down upon the ground\./].freeze
+
+  # POUR's reply when the wine is poured (2022-01-04 mat run: "You quietly
+  # pour some of the silver wine onto the prayer mat. ...").
+  POURED = /^You quietly pour/
+
+  # POUR's refusals. "Pour what?" is the reply with nothing to pour
+  # (player log, 2025-03-30); "You don't need to POUR that." the
+  # reply with no mat laid out (2026-12-29 14:54:48); "Maybe you should
+  # kneel." the reply when not kneeling (player log, 2024-05-07).
+  # Anchored, so another player's speech can't pass for one.
+  POUR_REFUSALS = [/^Pour what/, /^You don't need to POUR that\./, /^Maybe you should kneel\./].freeze
+
+  # POUR's replies: poured, then the refusals. No log holds POUR's own line
+  # for the altar (only other players' "Mallory pours some of her wine onto
+  # the altar. ..."), so a pour on the altar ends on a refusal or the
+  # timeout ({#poured?}).
+  POUR_REPLIES = [POURED, *POUR_REFUSALS].freeze
+
   def initialize(settings)
     @settings = settings
     @hometown = @settings.fang_cove_override_town || @settings.hometown
@@ -50,6 +120,7 @@ class TheurgyActions
     say(FEED_SILENT) unless @snapshot
     @item_info = collect_item_info(@rituals + @communes)
 
+    drop_mat_rituals_when_unusable
     drop_steps_missing_items
     drop_steps_needing_unknown_spells
   end
@@ -325,8 +396,28 @@ class TheurgyActions
   # @return [Lich::Common::Inventory::Item, nil] nil with no read, or when
   #   the setting names no single worn container
   def feed_supply_bag
-    id = DRCI.worn_ref(@theurgy_supply_container).to_s[/\A#(\d+)\z/, 1]
+    feed_container(@theurgy_supply_container)
+  end
+
+  # The startup read's item for the one worn container a setting names
+  # (DRCI.worn_ref), usable or not.
+  #
+  # @param name [String, nil] the container as the setting names it, e.g.
+  #   "watersilk bag"
+  # @return [Lich::Common::Inventory::Item, nil] nil with no read, or when
+  #   the name means no single worn container
+  def feed_container(name)
+    id = DRCI.worn_ref(name).to_s[/\A#(\d+)\z/, 1]
     id && @snapshot && @snapshot[id]
+  end
+
+  # Whether a get by id reaches into a container the read lists: it is
+  # open, and not reached another way (like an eddy).
+  #
+  # @param bag [Lich::Common::Inventory::Item, nil]
+  # @return [Boolean] false for nil
+  def reachable_bag?(bag)
+    !bag.nil? && !bag_shut(bag) && bag.in_selector.nil?
   end
 
   # Whether the read shows a container shut, so nothing in it can be got
@@ -372,6 +463,17 @@ class TheurgyActions
     bag = supply_bag
     return nil unless bag
 
+    ids_in(bag, name)
+  end
+
+  # The ids of the items a name means directly in a container, in the
+  # startup read (the DRCI.carried_named rule, see {#supply_ids}), less
+  # {#gone_ids}.
+  #
+  # @param bag [Lich::Common::Inventory::Item] the container
+  # @param name [String] e.g. "prayer tapestry"
+  # @return [Array<String>] ids without "#"
+  def ids_in(bag, name)
     DRCI.carried_named(name, snapshot: @snapshot).select { |item| item.parent_item&.id == bag.id }.map(&:id) - gone_ids
   end
 
@@ -475,8 +577,17 @@ class TheurgyActions
   #
   # @return [String, nil] "#<id>", or the setting
   def supply_ref
-    ref = DRCI.worn_ref(@theurgy_supply_container)
-    ref.to_s.start_with?('#') ? ref : @theurgy_supply_container
+    container_ref(@theurgy_supply_container)
+  end
+
+  # How commands name a container a setting names: by the id of the one
+  # worn container of that name (DRCI.worn_ref), else the setting as it is.
+  #
+  # @param name [String, nil] the container as the setting names it
+  # @return [String, nil] "#<id>", or +name+
+  def container_ref(name)
+    ref = DRCI.worn_ref(name)
+    ref.to_s.start_with?('#') ? ref : name
   end
 
   # Whether both hands hold something, so no get can work (DRC.left_hand
@@ -1051,41 +1162,321 @@ class TheurgyActions
     perform_next_ritual unless perform_next_commune
   end
 
+  # Rolls up a laid-out prayer mat ({#roll_prayer_mat}), then walks. The
+  # walk goes ahead even when the roll fails (that message printed); refusing
+  # it, or getting the mat off the ground by id, is left to the exit-cleanup
+  # layer.
+  #
+  # @param id [Integer, String] the room
+  # @return [Boolean, nil] what DRCT.walk_to returned
   def safe_walk_to(id)
     roll_prayer_mat
     DRCT.walk_to id
   end
 
-  def walk_to_altar_or_prayer_mat
-    return if @mat_unrolled
+  # Gets to where a worship ritual is done. With a prayer mat
+  # (theurgy_use_prayer_mat), lays the mat out ({#lay_out_prayer_mat})
+  # unless it already is; else walks to the hometown altar (that walk's
+  # result is not checked here).
+  #
+  # @param ritual [Symbol] the ritual about to run, for messages, e.g. :dance
+  # @return [Boolean] true when the ritual can go ahead: the walk to the
+  #   altar was sent (its result unchecked), or the mat lies unrolled; false
+  #   when the mat couldn't be laid out (message printed)
+  def walk_to_altar_or_prayer_mat(ritual)
+    return true if @mat_unrolled
+    return lay_out_prayer_mat(ritual) if @prayer_mat
 
-    if @prayer_mat
-      if @settings.theurgy_prayer_mat_room.is_a?(Hash) && @settings.theurgy_prayer_mat_room.has_key?('id')
-        DRCT.walk_to @prayer_mat_room['id']
-      elsif @settings.theurgy_prayer_mat_room.is_a?(Integer)
-        DRCT.walk_to @prayer_mat_room
-      else
-        echo "theurgy_prayer_mat_room does not contain valid settings. A valid setting looks like \"theurgy_prayer_mat_room: 1900\""
-      end
-      DRCI.stow_hands
-      DRCI.get_item_safe(@prayer_mat, @prayer_mat_container)
-      DRC.bput("unroll #{@prayer_mat}",
-               'reverently lay your', 'need to be holding that first')
-      @mat_unrolled = true
-    else
-      DRCT.walk_to @data['altar']['id']
-    end
+    DRCT.walk_to @data['altar']['id']
+    true
   end
 
-  def roll_prayer_mat
-    return unless @mat_unrolled
+  # Walks to the mat room, gets the prayer mat from its container (by the id
+  # the startup read lists there, else by name) and unrolls it. The mat
+  # counts as laid out only on UNROLL's own reply ({MAT_UNROLLED}). A mat
+  # room setting that names no room, a mat that can't be got and an unroll
+  # that doesn't work each skip the mat rituals for the run
+  # ({#skip_mat_rituals}); a failed unroll first puts the mat away
+  # ({#unroll_failed}). A walk that fails, or hands still full after
+  # stowing, end only this ritual: the next may get there.
+  #
+  # @param ritual [Symbol] the ritual about to run, e.g. :dance
+  # @return [Boolean] true when the mat lies unrolled; false otherwise
+  #   (message printed, except once the mat rituals are skipped)
+  # @note Sends a walk, STOW, GET and UNROLL. A GET by id that fails sends
+  #   TAP (DRCI.exists?, see {#get_by_id}); a failed UNROLL sends PUT, or
+  #   STOW, ROLL (twice at most) and PUT ({#unroll_failed}).
+  def lay_out_prayer_mat(ritual)
+    return false if @mat_rituals_skipped
+
+    room_problem = mat_room_problem
+    return mat_lost(room_problem, ritual) if room_problem
+
+    unless DRCT.walk_to(mat_room)
+      say("skipping the #{ritual} ritual: couldn't walk to room #{mat_room} (#{MAT_ROOM_SETTING}) to lay out your #{@prayer_mat}.")
+      return false
+    end
 
     DRCI.stow_hands
-    DRC.bput("roll #{@prayer_mat}",
-             'carefully gather up',
-             'need to be holding that first', 'not on the ground')
-    DRCI.put_away_item?(@prayer_mat, @prayer_mat_container)
+    if hands_full?
+      say("skipping the #{ritual} ritual: your hands are still full after stowing (#{DRC.right_hand}, #{DRC.left_hand}), so your #{@prayer_mat} can't be got out.")
+      return false
+    end
+
+    ids = mat_ids
+    held_before = DRCI.held_ids
+    got = get_mat(ids)
+    return mat_lost(mat_unget_reason(ids), ritual) unless got
+
+    @mat_id = got.start_with?('#') ? got.delete_prefix('#') : (DRCI.held_ids - held_before).first
+    reply = DRC.bput("unroll #{@prayer_mat}", *MAT_UNROLL_REPLIES)
+    return @mat_unrolled = true if MAT_UNROLLED.match?(reply)
+
+    mat_lost(unroll_failed(reply), ritual)
+  end
+
+  # Puts the prayer mat away after an UNROLL that didn't say it was laid
+  # out. A mat still in hand goes back in its container. A mat gone from the
+  # hand after no reply theurgy knows may lie on the ground: the laid-out
+  # line can come and be missed (player log, 2023-12-01, the
+  # script paused while UNROLL waited), so it is rolled back up and put
+  # away ({#roll_prayer_mat}). After a refusal it was never laid out.
+  #
+  # @param reply [String] what UNROLL's bput returned
+  # @return [String] why the mat rituals are skipped, a sentence
+  # @note Sends PUT, or STOW, ROLL (twice at most) and PUT
+  #   ({#roll_prayer_mat}), or nothing.
+  def unroll_failed(reply)
+    reason = "your #{@prayer_mat} from #{mat_container_named} did not unroll (#{game_said(reply)})."
+    if mat_in_hand?
+      return reason if put_mat_away
+
+      return "#{reason} It is still in your hand: it did not go back in #{mat_container_named}."
+    end
+    return reason if MAT_UNROLL_REPLIES.drop(1).any? { |refusal| refusal.match?(reply.to_s) }
+
+    @mat_unrolled = true
+    return "#{reason} It had left your hand, so it was rolled back up and put away." if roll_prayer_mat
+
+    "#{reason} It had left your hand, and rolling it back up did not work."
+  end
+
+  # Skips the mat rituals for the run ({#skip_mat_rituals}) while one runs.
+  #
+  # @param reason [String] why, a sentence
+  # @param ritual [Symbol] the ritual running
+  # @return [false]
+  def mat_lost(reason, ritual)
+    skip_mat_rituals(reason, ritual)
+    false
+  end
+
+  # Takes the mat rituals ({MAT_RITUALS}) out of the plan for the rest of
+  # the run, with one message naming them, the reason and the settings to
+  # check. Says nothing when none is planned or running. Later calls to
+  # {#lay_out_prayer_mat} send nothing.
+  #
+  # @param reason [String] why, a sentence ending in a full stop
+  # @param running [Symbol, nil] the mat ritual running now (already out of
+  #   the plan), named in the message too
+  # @return [Array<Hash>] the rituals taken out of the plan
+  def skip_mat_rituals(reason, running = nil)
+    @mat_rituals_skipped = true
+    dropped = @rituals.select { |r| MAT_RITUALS.include?(r[:method]) }
+    names = MAT_RITUALS & (dropped.map { |r| r[:method] } << running)
+    @rituals -= dropped
+    say("skipping the prayer mat rituals (#{names.join(', ')}) for this run: #{reason}#{mat_settings_hint(reason)}") unless names.empty?
+    dropped
+  end
+
+  # The settings to check after a reason about the mat itself; nothing
+  # after one about the mat room, which names its own setting.
+  #
+  # @param reason [String]
+  # @return [String] the hint with a leading space, or ""
+  def mat_settings_hint(reason)
+    return '' if reason.start_with?(MAT_ROOM_SETTING)
+    return ' Check the prayer_mat and prayer_mat_container settings.' if mat_container_setting == 'prayer_mat_container'
+
+    ' Check the prayer_mat setting, or set prayer_mat_container to the container the mat is in.'
+  end
+
+  # Drops the mat rituals at startup, with one message, when they can't
+  # work: the mat room setting names no room, or the startup read shows the
+  # mat container open and in reach with no mat in it (the message names
+  # where else the read shows one, {#mat_seen_elsewhere}). Then drops the
+  # supplies only those rituals used ({#drop_supplies_only_for}). Leaves the
+  # plan as it is with no mat, and when the read can't see into the mat
+  # container (the get by name decides then, see {#lay_out_prayer_mat}).
+  #
+  # @return [void]
+  def drop_mat_rituals_when_unusable
+    return unless @prayer_mat
+
+    reason = mat_room_problem
+    ids = mat_ids
+    reason ||= "you have no #{@prayer_mat} in #{mat_container_named}.#{mat_seen_elsewhere}" if ids && ids.empty?
+    return unless reason
+
+    dropped = skip_mat_rituals(reason)
+    drop_supplies_only_for(dropped) unless dropped.empty?
+  end
+
+  # Where the startup read shows a prayer mat on the character outside its
+  # container: in a hand, in another container (one inside the mat
+  # container too), or worn. Theurgy gets the mat only from its container,
+  # so the user moves it or changes the setting.
+  #
+  # @return [String] e.g. " The startup read shows one in your hand.";
+  #   "" when it shows none
+  def mat_seen_elsewhere
+    item = @snapshot.all.find { |candidate| feed_named?(candidate, @prayer_mat) && carried_item?(candidate) }
+    return '' unless item
+
+    place = if item.held? then 'in your hand'
+            elsif item.parent_item then "in #{item.parent_item.name}"
+            else 'worn'
+            end
+    " The startup read shows one #{place}."
+  end
+
+  # The room theurgy_prayer_mat_room names: an Integer, or a Hash whose
+  # 'id' is an Integer or a string of digits.
+  #
+  # @return [Integer, nil] nil when the setting names no room
+  def mat_room
+    room = @prayer_mat_room.is_a?(Hash) ? @prayer_mat_room['id'] : @prayer_mat_room
+    return room if room.is_a?(Integer)
+
+    room.to_i if @prayer_mat_room.is_a?(Hash) && room.to_s.match?(/\A\d+\z/)
+  end
+
+  # Why theurgy_prayer_mat_room names no room, with the form it takes.
+  #
+  # @return [String, nil] the reason, a sentence; nil when it names a room
+  def mat_room_problem
+    return nil if mat_room
+
+    value = @prayer_mat_room.nil? ? 'is not set' : "is #{@prayer_mat_room.inspect}, not a room id"
+    "#{MAT_ROOM_SETTING}, the room to lay out your #{@prayer_mat} in, #{value}. " \
+      "A valid setting looks like \"#{MAT_ROOM_SETTING}: 1900\"."
+  end
+
+  # The setting that chose the mat container: prayer_mat_container, or
+  # theurgy_supply_container when that is unset.
+  #
+  # @return [String]
+  def mat_container_setting
+    @settings.prayer_mat_container ? 'prayer_mat_container' : SUPPLY_SETTING
+  end
+
+  # The mat container as messages name it, with its setting.
+  #
+  # @return [String] e.g. "your watersilk bag (prayer_mat_container)"
+  def mat_container_named
+    "your #{@prayer_mat_container} (#{mat_container_setting})"
+  end
+
+  # The ids of the prayer mat directly in its container, in the startup read.
+  # The read names an item only by its whole noun (DRCI.carried_named), but
+  # the game takes the start of one ("prayer tap"): when the read lists no
+  # mat by the setting yet lists an item there whose noun starts with the
+  # setting's last word, it can't answer.
+  #
+  # @return [Array<String>, nil] ids without "#"; nil when the read can't
+  #   answer: no read, the container is not one worn container the read
+  #   sees into ({#reachable_bag?}), or the setting may be a shortened noun
+  def mat_ids
+    return nil unless @snapshot
+
+    bag = feed_container(@prayer_mat_container)
+    return nil unless reachable_bag?(bag)
+
+    ids = ids_in(bag, @prayer_mat)
+    ids.empty? && noun_start_in?(bag, @prayer_mat) ? nil : ids
+  end
+
+  # Whether the startup read lists an item directly in a container whose
+  # noun starts with a name's last word (the game takes a shortened noun).
+  #
+  # @param bag [Lich::Common::Inventory::Item] the container
+  # @param name [String] e.g. "prayer tap"
+  # @return [Boolean]
+  def noun_start_in?(bag, name)
+    start = name.to_s.split.last.to_s.downcase
+    !start.empty? && @snapshot.all.any? { |item| item.parent_item&.id == bag.id && item.noun.to_s.downcase.start_with?(start) }
+  end
+
+  # Gets the prayer mat into a hand: by each id the startup read lists in
+  # its container, else by name from the container.
+  #
+  # @param ids [Array<String>, nil] the ids to try, as {#mat_ids} gave them
+  # @return [String, nil] "#<id>" or the mat's name when got; nil when not
+  def get_mat(ids)
+    get_by_id(ids) || (DRCI.get_item?(@prayer_mat, container_ref(@prayer_mat_container)) ? @prayer_mat : nil)
+  end
+
+  # Why the prayer mat couldn't be got: the read listed it, but every id is
+  # gone (there is none); else the get failed.
+  #
+  # @param ids [Array<String>, nil] the ids that were tried
+  # @return [String] the reason, a sentence
+  def mat_unget_reason(ids)
+    return "you have no #{@prayer_mat} in #{mat_container_named}." if ids && (ids - gone_ids).empty?
+
+    "couldn't get your #{@prayer_mat} from #{mat_container_named}."
+  end
+
+  # Puts the held prayer mat in its container, by the id it had when got
+  # ({#lay_out_prayer_mat}), else the id it has in hand.
+  #
+  # @return [Boolean] true when the put worked
+  def put_mat_away
+    DRCI.put_away_item?(@mat_id ? "##{@mat_id}" : held_ref(@prayer_mat), container_ref(@prayer_mat_container))
+  end
+
+  # Whether the prayer mat is in a hand: the item with the id it had when
+  # got, else one the setting names (DRCI.held_id).
+  #
+  # @return [Boolean]
+  def mat_in_hand?
+    @mat_id ? DRCI.held_ids.include?(@mat_id) : !DRCI.held_id(@prayer_mat).nil?
+  end
+
+  # A reply for a message: quoted, or "no reply theurgy knows" when bput
+  # timed out ("").
+  #
+  # @param reply [String, nil] what DRC.bput returned
+  # @return [String]
+  def game_said(reply)
+    reply.to_s.empty? ? 'no reply theurgy knows' : "the game said \"#{reply}\""
+  end
+
+  # Rolls up the prayer mat laid out by {#lay_out_prayer_mat} and puts it
+  # back in its container. The mat counts as rolled on ROLL's own reply
+  # ({MAT_ROLLED}), or when it is in hand after ROLL (a reply theurgy missed);
+  # ROLL goes once more when it got no reply theurgy knows and the mat is not
+  # in hand. Either way it no longer counts as laid out.
+  #
+  # @return [Boolean] true when no mat was out, or it is back in its
+  #   container; false when the roll or the put failed (message printed)
+  # @note Sends STOW, ROLL (twice at most) and PUT when a mat is out;
+  #   nothing otherwise.
+  def roll_prayer_mat
+    return true unless @mat_unrolled
+
     @mat_unrolled = false
+    DRCI.stow_hands
+    reply = DRC.bput("roll #{@prayer_mat}", *MAT_ROLL_REPLIES)
+    reply = DRC.bput("roll #{@prayer_mat}", *MAT_ROLL_REPLIES) if reply.to_s.empty? && !mat_in_hand?
+    unless MAT_ROLLED.match?(reply) || mat_in_hand?
+      say("couldn't roll up your #{@prayer_mat} (#{game_said(reply)}); it may still be on the ground here.")
+      return false
+    end
+    return true if put_mat_away
+
+    say("couldn't put your #{@prayer_mat} back in #{mat_container_named}; it is still in your hand.")
+    false
   end
 
   ### COMMUNES ###
@@ -1611,8 +2002,13 @@ class TheurgyActions
     "you carry no #{name}."
   end
 
+  # Dances at the altar or on the prayer mat until a closing line.
+  #
+  # @return [Boolean] true when danced; false when the prayer mat couldn't
+  #   be laid out ({#walk_to_altar_or_prayer_mat}, message printed)
   def dance
-    walk_to_altar_or_prayer_mat
+    return false unless walk_to_altar_or_prayer_mat(:dance)
+
     end_conds =  ['flawless performance to those on high',
                   'In your condition',
                   'Your dance reaches its conclusion']
@@ -1633,9 +2029,12 @@ class TheurgyActions
   # for the lighting and put back. Incense or flint that can't be got is
   # named and the ritual skipped.
   #
-  # @return [Boolean] true when waved; false when incense or flint is missing
+  # @return [Boolean] true when waved; false when incense or flint is
+  #   missing, or the prayer mat can't be laid out
+  #   ({#walk_to_altar_or_prayer_mat}, message printed)
   def incense
-    walk_to_altar_or_prayer_mat
+    return false unless walk_to_altar_or_prayer_mat(:incense)
+
     get_lighter
     incense = get_incense
     unless incense
@@ -1669,7 +2068,7 @@ class TheurgyActions
       pick_up_incense(incense)
     end
 
-    fput "wave incense at #{@prayer_mat || 'altar'}"
+    fput "wave incense at #{worship_target}"
     fput 'snuff incense'
     put_supply(incense.start_with?('#') ? incense : 'incense')
     DRCI.stow_hands
@@ -1732,22 +2131,26 @@ class TheurgyActions
   # without it, refuses before walking; when Bless fails, puts the wine back
   # unpoured (unblessed wine on a mat does nothing).
   #
-  # @return [Boolean] true when poured; false when Bless is unknown or
-  #   fails, or the wine can't be got (message printed)
+  # @return [Boolean] true when poured ({#poured?}); false when Bless is
+  #   unknown or fails, the wine can't be got, the prayer mat can't be laid
+  #   out, the kneel misses the mat, or the pour does not work (message
+  #   printed)
   def wine
     unless spell_known?('Bless')
       say(WINE_WITHOUT_BLESS)
       return false
     end
 
-    walk_to_altar_or_prayer_mat
+    return false unless walk_to_altar_or_prayer_mat(:wine)
+
     wine = get_supply('wine', 'the wine ritual')
     return false unless wine
 
-    if @prayer_mat
-      DRC.fix_standing
-      DRC.bput("kneel #{@prayer_mat}", 'You humbly kneel')
+    if @prayer_mat && !kneel_on_mat?(:wine)
+      put_supply(wine)
+      return false
     end
+
     complete_or_interrupt_research
     blessed = DRCA.cast_spell({ 'abbrev'    => 'bless',
                                 'mana'      => 1,
@@ -1761,11 +2164,27 @@ class TheurgyActions
       return false
     end
 
-    DRC.bput("pour wine on #{@prayer_mat || 'altar'}",
-             'You quietly pour', 'Pour what')
+    reply = DRC.bput("pour wine on #{worship_target}", *POUR_REPLIES)
     DRC.fix_standing
     put_supply(wine)
-    true
+    return true if poured?(reply)
+
+    say("ending the wine ritual: pouring the wine on #{@prayer_mat ? "your #{@prayer_mat}" : 'the altar'} did not work (#{game_said(reply)}).")
+    false
+  end
+
+  # Whether POUR's reply says the wine was poured. On the prayer mat only
+  # its own line does ({POURED}). On the altar only a refusal
+  # ({POUR_REFUSALS}) says it was not: no log holds the altar's own line,
+  # so any other reply, or none, counts as poured, as it did before the
+  # replies were checked.
+  #
+  # @param reply [String] what POUR's bput returned
+  # @return [Boolean]
+  def poured?(reply)
+    return POURED.match?(reply) if @prayer_mat
+
+    POUR_REFUSALS.none? { |refusal| refusal.match?(reply.to_s) }
   end
 
   def recite_prayer
@@ -1792,17 +2211,48 @@ class TheurgyActions
     true
   end
 
+  # Kneels (on the prayer mat, {#kneel_on_mat?}, or on the ground at the
+  # altar) and kisses the altar or mat.
+  #
+  # @return [Boolean] true when kissed; false when the mat couldn't be laid
+  #   out or the kneel missed it (message printed)
   def kiss_altar
-    walk_to_altar_or_prayer_mat
+    return false unless walk_to_altar_or_prayer_mat(:kiss_altar)
+
     if @prayer_mat
-      DRC.fix_standing
-      DRC.bput("kneel #{@prayer_mat}", 'You humbly kneel')
+      return false unless kneel_on_mat?(:kiss_altar)
     else
       DRC.bput('kneel', 'You kneel down', 'Subservient type')
     end
-    DRC.bput("kiss #{@prayer_mat || 'altar'}", 'You bend forward to kiss')
+    DRC.bput("kiss #{worship_target}", 'You bend forward to kiss')
     DRC.fix_standing
     true
+  end
+
+  # Kneels on the laid-out prayer mat. Counts only KNEEL's reply on the mat
+  # ({KNELT_ON_MAT}) or in water ({KNELT_IN_WATER}); kneeling on the ground
+  # instead, or any other reply, ends the ritual: stands up and says why.
+  #
+  # @param ritual [Symbol] the ritual kneeling, for the message, e.g. :wine
+  # @return [Boolean] true when kneeling on the mat; false otherwise
+  #   (message printed)
+  # @note Sends STAND when needed (DRC.fix_standing), then KNEEL <mat>.
+  def kneel_on_mat?(ritual)
+    DRC.fix_standing
+    reply = DRC.bput("kneel #{@prayer_mat}", *MAT_KNEEL_REPLIES)
+    return true if KNELT_ON_MAT.match?(reply) || KNELT_IN_WATER.match?(reply)
+
+    say("ending the #{ritual} ritual: kneeling on your #{@prayer_mat} did not work (#{game_said(reply)}).")
+    DRC.fix_standing
+    false
+  end
+
+  # What the worship rituals name as their target: the prayer mat when
+  # there is one, else the altar.
+  #
+  # @return [String] e.g. "prayer tapestry" or "altar"
+  def worship_target
+    @prayer_mat || 'altar'
   end
 
   # Cleans the anloral pin of the last favor's aspect with holy water from
@@ -1894,7 +2344,7 @@ class TheurgyActions
 end
 
 class Theurgy
-  VERSION = '1.0.2'
+  VERSION = '1.0.3'
 
   def pray
     waitrt?
