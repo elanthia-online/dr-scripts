@@ -23820,6 +23820,88 @@ RSpec.describe 'Spell and ability flags match only the game line' do
       end
     end
 
+    # Issue #8675: a ritual buff goes through cast_ritual and lich-5's
+    # DRCA.ritual, not prepare_spell, so the unknown-spell disable above never
+    # ran for it and check_buffs picked it again at every buff check.
+    describe 'unknown ritual spell (issue #8675)' do
+      let(:pom) { { 'abbrev' => 'POM', 'name' => 'Persistence of Mana', 'mana' => 800, 'ritual' => true, 'recast' => 1 } }
+
+      # The game line as the ritual's prep draws it (Abalachre, 2027-01-01 17:58:56).
+      let(:unknown_line) { 'You have no idea how to cast that spell.' }
+
+      def ritual_process
+        instance = registered_spell_process(buff_spells: { 'Persistence of Mana' => pom })
+        allow(DRC).to receive(:message)
+        allow(instance).to receive(:check_invoke)
+        instance
+      end
+
+      def ritual_state
+        gs = instance_double(GameState, stow_or_store_weapon: nil, restore_weapon: nil, casting: false)
+        allow(gs).to receive(:reset_stance=)
+        allow(gs).to receive(:casting_weapon_buff=)
+        gs
+      end
+
+      # DRCMM.update_astral_data hands back a new hash, as it does for a moon
+      # ritual, so the disable must key on the buff's own data.
+      def ritual_hearing(instance, line)
+        allow(DRCMM).to receive(:update_astral_data) { |data, _settings| data.merge('cast' => 'cast') }
+        allow(DRCA).to receive(:ritual) { deliver(line) if line }
+        instance.send(:cast_ritual, pom, ritual_state)
+      end
+
+      it 'disables the ritual after one failed prep and says so once' do
+        instance = ritual_process
+
+        ritual_hearing(instance, unknown_line)
+        ritual_hearing(instance, unknown_line)
+
+        expect(instance.send(:spell_disabled?, 'pom')).to be true
+        expect(DRC).to have_received(:message).with(/\ADisabling Persistence of Mana for this session/).once
+      end
+
+      it 'stops check_buffs choosing the ritual again, so nothing is stowed or prepared for it' do
+        instance = ritual_process
+        instance.instance_variable_set(:@buff_spell_mana_threshold, 0)
+        DRStats.mana = 100
+        DRSpells._set_active_spells({})
+        ritual_hearing(instance, unknown_line)
+        allow(instance).to receive(:cast_ritual)
+
+        instance.send(:check_buffs, ritual_state)
+
+        expect(instance).not_to have_received(:cast_ritual)
+      end
+
+      it 'keeps a ritual the character knows' do
+        instance = ritual_process
+
+        ritual_hearing(instance, nil)
+
+        expect(instance.send(:spell_disabled?, 'pom')).to be false
+        expect(DRC).not_to have_received(:message)
+      end
+
+      it 'keeps the ritual when the unknown-spell line came from an earlier prep' do
+        instance = ritual_process
+        Flags['ct-spell-unknown'] = true
+
+        ritual_hearing(instance, nil)
+
+        expect(instance.send(:spell_disabled?, 'pom')).to be false
+        expect(Flags['ct-spell-unknown']).to be_falsey
+      end
+
+      it 'keeps the ritual when another player says the same thing' do
+        player_shapes(unknown_line).each do |shape, line|
+          instance = ritual_process
+          ritual_hearing(instance, line)
+          expect(instance.send(:spell_disabled?, 'pom')).to be(false), shape
+        end
+      end
+    end
+
     describe 'spell expiry flags from spell data' do
       it 'fire on the expiry line, including one that follows a creature name' do
         offensive = [{ 'abbrev' => 'mb', 'expire' => 'A heavy earthen ballista loses its cohesion and crumples into a pile of debris.' },

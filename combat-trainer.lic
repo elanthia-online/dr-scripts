@@ -5833,17 +5833,36 @@ class SpellProcess
     Flags.reset('ct-spell-target-dead')
   end
 
+  # Casts a ritual buff (data['ritual']) through lich-5's DRCA.ritual, with the
+  # weapon put away for it and held again after.
+  #
+  # A ritual the character does not know ("You have no idea how to cast that
+  # spell", the ct-spell-unknown flag) is disabled as prepare_spell disables
+  # any other spell, so check_buffs stops selecting it (issue #8675). The flag
+  # is reset right before DRCA.ritual and read right after it, so a line from
+  # an earlier prep cannot disable the ritual.
+  #
+  # @param data [Hash] the buff's spell data
+  # @param game_state [GameState] the shared combat state
+  # @return [void]
+  # @note Sends game commands (the stow, the ritual, the re-wield).
   def cast_ritual(data, game_state)
     # Centralized summoned-aware disposition: a moon mage's blade is worn (not
     # broken) so restore_weapon can re-hold it; warrior-mage / gear weapons are
     # broken / stowed and re-summoned / re-wielded exactly as before.
     game_state.stow_or_store_weapon
 
+    # Disabled by the buff's own data: update_astral_data and check_discern
+    # return new hashes, and check_buffs filters on the buff's own abbrev.
+    buff = data
     data = DRCMM.update_astral_data(data, @settings)
     if data # DRCMM.update_astral_data returns nil on failure
       check_invoke(game_state)
       data = DRCA.check_discern(data, @settings, spell_is_sorcery?(data)) if data['use_auto_mana']
+      Flags.reset('ct-spell-unknown')
       DRCA.ritual(data, @settings)
+      disable_spell(buff) if Flags['ct-spell-unknown']
+      Flags.reset('ct-spell-unknown')
     end
 
     game_state.restore_weapon
