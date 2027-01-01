@@ -579,7 +579,7 @@ warhorn:
 warhorn_cooldown: 1200
 # Define the noun to turn on egg usage in combat. Cooldown is 15 minutes.
 egg:
-# noun of the prayer mat to use in training_abilities
+# noun of the prayer mat to use in training_abilities and theurgy: its whole noun (e.g. prayer tapestry, not prayer tap)
 prayer_mat:
 # optional container to bypass default mat storage in theurgy_supply_container
 prayer_mat_container:
@@ -1024,7 +1024,7 @@ crossing_training:
 use_research: false
 research_skills:
 water_holder:
-# a metal weapon to strike flint on (lighters don't strike flint: set theurgy_lighter for a lighter)
+# a metal weapon to strike flint on, by its whole noun (e.g. sword, not swo; lighters don't strike flint: set theurgy_lighter for a lighter)
 flint_lighter:
 # theurgy: a lighter (e.g. crocodile) to light the incense ritual's incense with, in place of flint.
 # Got from theurgy_supply_container, else wherever you carry it, and put back after.
