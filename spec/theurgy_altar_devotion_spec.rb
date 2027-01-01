@@ -21,8 +21,10 @@ load_lic_class('theurgy.lic', 'TheurgyActions')
 # - The bare KNEEL at the altar: "You kneel down upon the ground."
 #   (2026-12-29 14:54:32), "You kneel." (sitting, player log,
 #   2026-12-09), "Subservient type, eh?  (You are already
-#   kneeling.)" (player log, 2026-03-02). The KISS reply at an altar has no
-#   log line, so it still decides nothing.
+#   kneeling.)" (player log, 2026-03-02). KISS kneeling at the altar:
+#   "You bend forward to kiss a carved wooden altar, a gesture of your
+#   humble devotions to the gods." (player log, 2026-12-30, Shard altar
+#   8178, user-approved live capture), the one reply that counts.
 RSpec.describe TheurgyActions, 'altar devotions' do
   # DRC.bput picks its reply as lich-5 does: '' when no line matches
   # (the timeout).
@@ -232,9 +234,13 @@ RSpec.describe TheurgyActions, 'altar devotions' do
       allow(actions).to receive(:walk_to_altar_or_prayer_mat).and_return(true)
     end
 
+    # KNEEL gets +lines+ back; KISS the devotion line (player log,
+    # 2026-12-30, Shard altar 8178), as lich-5's bput reads them.
     def kneel_reply(*lines)
       allow(DRC).to receive(:bput).with('kneel', any_args) { |_command, *patterns| game_reply(lines, patterns) }
-      allow(DRC).to receive(:bput).with('kiss altar', any_args).and_return('')
+      allow(DRC).to receive(:bput).with('kiss altar', any_args) do |_command, *patterns|
+        game_reply(['You bend forward to kiss a carved wooden altar, a gesture of your humble devotions to the gods.'], patterns)
+      end
     end
 
     { 'standing'         => 'You kneel down upon the ground.',
