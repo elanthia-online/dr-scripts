@@ -323,9 +323,12 @@ RSpec.describe TheurgyActions do
 
       it 'waits, with a time limit, for the game line when cleaning the altar' do
         allow(actions).to receive(:holy_water?).and_return(true)
-        allow(DRC).to receive(:bput).with('clean altar with holy water', any_args).and_return('Roundtime')
-        bounded_wait_through('You finish your job',
-                             'You finish your job, pleased to see that the obsidian altar all but sparkles from your gentle care.')
+        # Player log, 2022-03-20, verbatim.
+        allow(DRC).to receive(:bput).with('clean altar with holy water', any_args)
+                                    .and_return('You begin to wash a black obsidian altar with your holy water.')
+        bounded_wait_through('You finish your job, pleased to see that the obsidian altar all but sparkles from your gentle care.',
+                             'You finish your job, pleased to see that the obsidian altar all but sparkles from your gentle care.',
+                             seconds: 90)
         actions.clean_altar
         expect(waited).to eq(['You finish your job, pleased to see that the obsidian altar all but sparkles from your gentle care.'])
       end
@@ -649,8 +652,10 @@ RSpec.describe TheurgyActions do
         expect_game_line_only(seen['wear prayer chain'], 'You attach a lumpy bundle to your belt.', 'You attach')
       end
 
-      # CLEAN ALTAR: "Roundtime: 5 sec." starts the line.
-      it "reads CLEAN ALTAR's roundtime off the game line only" do
+      # CLEAN ALTAR: "You begin to wash a black obsidian altar with your holy
+      # water." (player log, 2022-03-20), "You begin to wash a living wood
+      # altar with your holy water." (most logged washes).
+      it "reads CLEAN ALTAR's start line off the game line only" do
         allow(actions).to receive(:holy_water_ready?).and_return(true)
         allow(actions).to receive(:with_water_holder) { |_step, &block| block.call }
         allow(actions).to receive(:game_line_within_timeout).and_return(true)
@@ -658,7 +663,11 @@ RSpec.describe TheurgyActions do
 
         actions.clean_altar
 
-        expect_game_line_only(seen['clean altar with holy water'], 'Roundtime: 5 sec.', 'Roundtime')
+        ['You begin to wash a black obsidian altar with your holy water.',
+         'You begin to wash a living wood altar with your holy water.'].each do |line|
+          expect_game_line_only(seen['clean altar with holy water'], line, line)
+        end
+        expect(lich_bput(seen['clean altar with holy water'], ['Roundtime: 10 sec.'])).to be_nil
       end
 
       # KNEEL / KISS at the altar: "You kneel down upon the ground."
@@ -669,7 +678,7 @@ RSpec.describe TheurgyActions do
       # a player log, 2023-11-29, here; no log holds the altar's).
       it 'kneels and kisses at the altar on the game lines only' do
         actions.instance_variable_set(:@prayer_mat, nil)
-        seen = record_patterns({})
+        seen = record_patterns('kneel' => ['You kneel down upon the ground.'])
 
         actions.kiss_altar
 
@@ -3135,6 +3144,9 @@ RSpec.describe TheurgyActions do
         before do
           actions.instance_variable_set(:@flint_lighter, 'pasabas')
           allow(DRC).to receive(:bput).with('light my incense with flint', any_args).and_return(lit_line)
+          # WAVE's line (2022-01-04 mat run, 21:45:35), the same at the altar
+          # (the user, 2026-12-30); bput gives back the matched text.
+          allow(DRC).to receive(:bput).with('wave incense at altar', any_args).and_return('You wave your burnt incense over ')
           # The lighter got by name counts by the hand, so the GET puts it
           # there (2022-01-04 mat run, 21:45:27).
           allow(DRC).to receive(:bput).with('get pasabas', any_args) do
@@ -3619,10 +3631,28 @@ RSpec.describe TheurgyActions do
             end
           end
 
-          # No log holds WAVE's line at an altar, so there only the refusal
-          # ends the ritual, as with POUR.
-          it 'counts a wave at the altar with no reply theurgy knows, as before' do
+          # The user (2026-12-30): "incense waving is the same at a prayer mat
+          # as at an altar." So at the altar, too, only the wave's own line
+          # counts.
+          it 'does not count a wave at the altar with no reply theurgy knows, and says so' do
             feed_shows(pasabas, *incense_and_flint)
+            allow(DRC).to receive(:bput).with('wave incense at altar', any_args).and_return('')
+
+            expect(actions.incense).to be(false)
+
+            expect(DRC).to have_received(:message).with(
+              'Theurgy: ending the incense ritual: waving the incense at the altar did not work (no reply theurgy knows).'
+            )
+          end
+
+          # 2022-01-04 mat run, 21:45:35: the mat's line, which the user says
+          # the altar gives too.
+          it 'counts a wave at the altar on the same line as on the mat' do
+            feed_shows(pasabas, *incense_and_flint)
+            game_replies('wave incense at altar',
+                         'You wave your burnt incense over a woven dark green pine-needle prayer mat bound together by coarse ' \
+                         'wolverine-hair yarn.  Wisps of smoke trail down onto the prayer mat, joining together to form a light ' \
+                         'haze before fading out entirely.')
 
             expect(actions.incense).to be(true)
           end
@@ -3825,7 +3855,10 @@ RSpec.describe TheurgyActions do
           actions.instance_variable_set(:@water_holder, 'chalice')
           actions.instance_variable_set(:@data, { 'altar' => { 'id' => 1 } })
           allow(actions).to receive(:holy_water?).and_return(true)
-          allow(DRC).to receive(:bput).with('clean altar with holy water', any_args).and_return('Roundtime')
+          allow(DRC).to receive(:bput).with('clean altar with holy water', any_args)
+                                      .and_return('You begin to wash a black obsidian altar with your holy water.')
+          allow(actions).to receive(:matchtimeout)
+            .and_return('You finish your job, pleased to see that the obsidian altar all but sparkles from your gentle care.')
           feed_shows(feed_item('80040', 'a silver chalice', parent: pack))
 
           expect(actions.clean_altar).to be(true)
@@ -3959,8 +3992,10 @@ RSpec.describe TheurgyActions do
 
           it 'says so when the holder does not go back after clean_altar, and still counts the clean' do
             allow(DRCI).to receive(:put_away_item?).with('#80040', '#70001').and_return(true, false)
-            # Player log, 2022-03-20: CLEAN's roundtime line.
-            game_replies('clean altar with holy water', 'Roundtime: 10 sec.')
+            # Player log, 2022-03-20, verbatim.
+            game_replies('clean altar with holy water', 'You begin to wash a black obsidian altar with your holy water.')
+            allow(actions).to receive(:matchtimeout)
+              .and_return('You finish your job, pleased to see that the obsidian altar all but sparkles from your gentle care.')
 
             expect(actions.clean_altar).to be(true)
 
@@ -5698,6 +5733,8 @@ RSpec.describe TheurgyActions do
         it 'kneels on the ground and kisses the altar when there is no mat' do
           actions.instance_variable_set(:@prayer_mat, nil)
           actions.instance_variable_set(:@mat_unrolled, nil)
+          # 2026-12-29 14:54:32; bput gives back the matched text.
+          allow(DRC).to receive(:bput).with('kneel', any_args).and_return('You kneel down')
 
           expect(actions.kiss_altar).to be(true)
 
@@ -6270,15 +6307,16 @@ RSpec.describe TheurgyActions do
           allow(actions).to receive(:put_supply).and_return(true)
         end
 
-        it 'waits at most 120 seconds for the job to finish after the CLEAN roundtime' do
-          # Player log, 2022-03-20: "You begin to wash a black obsidian altar with your holy water." then "Roundtime: 10 sec."
-          allow(DRC).to receive(:bput).with('clean altar with holy water', any_args).and_return('Roundtime')
+        it 'waits at most 90 seconds for the job to finish after the CLEAN start line' do
+          # Player log, 2022-03-20, verbatim.
+          allow(DRC).to receive(:bput).with('clean altar with holy water', any_args)
+                                      .and_return('You begin to wash a black obsidian altar with your holy water.')
           allow(actions).to receive(:matchtimeout)
             .and_return('You finish your job, pleased to see that the obsidian altar all but sparkles from your gentle care.')
 
           expect(actions.clean_altar).to be(true)
 
-          expect(actions).to have_received(:matchtimeout).with(120, '^[^"]*?You finish your job')
+          expect(actions).to have_received(:matchtimeout).with(90, TheurgyActions::ALTAR_WASH_FINISHED)
           expect(actions).to have_received(:put_supply).with('#80040')
         end
 
@@ -6292,13 +6330,14 @@ RSpec.describe TheurgyActions do
           expect(DRC).to have_received(:message).with('Theurgy: ending the clean_altar ritual: cleaning the altar did not work (no reply theurgy knows).')
         end
 
-        it 'gives up after 120 seconds, puts the holder back and says so when the job never finishes' do
-          allow(DRC).to receive(:bput).with('clean altar with holy water', any_args).and_return('Roundtime')
+        it 'gives up after 90 seconds, puts the holder back and says so when the job never finishes' do
+          allow(DRC).to receive(:bput).with('clean altar with holy water', any_args)
+                                      .and_return('You begin to wash a living wood altar with your holy water.')
 
           expect(actions.clean_altar).to be(false)
 
           expect(actions).to have_received(:put_supply).with('#80040')
-          expect(DRC).to have_received(:message).with("Theurgy: ending the clean_altar ritual: the cleaning didn't finish within 120 seconds.")
+          expect(DRC).to have_received(:message).with("Theurgy: ending the clean_altar ritual: the cleaning didn't finish within 90 seconds.")
         end
       end
 
@@ -7506,7 +7545,7 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.12 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.13 ==')
   end
 
   # R-11, R-25, Q-15: the mat was rolled up and the flags deleted only on

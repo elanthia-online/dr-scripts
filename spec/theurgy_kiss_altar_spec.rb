@@ -79,7 +79,7 @@ RSpec.describe TheurgyActions, '#kiss_altar' do
     end
 
     # R-49: the bare KNEEL's reply depends on the posture ("You kneel."
-    # when sitting); it stands first, as kneel_on_mat? does on a mat.
+    # when sitting); it stands first, as it does on a mat (kneel_at_worship_target?).
     it 'stands up before the bare KNEEL' do
       run_kiss_altar(prayer_mat: nil, replies: { 'kneel' => ground_kneel, 'kiss' => '' })
       commands = sent.map { |call| call[:command] }
