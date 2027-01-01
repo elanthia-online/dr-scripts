@@ -405,34 +405,56 @@ module CTTargets
     creature.flag_active?('hidden')
   end
 
-  # The creature {.at_live} would send to next: the creature with id
-  # +prefer+ when it can be picked, else the first in {.unignored} that is
-  # not hidden, has the noun +noun+ when one is given, and whose id is not in
-  # +skip_ids+. Reads the roster only; sends nothing.
+  # Whether the creature is engaged with this character: its <crtrStatus> has
+  # no disengaged flag. The flag is the game's, per observer, and comes with
+  # each prompt; "engaged" includes a creature still advancing at pole or
+  # missile range.
+  #
+  # @param creature [Lich::DragonRealms::CreatureInstance]
+  # @return [Boolean]
+  def self.engaged?(creature)
+    !creature.crtr_flag?(:disengaged)
+  end
+
+  # The creature {.at_live} would send to next, picked the way the game picks
+  # a target for a bare command: a creature engaged with this character comes
+  # first (the first such in {.unignored} order), else the first creature
+  # there. Only creatures that are not hidden, have the noun +noun+ when one is
+  # given, and whose id is not in +skip_ids+ count. The creature with id
+  # +prefer+ comes first while it is engaged with this character or nothing
+  # is, so a creature that went to fight someone else is not followed while
+  # one of this character's own is there. Reads the roster only; sends
+  # nothing.
   #
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
   # @param skip_ids [Array<Integer>] ids not to pick
   # @param prefer [Integer, nil] the id to pick first, e.g. the creature an
-  #   aim named, as long as it is live, not ignored, not hidden and not in
-  #   +skip_ids+; nil picks the first creature
+  #   aim named, as long as it can be picked (live, not ignored, not hidden,
+  #   not in +skip_ids+) and is engaged with this character or nothing is;
+  #   nil picks as above
   # @param noun [String, nil] pick only a creature with exactly this noun,
   #   e.g. a spell's target_enemy setting; nil picks any noun
   # @return [Lich::DragonRealms::CreatureInstance, nil] nil when no creature
   #   can be picked
   # @example
-  #   CTTargets.pickable(@ignored_npcs, [46502818]) # => the first creature other than #46502818
+  #   CTTargets.pickable(@ignored_npcs, [46502818]) # => the first engaged creature other than #46502818
   #   CTTargets.pickable(@ignored_npcs, prefer: 46502830) # => that creature while it can be picked
   def self.pickable(ignored_npcs, skip_ids = [], prefer: nil, noun: nil)
     candidates = unignored(ignored_npcs).select do |creature|
       !skip_ids.include?(creature.id) && !hidden?(creature) && (noun.nil? || creature.noun == noun)
     end
-    candidates.find { |creature| creature.id == prefer } || candidates.first
+    engaged = candidates.select { |creature| engaged?(creature) }
+    preferred = candidates.find { |creature| creature.id == prefer }
+    return preferred if preferred && (engaged?(preferred) || engaged.empty?)
+
+    engaged.first || candidates.first
   end
 
   # Sends a command at a live creature by id, picking the creature right
-  # before each send with {.pickable}: the creature with id +prefer+ when it
-  # can be picked, else the first in {.unignored} that is not hidden and not
-  # in +skip_ids+. When {.target_reply} says the creature is gone or dead,
+  # before each send with {.pickable}: the creature with id +prefer+ while it
+  # can be picked and is engaged with this character (or nothing is), else
+  # the first creature engaged with this character, else the first in
+  # {.unignored}; never a hidden one or one in +skip_ids+. When {.target_reply} says the creature is gone or dead,
   # drops its id and sends to the next one, up to {RETARGET_LIMIT} sends.
   #
   # @param ignored_npcs [Array<String>, nil] the `ignored_npcs` setting
