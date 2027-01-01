@@ -95,4 +95,40 @@ RSpec.describe Attunement do
       expect(commands).to eq(['perceive mana', 'perceive moons in sky', 'perceive planets', 'perceive mana'])
     end
   end
+
+  # The argument lists the other scripts send must parse the way they mean.
+  describe 'arguments from calling scripts' do
+    def start_with(*argv)
+      $parse_args_model = true
+      $script_vars = ArgParserModel.caller_vars(argv)
+      $test_settings = OpenStruct.new(attunement_target_increment: 17)
+      stub_const('CharSettings', { 'rooms' => {} })
+      trained = nil
+      allow_any_instance_of(Attunement).to receive(:train_skill) { |instance, _settings| trained = instance }
+      Attunement.new
+      trained
+    end
+
+    # Not an Empath here: the harness's public `health` answers
+    # args.health on the parsed OpenStruct, which Lich (no global `health`)
+    # leaves nil, and would turn this into a health walk.
+    it "reads magic-training's 'here rooms=1' as one perceive in place" do
+      run = start_with('here', 'rooms=1')
+
+      expect(run.instance_variable_get(:@here)).to be_truthy
+      expect(run.instance_variable_get(:@room_count)).to eq(1)
+      expect(run.instance_variable_get(:@skill_to_train)).to eq('Attunement')
+    end
+
+    it "reads crossing-training's 'health 12' as an Empathy walk for 12 mindstates" do
+      allow(DRStats).to receive(:empath?).and_return(true)
+      DRSkill._set_xp('Empathy', 18)
+
+      run = start_with('health', '12')
+
+      expect(run.instance_variable_get(:@here)).to be_falsey
+      expect(run.instance_variable_get(:@skill_to_train)).to eq('Empathy')
+      expect(run.instance_variable_get(:@exp_stop_mindstate)).to eq(30)
+    end
+  end
 end
