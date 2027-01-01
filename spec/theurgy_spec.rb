@@ -555,7 +555,7 @@ RSpec.describe TheurgyActions do
 
         expect_game_line_only(seen['combine incense with incense'],
                               'You must be holding both substances to combine them.  For more information, see HELP VERB COMBINE.',
-                              'You must be holding')
+                              'You must be holding both substances to combine them.')
         expect_game_line_only(seen['combine incense with incense'], 'You combine the stacks of lumber together.', 'You combine')
       end
 
@@ -663,7 +663,8 @@ RSpec.describe TheurgyActions do
 
       # KNEEL / KISS at the altar: "You kneel down upon the ground."
       # (2026-12-29 14:54:32), "Subservient type, eh?  (You are already
-      # kneeling.)" (player log, 2026-03-02); "You bend forward to kiss"
+      # kneeling.)" (player log, 2026-03-02), "You kneel." (sitting, player log,
+      # 2026-12-09); "You bend forward to kiss"
       # starts every KISS line logged (all on a mat, as
       # a player log, 2023-11-29, here; no log holds the altar's).
       it 'kneels and kisses at the altar on the game lines only' do
@@ -674,6 +675,7 @@ RSpec.describe TheurgyActions do
 
         expect_game_line_only(seen['kneel'], 'You kneel down upon the ground.', 'You kneel down')
         expect_game_line_only(seen['kneel'], 'Subservient type, eh?  (You are already kneeling.)', 'Subservient type')
+        expect_game_line_only(seen['kneel'], 'You kneel.', 'You kneel.')
         expect_game_line_only(seen['kiss altar'], 'You bend forward to kiss a rainbow silk prayer tapestry appliqued with a dizzying ' \
                                                   'myriad of fabrics and colors, a gesture of your humble devotions to the gods.',
                               'You bend forward to kiss')
@@ -1519,23 +1521,53 @@ RSpec.describe TheurgyActions do
         expect(DRC).not_to have_received(:message).with(/refilling/)
       end
 
-      # Eluned holds the water_holder but never taps it, so it is not
-      # skipped; only the refill is.
-      it 'says it is not refilling, and skips nothing, when only Eluned holds the empty holder in a town with no holy water' do
-        settings.hometown = 'Aesry'
-        settings.water_holder = 'chalice'
-        settings.theurgy_whitelist = %w[pray_badge]
-        settings.communes = %w[Eluned]
-        allow(DRCI).to receive(:inside?).with('holy water', 'chalice').and_return(false)
-        actions = described_class.new(settings)
+      # Eluned's commune makes the water itself, into the container held
+      # with the dirt (Elanthipedia "Eluned's commune (1)": "You grind some
+      # dirt in your fist, allowing the particles to slowly trickle out
+      # over your oracle's amphora. The grains seem to melt into water,
+      # which overflow from your amphora."). It needs the holder in hand,
+      # not holy water in it, so an Eluned-only plan has no holy water to
+      # check or refill.
+      describe 'with Eluned the only planned step that holds the water_holder' do
+        before do
+          settings.water_holder = 'chalice'
+          settings.theurgy_whitelist = %w[pray_badge]
+          settings.communes = %w[Eluned]
+        end
 
-        actions.buy_supplies
+        it 'neither checks nor refills the empty holder, and says nothing about it, in a town with no holy water' do
+          settings.hometown = 'Aesry'
+          actions = described_class.new(settings)
 
-        expect(planned_communes(actions)).to eq([:eluned])
-        expect(DRC).to have_received(:message).with(
-          'Theurgy: not refilling your chalice (water_holder) with holy water: base-theurgy.yaml names no holy water for Aesry.'
-        )
-        expect(DRC).not_to have_received(:message).with(/skipping the steps that need holy water/)
+          actions.buy_supplies
+
+          expect(planned_communes(actions)).to eq([:eluned])
+          expect(DRCI).not_to have_received(:get_item?)
+          expect(DRCI).not_to have_received(:inside?).with('holy water', anything)
+          expect(DRC).not_to have_received(:message).with(/refilling|holy water/)
+        end
+
+        it 'does not walk to the fountain to fill the holder in a town with holy water' do
+          actions = described_class.new(settings)
+
+          actions.buy_supplies
+
+          expect(planned_communes(actions)).to eq([:eluned])
+          expect(DRCI).not_to have_received(:inside?).with('holy water', anything)
+          expect(DRCT).not_to have_received(:walk_to).with(8183)
+          expect(DRC).not_to have_received(:bput).with('fill chalice with water from fountain', any_args)
+        end
+
+        it 'still checks the holder, and refills it, when a step that uses holy water is planned with Eluned' do
+          settings.communes = %w[Eluned Tamsine]
+          actions = described_class.new(settings)
+
+          actions.buy_supplies
+
+          expect(DRCI).to have_received(:inside?).with('holy water', 'chalice')
+          expect(DRCT).to have_received(:walk_to).with(8183)
+          expect(DRC).to have_received(:bput).with('fill chalice with water from fountain', any_args)
+        end
       end
 
       it 'keeps the steps that need holy water in a town with none when the holder still holds some' do
@@ -4782,7 +4814,8 @@ RSpec.describe TheurgyActions do
             it 'says so, and puts both away, when the combine leaves both in hand' do
               incense_to_buy(count: 10, target: 20)
               feed_shows(feed_item('80009', 'some incense', parent: pack))
-              allow(DRC).to receive(:bput).with('combine incense with incense', any_args).and_return('You must be holding')
+              allow(DRC).to receive(:bput).with('combine incense with incense', any_args)
+                                          .and_return('You must be holding both substances to combine them.')
 
               actions.buy_supplies
 
@@ -4792,6 +4825,59 @@ RSpec.describe TheurgyActions do
                 "Theurgy: couldn't combine the incense you bought with the incense from your traveler's pack " \
                 '(theurgy_supply_container); both go back as stacks of their own.'
               )
+            end
+
+            # The refusal says one of the two stacks is not held (player log,
+            # 2026-12-29 18:14:02, theurgy on main after `buy incense` and
+            # `get my incense from my traveler's.pack`). Before, with one
+            # hand free, the stack in hand went back as if combined, nothing
+            # was said, and the buying went on.
+            it 'says COMBINE was refused, puts back only the held stack, and buys no more, when one is not held' do
+              incense_to_buy(count: 10, target: 30)
+              feed_shows(feed_item('80009', 'some incense', parent: pack))
+              allow(DRC).to receive(:bput).with('combine incense with incense', any_args) do
+                $left_hand = nil
+                $hand_item_ids.delete(:left)
+                'You must be holding both substances to combine them.'
+              end
+              allow(DRCI).to receive(:in_hands?).with('incense') { !$right_hand.nil? || !$left_hand.nil? }
+
+              actions.buy_supplies
+
+              expect(DRCT).to have_received(:buy_item).once
+              expect(DRCI).to have_received(:put_away_item?).with('#90001', '#70001')
+              expect(DRCI).not_to have_received(:put_away_item?).with('#80009', anything)
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: couldn't combine the incense you bought with the incense from your traveler's pack " \
+                '(theurgy_supply_container) (the game said "You must be holding both substances to combine them."): ' \
+                'one of them is not in your hands; not buying more incense.'
+              )
+            end
+
+            # With no incense left in either hand there is nothing to put
+            # back: no PUT is sent, so put_back's own message about a failed
+            # PUT doesn't follow the refusal's.
+            it 'says COMBINE was refused, puts nothing back, and buys no more, when neither stack is held' do
+              incense_to_buy(count: 10, target: 30)
+              feed_shows(feed_item('80009', 'some incense', parent: pack))
+              allow(DRC).to receive(:bput).with('combine incense with incense', any_args) do
+                $right_hand = nil
+                $left_hand = nil
+                $hand_item_ids.clear
+                'You must be holding both substances to combine them.'
+              end
+              allow(DRCI).to receive(:in_hands?).with('incense').and_return(false)
+
+              actions.buy_supplies
+
+              expect(DRCT).to have_received(:buy_item).once
+              expect(DRCI).not_to have_received(:put_away_item?)
+              expect(DRC).to have_received(:message).with(
+                "Theurgy: couldn't combine the incense you bought with the incense from your traveler's pack " \
+                '(theurgy_supply_container) (the game said "You must be holding both substances to combine them."): ' \
+                'one of them is not in your hands; not buying more incense.'
+              )
+              expect(DRC).not_to have_received(:message).with(/couldn't put the incense/)
             end
           end
 
@@ -7420,7 +7506,7 @@ RSpec.describe Theurgy do
 
     theurgy.send(:initialize)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.11 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.12 ==')
   end
 
   # R-11, R-25, Q-15: the mat was rolled up and the flags deleted only on
