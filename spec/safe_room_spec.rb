@@ -631,6 +631,14 @@ RSpec.describe SafeRoom do
         expect($displayed_messages).to include("***STATUS*** The healer won't see you until your debt to Ilithi is paid; leaving unhealed.")
       end
 
+      # Only the Ilithi refusal has been logged, so these swap other wording into it.
+      { "Qi'Reshalia" => 'an apostrophe', 'Ilithi and Zoluren' => 'more than one province' }.each do |owed, shape|
+        it "stops waiting when the province named has #{shape}" do
+          expect(pauses_in_queue({ 1 => council_refusal.sub('Ilithi', owed) })).to eq(1)
+          expect($displayed_messages).to include("***STATUS*** The healer won't see you until your debt to #{owed} is paid; leaving unhealed.")
+        end
+      end
+
       it 'stays on the list when another player repeats the refusal' do
         expect(pauses_in_queue({ 1 => player_shapes(council_refusal), 3 => yrisa_done })).to eq(3)
         expect($displayed_messages.grep(/won't see you/)).to be_empty

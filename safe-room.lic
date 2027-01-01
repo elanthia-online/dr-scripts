@@ -101,7 +101,7 @@ class SafeRoom
               /#{NO_QUOTE_BEFORE}grabs your arm and drags you .* with/i)
     Flags.add('idle', /#{LINE_START}you have been idle too long/i)
     # Fang Cove's Council keeps you off Yrisa's list while you owe enough debt.
-    Flags.add('refused', /#{LINE_START}You start to join the list, but .*Your debts to (?<province>\w+) are great enough/i)
+    Flags.add('refused', /#{LINE_START}You start to join the list, but .*Your debts to (?<province>.+?) are great enough/i)
   end
 
   # Lines the NPC healer sends when it is done with you. Each one only matches
