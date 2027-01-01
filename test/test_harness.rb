@@ -2203,6 +2203,7 @@ module Harness
       def convert_currency(*_args); end
       def town_currency(*_args); end
       def withdraw_exact_amount?(*_args); true; end
+      def debt(*_args); 0; end
 
       # Mirrors lich-5 DRCM.hometown_currency (common-money.rb): the town's
       # currency from the town data.

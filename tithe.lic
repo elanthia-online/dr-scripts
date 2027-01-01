@@ -8,8 +8,8 @@
 # The town is fang_cove_override_town, else hometown. Only Clerics and
 # Paladins tithe unless the script is started as `;tithe force`.
 class TitheActions
-  # The script's version, shown in the start banner ("== Tithe v1.0.1 ==").
-  VERSION = '1.0.1'
+  # The script's version, shown in the start banner ("== Tithe v1.0.2 ==").
+  VERSION = '1.0.2'
 
   # What one tithe puts in the almsbox.
   TITHE_AMOUNT = '5 silver'
@@ -32,13 +32,20 @@ class TitheActions
   # the same with kronars, player log, 2022-03-20).
   PUT_SUCCESS = /^You drop #{TITHE_AMOUNT} \w+ into /
 
+  # The almsbox's refusal while the character owes a debt: "You hear a soft
+  # voice say, "Thou should first attend to thy own woes before seeking to
+  # help others."" (crossing-training's tithe, dr-scripts#1180). The game
+  # quotes it, so it is matched from the start of the line: another
+  # player's speech starts with their name.
+  PUT_DEBT_REFUSAL = /^You hear a soft voice say, "Thou should first attend to thy own woes/
+
   # Replies to the PUT that end the wait without a tithe. "You'll need to hold
   # it first." came to the PUT in room 9517, which has no almsbox
-  # (player log, 2022-09-20). No log holds the other
-  # two; they are kept from before. Any reply but PUT_SUCCESS, or none, is no
-  # tithe. No quote may come before a phrase, so another player's speech
-  # does not match.
-  PUT_FAILURES = [/^You'll need to hold it first\./, /^[^"]*?But you do not/, /^[^"]*?attend to thy own woes/].freeze
+  # (player log, 2022-09-20); the debt refusal is {PUT_DEBT_REFUSAL}. No log
+  # holds the other two; they are kept from before. Any reply but
+  # PUT_SUCCESS, or none, is no tithe. No quote may come before a phrase in
+  # those two, so another player's speech does not match.
+  PUT_FAILURES = [/^You'll need to hold it first\./, PUT_DEBT_REFUSAL, /^[^"]*?But you do not/, /^[^"]*?attend to thy own woes/].freeze
 
   # PRAY CHADATRU's reply when the prayer starts: "As you kneel down to pray,
   # you feel your head is not cleared enough to pay proper respect to
@@ -93,12 +100,15 @@ class TitheActions
   end
 
   # Tithes when tithe is on, the guild tithes (or force was given), an almsbox
-  # is known and the guild's cooldown is over. Debt is paid before the coins
-  # are withdrawn. UserVars.tithe_timer is set only when the almsbox took the
-  # coins.
+  # is known and the guild's cooldown is over. pay-debt runs first (it pays
+  # the hometown's debt); then, with a debt still owed in the tithing town's
+  # coins ({#debt_owed?}), nothing is withdrawn, as the almsbox would refuse
+  # the coins ({PUT_DEBT_REFUSAL}) and the next run would withdraw again.
+  # UserVars.tithe_timer is set only when the almsbox took the coins.
   #
   # @return [Boolean] true when the almsbox took the coins; false when there
   #   was no tithe (each failure prints why; tithe off and the cooldown do not)
+  # @note Sends WEALTH (DRCM.debt) after pay-debt.
   def check_tithe
     return false unless @settings.tithe
     return false unless tithing_guild?
@@ -106,6 +116,7 @@ class TitheActions
     return false if tithe_cooling_down?
 
     DRC.wait_for_script_to_complete('pay-debt')
+    return false if debt_owed?
 
     unless DRCM.withdraw_exact_amount?(TITHE_AMOUNT, @settings, @town)
       DRC.message("Tithe: could not withdraw #{TITHE_AMOUNT} in #{@town}. Not tithing.")
@@ -184,6 +195,23 @@ class TitheActions
   # @return [Hash] 'id' and optionally 'noun'; empty when the town has none
   def town_almsbox
     (get_data('town')[@town] || {})['almsbox'] || {}
+  end
+
+  # Whether a debt is still owed in the tithing town's coins after pay-debt
+  # (DRCM.debt, which reads WEALTH's "You owe ... (1941 copper Kronars)"
+  # line in that town's currency), and says so. pay-debt pays only the
+  # hometown's debt, so with fang_cove_override_town a debt in that town's
+  # province stays.
+  #
+  # @return [Boolean]
+  # @note Sends WEALTH.
+  def debt_owed?
+    owed = DRCM.debt(@town)
+    return false unless owed.positive?
+
+    DRC.message("Tithe: you owe #{owed} copper #{DRCM.hometown_currency(@town)} in debt, and the almsbox refuses a tithe " \
+                'while you do. Pay it at the debt office or with BANK DEBT. Not tithing.')
+    true
   end
 
   # Whether the guild's tithe cooldown is still running. Only Paladins and

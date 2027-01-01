@@ -16,12 +16,17 @@ load_lic_class('tithe.lic', 'TitheActions')
 #     29-31 s after the prayer in every prayer of a 2025-01 player log
 #   You start to pay respect to Chadatru again when you decide it would be inappropriate so soon.  You decide to wait awhile longer.
 #     player log, 2022-05-31
+#   You hear a soft voice say, "Thou should first attend to thy own woes before seeking to help others."
+#     crossing-training's tithe PUT, quoted in dr-scripts#1180
+#   You owe 1 gold, 9 silver, 4 bronze, and 1 copper Kronars to the Principality of Zoluren. (1941 copper Kronars)
+#     player log, 2026-09-06, WEALTH's Debt: section (DRCM.debt reads the copper figure)
 RSpec.describe TitheActions do
   let(:tithe) { TitheActions.allocate }
   let(:now) { Time.at(1_800_000_000) }
 
   let(:dropped_line) { 'You drop 5 silver dokoras into the almsbox and say a soft prayer as the coins clink in.' }
   let(:no_almsbox_line) { "You'll need to hold it first." }
+  let(:debt_refusal_line) { 'You hear a soft voice say, "Thou should first attend to thy own woes before seeking to help others."' }
   let(:kneel_line) { 'You kneel down upon the ground.' }
   let(:pray_line) { 'As you kneel down to pray, you feel your head is not cleared enough to pay proper respect to Chadatru.' }
   let(:blessing_line) { 'After clearing your thoughts, you pray deeply toward Chadatru.  A warm, soothing sensation washes over your soul.' }
@@ -91,7 +96,7 @@ RSpec.describe TitheActions do
 
       tithe.send(:initialize)
 
-      expect(shown.first).to eq('== Tithe v1.0.1 ==')
+      expect(shown.first).to eq('== Tithe v1.0.2 ==')
     end
   end
 
@@ -144,6 +149,24 @@ RSpec.describe TitheActions do
       tithe.send(:initialize)
 
       expect(UserVars.tithe_timer).to be_nil
+    end
+
+    it 'does not start, and names the refusal, when the almsbox refuses for a debt (the quoted soft voice)' do
+      bput_reads('put 5 silver dokoras in almsbox', [debt_refusal_line])
+      shown = messages
+
+      tithe.send(:initialize)
+
+      expect(UserVars.tithe_timer).to be_nil
+      expect(shown).to include(a_string_matching(/did not take the coins \(You hear a soft voice say, "Thou should first attend/))
+    end
+
+    it 'starts when another player repeats the soft voice before the almsbox takes the coins' do
+      bput_reads('put 5 silver dokoras in almsbox', [spoken(debt_refusal_line), dropped_line])
+
+      tithe.send(:initialize)
+
+      expect(UserVars.tithe_timer).to eq(now)
     end
 
     it 'does not start, and says why, when the 5 silver cannot be withdrawn' do
@@ -257,6 +280,58 @@ RSpec.describe TitheActions do
       tithe.send(:initialize)
 
       expect(order).to eq(%i[pay_debt withdraw])
+    end
+
+    it "checks the tithing town's debt after pay-debt and before withdrawing" do
+      DRStats.guild = 'Cleric'
+      $test_settings = OpenStruct.new(hometown: 'Shard', tithe: true)
+      order = []
+      allow(DRC).to receive(:wait_for_script_to_complete).with('pay-debt') { order << :pay_debt }
+      allow(DRCM).to receive(:debt) { order << :debt; 0 }
+      allow(DRCM).to receive(:withdraw_exact_amount?) { order << :withdraw }
+
+      tithe.send(:initialize)
+
+      expect(order).to eq(%i[pay_debt debt withdraw])
+      expect(DRCM).to have_received(:debt).with('Shard')
+    end
+
+    context 'with fang_cove_override_town and a debt owed only there' do
+      before do
+        DRStats.guild = 'Cleric'
+        $test_settings = OpenStruct.new(hometown: 'Fang Cove', fang_cove_override_town: 'Crossing', tithe: true)
+        allow(DRCM).to receive(:debt) { |town| town == 'Crossing' ? 1941 : 0 }
+      end
+
+      it 'withdraws nothing, starts no cooldown and says why' do
+        shown = messages
+
+        tithe.send(:initialize)
+
+        expect(DRCM).not_to have_received(:withdraw_exact_amount?)
+        expect(DRC).not_to have_received(:bput).with(/^put /, any_args)
+        expect(UserVars.tithe_timer).to be_nil
+        expect(shown).to include(a_string_matching(/you owe 1941 copper kronars in debt.*Not tithing\./))
+      end
+
+      it 'withdraws nothing on the next run either, while the debt stays' do
+        tithe.send(:initialize)
+        TitheActions.allocate.send(:initialize)
+
+        expect(DRCM).not_to have_received(:withdraw_exact_amount?)
+      end
+    end
+
+    it 'tithes in fang_cove_override_town when only the hometown owes a debt' do
+      DRStats.guild = 'Cleric'
+      $test_settings = OpenStruct.new(hometown: 'Fang Cove', fang_cove_override_town: 'Crossing', tithe: true)
+      allow(DRCM).to receive(:debt) { |town| town == 'Fang Cove' ? 4050 : 0 }
+      bput_reads('put 5 silver kronars in almsbox', ['You drop 5 silver kronars into the almsbox and say a soft prayer as the coins clink in.'])
+
+      tithe.send(:initialize)
+
+      expect(DRCM).to have_received(:withdraw_exact_amount?).with('5 silver', $test_settings, 'Crossing')
+      expect(UserVars.tithe_timer).to eq(now)
     end
   end
 

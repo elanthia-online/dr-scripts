@@ -42,7 +42,7 @@ RSpec.describe 'profiles/base.yaml theurgy_whitelist' do
     expect(self.class.ritual_methods).not_to include('commune_eluned')
   end
 
-  it 'is a list of method names, not blank (a blank whitelist is nil, and nil crashes get_rituals at startup)' do
+  it 'ships a default whitelist of ritual names' do
     expect(whitelist).to be_an(Array)
     expect(whitelist).to all(be_a(String))
   end
