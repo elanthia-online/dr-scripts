@@ -91,7 +91,7 @@ RSpec.describe TitheActions do
 
       tithe.send(:initialize)
 
-      expect(shown.first).to eq('== Tithe v1.0.0 ==')
+      expect(shown.first).to eq('== Tithe v1.0.1 ==')
     end
   end
 

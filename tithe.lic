@@ -8,7 +8,8 @@
 # The town is fang_cove_override_town, else hometown. Only Clerics and
 # Paladins tithe unless the script is started as `;tithe force`.
 class TitheActions
-  VERSION = '1.0.0'
+  # The script's version, shown in the start banner ("== Tithe v1.0.1 ==").
+  VERSION = '1.0.1'
 
   # What one tithe puts in the almsbox.
   TITHE_AMOUNT = '5 silver'
@@ -39,13 +40,17 @@ class TitheActions
   # does not match.
   PUT_FAILURES = [/^You'll need to hold it first\./, /^[^"]*?But you do not/, /^[^"]*?attend to thy own woes/].freeze
 
-  # Replies to PRAY CHADATRU. "As you kneel down to pray, you feel your head is
-  # not cleared enough to pay proper respect to Chadatru." starts the prayer
-  # (player log, 2022-07); "You start to pay respect to Chadatru again when
-  # you decide it would be inappropriate so soon." means it is too soon
-  # (player log, 2022-05-31). No quote may come before the phrase, so another
-  # player's speech does not match (as crossing-training's copies, ca782235).
+  # PRAY CHADATRU's reply when the prayer starts: "As you kneel down to pray,
+  # you feel your head is not cleared enough to pay proper respect to
+  # Chadatru." (player log, 2022-07). No quote may come before the phrase,
+  # so another player's speech does not match (as crossing-training's
+  # copies, ca782235).
   PRAY_STARTED = /^[^"]*?As you kneel/
+
+  # PRAY CHADATRU's reply when the last prayer was too recent: "You start to
+  # pay respect to Chadatru again when you decide it would be inappropriate
+  # so soon." (player log, 2022-05-31). It starts the prayer cooldown, as the
+  # blessing does ({#pray_at_altar}). Anchored as {PRAY_STARTED} is.
   PRAY_TOO_SOON = /^[^"]*?decide it would be inappropriate/
 
   # Replies to KNEEL. "You kneel down upon the ground." (player log, 2022-07);
@@ -59,9 +64,14 @@ class TitheActions
   # whole line is matched.
   CHADATRU_BLESSING = /^After clearing your thoughts, you pray deeply toward Chadatru\./
 
-  # Parses the arguments, prints the banner, then tithes and prays.
+  # Parses the arguments (`force`), prints the banner, reads the settings
+  # (the town, pray_to_chadatru), starts UserVars.chadatru_prayer_last a
+  # full cooldown back when it is unset, then tithes ({#check_tithe}) and
+  # prays ({#check_chadatru}).
   #
   # @return [TitheActions]
+  # @note Runs the whole script: pay-debt, the bank, the walks, PUT, KNEEL,
+  #   PRAY and STAND, as each step needs them.
   def initialize
     arg_definitions = [
       [
