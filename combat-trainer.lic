@@ -341,15 +341,58 @@ module CTTargets
   end
 
   # A command aimed at a creature: +command+ (verb and any modifiers) with
-  # the id last, extra spaces dropped.
+  # the id after it, then +aim+ (an attack's body part), extra spaces dropped.
   #
   # @param command [String] the verb and modifiers, e.g. 'face' or 'jab left'
   # @param id [Integer] the creature id
-  # @return [String] e.g. "face #111" or "jab left #111"
+  # @param aim [String, nil] words that go after the id: the body part an
+  #   attack aims at ({.split_aim}); nil for none
+  # @return [String] e.g. "face #111", "jab left #111" or "lob #111 chest"
   # @example
   #   CTTargets.command_at('analyze  ', 111) # => "analyze #111"
-  def self.command_at(command, id)
-    [*command.to_s.split, "##{id}"].join(' ')
+  #   CTTargets.command_at('lob left', 111, 'chest') # => "lob left #111 chest"
+  def self.command_at(command, id, aim = nil)
+    [*command.to_s.split, "##{id}", *aim.to_s.split].join(' ')
+  end
+
+  # The words that name the attacking hand, right after an attack's verb.
+  HAND_WORDS = %w[left right].freeze
+
+  # Splits an attack, as an attack_overrides entry may write it, into the part
+  # that goes before the creature and the part that goes after it. The game
+  # reads an attack as `<verb> [left|right] <target> [<body part>]`, so
+  # 'lob chest' aimed at a creature is "lob #<id> chest": "lob chest #<id>"
+  # looks for a creature named "chest #<id>" and gets "I could not find what
+  # you were referring to."
+  #
+  # @param command [String, nil] the attack, e.g. 'lob', 'jab left', 'lob chest'
+  #   or 'draw left chest'
+  # @return [Array(String, String)] the verb with its hand word, if any, and the
+  #   rest of the words (nil when there are none)
+  # @example
+  #   CTTargets.split_aim('lob chest')       # => ["lob", "chest"]
+  #   CTTargets.split_aim('draw left chest') # => ["draw left", "chest"]
+  #   CTTargets.split_aim('jab left')        # => ["jab left", nil]
+  def self.split_aim(command)
+    words = command.to_s.split
+    head_size = HAND_WORDS.include?(words[1].to_s.downcase) ? 2 : 1
+    aim = words.drop(head_size)
+    [words.first(head_size).join(' '), aim.empty? ? nil : aim.join(' ')]
+  end
+
+  # An attack made with the left hand: 'left' right after the verb, where the
+  # game reads the hand, unless the attack already names a hand.
+  #
+  # @param command [String, nil] the attack, e.g. 'jab' or 'lob chest'
+  # @return [String] e.g. "jab left" or "lob left chest"
+  # @example
+  #   CTTargets.left_handed('lob chest')  # => "lob left chest"
+  #   CTTargets.left_handed('jab right')  # => "jab right"
+  def self.left_handed(command)
+    words = command.to_s.split
+    return words.join(' ') if HAND_WORDS.include?(words[1].to_s.downcase)
+
+    [*words.first(1), 'left', *words.drop(1)].join(' ')
   end
 
   # The DRC.bput options for a combat command aimed at a creature id: wait
@@ -8346,29 +8389,37 @@ class AttackProcess
   end
 
   # The command #attack_melee sends for +verb+: with "left" for the offhand, and while
-  # hidden the ambush, ambush stun or backstab form.
+  # hidden the ambush, ambush stun or backstab form. A body part is kept apart from the
+  # command (CTTargets.split_aim), because it goes after the creature's id: 'draw chest'
+  # from attack_overrides is sent "draw #<id> chest", and an ambush at @ambush_location
+  # "attack #<id> back". A backstab or ambush stun aims at no body part, as before.
   #
   # @param game_state [GameState]
-  # @param verb [String] the attack verb, e.g. 'attack' or a combo move
-  # @return [Array(String, String, Boolean)] the command, the command aimed at
-  #   @ambush_location (sent instead of a backstab at a creature that can't be backstabbed),
-  #   and whether the command is a backstab
+  # @param verb [String] the attack verb, e.g. 'attack', a combo move, or an attack
+  #   override such as 'draw chest'
+  # @return [Array(String, String, String, Boolean)] the command; the body part it aims
+  #   at (nil for none); the command sent with @ambush_location as its body part instead
+  #   of a backstab at a creature that can't be backstabbed; and whether the command is
+  #   a backstab
   def melee_command(game_state, verb)
-    command = game_state.offhand? ? "#{verb} left" : verb
-    location_command = "#{command} #{@ambush_location}"
+    command, aim = CTTargets.split_aim(verb)
+    command = CTTargets.left_handed(command) if game_state.offhand?
+    location_command = command
     backstabbing = false
 
     if (game_state.backstab? || game_state.ambush? || game_state.ambush_stun_training?) && hiding?
       if (game_state.backstab? && game_state.no_stab_current_mob) || (game_state.ambush? && !game_state.backstab?)
-        command = location_command
+        aim = @ambush_location
       elsif (game_state.ambush_stun_training?)
-        command = command.sub(verb, 'ambush stun')
+        command = ['ambush stun', *command.split.drop(1)].join(' ')
+        aim = nil
       else
-        command = command.sub(verb, 'backstab')
+        command = ['backstab', *command.split.drop(1)].join(' ')
+        aim = nil
         backstabbing = true
       end
     end
-    [command, location_command, backstabbing]
+    [command, aim, location_command, backstabbing]
   end
 
   # Resets the Flags #attack_melee reads its attack's out-of-reach and lock answers from
@@ -8391,7 +8442,7 @@ class AttackProcess
 
   # Attacks in melee: the charged maneuver when one is given and it works, else the melee
   # verb (backstab, ambush stun or an ambush location when hidden for them) at a live
-  # creature by id, `<verb>[ left][ <location>] #<id>`. The creature is picked with
+  # creature by id, `<verb>[ left] #<id>[ <body part>]`. The creature is picked with
   # CTTargets.pickable, passing over the ignored and the hidden ones and, while another can
   # be picked, those that flew too high (#melee_skip_ids), and picked again right before the send. With no creature to
   # pick nothing is sent: no hide, no verb chosen, and the attack is not counted. A creature
@@ -8461,21 +8512,22 @@ class AttackProcess
         end
       end
 
-      command, location_command, backstabbing = melee_command(game_state, verb)
+      command, aim, location_command, backstabbing = melee_command(game_state, verb)
 
-      # The creature is picked again right before the send, with the id last: hiding and
-      # choosing the verb (which can analyze) take time, and it may have died meanwhile.
-      # Whether it can be backstabbed is judged for that creature. An empty-handed ATTACK
-      # goes out without the id, after a turn to the creature (#bare_brawling_attack?);
-      # its gone and dead FACE replies are then the ones that pass the creature over.
-      bare = bare_brawling_attack?(game_state, command)
+      # The creature is picked again right before the send, with the id after the verb and
+      # hand (a body part goes after the id): hiding and choosing the verb (which can
+      # analyze) take time, and it may have died meanwhile. Whether it can be backstabbed
+      # is judged for that creature. An empty-handed ATTACK aimed at no body part goes out
+      # without the id, after a turn to the creature (#bare_brawling_attack?); its gone and
+      # dead FACE replies are then the ones that pass the creature over.
+      bare = aim.nil? && bare_brawling_attack?(game_state, command)
       attack_at = lambda do |creature|
-        sent = backstabbing && !game_state.stabbable?(creature.noun) ? location_command : command
+        sent, sent_aim = backstabbing && !game_state.stabbable?(creature.noun) ? [location_command, @ambush_location] : [command, aim]
         face_reply = bare ? face_for_bare_attack(creature) : nil
         next face_reply if face_reply
 
         reset_melee_reply_flags
-        DRC.bput(bare ? sent : CTTargets.command_at(sent, creature.id), CTTargets.id_reply_options, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, *(bare ? CTTargets::ID_DROP_REPLIES : CTTargets.drop_replies(command.split.first)))
+        DRC.bput(bare ? sent : CTTargets.command_at(sent, creature.id, sent_aim), CTTargets.id_reply_options, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, *(bare ? CTTargets::ID_DROP_REPLIES : CTTargets.drop_replies(command.split.first)))
       end
 
       target = reply = nil
@@ -8490,8 +8542,8 @@ class AttackProcess
         else
           echo("attack_melee: the creature the combo was revealed on is gone, dropping '#{verb}'") if $debug_mode_ct
           game_state.drop_combo
-          command, location_command, backstabbing = melee_command(game_state, 'attack')
-          bare = bare_brawling_attack?(game_state, command)
+          command, aim, location_command, backstabbing = melee_command(game_state, 'attack')
+          bare = aim.nil? && bare_brawling_attack?(game_state, command)
           skip_ids |= [combo_id]
         end
       end
@@ -8607,7 +8659,7 @@ class AttackProcess
     CTTargets::DROP_TARGET.include?(CTTargets.target_reply('face', reply)) ? reply : nil
   end
 
-  # Throws the thrown weapon at a live creature by id, `<verb>[ left] #<id>`, then gets it
+  # Throws the thrown weapon at a live creature by id, `<verb>[ left] #<id>[ <body part>]`, then gets it
   # back: 'stow blade' first for blades, then the retrieve verb (get my <weapon>, or
   # invoke for a bonded weapon), and a pick-up from the ground when the weapon is not at
   # your feet. A whip leaves nothing to get back. The creature is the first in
@@ -8621,15 +8673,17 @@ class AttackProcess
   # @note Sends game commands (the throw, 'stow blade', the retrieve, get, swap) and waits
   #   for roundtime.
   def attack_thrown(game_state)
-    attack_action = game_state.thrown_attack_verb
-    attack_action += ' left' if game_state.offhand?
+    # A body part in an attack override ('lob chest') goes after the id: "lob #<id> chest",
+    # or "lob left #<id> chest" from the offhand (CTTargets.split_aim).
+    attack_action, aim = CTTargets.split_aim(game_state.thrown_attack_verb)
+    attack_action = CTTargets.left_handed(attack_action) if game_state.offhand?
     # Some thrown hits (e.g. an offhand lob that shatters a limb) resolve without the
     # game ever printing a 'roundtime' line, which would otherwise stall bput for its
     # full timeout. Also match the throw's own success text so we return promptly and
     # let waitrt? handle the actual roundtime from XML. See issue #7529.
     attack_verb = attack_action.split(' ').first
     target, = CTTargets.at_live(game_state.ignored_npcs, attack_verb) do |creature|
-      DRC.bput(CTTargets.command_at(attack_action, creature.id), CTTargets.id_reply_options, /you #{Regexp.escape(attack_verb)}/i, 'roundtime', 'What are you trying to', *CTTargets::ID_DROP_REPLIES)
+      DRC.bput(CTTargets.command_at(attack_action, creature.id, aim), CTTargets.id_reply_options, /you #{Regexp.escape(attack_verb)}/i, 'roundtime', 'What are you trying to', *CTTargets::ID_DROP_REPLIES)
     end
     unless target
       echo("attack_thrown: no creature to #{attack_verb} at by id") if $debug_mode_ct
@@ -8887,8 +8941,10 @@ class AttackProcess
       actions = if skill.eql?('Tactics')
                   $tactics_actions
                 elsif @use_overrides_for_aiming_trainables
-                  atk = game_state.attack_override(skill)
-                  ["#{atk} left", "#{atk} left", "#{atk} left"]
+                  # 'left' after the verb, before any body part: 'lob chest' is sent
+                  # "lob left #<id> chest" (CTTargets.left_handed, execute_aiming_action?).
+                  atk = CTTargets.left_handed(game_state.attack_override(skill))
+                  [atk, atk, atk]
                 elsif skill.include?('Thrown')
                   ['lob left', 'lob left', 'lob left']
                 elsif skill.eql?('Brawling')
@@ -8929,9 +8985,12 @@ class AttackProcess
         matches = ['Roundtime', "You aren't close enough to attack", 'What are you', 'There is nothing'] if @rt_actions.include?(first_word)
         matches = ['You put', 'You sheathe', 'Sheathing a', 'Sheathing some'] if @stow_actions.include?(first_word)
         if @rt_actions.include?(first_word)
-          # An attack filler goes to the aimed creature (or the next live one) by id, last.
+          # An attack filler goes to the aimed creature (or the next live one) by id, after
+          # the verb and hand; a body part goes after the id ('jab chest' is sent
+          # "jab #<id> chest", CTTargets.split_aim).
+          filler, aim = CTTargets.split_aim(action)
           target, = CTTargets.at_live(game_state.ignored_npcs, first_word, prefer: @aim_target_id) do |creature|
-            DRC.bput(CTTargets.command_at(action, creature.id), CTTargets.id_reply_options, matches + CTTargets::ID_DROP_REPLIES)
+            DRC.bput(CTTargets.command_at(filler, creature.id, aim), CTTargets.id_reply_options, matches + CTTargets::ID_DROP_REPLIES)
           end
           echo("attack_aimed: no creature for the aim filler '#{action.strip}'") if target.nil? && $debug_mode_ct
         else
@@ -9054,7 +9113,8 @@ class AttackProcess
   # Sends one aiming trainable's action (its attack, or a Tactics bob, weave or circle) and
   # reads its reply. A BOB (CTTargets::FACED_VERBS) goes out bare, so the game aims it at
   # the creature this character faces, while there is one to face. Any other action goes to
-  # a live creature by id, `<action> #<id>`: the one the last aim named while it can be
+  # a live creature by id, `<action> #<id>` (a body part after the id, `lob left #<id>
+  # chest`, CTTargets.split_aim): the one the last aim named while it can be
   # picked, else the first live creature (CTTargets.pickable), picked right before the send;
   # a WEAVE or CIRCLE (CTTargets::REACH_VERBS) only to a creature at melee, since the game
   # refuses it at one out of reach (to any creature while no range can be known,
@@ -9063,7 +9123,8 @@ class AttackProcess
   # is nothing to attack, a whip turns to a live creature by id (CTTargets.face_live) for
   # the next action; either way the actions stop for this aim.
   #
-  # @param action [String] the action to send, without the id, e.g. 'jab left' or 'whip left'
+  # @param action [String] the action to send, without the id, e.g. 'jab left', 'whip left'
+  #   or 'lob left chest'
   # @param game_state [GameState] the shared combat state (can_engage?, engage, ignored_npcs)
   # @return [Boolean] false when the actions should stop (no creature to send to, nothing to
   #   attack or face, or out of reach with engaging not allowed); true otherwise
@@ -9076,9 +9137,10 @@ class AttackProcess
       return !sent.nil? && sent[1] != 'There is nothing'
     end
 
+    command, aim = CTTargets.split_aim(action)
     target, reply = CTTargets.at_live(game_state.ignored_npcs, action.split.first, prefer: @aim_target_id,
                                                                                    melee: CTTargets.reach_action?(action)) do |creature|
-      DRC.bput(CTTargets.command_at(action, creature.id), CTTargets.id_reply_options, 'Roundtime', 'close enough', 'What are you', 'There is nothing', 'must be closer', 'Bumbling, you slip', *CTTargets::ID_DROP_REPLIES)
+      DRC.bput(CTTargets.command_at(command, creature.id, aim), CTTargets.id_reply_options, 'Roundtime', 'close enough', 'What are you', 'There is nothing', 'must be closer', 'Bumbling, you slip', *CTTargets::ID_DROP_REPLIES)
     end
     return false unless target
 
