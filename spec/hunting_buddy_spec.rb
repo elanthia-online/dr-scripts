@@ -1211,9 +1211,9 @@ RSpec.describe HuntingBuddy do
       end
       let(:echo) { 'You say, "Is anyone hunting here?"' }
 
+      # A control: the nemesis written as the game writes him was matched
+      # before this fix too.
       it 'leaves a room Carl shares with Bob, written as the game writes him' do
-        settings.hunting_nemesis = ['Carl']
-
         expect(room_judged_empty?(say_echo: echo, pcs: %w[Bob Carl])).to be false
       end
 
@@ -1265,6 +1265,7 @@ RSpec.describe HuntingBuddy do
         expect(UserVars.hunting_nemesis).to eq(['Carl'])
       end
 
+      # A control: an empty key was stored as an empty list before this fix too.
       it 'stores an empty list when hunting_nemesis is left empty' do
         settings.hunting_nemesis = nil
 
@@ -5819,6 +5820,33 @@ RSpec.describe HuntingBuddy do
       expect([count_of(:search), count_of(:idle_pause)]).to eq([0, 0])
       expect(events).not_to include([:hunt, ['a']])
       expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'], [:run, 'wrapup', ['x']])
+    end
+
+    # lich-5's buddy pass reads UserVars.hunting_nemesis itself, so it only
+    # skips a room a buddy shares with the nemesis when hunting-buddy stored
+    # the yaml's names in the game's form; a plain name stored as-is made
+    # its Array & String raise TypeError. Each pass's room check is recorded
+    # as :room_check.
+    [['carl'], 'carl', 'Carl'].each do |nemesis|
+      it "with prefer_buddies, the buddy pass skips a room Bob shares with Carl (hunting_nemesis: #{nemesis.inspect})" do
+        settings.hunting_buddies = ['Bob']
+        settings.hunting_nemesis = nemesis
+        settings.hunting_room_max_searches = 1
+        DRRoom.pcs = %w[Bob Carl]
+        allow(DRCT).to receive(:find_empty_room) do |rooms, idle_room, predicate, *rest|
+          checked = lambda do |attempt|
+            events << [:room_check]
+            predicate.call(attempt)
+          end
+          lich_find_empty_room(rooms, idle_room, checked, *rest)
+        end
+
+        expect(buddy.find_hunting_room?(['rats'], 851, true, false)).to be false
+
+        expect(events.select { |event| %i[buddy_pass attempt walk room_check].include?(event.first) })
+          .to eq([[:buddy_pass], [:walk, 1], [:walk, 2],
+                  [:attempt, 1], [:walk, 1], [:room_check], [:walk, 2], [:room_check], [:walk, 851]])
+      end
     end
 
     it 'skips a room the walk could not reach and ends the room search at the next room it reached' do

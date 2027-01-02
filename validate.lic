@@ -32,9 +32,11 @@ class DRYamlValidator
   # List settings whose every reader copes with a single string (include? or
   # Array()), so one written as a string is a warning, not an error:
   # backstab and priority_weapons in combat-trainer; hunting_buddies in
-  # hunting-buddy, droughtmans and empathylink. Check every reader before
-  # adding a key; a missing key only means an error where a warning would do.
-  SINGLE_ENTRY_LIST_SETTINGS = %w[backstab hunting_buddies priority_weapons].freeze
+  # hunting-buddy, droughtmans and empathylink; hunting_nemesis in
+  # hunting-buddy, which stores it in UserVars as a list for lich-5's buddy
+  # pass. Check every reader before adding a key; a missing key only means an
+  # error where a warning would do.
+  SINGLE_ENTRY_LIST_SETTINGS = %w[backstab hunting_buddies hunting_nemesis priority_weapons].freeze
 
   # Text that is regular-expression syntax and never part of an item's name:
   # a group "(?", an alternation "|", a backslash class such as "\w" or "\b",
