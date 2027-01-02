@@ -1152,6 +1152,24 @@ RSpec.describe SmeltDeeds do
       expect(SmeltDeeds.analyze_tier(['This appears to be a type of refined metal ingot that is of outstanding quality (12/13).'])).to eq([12, 13])
       expect(SmeltDeeds.analyze_tier(['You analyze every minute detail of the platinum ingot and smile knowingly to yourself (6/6).'])).to be_nil
     end
+
+    # Every form of the line in the logs since 2026-06 (lq, 152 lines).
+    it 'reads every tier line the game has sent' do
+      {
+        'masterfully-crafted (13/13)' => [13, 13], 'of outstanding quality (12/13)' => [12, 13],
+        'of exceptional quality (11/13)' => [11, 13], 'of superior quality (10/13)' => [10, 13],
+        'finely-crafted (9/13)' => [9, 13], 'well-crafted (8/13)' => [8, 13], 'about average in quality (6/13)' => [6, 13]
+      }.each do |grade, tier|
+        expect(SmeltDeeds.analyze_tier(["This appears to be a type of refined metal ingot that is #{grade}."])).to eq(tier)
+      end
+    end
+
+    it 'takes the game\'s line, not a player quoting one just before it' do
+      lines = ['Bob says, "This appears to be a type of refined metal ingot that is masterfully-crafted (13/13)."',
+               'You analyze every minute detail of the platinum ingot and smile knowingly to yourself (6/6).',
+               'This appears to be a type of refined metal ingot that is of outstanding quality (12/13).']
+      expect(SmeltDeeds.analyze_tier(lines)).to eq([12, 13])
+    end
   end
 
   describe '#refine_to_top' do

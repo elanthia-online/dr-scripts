@@ -168,7 +168,9 @@ class SmeltDeeds
   # that is masterfully-crafted (13/13)." A Q99 ingot reads 13/13; a Q61 ingot
   # refined once read "of outstanding quality (12/13)" and deeded Q95, so an
   # ingot under the top tier is refined again.
-  ANALYZE_TIER = %r{This appears to be a type of .* that is .*\((\d+)/(\d+)\)}
+  # Anchored at the line start: a player quoting it ('Bob says, "This appears
+  # ...') is not the game's answer.
+  ANALYZE_TIER = %r{^This appears to be a type of .* that is .*\((\d+)/(\d+)\)}
   MAX_REFINE_PASSES = 4
   # Before a run in a private forge: this many rental fees on hand if they can
   # be had (else one), for the rent and the hourly renewals ;smelt makes with
