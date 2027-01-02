@@ -1200,6 +1200,80 @@ RSpec.describe HuntingBuddy do
       end
     end
 
+    # hunting_nemesis is read the way hunting_buddies is: DRRoom.pcs holds the
+    # game's capitalised names, so the yaml's spelling must be brought to that
+    # form, and a plain name (not a list) must not crash the room search.
+    context 'with a hunting nemesis (Carl) and a hunting buddy (Bob)' do
+      let(:settings) do
+        OpenStruct.new(custom_hunting_zones: {}, hunting_buddies: ['Bob'], hunting_nemesis: ['Carl'],
+                       empty_hunting_room_messages: ['Is anyone hunting here?'],
+                       hunting_room_min_mana: 0, hunting_room_strict_mana: false, hunting_room_max_searches: 30)
+      end
+      let(:echo) { 'You say, "Is anyone hunting here?"' }
+
+      it 'leaves a room Carl shares with Bob, written as the game writes him' do
+        settings.hunting_nemesis = ['Carl']
+
+        expect(room_judged_empty?(say_echo: echo, pcs: %w[Bob Carl])).to be false
+      end
+
+      it 'leaves a room Carl shares with Bob when the yaml writes him in lower case' do
+        settings.hunting_nemesis = ['carl']
+
+        expect(room_judged_empty?(say_echo: echo, pcs: %w[Bob Carl])).to be false
+      end
+
+      it 'leaves a room Carl shares with Bob when the yaml writes him with stray spaces' do
+        settings.hunting_nemesis = [' Carl ']
+
+        expect(room_judged_empty?(say_echo: echo, pcs: %w[Bob Carl])).to be false
+      end
+
+      it 'leaves a room Carl shares with Bob when the yaml gives him as a plain name, not a list' do
+        settings.hunting_nemesis = 'carl'
+
+        expect(room_judged_empty?(say_echo: echo, pcs: %w[Bob Carl])).to be false
+      end
+
+      it 'still takes an empty room when the yaml gives the nemesis as a plain name' do
+        settings.hunting_nemesis = 'Carl'
+
+        expect(room_judged_empty?(say_echo: echo)).to be true
+      end
+
+      it 'still takes a room Bob is in when Carl is elsewhere' do
+        settings.hunting_nemesis = 'Carl'
+
+        expect(room_judged_empty?(say_echo: echo, pcs: ['Bob'])).to be true
+      end
+
+      # lich-5's buddy pass (prefer_buddies) reads UserVars.hunting_nemesis
+      # directly, so the stored list itself must be in the game's form.
+      it 'stores the nemesis list in the game\'s form, without blank entries' do
+        settings.hunting_nemesis = [' carl', nil, '', 'DAVE']
+
+        room_judged_empty?(say_echo: echo)
+
+        expect(UserVars.hunting_nemesis).to eq(%w[Carl Dave])
+      end
+
+      it 'stores a one-name list for a plain name' do
+        settings.hunting_nemesis = 'carl'
+
+        room_judged_empty?(say_echo: echo)
+
+        expect(UserVars.hunting_nemesis).to eq(['Carl'])
+      end
+
+      it 'stores an empty list when hunting_nemesis is left empty' do
+        settings.hunting_nemesis = nil
+
+        room_judged_empty?(say_echo: echo)
+
+        expect(UserVars.hunting_nemesis).to eq([])
+      end
+    end
+
     # Own echoes of the empty-room say: these must not mark the room occupied.
     # The preset lines are verbatim from a Saga-dialect capture (lich-5
     # spec/fixtures/streams/dr_saga_containers_speech.xml).
