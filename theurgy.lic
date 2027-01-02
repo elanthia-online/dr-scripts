@@ -368,12 +368,12 @@ class TheurgyActions
   # counts as not waved, at the mat and the altar alike ({#waved?}).
   WAVE_REPLIES = [INCENSE_WAVED, *WAVE_REFUSALS].freeze
 
-  # The steps that use holy water from the water_holder, each tapping it
-  # for holy water first ({#holy_water?}): rituals by method name, communes
-  # by name. Without a water_holder, or with an empty one and no holy water
-  # in the town to refill it from, none of them can work. The startup holy
-  # water check and refill ({#ensure_holy_water}) run only when one is
-  # planned. Eluned is not one: its commune makes water into the container
+  # The steps that use holy water from the water_holder, each checking it
+  # for holy water first ({#holy_water?}: the startup read, else a TAP):
+  # rituals by method name, communes by name. Without a water_holder, or
+  # with an empty one and no holy water in the town to refill it from, none
+  # of them can work. The startup holy water check and refill
+  # ({#ensure_holy_water}) run only when one is planned. Eluned is not one: its commune makes water into the container
   # held with the dirt (Elanthipedia "Eluned's commune (1)": "The grains
   # seem to melt into water, which overflow from your amphora."), so it
   # needs the holder in hand, not holy water in it ({#commune_eluned}).
@@ -786,9 +786,10 @@ class TheurgyActions
   # only stays when holy oil is already in the supply container. Then drops
   # the supplies only those steps used (see #drop_supplies_only_for).
   #
-  # @note When Kertigen is planned and Bless is unknown, sends nothing if
-  #   the startup inventory read lists holy oil in the supply container,
-  #   else TAP for it (twice when the first misses).
+  # @note When Kertigen is planned and Bless is unknown, sends nothing when
+  #   the startup inventory read sees into the supply container (it answers
+  #   whether holy oil is there, {#in_supply_container?}), else TAP for it
+  #   (twice when the first misses).
   # @return [void]
   def drop_steps_needing_unknown_spells
     return if spell_known?('Bless')
@@ -887,14 +888,23 @@ class TheurgyActions
     DRSpells.known_spells.include?(spell)
   end
 
-  # Whether a commune's item is used up. Counts by name ({#count_by_name}):
-  # the startup inventory read can't see what shopping bought since. Counts
-  # a second time before saying so: a count whose reply times out adds
-  # nothing, and a yes drops the commune for the whole run.
+  # Whether a commune's item is used up. When the startup inventory read
+  # sees into the supply container, answered with no command: none is there
+  # by the read and this run's own record ({#supply_on_record?}: what it
+  # bought is known by id, and what a step used up is recorded gone).
+  # Otherwise counts by name ({#count_by_name}), a second time before
+  # saying so: a count whose reply times out adds nothing, and a yes drops
+  # the commune for the whole run.
   #
   # @param item [Hash] a commune item, as in #count
-  # @return [Boolean] true when both counts find none
+  # @return [Boolean] true when the read and the record list none, or both
+  #   counts find none
+  # @note Sends nothing when the read sees into the supply container;
+  #   otherwise COUNT or RUMMAGE, twice when the first finds none.
   def item_used_up?(item)
+    listed = supply_on_record?(item[:name])
+    return !listed unless listed.nil?
+
     2.times.all? { count_by_name(item).zero? }
   end
 
@@ -1029,8 +1039,8 @@ class TheurgyActions
   # TheurgyActions, whose state it shares; it decides nothing about which
   # steps run.
   #
-  # Needs from TheurgyActions: #say, #spell_known?, #missing_item_reason
-  # and #game_said; @theurgy_supply_container.
+  # Needs from TheurgyActions: #say, #spell_known?, #missing_item_reason,
+  # #game_said and #restocked; @theurgy_supply_container.
   module Supplies
     # The supply container as the startup inventory read lists it: the one
     # worn container theurgy_supply_container names (DRCI.worn_ref), when it
@@ -1397,40 +1407,139 @@ class TheurgyActions
       root.worn? || root.held?
     end
 
-    # Whether an item is at hand (flint, for lighting): the startup read
-    # lists it in reach, or, failing that, DRCI.exists? finds it (it may
-    # have been bought since). DRCI.exists? answers with no command when a
-    # worn or held item has the name's words, and TAPs otherwise (lich-5
+    # Whether an item is at hand (flint, for lighting). With the startup
+    # read, it answers with no command: the read lists one in reach or worn,
+    # or this run bought or got one ({#stocked_ids}). With no read,
+    # DRCI.exists? decides: it answers with no command when a worn or held
+    # item has the name's words, and TAPs otherwise (lich-5
     # common-items.rb, v5.27.0).
     #
     # @param name [String] e.g. "flint"
     # @return [Boolean]
-    # @note Sends TAP when the read lists none in reach and none is worn
-    #   or held.
+    # @note Sends nothing with the startup read; with none, TAP when no
+    #   worn or held item has the name.
     def at_hand?(name)
-      carried_ids(name)&.any? || DRCI.exists?(name)
+      carried = carried_ids(name)
+      return DRCI.exists?(name) if carried.nil?
+
+      carried.any? || worn_ids(name).any? || stocked_ids(name).any?
     end
 
-    # Whether an item is in the supply container: yes, with no command, when
-    # the startup inventory read lists one there ({#supply_ids}); else by TAP,
-    # as the read can't see what shopping added. When the spell that could
+    # Whether an item is in the supply container ({#supply_on_record?}):
+    # with the startup read of it, answered with no command, from the read
+    # and what this run put there. Without one (no read, or a supply
+    # container the read can't see into), by TAP; when the spell that could
     # stand in for it is unknown, a miss is tapped again before it counts: a
     # TAP whose reply is lost reads as a miss, and that miss drops the step
     # for the whole run.
     #
     # @param item_name [String] the item, e.g. "holy oil"
     # @param without [String] the spell that would do without the item
-    # @return [Boolean] true when the read lists the item or TAP finds it
+    # @return [Boolean] true when the read or this run's purchases list the
+    #   item, or TAP finds it
+    # @note Sends nothing when the read sees into the supply container;
+    #   otherwise TAP (twice when the first misses and the spell is unknown).
     def in_supply_container?(item_name, without:)
-      return true if supply_ids(item_name)&.any?
+      listed = supply_on_record?(item_name)
+      return listed unless listed.nil?
       return true if DRCI.inside?(item_name, supply_ref)
       return false if spell_known?(without)
 
       DRCI.inside?(item_name, supply_ref)
     end
 
-    # Ids from the startup read that a get found gone (used up, or merged
-    # into another stack), so nothing tries them again this run.
+    # Whether the supply container holds an item, as the startup read and
+    # this run's own record tell it: an id the read lists there
+    # ({#supply_ids}), one this run bought or got and put there
+    # ({#stocked_ids}), less the ids found gone, or one it put there with
+    # no id to name it by ({#stocked_by_name?}). Sends nothing.
+    #
+    # @param name [String] the item, e.g. "golden parchment"
+    # @return [Boolean, nil] nil when the read can't see into the supply
+    #   container ({#supply_bag}), so a command has to ask
+    def supply_on_record?(name)
+      ids = supply_ids(name)
+      return nil unless ids
+
+      ids.any? || stocked_ids(name).any? || stocked_by_name?(name)
+    end
+
+    # The ids of the supplies this run took into a hand under a name and
+    # that go back in the supply container ({#supplies_taken}): those it
+    # bought ({#buy_into_hand}) or got from there, and the stack a purchase
+    # was combined into ({#restocked}), less {#gone_ids}. What the startup
+    # read can't list of what this run put there: a purchase lands in hand,
+    # and the hand gives its id. Sends nothing.
+    #
+    # @param name [String] the name it was taken under, e.g. "flint"
+    # @return [Array<String>] ids without "#"
+    def stocked_ids(name)
+      ids = supplies_taken.filter_map do |ref, supply|
+        ref.delete_prefix('#') if ref.start_with?('#') && stocked_as?(supply, name) && supply[:put_in] == :supply
+      end
+      back = restocked[name]
+      ids << back.delete_prefix('#') if back&.start_with?('#')
+      ids.uniq - gone_ids
+    end
+
+    # Whether a {#supplies_taken} record is of the supply a name asks for:
+    # taken under that name, or, for "holy <name>", a <name> bought and
+    # blessed this run ({#buy_into_hand}: Bless makes the oil bought holy
+    # oil, as {#commune_kertigen} counts on). Sends nothing.
+    #
+    # @param supply [Hash] the record (:name, and :blessed when blessed)
+    # @param name [String] e.g. "holy oil"
+    # @return [Boolean]
+    def stocked_as?(supply, name)
+      supply[:name] == name || (supply[:blessed] == true && "holy #{supply[:name]}" == name)
+    end
+
+    # Whether this run put an item of that name in the supply container
+    # with no id to get it by: a purchase or get recorded by name (the
+    # degraded path, {#took_out}), or a stack that went back by name after
+    # a COMBINE ({#restocked}). Only then does a get by name reach what the
+    # startup read and the ids can't. Sends nothing.
+    #
+    # @param name [String] e.g. "incense"
+    # @return [Boolean]
+    def stocked_by_name?(name)
+      return true if supplies_taken.any? { |ref, supply| !ref.start_with?('#') && supply[:name] == name }
+
+      back = restocked[name]
+      !back.nil? && !back.start_with?('#')
+    end
+
+    # The ids a supply is got by ({#fetch_supply}): the ones given, then,
+    # when the startup read sees into the supply container, the ones this
+    # run put there ({#stocked_ids}) that no hand holds now (DRCI.held_ids:
+    # the purchase in hand is not the stack it is combined with,
+    # {#fetch_stack}). With no read of it, just those given (the get by
+    # name does the rest). Sends nothing.
+    #
+    # @param name [String] the supply, e.g. "wine"
+    # @param ids [Array<String>, nil] ids without "#"
+    # @return [Array<String>, nil]
+    def ids_to_get(name, ids)
+      return ids if supply_bag.nil?
+
+      (Array(ids) + (stocked_ids(name) - DRCI.held_ids)).uniq
+    end
+
+    # Whether a supply is also got by name once its ids are tried
+    # ({#fetch_supply}): only when the startup read can't see into the
+    # supply container, or this run put one there with no id
+    # ({#stocked_by_name?}). Otherwise the read and the ids this run
+    # recorded list all there is, and a GET by name could only miss.
+    #
+    # @param name [String] e.g. "wine"
+    # @return [Boolean]
+    def get_by_name_too?(name)
+      supply_bag.nil? || stocked_by_name?(name)
+    end
+
+    # Ids a get found gone, or this run used up or merged into another
+    # stack ({#put_supply_back}, {#merged_away}, the incense), so nothing
+    # tries them again or counts them this run.
     #
     # @return [Array<String>] ids without "#"
     def gone_ids
@@ -1469,10 +1578,14 @@ class TheurgyActions
     #   (flint_lighter)"
     # @param snuff [Boolean] true for incense: snuffed before it goes back,
     #   as it may be burning
-    # @return [void]
+    # @return [Hash] the record, as {#taken_record} made it
     def took_out(ref, name, put_in: :supply, label: name, snuff: false)
       ref = held_ref_by_name(name) unless ref.start_with?('#')
-      supplies_taken[ref] = taken_record(name, put_in: put_in, label: label, snuff: snuff)
+      record = taken_record(name, put_in: put_in, label: label, snuff: snuff)
+      # The same id taken again (the stack a purchase is combined with) is
+      # the same item: it stays blessed ({#stocked_as?}).
+      record[:blessed] = true if supplies_taken.dig(ref, :blessed) == true
+      supplies_taken[ref] = record
     end
 
     # One entry of {#supplies_taken}, as {#took_out} records it.
@@ -1642,9 +1755,16 @@ class TheurgyActions
 
     # Gets the first item of these ids into a hand. An id whose get fails is
     # added to {#gone_ids} only when a TAP of it then misses too
-    # (DRCI.exists?): lich-5's get only reports whether the item reached a
-    # hand, and a get can fail with the item still there. Tries nothing when
-    # both hands are full ({#hands_full?}).
+    # (DRCI.exists?, which TAPs "#<id>": no worn or held item has that
+    # name): lich-5's get only reports whether the item reached a hand, and
+    # a get can fail with the item still there (the failures it knows
+    # include /^You don't seem to be able to move/ and /^Your (left|right)
+    # hand is too injured/, lich-5 GET_ITEM_FAILURE_PATTERNS). The startup
+    # read can't answer that, as it is older than the GET; the ids this run
+    # uses up or merges away are recorded gone when it happens
+    # ({#put_supply_back}, {#stow_bought}, the incense), so this TAP goes
+    # only for an id gone some other way. Tries nothing when both hands are
+    # full ({#hands_full?}).
     #
     # With a block, each id is recorded in {#supplies_taken} before its GET
     # is sent, as the block gives the record ({#taken_record}), so a run
@@ -1685,10 +1805,13 @@ class TheurgyActions
     end
 
     # Gets a supply into a hand, saying nothing: by each id the startup read
-    # lists in the supply container, then by name from it (what shopping
-    # bought, or no read), named by the id the hand gave
-    # ({#get_by_name}). Tries nothing when both hands are full. A supply
-    # got is recorded ({#took_out}), so it goes back however the run ends.
+    # lists in the supply container and each id this run put there
+    # ({#ids_to_get}: what shopping bought lands in hand, and the hand gives
+    # its id), then by name from it only when the read can't see into the
+    # supply container, or this run put one there with no id
+    # ({#get_by_name_too?}), named by the id the hand gave ({#get_by_name}).
+    # Tries nothing when both hands are full. A supply got is recorded
+    # ({#took_out}), so it goes back however the run ends.
     #
     # @param name [String] the item, e.g. "wine"
     # @param ids [Array<String>, nil] the ids to try; {#supply_ids} of +name+
@@ -1696,10 +1819,14 @@ class TheurgyActions
     # @param by_name [String] the name the get by name uses
     # @return [String, nil] how to name the item in hand: "#<id>", or +name+
     #   when a get by name gave no id; nil when it could not be got
+    # @note Sends GET by id (and TAP for an id whose get fails,
+    #   {#get_by_id}); GET by name only as {#get_by_name_too?} allows, so
+    #   nothing when the read and this run's record list none.
     def fetch_supply(name, ids: supply_ids(name), by_name: name)
       return nil if hands_full?
 
-      ref = get_by_id(ids) { taken_record(name) } || get_by_name(by_name)&.then { |got| got.start_with?('#') ? got : name }
+      ref = get_by_id(ids_to_get(name, ids)) { taken_record(name) }
+      ref ||= get_by_name(by_name)&.then { |got| got.start_with?('#') ? got : name } if get_by_name_too?(name)
       took_out(ref, name) if ref
       ref
     end
@@ -1723,7 +1850,7 @@ class TheurgyActions
       ref = fetch_supply(name, ids: ids, by_name: by_name)
       return ref if ref
 
-      say("skipping #{step}: #{unget_reason(name, ids)}")
+      say("skipping #{step}: #{unget_reason(name, ids_to_get(name, ids))}")
       nil
     end
 
@@ -1761,7 +1888,10 @@ class TheurgyActions
     # oil, the last of the wine), pass may_be_used_up: a failed PUT is then
     # said only when the item is still in a hand (DRCI.in_hands?, which
     # sends nothing: by id for "#<id>", else the name as written), as a
-    # used-up item has nothing to put back.
+    # used-up item has nothing to put back; one by id that a TAP
+    # (DRCI.exists?) no longer finds is recorded gone ({#gone_ids}), so no
+    # later check counts it in the supply container ({#stocked_ids},
+    # {#supply_ids}).
     #
     # @param ref [String] "#<id>" or a name, as the get gave it
     # @param name [String] the item as the message names it, e.g. "pilgrim
@@ -1772,10 +1902,17 @@ class TheurgyActions
     #   item up
     # @return [Boolean] true when the put worked; false otherwise (message
     #   printed, unless may_be_used_up and the item is in no hand)
-    # @note Sends PUT.
+    # @note Sends PUT, and TAP by id when a may_be_used_up item is in no hand.
     def put_supply_back(ref, name, step, may_be_used_up: false)
       return true if put_supply(ref)
-      return false if may_be_used_up && !DRCI.in_hands?(ref)
+
+      if may_be_used_up && !DRCI.in_hands?(ref)
+        # A PUT whose reply was lost may still have put it away: one TAP by
+        # id (DRCI.exists?) decides before it is recorded used up, as
+        # {#get_by_id} does for a failed GET.
+        gone_ids << ref.delete_prefix('#') if ref.start_with?('#') && !DRCI.exists?(ref)
+        return false
+      end
 
       say("couldn't put your #{name} back in your #{@theurgy_supply_container} (#{SUPPLY_SETTING}) after #{step}; " \
           'check your hands.')
@@ -2542,8 +2679,9 @@ class TheurgyActions
   # whether it holds holy water. Mixed into TheurgyActions, whose state it
   # shares; its gets and puts go through TheurgyActions::Supplies.
   #
-  # Needs from TheurgyActions: #say and Supplies, and the ivars @water_holder
-  # and @theurgy_supply_container.
+  # Needs from TheurgyActions: #say and Supplies, and the ivars
+  # @water_holder, @theurgy_supply_container and @snapshot (the startup
+  # read, which lists what each holder holds).
   module WaterHolder
     # Whether water_holder names a container.
     #
@@ -2553,8 +2691,10 @@ class TheurgyActions
     end
 
     # Gets the water_holder from the supply container ({#get_supply}): by the
-    # id the startup read lists there, else by name (no read, or the id's get
-    # failed). When it can't be got, says so, naming the step.
+    # ids the startup read lists there, those holding holy water first
+    # ({#water_holder_ids}), else by name (no read, or one that can't see
+    # into the supply container). When it can't be got, says so, naming the
+    # step.
     #
     # @param step [String] the step that needs it, for the message, e.g.
     #   "the clean_altar ritual"
@@ -2562,7 +2702,108 @@ class TheurgyActions
     #   (message printed)
     # @note Sends GET (and TAP for an id whose get fails, see {#get_by_id}).
     def get_water_holder(step)
-      @water_holder_ref = get_supply(@water_holder, step)
+      @water_holder_ref = get_supply(@water_holder, step, ids: water_holder_ids)
+    end
+
+    # The ids of the water_holders the startup read lists in the supply
+    # container ({#supply_ids}), those holding holy water
+    # ({#holds_holy_water?}) first, so the one the steps get is one with
+    # holy water in it when there is one. Sends nothing.
+    #
+    # @return [Array<String>, nil] ids without "#"; nil when the read can't
+    #   see into the supply container
+    def water_holder_ids
+      ids = supply_ids(@water_holder)
+      ids&.partition { |id| holds_holy_water?(id) }&.flatten
+    end
+
+    # Whether a water_holder holds holy water, as the startup read and this
+    # run tell it: this run filled it with holy water ({#refilled_holder}),
+    # or the read lists, in it, an item whose full name is "holy water"
+    # (the feed's "some,holy,water"; plain water is "some,,water", full name
+    # "water"). Sends nothing.
+    #
+    # @param id [String] the holder's id, without "#"
+    # @return [Boolean]
+    def holds_holy_water?(id)
+      return true if refilled_holder == "##{id}"
+
+      @snapshot.all.any? { |item| item.parent_item&.id == id && DRCI.feed_full_name(item) == 'holy water' }
+    end
+
+    # The water_holder this run filled at the holy water basin
+    # ({TheurgyActions#refill_holy_water}), as it was got: "#<id>", or the
+    # setting when got by name; nil when none was filled.
+    #
+    # @return [String, nil]
+    attr_accessor :refilled_holder
+
+    # Whether a refill's FILL got no reply at all, so whether it filled the
+    # holder is unknown until one TAP says ({#holy_water?}).
+    #
+    # @return [Boolean, nil]
+    attr_accessor :refill_unconfirmed
+
+    # Whether the water_holder holds holy water, answered with no command
+    # when the startup read sees into the supply container
+    # ({#holy_water_on_record}); otherwise by getting it from the supply
+    # container, tapping for holy water in it and putting it back
+    # ({#with_water_holder}).
+    #
+    # @param step [String] the step that asks, for messages
+    # @return [Boolean, nil] true when the read (or this run's refill), or
+    #   the TAP, finds holy water; false when not; nil when the holder
+    #   couldn't be got (message printed)
+    # @note Sends nothing when the read answers; otherwise GET, TAP and PUT
+    #   (with a read that lists no holder, the GET isn't sent either:
+    #   {#fetch_supply}).
+    def holy_water?(step)
+      known = holy_water_on_record
+      return known unless known.nil?
+
+      found = with_water_holder(step) { DRCI.inside?('holy water', @water_holder) }
+      confirm_refill(found)
+      found
+    end
+
+    # Whether the water_holder holds holy water, from the startup read and
+    # what this run did: true when this run filled it
+    # ({#refilled_holder}), or a holder the read lists in the supply
+    # container holds holy water ({#holds_holy_water?}); false when the read
+    # lists holders there and none does. A use takes little: a chalice's
+    # holy water weighed 59 in the feed, and 42 two and a half days and
+    # several SPRINKLEs later, never dropping by more than 2 from one feed
+    # to the next (player log, 2026-12-29 to 2027-01-01), so a holder the
+    # read shows with holy water holds it for the run. Should one run dry
+    # mid-run anyway, the step's own reply check ends it with a message
+    # ({#sprinkled?}, {ALTAR_WASH_STARTED}). Sends nothing.
+    #
+    # @return [Boolean, nil] nil when the read can't answer: no read (a
+    #   refill or not: the TAP decides, as before), one that can't see into
+    #   the supply container and no refill, or one that lists no holder
+    #   there (the get then says why)
+    def holy_water_on_record
+      return nil unless @snapshot
+      return true if refilled_holder
+      return nil if refill_unconfirmed
+
+      ids = water_holder_ids
+      return nil if ids.nil? || ids.empty?
+
+      holds_holy_water?(ids.first)
+    end
+
+    # Records what the TAP after an unconfirmed refill found
+    # ({#refill_unconfirmed}): holy water makes the holder count as
+    # refilled for the rest of the run, so later checks send nothing.
+    #
+    # @param found [Boolean, nil] the TAP's answer ({#holy_water?})
+    # @return [void]
+    def confirm_refill(found)
+      return unless refill_unconfirmed && !found.nil?
+
+      self.refill_unconfirmed = false
+      self.refilled_holder = @water_holder_ref || @water_holder if found
     end
 
     # Puts the water_holder back in the supply container: by the id
@@ -2610,22 +2851,11 @@ class TheurgyActions
       nil
     end
 
-    # Whether the water_holder holds holy water: gets it from the supply
-    # container, taps for holy water in it and puts it back
-    # ({#with_water_holder}).
-    #
-    # @param step [String] the step that asks, for messages
-    # @return [Boolean, nil] true when the TAP finds holy water; false when
-    #   it doesn't; nil when the holder couldn't be got (message printed)
-    # @note Sends GET, TAP and PUT.
-    def holy_water?(step)
-      with_water_holder(step) { DRCI.inside?('holy water', @water_holder) }
-    end
-
     # Whether the startup read proves the water_holder is not in the supply
     # container: the read answers and lists none there (less {#gone_ids}),
-    # and the hands were free, so the get by id and by name were both tried
-    # ({#fetch_supply}). Sends nothing.
+    # and the hands were free, so a get was not ruled out by full hands
+    # ({#fetch_supply}, which with the read sends no GET by name for an
+    # item it lists none of). Sends nothing.
     #
     # @return [Boolean]
     def water_holder_absent?
@@ -2639,6 +2869,8 @@ class TheurgyActions
     #   "the clean_altar ritual"
     # @return [Boolean] true when the holder holds holy water; false otherwise
     #   (message printed)
+    # @note Sends nothing when the startup read answers; otherwise GET, TAP
+    #   and PUT ({#holy_water?}).
     def holy_water_ready?(step)
       found = holy_water?(step)
       say("skipping #{step}: your #{@water_holder} (#{WATER_HOLDER_SETTING}) has no holy water.") if found == false
@@ -2661,7 +2893,9 @@ class TheurgyActions
   # ({#drop_holy_water_steps}).
   #
   # @return [void]
-  # @note Sends GET, TAP and PUT, then the refill's commands when empty.
+  # @note Sends nothing to check when the startup read sees into the supply
+  #   container ({#holy_water_on_record}); otherwise GET, TAP and PUT. Then
+  #   the refill's commands when empty.
   def ensure_holy_water
     return unless water_holder_set? && planned?(HOLY_WATER_STEPS)
 
@@ -2847,7 +3081,8 @@ class TheurgyActions
   # of money ({#buy_single_supply} gives false; the hands are not looked
   # at), or none came to hand (nothing is blessed). What came to hand is
   # recorded ({#took_out}), so it goes in the supply container however the
-  # run ends.
+  # run ends, and later checks know it by id ({#stocked_ids}); one Bless
+  # went off on is recorded blessed (bought oil is then holy oil).
   #
   # @param item [Hash] the supply, as in @item_info (uses :name)
   # @param shop [Hash] its shop data, as {#buy_single_supply} takes it
@@ -2878,8 +3113,8 @@ class TheurgyActions
       return nil
     end
 
-    took_out(ref, name)
-    bless_bought(item, shop)
+    record = took_out(ref, name)
+    record[:blessed] = true if bless_bought(item, shop)
     ref
   end
 
@@ -2894,7 +3129,8 @@ class TheurgyActions
   # fails ({#put_back}). COMBINE's refusal ({COMBINE_REFUSED}) with a hand
   # free means one of the two is not in hand: says so, puts back the one
   # that is, and buys no more. Remembers how the stack went back, so the
-  # next purchase gets it by that id.
+  # next purchase gets it by that id, and records the stack the COMBINE
+  # merged away as gone ({#merged_away}), so no later get tries it.
   #
   # @param item [Hash] the supply, as in @item_info (uses :name, :stackable)
   # @param bought [String] how to name it in hand, as {#buy_into_hand} gave it
@@ -2922,11 +3158,32 @@ class TheurgyActions
       return combine_refused(item, reply) if COMBINE_REFUSED.match?(reply.to_s)
 
       ref = held_ref_by_name(name)
+      merged_away([bought, stack])
+      # Which id the merged stack keeps (either one, or a new one) isn't
+      # known, so the id the hand shows now is recorded: it goes back
+      # however the run ends and counts in the supply container, holy as
+      # the hand names it (blessed oil is "holy oil", as commune_kertigen
+      # reads it).
+      took_out(ref, name)[:blessed] = DRCI.in_hands?("holy #{name}") if ref.start_with?('#')
     end
     return false unless put_back(item, ref)
 
     restocked[name] = ref
     true
+  end
+
+  # Records the stack a COMBINE merged away as gone ({#gone_ids}): of the
+  # two stacks got by id, the one no hand holds now. Sends nothing
+  # (DRCI.held_ids).
+  #
+  # @param refs [Array<String>] the two stacks, "#<id>" or a name
+  # @return [void]
+  def merged_away(refs)
+    held = DRCI.held_ids
+    refs.each do |ref|
+      id = ref.delete_prefix('#')
+      gone_ids << id if ref.start_with?('#') && !held.include?(id)
+    end
   end
 
   # Says COMBINE was refused with a hand free, so one of the two stacks is
@@ -3075,7 +3332,11 @@ class TheurgyActions
 
     counted_by_id = !supply_ids('burnt incense').nil?
     burnt = get_burnt_incense
-    @burnt_incense_in_supply = false
+    # Unknown now, not "none left": the GET may have failed, or another
+    # burnt stack may still be in the supply container. With no read, the
+    # next purchase TAPs again ({#burnt_incense_in_supply?}), so a GET of
+    # the incense by name never takes a burnt stack.
+    @burnt_incense_in_supply = nil
     return unless burnt
 
     parts = stack_parts(burnt.delete_prefix('#')) if counted_by_id && burnt.start_with?('#')
@@ -3198,7 +3459,9 @@ class TheurgyActions
   # is nothing to fill: does nothing and says nothing. When the town names
   # no holy water (a town with no entry, or one like Aesry whose entry has
   # none), says so and walks nowhere. When the walk to the basin fails,
-  # says so and fills nothing.
+  # says so and fills nothing. A holder a FILL filled is recorded
+  # ({#refilled_holder}), so the holy water checks after it know it holds
+  # holy water with no new read.
   #
   # @return [void]
   def refill_holy_water
@@ -3217,11 +3480,23 @@ class TheurgyActions
       return
     end
 
-    with_water_holder('the holy water refill') do
+    filled = with_water_holder('the holy water refill') do
       # "You fill your chalice with some water." / "There is no more room
       # in the chalice for some water." (game logs, 2023), each starting the line.
-      pause 0.1 while DRC.bput("fill #{@water_holder} with water from #{basin['noun']}", '^You fill', '^There is no more room') == 'You fill'
+      any = false
+      loop do
+        reply = DRC.bput("fill #{@water_holder} with water from #{basin['noun']}", '^You fill', '^There is no more room')
+        # No reply: the FILL may have gone through, so the record can't
+        # say; the next check TAPs once ({#holy_water_on_record}).
+        self.refill_unconfirmed = true if reply.to_s.empty? && !any
+        break unless reply == 'You fill'
+
+        any = true
+        pause 0.1
+      end
+      any
     end
+    self.refilled_holder = @water_holder_ref if filled
     DRCI.stow_hands
   end
 
@@ -3262,13 +3537,15 @@ class TheurgyActions
   #
   # @param item [Hash] the item, as in @item_info (uses :name)
   # @param shop [Hash] its shop data (uses 'needs_bless')
-  # @return [void]
+  # @return [Boolean] true when Bless went off on it; false when it wasn't
+  #   cast or failed
   # @note Sends the research commands and the Bless cast when it blesses.
   def bless_bought(item, shop)
-    return unless shop['needs_bless'] && spell_known?('Bless')
+    return false unless shop['needs_bless'] && spell_known?('Bless')
 
     blessed = cast_bless("my #{item[:name]}")
     say("Bless on the #{item[:name]} you bought failed; it stays unblessed.") unless blessed
+    blessed == true
   end
 
   # The purchase methods a shop in base-theurgy.yaml may name in its
@@ -3885,8 +4162,9 @@ class TheurgyActions
     flag.to_a.include?(CONDUIT_OPEN)
   end
 
-  # Runs one commune, after checking its items are still there. An item
-  # used up (see #item_used_up?) drops the commune for the run with a
+  # Runs one commune, after checking its items are still there
+  # ({#item_used_up?}, no command with the startup read). An item used up
+  # drops the commune for the run with a
   # message naming the item (and the spell that could have stood in for
   # it): supplies are only bought at startup, so it won't come back. A
   # commune that fails is not tried again this run
@@ -4021,15 +4299,17 @@ class TheurgyActions
   # doesn't say so ({SPRINKLED_SELF}), or a COMMUNE Tamsine doesn't answer
   # ({#communed?}) fails the attempt with a message. A holder with no holy
   # water drops the commune for the run ({#drop_commune_for_run}): it is
-  # only refilled at startup. That takes two TAPs, as a TAP whose reply is
-  # lost reads as empty.
+  # only refilled at startup. With the startup read that is its answer
+  # ({#holy_water_on_record}); without it, that takes two TAPs, as a TAP
+  # whose reply is lost reads as empty.
   #
   # @return [Boolean, Symbol] true when Tamsine answered; :conduit_shut
   #   when the COMMUNE was refused for the shared conduit ({#communed?});
   #   false when the holder can't be got or has no holy water, the sprinkle
   #   didn't work, or Tamsine did not answer (message printed)
-  # @note Sends GET, TAP and PUT (twice when the first TAP finds no holy
-  #   water), then GET, SPRINKLE, COMMUNE and PUT.
+  # @note Sends GET, SPRINKLE, COMMUNE and PUT; before them, only when the
+  #   startup read can't answer ({#holy_water?}), GET, TAP and PUT (twice
+  #   when the first TAP finds no holy water).
   def commune_tamsine
     step = 'the Tamsine commune'
     found = holy_water?(step)
@@ -5011,10 +5291,11 @@ class TheurgyActions
   end
 
   # Lights the incense in hand with flint ({#light_incense}) and waves it
-  # ({#wave_and_put_away}). Flint the startup read lists in reach, or that
-  # DRCI.exists? finds (worn or held, else by TAP), counts as at hand
-  # ({#at_hand?}); otherwise the incense is lowered to the ground, flint got
-  # from the supply container by name for the lighting, then put back and
+  # ({#wave_and_put_away}). Flint the startup read lists in reach or worn,
+  # or that this run bought or got, or (no read) that DRCI.exists? finds
+  # (worn or held, else by TAP), counts as at hand ({#at_hand?}); otherwise
+  # the incense is lowered to the ground, flint got from the supply
+  # container for the lighting ({#get_supply}), then put back and
   # the incense picked up. While it is on the ground it is noted
   # ({#incense_on_ground}), so a run that ends before the pick-up says so.
   #
@@ -5023,10 +5304,11 @@ class TheurgyActions
   #   incense doesn't light or can't be picked up, or the wave doesn't work
   #   (message printed)
   def light_with_flint_and_wave(incense)
-    # Flint not at hand ({#at_hand?}: the read lists none in reach, or there
-    # is no read, and none is worn or held, and TAP found none) is got by
-    # name from the supply container (theurgy_supply_container), the one
-    # place left to try; there are no ids to try.
+    # Flint not at hand ({#at_hand?}: the read lists none in reach or worn
+    # and this run got none, or there is no read, and none is worn or held,
+    # and TAP found none) is got from the supply container
+    # (theurgy_supply_container), the one place left to try: by name when
+    # the read can't see into it ({#fetch_supply}); there are no ids to try.
     flint = nil
     unless at_hand?('flint')
       # Noted before LOWER, so a run killed while it waits still names the
@@ -5629,8 +5911,9 @@ class TheurgyActions
   # @return [Boolean] true when cleaned; false when the holder can't be got
   #   or has no holy water, the walk failed, CLEAN got no start line, or
   #   the job didn't finish in time (message printed)
-  # @note Sends GET, TAP and PUT (the check), a walk, then GET, CLEAN and
-  #   PUT.
+  # @note Sends a walk, then GET, CLEAN and PUT; before the walk, the
+  #   check's GET, TAP and PUT only when the startup read can't answer it
+  #   ({#holy_water?}).
   def clean_altar
     step = 'the clean_altar ritual'
     return false unless holy_water_ready?(step)
@@ -5734,7 +6017,8 @@ class TheurgyActions
   # Invokes the golden parchment in the safe room: one name finds it in the
   # inventory read, taps for it and gets and puts it (by id, see
   # {#get_supply}). Before walking, makes sure there is one: the read lists
-  # it, or else (the read can't see what shopping bought) a TAP finds it. A
+  # it or this run bought one ({#supply_on_record?}, no command), or, when
+  # the read can't see into the supply container, a TAP finds it. A
   # parchment that isn't there or can't be got is named, with no invoke and
   # no wait. No log holds the invoke reply, so the wait for 'You conclude'
   # gives up after RITUAL_LINE_TIMEOUT seconds with a message, and the
@@ -5746,7 +6030,9 @@ class TheurgyActions
   #   be got, the invoke didn't conclude in time or the PUT back failed
   #   ({#put_supply_back}) (message printed)
   def embarass_myself
-    unless supply_ids('golden parchment')&.any? || DRCI.inside?('golden parchment', supply_ref)
+    found = supply_on_record?('golden parchment')
+    found = DRCI.inside?('golden parchment', supply_ref) if found.nil?
+    unless found
       say("skipping the embarass_myself ritual: #{missing_item_reason('golden parchment')}")
       return false
     end
@@ -5919,8 +6205,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.33 ==").
-  VERSION = '1.0.33'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.35 ==").
+  VERSION = '1.0.35'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
