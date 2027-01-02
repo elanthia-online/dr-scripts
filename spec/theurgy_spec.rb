@@ -5899,7 +5899,7 @@ RSpec.describe TheurgyActions do
           allow(actions).to receive(:safe_walk_to).and_return(true)
         end
 
-        it 'throws away the burnt incense stack the feed lists, got by its id, before buying incense' do
+        it 'throws away the burnt incense stack the feed lists, got by its id, once the incense bought is put away' do
           incense_shop = { 'id' => 2, 'price' => 10 }
           actions.instance_variable_set(:@item_info, { 'incense' => { name: 'incense', shop: incense_shop, stackable: true, parts: 10, count: 3, restock: true, target: 1 } })
           feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
@@ -5908,13 +5908,17 @@ RSpec.describe TheurgyActions do
           allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(3)
           allow(actions).to receive(:holy_water?).and_return(true)
           allow(DRCM).to receive(:ensure_copper_on_hand).and_return(true)
-          allow(DRCT).to receive(:buy_item)
+          allow(DRCT).to receive(:buy_item) do
+            $right_hand = 'some incense'
+            $hand_item_ids[:right] = ['some incense', '90001']
+          end
           allow(DRCI).to receive(:dispose_trash)
 
           actions.buy_supplies
 
-          expect(DRCI).to have_received(:get_item?).with('#80001').once
-          expect(DRCI).to have_received(:dispose_trash).with('burnt incense')
+          expect(DRCI).to have_received(:put_away_item?).with('#90001', '#70001').ordered
+          expect(DRCI).to have_received(:get_item?).with('#80001').once.ordered
+          expect(DRCI).to have_received(:dispose_trash).with('burnt incense').ordered
           # The burnt stack was the only one, so there is none left to
           # combine new incense with, and no GET by name for one (R-15).
           expect(DRCI).not_to have_received(:get_item?).with('incense', anything)
@@ -6758,6 +6762,7 @@ RSpec.describe TheurgyActions do
             # "incense" by name could take it and mix it in.
             it 'gets no stack by name, and says why, when the burnt incense could not be thrown away' do
               incense_to_buy(count: 5, target: 20)
+              allow(DRCI).to receive(:inside?).with('burnt incense', '#70001').and_return(true)
               allow(DRCI).to receive(:get_item?).with('burnt incense', anything) { $left_hand = 'some burnt incense' }
               allow(DRCI).to receive(:in_hands?).and_call_original
               allow(DRCI).to receive(:in_hands?).with('burnt incense') { !$left_hand.nil? }
@@ -6773,8 +6778,8 @@ RSpec.describe TheurgyActions do
               expect(DRCI).to have_received(:get_item?).with('#90001').once
               expect(DRC).to have_received(:bput).with('combine incense with incense', any_args).once
               expect(DRC).to have_received(:message).with(
-                "Theurgy: not combining the incense you bought: the burnt incense wasn't thrown away, and a GET of the " \
-                'incense by name could take it; it goes in as a stack of its own.'
+                "Theurgy: not combining the incense you bought: burnt incense may be in your traveler's pack " \
+                '(theurgy_supply_container), and a GET of the incense by name could take it; it goes in as a stack of its own.'
               ).once
             end
 
@@ -6785,6 +6790,7 @@ RSpec.describe TheurgyActions do
             # main and #8650 bought two.
             it 'counts nothing left and buys two stacks when the burnt stack got by name shows an id' do
               incense_to_buy(count: 7, target: 15)
+              allow(DRCI).to receive(:inside?).with('burnt incense', '#70001').and_return(true)
               allow(DRCI).to receive(:get_item?).with('burnt incense', anything) { hold('some burnt incense', '301', 'incense') }
               allow(DRCI).to receive(:dispose_trash) { let_go('#301') }
               allow(DRCI).to receive(:count_item_parts).with('#301').and_return(0)
@@ -6835,9 +6841,12 @@ RSpec.describe TheurgyActions do
             expect(DRC).to have_received(:bput).with('combine incense with incense', any_args).once
           end
 
-          # Copper was drawn as if the burnt stack were gone; kept, its parts
-          # already meet the target (a minimum of 30 over a target of 15).
-          it 'walks to no incense shop when the burnt stack it could not throw away already meets the target' do
+          # Copper was drawn as if the burnt stack were gone (a minimum of 30
+          # over a target of 15), and the burnt stack is thrown away only
+          # after the first purchase is put away (#8663), so the purchases
+          # match the copper: two stacks replace it. Kept, its parts still
+          # count.
+          it 'buys the stacks the copper was drawn for, and keeps the burnt stack it then cannot throw away' do
             actions.instance_variable_set(:@item_info, {
               'incense' => { name: 'incense', shop: incense_shop, stackable: true, parts: 10, count: 25, restock: true, target: 15 }
             })
@@ -6849,28 +6858,39 @@ RSpec.describe TheurgyActions do
 
             actions.buy_supplies
 
-            expect(actions).not_to have_received(:safe_walk_to)
-            expect(DRCT).not_to have_received(:buy_item)
+            expect(DRCT).to have_received(:buy_item).with(13_161, 'incense').twice
+            expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
+            expect(actions.instance_variable_get(:@item_info)['incense'][:count]).to eq(45)
           end
 
           # The burnt stack is thrown away so new incense doesn't combine with
           # it. Seven parts left, as "There are seven parts left of the burnt
           # incense." (14:53 run, log 13).
+          # Thrown away after the first stack bought is put away (#8663): the
+          # second stack combines with the first, got by its id, never by name.
           it 'puts the burnt incense back, says so and counts its parts, when it cannot be thrown away' do
             incense_to_buy(count: 7, target: 15)
             feed_shows(feed_item('80001', 'some burnt incense', parent: pack))
             allow(DRCI).to receive(:count_item_parts).with('#80001').and_return(7)
             merchant_sells('some incense', 'incense')
             allow(DRCI).to receive(:get_item?).with('#80001') { hold('some burnt incense', '80001', 'incense') }
+            allow(DRCI).to receive(:get_item?).with('#90001') { hold('some incense', '90001', 'incense') }
             allow(DRCI).to receive(:in_hands?).and_return(false)
             allow(DRCI).to receive(:in_hands?).with('#80001') { $hand_item_ids.values.any? { |_name, id| id == '80001' } }
             allow(DRCI).to receive(:get_item?).with('incense', '#70001').and_return(false)
+            allow(DRC).to receive(:bput).with('combine incense with incense', any_args) do
+              $left_hand = nil
+              $hand_item_ids.delete(:left)
+              'You combine'
+            end
 
             actions.buy_supplies
 
             expect(DRCI).to have_received(:put_away_item?).with('#80001', '#70001')
-            expect(DRCT).to have_received(:buy_item).once
-            expect(DRC).not_to have_received(:bput).with('combine incense with incense', any_args)
+            expect(DRCT).to have_received(:buy_item).twice
+            expect(DRCI).not_to have_received(:get_item?).with('incense', anything)
+            expect(DRC).to have_received(:bput).with('combine incense with incense', any_args).once
+            expect(actions.instance_variable_get(:@item_info)['incense'][:count]).to eq(27)
             expect(DRC).to have_received(:message).with(
               "Theurgy: couldn't throw away the burnt incense; it goes back in your traveler's pack (theurgy_supply_container)."
             )
@@ -10473,7 +10493,7 @@ RSpec.describe Theurgy do
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.29 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.30 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate
