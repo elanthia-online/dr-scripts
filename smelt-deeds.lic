@@ -35,8 +35,11 @@
                                               alloy deeds are skipped (add alloys to include); add dry to
                                               see the volumes
     ;smelt-deeds <material> pack refine       first refine (;smelt refine, one flux use a pass) every
-                                              piece below quality 99, then pack; a piece at 99 is never
-                                              refined. Refining loses some volume (8% from Q86 to Q99)
+                                              piece below quality 99, again until ANALYZE shows the top
+                                              tier (up to 4 passes; what every carried flask of flux
+                                              lacks for all of them is bought first), then pack; a piece
+                                              at 99 is never refined. Refining loses some volume (8% from
+                                              Q86 to Q99)
 
   e.g. ;smelt-deeds damite from=123456789 to=987654321
 
@@ -158,6 +161,17 @@ class SmeltDeeds
   # lose volume).
   TOP_QUALITY = 99
   FLUX_ORDER = 9 # borax flux at the crafting town's finisher-room
+  # Uses in a new flask of it: COUNT of one just bought reads "The borax flux
+  # has 50 uses remaining."
+  FLUX_USES = 50
+  # ANALYZE of a refined ingot: "This appears to be a type of refined metal ingot
+  # that is masterfully-crafted (13/13)." A Q99 ingot reads 13/13; a Q61 ingot
+  # refined once read "of outstanding quality (12/13)" and deeded Q95, so an
+  # ingot under the top tier is refined again.
+  # Anchored at the line start: a player quoting it ('Bob says, "This appears
+  # ...') is not the game's answer.
+  ANALYZE_TIER = %r{^This appears to be a type of .* that is .*\((\d+)/(\d+)\)}
+  MAX_REFINE_PASSES = 4
   # Before a run in a private forge: this many rental fees on hand if they can
   # be had (else one), for the rent and the hourly renewals ;smelt makes with
   # MARK NOTICE when the rental runs low.
@@ -444,6 +458,13 @@ class SmeltDeeds
     alloy?(text) || (ingot && !text.to_s.match?(PURE_INGOT))
   end
 
+  # @param lines [Array<String>, String] an ANALYZE of an ingot
+  # @return [Array(Integer, Integer), nil] its quality tier and the top tier (12, 13)
+  def self.analyze_tier(lines)
+    m = Array(lines).join("\n").match(ANALYZE_TIER)
+    m && [m[1].to_i, m[2].to_i]
+  end
+
   # The quality printed on a deed ("Quality:       86 (...)"), or nil.
   # @param text [String]
   # @return [Integer, nil]
@@ -535,6 +556,18 @@ class SmeltDeeds
   # @return [Boolean]
   def self.town_currency?(town)
     !get_data('town')&.[](town)&.[]('currency').nil?
+  end
+
+  # True when the container's name and noun hold every word of the setting's
+  # name for it ("duffel bag" names "a heavy silk duffel bag").
+  # @param item [Object, nil] inventory feed item
+  # @param name [String, nil] a container setting (crafting_container)
+  # @return [Boolean]
+  def self.names_container?(item, name)
+    return false if item.nil? || name.to_s.strip.empty?
+
+    text = label(item)
+    name.to_s.split.all? { |word| text.match?(/\b#{Regexp.escape(word)}\b/i) }
   end
 
   # @return [String] noun and name together, for matching
@@ -874,8 +907,8 @@ class SmeltDeeds
   def refine_groups(plan, pieces, settings)
     town = self.class.crafting_town(settings)
     # All the flux first: buying it means leaving the forge, which ingots at the
-    # feet rule out.
-    ensure_flux(town, plan.size)
+    # feet rule out. A low-quality piece can need up to MAX_REFINE_PASSES.
+    ensure_flux(town, plan.size * MAX_REFINE_PASSES)
     plan.each do |group|
       crucible = reach_crucible(town)
       finish('No crucible here (no room object and none in the room description). Stopping.') unless crucible
@@ -886,7 +919,7 @@ class SmeltDeeds
         in_hand = pack_to_hand(piece, full_ok: true)
         finish("##{in_hand} did not go in the crucible. Stopping.") unless put_in_crucible(in_hand, crucible, n)
       end
-      ingot = smelt_crucible(refine: true)
+      ingot = refine_to_top(smelt_crucible(refine: true), crucible)
       vol = count_ingot(ingot.id) || finish("Could not COUNT the refined ingot ##{ingot.id}. Stopping.")
       echo "Refined #{group.map { |p| p[:vol] }.join(' + ')} = #{group.sum { |p| p[:vol] }} volumes into ##{ingot.id}: #{vol} volumes."
       group.each { |p| pieces.delete(p) }
@@ -894,11 +927,42 @@ class SmeltDeeds
     end
   end
 
-  # Makes sure a flux with enough uses is carried; buys one at the crafting
-  # town's finisher-room (order FLUX_ORDER) otherwise. ;smelt refine stops with
-  # "Missing Flux" and the crucible unsmelted when there is none. The flux is
-  # counted and stowed with the setup's containers (plain get_settings, not
-  # settings=), where ;smelt looks for it.
+  # Refines the ingot again (back into the empty crucible) until ANALYZE puts it
+  # in the top quality tier, at most MAX_REFINE_PASSES in all. Each pass loses
+  # volume, so it stops as soon as the tier is reached.
+  # @param ingot [Object] the refined ingot in hand
+  # @param crucible [String] reach_crucible
+  # @return [Object] the ingot in hand
+  def refine_to_top(ingot, crucible)
+    passes = 1
+    loop do
+      finish('No ingot in hand after refining. Stopping.') unless ingot
+      tier, top = self.class.analyze_tier(analyze_ingot(ingot.id))
+      finish("Could not read the quality of the refined ingot ##{ingot.id} (ANALYZE). Stopping.") unless tier
+      echo "Refined ingot ##{ingot.id}: quality tier #{tier}/#{top} after #{passes} pass(es)."
+      return ingot if tier >= top
+
+      finish("Ingot ##{ingot.id} is still at tier #{tier}/#{top} after #{passes} refines. Stopping.") if passes >= MAX_REFINE_PASSES
+      finish("The ingot ##{ingot.id} did not go back in the crucible. Stopping.") unless put_in_crucible(ingot.id, crucible, 0)
+      ingot = smelt_crucible(refine: true)
+      passes += 1
+    end
+  end
+
+  # @param id [String] the ingot
+  # @return [Array<String>] the lines of an ANALYZE of the ingot
+  def analyze_ingot(id)
+    lines = Lich::Util.issue_command("analyze ##{id}", /You analyze|This appears to be/, /Roundtime/, timeout: 15, usexml: false) || []
+    waitrt?
+    lines.map { |l| l.to_s.gsub(/<[^>]*>/, '').strip }
+  end
+
+  # Makes sure the flux carried has enough uses; buys flasks at the crafting
+  # town's finisher-room (order FLUX_ORDER) until their uses add up to `need`.
+  # A used-up flask is gone, so ;smelt goes on to the next one. ;smelt refine
+  # stops with "Missing Flux" and the crucible unsmelted when there is none.
+  # The flux is counted and stowed with the setup's containers (plain
+  # get_settings, not settings=), where ;smelt looks for it.
   # @param town [String] the crafting town
   # @param need [Integer] flux uses needed (one a refine pass)
   # @return [void]
@@ -908,21 +972,84 @@ class SmeltDeeds
     return if uses >= need
 
     room = get_data('crafting')['blacksmithing'][town]&.[]('finisher-room') || finish("No flux and no finisher-room known for #{town}. Stopping.")
-    echo "Flux has #{uses} use(s) for #{need} refine(s); ordering borax flux."
-    DRCT.order_item(room, FLUX_ORDER)
-    flux = held_items.find { |h| h.noun.to_s == 'flux' } || finish('Could not order flux (no coins or shop unreachable). Stopping.')
-    DRCC.stow_crafting_item(flux.name, settings.crafting_container, settings.forging_belt) || DRCI.stow_item?("##{flux.id}")
-    flux_out_of_hand
+    # Each flask adds FLUX_USES; one more order than that covers a short flask.
+    ((need - uses).fdiv(FLUX_USES).ceil + 1).times do
+      echo "Flux has #{uses} use(s) for #{need} refine pass(es); ordering borax flux."
+      DRCT.order_item(room, FLUX_ORDER)
+      flux = held_items.find { |h| h.noun.to_s == 'flux' } || finish('Could not order flux (no coins or shop unreachable). Stopping.')
+      got = count_flux("##{flux.id}")
+      DRCC.stow_crafting_item(flux.name, settings.crafting_container, settings.forging_belt) || DRCI.stow_item?("##{flux.id}")
+      flux_out_of_hand
+      # Not in the inventory feed, which was read at the start: a later metal counts it by id.
+      (@bought_flux ||= []) << { id: flux.id.to_s, name: flux.name }
+      finish("Could not COUNT the new flux ##{flux.id}. Stopping.") if got.zero?
+      uses += got
+      return if uses >= need
+    end
+    finish("Flux has #{uses} use(s) for #{need} refine pass(es) after ordering. Stopping.")
   end
 
+  # @param ref [String] "my flux" or "#<id>"
+  # @return [Integer] the uses COUNT reports (0 for no answer)
+  def count_flux(ref)
+    DRC.bput("count #{ref}", /(\d+) uses?/, /^What were you/, /^I could not/)[/(\d+) uses?/, 1].to_i
+  end
+
+  # Adds up the uses of every flask of flux ;smelt can get: a used-up flask is
+  # gone, and ;smelt's GET MY FLUX then takes the next one. Each flask the
+  # inventory feed lists (only those in the crafting container when
+  # crafting_items_in_container lists flux, as ;smelt then gets it from there),
+  # and each bought this run, is got, counted and put back by id. With none of
+  # those, or flux on the forging belt (;smelt unties that one first, and a
+  # tied item can't be got by id), the one flask ;smelt takes is got by name.
   # @param settings [OpenStruct] the setup's (get_settings), as ;smelt reads
-  # @return [Integer] the uses COUNT reports for the carried flux (0 for none)
+  # @return [Integer] the uses COUNT reports for them (0 for none)
   def flux_uses(settings)
+    flasks = carried_flux(settings)
+    return flux_uses_by_name(settings) if flasks.empty? || Array(settings.forging_belt&.[]('items')).any? { |i| i.to_s =~ /\bflux\b/i }
+
+    flasks.sum { |flask| count_carried_flux(flask, settings) }
+  end
+
+  # @param settings [OpenStruct]
+  # @return [Array<Hash>] :id and :parent (a feed flask) or :name (bought this run)
+  def carried_flux(settings)
+    in_bag = Array(settings.crafting_items_in_container).include?('flux')
+    listed = @items.select do |i|
+      i.noun.to_s == 'flux' && self.class.reachable?(i, @by_id) && !self.class.in_eddy?(i, @by_id) &&
+        (!in_bag || self.class.names_container?(@by_id[i.parent_id.to_s], settings.crafting_container))
+    end
+    listed.map { |i| { id: i.id.to_s, parent: i.parent_id.to_s } } + Array(@bought_flux)
+  end
+
+  # Gets a flask by id (from its container, as get_deed does), counts it and
+  # puts it back where it was (a bought one into the crafting container).
+  # @param flask [Hash] carried_flux
+  # @param settings [OpenStruct]
+  # @return [Integer] its uses (0 when it can't be got: used up and gone)
+  def count_carried_flux(flask, settings)
+    ref = "##{flask[:id]}"
+    got = DRCI.get_item?(ref) || (flask[:parent] && DRCI.get_item?(ref, "in ##{flask[:parent]}"))
+    return 0 unless got
+
+    uses = count_flux(ref)
+    if flask[:parent]
+      put_back(flask[:id], flask[:parent])
+    else
+      DRCC.stow_crafting_item(flask[:name], settings.crafting_container, settings.forging_belt) || DRCI.stow_item?(ref)
+    end
+    flux_out_of_hand
+    uses
+  end
+
+  # @param settings [OpenStruct]
+  # @return [Integer] the uses COUNT reports for the flask ;smelt gets by name (0 for none)
+  def flux_uses_by_name(settings)
     # skip_exit: with no flux, DRCC says so and returns false instead of
     # stopping the script, and the caller orders some.
     return 0 unless DRCC.get_crafting_item('flux', settings.crafting_container, settings.crafting_items_in_container, settings.forging_belt, true)
 
-    uses = DRC.bput('count my flux', /(\d+) uses?/, /^What were you/, /^I could not/)[/(\d+) uses?/, 1].to_i
+    uses = count_flux('my flux')
     DRCC.stow_crafting_item('flux', settings.crafting_container, settings.forging_belt)
     flux_out_of_hand
     uses

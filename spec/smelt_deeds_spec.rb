@@ -742,6 +742,7 @@ RSpec.describe SmeltDeeds do
       ingot = obj.new(id: '900', noun: 'ingot', name: 'platinum ingot')
       allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, pack_to_hand: '5', put_in_crucible: true, held_items: [ingot])
       %i[ensure_flux put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
+      allow(smelter).to receive(:analyze_ingot).and_return(['This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).'])
       expect(DRC).to receive(:wait_for_script_to_complete).with('smelt', ['refine']).once
       allow(smelter).to receive(:count_ingot).with('900').and_return(181)
       expect(DRCI).to receive(:stow_item?).with('#900').and_return(true)
@@ -750,7 +751,8 @@ RSpec.describe SmeltDeeds do
       expect(pieces.map { |p| [p[:vol], p[:quality]] }).to contain_exactly([88, 99], [181, 99])
       expect(pieces.find { |p| p[:vol] == 181 }[:id]).to eq('900')
       expect(smelter.instance_variable_get(:@loose)).to eq('900' => 181)
-      expect(smelter).to have_received(:ensure_flux).with(anything, 1).once
+      # One crucible: flux for every pass refine_to_top allows.
+      expect(smelter).to have_received(:ensure_flux).with(anything, 4).once
     end
 
     it 'deeds a refined ingot too heavy to stow, and keeps the deed as the piece' do
@@ -758,6 +760,7 @@ RSpec.describe SmeltDeeds do
       ingot = obj.new(id: '900', noun: 'ingot', name: 'platinum ingot')
       allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, pack_to_hand: '5', put_in_crucible: true, held_items: [ingot], count_ingot: 92)
       %i[ensure_flux put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
+      allow(smelter).to receive(:analyze_ingot).and_return(['This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).'])
       allow(DRC).to receive(:wait_for_script_to_complete)
       allow(DRCI).to receive(:stow_item?).and_return(false)
       expect(smelter).to receive(:deed_ingot).and_return('D1')
@@ -1124,6 +1127,103 @@ RSpec.describe SmeltDeeds do
     end
   end
 
+  describe 'refine_groups checks every refined ingot' do
+    it 'sends each refined ingot through refine_to_top before keeping it' do
+      smelter = SmeltDeeds.new(%w[haralun pack refine])
+      ingot = obj.new(id: '900', noun: 'ingot', name: 'haralun ingot')
+      better = obj.new(id: '901', noun: 'ingot', name: 'haralun ingot')
+      pieces = [{ deed: :a, vol: 210, quality: 61 }]
+      allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, pack_to_hand: '5', put_in_crucible: true, smelt_crucible: ingot)
+      %i[ensure_flux put_away_packet].each { |m| allow(smelter).to receive(m) }
+      expect(smelter).to receive(:refine_to_top).with(ingot, '#1').and_return(better)
+      allow(smelter).to receive(:count_ingot).with('901').and_return(160)
+      allow(smelter).to receive(:keep_piece).with('901', 160, quality: 99).and_return({ id: '901', vol: 160 })
+      smelter.send(:refine_groups, SmeltDeeds.refine_plan(pieces), pieces, OpenStruct.new)
+      expect(pieces).to eq([{ id: '901', vol: 160 }])
+    end
+  end
+
+  describe '.analyze_tier' do
+    it 'reads the quality tier and the top tier from an ANALYZE of a refined ingot' do
+      top = ['You analyze every minute detail of the platinum ingot and smile knowingly to yourself (6/6).',
+             'This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).',
+             'The ingot is a very easy piece to make (2/12).']
+      expect(SmeltDeeds.analyze_tier(top)).to eq([13, 13])
+      expect(SmeltDeeds.analyze_tier(['This appears to be a type of refined metal ingot that is of outstanding quality (12/13).'])).to eq([12, 13])
+      expect(SmeltDeeds.analyze_tier(['You analyze every minute detail of the platinum ingot and smile knowingly to yourself (6/6).'])).to be_nil
+    end
+
+    # Every form of the line in the logs since 2026-06 (lq, 152 lines).
+    it 'reads every tier line the game has sent' do
+      {
+        'masterfully-crafted (13/13)' => [13, 13], 'of outstanding quality (12/13)' => [12, 13],
+        'of exceptional quality (11/13)' => [11, 13], 'of superior quality (10/13)' => [10, 13],
+        'finely-crafted (9/13)' => [9, 13], 'well-crafted (8/13)' => [8, 13], 'about average in quality (6/13)' => [6, 13]
+      }.each do |grade, tier|
+        expect(SmeltDeeds.analyze_tier(["This appears to be a type of refined metal ingot that is #{grade}."])).to eq(tier)
+      end
+    end
+
+    it 'takes the game\'s line, not a player quoting one just before it' do
+      lines = ['Bob says, "This appears to be a type of refined metal ingot that is masterfully-crafted (13/13)."',
+               'You analyze every minute detail of the platinum ingot and smile knowingly to yourself (6/6).',
+               'This appears to be a type of refined metal ingot that is of outstanding quality (12/13).']
+      expect(SmeltDeeds.analyze_tier(lines)).to eq([12, 13])
+    end
+  end
+
+  describe '#refine_to_top' do
+    let(:smelter) { SmeltDeeds.new(%w[haralun pack refine]) }
+    let(:ingot) { obj.new(id: '900', noun: 'ingot', name: 'haralun ingot') }
+    let(:tier12) { ['This appears to be a type of refined metal ingot that is of outstanding quality (12/13).'] }
+    let(:tier13) { ['This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).'] }
+
+    it 'refines again while ANALYZE shows it under the top tier (a Q61 ingot came out Q95, 12/13)' do
+      second = obj.new(id: '901', noun: 'ingot', name: 'haralun ingot')
+      allow(smelter).to receive(:analyze_ingot).and_return(tier12, tier13)
+      expect(smelter).to receive(:put_in_crucible).with('900', '#1', 0).and_return(true)
+      expect(smelter).to receive(:smelt_crucible).with(refine: true).once.and_return(second)
+      expect(smelter.send(:refine_to_top, ingot, '#1')).to eq(second)
+    end
+
+    it 'adds no pass to an ingot already in the top tier' do
+      allow(smelter).to receive(:analyze_ingot).and_return(tier13)
+      expect(smelter).not_to receive(:smelt_crucible)
+      expect(smelter.send(:refine_to_top, ingot, '#1')).to eq(ingot)
+    end
+
+    it 'stops after the most passes allowed still under the top tier' do
+      allow(smelter).to receive(:analyze_ingot).and_return(tier12)
+      allow(smelter).to receive(:put_in_crucible).and_return(true)
+      allow(smelter).to receive(:smelt_crucible).and_return(ingot)
+      expect { smelter.send(:refine_to_top, ingot, '#1') }.to raise_error(SystemExit)
+      expect(smelter).to have_received(:smelt_crucible).exactly(3).times
+    end
+
+    it 'stops when ANALYZE gives no tier' do
+      allow(smelter).to receive(:analyze_ingot).and_return(['You analyze every minute detail of the platinum ingot and smile knowingly to yourself (6/6).'])
+      expect(smelter).not_to receive(:smelt_crucible)
+      expect { smelter.send(:refine_to_top, ingot, '#1') }.to raise_error(SystemExit)
+    end
+
+    it 'stops when the ingot will not go back in the crucible' do
+      allow(smelter).to receive(:analyze_ingot).and_return(tier12)
+      allow(smelter).to receive(:put_in_crucible).and_return(false)
+      expect(smelter).not_to receive(:smelt_crucible)
+      expect { smelter.send(:refine_to_top, ingot, '#1') }.to raise_error(SystemExit)
+    end
+  end
+
+  describe '#analyze_ingot' do
+    it 'returns the ANALYZE lines without their XML' do
+      smelter = SmeltDeeds.new(%w[haralun pack refine])
+      allow(Lich::Util).to receive(:issue_command).with('analyze #900', any_args)
+                                                  .and_return(['<pushBold/>This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).<popBold/> '])
+      allow(smelter).to receive(:waitrt?)
+      expect(smelter.send(:analyze_ingot, '900')).to eq(['This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).'])
+    end
+  end
+
   describe 'pack refine dry' do
     it 'shows the refine crucibles and stops before tapping or refining anything' do
       smelter = SmeltDeeds.new(%w[platinum pack refine dry])
@@ -1212,6 +1312,7 @@ RSpec.describe SmeltDeeds do
       pieces = [{ deed: deed, vol: 210, quality: 87 }]
       allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, put_in_crucible: true, held_items: [ingot], count_ingot: 193)
       %i[ensure_flux put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
+      allow(smelter).to receive(:analyze_ingot).and_return(['This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).'])
       allow(DRC).to receive(:wait_for_script_to_complete)
       allow(DRCI).to receive(:stow_item?).and_return(true)
       expect(smelter).to receive(:pack_to_hand).with(pieces.first, full_ok: true).and_return('5')
@@ -1222,6 +1323,12 @@ RSpec.describe SmeltDeeds do
   describe '#ensure_flux' do
     let(:smelter) { SmeltDeeds.new(%w[platinum pack refine]) }
     let(:settings) { OpenStruct.new(crafting_container: 'duffel bag') }
+
+    # No flux in the inventory feed: the flask ;smelt takes is got by name.
+    before do
+      smelter.instance_variable_set(:@items, [])
+      smelter.instance_variable_set(:@by_id, {})
+    end
 
     it 'counts no flux when DRCC finds none, asking it not to stop the script (skip_exit)' do
       expect(DRCC).to receive(:get_crafting_item).with('flux', 'duffel bag', nil, nil, true).and_return(false)
@@ -1249,6 +1356,89 @@ RSpec.describe SmeltDeeds do
 
     before { allow(smelter).to receive(:get_settings).and_return(settings) }
 
+    describe 'with flasks in the inventory feed' do
+      let(:bag) { item.new(id: '10', noun: 'bag', name: 'heavy silk duffel bag', relation: 'worn') }
+      let(:pack) { item.new(id: '20', noun: 'pack', name: "scuffed traveler's pack", relation: 'worn') }
+      let(:flasks) { %w[71 72 73].map { |id| item.new(id: id, noun: 'flux', name: 'borax flux', parent_id: '10') } }
+
+      def feed(smelter, items)
+        smelter.instance_variable_set(:@items, items)
+        smelter.instance_variable_set(:@by_id, items.to_h { |i| [i.id.to_s, i] })
+      end
+
+      before do
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(smelter).to receive(:put_back)
+        allow(smelter).to receive(:held_items).and_return([])
+      end
+
+      # The review's case: three full flasks and a plan needing 120 uses buy nothing.
+      it 'adds up every carried flask, each got, counted and put back by id' do
+        feed(smelter, [bag] + flasks)
+        allow(DRC).to receive(:bput).with(/\Acount #7[123]\z/, any_args).and_return('The borax flux has 50 uses remaining.')
+        %w[71 72 73].each { |id| expect(smelter).to receive(:put_back).with(id, '10') }
+        expect(DRCC).not_to receive(:get_crafting_item)
+        expect(DRCT).not_to receive(:order_item)
+        smelter.send(:ensure_flux, 'Crossing', 120)
+      end
+
+      it 'counts a flask it can no longer get (used up and gone) as none' do
+        feed(smelter, [bag] + flasks)
+        allow(DRCI).to receive(:get_item?).with('#71').and_return(false)
+        allow(DRCI).to receive(:get_item?).with('#71', 'in #10').and_return(false)
+        allow(DRC).to receive(:bput).with(/\Acount #7[23]\z/, any_args).and_return('The borax flux has 50 uses remaining.')
+        expect(DRC).not_to receive(:bput).with('count #71', any_args)
+        expect(smelter.send(:flux_uses, settings)).to eq(100)
+      end
+
+      it 'counts only the flasks in the crafting container when crafting_items_in_container lists flux' do
+        settings.crafting_items_in_container = %w[flux bellows]
+        elsewhere = item.new(id: '74', noun: 'flux', name: 'borax flux', parent_id: '20')
+        feed(smelter, [bag, pack, flasks[0], elsewhere])
+        allow(DRC).to receive(:bput).with('count #71', any_args).and_return('The borax flux has 50 uses remaining.')
+        expect(DRCI).not_to receive(:get_item?).with('#74')
+        expect(smelter.send(:flux_uses, settings)).to eq(50)
+      end
+
+      it 'counts a flask bought for an earlier metal by id, though the feed read at the start lacks it' do
+        feed(smelter, [bag])
+        smelter.instance_variable_set(:@bought_flux, [{ id: '77', name: 'borax flux' }])
+        allow(DRC).to receive(:bput).with('count #77', any_args).and_return('The borax flux has 46 uses remaining.')
+        expect(DRCC).to receive(:stow_crafting_item).with('borax flux', 'duffel bag', nil).and_return(true)
+        expect(smelter.send(:flux_uses, settings)).to eq(46)
+      end
+
+      it 'stops when a counted flask could not be put back' do
+        feed(smelter, [bag, flasks[0]])
+        allow(DRC).to receive(:bput).with('count #71', any_args).and_return('The borax flux has 50 uses remaining.')
+        allow(smelter).to receive(:held_items).and_return([obj.new(id: '71', noun: 'flux', name: 'borax flux')])
+        expect { smelter.send(:flux_uses, settings) }.to raise_error(SystemExit)
+        expect(displayed_messages).to include('Could not put the flux (#71) away; it is still in hand. Stopping.')
+      end
+
+      # ;smelt unties belt flux first, and a tied item can't be got by id.
+      it 'gets the flask by name, as ;smelt does, when the forging belt holds flux' do
+        settings.forging_belt = { 'name' => 'forging belt', 'items' => ['borax flux', 'tongs'] }
+        feed(smelter, [bag] + flasks)
+        expect(DRCC).to receive(:get_crafting_item).and_return(true)
+        allow(DRC).to receive(:bput).with('count my flux', any_args).and_return('The borax flux has 47 uses remaining.')
+        allow(DRCC).to receive(:stow_crafting_item).and_return(true)
+        expect(smelter.send(:flux_uses, settings)).to eq(47)
+      end
+    end
+
+    it 'remembers each flask it buys, for a later metal to count' do
+      allow(smelter).to receive(:flux_uses).and_return(1)
+      $test_data.crafting = { 'blacksmithing' => { 'Crossing' => { 'finisher-room' => 8775 } } }
+      flux = obj.new(id: '77', noun: 'flux', name: 'borax flux')
+      allow(DRCT).to receive(:order_item)
+      allow(smelter).to receive(:held_items).and_return([flux], [])
+      allow(DRC).to receive(:bput).with('count #77', any_args).and_return('The borax flux has 50 uses remaining.')
+      allow(DRCC).to receive(:stow_crafting_item).and_return(true)
+      smelter.send(:ensure_flux, 'Crossing', 2)
+      expect(smelter.instance_variable_get(:@bought_flux)).to eq([{ id: '77', name: 'borax flux' }])
+    end
+
     it 'buys nothing while the flux has the uses needed' do
       allow(smelter).to receive(:flux_uses).and_return(2)
       expect(DRCT).not_to receive(:order_item)
@@ -1262,6 +1452,8 @@ RSpec.describe SmeltDeeds do
       expect(DRCT).to receive(:order_item).with(8775, 9)
       # In hand once bought; gone once stowed.
       allow(smelter).to receive(:held_items).and_return([flux], [])
+      # DR-Cithrin/2026/12/2026-12-04_10-04-56.xml:10638, a flask just bought.
+      allow(DRC).to receive(:bput).with('count #77', any_args).and_return('The borax flux has 50 uses remaining.')
       expect(DRCC).to receive(:stow_crafting_item).with('borax flux', 'duffel bag', nil).and_return(true)
       smelter.send(:ensure_flux, 'Crossing', 2)
     end
@@ -1272,10 +1464,59 @@ RSpec.describe SmeltDeeds do
       flux = obj.new(id: '77', noun: 'flux', name: 'borax flux')
       allow(DRCT).to receive(:order_item)
       allow(smelter).to receive(:held_items).and_return([flux])
+      allow(DRC).to receive(:bput).with('count #77', any_args).and_return('The borax flux has 50 uses remaining.')
       allow(DRCC).to receive(:stow_crafting_item).and_return(false)
       allow(DRCI).to receive(:stow_item?).and_return(false)
       expect { smelter.send(:ensure_flux, 'Crossing', 2) }.to raise_error(SystemExit)
       expect(displayed_messages).to include('Could not put the flux (#77) away; it is still in hand. Stopping.')
+    end
+
+    # The review's case: one crucible, two uses left, an ingot that needs a third pass.
+    it 'orders flux for one crucible when the carried flux has two uses left' do
+      allow(smelter).to receive(:flux_uses).and_return(2)
+      $test_data.crafting = { 'blacksmithing' => { 'Crossing' => { 'finisher-room' => 8775 } } }
+      flux = obj.new(id: '77', noun: 'flux', name: 'borax flux')
+      allow(smelter).to receive(:held_items).and_return([flux], [])
+      allow(DRC).to receive(:bput).with('count #77', any_args).and_return('The borax flux has 50 uses remaining.')
+      allow(DRCC).to receive(:stow_crafting_item).and_return(true)
+      expect(DRCT).to receive(:order_item).with(8775, 9).once
+      smelter.send(:ensure_flux, 'Crossing', SmeltDeeds::MAX_REFINE_PASSES)
+    end
+
+    it 'orders flasks until their uses cover the plan' do
+      allow(smelter).to receive(:flux_uses).and_return(3)
+      $test_data.crafting = { 'blacksmithing' => { 'Crossing' => { 'finisher-room' => 8775 } } }
+      flasks = %w[77 78 79].map { |id| obj.new(id: id, noun: 'flux', name: 'borax flux') }
+      allow(smelter).to receive(:held_items).and_return([flasks[0]], [], [flasks[1]], [], [flasks[2]], [])
+      allow(DRC).to receive(:bput).with(/\Acount #7[789]\z/, any_args).and_return('The borax flux has 50 uses remaining.')
+      allow(DRCC).to receive(:stow_crafting_item).and_return(true)
+      expect(DRCT).to receive(:order_item).with(8775, 9).exactly(3).times
+      smelter.send(:ensure_flux, 'Crossing', 30 * SmeltDeeds::MAX_REFINE_PASSES)
+    end
+
+    it 'stops, with the new flask stowed, when its COUNT gets no answer' do
+      allow(smelter).to receive(:flux_uses).and_return(0)
+      $test_data.crafting = { 'blacksmithing' => { 'Crossing' => { 'finisher-room' => 8775 } } }
+      flux = obj.new(id: '77', noun: 'flux', name: 'borax flux')
+      allow(smelter).to receive(:held_items).and_return([flux], [])
+      allow(DRC).to receive(:bput).with('count #77', any_args).and_return('')
+      expect(DRCC).to receive(:stow_crafting_item).with('borax flux', 'duffel bag', nil).and_return(true)
+      expect(DRCT).to receive(:order_item).once
+      expect { smelter.send(:ensure_flux, 'Crossing', 4) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include('Could not COUNT the new flux #77. Stopping.')
+    end
+
+    it 'stops after a bounded number of orders when the flasks come short' do
+      allow(smelter).to receive(:flux_uses).and_return(0)
+      $test_data.crafting = { 'blacksmithing' => { 'Crossing' => { 'finisher-room' => 8775 } } }
+      flux = obj.new(id: '77', noun: 'flux', name: 'borax flux')
+      allow(smelter).to receive(:held_items).and_return(*([[flux], []] * 4))
+      allow(DRC).to receive(:bput).with('count #77', any_args).and_return('The borax flux has 20 uses remaining.')
+      allow(DRCC).to receive(:stow_crafting_item).and_return(true)
+      # 120 uses: ceil(120 / 50) + 1 = 4 orders, 80 uses.
+      expect(DRCT).to receive(:order_item).exactly(4).times
+      expect { smelter.send(:ensure_flux, 'Crossing', 120) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include('Flux has 80 use(s) for 120 refine pass(es) after ordering. Stopping.')
     end
 
     # ;smelt reads the setup's containers, whatever settings= smelt-deeds runs with.
@@ -1287,6 +1528,7 @@ RSpec.describe SmeltDeeds do
       allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, pack_to_hand: '5', put_in_crucible: true,
                                          held_items: [ingot], count_ingot: 92)
       %i[put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
+      allow(smelter).to receive(:analyze_ingot).and_return(['This appears to be a type of refined metal ingot that is masterfully-crafted (13/13).'])
       allow(DRC).to receive(:wait_for_script_to_complete)
       allow(DRCI).to receive(:stow_item?).and_return(true)
       expect(DRCC).to receive(:get_crafting_item).with('flux', 'duffel bag', nil, nil, true).and_return(true)
