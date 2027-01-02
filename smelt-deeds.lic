@@ -56,8 +56,10 @@
   belongs to that metal (a yellow gold nugget is not gold). Deeds inside a
   register, a vault, a bucket, another deed or a container within the eddy are
   left alone, as are deeds in hand. Ingot deeds are not smelted again by the
-  plain run. The new ingot deeds are never smelted again in the same run. A deed
-  got from the eddy and put back is stowed instead (the eddy takes nothing
+  plain run. The new ingot deeds are not smelted again in the same run, but for
+  one pack made for a loose ingot too heavy to stow: pack taps that deed again
+  when it needs the piece, waiting up to 10 minutes for it to be old enough. A
+  deed got from the eddy and put back is stowed instead (the eddy takes nothing
   back), and is got from there afterwards.
 
   Each round:
@@ -790,6 +792,8 @@ class SmeltDeeds
 
     if pile.size <= 1
       deed_lone_piece(pile.first)
+      # A refined ingot deeded in refine_groups leaves the packet in hand.
+      put_away_packet
       return echo('pack: nothing to do.')
     end
 
@@ -814,10 +818,8 @@ class SmeltDeeds
         deed_ingot
         total -= vol
       else
-        finish("Could not stow the #{vol}-volume ingot ##{ingot.id}. Stopping.") unless DRCI.stow_item?("##{ingot.id}")
         echo "Ingot of #{vol} volumes (short of #{target}) goes back in the pile."
-        @loose[ingot.id.to_s] = vol
-        pile << { id: ingot.id.to_s, vol: vol, cuttable: true }
+        pile << keep_piece(ingot.id, vol)
         pile.sort_by! { |p| -p[:vol] }
       end
     end
@@ -852,10 +854,8 @@ class SmeltDeeds
       ingot = smelt_crucible(refine: true)
       vol = count_ingot(ingot.id) || finish("Could not COUNT the refined ingot ##{ingot.id}. Stopping.")
       echo "Refined #{group.map { |p| p[:vol] }.join(' + ')} = #{group.sum { |p| p[:vol] }} volumes into ##{ingot.id}: #{vol} volumes."
-      finish("Could not stow the refined #{vol}-volume ingot ##{ingot.id}. Stopping.") unless DRCI.stow_item?("##{ingot.id}")
-      @loose[ingot.id.to_s] = vol
       group.each { |p| pieces.delete(p) }
-      pieces << { id: ingot.id.to_s, vol: vol, cuttable: true, quality: TOP_QUALITY }
+      pieces << keep_piece(ingot.id, vol, quality: TOP_QUALITY)
     end
   end
 
@@ -942,9 +942,7 @@ class SmeltDeeds
         need = target - vol
         in_id, rest_id, rest_vol = cut_ingot(in_hand, piece[:vol], need)
         finish("The cut ingot ##{in_id} did not go in the crucible. Stopping.") unless put_in_crucible(in_id, crucible, pieces)
-        finish("Could not stow the cut-off ingot ##{rest_id}. Stopping.") unless DRCI.stow_item?("##{rest_id}")
-        @loose[rest_id.to_s] = rest_vol
-        pile << { id: rest_id, vol: rest_vol, cuttable: true }
+        pile << keep_piece(rest_id, rest_vol)
         pile.sort_by! { |p| -p[:vol] }
         vol += need
       else
@@ -1343,7 +1341,7 @@ class SmeltDeeds
   end
 
   # Deeds the ingot ;smelt left in hand and puts the deed away.
-  # @return [void]
+  # @return [String] id of the deed made
   def deed_ingot
     ingot = held_items.find { |h| h.noun.to_s == 'ingot' }
     finish('No ingot in hand after smelting. Stopping.') unless ingot
@@ -1359,6 +1357,34 @@ class SmeltDeeds
     finish("No deed in hand after deeding the ingot ##{ingot.id}. Stopping.") unless deed
     put_back(deed.id, @dest)
     @counts[:deeded] += 1
+    deed.id.to_s
+  end
+
+  # A pile piece for a deed made during the run (refined, or an ingot too heavy
+  # to stow); it can be tapped 10 minutes after it was made (tap_waiting).
+  # @param deed_id [String]
+  # @param vol [Integer]
+  # @param quality [Integer, nil]
+  # @return [Hash]
+  def deeded_piece(deed_id, vol, quality: nil)
+    { deed: OpenStruct.new(id: deed_id, name: "a deed (##{deed_id})", parent_id: @dest), vol: vol, cuttable: true,
+      quality: quality }.compact
+  end
+
+  # Keeps a loose ingot for a later crucible: stowed; else, too heavy to carry,
+  # deeded (a deed weighs next to nothing).
+  # @param id [String] the ingot in hand
+  # @param vol [Integer]
+  # @param quality [Integer, nil]
+  # @return [Hash] the pile piece
+  def keep_piece(id, vol, quality: nil)
+    if DRCI.stow_item?("##{id}")
+      @loose[id.to_s] = vol
+      return { id: id.to_s, vol: vol, cuttable: true, quality: quality }.compact
+    end
+
+    echo "Could not stow the #{vol}-volume ingot ##{id} (too heavy?); deeding it instead."
+    deeded_piece(deed_ingot, vol, quality: quality)
   end
 
   # Holds a deed packet: the one in use, the next carried one, or a large one

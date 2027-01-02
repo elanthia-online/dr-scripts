@@ -753,15 +753,53 @@ RSpec.describe SmeltDeeds do
       expect(smelter).to have_received(:ensure_flux).with(anything, 1).once
     end
 
-    it 'stops when the refined ingot cannot be stowed' do
+    it 'deeds a refined ingot too heavy to stow, and keeps the deed as the piece' do
       pieces = [{ deed: :a, vol: 100, quality: 89 }]
       ingot = obj.new(id: '900', noun: 'ingot', name: 'platinum ingot')
       allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, pack_to_hand: '5', put_in_crucible: true, held_items: [ingot], count_ingot: 92)
       %i[ensure_flux put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
       allow(DRC).to receive(:wait_for_script_to_complete)
       allow(DRCI).to receive(:stow_item?).and_return(false)
-      expect { smelter.send(:refine_groups, SmeltDeeds.refine_plan(pieces), pieces, settings) }.to raise_error(SystemExit)
-      expect(displayed_messages).to include(a_string_starting_with('Could not stow the refined 92-volume ingot #900'))
+      expect(smelter).to receive(:deed_ingot).and_return('D1')
+      smelter.send(:refine_groups, SmeltDeeds.refine_plan(pieces), pieces, settings)
+      expect(pieces.map { |p| [p[:deed].id, p[:vol], p[:quality]] }).to eq([['D1', 92, 99]])
+    end
+  end
+
+  describe '#keep_piece' do
+    let(:smelter) { SmeltDeeds.new(%w[platinum pack]) }
+
+    before { smelter.instance_variable_set(:@loose, {}) }
+
+    it 'stows a loose ingot it can carry and keeps it as a loose piece' do
+      allow(DRCI).to receive(:stow_item?).with('#50').and_return(true)
+      expect(smelter).not_to receive(:deed_ingot)
+      expect(smelter.send(:keep_piece, '50', 120)).to eq(id: '50', vol: 120, cuttable: true)
+      expect(smelter.instance_variable_get(:@loose)).to eq('50' => 120)
+    end
+
+    it 'deeds an ingot too heavy to stow, and keeps the deed as the piece' do
+      allow(DRCI).to receive(:stow_item?).with('#50').and_return(false)
+      smelter.instance_variable_set(:@dest, '4242')
+      expect(smelter).to receive(:deed_ingot).and_return('9001')
+      piece = smelter.send(:keep_piece, '50', 193, quality: 99)
+      expect(piece).to include(vol: 193, cuttable: true, quality: 99)
+      expect(piece[:deed]).to have_attributes(id: '9001', parent_id: '4242')
+      expect(smelter.instance_variable_get(:@loose)).to be_empty
+    end
+  end
+
+  describe '#deed_ingot' do
+    it 'returns the id of the deed it made' do
+      smelter = SmeltDeeds.new(%w[platinum pack])
+      smelter.instance_variable_set(:@counts, Hash.new(0))
+      ingot = obj.new(id: '900', noun: 'ingot', name: 'platinum ingot')
+      allow(smelter).to receive(:held_items).and_return([ingot])
+      %i[hold_packet put_back].each { |m| allow(smelter).to receive(m) }
+      allow(DRC).to receive(:bput).and_return('You push the ingot to the side and tear off a claim notice from your packet.  After affixing the form ' \
+                                                     'securely to the ingot, you record it on a deed for your records.')
+      allow(smelter).to receive(:wait_for_held).with(noun: 'deed').and_return(obj.new(id: 555, noun: 'deed', name: 'a deed'))
+      expect(smelter.send(:deed_ingot)).to eq('555')
     end
   end
 
@@ -816,6 +854,17 @@ RSpec.describe SmeltDeeds do
       allow(SmeltDeeds).to receive(:refine_plan).and_return([])
       expect(smelter).not_to receive(:deed_carry)
       smelter.send(:smelt_pack, [])
+    end
+
+    # A refined ingot too heavy to stow is deeded in refine_groups (the packet
+    # comes out for it); with nothing else to pack the run ends here.
+    it 'puts the packet away when the lone piece left is a deed the run made' do
+      made = { deed: OpenStruct.new(id: '9001'), vol: 40, cuttable: true, quality: 99 }
+      allow(smelter).to receive(:refine_groups) { |_plan, pieces, _s| pieces.replace([made]) }
+      expect(smelter).not_to receive(:deed_carry)
+      expect(smelter).to receive(:put_away_packet)
+      smelter.send(:smelt_pack, [])
+      expect(displayed_messages).to include('pack: nothing to do.')
     end
   end
 
