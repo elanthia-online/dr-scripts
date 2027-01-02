@@ -603,6 +603,87 @@ RSpec.describe SmeltDeeds do
     end
   end
 
+  describe '.impure?' do
+    # Deed texts as read_deed returns them (lines stripped, joined with ' | '), cut to the lines that matter, verbatim
+    # from the game: DR-Saelia/2026/12/2026-12-04_14-41-13.xml:18195-18216 (an alloy), 2026-12-02_11-46-41.xml:37332-37353
+    # (a pure ingot), DR-Fidon/2026/12/2026-12-04_05-24-01.xml:14841-14858 (a nugget).
+    let(:alloy_deed) do
+      'A deed for a platinum ingot reads: | Quality:       99 (extremely pure) | Volume:       44 | ' \
+        'The metal appears to be composed of: 1.00% vardite, 98.06% platinum, and 0.93% gold.'
+    end
+    let(:pure_deed) do
+      'A deed for a darkstone ingot reads: | Quality:       90 (somewhat pure) | Volume:       26 | ' \
+        'This ingot is certified pure by the MAMAS Company.'
+    end
+    let(:nugget_deed) do
+      'A deed for a tiny silver nugget reads: | Volume:       1 | This ingot is certified pure by the MAMAS Company.'
+    end
+
+    it 'sees lower-case metal shares in deed text as an alloy (deeds print "1.00% vardite")' do
+      expect(SmeltDeeds.impure?(alloy_deed, true)).to be true
+      expect(SmeltDeeds.alloy?(alloy_deed)).to be true
+    end
+
+    it 'takes an ingot deed as pure only when it says certified pure' do
+      expect(SmeltDeeds.impure?(pure_deed, true)).to be false
+      # The same read without its last line: no share and no certificate.
+      expect(SmeltDeeds.impure?(pure_deed.sub(' | This ingot is certified pure by the MAMAS Company.', ''), true)).to be true
+    end
+
+    it 'does not ask a raw piece to say certified pure' do
+      expect(SmeltDeeds.impure?(nugget_deed, false)).to be false
+      expect(SmeltDeeds.impure?(nugget_deed.sub(' | This ingot is certified pure by the MAMAS Company.', ''), false)).to be false
+      expect(SmeltDeeds.impure?(alloy_deed, false)).to be true
+    end
+  end
+
+  describe '#pack_pieces' do
+    # Verbatim deed lines, as in the .impure? examples above.
+    let(:alloy_deed) do
+      'A deed for a platinum ingot reads: | Quality:       99 (extremely pure) | Volume:       44 | ' \
+        'The metal appears to be composed of: 1.00% vardite, 98.06% platinum, and 0.93% gold.'
+    end
+    let(:pure_deed) do
+      'A deed for a darkstone ingot reads: | Quality:       90 (somewhat pure) | Volume:       26 | ' \
+        'This ingot is certified pure by the MAMAS Company.'
+    end
+
+    it 'skips a deed whose text shows metal shares in lower case' do
+      smelter = SmeltDeeds.new(%w[platinum pack])
+      deeds = [OpenStruct.new(id: '1', name: 'a ingot platinum deed'), OpenStruct.new(id: '2', name: 'a ingot platinum deed')]
+      texts = { '1' => alloy_deed, '2' => pure_deed }
+      smelter.instance_variable_set(:@items, [])
+      allow(smelter).to receive(:read_deeds).and_return(deeds.map { |d| [d, texts[d.id]] })
+      allow(SmeltDeeds).to receive(:ingot_deed?).and_return(true)
+      expect(smelter.send(:pack_pieces, deeds).map { |p| p[:vol] }).to eq([26])
+      expect(displayed_messages).to include(a_string_starting_with('a ingot platinum deed (#1) is an alloy or not certified pure'))
+    end
+
+    # read_deed gives '' when READ gets no answer within its timeout, and only
+    # the first line when the reply is cut off: neither has a Volume line.
+    ['', 'A deed for a darkstone ingot reads:'].each do |unread|
+      it "stops on a deed READ did not answer (#{unread.inspect}) instead of calling it an alloy" do
+        smelter = SmeltDeeds.new(%w[darkstone pack])
+        deed = OpenStruct.new(id: '1', name: 'a ingot darkstone deed')
+        smelter.instance_variable_set(:@items, [])
+        allow(smelter).to receive(:read_deeds).and_return([[deed, unread]])
+        allow(SmeltDeeds).to receive(:ingot_deed?).and_return(true)
+        expect { smelter.send(:pack_pieces, [deed]) }.to raise_error(SystemExit)
+        expect(displayed_messages).to include(a_string_starting_with('No volume on a ingot darkstone deed (#1)'))
+        expect(displayed_messages).not_to include(a_string_including('alloy'))
+      end
+    end
+
+    it 'takes the deeds again with alloys' do
+      smelter = SmeltDeeds.new(%w[platinum pack alloys])
+      deed = OpenStruct.new(id: '1', name: 'a ingot platinum deed')
+      smelter.instance_variable_set(:@items, [])
+      allow(smelter).to receive(:read_deeds).and_return([[deed, alloy_deed]])
+      allow(SmeltDeeds).to receive(:ingot_deed?).and_return(true)
+      expect(smelter.send(:pack_pieces, [deed]).map { |p| p[:vol] }).to eq([44])
+    end
+  end
+
   describe '.count_volume' do
     it 'reads the volume COUNT reports' do
       expect(SmeltDeeds.count_volume('About 44 volumes of material make up the silversteel ingot.')).to eq(44)
