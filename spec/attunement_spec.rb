@@ -161,4 +161,16 @@ RSpec.describe 'Attunement startup keeps its place between runs' do
 
     expect(run_attunement('health', '12', 'rooms=3')).to eq([201, 202, 203])
   end
+
+  it 'loads the setup profiles named by the leftover arguments' do
+    run_attunement('health', '12', 'rooms=1', 'shard')
+
+    expect($settings_called_with).to eq(['shard'])
+  end
+
+  it 'loads only the setup file when no profile is named' do
+    run_attunement('health', '12', 'rooms=1')
+
+    expect($settings_called_with).to eq([])
+  end
 end

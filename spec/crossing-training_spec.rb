@@ -565,6 +565,15 @@ RSpec.describe 'CrossingTraining#train_empathy hands the perceive health walk to
     expect(DRC).to have_received(:wait_for_script_to_complete).with('attunement', %w[health 12 rooms=10])
   end
 
+  it 'hands attunement the setup profiles this run loaded, after its own arguments' do
+    trainer.instance_variable_set(:@profiles, ['shard'])
+    DRSkill._set_xp('Empathy', 18)
+
+    trainer.train_empathy
+
+    expect(DRC).to have_received(:wait_for_script_to_complete).with('attunement', %w[health 12 rooms=10 shard])
+  end
+
   it 'does not run attunement once Empathy is at 30' do
     DRSkill._set_xp('Empathy', 30)
 

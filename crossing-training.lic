@@ -32,6 +32,9 @@ class CrossingTraining
     args = parse_args(arg_definitions, true)
 
     @settings = get_settings(args.flex)
+    # The setup profiles this run loaded, handed on to child scripts that read
+    # the same settings (the attunement health walk).
+    @profiles = args.flex
     @worn_trashcan = @settings.worn_trashcan
     @worn_trashcan_verb = @settings.worn_trashcan_verb
     @hometown = @settings.hometown
@@ -722,8 +725,9 @@ class CrossingTraining
     # Without rooms=, attunement walks until Empathy reaches 30 and never
     # returns if it stalls short of that (empty rooms, a jail cell: #1007).
     # attunement keeps its place in the room list within a login, so the next
-    # turn carries on.
-    DRC.wait_for_script_to_complete('attunement', ['health', mindstates.to_s, "rooms=#{EMPATHY_ROOMS_PER_TURN}"])
+    # turn carries on. The profiles go last, after the arguments attunement
+    # parses, so that its own arguments are found first.
+    DRC.wait_for_script_to_complete('attunement', ['health', mindstates.to_s, "rooms=#{EMPATHY_ROOMS_PER_TURN}", *@profiles])
   end
 
   def train_scouting

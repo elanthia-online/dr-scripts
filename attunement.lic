@@ -44,7 +44,9 @@ class Attunement
       ]
     ]
     args = parse_args(arg_definitions, true)
-    settings = get_settings
+    # Leftover arguments name setup profiles (`;attunement shard`), as
+    # crossing-training passes its own through for the Empathy walk.
+    settings = get_settings(args.flex)
     # Lich hands the saved hash back wrapped in a SettingsProxy, whose class is
     # not Hash; is_a? asks the wrapped value, so the saved room list survives.
     CharSettings['rooms'] = {} unless CharSettings['rooms'].is_a?(Hash)
