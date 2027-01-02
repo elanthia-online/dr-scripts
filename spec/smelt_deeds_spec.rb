@@ -1024,6 +1024,8 @@ RSpec.describe SmeltDeeds do
       allow(DRCI).to receive(:lower_item?).and_return(false)
       expect { smelter.send(:lift_tapped, deed, 'ingot') }.to raise_error(SystemExit)
       expect(displayed_messages).to include('Could not lower #50 again; it is in your hands. Stopping.')
+      # In hand, so not also sent to the feet for it.
+      expect(displayed_messages).not_to include(a_string_including('at your feet: #50'))
     end
   end
 

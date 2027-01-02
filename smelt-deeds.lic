@@ -1402,7 +1402,11 @@ class SmeltDeeds
       return held unless @at_feet.key?(held.id.to_s)
 
       echo "LIFT picked up ##{held.id}, an ingot already waiting at your feet; lowering it again."
-      finish("Could not lower ##{held.id} again; it is in your hands. Stopping.") unless DRCI.lower_item?("##{held.id}")
+      next if DRCI.lower_item?("##{held.id}")
+
+      # In hand now, so finish must not send the player to the feet for it.
+      @at_feet.delete(held.id.to_s)
+      finish("Could not lower ##{held.id} again; it is in your hands. Stopping.")
     end
     finish("Tapped #{deed.name} (##{deed.id}); LIFT kept picking up ingots already at your feet, so the new #{noun} " \
            'is still there: pick it up by hand. Stopping.')
