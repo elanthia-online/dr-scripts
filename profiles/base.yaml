@@ -15,6 +15,7 @@ burgle_town:
 athletics_town:
 trade_town:
 # Town whose base-theurgy.yaml data (altar, shops, holy water) theurgy uses; shopping copper comes from its bank.
+# carve-bead forages its limb in this town's limb foraging room too.
 theurgy_town:
 
 # Cap on time crossing-training runs

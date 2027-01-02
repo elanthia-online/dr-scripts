@@ -10493,7 +10493,7 @@ RSpec.describe Theurgy do
 
     run_theurgy(theurgy)
 
-    expect(DRC).to have_received(:message).with('== Theurgy v1.0.32 ==')
+    expect(DRC).to have_received(:message).with('== Theurgy v1.0.33 ==')
   end
 
   # R-40: building theurgy ran the whole script, so a spec had to allocate
