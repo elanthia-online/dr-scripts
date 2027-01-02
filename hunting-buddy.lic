@@ -357,7 +357,10 @@ class HuntingBuddy
   #
   # @return [HuntingBuddy]
   # @note Sets the +$HUNTING_BUDDY+ global (the script clears it again when it
-  #   ends) and loads every hunting-buddy-plugin-*.rb in scripts/custom.
+  #   ends), loads every hunting-buddy-plugin-*.rb in scripts/custom and
+  #   registers the burgle cooldown flag afresh (#watch_for_burgle_cooldown),
+  #   so a heat-off line during the walk to the first hunt counts and one
+  #   left from an earlier run does not.
   def initialize
     $HUNTING_BUDDY = self
     self.class.load_plugins
@@ -376,6 +379,10 @@ class HuntingBuddy
 
     @stop_to_burgle = @settings.stop_to_burgle
     echo("  @stop_to_burgle: #{@stop_to_burgle}") if $debug_mode_hunting
+    # A new run starts with no heat-off line: one an earlier run left behind
+    # (its on_death cut short) may have been used by a burgle since.
+    Flags.delete('hunting-buddy-stop-to-burgle')
+    watch_for_burgle_cooldown
 
     @stop_on_low_threshold = @settings.stop_on_low_threshold
     echo("  @stop_on_low_threshold: #{@stop_on_low_threshold}") if $debug_mode_hunting
@@ -425,6 +432,25 @@ class HuntingBuddy
 
     notify_hook(:after_initialize, self)
   end
+
+  # Registers the flag the game's heat-off line sets when the burgle
+  # cooldown runs out, unless it is registered already. The game sends that
+  # line once, at any time: often between hunts, during the after scripts,
+  # the walk or the next room search. Flags.add sets a flag back to false, so
+  # registering it again at each hunt's start lost a line that came in
+  # between hunts, and the character hunted on past its burgle time. Registered
+  # once (from #initialize, and by #hunt if it is missing), the line is kept
+  # until a hunt that stops for burgle uses it up; a hunt whose plan does
+  # not stop for burgle leaves it for the next one that does. on_death
+  # deletes it with hunting-buddy's other flags.
+  #
+  # @return [void]
+  def watch_for_burgle_cooldown
+    return if Flags.matchers.key?('hunting-buddy-stop-to-burgle')
+
+    Flags.add('hunting-buddy-stop-to-burgle', /^A tingling on the back of your neck draws attention to itself by disappearing, making you believe the heat is off from your last break in/)
+  end
+  private :watch_for_burgle_cooldown
 
   # One hunt's combat-trainer args, as a new list. `args:` may be a YAML list
   # or a plain value: a plain String is split into its words, as Lich splits
@@ -1693,8 +1719,11 @@ class HuntingBuddy
       return
     end
 
+    # A drag from an earlier hunt must not walk you back into this one, so
+    # that flag starts each hunt unset; the burgle flag keeps a heat-off
+    # line that came in between hunts (#watch_for_burgle_cooldown).
     Flags.add('hunting-buddy-familiar-drag', /^Your .+ grabs ahold of you and drags you .+, out of combat.+$/)
-    Flags.add('hunting-buddy-stop-to-burgle', /^A tingling on the back of your neck draws attention to itself by disappearing, making you believe the heat is off from your last break in/)
+    watch_for_burgle_cooldown
     DRC.message("***STATUS*** Beginning hunt '#{plan.args}' for '#{plan.duration}' minutes")
 
     fput('flag description off') if @disable_room_descriptions
