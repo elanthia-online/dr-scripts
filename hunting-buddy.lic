@@ -73,10 +73,11 @@ class HuntingBuddy
     # #initialize read with the hunting file suffix typed (;hunting-buddy
     # back), the same list the end of each hunt spares. Only a run that died
     # before reading them falls back to the setup file's list. A key written
-    # with nothing after it (cyclic_no_release: alone) reads as nil and, as
-    # the later file's value, wins the merge; it is passed on as an empty
-    # list, so every cyclic is released instead of DRCA.release_cyclics
-    # raising on nil and skipping the flag and plugin cleanup below.
+    # with nothing after it (cyclic_no_release: alone) reaches here as [],
+    # since Lich's settings transform fills a nil from base-empty.yaml, so
+    # every cyclic is released. Array() only keeps the list an Array; a nil
+    # would not raise in Lich either (its NilClass answers include? with nil,
+    # which also releases every cyclic).
     #
     # @param buddy [HuntingBuddy, nil] this run's instance ($HUNTING_BUDDY);
     #   partly built if hunting-buddy died inside #initialize, nil if it died
