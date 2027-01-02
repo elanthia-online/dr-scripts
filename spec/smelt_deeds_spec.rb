@@ -796,6 +796,27 @@ RSpec.describe SmeltDeeds do
     before do
       allow(smelter).to receive(:load_settings).and_return(settings)
       allow(DRCC).to receive(:private_forge_room).with('Crossing').and_return(16_936)
+      $test_data.town = { 'Crossing' => { 'currency' => 'kronars' } }
+    end
+
+    # Volcano and Shadow's Reach have private forges but no town data entry (#8700).
+    it 'gets no coin and lets an ordinary run use a society crucible when the town data has no currency for the town' do
+      plain = SmeltDeeds.new(%w[platinum])
+      allow(plain).to receive(:load_settings).and_return(OpenStruct.new(force_crafting_town: 'Volcano'))
+      allow(DRCC).to receive(:use_private_forge?).and_return(true)
+      allow(DRCC).to receive(:private_forge_room).with('Volcano').and_return(52_505)
+      expect(DRCM).not_to receive(:ensure_copper_on_hand)
+      plain.send(:forge_preflight)
+      expect(displayed_messages).to include("The town data has no currency for Volcano, so the private forge rent can't be paid; using a society crucible.")
+    end
+
+    it 'stops pack, which needs the private forge, when the town data has no currency for the town' do
+      settings.force_crafting_town = "Shadow's Reach"
+      allow(DRCC).to receive(:use_private_forge?).and_return(true)
+      allow(DRCC).to receive(:private_forge_room).with("Shadow's Reach").and_return(52_506)
+      expect(DRCM).not_to receive(:ensure_copper_on_hand)
+      expect { smelter.send(:forge_preflight) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include("pack needs the private forge, and the town data has no currency for Shadow's Reach, so its rent can't be paid. Stopping.")
     end
 
     it 'gets no coin when the crafting town has no private forge' do
@@ -1570,7 +1591,16 @@ RSpec.describe SmeltDeeds do
       expect(smelter.send(:reach_crucible, 'Crossing')).to eq('#900')
     end
 
+    it 'uses a society crucible, never trying the private forge, when the town data has no currency for the town' do
+      allow(smelter).to receive(:load_settings).and_return(settings)
+      allow(DRCC).to receive(:use_private_forge?).with(settings).and_return(true)
+      expect(DRCC).not_to receive(:go_to_private_forge)
+      expect(DRCC).to receive(:find_empty_crucible).with('Volcano')
+      expect(smelter.send(:reach_crucible, 'Volcano')).to eq('#900')
+    end
+
     it 'uses the private forge when use_private_forge is set and it has a crucible' do
+      $test_data.town = { 'Crossing' => { 'currency' => 'kronars' } }
       allow(smelter).to receive(:load_settings).and_return(settings)
       allow(DRCC).to receive(:use_private_forge?).with(settings).and_return(true)
       allow(DRCC).to receive(:go_to_private_forge).with('Crossing', settings).and_return(true)

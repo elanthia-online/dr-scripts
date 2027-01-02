@@ -91,6 +91,9 @@
 
   The crucible: with use_private_forge set, the private forge of the crafting
   town when it has one (DRCC.go_to_private_forge), else a society crucible.
+  A town the town data gives no currency for (Volcano, Shadow's Reach) uses a
+  society crucible too: the rent check can't read the coin on hand there. pack
+  needs the private forge, so it stops instead.
 
   It stops, saying why, on any reply it does not know. It never trashes
   anything itself, but in a society hall DRCC.find_empty_crucible clears
@@ -518,6 +521,16 @@ class SmeltDeeds
   # @return [String]
   def self.crafting_town(settings)
     DRCC.crafting_hometown(settings)
+  end
+
+  # True when the town data gives the town a currency. DRCM reads the coin on
+  # hand in it before the private forge rent (DRCC.go_to_private_forge), and
+  # raises for a town with no entry (Volcano and Shadow's Reach have forges but
+  # none, #8700).
+  # @param town [String]
+  # @return [Boolean]
+  def self.town_currency?(town)
+    !get_data('town')&.[](town)&.[]('currency').nil?
   end
 
   # @return [String] noun and name together, for matching
@@ -1114,7 +1127,7 @@ class SmeltDeeds
   def reach_crucible(town)
     ref = nil
     settings = load_settings
-    if DRCC.use_private_forge?(settings) && DRCC.go_to_private_forge(town, settings)
+    if DRCC.use_private_forge?(settings) && self.class.town_currency?(town) && DRCC.go_to_private_forge(town, settings)
       ref = self.class.crucible_ref(Array(GameObj.loot) + Array(GameObj.room_desc), XMLData.room_description)
       echo 'The private forge has no crucible; using a society crucible.' unless ref
     end
@@ -1404,7 +1417,9 @@ class SmeltDeeds
   # rental fees on hand (DRCM, from the bank when short). ;smelt renews the
   # rental as it runs low, and the coin must already be carried by then: ;smelt
   # does not go to the bank. When that much can't be had, one fee pays the rent
-  # and the run goes ahead with a warning: a short run may never renew.
+  # and the run goes ahead with a warning: a short run may never renew. A town
+  # with no currency in the town data gets none: the run uses a society
+  # crucible, and pack (which needs the forge) stops.
   # @return [void]
   def forge_preflight
     return if @preflight_done
@@ -1416,6 +1431,12 @@ class SmeltDeeds
     town = self.class.crafting_town(settings)
     # No private forge in the crafting town: the run uses a society crucible.
     return unless DRCC.private_forge_room(town)
+
+    unless self.class.town_currency?(town)
+      finish("pack needs the private forge, and the town data has no currency for #{town}, so its rent can't be paid. Stopping.") \
+        if @args[:pack]
+      return echo("The town data has no currency for #{town}, so the private forge rent can't be paid; using a society crucible.")
+    end
 
     fee = DRCC.private_forge_cost(settings)
     coins = fee * RENTAL_FEES_ON_HAND
