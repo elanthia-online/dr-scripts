@@ -8,8 +8,8 @@
 # The town is fang_cove_override_town, else hometown. Only Clerics and
 # Paladins tithe unless the script is started as `;tithe force`.
 class TitheActions
-  # The script's version, shown in the start banner ("== Tithe v1.0.2 ==").
-  VERSION = '1.0.2'
+  # The script's version, shown in the start banner ("== Tithe v1.0.3 ==").
+  VERSION = '1.0.3'
 
   # What one tithe puts in the almsbox.
   TITHE_AMOUNT = '5 silver'
@@ -71,8 +71,9 @@ class TitheActions
   # whole line is matched.
   CHADATRU_BLESSING = /^After clearing your thoughts, you pray deeply toward Chadatru\./
 
-  # Parses the arguments (`force`), prints the banner, reads the settings
-  # (the town, pray_to_chadatru), starts UserVars.chadatru_prayer_last a
+  # Parses the arguments (`force`; any other argument names a settings
+  # file), prints the banner, reads the settings (the town,
+  # pray_to_chadatru), starts UserVars.chadatru_prayer_last a
   # full cooldown back when it is unset, then tithes ({#check_tithe}) and
   # prays ({#check_chadatru}).
   #
@@ -90,6 +91,8 @@ class TitheActions
     DRC.message("== Tithe v#{VERSION} ==")
 
     @force = !args.force.nil?
+    # Passed on to pay-debt, so it reads the same profile (#check_tithe).
+    @settings_files = args.flex
     @settings = get_settings(args.flex)
     @town = @settings.fang_cove_override_town || @settings.hometown
     @pray_to_chadatru = @settings.pray_to_chadatru
@@ -100,10 +103,12 @@ class TitheActions
   end
 
   # Tithes when tithe is on, the guild tithes (or force was given), an almsbox
-  # is known and the guild's cooldown is over. pay-debt runs first (it pays
-  # the hometown's debt); then, with a debt still owed in the tithing town's
-  # coins ({#debt_owed?}), nothing is withdrawn, as the almsbox would refuse
-  # the coins ({PUT_DEBT_REFUSAL}) and the next run would withdraw again.
+  # is known and the guild's cooldown is over. pay-debt runs first, given the
+  # settings files tithe was started with, so it pays the debt owed in the
+  # hometown of the same profile tithe reads; then, with a debt still owed
+  # in the tithing town's coins ({#debt_owed?}), nothing is withdrawn, as
+  # the almsbox would refuse the coins ({PUT_DEBT_REFUSAL}) and the next run
+  # would withdraw again.
   # UserVars.tithe_timer is set only when the almsbox took the coins.
   #
   # @return [Boolean] true when the almsbox took the coins; false when there
@@ -115,7 +120,7 @@ class TitheActions
     return false unless (almsbox = almsbox_room)
     return false if tithe_cooling_down?
 
-    DRC.wait_for_script_to_complete('pay-debt')
+    DRC.wait_for_script_to_complete('pay-debt', @settings_files)
     return false if debt_owed?
 
     unless DRCM.withdraw_exact_amount?(TITHE_AMOUNT, @settings, @town)

@@ -1178,6 +1178,15 @@ module Harness
     args
   end
 
+  # Lich's display_args (lib/global_defs.rb): prints a script's call format
+  # and argument descriptions, as parse_args does on a bad call.
+  #
+  # @param data [Array<Array<Hash>>] the script's argument forms
+  # @return [void]
+  def display_args(data)
+    ArgParserModel.display_args(data)
+  end
+
   # Mirrors Lich's global variable (Script.current.vars): [0] is the raw
   # argument string, [1..] the arguments as typed, before parse_args downcases
   # them. Specs set $script_vars; reset_data clears it before each example.
