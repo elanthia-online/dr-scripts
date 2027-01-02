@@ -163,7 +163,7 @@ RSpec.describe Attunement do
       expect(run.instance_variable_get(:@skill_to_train)).to eq('Attunement')
     end
 
-    it "reads crossing-training's 'health 12' as an Empathy walk for 12 mindstates" do
+    it "reads 'health 12' as an Empathy walk for 12 mindstates" do
       allow(DRStats).to receive(:empath?).and_return(true)
       DRSkill._set_xp('Empathy', 18)
 

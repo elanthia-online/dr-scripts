@@ -6,8 +6,9 @@
 # These are defined with @@ so that they can be referenced in before_dying block.
 
 class MagicTraining
-  # Seconds to wait between attunement runs when magic_training_attunement is
-  # on; each wait is picked at random from this range.
+  # Seconds after one attunement run finishes before the next may start when
+  # magic_training_attunement is on; each wait is picked at random from this
+  # range. The next run starts before the first cast after the wait.
   ATTUNEMENT_INTERVAL = (60..65)
 
   @@time_in = Time.now
@@ -113,8 +114,10 @@ class MagicTraining
 
   # With magic_training_attunement on, runs attunement for a single perceive
   # in the current room once ATTUNEMENT_INTERVAL has passed since the last
-  # one (the first run happens right away). Called between casts, so no spell
-  # is being prepared while attunement runs.
+  # run finished (the first run happens right away). Called before each cast,
+  # so no spell is being prepared while attunement runs, and the time between
+  # two starts is the interval plus the run itself plus the rest of the cast
+  # under way when the interval ran out.
   #
   # @param settings [OpenStruct] the character's settings
   # @return [void]
