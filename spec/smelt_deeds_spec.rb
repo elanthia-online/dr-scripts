@@ -863,6 +863,7 @@ RSpec.describe SmeltDeeds do
       allow(smelter).to receive_messages(load_settings: OpenStruct.new, pack_pieces: pieces)
       allow(smelter).to receive(:check_tools)
       allow(DRCI).to receive(:stow_hands).and_return(true)
+      allow(smelter).to receive(:carry_packet)
       expect(smelter).to receive(:forge_preflight).ordered
       expect(smelter).to receive(:refine_groups).ordered.and_throw(:stop)
       catch(:stop) { smelter.send(:smelt_pack, []) }
@@ -885,6 +886,7 @@ RSpec.describe SmeltDeeds do
       allow(smelter).to receive_messages(load_settings: OpenStruct.new, pack_pieces: pieces)
       allow(smelter).to receive(:check_tools)
       allow(DRCI).to receive(:stow_hands).and_return(true)
+      allow(smelter).to receive(:carry_packet)
       expect(smelter).to receive(:forge_preflight).ordered
       expect(smelter).to receive(:reach_crucible).ordered.and_throw(:stop)
       catch(:stop) { smelter.send(:smelt_pack, []) }
@@ -910,6 +912,188 @@ RSpec.describe SmeltDeeds do
       allow(DRCI).to receive(:stow_hands).and_return(true)
       expect(smelter).not_to receive(:forge_preflight)
       smelter.send(:smelt_pack, [])
+    end
+  end
+
+  describe '#keep_piece at the feet' do
+    let(:smelter) { SmeltDeeds.new(%w[platinum pack]) }
+
+    before do
+      smelter.instance_variable_set(:@loose, {})
+      smelter.instance_variable_set(:@forge_room, 16_936)
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 16_936))
+    end
+
+    it 'lowers a loose ingot to the feet in the private forge and tracks it by id' do
+      expect(DRCI).to receive(:lower_item?).with('#50').and_return(true)
+      expect(DRCI).not_to receive(:stow_item?)
+      expect(smelter.send(:keep_piece, '50', 193, quality: 99)).to eq(id: '50', vol: 193, cuttable: true, quality: 99)
+      expect(smelter.instance_variable_get(:@at_feet)).to eq('50' => 193)
+    end
+
+    it 'stows instead once 12 ingots are at the feet' do
+      smelter.instance_variable_set(:@at_feet, (1..12).to_h { |i| [i.to_s, 1] })
+      expect(DRCI).not_to receive(:lower_item?)
+      allow(DRCI).to receive(:stow_item?).with('#50').and_return(true)
+      expect(smelter.send(:keep_piece, '50', 30)).to eq(id: '50', vol: 30, cuttable: true)
+    end
+
+    it 'stows when the game will not lower it' do
+      allow(DRCI).to receive(:lower_item?).with('#50').and_return(false)
+      allow(DRCI).to receive(:stow_item?).with('#50').and_return(true)
+      expect(smelter.send(:keep_piece, '50', 30)).to eq(id: '50', vol: 30, cuttable: true)
+      expect(smelter.instance_variable_get(:@at_feet)).to be_empty
+    end
+
+    it 'never lowers anything outside the private forge (a society crucible room is public)' do
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 8775))
+      expect(DRCI).not_to receive(:lower_item?)
+      allow(DRCI).to receive(:stow_item?).with('#50').and_return(true)
+      expect(smelter.send(:keep_piece, '50', 30)).to eq(id: '50', vol: 30, cuttable: true)
+    end
+
+    it 'never lowers anything when the run found no private forge crucible, even in an unmapped room' do
+      smelter.instance_variable_set(:@forge_room, nil)
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: nil))
+      expect(DRCI).not_to receive(:lower_item?)
+      allow(DRCI).to receive(:stow_item?).with('#50').and_return(true)
+      smelter.send(:keep_piece, '50', 30)
+    end
+
+    it 'forgets an ingot at the feet once it is picked up for a crucible' do
+      smelter.instance_variable_set(:@at_feet, { '50' => 40 })
+      allow(DRCI).to receive(:get_item?).with('#50').and_return(true)
+      expect(smelter.send(:pack_to_hand, { id: '50', vol: 40 })).to eq('50')
+      expect(smelter.instance_variable_get(:@at_feet)).to be_empty
+    end
+
+    it 'forgets an ingot at the feet once deed_carry deeds it, so finish does not list it' do
+      smelter.instance_variable_set(:@at_feet, { '50' => 40, '51' => 20 })
+      allow(smelter).to receive(:put_away_packet)
+      allow(smelter).to receive(:deed_ingot)
+      allow(DRCI).to receive(:get_item?).with('#50').and_return(true)
+      smelter.send(:deed_carry, '50', 40)
+      expect(smelter.instance_variable_get(:@at_feet)).to eq('51' => 20)
+    end
+
+    it 'names the ingots left at the feet when the run stops' do
+      smelter.instance_variable_set(:@at_feet, { '50' => 40 })
+      expect { smelter.send(:finish, 'Stopping.') }.to raise_error(SystemExit)
+      expect(displayed_messages).to include(a_string_starting_with('Undeeded ingot(s) at your feet: #50 (40 volumes).'))
+    end
+  end
+
+  describe 'lifting a tapped ingot with ingots already at the feet' do
+    let(:smelter) { SmeltDeeds.new(%w[platinum pack]) }
+    let(:deed) { item.new(id: '77', noun: 'deed', name: 'a ingot platinum deed') }
+    let(:ours) { obj.new(id: '50', noun: 'ingot', name: 'platinum ingot') }
+    let(:tapped) { obj.new(id: '88', noun: 'ingot', name: 'platinum ingot') }
+
+    before do
+      smelter.instance_variable_set(:@at_feet, { '50' => 30 })
+      allow(smelter).to receive(:waitrt?)
+      allow(DRC).to receive(:fix_standing)
+      allow(DRCI).to receive(:lift?).with('ingot').and_return(true)
+    end
+
+    it 'lowers one of its own ingots again when LIFT takes it, and lifts again' do
+      allow(smelter).to receive(:wait_for_held).and_return(ours, tapped)
+      expect(DRCI).to receive(:lower_item?).with('#50').once.and_return(true)
+      expect(smelter.send(:lift_tapped, deed, 'ingot')).to eq(tapped)
+      expect(smelter.instance_variable_get(:@at_feet)).to eq('50' => 30)
+    end
+
+    it 'lifts once when nothing of its own is at the feet' do
+      smelter.instance_variable_set(:@at_feet, {})
+      allow(smelter).to receive(:wait_for_held).and_return(tapped)
+      expect(DRCI).to receive(:lift?).once
+      expect(DRCI).not_to receive(:lower_item?)
+      expect(smelter.send(:lift_tapped, deed, 'ingot')).to eq(tapped)
+    end
+
+    it 'stops, with its own ingots still at the feet, when LIFT keeps taking them' do
+      allow(smelter).to receive(:wait_for_held).and_return(ours)
+      expect(DRCI).to receive(:lower_item?).with('#50').twice.and_return(true)
+      expect { smelter.send(:lift_tapped, deed, 'ingot') }.to raise_error(SystemExit)
+      expect(displayed_messages).to include(a_string_including('LIFT kept picking up ingots already at your feet'),
+                                            a_string_starting_with('Undeeded ingot(s) at your feet: #50 (30 volumes).'))
+    end
+
+    it 'stops, naming it in hand, when its own ingot will not go back down' do
+      allow(smelter).to receive(:wait_for_held).and_return(ours)
+      allow(DRCI).to receive(:lower_item?).and_return(false)
+      expect { smelter.send(:lift_tapped, deed, 'ingot') }.to raise_error(SystemExit)
+      expect(displayed_messages).to include('Could not lower #50 again; it is in your hands. Stopping.')
+      # In hand, so not also sent to the feet for it.
+      expect(displayed_messages).not_to include(a_string_including('at your feet: #50'))
+    end
+  end
+
+  describe 'the deed packet with ingots at the feet' do
+    let(:smelter) { SmeltDeeds.new(%w[platinum pack]) }
+
+    it 'gets a packet carried once, before anything goes to the feet' do
+      allow(Flags).to receive(:add)
+      expect(smelter).to receive(:hold_packet).once
+      expect(smelter).to receive(:put_away_packet).once
+      2.times { smelter.send(:carry_packet) }
+    end
+
+    # The packet's last form used on one metal: the next metal has ingots to
+    # lower, so it must find (or buy) a packet before they go down.
+    it 'makes sure of a packet again for the next metal, forgetting the one the metal before used up' do
+      smelter.instance_variable_set(:@items, [])
+      smelter.instance_variable_set(:@by_id, {})
+      smelter.instance_variable_set(:@packet_id, '60')
+      allow(smelter).to receive(:metals).and_return(%w[platinum damite])
+      allow(smelter).to receive(:put_away_packet)
+      held_for = []
+      allow(smelter).to receive(:hold_packet) { held_for << smelter.instance_variable_get(:@packet_id) }
+      metals_run = 0
+      allow(smelter).to receive(:smelt_pack) do
+        smelter.send(:carry_packet)
+        Flags[SmeltDeeds::PACKET_FLAG] = true if (metals_run += 1) == 1
+        smelter.send(:stop_packet_watch)
+      end
+      %w[platinum damite].each { |metal| smelter.send(:run_material, metal) }
+      expect(held_for).to eq(['60', nil])
+    end
+
+    it 'forgets a packet used up on a metal that ended without stopping the watch' do
+      smelter.instance_variable_set(:@packet_id, '60')
+      Flags.add(SmeltDeeds::PACKET_FLAG, SmeltDeeds::PACKET_OUT)
+      Flags[SmeltDeeds::PACKET_FLAG] = true
+      allow(smelter).to receive(:put_away_packet)
+      expect(smelter).to receive(:hold_packet) { expect(smelter.instance_variable_get(:@packet_id)).to be_nil }
+      smelter.send(:carry_packet)
+    end
+
+    it 'does not leave the forge to order a packet while ingots wait at the feet' do
+      smelter.instance_variable_set(:@at_feet, { '50' => 30 })
+      expect(DRCT).not_to receive(:order_item)
+      expect { smelter.send(:order_packet) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include(a_string_starting_with('No deed packet left, and ingots wait at your feet'))
+    end
+
+    it 'carries a packet before refining and before packing' do
+      smelter = SmeltDeeds.new(%w[platinum pack refine])
+      pieces = [{ deed: :a, vol: 100, quality: 89 }]
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new, pack_pieces: pieces)
+      %i[check_tools forge_preflight].each { |m| allow(smelter).to receive(m) }
+      allow(DRCI).to receive(:stow_hands).and_return(true)
+      expect(smelter).to receive(:carry_packet).ordered
+      expect(smelter).to receive(:refine_groups).ordered.and_throw(:stop)
+      catch(:stop) { smelter.send(:smelt_pack, []) }
+    end
+
+    it 'carries a packet before a plain pack loads a crucible' do
+      smelter = SmeltDeeds.new(%w[platinum pack])
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new, pack_pieces: [{ deed: :a, vol: 100 }, { deed: :b, vol: 90 }])
+      %i[check_tools forge_preflight].each { |m| allow(smelter).to receive(m) }
+      allow(DRCI).to receive(:stow_hands).and_return(true)
+      expect(smelter).to receive(:carry_packet).ordered
+      expect(smelter).to receive(:reach_crucible).ordered.and_throw(:stop)
+      catch(:stop) { smelter.send(:smelt_pack, []) }
     end
   end
 
@@ -962,6 +1146,7 @@ RSpec.describe SmeltDeeds do
       allow(smelter).to receive_messages(load_settings: OpenStruct.new,
                                          pack_pieces: [{ deed: :a, vol: 50, quality: 70, cuttable: true }])
       allow(smelter).to receive(:check_tools)
+      allow(smelter).to receive(:carry_packet)
       allow(smelter).to receive(:put_away_packet)
       allow(DRCI).to receive(:stow_hands).and_return(true)
     end
@@ -1148,7 +1333,7 @@ RSpec.describe SmeltDeeds do
       new_id = -> { "i#{seq += 1}" }
       allow(smelter).to receive_messages(load_settings: OpenStruct.new, reach_crucible: '#900', cutter_here?: true,
                                          pack_pieces: pieces)
-      %i[check_tools put_away_packet ensure_phk echo].each { |m| allow(smelter).to receive(m) }
+      %i[check_tools put_away_packet ensure_phk echo carry_packet].each { |m| allow(smelter).to receive(m) }
       allow(smelter).to receive(:pack_to_hand) do |piece|
         if piece[:deed]
           id = new_id.call
@@ -1258,7 +1443,7 @@ RSpec.describe SmeltDeeds do
     it 'stops rather than smelt a lone ingot that cannot fill the crucible' do
       allow(smelter).to receive_messages(load_settings: OpenStruct.new, reach_crucible: '#900', cutter_here?: true,
                                          pack_pieces: [{ vol: 100, cuttable: true }, { vol: 90, cuttable: true }])
-      %i[check_tools echo].each { |m| allow(smelter).to receive(m) }
+      %i[check_tools echo carry_packet].each { |m| allow(smelter).to receive(m) }
       allow(smelter).to receive(:pack_load).and_return([100, [{ vol: 100, cuttable: true }]])
       expect(DRC).not_to receive(:wait_for_script_to_complete)
       expect { smelter.send(:smelt_pack, []) }.to raise_error(SystemExit)
@@ -1606,6 +1791,45 @@ RSpec.describe SmeltDeeds do
       allow(DRCC).to receive(:go_to_private_forge).with('Crossing', settings).and_return(true)
       expect(DRCC).not_to receive(:find_empty_crucible)
       expect(smelter.send(:reach_crucible, 'Crossing')).to eq('#900')
+    end
+
+    it 'stays in the private forge it already found, without going to it again' do
+      smelter.instance_variable_set(:@forge_room, 16_936)
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 16_936))
+      expect(DRCC).not_to receive(:go_to_private_forge)
+      expect(DRCC).not_to receive(:find_empty_crucible)
+      expect(smelter.send(:reach_crucible, 'Crossing')).to eq('#900')
+    end
+
+    it 'does not leave the private forge when its crucible is not seen and ingots wait at the feet' do
+      smelter.instance_variable_set(:@forge_room, 16_936)
+      smelter.instance_variable_set(:@at_feet, { '50' => 30 })
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 16_936))
+      $room_loot = []
+      expect(DRCC).not_to receive(:find_empty_crucible)
+      expect { smelter.send(:reach_crucible, 'Crossing') }.to raise_error(SystemExit)
+    end
+
+    it 'does not remember a private forge without a crucible' do
+      allow(smelter).to receive(:load_settings).and_return(settings)
+      allow(DRCC).to receive(:use_private_forge?).with(settings).and_return(true)
+      allow(DRCC).to receive(:go_to_private_forge).with('Crossing', settings).and_return(true)
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 16_936))
+      $room_loot = []
+      allow(DRCC).to receive(:find_empty_crucible) { $room_loot = [obj.new(id: '901', noun: 'crucible', name: 'crucible')] }
+      allow(DRC).to receive(:bput).with('look in #901', any_args).and_return('There is nothing in there.')
+      expect(smelter.send(:reach_crucible, 'Crossing')).to eq('#901')
+      expect(smelter.instance_variable_get(:@forge_room)).to be_nil
+    end
+
+    it 'remembers the private forge it found a crucible in' do
+      $test_data.town = { 'Crossing' => { 'currency' => 'kronars' } }
+      allow(smelter).to receive(:load_settings).and_return(settings)
+      allow(DRCC).to receive(:use_private_forge?).with(settings).and_return(true)
+      allow(DRCC).to receive(:go_to_private_forge).with('Crossing', settings).and_return(true)
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 16_936))
+      smelter.send(:reach_crucible, 'Crossing')
+      expect(smelter.instance_variable_get(:@forge_room)).to eq(16_936)
     end
 
     it 'stops before loading when something is left in the crucible' do
