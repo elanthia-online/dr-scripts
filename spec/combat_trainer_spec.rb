@@ -23246,6 +23246,266 @@ RSpec.describe 'Spell and ability flags match only the game line' do
         end
       end
 
+      # The cast itself meets the dead creature: the creature registry did not
+      # know it had died when the pattern was checked, and the game answers the
+      # cast with the target-dead line, the spell still prepared (a release
+      # right after it lets the spell's energies dissipate; Saelia, 2026-12).
+      # A lich-5 cast? that takes keep_on_target_dead keeps it, and the pattern
+      # moves to another creature instead of the spell being prepared again.
+      context 'when the cast itself meets the dead creature' do
+        target_dead = 'Your target pattern dissipates because <pushBold/>the void-black moth<popBold/> is dead, but the main spell remains intact.'
+        let(:target_dead_raw) { target_dead }
+        let(:moth_started) { moth_pattern_started }
+
+        # DRCA.cast? as the game answers it: the moth dies as the cast goes out
+        # (+others+ are the creatures left in the room), the target-dead line
+        # arrives, and cast? returns false, as it does after that line.
+        def cast_meets_dead_moth(supported:, others: [])
+          allow(DRCA).to receive(:cast?) do |command, *_args, **_opts|
+            sent << (command || 'cast')
+            creatures(moth(dead: true), *others)
+            deliver(target_dead_raw)
+            false
+          end
+          process = necromancer_spell_process
+          allow(process).to receive(:cast_keeps_target_dead_spell?).and_return(supported)
+          process
+        end
+
+        def ready_to_cast(process, game_state)
+          prepare_while_game_sends(process, game_state, siphon_vitality, moth_started)
+          creatures(moth(dead: false))
+          Flags['ct-spellcast'] = true
+          process.execute(game_state)
+        end
+
+        it 'keeps the spell and moves its pattern to a live creature' do
+          target_replies(raw_lines: [moradu_raw], text: [moradu_text])
+          process = cast_meets_dead_moth(supported: true, others: [live_moradu])
+          game_state = hunting_game_state
+
+          ready_to_cast(process, game_state)
+
+          expect(DRCA).to have_received(:cast?).with('cast #45813252', anything, anything, anything, keep_on_target_dead: true)
+          expect(sent).to eq(['cast #45813252', 'target #46502830'])
+          expect(game_state.casting).to be true
+          expect(DRC).to have_received(:message).with('Re-targeting spell SV at jeol moradu (#46502830): the creature its target pattern was on is dead.')
+          expect(Flags['ct-spell-target-dead']).to be_falsey
+        end
+
+        it 'casts the kept spell at the new creature on a later tick' do
+          target_replies(raw_lines: [moradu_raw], text: [moradu_text])
+          process = cast_meets_dead_moth(supported: true, others: [live_moradu])
+          game_state = hunting_game_state
+          ready_to_cast(process, game_state)
+          allow(DRCA).to receive(:cast?) { |command, *_args, **_opts| sent << (command || 'cast') and true }
+          sent.clear
+
+          Flags['ct-spellcast'] = true
+          process.execute(game_state)
+
+          expect(sent).to eq(['cast #46502830'])
+          expect(game_state.casting).to be false
+        end
+
+        it 'releases the kept spell when no live creature is left to move it to' do
+          process = cast_meets_dead_moth(supported: true)
+          game_state = hunting_game_state
+
+          ready_to_cast(process, game_state)
+
+          expect(sent).to eq(['cast #45813252', 'release spell', 'release mana'])
+          expect(game_state.casting).to be false
+          expect(DRC).to have_received(:message).with('Dropping spell SV: the creature its target pattern is on is dead.')
+        end
+
+        it 'leaves the release to lich-5 when its cast? has no keep_on_target_dead' do
+          process = cast_meets_dead_moth(supported: false, others: [live_moradu])
+          game_state = hunting_game_state
+
+          ready_to_cast(process, game_state)
+
+          expect(DRCA).to have_received(:cast?).with('cast #45813252', anything, anything, anything)
+          expect(sent).to eq(['cast #45813252'])
+          expect(game_state.casting).to be false
+        end
+
+        # A sorcery cast puts the weapon away first and gets it back after the
+        # cast. A kept spell is not cast yet, but the weapon still comes back
+        # out, so the turns until the moved pattern forms, and a loss or drop
+        # of the spell, do not run without it; casting_sorcery stays set, so
+        # the next cast puts it away again.
+        context 'with a sorcery cast' do
+          let(:moradu_raw_line) { moradu_raw }
+          let(:moradu_text_line) { moradu_text }
+
+          def sorcery_game_state
+            game_state = hunting_game_state
+            allow(game_state).to receive(:stow_or_store_weapon) { sent << 'stow weapon' }
+            allow(game_state).to receive(:restore_weapon) { sent << 'restore weapon' }
+            game_state
+          end
+
+          def keep_sorcery_spell
+            target_replies(raw_lines: [moradu_raw_line], text: [moradu_text_line])
+            process = cast_meets_dead_moth(supported: true, others: [live_moradu])
+            game_state = sorcery_game_state
+            prepare_while_game_sends(process, game_state, siphon_vitality, moth_started)
+            game_state.casting_sorcery = true
+            creatures(moth(dead: false))
+            Flags['ct-spellcast'] = true
+            process.execute(game_state)
+            [process, game_state]
+          end
+
+          it 'gets the weapon back after the kept cast and puts it away again for the next' do
+            process, game_state = keep_sorcery_spell
+
+            expect(sent).to eq(['stow weapon', 'cast #45813252', 'target #46502830', 'restore weapon'])
+            expect(game_state.casting).to be true
+            expect(game_state.casting_sorcery).to be true
+
+            allow(DRCA).to receive(:cast?) { |command, *_args, **_opts| sent << (command || 'cast') and true }
+            sent.clear
+            Flags['ct-spellcast'] = true
+            process.execute(game_state)
+
+            expect(sent).to eq(['stow weapon', 'cast #46502830', 'restore weapon'])
+            expect(game_state.casting_sorcery).to be false
+          end
+
+          it 'leaves the weapon in hand when the kept spell is then lost' do
+            process, game_state = keep_sorcery_spell
+            sent.clear
+            # execute goes on to pick the next spell once this one is
+            # abandoned; only the abandon is under test here.
+            process.instance_variable_set(:@spell_checks, [])
+            allow(process).to receive(:check_training)
+            allow(process).to receive(:check_offensive)
+
+            Flags['ct-spelllost'] = true
+            process.execute(game_state)
+
+            expect(sent).not_to include('stow weapon')
+            expect(game_state.casting).to be false
+            expect(game_state.casting_sorcery).to be false
+            expect(game_state).to have_received(:restore_weapon).once
+          end
+
+          it 'leaves the weapon in hand when the moved pattern\'s creature dies too and none is left' do
+            process, game_state = keep_sorcery_spell
+            sent.clear
+
+            creatures(moth(dead: true), live_moradu(dead: true))
+            process.execute(game_state)
+
+            expect(sent).to eq(['release spell', 'release mana'])
+            expect(game_state.casting).to be false
+            expect(game_state).to have_received(:restore_weapon).once
+          end
+
+          it 'gets the weapon back once when no live creature is left to move the kept spell to' do
+            process = cast_meets_dead_moth(supported: true)
+            game_state = sorcery_game_state
+            prepare_while_game_sends(process, game_state, siphon_vitality, moth_started)
+            game_state.casting_sorcery = true
+            creatures(moth(dead: false))
+            Flags['ct-spellcast'] = true
+
+            process.execute(game_state)
+
+            expect(sent).to eq(['stow weapon', 'cast #45813252', 'release spell', 'release mana', 'restore weapon'])
+            expect(game_state.casting_sorcery).to be false
+          end
+        end
+
+        # The barrage command is for the one cast it was built for: when the
+        # kept spell is cast on a later tick and barrage is no longer possible
+        # (a bow now in hand, elemental charge spent), a plain cast goes out.
+        it 'casts the kept spell plainly on a later tick when barrage is no longer possible' do
+          target_replies(raw_lines: [moradu_raw], text: [moradu_text])
+          process = cast_meets_dead_moth(supported: true, others: [live_moradu])
+          game_state = hunting_game_state
+          allow(game_state).to receive(:can_use_barrage_attack?).and_return(true)
+          allow(game_state).to receive(:melee_attack_verb).and_return('jab')
+          prepare_while_game_sends(process, game_state, siphon_vitality.merge('barrage' => true), moth_started)
+          creatures(moth(dead: false))
+          Flags['ct-spellcast'] = true
+          process.execute(game_state)
+          expect(sent).to eq(['barrage jab #45813252', 'target #46502830'])
+
+          allow(game_state).to receive(:can_use_barrage_attack?).and_return(false)
+          allow(DRCA).to receive(:cast?) { |command, *_args, **_opts| sent << (command || 'cast') and true }
+          sent.clear
+          Flags['ct-spellcast'] = true
+          process.execute(game_state)
+
+          expect(sent).to eq(['cast #46502830'])
+        end
+
+        it 'keeps a spell\'s own cast setting for the later tick after a barrage cast was kept' do
+          target_replies(raw_lines: [moradu_raw], text: [moradu_text])
+          process = cast_meets_dead_moth(supported: true, others: [live_moradu])
+          game_state = hunting_game_state
+          allow(game_state).to receive(:can_use_barrage_attack?).and_return(true, false)
+          allow(game_state).to receive(:melee_attack_verb).and_return('jab')
+          prepare_while_game_sends(process, game_state, siphon_vitality.merge('barrage' => true, 'cast' => 'cast creature'), moth_started)
+          creatures(moth(dead: false))
+          Flags['ct-spellcast'] = true
+          process.execute(game_state)
+          allow(DRCA).to receive(:cast?) { |command, *_args, **_opts| sent << (command || 'cast') and true }
+          sent.clear
+
+          Flags['ct-spellcast'] = true
+          process.execute(game_state)
+
+          expect(sent).to eq(['cast creature'])
+        end
+
+        # The game has just said the pattern's creature is dead, but the
+        # registry can still read it live: the pattern is not moved back to it.
+        it 'does not move the pattern to the creature the cast just met dead while the room still reads it live' do
+          target_replies(raw_lines: [moradu_raw], text: [moradu_text])
+          allow(DRCA).to receive(:cast?) do |command, *_args, **_opts|
+            sent << (command || 'cast')
+            deliver(target_dead_raw)
+            false
+          end
+          process = necromancer_spell_process
+          allow(process).to receive(:cast_keeps_target_dead_spell?).and_return(true)
+          game_state = hunting_game_state
+          prepare_while_game_sends(process, game_state, siphon_vitality, moth_started)
+          creatures(moth(dead: false), live_moradu)
+          Flags['ct-spellcast'] = true
+
+          process.execute(game_state)
+
+          expect(sent).to eq(['cast #45813252', 'target #46502830'])
+          expect(game_state.casting).to be true
+        end
+
+        # execute abandons the spell on a target-dead line left from before the
+        # tick; this pins the cast's own read, for a line left between the two.
+        it 'keeps nothing when the cast failed for another reason after an old target-dead line' do
+          allow(DRCA).to receive(:cast?) { |command, *_args, **_opts| sent << (command || 'cast') and false }
+          process = necromancer_spell_process
+          allow(process).to receive(:cast_keeps_target_dead_spell?).and_return(true)
+          Flags['ct-spell-target-dead'] = true
+
+          expect(process.send(:cast_keeping_target_dead_spell)).to eq([false, false])
+        end
+
+        it 'reads whether cast? takes keep_on_target_dead from its parameters' do
+          process = necromancer_spell_process
+          allow(DRCA).to receive(:method).with(:cast?).and_return(double(parameters: [[:opt, :cast_command], [:key, :keep_on_target_dead]]))
+          expect(process.send(:cast_keeps_target_dead_spell?)).to be true
+
+          older = necromancer_spell_process
+          allow(DRCA).to receive(:method).with(:cast?).and_return(double(parameters: [[:opt, :cast_command], [:key, :retries]]))
+          expect(older.send(:cast_keeps_target_dead_spell?)).to be false
+        end
+      end
+
       it 'sends TARGET #<id> at the next live creature, keeps the spell, and casts at that creature once the game names it' do
         target_replies(raw_lines: [moradu_raw], text: [moradu_text])
         process = necromancer_spell_process
