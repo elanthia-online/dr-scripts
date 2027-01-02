@@ -1733,6 +1733,79 @@ RSpec.describe HuntingBuddy do
     ensure
       HuntingBuddy.instance_variable_set(:@registered_plugins, [])
     end
+
+    # ;hunting-buddy back reads its settings with the suffix
+    # (get_settings(['back']), which layers Mallory-back.yaml over the setup
+    # file), and every hunt ends with release_cyclics(@settings.cyclic_no_release).
+    # on_death used to read get_settings with no suffix, so a cyclic that only
+    # the suffix file spares was released when hunting-buddy was killed or
+    # exited, though each hunt's end kept it.
+    context "with the run's own settings, read with its hunting file suffix" do
+      it 'spares the cyclics the suffix file lists, not the setup file\'s' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(cyclic_no_release: ['Ghost Shroud']))
+        allow(HuntingBuddy).to receive(:get_settings).and_return(OpenStruct.new(cyclic_no_release: []))
+
+        HuntingBuddy.on_death(buddy)
+
+        expect(DRCA).to have_received(:release_cyclics).with(['Ghost Shroud']).once
+      end
+
+      it 'releases a cyclic the setup file spares when the suffix file lists none' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(cyclic_no_release: []))
+        allow(HuntingBuddy).to receive(:get_settings).and_return(OpenStruct.new(cyclic_no_release: ['Ghost Shroud']))
+
+        HuntingBuddy.on_death(buddy)
+
+        expect(DRCA).to have_received(:release_cyclics).with([]).once
+      end
+
+      # A key written with nothing after it (cyclic_no_release: alone) reads
+      # as nil and wins the settings merge. DRCA.release_cyclics calls
+      # include? on the list for each active cyclic, so a nil raised there
+      # and skipped the flag and plugin cleanup after it.
+      it 'releases every cyclic and still cleans up when the key is left empty' do
+        buddy.instance_variable_set(:@settings, OpenStruct.new(cyclic_no_release: nil))
+        allow(DRCA).to receive(:release_cyclics) { |spared| spared.include?('Ghost Shroud') }
+        Flags.add('hunting-buddy-room-check', /x/)
+        plugin = Object.new
+        seen = []
+        plugin.define_singleton_method(:cleanup) { |b| seen << b }
+        HuntingBuddy.register_plugin(plugin)
+
+        expect { HuntingBuddy.on_death(buddy) }.not_to raise_error
+
+        expect(DRCA).to have_received(:release_cyclics).with([]).once
+        expect(Flags.flags.keys).not_to include('hunting-buddy-room-check')
+        expect(seen).to eq([buddy])
+      end
+    end
+
+    context 'without settings of the run yet' do
+      it 'spares the setup file\'s cyclics when hunting-buddy died inside #initialize before reading its settings' do
+        partly_built = HuntingBuddy.allocate # @settings not set yet
+        allow(HuntingBuddy).to receive(:get_settings).and_return(OpenStruct.new(cyclic_no_release: ['Rite of Contrition']))
+
+        HuntingBuddy.on_death(partly_built)
+
+        expect(DRCA).to have_received(:release_cyclics).with(['Rite of Contrition']).once
+      end
+
+      it 'spares the setup file\'s cyclics when hunting-buddy died before #initialize started' do
+        allow(HuntingBuddy).to receive(:get_settings).and_return(OpenStruct.new(cyclic_no_release: ['Rite of Contrition']))
+
+        HuntingBuddy.on_death(nil)
+
+        expect(DRCA).to have_received(:release_cyclics).with(['Rite of Contrition']).once
+      end
+
+      it 'releases every cyclic when the setup file leaves the key empty before #initialize started' do
+        allow(HuntingBuddy).to receive(:get_settings).and_return(OpenStruct.new(cyclic_no_release: nil))
+
+        HuntingBuddy.on_death(nil)
+
+        expect(DRCA).to have_received(:release_cyclics).with([]).once
+      end
+    end
   end
 
   # ===========================================================================
@@ -1989,6 +2062,26 @@ RSpec.describe HuntingBuddy do
       expect(on_death_got.first).to be_a(HuntingBuddy)
       expect(on_death_got.first).not_to equal(previous_run)
       expect($HUNTING_BUDDY).to be_nil
+    end
+
+    # The real #initialize reads the run's settings with the suffix typed
+    # (;hunting-buddy back); the cleanup Lich runs when the script ends must
+    # spare the cyclics those settings list, as the end of each hunt does.
+    context 'with a hunting file suffix typed (;hunting-buddy back)' do
+      it "spares the cyclics the suffix file lists when the script ends, not the setup file's" do
+        $script_vars = %w[back back]
+        $test_settings = OpenStruct.new(hometown: 'Crossing', hunting_info: [], cyclic_no_release: [])
+        back_settings = OpenStruct.new(hometown: 'Crossing', hunting_info: [], cyclic_no_release: ['Ghost Shroud'])
+        allow_any_instance_of(HuntingBuddy).to receive(:get_settings) do |_buddy, args|
+          args == ['back'] ? back_settings : $test_settings
+        end
+
+        run_lic_entry('hunting-buddy.lic', 'HuntingBuddy')
+        run_before_dying
+
+        expect(built.first.settings).to equal(back_settings)
+        expect(DRCA).to have_received(:release_cyclics).with(['Ghost Shroud']).once
+      end
     end
 
     it 'clears the handle even when on_death raises' do
@@ -5007,6 +5100,16 @@ RSpec.describe HuntingBuddy do
                                        [:run, 'prep', []], [:buffs], [:find_room, ['rats']], [:start, 'tendme'],
                                        [:hunt, ['a']], [:stop, 'tendme'], [:release], [:run, 'wrapup', ['x']]
                                      ])
+    end
+
+    it 'releases every cyclic after the hunt when cyclic_no_release is left empty' do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: nil))
+      allow(DRCA).to receive(:release_cyclics) { |spared| spared.include?('Ghost Shroud') }
+
+      expect { run_main(hunt_info) }.not_to raise_error
+
+      expect(DRCA).to have_received(:release_cyclics).with([]).once
+      expect(without_messages.last).to eq([:run, 'wrapup', ['x']])
     end
 
     it 'does not run a scalar action string, as before' do
