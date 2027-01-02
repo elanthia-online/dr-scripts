@@ -721,7 +721,8 @@ class CrossingTraining
 
     # Without rooms=, attunement walks until Empathy reaches 30 and never
     # returns if it stalls short of that (empty rooms, a jail cell: #1007).
-    # attunement keeps its place in the room list, so the next turn carries on.
+    # attunement keeps its place in the room list within a login, so the next
+    # turn carries on.
     DRC.wait_for_script_to_complete('attunement', ['health', mindstates.to_s, "rooms=#{EMPATHY_ROOMS_PER_TURN}"])
   end
 

@@ -45,7 +45,9 @@ class Attunement
     ]
     args = parse_args(arg_definitions, true)
     settings = get_settings
-    CharSettings['rooms'] = {} unless CharSettings['rooms'].class == Hash
+    # Lich hands the saved hash back wrapped in a SettingsProxy, whose class is
+    # not Hash; is_a? asks the wrapped value, so the saved room list survives.
+    CharSettings['rooms'] = {} unless CharSettings['rooms'].is_a?(Hash)
     SessionVars.attunement_start_room = {} unless SessionVars.attunement_start_room.class == Hash
     @stationary_skills_only = settings.crossing_training_stationary_skills_only
     @hometown = settings.fang_cove_override_town || settings.hometown
