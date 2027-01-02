@@ -1324,31 +1324,6 @@ class TheurgyActions
         (words[0..-2] - DRCI.feed_full_name(item).split).empty?
     end
 
-    # Whether the startup read lists an item on the character (not on the
-    # ground, {#carried_item?}) whose noun starts with the name's last word
-    # and whose full name has each of the name's other words, while none
-    # matches the whole noun: the game takes a shortened noun ("get my swo"
-    # gets a steel sword), the read's rule ({#feed_named?}) doesn't, so the
-    # read can't name the item and a get by name has to. As {#noun_start_in?}
-    # is for one container.
-    #
-    # @param name [String] e.g. "my swo"
-    # @return [Boolean] false with no read, or when an item matches the
-    #   whole noun
-    def shortened_noun_on_person?(name)
-      return false unless @snapshot
-
-      words = match_name(name).to_s.sub(DRCI::FEED_NAME_ARTICLE, '').downcase.split
-      return false if words.empty?
-
-      carried = @snapshot.all.select { |item| carried_item?(item) }
-      return false if carried.any? { |item| feed_named?(item, name) }
-
-      carried.any? do |item|
-        item.noun.to_s.downcase.start_with?(words.last) && (words[0..-2] - DRCI.feed_full_name(item).split).empty?
-      end
-    end
-
     # Whether the startup read shows an item by that name on the character
     # where a get by id doesn't reach it (worn, or in a closed or eddy-like
     # container), so only a get by name can find it.
@@ -3522,33 +3497,22 @@ class TheurgyActions
     end
 
     # The ids of the prayer mat directly in its container, in the startup read.
-    # The read names an item only by its whole noun (DRCI.carried_named), but
-    # the game takes the start of one ("prayer tap"): when the read lists no
-    # mat by the setting yet lists an item there whose noun starts with the
-    # setting's last word, it can't answer.
+    # The read names an item by its whole noun (DRCI.carried_named), so
+    # prayer_mat must give the mat's whole noun ("prayer tapestry", not
+    # "prayer tap"): a setting the read names nothing by means no mat is
+    # there, and the mat rituals are dropped at startup with a message
+    # ({#drop_mat_rituals_when_unusable}), rather than left to a GET by name.
     #
     # @return [Array<String>, nil] ids without "#"; nil when the read can't
-    #   answer: no read, the container is not one worn container the read
-    #   sees into ({#reachable_bag?}), or the setting may be a shortened noun
+    #   answer: no read, or the container is not one worn container the read
+    #   sees into ({#reachable_bag?})
     def mat_ids
       return nil unless @snapshot
 
       bag = feed_container(@prayer_mat_container)
       return nil unless reachable_bag?(bag)
 
-      ids = ids_in(bag, @prayer_mat)
-      ids.empty? && noun_start_in?(bag, @prayer_mat) ? nil : ids
-    end
-
-    # Whether the startup read lists an item directly in a container whose
-    # noun starts with a name's last word (the game takes a shortened noun).
-    #
-    # @param bag [Lich::Common::Inventory::Item] the container
-    # @param name [String] e.g. "prayer tap"
-    # @return [Boolean]
-    def noun_start_in?(bag, name)
-      start = match_name(name).to_s.split.last.to_s.downcase
-      !start.empty? && @snapshot.all.any? { |item| item.parent_item&.id == bag.id && item.noun.to_s.downcase.start_with?(start) }
+      ids_in(bag, @prayer_mat)
     end
 
     # Gets the prayer mat into a hand: by each id the startup read lists in
@@ -5019,9 +4983,9 @@ class TheurgyActions
   # lists, those in the supply container first, then those carried
   # anywhere else a get by id reaches, so one on the floor is never picked
   # up; by name, from the supply container and then anywhere on the
-  # character, with no read, one only a get by name reaches, or a
-  # shortened noun the read can't name ({#shortened_noun_on_person?}), named by
-  # the id the hand gave ({#got_by_name}). A get that reaches a lighter
+  # character, with no read, or one only a get by name reaches, named by
+  # the id the hand gave ({#got_by_name}). With a read that lists none
+  # (the setting must give the lighter's whole noun), no GET is sent. A get that reaches a lighter
   # held before it (a lighter in hand the read doesn't name, or with no
   # read one the setting as written misses: lich-5's DRCI.get_item?
   # counts it got and nothing new comes to hand) keeps it there, as one
@@ -5044,7 +5008,7 @@ class TheurgyActions
 
     bag_ids = supply_ids(name) || []
     ids = bag_ids + ((carried_ids(name) || []) - bag_ids)
-    by_name = @snapshot.nil? || carried_out_of_reach?(name) || shortened_noun_on_person?(name)
+    by_name = @snapshot.nil? || carried_out_of_reach?(name)
     unless hands_full?
       ref = get_by_id(ids) do |id|
         put_in = parent_ref(id)
@@ -5116,10 +5080,11 @@ class TheurgyActions
   # one is in hand already (by the ids theurgy knows for it,
   # {#held_setting_id}; with no read, the setting with each "." read as a space); by the id
   # the startup read lists, so one on the floor is never picked up; by
-  # name, as before, with no read, one only a get by name reaches, or a
-  # shortened noun the read can't name ({#shortened_noun_on_person?}; one
-  # only on the floor is never got) ({#flint_lighter_by_name}; GET's "You
-  # are already holding that." is one in hand already). A leading "my" in
+  # name, with no read, or one only a get by name reaches
+  # ({#flint_lighter_by_name}, which keeps the GET on the character; GET's
+  # "You are already holding that." is one in hand already). With a read
+  # that lists none (the setting must give the lighter's whole noun, #8670),
+  # no GET is sent, so one on the floor is never got. A leading "my" in
   # the setting is no word of the lighter's name ({#match_name}). With both hands full, sends no
   # GET and says so. With flint_lighter unset, says so and gets nothing:
   # the lighting goes ahead with what the hands hold. A lighter got is
@@ -5139,7 +5104,7 @@ class TheurgyActions
     return true if held_setting_id(@flint_lighter)
 
     ids = carried_ids(@flint_lighter)
-    by_name = ids.nil? || carried_out_of_reach?(@flint_lighter) || shortened_noun_on_person?(@flint_lighter)
+    by_name = ids.nil? || carried_out_of_reach?(@flint_lighter)
     lighter_record = taken_record(@flint_lighter, label: "#{@flint_lighter} (#{LIGHTER_SETTING})")
     ref = !hands_full? && (get_by_id(ids) { lighter_record } || (by_name && flint_lighter_by_name))
     return true if ref == :held
@@ -5153,8 +5118,11 @@ class TheurgyActions
     false
   end
 
-  # Gets the flint_lighter by name (`get <flint_lighter>`, as before); it
-  # counts as got when an item is new in hand after the GET, named by the
+  # Gets the flint_lighter by name, on the character only: `get my
+  # <flint_lighter>` (DRCI.item_ref adds "my" once; a "my ..." or "#<id>"
+  # setting is sent as written), so a weapon of that name lying in the room
+  # is never picked up, even when a carried item's longer noun ("swordsman"
+  # for "sword") sent the GET by name (#8670). It counts as got when an item is new in hand after the GET, named by the
   # id the hand gave (DRCI.id_into_hand, {#got_by_name}), not on GET's
   # reply: a worn or out-of-reach lighter need not answer "You get", and
   # "You get a startling sensation" is no lighter (lich-5 common-items.rb
@@ -5171,7 +5139,7 @@ class TheurgyActions
   def flint_lighter_by_name
     reply = nil
     got = got_by_name(@flint_lighter) do
-      reply = DRC.bput("get #{@flint_lighter}", *FLINT_LIGHTER_GET_REPLIES)
+      reply = DRC.bput("get #{DRCI.item_ref(@flint_lighter)}", *FLINT_LIGHTER_GET_REPLIES)
       !FLINT_LIGHTER_NOT_GOT.match?(reply.to_s)
     end
     return :held if ALREADY_HOLDING.match?(reply.to_s)
@@ -5198,7 +5166,7 @@ class TheurgyActions
   def lighter_unget_reason(ids, by_name, name = @flint_lighter, setting = LIGHTER_SETTING)
     lighter = "your #{name} (#{setting})"
     return "both your hands are full, so #{lighter} can't be got." if hands_full?
-    return "you carry no #{name} (#{setting})." if !by_name && Array(ids).empty?
+    return "you carry no #{name} (#{setting}, which must give the whole noun, e.g. sword, not swo)." if !by_name && Array(ids).empty?
 
     tried = [lighter_container(ids)&.then { |bag| " from #{bag}" }, (' by name' if by_name)].compact
     "couldn't get #{lighter}#{tried.join(', or')}."
@@ -5766,8 +5734,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.27 ==").
-  VERSION = '1.0.27'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.28 ==").
+  VERSION = '1.0.28'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).

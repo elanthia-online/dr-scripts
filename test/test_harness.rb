@@ -1943,6 +1943,18 @@ module Harness
         reply[STACK_COUNT_PATTERN, 1].to_i
       end
 
+      # lich-5's DRCI.item_ref (common-items.rb, public since 5.15.0): an
+      # item reference limited to the character's belongings, "my " once in
+      # front, a "my ..." or "#<id>" reference as given, nil as nil.
+      #
+      # @param value [String, nil]
+      # @return [String, nil]
+      def item_ref(value)
+        return value if value.nil? || value =~ /^(my |#)/i
+
+        "my #{value}"
+      end
+
       def in_hands?(*_args); false; end
       def in_left_hand?(*_args); false; end
       def in_right_hand?(*_args); false; end
