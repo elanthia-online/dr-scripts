@@ -744,7 +744,7 @@ RSpec.describe SmeltDeeds do
       expect(pieces.map { |p| [p[:vol], p[:quality]] }).to contain_exactly([88, 99], [181, 99])
       expect(pieces.find { |p| p[:vol] == 181 }[:id]).to eq('900')
       expect(smelter.instance_variable_get(:@loose)).to eq('900' => 181)
-      expect(smelter).to have_received(:ensure_flux).with(anything, settings, 1).once
+      expect(smelter).to have_received(:ensure_flux).with(anything, 1).once
     end
 
     it 'stops when the refined ingot cannot be stowed' do
@@ -872,10 +872,12 @@ RSpec.describe SmeltDeeds do
       expect(smelter.send(:flux_uses, settings)).to eq(47)
     end
 
+    before { allow(smelter).to receive(:get_settings).and_return(settings) }
+
     it 'buys nothing while the flux has the uses needed' do
       allow(smelter).to receive(:flux_uses).and_return(2)
       expect(DRCT).not_to receive(:order_item)
-      smelter.send(:ensure_flux, 'Crossing', settings, 2)
+      smelter.send(:ensure_flux, 'Crossing', 2)
     end
 
     it 'orders borax flux at the finisher-room when too few uses are left' do
@@ -885,13 +887,31 @@ RSpec.describe SmeltDeeds do
       expect(DRCT).to receive(:order_item).with(8775, 9)
       allow(smelter).to receive(:held_items).and_return([flux])
       expect(DRCC).to receive(:stow_crafting_item).with('borax flux', 'duffel bag', nil).and_return(true)
-      smelter.send(:ensure_flux, 'Crossing', settings, 2)
+      smelter.send(:ensure_flux, 'Crossing', 2)
+    end
+
+    # ;smelt reads the setup's containers, whatever settings= smelt-deeds runs with.
+    it 'counts and stows the flux in the setup\'s containers when refine_groups runs with a settings= profile' do
+      profile = OpenStruct.new(crafting_container: 'forging satchel', hometown: 'Crossing')
+      pieces = [{ deed: :a, vol: 100, quality: 89 }]
+      ingot = obj.new(id: '900', noun: 'ingot', name: 'platinum ingot')
+      smelter.instance_variable_set(:@loose, {})
+      allow(smelter).to receive_messages(reach_crucible: '#1', cutter_here?: true, pack_to_hand: '5', put_in_crucible: true,
+                                         held_items: [ingot], count_ingot: 92)
+      %i[put_away_packet ensure_phk].each { |m| allow(smelter).to receive(m) }
+      allow(DRC).to receive(:wait_for_script_to_complete)
+      allow(DRCI).to receive(:stow_item?).and_return(true)
+      expect(DRCC).to receive(:get_crafting_item).with('flux', 'duffel bag', nil, nil, true).and_return(true)
+      allow(DRC).to receive(:bput).with('count my flux', any_args).and_return('The borax flux has 47 uses remaining.')
+      expect(DRCC).to receive(:stow_crafting_item).with('flux', 'duffel bag', nil)
+      expect(DRCT).not_to receive(:order_item)
+      smelter.send(:refine_groups, SmeltDeeds.refine_plan(pieces), pieces, profile)
     end
 
     it 'stops when no flux can be had' do
       allow(smelter).to receive(:flux_uses).and_return(0)
       $test_data.crafting = { 'blacksmithing' => {} }
-      expect { smelter.send(:ensure_flux, 'Nowhere', settings) }.to raise_error(SystemExit)
+      expect { smelter.send(:ensure_flux, 'Nowhere') }.to raise_error(SystemExit)
     end
   end
 

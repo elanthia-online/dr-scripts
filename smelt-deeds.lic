@@ -16,7 +16,8 @@
                                               own hometown and use_private_forge) instead of the setup's
                                               for the crucible town, the private forge, the deed shop
                                               and PHK; ;smelt itself always reads the setup's tools and
-                                              containers, so the tool check reads those too
+                                              containers, so the tool check and pack refine's flux read
+                                              those too
     ;smelt-deeds <material> merge             smelt that metal's INGOT deeds together into fewer ingots
                                               (first fit decreasing: largest first, each into the first
                                               crucible it fits; 210 volumes, 22 pieces a crucible; close
@@ -836,7 +837,7 @@ class SmeltDeeds
   def refine_groups(plan, pieces, settings)
     town = self.class.crafting_town(settings)
     # All the flux first, before any refined ingot is kept loose.
-    ensure_flux(town, settings, plan.size)
+    ensure_flux(town, plan.size)
     plan.each do |group|
       crucible = reach_crucible(town)
       finish('No crucible here (no room object and none in the room description). Stopping.') unless crucible
@@ -859,12 +860,14 @@ class SmeltDeeds
 
   # Makes sure a flux with enough uses is carried; buys one at the crafting
   # town's finisher-room (order FLUX_ORDER) otherwise. ;smelt refine stops with
-  # "Missing Flux" and the crucible unsmelted when there is none.
+  # "Missing Flux" and the crucible unsmelted when there is none. The flux is
+  # counted and stowed with the setup's containers (plain get_settings, not
+  # settings=), where ;smelt looks for it.
   # @param town [String] the crafting town
-  # @param settings [OpenStruct]
   # @param need [Integer] flux uses needed (one a refine pass)
   # @return [void]
-  def ensure_flux(town, settings, need = 1)
+  def ensure_flux(town, need = 1)
+    settings = get_settings
     uses = flux_uses(settings)
     return if uses >= need
 
@@ -875,7 +878,7 @@ class SmeltDeeds
     DRCC.stow_crafting_item(flux.name, settings.crafting_container, settings.forging_belt) || DRCI.stow_item?("##{flux.id}")
   end
 
-  # @param settings [OpenStruct]
+  # @param settings [OpenStruct] the setup's (get_settings), as ;smelt reads
   # @return [Integer] the uses COUNT reports for the carried flux (0 for none)
   def flux_uses(settings)
     # skip_exit: with no flux, DRCC says so and returns false instead of
