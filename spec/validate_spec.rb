@@ -173,6 +173,44 @@ RSpec.describe DRYamlValidator do
     end
   end
 
+  describe '#assert_that_weapon_training_has_ranged_skill_when_retreat_is_enabled' do
+    let(:instance) do
+      build.tap { |validator| validator.instance_variable_set(:@valid_ranged_skills, ['Heavy Thrown', 'Light Thrown', 'Bow', 'Slings', 'Crossbow']) }
+    end
+
+    def check(hunting_info, weapon_training = { 'Small Edged' => 'dagger' })
+      instance.assert_that_weapon_training_has_ranged_skill_when_retreat_is_enabled(
+        OpenStruct.new(hunting_info: hunting_info, weapon_training: weapon_training)
+      )
+    end
+
+    it 'errors for a hunt whose args list sets a retreat threshold' do
+      check([{ :zone => 'rats', 'args' => %w[d0 r2] }])
+      expect($error_msgs.size).to eq(1)
+      expect($error_msgs.first).to include("Hunt 'rats' has a retreat threshold set")
+    end
+
+    # hunting-buddy accepts `args: d0 r2` written as a plain value, splitting
+    # it into words; the check reads it the same way instead of raising
+    # NoMethodError (String has no any?).
+    it 'reads a plain String args value as its words' do
+      check([{ :zone => 'rats', 'args' => 'd0 r2' }, { :zone => 'goblins', 'args' => 'd0' }])
+      expect($error_msgs.size).to eq(1)
+      expect($error_msgs.first).to include("Hunt 'rats'")
+    end
+
+    it 'reads a plain number args value without raising' do
+      expect { check([{ :zone => 'rats', 'args' => 5 }]) }.not_to raise_error
+      expect($error_msgs).to be_empty
+    end
+
+    it 'does not error without args, or with a ranged skill trained' do
+      check([{ :zone => 'rats' }, { :zone => 'goblins', 'args' => nil }])
+      check([{ :zone => 'rats', 'args' => 'd0 r2' }], { 'Small Edged' => 'dagger', 'Bow' => 'bow' })
+      expect($error_msgs).to be_empty
+    end
+  end
+
   describe '#assert_that_prehunt_buffing_room_exists_without_waggle_set' do
     let(:instance) { build }
 
