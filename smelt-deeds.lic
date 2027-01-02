@@ -56,8 +56,10 @@
   belongs to that metal (a yellow gold nugget is not gold). Deeds inside a
   register, a vault, a bucket, another deed or a container within the eddy are
   left alone, as are deeds in hand. Ingot deeds are not smelted again by the
-  plain run. The new ingot deeds are never smelted again in the same run. A deed
-  got from the eddy and put back is stowed instead (the eddy takes nothing
+  plain run. The new ingot deeds are not smelted again in the same run, but for
+  one pack made for a loose ingot too heavy to stow: pack taps that deed again
+  when it needs the piece, waiting up to 10 minutes for it to be old enough. A
+  deed got from the eddy and put back is stowed instead (the eddy takes nothing
   back), and is got from there afterwards.
 
   Each round:
