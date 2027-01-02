@@ -1214,6 +1214,14 @@ class HuntingBuddy
   # once the pass has walked every room, at the first room of the
   # empty-room pass. Ending the buddy pass sooner needs a change in lich-5.
   #
+  # A hunting buddy makes a room one to take whoever else is in it, the same
+  # way wherever the room check finds him (see buddy_in_sight_welcomes? and
+  # buddies_welcome?): in sight at the first look, after the SEARCH or while
+  # it listens, named by the SEARCH, or heard. A buddy in sight doesn't
+  # outweigh a nemesis in sight or more people than hunting_buddies_max
+  # (see ruled_out_in_sight?). With avoid_buddies only buddies in your group
+  # are welcome.
+  #
   # The room check's Flags (hunting-buddy-room-check and one
   # hunting-buddy-room-check-<buddy> per buddy) are deleted when the search
   # ends, however it ends (room found, stopped, or an exception).
@@ -1236,17 +1244,9 @@ class HuntingBuddy
                            lambda do |_search_attempt|
                              throw search_stopped, false if hunt_called_off?
 
-                             # Skip room if has more people than your max limit
-                             return false if DRRoom.pcs.size > @hunting_buddies_max
-                             # Skip if one of your nemesis is in the room
-                             return false if (DRRoom.pcs & UserVars.hunting_nemesis).any?
-
-                             unless avoid_buddies
-                               # Continue if one of your friends is in the room
-                               return true if (DRRoom.pcs & UserVars.friends).any?
-                             end
-                             # Skip if anyone not in your group is in the room
-                             return false if (DRRoom.pcs - DRRoom.group_members).any?
+                             return false if ruled_out_in_sight?
+                             return true if buddy_in_sight_welcomes?(avoid_buddies)
+                             return false if stranger_in_sight?
 
                              # No visible friends in the room and no visible people
                              # A buddy's (capitalised) name as a whole word ("Will" shouldn't match
@@ -1283,6 +1283,8 @@ class HuntingBuddy
                              when /roundtime/i
                                # A stop that landed during the SEARCH: no say, no listen.
                                throw search_stopped, false if hunt_called_off?
+                               # A buddy who came into sight during the SEARCH.
+                               return true if buddy_in_sight_welcomes?(avoid_buddies)
 
                                # The SEARCH result lines, read back from the (tag-stripped) game
                                # text; only the game's own lines, not quoted player text.
@@ -1294,9 +1296,7 @@ class HuntingBuddy
                                  # (found by the SEARCH, or speaking up) -- with avoid_buddies, only if
                                  # every buddy named is in your group.
                                  named = UserVars.friends.select { |friend| Flags["hunting-buddy-room-check-#{friend}"] }
-                                 return false if named.empty?
-
-                                 return !avoid_buddies || (named - DRRoom.group_members).empty?
+                                 return buddies_welcome?(named, avoid_buddies)
                                end
                                fput("say #{@settings.empty_hunting_room_messages.sample}") unless @settings.empty_hunting_room_messages.empty?
                                room_is_empty = true
@@ -1304,14 +1304,14 @@ class HuntingBuddy
                                  pause 0.5
                                  throw search_stopped, false if hunt_called_off?
 
-                                 # A buddy was heard: the room is theirs to share by default; with
-                                 # avoid_buddies only buddies in your group are welcome.
+                                 # A buddy who came into sight, or was heard, while it listens.
+                                 return true if buddy_in_sight_welcomes?(avoid_buddies)
+
                                  heard = UserVars.friends.select { |friend| Flags["hunting-buddy-room-check-#{friend}"] }
-                                 return !avoid_buddies || (heard - DRRoom.group_members).empty? unless heard.empty?
+                                 return buddies_welcome?(heard, avoid_buddies) unless heard.empty?
                                  return false if Flags['hunting-buddy-room-check']
 
-                                 welcome = avoid_buddies ? DRRoom.group_members : DRRoom.group_members + UserVars.friends
-                                 room_is_empty = (DRRoom.pcs - welcome).empty?
+                                 room_is_empty = !stranger_in_sight?
                                end
                                room_is_empty
                              when /You're not in any condition to be searching around/i
@@ -1340,6 +1340,59 @@ class HuntingBuddy
          .select { |flag_name| flag_name.start_with?('hunting-buddy-room-check') }
          .each   { |flag_name| Flags.delete(flag_name) }
   end
+
+  # Whether the people in sight (DRRoom.pcs) rule the room out, buddy or
+  # not: more of them than hunting_buddies_max, or a hunting nemesis among
+  # them.
+  #
+  # @return [Boolean]
+  def ruled_out_in_sight?
+    DRRoom.pcs.size > @hunting_buddies_max || (DRRoom.pcs & UserVars.hunting_nemesis).any?
+  end
+
+  # The room check's welcome rule for a hunting buddy in sight: by default
+  # one in DRRoom.pcs makes the room one to take, whoever else is in it,
+  # unless the room is ruled out (see ruled_out_in_sight?). With
+  # avoid_buddies a buddy in sight never does; one in your group only stops
+  # counting as a stranger (see stranger_in_sight?), so the room still has
+  # to pass the SEARCH and the listen.
+  #
+  # @param avoid_buddies [Boolean] the hunt's avoid_buddies setting
+  # @return [Boolean] true when avoid_buddies is off, a name in
+  #   UserVars.friends is in DRRoom.pcs and the room is not ruled out
+  def buddy_in_sight_welcomes?(avoid_buddies)
+    !avoid_buddies && !ruled_out_in_sight? && (DRRoom.pcs & UserVars.friends).any?
+  end
+
+  # The room check's welcome rule for hunting buddies it found without seeing
+  # them (named by the SEARCH, or heard on a room line): by default any of
+  # them makes the room one to take, whoever else is in it; with
+  # avoid_buddies only when every one of them is in your group.
+  #
+  # @param buddies [Array<String>] the buddies found, as the game writes
+  #   their names (entries of UserVars.friends)
+  # @param avoid_buddies [Boolean] the hunt's avoid_buddies setting
+  # @return [Boolean] false when buddies is empty
+  # @example
+  #   DRRoom.group_members = ['Bob']
+  #   buddies_welcome?([], false)             # => false
+  #   buddies_welcome?(['Ann'], false)        # => true
+  #   buddies_welcome?(['Bob'], true)         # => true
+  #   buddies_welcome?(%w[Bob Ann], true)     # => false
+  def buddies_welcome?(buddies, avoid_buddies)
+    return false if buddies.empty?
+
+    !avoid_buddies || (buddies - DRRoom.group_members).empty?
+  end
+
+  # Whether anyone outside your group is in sight (DRRoom.pcs), which makes
+  # the room occupied unless a buddy in sight welcomes it first.
+  #
+  # @return [Boolean]
+  def stranger_in_sight?
+    (DRRoom.pcs - DRRoom.group_members).any?
+  end
+  private :ruled_out_in_sight?, :buddy_in_sight_welcomes?, :buddies_welcome?, :stranger_in_sight?
 
   # ------------------------------------------------------------
 
