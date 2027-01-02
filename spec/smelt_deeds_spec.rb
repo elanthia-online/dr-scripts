@@ -872,6 +872,17 @@ RSpec.describe SmeltDeeds do
       expect(smelter.send(:flux_uses, settings)).to eq(47)
     end
 
+    # A flux left in hand would be taken for the next tapped piece and go in the crucible.
+    it 'stops when the counted flux could not be put away' do
+      flux = obj.new(id: '77', noun: 'flux', name: 'borax flux')
+      allow(DRCC).to receive(:get_crafting_item).and_return(true)
+      allow(DRC).to receive(:bput).with('count my flux', any_args).and_return('The borax flux has 47 uses remaining.')
+      allow(DRCC).to receive(:stow_crafting_item).and_return(false)
+      allow(smelter).to receive(:held_items).and_return([flux])
+      expect { smelter.send(:flux_uses, settings) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include('Could not put the flux (#77) away; it is still in hand. Stopping.')
+    end
+
     before { allow(smelter).to receive(:get_settings).and_return(settings) }
 
     it 'buys nothing while the flux has the uses needed' do
@@ -885,9 +896,22 @@ RSpec.describe SmeltDeeds do
       $test_data.crafting = { 'blacksmithing' => { 'Crossing' => { 'finisher-room' => 8775 } } }
       flux = obj.new(id: '77', noun: 'flux', name: 'borax flux')
       expect(DRCT).to receive(:order_item).with(8775, 9)
-      allow(smelter).to receive(:held_items).and_return([flux])
+      # In hand once bought; gone once stowed.
+      allow(smelter).to receive(:held_items).and_return([flux], [])
       expect(DRCC).to receive(:stow_crafting_item).with('borax flux', 'duffel bag', nil).and_return(true)
       smelter.send(:ensure_flux, 'Crossing', 2)
+    end
+
+    it 'stops when the flux just bought could not be put away' do
+      allow(smelter).to receive(:flux_uses).and_return(1)
+      $test_data.crafting = { 'blacksmithing' => { 'Crossing' => { 'finisher-room' => 8775 } } }
+      flux = obj.new(id: '77', noun: 'flux', name: 'borax flux')
+      allow(DRCT).to receive(:order_item)
+      allow(smelter).to receive(:held_items).and_return([flux])
+      allow(DRCC).to receive(:stow_crafting_item).and_return(false)
+      allow(DRCI).to receive(:stow_item?).and_return(false)
+      expect { smelter.send(:ensure_flux, 'Crossing', 2) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include('Could not put the flux (#77) away; it is still in hand. Stopping.')
     end
 
     # ;smelt reads the setup's containers, whatever settings= smelt-deeds runs with.

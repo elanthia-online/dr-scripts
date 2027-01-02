@@ -876,6 +876,7 @@ class SmeltDeeds
     DRCT.order_item(room, FLUX_ORDER)
     flux = held_items.find { |h| h.noun.to_s == 'flux' } || finish('Could not order flux (no coins or shop unreachable). Stopping.')
     DRCC.stow_crafting_item(flux.name, settings.crafting_container, settings.forging_belt) || DRCI.stow_item?("##{flux.id}")
+    flux_out_of_hand
   end
 
   # @param settings [OpenStruct] the setup's (get_settings), as ;smelt reads
@@ -887,7 +888,17 @@ class SmeltDeeds
 
     uses = DRC.bput('count my flux', /(\d+) uses?/, /^What were you/, /^I could not/)[/(\d+) uses?/, 1].to_i
     DRCC.stow_crafting_item('flux', settings.crafting_container, settings.forging_belt)
+    flux_out_of_hand
     uses
+  end
+
+  # Stops when a flask of flux is still in hand after putting it away, before
+  # any deed is tapped: tap_held takes the first held item other than the deed
+  # and the packet for the tapped piece, so the flux would go in the crucible.
+  # @return [void]
+  def flux_out_of_hand
+    flux = held_items.find { |h| h.noun.to_s == 'flux' }
+    finish("Could not put the flux (##{flux.id}) away; it is still in hand. Stopping.") if flux
   end
 
   # Reads each deed's volume and quality, and skips alloy deeds (unless
