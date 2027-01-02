@@ -1059,6 +1059,15 @@ RSpec.describe SmeltDeeds do
       expect(held_for).to eq(['60', nil])
     end
 
+    it 'forgets a packet used up on a metal that ended without stopping the watch' do
+      smelter.instance_variable_set(:@packet_id, '60')
+      Flags.add(SmeltDeeds::PACKET_FLAG, SmeltDeeds::PACKET_OUT)
+      Flags[SmeltDeeds::PACKET_FLAG] = true
+      allow(smelter).to receive(:put_away_packet)
+      expect(smelter).to receive(:hold_packet) { expect(smelter.instance_variable_get(:@packet_id)).to be_nil }
+      smelter.send(:carry_packet)
+    end
+
     it 'does not leave the forge to order a packet while ingots wait at the feet' do
       smelter.instance_variable_set(:@at_feet, { '50' => 30 })
       expect(DRCT).not_to receive(:order_item)

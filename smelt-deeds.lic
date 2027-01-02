@@ -1528,12 +1528,15 @@ class SmeltDeeds
   end
 
   # Makes sure a deed packet is carried before any ingot is lowered to the
-  # feet: ordering one later means walking to the deed shop.
+  # feet, once a metal: ordering one later means walking to the deed shop.
   # @return [void]
   def carry_packet
     return if @packet_carried
 
     @packet_carried = true
+    # A metal that ended early (pack: nothing to do) left the watch set: a
+    # packet used up then is forgotten before Flags.add clears the flag.
+    @packet_id = nil if Flags[PACKET_FLAG]
     Flags.add(PACKET_FLAG, PACKET_OUT)
     before_dying { Flags.delete(PACKET_FLAG) }
     hold_packet
