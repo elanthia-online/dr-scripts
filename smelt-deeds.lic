@@ -36,9 +36,10 @@
                                               see the volumes
     ;smelt-deeds <material> pack refine       first refine (;smelt refine, one flux use a pass) every
                                               piece below quality 99, again until ANALYZE shows the top
-                                              tier (up to 4 passes; flux for all of them is bought
-                                              first), then pack; a piece at 99 is never refined. Refining
-                                              loses some volume (8% from Q86 to Q99)
+                                              tier (up to 4 passes; what every carried flask of flux
+                                              lacks for all of them is bought first), then pack; a piece
+                                              at 99 is never refined. Refining loses some volume (8% from
+                                              Q86 to Q99)
 
   e.g. ;smelt-deeds damite from=123456789 to=987654321
 
@@ -555,6 +556,18 @@ class SmeltDeeds
     !get_data('town')&.[](town)&.[]('currency').nil?
   end
 
+  # True when the container's name and noun hold every word of the setting's
+  # name for it ("duffel bag" names "a heavy silk duffel bag").
+  # @param item [Object, nil] inventory feed item
+  # @param name [String, nil] a container setting (crafting_container)
+  # @return [Boolean]
+  def self.names_container?(item, name)
+    return false if item.nil? || name.to_s.strip.empty?
+
+    text = label(item)
+    name.to_s.split.all? { |word| text.match?(/\b#{Regexp.escape(word)}\b/i) }
+  end
+
   # @return [String] noun and name together, for matching
   def self.label(item)
     [item.noun, item.name].join(' ')
@@ -965,6 +978,8 @@ class SmeltDeeds
       got = count_flux("##{flux.id}")
       DRCC.stow_crafting_item(flux.name, settings.crafting_container, settings.forging_belt) || DRCI.stow_item?("##{flux.id}")
       flux_out_of_hand
+      # Not in the inventory feed, which was read at the start: a later metal counts it by id.
+      (@bought_flux ||= []) << { id: flux.id.to_s, name: flux.name }
       finish("Could not COUNT the new flux ##{flux.id}. Stopping.") if got.zero?
       uses += got
       return if uses >= need
@@ -978,9 +993,56 @@ class SmeltDeeds
     DRC.bput("count #{ref}", /(\d+) uses?/, /^What were you/, /^I could not/)[/(\d+) uses?/, 1].to_i
   end
 
+  # Adds up the uses of every flask of flux ;smelt can get: a used-up flask is
+  # gone, and ;smelt's GET MY FLUX then takes the next one. Each flask the
+  # inventory feed lists (only those in the crafting container when
+  # crafting_items_in_container lists flux, as ;smelt then gets it from there),
+  # and each bought this run, is got, counted and put back by id. With none of
+  # those, or flux on the forging belt (;smelt unties that one first, and a
+  # tied item can't be got by id), the one flask ;smelt takes is got by name.
   # @param settings [OpenStruct] the setup's (get_settings), as ;smelt reads
-  # @return [Integer] the uses COUNT reports for the carried flux (0 for none)
+  # @return [Integer] the uses COUNT reports for them (0 for none)
   def flux_uses(settings)
+    flasks = carried_flux(settings)
+    return flux_uses_by_name(settings) if flasks.empty? || Array(settings.forging_belt&.[]('items')).any? { |i| i.to_s =~ /\bflux\b/i }
+
+    flasks.sum { |flask| count_carried_flux(flask, settings) }
+  end
+
+  # @param settings [OpenStruct]
+  # @return [Array<Hash>] :id and :parent (a feed flask) or :name (bought this run)
+  def carried_flux(settings)
+    in_bag = Array(settings.crafting_items_in_container).include?('flux')
+    listed = @items.select do |i|
+      i.noun.to_s == 'flux' && self.class.reachable?(i, @by_id) && !self.class.in_eddy?(i, @by_id) &&
+        (!in_bag || self.class.names_container?(@by_id[i.parent_id.to_s], settings.crafting_container))
+    end
+    listed.map { |i| { id: i.id.to_s, parent: i.parent_id.to_s } } + Array(@bought_flux)
+  end
+
+  # Gets a flask by id (from its container, as get_deed does), counts it and
+  # puts it back where it was (a bought one into the crafting container).
+  # @param flask [Hash] carried_flux
+  # @param settings [OpenStruct]
+  # @return [Integer] its uses (0 when it can't be got: used up and gone)
+  def count_carried_flux(flask, settings)
+    ref = "##{flask[:id]}"
+    got = DRCI.get_item?(ref) || (flask[:parent] && DRCI.get_item?(ref, "in ##{flask[:parent]}"))
+    return 0 unless got
+
+    uses = count_flux(ref)
+    if flask[:parent]
+      put_back(flask[:id], flask[:parent])
+    else
+      DRCC.stow_crafting_item(flask[:name], settings.crafting_container, settings.forging_belt) || DRCI.stow_item?(ref)
+    end
+    flux_out_of_hand
+    uses
+  end
+
+  # @param settings [OpenStruct]
+  # @return [Integer] the uses COUNT reports for the flask ;smelt gets by name (0 for none)
+  def flux_uses_by_name(settings)
     # skip_exit: with no flux, DRCC says so and returns false instead of
     # stopping the script, and the caller orders some.
     return 0 unless DRCC.get_crafting_item('flux', settings.crafting_container, settings.crafting_items_in_container, settings.forging_belt, true)

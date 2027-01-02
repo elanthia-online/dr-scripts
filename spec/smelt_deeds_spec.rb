@@ -1306,6 +1306,12 @@ RSpec.describe SmeltDeeds do
     let(:smelter) { SmeltDeeds.new(%w[platinum pack refine]) }
     let(:settings) { OpenStruct.new(crafting_container: 'duffel bag') }
 
+    # No flux in the inventory feed: the flask ;smelt takes is got by name.
+    before do
+      smelter.instance_variable_set(:@items, [])
+      smelter.instance_variable_set(:@by_id, {})
+    end
+
     it 'counts no flux when DRCC finds none, asking it not to stop the script (skip_exit)' do
       expect(DRCC).to receive(:get_crafting_item).with('flux', 'duffel bag', nil, nil, true).and_return(false)
       expect(DRC).not_to receive(:bput)
@@ -1331,6 +1337,89 @@ RSpec.describe SmeltDeeds do
     end
 
     before { allow(smelter).to receive(:get_settings).and_return(settings) }
+
+    describe 'with flasks in the inventory feed' do
+      let(:bag) { item.new(id: '10', noun: 'bag', name: 'heavy silk duffel bag', relation: 'worn') }
+      let(:pack) { item.new(id: '20', noun: 'pack', name: "scuffed traveler's pack", relation: 'worn') }
+      let(:flasks) { %w[71 72 73].map { |id| item.new(id: id, noun: 'flux', name: 'borax flux', parent_id: '10') } }
+
+      def feed(smelter, items)
+        smelter.instance_variable_set(:@items, items)
+        smelter.instance_variable_set(:@by_id, items.to_h { |i| [i.id.to_s, i] })
+      end
+
+      before do
+        allow(DRCI).to receive(:get_item?).and_return(true)
+        allow(smelter).to receive(:put_back)
+        allow(smelter).to receive(:held_items).and_return([])
+      end
+
+      # The review's case: three full flasks and a plan needing 120 uses buy nothing.
+      it 'adds up every carried flask, each got, counted and put back by id' do
+        feed(smelter, [bag] + flasks)
+        allow(DRC).to receive(:bput).with(/\Acount #7[123]\z/, any_args).and_return('The borax flux has 50 uses remaining.')
+        %w[71 72 73].each { |id| expect(smelter).to receive(:put_back).with(id, '10') }
+        expect(DRCC).not_to receive(:get_crafting_item)
+        expect(DRCT).not_to receive(:order_item)
+        smelter.send(:ensure_flux, 'Crossing', 120)
+      end
+
+      it 'counts a flask it can no longer get (used up and gone) as none' do
+        feed(smelter, [bag] + flasks)
+        allow(DRCI).to receive(:get_item?).with('#71').and_return(false)
+        allow(DRCI).to receive(:get_item?).with('#71', 'in #10').and_return(false)
+        allow(DRC).to receive(:bput).with(/\Acount #7[23]\z/, any_args).and_return('The borax flux has 50 uses remaining.')
+        expect(DRC).not_to receive(:bput).with('count #71', any_args)
+        expect(smelter.send(:flux_uses, settings)).to eq(100)
+      end
+
+      it 'counts only the flasks in the crafting container when crafting_items_in_container lists flux' do
+        settings.crafting_items_in_container = %w[flux bellows]
+        elsewhere = item.new(id: '74', noun: 'flux', name: 'borax flux', parent_id: '20')
+        feed(smelter, [bag, pack, flasks[0], elsewhere])
+        allow(DRC).to receive(:bput).with('count #71', any_args).and_return('The borax flux has 50 uses remaining.')
+        expect(DRCI).not_to receive(:get_item?).with('#74')
+        expect(smelter.send(:flux_uses, settings)).to eq(50)
+      end
+
+      it 'counts a flask bought for an earlier metal by id, though the feed read at the start lacks it' do
+        feed(smelter, [bag])
+        smelter.instance_variable_set(:@bought_flux, [{ id: '77', name: 'borax flux' }])
+        allow(DRC).to receive(:bput).with('count #77', any_args).and_return('The borax flux has 46 uses remaining.')
+        expect(DRCC).to receive(:stow_crafting_item).with('borax flux', 'duffel bag', nil).and_return(true)
+        expect(smelter.send(:flux_uses, settings)).to eq(46)
+      end
+
+      it 'stops when a counted flask could not be put back' do
+        feed(smelter, [bag, flasks[0]])
+        allow(DRC).to receive(:bput).with('count #71', any_args).and_return('The borax flux has 50 uses remaining.')
+        allow(smelter).to receive(:held_items).and_return([obj.new(id: '71', noun: 'flux', name: 'borax flux')])
+        expect { smelter.send(:flux_uses, settings) }.to raise_error(SystemExit)
+        expect(displayed_messages).to include('Could not put the flux (#71) away; it is still in hand. Stopping.')
+      end
+
+      # ;smelt unties belt flux first, and a tied item can't be got by id.
+      it 'gets the flask by name, as ;smelt does, when the forging belt holds flux' do
+        settings.forging_belt = { 'name' => 'forging belt', 'items' => ['borax flux', 'tongs'] }
+        feed(smelter, [bag] + flasks)
+        expect(DRCC).to receive(:get_crafting_item).and_return(true)
+        allow(DRC).to receive(:bput).with('count my flux', any_args).and_return('The borax flux has 47 uses remaining.')
+        allow(DRCC).to receive(:stow_crafting_item).and_return(true)
+        expect(smelter.send(:flux_uses, settings)).to eq(47)
+      end
+    end
+
+    it 'remembers each flask it buys, for a later metal to count' do
+      allow(smelter).to receive(:flux_uses).and_return(1)
+      $test_data.crafting = { 'blacksmithing' => { 'Crossing' => { 'finisher-room' => 8775 } } }
+      flux = obj.new(id: '77', noun: 'flux', name: 'borax flux')
+      allow(DRCT).to receive(:order_item)
+      allow(smelter).to receive(:held_items).and_return([flux], [])
+      allow(DRC).to receive(:bput).with('count #77', any_args).and_return('The borax flux has 50 uses remaining.')
+      allow(DRCC).to receive(:stow_crafting_item).and_return(true)
+      smelter.send(:ensure_flux, 'Crossing', 2)
+      expect(smelter.instance_variable_get(:@bought_flux)).to eq([{ id: '77', name: 'borax flux' }])
+    end
 
     it 'buys nothing while the flux has the uses needed' do
       allow(smelter).to receive(:flux_uses).and_return(2)
