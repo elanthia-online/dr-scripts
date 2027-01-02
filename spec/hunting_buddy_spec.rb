@@ -3558,6 +3558,88 @@ RSpec.describe HuntingBuddy do
       end
     end
 
+    # As the tick begins the hunt reads the flag, then the room. A drag that
+    # lands after the room read (here: on the first room read after the
+    # pause) is seen as a drag whichever of the two it follows.
+    context 'when a familiar drag lands as the tick begins, just after the hunt reads the room' do
+      it 'does not take the room you were dragged to for the hunting room' do
+        drag_after_next_room_read = false
+        bound_hunt_loop(buddy, on_pause: ->(clock) { drag_after_next_room_read = true if clock.ticks == 1 })
+        allow(Room).to receive(:current) do
+          current = OpenStruct.new(id: room[:id])
+          if drag_after_next_room_read
+            drag_after_next_room_read = false
+            deliver(drag_line)
+            room[:id] = 999
+          end
+          current
+        end
+        register_plugin(3 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(walked_to).to eq([100])
+        expect(after_hunt_rooms).to eq([100])
+      end
+
+      # You are outside the hunting room as the tick begins (a walk back
+      # after an earlier drag failed), so only the order of the reads tells
+      # the drag from a relocation.
+      it 'does not take the room you were dragged to for the hunting room when the tick began outside it' do
+        drag_after_next_room_read = false
+        walk_fails = true
+        allow(DRCT).to receive(:walk_to) do |id|
+          walked_to << id
+          room[:id] = id unless walk_fails
+          walk_fails = false
+        end
+        bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          case clock.ticks
+          when 1
+            deliver(drag_line)
+            room[:id] = 998
+          when 2 then drag_after_next_room_read = true
+          end
+        })
+        allow(Room).to receive(:current) do
+          current = OpenStruct.new(id: room[:id])
+          if drag_after_next_room_read
+            drag_after_next_room_read = false
+            deliver(drag_line)
+            room[:id] = 999
+          end
+          current
+        end
+        register_plugin(4 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(walked_to).to eq([100, 100])
+        expect(after_hunt_rooms).to eq([100])
+      end
+    end
+
+    # The game sends the drag line just before the room it dragged you to,
+    # so the flag can be set before the tick while the room only changes
+    # while the plugins run.
+    context 'when a familiar drag came in before the tick and the room it dragged you to changes during the tick' do
+      it 'does not take the room you were dragged to for the hunting room' do
+        dragged_to = nil
+        bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          next unless clock.ticks == 2
+
+          deliver(drag_line)
+          dragged_to = 999
+        })
+        register_plugin(2 => -> { room[:id] = dragged_to }, 4 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(walked_to).to eq([100])
+        expect(after_hunt_rooms).to eq([100])
+      end
+    end
+
     context 'when the map does not know the room a plugin walked you to' do
       it 'keeps the room the hunt had, and does not raise' do
         bound_hunt_loop(buddy)

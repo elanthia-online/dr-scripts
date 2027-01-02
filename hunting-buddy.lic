@@ -1747,11 +1747,14 @@ class HuntingBuddy
   # the hunt it asked to end. A stop_hunting ends the hunt with the cause it
   # was called with (#stop_hunting), said in its status line.
   #
-  # A plugin that walks you to another hunting room in before_hunt or in a
-  # hunt_tick makes that room the hunt's room: a later familiar drag walks
-  # you back there, and after_hunt gets it, also when the same hunt_tick
-  # ends the hunt. Where a familiar drag drops you never becomes the hunt's
-  # room (#room_after_hunt_tick).
+  # A plugin that walks you to another room in before_hunt or in a
+  # hunt_tick makes the room it leaves you in the hunt's room: a later
+  # familiar drag walks you back there, and after_hunt gets it, also when
+  # the same hunt_tick ends the hunt. Where a familiar drag drops you is not
+  # taken for the hunt's room, also when the drag is still being processed
+  # as the tick begins; a drag that lands during a relocation is the one
+  # case it is, and walks you back to the room the plugin left
+  # (#room_after_hunt_tick).
   #
   # Lich refuses a start for a moment after a stopped copy has left its
   # running list, while that copy's cleanup finishes (lich-5 Script.start
@@ -1852,12 +1855,13 @@ class HuntingBuddy
     loop do
       clear
 
-      # Let plugins inject checks into the hunt loop; one can walk to another
-      # hunting room, which is the hunt's room from then on
+      # Let plugins inject checks into the hunt loop; one can walk you to
+      # another room, which is the hunt's room from then on
       # (#room_after_hunt_tick). Every plugin sees every tick, and any one
-      # returning :break ends the hunt.
-      room_before_tick = Room.current&.id
+      # returning :break ends the hunt. The flag is read before the room, so
+      # a drag that lands between the two reads is seen as a drag.
       drag_before_tick = Flags['hunting-buddy-familiar-drag']
+      room_before_tick = Room.current&.id
       stop_requested = break_requested?(:hunt_tick, self, counter: counter)
       hunting_room = room_after_hunt_tick(hunting_room, room_before_tick, drag_before_tick)
       break if stop_requested
@@ -1999,19 +2003,33 @@ class HuntingBuddy
   end
 
   # The hunt's room once a tick's hunt_tick plugins have run. A plugin can
-  # walk you to another hunting room there (a room-sharing plugin relocates
-  # and releases the room it left), and the room it leaves you in is then
-  # the one a familiar drag walks you back to and the one after_hunt gets.
-  # A familiar drag moves you too, and where it drops you is never a hunting
-  # room: when the familiar-drag flag took a new match while the plugins ran
-  # (a new MatchData, so a second drag counts even with the first not yet
-  # walked back from), the hunt keeps the room it had. The room is read
-  # before the flag, so a drag that lands between the two reads is still
-  # seen. A drag during a relocation is not told apart from the relocation,
-  # so it walks you back to the room the plugin left, as before; a drag
-  # that came in before the tick does not stop a relocation during it from
-  # counting. A room the map does not know (no room, or no id) keeps the
-  # room the hunt had, as there is nowhere to walk back to.
+  # walk you to another room there (a room-sharing plugin relocates and
+  # releases the room it left), and the room it leaves you in is then the
+  # one a familiar drag walks you back to and the one after_hunt gets. That
+  # is any room the plugin leaves you in: nothing checks it is a hunting
+  # room, so a relocation that stops partway makes the room it stopped in
+  # the hunt's room.
+  #
+  # A familiar drag moves you too, and where it drops you is not taken for
+  # the hunt's room:
+  # - when the familiar-drag flag took a new match while the plugins ran (a
+  #   new MatchData, so a second drag counts even with the first not yet
+  #   walked back from), the hunt keeps the room it had. The hunt reads the
+  #   flag, then the room, as the tick begins, and the room, then the flag,
+  #   as it ends, so a drag that lands between any two of those reads is
+  #   seen.
+  # - when a drag came in before the tick but the room it dragged you to had
+  #   not been processed yet (the game sends the drag line just before that
+  #   room), you were still in the hunt's room as the tick began and the
+  #   room changes while the plugins run. With the flag set and the tick
+  #   begun in the hunt's room, the hunt keeps the room it had. A drag that
+  #   came in before the tick and has moved you leaves you outside the
+  #   hunt's room, so a relocation during the tick still counts.
+  # A drag during a relocation is not told apart from the relocation, so it
+  # walks you back to the room the plugin left, as before; so does a
+  # relocation in a tick that began in the hunt's room with a drag not yet
+  # walked back from. A room the map does not know (no room, or no id)
+  # keeps the room the hunt had, as there is nowhere to walk back to.
   #
   # @param hunting_room [Integer, nil] the hunt's room before the tick
   # @param room_before_tick [Integer, nil] Room.current's id as the tick
@@ -2019,14 +2037,18 @@ class HuntingBuddy
   # @param drag_before_tick [MatchData, false, nil] the
   #   'hunting-buddy-familiar-drag' flag as the tick began
   # @return [Integer, nil] the hunt's room from this tick on: the room you
-  #   are in when a plugin moved you and no drag came in, else hunting_room
+  #   are in when a plugin moved you and no drag can have moved you, else
+  #   hunting_room
   # @example A plugin walked you from room 100 to room 200; no drag came in
   #   # Room.current.id is now 200, the drag flag is still false
   #   room_after_hunt_tick(100, 100, false) # => 200
   def room_after_hunt_tick(hunting_room, room_before_tick, drag_before_tick)
     room_now = Room.current&.id
     return hunting_room if room_now.nil? || room_now == room_before_tick
-    return hunting_room unless Flags['hunting-buddy-familiar-drag'].equal?(drag_before_tick)
+
+    drag_now = Flags['hunting-buddy-familiar-drag']
+    return hunting_room unless drag_now.equal?(drag_before_tick)
+    return hunting_room if drag_now && room_before_tick == hunting_room
 
     room_now
   end
