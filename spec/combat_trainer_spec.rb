@@ -9431,6 +9431,65 @@ RSpec.describe AttackProcess do
         end
       end
 
+      # Issue #8620: WHIRLWIND with a two-handed weapon while something else is in the
+      # left hand draws 'You must free up your left hand first.' (Jazriel, 2026-12-30
+      # 00:56:36, a mammoth-tusk warhorn in the left hand). The attack did not list it,
+      # so each one waited out the bput timeout and the hand was never freed.
+      context "when the game says to free up the left hand first (issue #8620)" do
+        let(:left_hand_line) { 'You must free up your left hand first.' }
+
+        # One WHIRLWIND with a greatsword in the right hand and +left+ in the left. The
+        # stand-in bput answers as DRC.bput does: the line when one of the patterns the
+        # attack passes matches it, else '' (nothing matched in time).
+        def whirlwind_with(left:, line:)
+          Lich::DragonRealms::Creature._set_room([Lich::DragonRealms::CreatureInstance.new(901, 'moradu', 'jeol moradu')])
+          $server_buffer = []
+          $left_hand = left
+          $right_hand = 'greatsword'
+          gs = gs_double(weapon_name: 'greatsword', weapon_skill: 'Twohanded Edged', melee_attack_verb: 'whirlwind', attack_override: 'whirlwind')
+          ap = build_attack
+          allow(ap).to receive(:fput)
+          sent = []
+          allow(DRC).to receive(:bput) do |command, *patterns|
+            sent << command
+            deliver(line)
+            $server_buffer << line
+            matched = patterns.grep(Regexp).any? { |pattern| pattern.match?(line) } ||
+                      patterns.grep(String).any? { |pattern| line.include?(pattern) }
+            matched ? line : ''
+          end
+          ap.send(:attack_melee, nil, gs)
+          [ap, sent]
+        end
+
+        it 'stows what is in the left hand after one whirlwind' do
+          ap, sent = whirlwind_with(left: 'mammoth-tusk warhorn', line: left_hand_line)
+
+          expect(sent).to eq(['whirlwind #901'])
+          expect(ap).to have_received(:fput).with('stow left')
+          expect(ap).not_to have_received(:fput).with('stow right')
+        end
+
+        it 'stows nothing when the left hand is already empty' do
+          ap, _sent = whirlwind_with(left: nil, line: left_hand_line)
+
+          expect(ap).not_to have_received(:fput)
+        end
+
+        it 'keeps the weapon when it is the thing in the left hand' do
+          ap, _sent = whirlwind_with(left: 'greatsword', line: left_hand_line)
+
+          expect(ap).not_to have_received(:fput)
+        end
+
+        it 'ignores another player saying it' do
+          player_shapes(left_hand_line).each do |shape, spoof|
+            ap, _sent = whirlwind_with(left: 'mammoth-tusk warhorn', line: spoof)
+            expect(ap).not_to have_received(:fput), shape
+          end
+        end
+      end
+
       context 'when out of reach' do
         # The out-of-reach answers are read from a Flag reset right before the attack
         # (AttackProcess::OUT_OF_REACH_FLAG), so a line an earlier attack drew, still in

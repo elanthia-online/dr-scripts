@@ -8067,6 +8067,13 @@ class AttackProcess
   # own wording; no log line is quoted for it).
   MELEE_BACKSTAB_REFUSED = 'You can\'t backstab that'
 
+  # The game's answer to a melee attack (WHIRLWIND with a two-handed weapon) while
+  # something that is not the weapon is in the left hand: 'You must free up your left
+  # hand first.' (seen in game 2026-12-30, a warhorn left in the left hand). Anchored so
+  # another player's speech or ESP cannot fake it. #attack_melee stows that item, as it
+  # does after 'You need two hands to wield this weapon' (issue #8620).
+  MELEE_LEFT_HAND_BUSY = /^[^"]*?You must free up your left hand first/.freeze
+
   # The game's line that the aimed shot went off: '< You fire a blunt stone ... at a jeol
   # moradu.', or 'You were aiming at a different target, but you fire anyway.' ahead of it
   # when the shot went to another creature than the aim. The snipe and poach lines are
@@ -8495,7 +8502,7 @@ class AttackProcess
         next face_reply if face_reply
 
         reset_melee_reply_flags
-        DRC.bput(bare ? sent : CTTargets.command_at(sent, creature.id), CTTargets.id_reply_options, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, *(bare ? CTTargets::ID_DROP_REPLIES : CTTargets.drop_replies(command.split.first)))
+        DRC.bput(bare ? sent : CTTargets.command_at(sent, creature.id), CTTargets.id_reply_options, 'Wouldn\'t it be better if you used a melee weapon?', 'You need two hands to wield this weapon', MELEE_LEFT_HAND_BUSY, 'You turn to face', 'Face What?', 'Roundtime', "You aren't close enough to attack", 'It would help if you were closer', 'There is nothing else to face!', 'You must be hidden', MELEE_FLYING_TOO_HIGH, 'You can\'t coldcock', 'while it is flying', 'Novel idea, but it\'s a ghost!', 'Bumbling, you slip', 'You can not slam with that', 'You must be hidden or invisible to ambush', 'You don\'t have enough focus', 'You don\'t think you have enough focus', MELEE_BACKSTAB_REFUSED, 'is already out cold', /^Your.*engulfed by fire as bright as the noontime sun/, GameState::EMPTY_HANDED_REPLY, *(bare ? CTTargets::ID_DROP_REPLIES : CTTargets.drop_replies(command.split.first)))
       end
 
       target = reply = nil
@@ -8565,7 +8572,11 @@ class AttackProcess
     else
       game_state.action_taken
     end
-    return unless reget(5, '^You need two hands')
+    # 'You must free up your left hand first' is read from this attack's own reply only;
+    # 'You need two hands' also from the lines just before, as it always has been.
+    # Either way, whatever is in hand and is not the weapon is put away, so the next
+    # attack goes out (issue #8620).
+    return unless MELEE_LEFT_HAND_BUSY.match?(reply.to_s) || reget(5, '^You need two hands')
 
     fput('stow left') if DRC.left_hand && DRC.left_hand !~ /\b#{game_state.weapon_name}/i
     fput('stow right') if DRC.right_hand && DRC.right_hand !~ /\b#{game_state.weapon_name}/i
