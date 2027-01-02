@@ -2127,10 +2127,11 @@ RSpec.describe HuntingBuddy do
         expect(DRCA).to have_received(:release_cyclics).with([]).once
       end
 
-      # A key written with nothing after it (cyclic_no_release: alone) reads
-      # as nil and wins the settings merge. DRCA.release_cyclics calls
-      # include? on the list for each active cyclic, so a nil raised there
-      # and skipped the flag and plugin cleanup after it.
+      # Lich hands a key written with nothing after it (cyclic_no_release:
+      # alone) over as [], filled from base-empty.yaml, and its NilClass
+      # answers include? with nil, so a nil list never raised in game. on_death
+      # passes the list through Array() anyway; this pins that a nil still
+      # releases every cyclic and leaves the flag and plugin cleanup to run.
       it 'releases every cyclic and still cleans up when the key is left empty' do
         buddy.instance_variable_set(:@settings, OpenStruct.new(cyclic_no_release: nil))
         allow(DRCA).to receive(:release_cyclics) { |spared| spared.include?('Ghost Shroud') }
