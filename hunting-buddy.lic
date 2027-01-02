@@ -72,7 +72,11 @@ class HuntingBuddy
     # The cyclics it spares are the run's cyclic_no_release, from the settings
     # #initialize read with the hunting file suffix typed (;hunting-buddy
     # back), the same list the end of each hunt spares. Only a run that died
-    # before reading them falls back to the setup file's list.
+    # before reading them falls back to the setup file's list. A key written
+    # with nothing after it (cyclic_no_release: alone) reads as nil and, as
+    # the later file's value, wins the merge; it is passed on as an empty
+    # list, so every cyclic is released instead of DRCA.release_cyclics
+    # raising on nil and skipping the flag and plugin cleanup below.
     #
     # @param buddy [HuntingBuddy, nil] this run's instance ($HUNTING_BUDDY);
     #   partly built if hunting-buddy died inside #initialize, nil if it died
@@ -85,7 +89,7 @@ class HuntingBuddy
         buddy.instance_variable_set(:@combat_trainer_started, false)
       end
       buddy&.stop_running_actions
-      DRCA.release_cyclics((buddy&.settings || get_settings).cyclic_no_release)
+      DRCA.release_cyclics(Array((buddy&.settings || get_settings).cyclic_no_release))
       Flags.flags.keys
            .select { |flag_name| flag_name.start_with?('hunting-buddy-') }
            .each   { |flag_name| Flags.delete(flag_name) }
@@ -653,7 +657,7 @@ class HuntingBuddy
         # Out of the escort zone now; a next hunt that stays put mustn't exit again.
         @exit = nil
       end
-      DRCA.release_cyclics(@settings.cyclic_no_release)
+      DRCA.release_cyclics(Array(@settings.cyclic_no_release))
 
       # Execute scripts to run after the hunt (from the safe room after a safety Vanish)
       leave_unseen_before_after_scripts
