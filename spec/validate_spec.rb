@@ -571,6 +571,16 @@ RSpec.describe DRYamlValidator do
       expect(checked.priority_weapons).to eq(['Bows'])
     end
 
+    # hunting-buddy reads hunting_nemesis through Array(), as it reads
+    # hunting_buddies, and stores it as a list for lich-5's buddy pass.
+    it 'warns, rather than errors, about a plain-name hunting_nemesis, as it does for hunting_buddies' do
+      checked = instance.send(:check_setting_shapes, OpenStruct.new(hunting_buddies: 'Bob', hunting_nemesis: 'Carl'))
+      expect($warn_msgs).to contain_exactly(a_string_including('hunting_buddies is a single entry, "Bob"'),
+                                            a_string_including('hunting_nemesis is a single entry, "Carl"'))
+      expect($error_msgs).to be_empty
+      expect([checked.hunting_buddies, checked.hunting_nemesis]).to eq([['Bob'], ['Carl']])
+    end
+
     it 'flags the misspelt skill name in that one-entry list too (the reported priority_weapons: Bows crash)' do
       instance.send(:run_assertions, assertions, lich_settings('priority_weapons' => 'Bows'), false)
       expect($warn_msgs).to include(a_string_including('priority_weapons is a single entry'))

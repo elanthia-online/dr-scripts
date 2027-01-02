@@ -1200,6 +1200,81 @@ RSpec.describe HuntingBuddy do
       end
     end
 
+    # hunting_nemesis is read the way hunting_buddies is: DRRoom.pcs holds the
+    # game's capitalised names, so the yaml's spelling must be brought to that
+    # form, and a plain name (not a list) must not crash the room search.
+    context 'with a hunting nemesis (Carl) and a hunting buddy (Bob)' do
+      let(:settings) do
+        OpenStruct.new(custom_hunting_zones: {}, hunting_buddies: ['Bob'], hunting_nemesis: ['Carl'],
+                       empty_hunting_room_messages: ['Is anyone hunting here?'],
+                       hunting_room_min_mana: 0, hunting_room_strict_mana: false, hunting_room_max_searches: 30)
+      end
+      let(:echo) { 'You say, "Is anyone hunting here?"' }
+
+      # A control: the nemesis written as the game writes him was matched
+      # before this fix too.
+      it 'leaves a room Carl shares with Bob, written as the game writes him' do
+        expect(room_judged_empty?(say_echo: echo, pcs: %w[Bob Carl])).to be false
+      end
+
+      it 'leaves a room Carl shares with Bob when the yaml writes him in lower case' do
+        settings.hunting_nemesis = ['carl']
+
+        expect(room_judged_empty?(say_echo: echo, pcs: %w[Bob Carl])).to be false
+      end
+
+      it 'leaves a room Carl shares with Bob when the yaml writes him with stray spaces' do
+        settings.hunting_nemesis = [' Carl ']
+
+        expect(room_judged_empty?(say_echo: echo, pcs: %w[Bob Carl])).to be false
+      end
+
+      it 'leaves a room Carl shares with Bob when the yaml gives him as a plain name, not a list' do
+        settings.hunting_nemesis = 'carl'
+
+        expect(room_judged_empty?(say_echo: echo, pcs: %w[Bob Carl])).to be false
+      end
+
+      it 'still takes an empty room when the yaml gives the nemesis as a plain name' do
+        settings.hunting_nemesis = 'Carl'
+
+        expect(room_judged_empty?(say_echo: echo)).to be true
+      end
+
+      it 'still takes a room Bob is in when Carl is elsewhere' do
+        settings.hunting_nemesis = 'Carl'
+
+        expect(room_judged_empty?(say_echo: echo, pcs: ['Bob'])).to be true
+      end
+
+      # lich-5's buddy pass (prefer_buddies) reads UserVars.hunting_nemesis
+      # directly, so the stored list itself must be in the game's form.
+      it 'stores the nemesis list in the game\'s form, without blank entries' do
+        settings.hunting_nemesis = [' carl', nil, '', 'DAVE']
+
+        room_judged_empty?(say_echo: echo)
+
+        expect(UserVars.hunting_nemesis).to eq(%w[Carl Dave])
+      end
+
+      it 'stores a one-name list for a plain name' do
+        settings.hunting_nemesis = 'carl'
+
+        room_judged_empty?(say_echo: echo)
+
+        expect(UserVars.hunting_nemesis).to eq(['Carl'])
+      end
+
+      # A control: an empty key was stored as an empty list before this fix too.
+      it 'stores an empty list when hunting_nemesis is left empty' do
+        settings.hunting_nemesis = nil
+
+        room_judged_empty?(say_echo: echo)
+
+        expect(UserVars.hunting_nemesis).to eq([])
+      end
+    end
+
     # Own echoes of the empty-room say: these must not mark the room occupied.
     # The preset lines are verbatim from a Saga-dialect capture (lich-5
     # spec/fixtures/streams/dr_saga_containers_speech.xml).
@@ -5745,6 +5820,33 @@ RSpec.describe HuntingBuddy do
       expect([count_of(:search), count_of(:idle_pause)]).to eq([0, 0])
       expect(events).not_to include([:hunt, ['a']])
       expect(events).to include([:message, '***STATUS*** Stopping all hunting because manual intervention'], [:run, 'wrapup', ['x']])
+    end
+
+    # lich-5's buddy pass reads UserVars.hunting_nemesis itself, so it only
+    # skips a room a buddy shares with the nemesis when hunting-buddy stored
+    # the yaml's names in the game's form; a plain name stored as-is made
+    # its Array & String raise TypeError. Each pass's room check is recorded
+    # as :room_check.
+    [['carl'], 'carl', 'Carl'].each do |nemesis|
+      it "with prefer_buddies, the buddy pass skips a room Bob shares with Carl (hunting_nemesis: #{nemesis.inspect})" do
+        settings.hunting_buddies = ['Bob']
+        settings.hunting_nemesis = nemesis
+        settings.hunting_room_max_searches = 1
+        DRRoom.pcs = %w[Bob Carl]
+        allow(DRCT).to receive(:find_empty_room) do |rooms, idle_room, predicate, *rest|
+          checked = lambda do |attempt|
+            events << [:room_check]
+            predicate.call(attempt)
+          end
+          lich_find_empty_room(rooms, idle_room, checked, *rest)
+        end
+
+        expect(buddy.find_hunting_room?(['rats'], 851, true, false)).to be false
+
+        expect(events.select { |event| %i[buddy_pass attempt walk room_check].include?(event.first) })
+          .to eq([[:buddy_pass], [:walk, 1], [:walk, 2],
+                  [:attempt, 1], [:walk, 1], [:room_check], [:walk, 2], [:room_check], [:walk, 851]])
+      end
     end
 
     it 'skips a room the walk could not reach and ends the room search at the next room it reached' do
