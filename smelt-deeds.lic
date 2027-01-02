@@ -790,6 +790,8 @@ class SmeltDeeds
 
     if pile.size <= 1
       deed_lone_piece(pile.first)
+      # A refined ingot deeded in refine_groups leaves the packet in hand.
+      put_away_packet
       return echo('pack: nothing to do.')
     end
 

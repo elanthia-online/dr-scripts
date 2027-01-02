@@ -855,6 +855,17 @@ RSpec.describe SmeltDeeds do
       expect(smelter).not_to receive(:deed_carry)
       smelter.send(:smelt_pack, [])
     end
+
+    # A refined ingot too heavy to stow is deeded in refine_groups (the packet
+    # comes out for it); with nothing else to pack the run ends here.
+    it 'puts the packet away when the lone piece left is a deed the run made' do
+      made = { deed: OpenStruct.new(id: '9001'), vol: 40, cuttable: true, quality: 99 }
+      allow(smelter).to receive(:refine_groups) { |_plan, pieces, _s| pieces.replace([made]) }
+      expect(smelter).not_to receive(:deed_carry)
+      expect(smelter).to receive(:put_away_packet)
+      smelter.send(:smelt_pack, [])
+      expect(displayed_messages).to include('pack: nothing to do.')
+    end
   end
 
   describe 'tapping a full ingot deed' do
