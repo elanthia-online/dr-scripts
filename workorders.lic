@@ -5,7 +5,7 @@
 =end
 
 class WorkOrders
-  VERSION = '1.1.2'.freeze
+  VERSION = '1.1.3'.freeze
 
   # Pattern constants for game responses
   GIVE_LOGBOOK_SUCCESS_PATTERNS = [
@@ -55,6 +55,11 @@ class WorkOrders
   # 15 s first.
   TICKET_WAIT_POLLS = 20
   TICKET_WAIT_SECONDS = 30
+
+  # With crafting_training_spells set, how many seconds apart those spells
+  # are tended (DRCA.crafting_magic_routine) during each TICKET_WAIT_SECONDS
+  # wait: often enough to cast a spell soon after its preparation is done.
+  TICKET_WAIT_CAST_SECONDS = 1
 
   # The most repair tickets one run hands in; the next one found is put away.
   TICKET_LIMIT = 20
@@ -455,7 +460,8 @@ class WorkOrders
   # away with a message; a tool that cannot be got says so and is skipped,
   # and one that cannot be got into the right hand, which a bare GIVE hands
   # over, says so and is put away: see tool_to_right_hand?), then
-  # collecting the tickets carried. Nothing is left for repair when
+  # collecting the tickets carried (training crafting_training_spells while
+  # a ticket is not ready: see wait_for_ticket). Nothing is left for repair when
   # repair_replies is unusable (see repair_replies_known?).
   #
   # @param info [Hash] the discipline's base-crafting.yaml data
@@ -498,6 +504,7 @@ class WorkOrders
     end
 
     collect_tickets(info['repair-npc'])
+    release_ticket_wait_spell
     Lich::Messaging.msg('plain', 'WorkOrders: Tool repair at NPC completed')
   end
 
@@ -689,7 +696,8 @@ class WorkOrders
 
   # Looks at the ticket until it says the tool is ready, looking again every
   # TICKET_WAIT_SECONDS up to TICKET_WAIT_POLLS times (so up to
-  # TICKET_WAIT_POLLS + 1 looks).
+  # TICKET_WAIT_POLLS + 1 looks). Each wait trains crafting_training_spells
+  # when they are set (see wait_for_ticket).
   #
   # @return [Symbol] :ready; :not_ready when it never said ready and some
   #   look said not ready; :unanswered when no look got an answer (each of
@@ -705,8 +713,64 @@ class WorkOrders
       return answered ? :not_ready : :unanswered if polls >= TICKET_WAIT_POLLS
 
       polls += 1
-      pause TICKET_WAIT_SECONDS
+      wait_for_ticket
     end
+  end
+
+  # Waits TICKET_WAIT_SECONDS between two looks at a ticket not ready yet.
+  # With crafting_training_spells set, the wait trains them as the crafting
+  # scripts do: DRCA.crafting_magic_routine, which casts a training spell
+  # whose preparation is done, or prepares the one for the skill most in
+  # need and returns at once, is called every TICKET_WAIT_CAST_SECONDS until
+  # the wait is over. The wait ends on the monotonic clock, so time spent
+  # casting counts toward it, and after TICKET_WAIT_SECONDS calls at most.
+  # A spell prepared that is not one of crafting_training_spells (by hand,
+  # or by another script) is left alone: no call is made while it is
+  # prepared, since the routine would fail on it. A cast's roundtime is
+  # waited out before the next look.
+  #
+  # @return [void]
+  def wait_for_ticket
+    spells = @settings.crafting_training_spells
+    return pause(TICKET_WAIT_SECONDS) if spells.nil? || spells.empty?
+
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + TICKET_WAIT_SECONDS
+    (TICKET_WAIT_SECONDS / TICKET_WAIT_CAST_SECONDS).times do
+      break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+      unless other_spell_prepared?(spells)
+        @ticket_wait_trained = true
+        DRCA.crafting_magic_routine(@settings)
+      end
+      pause TICKET_WAIT_CAST_SECONDS
+    end
+    waitrt?
+  end
+
+  # Whether the spell being prepared is not one of crafting_training_spells.
+  #
+  # @param spells [Hash] crafting_training_spells, by skill
+  # @return [Boolean] false when none is prepared, or a training spell is
+  def other_spell_prepared?(spells)
+    prepared = DRCA.spell_preparing
+    !prepared.nil? && spells.none? { |_skill, data| data['name'] == prepared }
+  end
+
+  # Releases a training spell the ticket waits left prepared once the
+  # tickets are collected, as the crafting scripts release theirs when they
+  # finish. Only after a wait trained (see wait_for_ticket), and only a
+  # spell of crafting_training_spells: any other is left alone. Harnessed
+  # mana is not released: the routine harnesses only to cast at once.
+  #
+  # @return [void]
+  def release_ticket_wait_spell
+    return unless @ticket_wait_trained
+
+    @ticket_wait_trained = false
+    spells = @settings.crafting_training_spells
+    return unless DRCA.spell_preparing && !other_spell_prepared?(spells)
+
+    DRC.bput('release spell', 'You let your concentration lapse', "You aren't preparing a spell")
   end
 
   # Stops collection at a ticket the repairer did not take. Only society
