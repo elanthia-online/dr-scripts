@@ -3,6 +3,10 @@
 =end
 
 class CrossingTraining
+  # Rooms one Empathy turn walks before attunement returns (the length of
+  # Crossing's perceive_health_rooms). Bounds the turn if Empathy stalls below 30.
+  EMPATHY_ROOMS_PER_TURN = 10
+
   # Whether crossing-training is up and training: true from #initialize, false from the
   # moment #main returns, however it returns (a stop, an exception, a ;kill; see
   # #mark_finished). training-manager.lic and coordinator.lic wait on it after they stop
@@ -715,7 +719,10 @@ class CrossingTraining
     mindstates = 30 - DRSkill.getxp('Empathy')
     return unless mindstates.positive?
 
-    DRC.wait_for_script_to_complete('attunement', ['health', mindstates.to_s])
+    # Without rooms=, attunement walks until Empathy reaches 30 and never
+    # returns if it stalls short of that (empty rooms, a jail cell: #1007).
+    # attunement keeps its place in the room list, so the next turn carries on.
+    DRC.wait_for_script_to_complete('attunement', ['health', mindstates.to_s, "rooms=#{EMPATHY_ROOMS_PER_TURN}"])
   end
 
   def train_scouting

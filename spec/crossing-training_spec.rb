@@ -557,12 +557,12 @@ RSpec.describe 'CrossingTraining#train_empathy hands the perceive health walk to
     DRSkill._set_rank('Attunement', 100)
   end
 
-  it 'asks attunement for the mindstates left up to 30' do
+  it 'asks attunement for the mindstates left up to 30, over at most one turn of rooms' do
     DRSkill._set_xp('Empathy', 18)
 
     trainer.train_empathy
 
-    expect(DRC).to have_received(:wait_for_script_to_complete).with('attunement', %w[health 12])
+    expect(DRC).to have_received(:wait_for_script_to_complete).with('attunement', %w[health 12 rooms=10])
   end
 
   it 'does not run attunement once Empathy is at 30' do
