@@ -6,6 +6,11 @@
 # These are defined with @@ so that they can be referenced in before_dying block.
 
 class MagicTraining
+  # Seconds after one attunement run finishes before the next may start when
+  # magic_training_attunement is on; each wait is picked at random from this
+  # range. The next run starts before the first cast after the wait.
+  ATTUNEMENT_INTERVAL = (60..65)
+
   @@time_in = Time.now
   @@aug_in = DRSkill.getxp('Augmentation')
   @@ward_in = DRSkill.getxp('Warding')
@@ -94,6 +99,7 @@ class MagicTraining
     return false if skills_to_train.empty?
 
     skills_to_train.each do |skill|
+      attune_if_due(settings)
       echo "Next skill to train: #{skill}"
       before_xp = DRSkill.getxp(skill)
       DRCA.check_discern(training_spells[skill], settings) if training_spells[skill]['use_auto_mana']
@@ -104,6 +110,23 @@ class MagicTraining
     end
 
     return true
+  end
+
+  # With magic_training_attunement on, runs attunement for a single perceive
+  # in the current room once ATTUNEMENT_INTERVAL has passed since the last
+  # run finished (the first run happens right away). Called before each cast,
+  # so no spell is being prepared while attunement runs, and the time between
+  # two starts is the interval plus the run itself plus the rest of the cast
+  # under way when the interval ran out.
+  #
+  # @param settings [OpenStruct] the character's settings
+  # @return [void]
+  def attune_if_due(settings)
+    return unless settings.magic_training_attunement
+    return if @next_attunement_at && Time.now < @next_attunement_at
+
+    DRC.wait_for_script_to_complete('attunement', %w[here rooms=1])
+    @next_attunement_at = Time.now + rand(ATTUNEMENT_INTERVAL)
   end
 
   # Needed when training sorcery as you may experience sorcerous backlash

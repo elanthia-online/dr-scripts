@@ -925,6 +925,12 @@ lumber_use_packet:
   specific_descriptions:
     chop-wood:
 
+magic_training_attunement:
+  description: Also train attunement while training magic. Runs attunement for one perceive before the first cast, then before the next cast once 60-65 seconds have passed since the last run finished.
+  example: true/false
+  referenced_by:
+    - magic-training
+
 magic_training_room:
   description: Designated room for training magic.
   example: 2866

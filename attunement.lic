@@ -5,6 +5,17 @@
 class Attunement
   LUNAR_PERCEIVE_COMMANDS = ['mana', 'moons in sky', 'planets']
 
+  # The opening of a reply that means the perceive worked. PERCEIVE MOONS IN
+  # SKY and PERCEIVE PLANETS end in Roundtime like a failed perceive, so
+  # their own first lines mark success; without them a lunar run sent all
+  # three commands, retrying until PERCEIVE MANA answered.
+  PERCEIVED_PATTERNS = [
+    'You reach out',
+    'You sense:',
+    /^(?:Katamba|Xibar|Yavash) is an? [a-z ]*moon\b/,
+    /^The (?:sun|planet \w+) is [a-z ]*perceivable range/
+  ].freeze
+
   PRIMARY_SIGILS_PATTERN = /\b(?:abolition|congruence|induction|permutation|rarefaction) sigil\b/
   SECONDARY_SIGILS_PATTERN = /\b(?:antipode|ascension|clarification|decay|evolution|integration|metamorphosis|nurture|paradox|unity) sigil\b/
 
@@ -40,6 +51,12 @@ class Attunement
           regex: /^reset$/,
           optional: true,
           description: 'reset the counter for which room to start in from the list'
+        },
+        {
+          name: 'here',
+          regex: /^here$/,
+          optional: true,
+          description: 'Train in the current room instead of walking the room list. With rooms=1, a single perceive for scripts that call attunement between other work.'
         }
       ]
     ]
@@ -62,11 +79,11 @@ class Attunement
     if args.reset || SessionVars.attunement_start_room.nil? || SessionVars.attunement_start_room[@skill_to_train].nil?
       SessionVars.attunement_start_room[@skill_to_train] = 0
     end
+    @here = args.here
     @room_count = args.rooms ? args.rooms.split('=')[1].to_i : Float::INFINITY
     @exp_target_increment = args.mindstates ? args.mindstates.to_i : settings.attunement_target_increment
     @exp_start_mindstate = DRSkill.getxp(@skill_to_train)
     @exp_stop_mindstate = [@exp_start_mindstate + @exp_target_increment, 34].min
-    @lunar_perceive_index = -1
     train_skill(settings)
   end
 
@@ -82,8 +99,11 @@ class Attunement
     @skill_to_train == 'Scholarship'
   end
 
+  # Kept in SessionVars so a caller that runs attunement for one room at a
+  # time (magic-training's attunement setting) still rotates through the
+  # lunar perceives instead of starting over at the first one every run.
   def get_next_lunar_perceive_index
-    @lunar_perceive_index = (@lunar_perceive_index + 1) % LUNAR_PERCEIVE_COMMANDS.length
+    SessionVars.attunement_lunar_perceive_index = ((SessionVars.attunement_lunar_perceive_index || -1) + 1) % LUNAR_PERCEIVE_COMMANDS.length
   end
 
   def get_perceive_command
@@ -143,11 +163,13 @@ class Attunement
   end
 
   def train_skill(settings)
-    room_list = get_rooms
+    # A 'here' run trains in place and leaves the saved room list and its
+    # rotation alone, so the next walking run carries on where it left off.
+    room_list = @here ? [Room.current.id] : get_rooms
 
     # check *shouldn't* be necessary, but a good guard glause
-    SessionVars.attunement_start_room[@skill_to_train] = 0 if SessionVars.attunement_start_room[@skill_to_train] > room_list.length
-    start_room_index = SessionVars.attunement_start_room[@skill_to_train]
+    SessionVars.attunement_start_room[@skill_to_train] = 0 if !@here && SessionVars.attunement_start_room[@skill_to_train] > room_list.length
+    start_room_index = @here ? 0 : SessionVars.attunement_start_room[@skill_to_train]
     @room_count += start_room_index
     room_list_cycle = room_list.cycle
 
@@ -158,7 +180,7 @@ class Attunement
       break if index >= @room_count || done_training?
       DRCA.do_buffs(settings, 'attunement')
       train_skill_in_room(room_id)
-      SessionVars.attunement_start_room[@skill_to_train] = (index + 1) % room_list.length
+      SessionVars.attunement_start_room[@skill_to_train] = (index + 1) % room_list.length unless @here
     end
   end
 
@@ -188,8 +210,8 @@ class Attunement
       end
       return true
     end
-    case DRC.bput(get_perceive_command, "You fail to sense", "You're not ready to do that again, yet", "You reach out", "You sense:", "Roundtime", "Something in the area is interfering")
-    when "You reach out", "You sense:"
+    case DRC.bput(get_perceive_command, "You fail to sense", "You're not ready to do that again, yet", *PERCEIVED_PATTERNS, "Roundtime", "Something in the area is interfering")
+    when *PERCEIVED_PATTERNS
       true
     else
       false
