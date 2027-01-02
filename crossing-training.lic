@@ -3,6 +3,10 @@
 =end
 
 class CrossingTraining
+  # Rooms one Empathy turn walks before attunement returns (the length of
+  # Crossing's perceive_health_rooms). Bounds the turn if Empathy stalls below 30.
+  EMPATHY_ROOMS_PER_TURN = 10
+
   # Whether crossing-training is up and training: true from #initialize, false from the
   # moment #main returns, however it returns (a stop, an exception, a ;kill; see
   # #mark_finished). training-manager.lic and coordinator.lic wait on it after they stop
@@ -28,6 +32,9 @@ class CrossingTraining
     args = parse_args(arg_definitions, true)
 
     @settings = get_settings(args.flex)
+    # The setup profiles this run loaded, handed on to child scripts that read
+    # the same settings (the attunement health walk).
+    @profiles = args.flex
     @worn_trashcan = @settings.worn_trashcan
     @worn_trashcan_verb = @settings.worn_trashcan_verb
     @hometown = @settings.hometown
@@ -710,19 +717,17 @@ class CrossingTraining
       return
     end
 
-    room_list = get_data('town')[@hometown]['perceive_health_rooms']
-    room_list.each do |room_id|
-      DRCT.walk_to(room_id)
-      5.times do
-        break if DRC.bput('perceive health', 'You fail to sense', 'You sense:', 'You\'re not ready to do that again, yet') == 'You sense:'
+    # attunement owns the perceive health walk (room list, retries, rotation),
+    # so crossing-training only says how far to take Empathy: up to 30.
+    mindstates = 30 - DRSkill.getxp('Empathy')
+    return unless mindstates.positive?
 
-        pause 1
-        pause 5 unless waitrt?
-        check_research
-      end
-      waitrt?
-      break if DRSkill.getxp('Empathy') >= 30
-    end
+    # Without rooms=, attunement walks until Empathy reaches 30 and never
+    # returns if it stalls short of that (empty rooms, a jail cell: #1007).
+    # attunement keeps its place in the room list within a login, so the next
+    # turn carries on. The profiles go last, after the arguments attunement
+    # parses, so that its own arguments are found first.
+    DRC.wait_for_script_to_complete('attunement', ['health', mindstates.to_s, "rooms=#{EMPATHY_ROOMS_PER_TURN}", *@profiles])
   end
 
   def train_scouting
