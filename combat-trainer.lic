@@ -9673,6 +9673,15 @@ class CombatTrainer
     @game_state&.hidden_after_vanish? || false
   end
 
+  # This run's settings, as #set_args read them: get_settings with the hunting file
+  # suffix combat-trainer was started with (;combat-trainer back layers the back file
+  # over the setup file), plus the overrides its arguments set. The before_dying block
+  # releases cyclics with their cyclic_no_release, the same list the clean-up spares.
+  #
+  # @return [OpenStruct, nil] nil while #initialize has not read them yet (the instance
+  #   is published in +$COMBAT_TRAINER+ before #set_args runs).
+  attr_reader :settings
+
   def set_args
     arg_definitions = [
       [
@@ -9720,6 +9729,7 @@ class CombatTrainer
     @process_map = {}
     $COMBAT_TRAINER = self
     settings = set_args
+    @settings = settings
     @equipment_manager = EquipmentManager.new(settings)
     @equipment_manager.empty_hands
     setup(settings)
@@ -13038,7 +13048,10 @@ before_dying do
   # First, so a failing step below cannot skip it: a ;kill can end the script before
   # start_combat's ensure has cleared #running, and hunting-buddy waits on it.
   $COMBAT_TRAINER&.send(:mark_finished)
-  DRCA.release_cyclics(get_settings.cyclic_no_release)
+  # The run's own cyclic_no_release (CombatTrainer#settings, read with the suffix the
+  # script was started with), as the clean-up's release spares. Only a run that died
+  # before #initialize read them falls back to the setup file's list.
+  DRCA.release_cyclics(($COMBAT_TRAINER&.settings || get_settings).cyclic_no_release)
   DRCA.shatter_regalia?
   fput('close fissure') if DRStats.warrior_mage? && DRRoom.room_objs.any? { |x| /fissure/ =~x }
   # Only with a spell prepared: XMLData.prepared_spell is the String 'None' when

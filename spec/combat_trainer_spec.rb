@@ -24033,7 +24033,7 @@ RSpec.describe GameState do
       # block to Script.at_exit as the harness's own does.
       allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
       stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
-      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
+      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false, settings: nil))
 
       run_lic_entry('combat-trainer.lic', 'GameState')
       at_exit_blocks.each(&:call)
@@ -24495,7 +24495,7 @@ RSpec.describe LootProcess do
       # block to Script.at_exit as the harness's own does.
       allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
       stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
-      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
+      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false, settings: nil))
 
       # The code after GameState: the before_dying block and the entry point.
       run_lic_entry('combat-trainer.lic', 'GameState')
@@ -24511,7 +24511,7 @@ RSpec.describe LootProcess do
       allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
       allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
       stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
-      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
+      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false, settings: nil))
       build_loot_process.send(:watch_others_corpse_work)
       expect(DownstreamHook.list).to include('combat-trainer-corpse-watch')
 
@@ -24529,7 +24529,7 @@ RSpec.describe LootProcess do
       allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
       allow(TOPLEVEL_BINDING.receiver).to receive(:before_dying) { |&block| Script.at_exit(&block) }
       stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
-      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
+      allow(CombatTrainer).to receive(:new).and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false, settings: nil))
       SpellProcess.new(OpenStruct.new(buff_spells: {}, offensive_spells: [], waggle_sets: { 'regalia' => {} }, avtalia_array: []),
                        double('EquipmentManager'))
       expect(DownstreamHook.list).to include('combat-trainer-pattern-target')
@@ -33198,6 +33198,27 @@ RSpec.describe 'CombatTrainer while #initialize is still building it' do
       expect(trainer.get_process('loot')).not_to be_nil
     end
 
+    # The before_dying block releases cyclics with #settings' list, so a run
+    # killed at any step after #set_args spares what the run's suffix file says.
+    it 'has #settings nil until #set_args has read them, then the settings #set_args returned at every later step' do
+      run_settings = OpenStruct.new(default_stance: '100 0 80', combat_trainer_loop_tick: 0, storage_containers: [],
+                                    cyclic_no_release: ['Ghost Shroud'])
+      seen_before = []
+      allow_any_instance_of(CombatTrainer).to receive(:set_args) do |trainer|
+        seen_before << trainer.settings
+        run_settings
+      end
+      seen = []
+      construction_steps.each_key { |step| during[step] = -> { seen << $COMBAT_TRAINER.settings } }
+
+      trainer = CombatTrainer.new
+
+      expect(seen_before).to eq([nil])
+      expect(seen.size).to eq(construction_steps.size)
+      expect(seen).to all(equal(run_settings))
+      expect(trainer.settings).to equal(run_settings)
+    end
+
     it 'is running already when after_initialize fires, as before' do
       running_at_after_initialize = []
       plugin = Object.new
@@ -39600,8 +39621,10 @@ RSpec.describe 'Releasing magic when combat-trainer finishes' do
   describe 'the before_dying block' do
     # Runs the code after GameState (the before_dying block and the entry
     # point) with a CombatTrainer double, then the before_dying block, and
-    # returns what it sent with fput.
-    def run_teardown(hidden_after_vanish: false)
+    # returns what it sent with fput. settings: is the run's CombatTrainer#settings
+    # (nil: it died before #initialize read them); published: false leaves
+    # $COMBAT_TRAINER nil, as when the script died before #initialize started.
+    def run_teardown(hidden_after_vanish: false, settings: nil, published: true)
       fputs = []
       at_exit_blocks = []
       allow(Script).to receive(:at_exit) { |&block| at_exit_blocks << block }
@@ -39611,13 +39634,50 @@ RSpec.describe 'Releasing magic when combat-trainer finishes' do
       allow(TOPLEVEL_BINDING.receiver).to receive(:fput) { |command| fputs << command }
       stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
       allow(CombatTrainer).to receive(:new)
-        .and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: hidden_after_vanish))
+        .and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: hidden_after_vanish,
+                                            settings: settings))
       run_lic_entry('combat-trainer.lic', 'GameState')
-      $COMBAT_TRAINER = CombatTrainer.new
+      $COMBAT_TRAINER = published ? CombatTrainer.new : nil
       at_exit_blocks.each(&:call)
       fputs
     ensure
       $COMBAT_TRAINER = nil
+    end
+
+    # ;combat-trainer back reads get_settings(['back']), the back file layered over
+    # the setup file; a plain get_settings reads the setup file alone. The block
+    # used to release with the plain get_settings list, so on a kill or a normal
+    # exit a cyclic that only the back file spares was released although the
+    # clean-up had just spared it.
+    context 'releasing cyclics' do
+      before do
+        allow(DRCA).to receive(:release_cyclics)
+        allow(TOPLEVEL_BINDING.receiver).to receive(:get_settings).and_return(OpenStruct.new(cyclic_no_release: ['Rite of Contrition']))
+      end
+
+      it "spares the run's own cyclic_no_release, not the setup file's" do
+        run_teardown(settings: OpenStruct.new(cyclic_no_release: ['Ghost Shroud']))
+
+        expect(DRCA).to have_received(:release_cyclics).with(['Ghost Shroud']).once
+      end
+
+      it "spares nothing when the run's list is empty, though the setup file spares a cyclic" do
+        run_teardown(settings: OpenStruct.new(cyclic_no_release: []))
+
+        expect(DRCA).to have_received(:release_cyclics).with([]).once
+      end
+
+      it "spares the setup file's list when it died inside #initialize before reading its settings" do
+        run_teardown(settings: nil)
+
+        expect(DRCA).to have_received(:release_cyclics).with(['Rite of Contrition']).once
+      end
+
+      it "spares the setup file's list when it died before #initialize started" do
+        run_teardown(published: false)
+
+        expect(DRCA).to have_received(:release_cyclics).with(['Rite of Contrition']).once
+      end
     end
 
     it "sends no 'release spell' when the game shows 'None' prepared" do
@@ -39847,7 +39907,7 @@ RSpec.describe 'combat-trainer starting, stopping and using the room watch' do
       allow(TOPLEVEL_BINDING.receiver).to receive(:fput)
       stub_const('SCRIPT_DIR', File.join(__dir__, 'no-combat-trainer-plugins-here'))
       allow(CombatTrainer).to receive(:new)
-        .and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false))
+        .and_return(double('CombatTrainer', start_combat: nil, mark_finished: nil, hidden_after_vanish?: false, settings: nil))
       CTTargets.watch_room_refresh
       CTTargets.watch_other_engagement
       CTTargets.watch_ranges

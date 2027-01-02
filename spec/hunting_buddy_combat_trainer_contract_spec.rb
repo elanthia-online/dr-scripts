@@ -170,7 +170,8 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
   end
 
   # Records every CombatTrainer the entry point builds, and what its set_args
-  # asked get_settings for (before_dying asks get_settings again), and makes
+  # asked get_settings for (recorded as each is built: before_dying asks
+  # get_settings again for a run that died before set_args), and makes
   # its `pause @loop_tick` hand the step back to hunting-buddy.
   def record_combat_trainers
     return if @recording_combat_trainers
@@ -708,6 +709,30 @@ RSpec.describe 'hunting-buddy <-> CombatTrainer contract' do
       expect(trainers.first.running).to be(false)
       expect(cleanup_steps).to be_empty
       expect(retreats).to eq([{ running: false, script_running: false }])
+    end
+
+    # hunting_info args: [back] start combat-trainer with the back file layered
+    # over the setup file (get_settings(['back'])). Its before_dying block
+    # released cyclics with a plain get_settings, the setup file's list, so a
+    # cyclic only the back file spares was released on the kill.
+    it "releases cyclics on a ;kill with the list of the settings combat-trainer read with the hunt's suffix, not the setup file's" do
+      $test_settings = base_settings(cyclic_no_release: ['Ghost Shroud'])
+      # The block runs at the top level of combat-trainer.lic; the setup file alone there.
+      allow(TOPLEVEL_BINDING.receiver).to receive(:get_settings).and_return(base_settings(cyclic_no_release: ['Rite of Contrition']))
+      allow(DRCA).to receive(:release_cyclics)
+      bound_hunt_loop(buddy, on_pause: lambda { |clock|
+        if clock.elapsed == 10
+          kill_combat_trainer_script
+        else
+          run_combat_trainer_script
+        end
+      })
+
+      buddy.hunt(HuntingBuddy::HuntPlan.new(args: %w[back], duration: 1))
+
+      expect(get_settings_requests).to eq([['back']])
+      expect(DRCA).to have_received(:release_cyclics).with(['Ghost Shroud']).once
+      expect(DRCA).not_to have_received(:release_cyclics).with(['Rite of Contrition'])
     end
 
     # The before_dying block clears #running before anything else: Lich ends a
