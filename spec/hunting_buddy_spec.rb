@@ -3333,6 +3333,257 @@ RSpec.describe HuntingBuddy do
   end
 
   # ===========================================================================
+  # hunt: a room a plugin relocates you to is the hunt's room from then on
+  # ===========================================================================
+  #
+  # A plugin's hunt_tick can walk you to another hunting room (a room-sharing
+  # plugin does, and releases the room it left). The hunt used to keep the
+  # room it began in, so a later familiar drag walked you back to the room
+  # the plugin had given up, and after_hunt was told that room too.
+
+  describe '#hunt after a plugin relocates mid-hunt' do
+    # deliver: a server line reaches the Flags matchers as lich-5's
+    # DRParser hands it on.
+    include GameLineFeed
+
+    let(:buddy) { HuntingBuddy.allocate }
+    # The room you are in: a walk, a relocation or a familiar drag moves you.
+    let(:room) { { id: 100 } }
+    let(:walked_to) { [] }
+    let(:after_hunt_rooms) { [] }
+    # Verbatim from a log. The game sends it just before the room you were
+    # dragged to, so the flag is set before the room changes.
+    let(:drag_line) { 'Your sinewy leopard grabs ahold of you and drags you east, out of combat.' }
+
+    # Stand-in for combat-trainer's $COMBAT_TRAINER: running until stopped.
+    let(:combat_trainer_class) do
+      Class.new do
+        def running = !@stopped
+        def stop = (@stopped = true)
+      end
+    end
+
+    before do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(health_threshold: 0, stop_hunting_if_bleeding: false))
+      buddy.instance_variable_set(:@stop_on_familiar_drag, false)
+      allow(Room).to receive(:current) { OpenStruct.new(id: room[:id]) }
+      allow(DRC).to receive(:message)
+      allow(DRC).to receive(:verify_script).and_return(true)
+      allow(DRC).to receive(:retreat)
+      allow(DRCT).to receive(:walk_to) do |id|
+        walked_to << id
+        room[:id] = id
+      end
+      allow(DRStats).to receive(:health).and_return(100)
+      allow(Script).to receive(:running?).and_return(false)
+      allow(Script).to receive(:running?).with('combat-trainer') { $COMBAT_TRAINER&.running || false }
+      allow(buddy).to receive(:start_script) { $COMBAT_TRAINER = combat_trainer_class.new }
+      allow(buddy).to receive_messages(fput: nil, encumbered?: false, pause_script: nil, unpause_script: nil)
+    end
+
+    after do
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+      $COMBAT_TRAINER = nil
+    end
+
+    # Registers a plugin whose hunt_tick runs steps[counter] (a lambda), if
+    # any, and returns what it returns; its after_hunt records the
+    # hunting_room it is given in after_hunt_rooms.
+    def register_plugin(steps)
+      rooms = after_hunt_rooms
+      plugin = Object.new
+      plugin.define_singleton_method(:hunt_tick) { |_buddy, counter:| steps[counter]&.call }
+      plugin.define_singleton_method(:after_hunt) { |_buddy, hunting_room:, **| rooms << hunting_room }
+      HuntingBuddy.register_plugin(plugin)
+    end
+
+    context 'when a familiar drags you a few ticks after a relocation' do
+      it 'walks you back to the room the plugin relocated you to, and after_hunt gets that room' do
+        bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          next unless clock.ticks == 3
+
+          deliver(drag_line)
+          room[:id] = 999
+        })
+        register_plugin(1 => -> { room[:id] = 200 }, 5 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(walked_to).to eq([200])
+        expect(after_hunt_rooms).to eq([200])
+      end
+
+      it 'walks you back to the room the plugin relocated you to when the drag lands during a later hunt_tick' do
+        bound_hunt_loop(buddy)
+        register_plugin(1 => -> { room[:id] = 200 }, 2 => lambda {
+          deliver(drag_line)
+          room[:id] = 999
+          nil
+        }, 4 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(walked_to).to eq([200])
+        expect(after_hunt_rooms).to eq([200])
+      end
+    end
+
+    context 'with stop_on_familiar_drag, when a familiar drags you after a relocation' do
+      it 'stops the hunt where you were dragged to, and after_hunt gets the room the plugin relocated you to' do
+        buddy.instance_variable_set(:@stop_on_familiar_drag, true)
+        bound_hunt_loop(buddy)
+        register_plugin(1 => -> { room[:id] = 200 }, 2 => lambda {
+          deliver(drag_line)
+          room[:id] = 999
+          nil
+        })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(buddy.hunt_stop_reason).to eq(:familiar_drag)
+        expect(walked_to).to be_empty
+        expect(after_hunt_rooms).to eq([200])
+      end
+    end
+
+    context 'when the plugin relocates and ends the hunt on the same tick' do
+      it 'gives after_hunt the room it relocated you to' do
+        bound_hunt_loop(buddy)
+        register_plugin(2 => lambda {
+          room[:id] = 200
+          :break
+        })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(after_hunt_rooms).to eq([200])
+      end
+    end
+
+    context 'when a familiar drag came in before the tick the plugin relocates on' do
+      it 'keeps the relocation: you are not walked back to the room the plugin left' do
+        bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          next unless clock.ticks == 2
+
+          deliver(drag_line)
+          room[:id] = 999
+        })
+        register_plugin(2 => -> { room[:id] = 200 }, 4 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(walked_to).not_to include(100)
+        expect(room[:id]).to eq(200)
+        expect(after_hunt_rooms).to eq([200])
+      end
+    end
+
+    context 'when a familiar drags you while a plugin runs its hunt_tick' do
+      it 'does not take the room you were dragged to for the hunting room' do
+        bound_hunt_loop(buddy)
+        register_plugin(1 => lambda {
+          deliver(drag_line)
+          room[:id] = 999
+          nil
+        }, 3 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(walked_to).to eq([100])
+        expect(after_hunt_rooms).to eq([100])
+      end
+    end
+
+    context 'when a familiar drag and a relocation land on the same tick, the drag after the relocation' do
+      it 'does not take the room you were dragged to for the hunting room, and walks you back to the room you began in' do
+        bound_hunt_loop(buddy)
+        register_plugin(1 => lambda {
+          room[:id] = 200
+          deliver(drag_line)
+          room[:id] = 999
+          nil
+        }, 3 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(walked_to).to eq([100])
+        expect(after_hunt_rooms).to eq([100])
+      end
+    end
+
+    context 'when a second familiar drag comes in during the tick, with the first not yet walked back from' do
+      it 'does not take the room the second drag left you in for the hunting room' do
+        bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          next unless clock.ticks == 2
+
+          deliver(drag_line)
+          room[:id] = 998
+        })
+        register_plugin(2 => lambda {
+          deliver(drag_line)
+          room[:id] = 999
+          nil
+        }, 4 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(walked_to).to eq([100])
+        expect(after_hunt_rooms).to eq([100])
+      end
+    end
+
+    # The hunt reads the room, then the flag: a drag that lands between the
+    # two reads is seen as a drag, never as a relocation. The drag lands on
+    # the first room read after the plugin's tick, or in the tick's pause if
+    # nothing reads the room before then.
+    context 'when a familiar drag lands just as the tick ends, as the hunt reads the room' do
+      it 'does not take the room you were dragged to for the hunting room' do
+        drag_on_next_room_read = false
+        drag = lambda do
+          drag_on_next_room_read = false
+          deliver(drag_line)
+          room[:id] = 999
+        end
+        bound_hunt_loop(buddy, on_pause: ->(_clock) { drag.call if drag_on_next_room_read })
+        allow(Room).to receive(:current) do
+          drag.call if drag_on_next_room_read
+          OpenStruct.new(id: room[:id])
+        end
+        register_plugin(1 => -> { drag_on_next_room_read = true }, 3 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(walked_to).to eq([100])
+        expect(after_hunt_rooms).to eq([100])
+      end
+    end
+
+    context 'when the map does not know the room a plugin walked you to' do
+      it 'keeps the room the hunt had, and does not raise' do
+        bound_hunt_loop(buddy)
+        allow(Room).to receive(:current) { room[:id] && OpenStruct.new(id: room[:id]) }
+        register_plugin(1 => -> { room[:id] = nil }, 3 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(after_hunt_rooms).to eq([100])
+      end
+    end
+
+    context 'when the map knows the room but not its id' do
+      it 'keeps the room the hunt had' do
+        bound_hunt_loop(buddy)
+        allow(Room).to receive(:current) { OpenStruct.new(id: room[:id]) }
+        register_plugin(1 => -> { room[:id] = nil }, 3 => -> { :break })
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30))
+
+        expect(after_hunt_rooms).to eq([100])
+      end
+    end
+  end
+
+  # ===========================================================================
   # hunt: the plan's duration is minutes on the clock, not loop ticks
   # ===========================================================================
 

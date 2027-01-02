@@ -1747,6 +1747,12 @@ class HuntingBuddy
   # the hunt it asked to end. A stop_hunting ends the hunt with the cause it
   # was called with (#stop_hunting), said in its status line.
   #
+  # A plugin that walks you to another hunting room in before_hunt or in a
+  # hunt_tick makes that room the hunt's room: a later familiar drag walks
+  # you back there, and after_hunt gets it, also when the same hunt_tick
+  # ends the hunt. Where a familiar drag drops you never becomes the hunt's
+  # room (#room_after_hunt_tick).
+  #
   # Lich refuses a start for a moment after a stopped copy has left its
   # running list, while that copy's cleanup finishes (lich-5 Script.start
   # also checks the stopping list; Script.running? does not). When
@@ -1847,9 +1853,14 @@ class HuntingBuddy
       clear
 
       # Let plugins inject checks into the hunt loop; one can walk to another
-      # hunting room. Every plugin sees every tick, and any one returning
-      # :break ends the hunt.
-      break if break_requested?(:hunt_tick, self, counter: counter)
+      # hunting room, which is the hunt's room from then on
+      # (#room_after_hunt_tick). Every plugin sees every tick, and any one
+      # returning :break ends the hunt.
+      room_before_tick = Room.current&.id
+      drag_before_tick = Flags['hunting-buddy-familiar-drag']
+      stop_requested = break_requested?(:hunt_tick, self, counter: counter)
+      hunting_room = room_after_hunt_tick(hunting_room, room_before_tick, drag_before_tick)
+      break if stop_requested
 
       if DRStats.health < @settings.health_threshold
         DRC.message("***STATUS*** Exiting because low health: #{DRStats.health} < #{@settings.health_threshold}")
@@ -1986,6 +1997,40 @@ class HuntingBuddy
       DRC.retreat
     end
   end
+
+  # The hunt's room once a tick's hunt_tick plugins have run. A plugin can
+  # walk you to another hunting room there (a room-sharing plugin relocates
+  # and releases the room it left), and the room it leaves you in is then
+  # the one a familiar drag walks you back to and the one after_hunt gets.
+  # A familiar drag moves you too, and where it drops you is never a hunting
+  # room: when the familiar-drag flag took a new match while the plugins ran
+  # (a new MatchData, so a second drag counts even with the first not yet
+  # walked back from), the hunt keeps the room it had. The room is read
+  # before the flag, so a drag that lands between the two reads is still
+  # seen. A drag during a relocation is not told apart from the relocation,
+  # so it walks you back to the room the plugin left, as before; a drag
+  # that came in before the tick does not stop a relocation during it from
+  # counting. A room the map does not know (no room, or no id) keeps the
+  # room the hunt had, as there is nowhere to walk back to.
+  #
+  # @param hunting_room [Integer, nil] the hunt's room before the tick
+  # @param room_before_tick [Integer, nil] Room.current's id as the tick
+  #   began, before hunt_tick ran
+  # @param drag_before_tick [MatchData, false, nil] the
+  #   'hunting-buddy-familiar-drag' flag as the tick began
+  # @return [Integer, nil] the hunt's room from this tick on: the room you
+  #   are in when a plugin moved you and no drag came in, else hunting_room
+  # @example A plugin walked you from room 100 to room 200; no drag came in
+  #   # Room.current.id is now 200, the drag flag is still false
+  #   room_after_hunt_tick(100, 100, false) # => 200
+  def room_after_hunt_tick(hunting_room, room_before_tick, drag_before_tick)
+    room_now = Room.current&.id
+    return hunting_room if room_now.nil? || room_now == room_before_tick
+    return hunting_room unless Flags['hunting-buddy-familiar-drag'].equal?(drag_before_tick)
+
+    room_now
+  end
+  private :room_after_hunt_tick
 
   # Seconds on a clock that only moves forward (Process::CLOCK_MONOTONIC),
   # for timing a hunt: unlike Time.now it does not jump when the computer's
