@@ -1217,10 +1217,12 @@ class HuntingBuddy
   # A hunting buddy makes a room one to take whoever else is in it, the same
   # way wherever the room check finds him (see buddy_in_sight_welcomes? and
   # buddies_welcome?): in sight at the first look, after the SEARCH or while
-  # it listens, named by the SEARCH, or heard. A buddy in sight doesn't
-  # outweigh a nemesis in sight or more people than hunting_buddies_max
-  # (see ruled_out_in_sight?). With avoid_buddies only buddies in your group
-  # are welcome.
+  # it listens, named by the SEARCH, or heard. No buddy, seen or not,
+  # outweighs a nemesis in sight or more people in sight than
+  # hunting_buddies_max (see ruled_out_in_sight?), in your group or not;
+  # they rule the room out at the first look, after the SEARCH and at each
+  # half second of the listen. With avoid_buddies only buddies in your
+  # group are welcome.
   #
   # The room check's Flags (hunting-buddy-room-check and one
   # hunting-buddy-room-check-<buddy> per buddy) are deleted when the search
@@ -1283,7 +1285,8 @@ class HuntingBuddy
                              when /roundtime/i
                                # A stop that landed during the SEARCH: no say, no listen.
                                throw search_stopped, false if hunt_called_off?
-                               # A buddy who came into sight during the SEARCH.
+                               # A buddy who came into sight during the SEARCH (unless the room is
+                               # ruled out: buddy_in_sight_welcomes? asks ruled_out_in_sight?).
                                return true if buddy_in_sight_welcomes?(avoid_buddies)
 
                                # The SEARCH result lines, read back from the (tag-stripped) game
@@ -1292,6 +1295,9 @@ class HuntingBuddy
                                if data.grep(/^[^"]*?(?:vague silhouette|You notice \w+, who is|see signs that)/).any?
                                  pause
                                  waitrt?
+                                 # Anyone who came into sight while the roundtime ran out.
+                                 return false if ruled_out_in_sight?
+
                                  # Someone is hidden here. Take the room only if a buddy has been named
                                  # (found by the SEARCH, or speaking up) -- with avoid_buddies, only if
                                  # every buddy named is in your group.
@@ -1303,6 +1309,11 @@ class HuntingBuddy
                                20.times do |_|
                                  pause 0.5
                                  throw search_stopped, false if hunt_called_off?
+
+                                 # People who came into sight while it listens rule the room out
+                                 # as they would at the first look, ahead of any buddy, seen or
+                                 # heard (a player who walks in is also named by a room line).
+                                 return false if ruled_out_in_sight?
 
                                  # A buddy who came into sight, or was heard, while it listens.
                                  return true if buddy_in_sight_welcomes?(avoid_buddies)
@@ -1343,7 +1354,10 @@ class HuntingBuddy
 
   # Whether the people in sight (DRRoom.pcs) rule the room out, buddy or
   # not: more of them than hunting_buddies_max, or a hunting nemesis among
-  # them.
+  # them, in your group or not. The room check asks it first wherever it
+  # decides (the first look, once the SEARCH's roundtime has run out, each
+  # half second of the listen), and buddy_in_sight_welcomes? asks it too, so
+  # no buddy, seen or heard, outweighs it.
   #
   # @return [Boolean]
   def ruled_out_in_sight?
@@ -1366,8 +1380,9 @@ class HuntingBuddy
 
   # The room check's welcome rule for hunting buddies it found without seeing
   # them (named by the SEARCH, or heard on a room line): by default any of
-  # them makes the room one to take, whoever else is in it; with
-  # avoid_buddies only when every one of them is in your group.
+  # them makes the room one to take, whoever else is in it, once
+  # ruled_out_in_sight? has let it through; with avoid_buddies only when
+  # every one of them is in your group.
   #
   # @param buddies [Array<String>] the buddies found, as the game writes
   #   their names (entries of UserVars.friends)
