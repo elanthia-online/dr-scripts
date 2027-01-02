@@ -96,6 +96,49 @@ RSpec.describe Attunement do
     end
   end
 
+  describe 'lunar perceives' do
+    # DR-Saelia/2024/01/2024-01-02-1.log.gz:75662
+    let(:mana_reply) { ['You reach out with your senses and see glaring (19/21) streams of cold, white Lunar mana available for the Fabrication book.', 'Roundtime: 3 sec.'] }
+    # DR-Saelia/2024/01/2024-01-02-1.log.gz:75674-75677 and 75683 (Yavash's lines left out)
+    let(:moons_reply) do
+      ['Katamba is a third quarter moon, low in the western sky.',
+       "You're certain that Katamba is twenty-three degrees above the western horizon.",
+       'It is contributing a moderate (4/7) amount of mana.',
+       'Xibar is a waning crescent moon and is not visible.  Although you cannot see it, you can sense it should rise in about 6 anlaen.',
+       'Roundtime: 9 sec.']
+    end
+    # DR-Saelia/2024/01/2024-01-02-1.log.gz:75645, 75646, 75655 and 75656 (eight planets left out)
+    let(:planets_reply) do
+      ['The sun is deep within perceivable range.',
+       'The planet Verena is deep within perceivable range.',
+       'The planet Amlothi is within perceivable range.',
+       'Roundtime: 3 sec.']
+    end
+
+    before { allow(DRStats).to receive(:moon_mage?).and_return(true) }
+
+    # magic-training promises one perceive per run; before, every run after
+    # the first sent moons, planets and then mana, because only mana's reply
+    # counted as success.
+    it 'sends one command per here rooms=1 run, rotating mana, moons and planets' do
+      sent = bput_replying_to('perceive mana' => mana_reply, 'perceive moons in sky' => moons_reply, 'perceive planets' => planets_reply)
+
+      3.times { attunement(here: true, rooms: 1).train_skill(settings) }
+
+      expect(sent).to eq(['perceive mana', 'perceive moons in sky', 'perceive planets'])
+    end
+
+    it 'still tries the next command when something in the room interferes' do
+      # DR-Saelia/2026/02/2026-02-22_00-41-43.log.gz:28170
+      interfering = ['Something in the area is interfering with your ability to perceive power.']
+      sent = bput_replying_to('perceive mana' => interfering, 'perceive moons in sky' => moons_reply)
+
+      attunement(here: true, rooms: 1).train_skill(settings)
+
+      expect(sent).to eq(['perceive mana', 'perceive moons in sky'])
+    end
+  end
+
   # The argument lists the other scripts send must parse the way they mean.
   describe 'arguments from calling scripts' do
     def start_with(*argv)

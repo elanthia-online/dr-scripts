@@ -5,6 +5,17 @@
 class Attunement
   LUNAR_PERCEIVE_COMMANDS = ['mana', 'moons in sky', 'planets']
 
+  # The opening of a reply that means the perceive worked. PERCEIVE MOONS IN
+  # SKY and PERCEIVE PLANETS end in Roundtime like a failed perceive, so
+  # their own first lines mark success; without them a lunar run sent all
+  # three commands, retrying until PERCEIVE MANA answered.
+  PERCEIVED_PATTERNS = [
+    'You reach out',
+    'You sense:',
+    /^(?:Katamba|Xibar|Yavash) is an? [a-z ]*moon\b/,
+    /^The (?:sun|planet \w+) is [a-z ]*perceivable range/
+  ].freeze
+
   PRIMARY_SIGILS_PATTERN = /\b(?:abolition|congruence|induction|permutation|rarefaction) sigil\b/
   SECONDARY_SIGILS_PATTERN = /\b(?:antipode|ascension|clarification|decay|evolution|integration|metamorphosis|nurture|paradox|unity) sigil\b/
 
@@ -199,8 +210,8 @@ class Attunement
       end
       return true
     end
-    case DRC.bput(get_perceive_command, "You fail to sense", "You're not ready to do that again, yet", "You reach out", "You sense:", "Roundtime", "Something in the area is interfering")
-    when "You reach out", "You sense:"
+    case DRC.bput(get_perceive_command, "You fail to sense", "You're not ready to do that again, yet", *PERCEIVED_PATTERNS, "Roundtime", "Something in the area is interfering")
+    when *PERCEIVED_PATTERNS
       true
     else
       false
