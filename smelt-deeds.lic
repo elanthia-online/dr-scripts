@@ -774,17 +774,20 @@ class SmeltDeeds
   end
 
   # Reads each deed's volume, and skips alloy deeds (unless alloys): metal
-  # shares in the text, or an ingot deed that is not "certified pure".
+  # shares in the text, or an ingot deed that is not "certified pure". A deed
+  # with no volume (READ got no answer) stops the run before the purity check.
   # @return [Array<Hash>] :deed, :vol, :cuttable (an ingot)
   def pack_pieces(deeds)
     read_deeds(deeds).filter_map do |deed, text|
       inside = self.class.deeded_item(deed, @items)
       cuttable = inside ? inside.noun.to_s == 'ingot' : self.class.ingot_deed?(deed, nil)
+      # Volume first: a deed READ got no answer for has no text, so it would
+      # also fail the purity check and be taken for an alloy.
+      vol = self.class.deed_volume(text) || finish("No volume on #{deed.name} (##{deed.id}); READ got no answer or no Volume line. Stopping.")
       if self.class.impure?(text, cuttable) && !@args[:alloys]
         echo "#{deed.name} (##{deed.id}) is an alloy or not certified pure; skipped (add alloys to include alloys)."
         next
       end
-      vol = self.class.deed_volume(text) || finish("No volume on #{deed.name} (##{deed.id}). Stopping.")
       { deed: deed, vol: vol, cuttable: cuttable }
     end
   end

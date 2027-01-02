@@ -659,6 +659,21 @@ RSpec.describe SmeltDeeds do
       expect(displayed_messages).to include(a_string_starting_with('a ingot platinum deed (#1) is an alloy or not certified pure'))
     end
 
+    # read_deed gives '' when READ gets no answer within its timeout, and only
+    # the first line when the reply is cut off: neither has a Volume line.
+    ['', 'A deed for a darkstone ingot reads:'].each do |unread|
+      it "stops on a deed READ did not answer (#{unread.inspect}) instead of calling it an alloy" do
+        smelter = SmeltDeeds.new(%w[darkstone pack])
+        deed = OpenStruct.new(id: '1', name: 'a ingot darkstone deed')
+        smelter.instance_variable_set(:@items, [])
+        allow(smelter).to receive(:read_deeds).and_return([[deed, unread]])
+        allow(SmeltDeeds).to receive(:ingot_deed?).and_return(true)
+        expect { smelter.send(:pack_pieces, [deed]) }.to raise_error(SystemExit)
+        expect(displayed_messages).to include(a_string_starting_with('No volume on a ingot darkstone deed (#1)'))
+        expect(displayed_messages).not_to include(a_string_including('alloy'))
+      end
+    end
+
     it 'takes the deeds again with alloys' do
       smelter = SmeltDeeds.new(%w[platinum pack alloys])
       deed = OpenStruct.new(id: '1', name: 'a ingot platinum deed')
