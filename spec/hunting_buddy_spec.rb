@@ -2012,6 +2012,102 @@ RSpec.describe HuntingBuddy do
   end
 
   # ===========================================================================
+  # initialize: each hunt's combat-trainer args
+  # ===========================================================================
+  #
+  # A hunting_info entry's `args:` may be written as a YAML list
+  # (`args: [d0, back]`) or as a plain value (`args: d0`). Lich's start_script
+  # joins the list it is given (`cli_vars.join(' ')`), and a hunt from another
+  # hunting file gets that file's suffix added so combat-trainer reads the
+  # same file.
+
+  describe "#initialize and each hunt's combat-trainer args" do
+    # Builds the run as the script's entry does: the real #initialize, with
+    # the character's hunting_info and what was typed after ;hunting-buddy.
+    def build_run(hunting_info, typed: '')
+      $parse_args_model = true
+      $script_vars = [typed, *typed.split]
+      $test_settings = OpenStruct.new(hometown: 'Crossing', hunting_info: hunting_info)
+      $test_data = { town: { 'Crossing' => {} }, hunting: OpenStruct.new(escort_zones: {}, hunting_zones: {}) }
+      HuntingBuddy.new
+    end
+
+    before { allow(HuntingBuddy).to receive(:load_plugins) }
+
+    after do
+      $HUNTING_BUDDY = nil
+      HuntingBuddy.instance_variable_set(:@registered_plugins, [])
+    end
+
+    context 'with a plain `args: d0` in the setup file' do
+      it 'makes the args a one-item list' do
+        run = build_run([{ :zone => 'rats', :duration => 30, 'args' => 'd0' }])
+
+        expect(run.hunting_info.first['args']).to eq(['d0'])
+      end
+
+      it "starts combat-trainer with 'd0' instead of raising at hunt start, when it already stands in the hunting room" do
+        run = build_run([{ :zone => 'rats', :duration => 30, 'args' => 'd0' }])
+        plan = HuntingBuddy::HuntPlan.from_info(run.hunting_info.first, run.settings)
+        started = []
+        # Lich's own start_script body: Script.start(name, cli_vars.join(' '), flags).
+        allow(run).to receive(:start_script) { |name, cli_vars = [], _flags = {}| started << [name, cli_vars.join(' ')] }
+
+        run.send(:start_combat_trainer, plan.args)
+
+        expect(started).to eq([['combat-trainer', 'd0']])
+      end
+
+      it "splits `args: d0 r2` into its words, as Lich splits a script's argument line" do
+        run = build_run([{ :zone => 'rats', :duration => 30, 'args' => 'd0 r2' }])
+
+        expect(run.hunting_info.first['args']).to eq(['d0', 'r2'])
+      end
+    end
+
+    context "with a plain `args: d0` in a hunting file named on the command line (';hunting-buddy back')" do
+      it "adds the file's suffix as its own arg, not glued onto d0 as 'd0back'" do
+        run = build_run([{ :zone => 'rats', :duration => 30, 'args' => 'd0' }], typed: 'back')
+
+        expect(run.hunting_info.first['args']).to eq(['d0', 'back'])
+      end
+
+      it 'does not add the suffix a second time when the plain value already names it' do
+        run = build_run([{ :zone => 'rats', :duration => 30, 'args' => 'd0 back' }], typed: 'back')
+
+        expect(run.hunting_info.first['args']).to eq(['d0', 'back'])
+      end
+    end
+
+    context 'with args written as a list' do
+      it "adds a hunting file's suffix once" do
+        run = build_run([{ :zone => 'rats', :duration => 30, 'args' => ['d0'] },
+                         { :zone => 'rats', :duration => 30, 'args' => ['d0', 'back'] }], typed: 'back')
+
+        expect(run.hunting_info.map { |info| info['args'] }).to eq([['d0', 'back'], ['d0', 'back']])
+      end
+
+      it "builds a new list, leaving the settings' own list as the file wrote it" do
+        file_args = ['d0']
+        run = build_run([{ :zone => 'rats', :duration => 30, 'args' => file_args }], typed: 'back')
+
+        expect(run.hunting_info.first['args']).to eq(['d0', 'back'])
+        expect(file_args).to eq(['d0'])
+      end
+    end
+
+    context 'without args' do
+      it 'gives a setup-file hunt an empty list and a hunting-file hunt just the suffix' do
+        setup_run = build_run([{ :zone => 'rats', :duration => 30 }])
+        file_run = build_run([{ :zone => 'rats', :duration => 30 }], typed: 'back')
+
+        expect(setup_run.hunting_info.first['args']).to eq([])
+        expect(file_run.hunting_info.first['args']).to eq(['back'])
+      end
+    end
+  end
+
+  # ===========================================================================
   # hunt: plugin lifecycle hooks and the stop reason
   # ===========================================================================
 

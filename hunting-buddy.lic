@@ -409,18 +409,36 @@ class HuntingBuddy
     hunting_files.each do |character_file_suffix|
       infos = get_settings([character_file_suffix]).hunting_info
       infos.each do |info|
-        info['args'] ||= []
-        # Hunting info from extra config needs the config name passed on in args
-        # so that it can be further passed to other scripts like combat-trainer.
-        if character_file_suffix != 'setup' && !info['args'].include?(character_file_suffix)
-          info['args'] << character_file_suffix
-        end
+        info['args'] = combat_trainer_args(info['args'], character_file_suffix)
       end
       @hunting_info += infos
     end
 
     notify_hook(:after_initialize, self)
   end
+
+  # One hunt's combat-trainer args, as a new list. `args:` may be a YAML list
+  # or a plain value: a plain String is split into its words, as Lich splits
+  # a script's argument line, so `args: d0` is ['d0'] (start_script calls
+  # join on what it is given, and a String has no join). A hunt from a
+  # hunting file other than setup gets that file's suffix added, once, so
+  # combat-trainer reads the same file. The settings' own list is left as
+  # the file wrote it.
+  #
+  # @param args [Array<String>, String, nil] the hunting_info entry's args
+  # @param file_suffix [String] the hunting file the entry came from
+  #   ('setup', or a suffix such as 'back')
+  # @return [Array<String>] the args to start combat-trainer with
+  # @example
+  #   combat_trainer_args('d0', 'back')           # => ['d0', 'back']
+  #   combat_trainer_args(['d0', 'back'], 'back') # => ['d0', 'back']
+  #   combat_trainer_args(nil, 'setup')           # => []
+  def combat_trainer_args(args, file_suffix)
+    list = args.is_a?(String) ? args.split : Array(args).dup
+    list << file_suffix unless file_suffix == 'setup' || list.include?(file_suffix)
+    list
+  end
+  private :combat_trainer_args
 
   # Runs every hunt in order. For each: stop all hunting if stop_hunting was
   # called or an earlier hunt (or room search) stopped for bleeding; skip a
