@@ -23492,7 +23492,7 @@ RSpec.describe 'Spell and ability flags match only the game line' do
           allow(process).to receive(:cast_keeps_target_dead_spell?).and_return(true)
           Flags['ct-spell-target-dead'] = true
 
-          expect(process.send(:cast_keeping_target_dead_spell, false)).to eq([false, false])
+          expect(process.send(:cast_keeping_target_dead_spell)).to eq([false, false])
         end
 
         it 'reads whether cast? takes keep_on_target_dead from its parameters' do
