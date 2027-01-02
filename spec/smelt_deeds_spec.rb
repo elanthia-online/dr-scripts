@@ -789,6 +789,130 @@ RSpec.describe SmeltDeeds do
     end
   end
 
+  describe '#forge_preflight' do
+    let(:smelter) { SmeltDeeds.new(%w[platinum pack settings=task]) }
+    let(:settings) { OpenStruct.new(hometown: 'Crossing') }
+
+    before do
+      allow(smelter).to receive(:load_settings).and_return(settings)
+      allow(DRCC).to receive(:private_forge_room).with('Crossing').and_return(16_936)
+      $test_data.town = { 'Crossing' => { 'currency' => 'kronars' } }
+    end
+
+    # Volcano and Shadow's Reach have private forges but no town data entry (#8700).
+    it 'gets no coin and lets an ordinary run use a society crucible when the town data has no currency for the town' do
+      plain = SmeltDeeds.new(%w[platinum])
+      allow(plain).to receive(:load_settings).and_return(OpenStruct.new(force_crafting_town: 'Volcano'))
+      allow(DRCC).to receive(:use_private_forge?).and_return(true)
+      allow(DRCC).to receive(:private_forge_room).with('Volcano').and_return(52_505)
+      expect(DRCM).not_to receive(:ensure_copper_on_hand)
+      plain.send(:forge_preflight)
+      expect(displayed_messages).to include("The town data has no currency for Volcano, so the private forge rent can't be paid; using a society crucible.")
+    end
+
+    it 'stops pack, which needs the private forge, when the town data has no currency for the town' do
+      settings.force_crafting_town = "Shadow's Reach"
+      allow(DRCC).to receive(:use_private_forge?).and_return(true)
+      allow(DRCC).to receive(:private_forge_room).with("Shadow's Reach").and_return(52_506)
+      expect(DRCM).not_to receive(:ensure_copper_on_hand)
+      expect { smelter.send(:forge_preflight) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include("pack needs the private forge, and the town data has no currency for Shadow's Reach, so its rent can't be paid. Stopping.")
+    end
+
+    it 'gets no coin when the crafting town has no private forge' do
+      allow(DRCC).to receive(:use_private_forge?).and_return(true)
+      allow(DRCC).to receive(:private_forge_room).with('Crossing').and_return(nil)
+      expect(DRCM).not_to receive(:ensure_copper_on_hand)
+      smelter.send(:forge_preflight)
+    end
+
+    it 'does nothing without use_private_forge' do
+      allow(DRCC).to receive(:use_private_forge?).and_return(false)
+      expect(DRCM).not_to receive(:ensure_copper_on_hand)
+      smelter.send(:forge_preflight)
+    end
+
+    it 'gets ten rental fees on hand, at the forge_private_forge_cost setting' do
+      settings.forge_private_forge_cost = 30_000
+      allow(DRCC).to receive(:use_private_forge?).and_return(true)
+      expect(DRCM).to receive(:ensure_copper_on_hand).with(300_000, settings, 'Crossing').once.and_return(true)
+      smelter.send(:forge_preflight)
+      smelter.send(:forge_preflight)
+    end
+
+    it 'gets one fee and goes ahead with a warning when ten cannot be had' do
+      allow(DRCC).to receive(:use_private_forge?).and_return(true)
+      expect(DRCM).to receive(:ensure_copper_on_hand).with(500_000, settings, 'Crossing').ordered.and_return(false)
+      expect(DRCM).to receive(:ensure_copper_on_hand).with(50_000, settings, 'Crossing').ordered.and_return(true)
+      smelter.send(:forge_preflight)
+      expect(displayed_messages).to include(a_string_starting_with('Could not get 500000 copper on hand for the private forge rent and its renewals; getting one fee (50000)'))
+    end
+
+    it 'stops when not even one fee can be had' do
+      allow(DRCC).to receive(:use_private_forge?).and_return(true)
+      allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
+      expect { smelter.send(:forge_preflight) }.to raise_error(SystemExit)
+      expect(displayed_messages).to include('Could not get 50000 copper on hand for the private forge rent. Stopping.')
+    end
+  end
+
+  describe 'the forge pre-flight runs before smelting' do
+    it 'runs before refining, even when the metal has only ingot deeds' do
+      smelter = SmeltDeeds.new(%w[platinum pack refine])
+      pieces = [{ deed: :a, vol: 210, quality: 87 }]
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new, pack_pieces: pieces)
+      allow(smelter).to receive(:check_tools)
+      allow(DRCI).to receive(:stow_hands).and_return(true)
+      expect(smelter).to receive(:forge_preflight).ordered
+      expect(smelter).to receive(:refine_groups).ordered.and_throw(:stop)
+      catch(:stop) { smelter.send(:smelt_pack, []) }
+    end
+
+    it 'is not run for refine when nothing is below quality 99' do
+      smelter = SmeltDeeds.new(%w[platinum pack refine])
+      pieces = [{ deed: :a, vol: 210, quality: 99 }, { deed: :b, vol: 210, quality: 99 }]
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new, pack_pieces: pieces)
+      allow(smelter).to receive(:check_tools)
+      expect(smelter).not_to receive(:forge_preflight)
+      expect(smelter).not_to receive(:refine_groups)
+      smelter.send(:smelt_pack, [])
+      expect(displayed_messages).to include('pack: nothing to do.')
+    end
+
+    it 'runs before a plain pack loads a crucible' do
+      smelter = SmeltDeeds.new(%w[platinum pack])
+      pieces = [{ deed: :a, vol: 100 }, { deed: :b, vol: 90 }]
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new, pack_pieces: pieces)
+      allow(smelter).to receive(:check_tools)
+      allow(DRCI).to receive(:stow_hands).and_return(true)
+      expect(smelter).to receive(:forge_preflight).ordered
+      expect(smelter).to receive(:reach_crucible).ordered.and_throw(:stop)
+      catch(:stop) { smelter.send(:smelt_pack, []) }
+    end
+
+    it 'runs before smelt_all, roll and merge load anything' do
+      %w[all roll merge].each do |mode|
+        smelter = SmeltDeeds.new(%w[platinum] + (mode == 'all' ? [] : [mode]))
+        allow(smelter).to receive(:load_settings).and_return(OpenStruct.new)
+        allow(smelter).to receive(:check_tools)
+        expect(smelter).to receive(:forge_preflight).and_throw(:stop)
+        expect(DRCI).not_to receive(:stow_hands)
+        expect(smelter).not_to receive(:hold_packet)
+        method = { 'all' => :smelt_all, 'roll' => :smelt_roll, 'merge' => :smelt_merge }[mode]
+        catch(:stop) { smelter.send(method, []) }
+      end
+    end
+
+    it 'never runs on a dry run' do
+      smelter = SmeltDeeds.new(%w[platinum pack refine dry])
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new, pack_pieces: [{ deed: :a, vol: 210, quality: 87 }])
+      allow(smelter).to receive(:check_tools)
+      allow(DRCI).to receive(:stow_hands).and_return(true)
+      expect(smelter).not_to receive(:forge_preflight)
+      smelter.send(:smelt_pack, [])
+    end
+  end
+
   describe '#deed_ingot' do
     it 'returns the id of the deed it made' do
       smelter = SmeltDeeds.new(%w[platinum pack])
@@ -1467,7 +1591,16 @@ RSpec.describe SmeltDeeds do
       expect(smelter.send(:reach_crucible, 'Crossing')).to eq('#900')
     end
 
+    it 'uses a society crucible, never trying the private forge, when the town data has no currency for the town' do
+      allow(smelter).to receive(:load_settings).and_return(settings)
+      allow(DRCC).to receive(:use_private_forge?).with(settings).and_return(true)
+      expect(DRCC).not_to receive(:go_to_private_forge)
+      expect(DRCC).to receive(:find_empty_crucible).with('Volcano')
+      expect(smelter.send(:reach_crucible, 'Volcano')).to eq('#900')
+    end
+
     it 'uses the private forge when use_private_forge is set and it has a crucible' do
+      $test_data.town = { 'Crossing' => { 'currency' => 'kronars' } }
       allow(smelter).to receive(:load_settings).and_return(settings)
       allow(DRCC).to receive(:use_private_forge?).with(settings).and_return(true)
       allow(DRCC).to receive(:go_to_private_forge).with('Crossing', settings).and_return(true)

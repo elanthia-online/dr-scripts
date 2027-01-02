@@ -91,6 +91,9 @@
 
   The crucible: with use_private_forge set, the private forge of the crafting
   town when it has one (DRCC.go_to_private_forge), else a society crucible.
+  A town the town data gives no currency for (Volcano, Shadow's Reach) uses a
+  society crucible too: the rent check can't read the coin on hand there. pack
+  needs the private forge, so it stops instead.
 
   It stops, saying why, on any reply it does not know. It never trashes
   anything itself, but in a society hall DRCC.find_empty_crucible clears
@@ -155,6 +158,10 @@ class SmeltDeeds
   # lose volume).
   TOP_QUALITY = 99
   FLUX_ORDER = 9 # borax flux at the crafting town's finisher-room
+  # Before a run in a private forge: this many rental fees on hand if they can
+  # be had (else one), for the rent and the hourly renewals ;smelt makes with
+  # MARK NOTICE when the rental runs low.
+  RENTAL_FEES_ON_HAND = 10
 
   PUT_FULL = /at once would be dangerous/
   PUT_FAILS = [/What were you referring to/, /I could not find/, /too heavy/, /any more room/, /can't fit/,
@@ -516,6 +523,16 @@ class SmeltDeeds
     DRCC.crafting_hometown(settings)
   end
 
+  # True when the town data gives the town a currency. DRCM reads the coin on
+  # hand in it before the private forge rent (DRCC.go_to_private_forge), and
+  # raises for a town with no entry (Volcano and Shadow's Reach have forges but
+  # none, #8700).
+  # @param town [String]
+  # @return [Boolean]
+  def self.town_currency?(town)
+    !get_data('town')&.[](town)&.[]('currency').nil?
+  end
+
   # @return [String] noun and name together, for matching
   def self.label(item)
     [item.noun, item.name].join(' ')
@@ -627,6 +644,7 @@ class SmeltDeeds
   def smelt_all(deeds)
     settings = load_settings
     check_tools
+    forge_preflight
     finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
     Flags.add(PACKET_FLAG, PACKET_OUT)
     before_dying { Flags.delete(PACKET_FLAG) }
@@ -660,6 +678,7 @@ class SmeltDeeds
   def smelt_roll(deeds)
     settings = load_settings
     check_tools
+    forge_preflight
     finish('Hands are not empty and could not be emptied. Stopping.') unless DRCI.stow_hands
     Flags.add(PACKET_FLAG, PACKET_OUT)
     before_dying { Flags.delete(PACKET_FLAG) }
@@ -782,7 +801,11 @@ class SmeltDeeds
       echo "refine: left as they are (Q#{TOP_QUALITY}): #{skipped.map { |p| "#{p[:vol]}V" }.join(', ')}" unless skipped.empty?
       return echo('pack refine: dry, nothing smelted.') if @args[:dry]
 
-      refine_groups(plan, pieces, settings)
+      # Nothing to refine: no coin, flux or forge needed for it.
+      unless plan.empty?
+        forge_preflight
+        refine_groups(plan, pieces, settings)
+      end
     end
     full, pile = pieces.partition { |p| p[:vol] >= MAX_INGOT_VOLUME }
     total = pile.sum { |p| p[:vol] }
@@ -796,6 +819,8 @@ class SmeltDeeds
       put_away_packet
       return echo('pack: nothing to do.')
     end
+
+    forge_preflight
 
     Flags.add(PACKET_FLAG, PACKET_OUT)
     before_dying { Flags.delete(PACKET_FLAG) }
@@ -1027,6 +1052,7 @@ class SmeltDeeds
   def smelt_merge(groups)
     settings = load_settings
     check_tools
+    forge_preflight
     Flags.add(PACKET_FLAG, PACKET_OUT)
     before_dying { Flags.delete(PACKET_FLAG) }
     hold_packet
@@ -1101,7 +1127,7 @@ class SmeltDeeds
   def reach_crucible(town)
     ref = nil
     settings = load_settings
-    if DRCC.use_private_forge?(settings) && DRCC.go_to_private_forge(town, settings)
+    if DRCC.use_private_forge?(settings) && self.class.town_currency?(town) && DRCC.go_to_private_forge(town, settings)
       ref = self.class.crucible_ref(Array(GameObj.loot) + Array(GameObj.room_desc), XMLData.room_description)
       echo 'The private forge has no crucible; using a society crucible.' unless ref
     end
@@ -1385,6 +1411,42 @@ class SmeltDeeds
 
     echo "Could not stow the #{vol}-volume ingot ##{id} (too heavy?); deeding it instead."
     deeded_piece(deed_ingot, vol, quality: quality)
+  end
+
+  # Once a run, before the first smelt, in a private forge: RENTAL_FEES_ON_HAND
+  # rental fees on hand (DRCM, from the bank when short). ;smelt renews the
+  # rental as it runs low, and the coin must already be carried by then: ;smelt
+  # does not go to the bank. When that much can't be had, one fee pays the rent
+  # and the run goes ahead with a warning: a short run may never renew. A town
+  # with no currency in the town data gets none: the run uses a society
+  # crucible, and pack (which needs the forge) stops.
+  # @return [void]
+  def forge_preflight
+    return if @preflight_done
+
+    @preflight_done = true
+    settings = load_settings
+    return unless DRCC.use_private_forge?(settings)
+
+    town = self.class.crafting_town(settings)
+    # No private forge in the crafting town: the run uses a society crucible.
+    return unless DRCC.private_forge_room(town)
+
+    unless self.class.town_currency?(town)
+      finish("pack needs the private forge, and the town data has no currency for #{town}, so its rent can't be paid. Stopping.") \
+        if @args[:pack]
+      return echo("The town data has no currency for #{town}, so the private forge rent can't be paid; using a society crucible.")
+    end
+
+    fee = DRCC.private_forge_cost(settings)
+    coins = fee * RENTAL_FEES_ON_HAND
+    return if DRCM.ensure_copper_on_hand(coins, settings, town)
+
+    echo "Could not get #{coins} copper on hand for the private forge rent and its renewals; getting one fee " \
+         "(#{fee}) instead. A long run may outlast the rental."
+    return if DRCM.ensure_copper_on_hand(fee, settings, town)
+
+    finish("Could not get #{fee} copper on hand for the private forge rent. Stopping.")
   end
 
   # Holds a deed packet: the one in use, the next carried one, or a large one
