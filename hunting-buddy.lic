@@ -1275,7 +1275,10 @@ class HuntingBuddy
                                        /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}leaps from hiding and ambushes/,
                                        # someone is already hunting here
                                        /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}[A-Z][a-z]+ begins to advance/,
-                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}[A-Z][a-z]+ (jabs|slices|draws|chops|sweeps|lunges|thrusts|claws|gouges|elbows|kicks|punches|knees|shoves|lobs|throws|hurls|fires|shoots|feints) (a|an|some|his|her|their)/)
+                                       # someone attacks: the article must be a whole word, so a room
+                                       # description's "Deep gouges are" or a creature that "sweeps
+                                       # across" the room isn't read as an attack
+                                       /^#{ROOM_LINE}#{BEFORE_ANY_QUOTE}[A-Z][a-z]+ (jabs|slices|draws|chops|sweeps|lunges|thrusts|claws|gouges|elbows|kicks|punches|knees|shoves|lobs|throws|hurls|fires|shoots|feints) (a|an|some|his|her|their)\b/)
                              case DRC.bput('search', 'roundtime', "You're not in any condition to be searching around")
                              when /roundtime/i
                                # A stop that landed during the SEARCH: no say, no listen.
