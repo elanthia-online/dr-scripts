@@ -3530,6 +3530,20 @@ RSpec.describe "combat-trainer when a weapon cannot be wielded" do
 
       expect(sent).to eq(['throw left #46513978', 'throw left #46513978', 'throw left #46513978'])
     end
+
+    # A player's setting (2027-01-02): attack_overrides 'Light Thrown: lob chest'. The game
+    # reads `<verb> [left] <target> [<body part>]`; "lob chest #<id>" drew "I could not find
+    # what you were referring to." for every creature, so nothing was ever thrown.
+    it "sends an override's body part after the id, with 'left' after the verb" do
+      allow(equipment_manager).to receive(:wield_weapon_offhand?).and_return(false)
+      game_state = crossbow_loaded(weapon_training: { 'Crossbow' => 'latchbow', 'Light Thrown' => '' },
+                                   aiming_trainables: ['Light Thrown'], attack_overrides: { 'Light Thrown' => 'lob chest' })
+      sent = record_commands
+
+      aiming_attack(use_overrides_for_aiming_trainables: true).send(:attack_aimed, nil, game_state)
+
+      expect(sent).to eq(['lob left #46513978 chest', 'lob left #46513978 chest', 'lob left #46513978 chest'])
+    end
   end
 
   # The pick-up after each aiming action is skipped only when the action sent
@@ -9618,6 +9632,66 @@ RSpec.describe AttackProcess do
         expect(sent).to eq(['jab left #46502818'])
       end
 
+      # attack_overrides can aim at a body part ('draw chest' in a sample profile). The game
+      # reads `<verb> [left] <target> [<body part>]`, so the body part goes after the id.
+      it "sends an override's body part after the id" do
+        gs = gs_double(melee_attack_verb: 'draw chest')
+        sent = game_answers
+
+        build_attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['draw #46502818 chest'])
+      end
+
+      it "puts 'left' after the verb and the body part after the id from the left hand" do
+        gs = gs_double(melee_attack_verb: 'draw chest', offhand?: true)
+        sent = game_answers
+
+        build_attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['draw left #46502818 chest'])
+      end
+
+      it 'keeps a hand the override already names, without adding another' do
+        gs = gs_double(melee_attack_verb: 'draw left chest', offhand?: true)
+        sent = game_answers
+
+        build_attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['draw left #46502818 chest'])
+      end
+
+      it 'sends an empty-handed ATTACK aimed at a body part by id, with no turn first' do
+        gs = gs_double(melee_attack_verb: 'attack chest', brawling?: true)
+        sent = game_answers
+
+        build_attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['attack #46502818 chest'])
+      end
+
+      it "backstabs without the override's body part, as before" do
+        attack = build_attack
+        allow(attack).to receive(:hiding?).and_return(true)
+        gs = gs_double(melee_attack_verb: 'draw chest', backstab?: true, no_stab_current_mob: false)
+        sent = game_answers
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['backstab #46502818'])
+      end
+
+      it "keeps the id last on 'ambush stun left': STUN is not a body part" do
+        attack = build_attack
+        allow(attack).to receive(:hiding?).and_return(true)
+        gs = gs_double(ambush_stun_training?: true, offhand?: true)
+        sent = game_answers
+
+        attack.send(:attack_melee, nil, gs)
+
+        expect(sent).to eq(['ambush stun left #46502818'])
+      end
+
       it 'hides first, then attacks the ambush location once hidden' do
         allow(DRC).to receive(:hide?).and_return(true)
         attack = build_attack(ambush_location: 'head')
@@ -9628,7 +9702,7 @@ RSpec.describe AttackProcess do
         attack.send(:attack_melee, nil, gs)
 
         expect(DRC).to have_received(:hide?).with('hide')
-        expect(sent).to eq(['attack head #46502818'])
+        expect(sent).to eq(['attack #46502818 head'])
       end
 
       it 'backstabs, not the ambush location, when both are set and the creature can be stabbed' do
@@ -9650,7 +9724,7 @@ RSpec.describe AttackProcess do
 
         attack.send(:attack_melee, nil, gs)
 
-        expect(sent).to eq(['attack back #46502818'])
+        expect(sent).to eq(['attack #46502818 back'])
       end
 
       it "sends 'ambush stun' in place of the verb while training it" do
@@ -10530,7 +10604,7 @@ RSpec.describe AttackProcess do
 
         hidden_backstabber.send(:attack_melee, nil, gs)
 
-        expect(sent).to eq(['attack back #46502818'])
+        expect(sent).to eq(['attack #46502818 back'])
       end
 
       it 'backstabs the creature attacked when its noun can be stabbed, though another noun in the room cannot' do
@@ -10556,7 +10630,7 @@ RSpec.describe AttackProcess do
 
         hidden_backstabber.send(:attack_melee, nil, gs)
 
-        expect(sent).to eq(['attack back #46502890'])
+        expect(sent).to eq(['attack #46502890 back'])
       end
 
       it 'attacks the ambush location after the refusal and backstabs the next kind of creature' do
@@ -10571,7 +10645,7 @@ RSpec.describe AttackProcess do
         Lich::DragonRealms::Creature._set_room([goblin])
         attack.send(:attack_melee, nil, gs)
 
-        expect(sent).to eq(['backstab #46502818', 'attack back #46502818', 'backstab #46502890'])
+        expect(sent).to eq(['backstab #46502818', 'attack #46502818 back', 'backstab #46502890'])
         expect(gs).to have_received(:unstabbable).with('moradu').once
         expect(gs).not_to have_received(:no_stab_current_mob=)
       end
@@ -10624,7 +10698,7 @@ RSpec.describe AttackProcess do
 
         hidden_backstabber.send(:attack_melee, nil, gs)
 
-        expect(sent).to eq(['attack back #46502890'])
+        expect(sent).to eq(['attack #46502890 back'])
       end
     end
 
@@ -10680,6 +10754,29 @@ RSpec.describe AttackProcess do
         build_attack.send(:attack_thrown, gs)
 
         expect(sent).to eq(['hurl #46502818', 'invoke'])
+      end
+
+      # A player's setting (2027-01-02): weapon_training 'Light Thrown: throwing.axe',
+      # attack_overrides 'Light Thrown: lob chest'. "lob chest #<id>" drew "I could not find
+      # what you were referring to." for every creature: the game reads the words after the
+      # verb (and hand) as the target, and a body part after it. The pick-up reply is a
+      # fleet log line (2026-12).
+      it "sends an override's body part after the id: 'lob chest' goes out 'lob #<id> chest'" do
+        gs = gs_double(thrown_attack_verb: 'lob chest', thrown_retrieve_verb: 'get my throwing club', weapon_name: 'throwing club')
+        sent = game_answers('get my throwing club' => 'You pick up the club lying at your feet.')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent).to eq(['lob #46502818 chest', 'get my throwing club'])
+      end
+
+      it "puts 'left' after the verb and the body part after the id from the left hand" do
+        gs = gs_double(thrown_attack_verb: 'lob chest', offhand?: true, thrown_retrieve_verb: 'get my throwing club', weapon_name: 'throwing club')
+        sent = game_answers('get my throwing club' => 'You pick up the club lying at your feet.')
+
+        build_attack.send(:attack_thrown, gs)
+
+        expect(sent).to eq(['lob left #46502818 chest', 'get my throwing club'])
       end
     end
 
@@ -11453,6 +11550,16 @@ RSpec.describe AttackProcess do
           build_attack(firing_timer: Time.now + 60).send(:attack_aimed, nil, gs)
 
           expect(sent).to eq(['get my rock', 'throw left #46502818', 'stow my rock'])
+        end
+
+        it "sends an attack filler's body part after the id, and keeps its hand before it" do
+          Lich::DragonRealms::Creature._set_room([moradu(46502818)])
+          gs = ready_sling(aiming_trainables: [], loaded: true, next_aim_action: 'jab chest;jab left head')
+          sent = game_answers
+
+          build_attack(firing_timer: Time.now + 60).send(:attack_aimed, nil, gs)
+
+          expect(sent).to eq(['jab #46502818 chest', 'jab left #46502818 head'])
         end
 
         it 'sends an attack filler to the aimed creature when another comes first in the roster' do
@@ -29885,6 +29992,55 @@ RSpec.describe 'CTTargets aimed by id: FACE #id and the failure replies' do
 
     it 'drops extra spaces left by an empty modifier' do
       expect(CTTargets.command_at('analyze  ', 46511652)).to eq('analyze #46511652')
+    end
+
+    it 'puts a body part after the id' do
+      expect(CTTargets.command_at('lob', 156773855, 'chest')).to eq('lob #156773855 chest')
+      expect(CTTargets.command_at('lob left', 156773855, 'chest')).to eq('lob left #156773855 chest')
+    end
+
+    it 'adds nothing after the id for a nil or blank body part' do
+      expect(CTTargets.command_at('lob', 156773855, nil)).to eq('lob #156773855')
+      expect(CTTargets.command_at('lob', 156773855, '  ')).to eq('lob #156773855')
+    end
+  end
+
+  describe '.split_aim' do
+    it 'splits the verb from a body part' do
+      expect(CTTargets.split_aim('lob chest')).to eq(['lob', 'chest'])
+    end
+
+    it 'keeps a hand word with the verb' do
+      expect(CTTargets.split_aim('draw left chest')).to eq(['draw left', 'chest'])
+      expect(CTTargets.split_aim('jab Right')).to eq(['jab Right', nil])
+    end
+
+    it 'keeps every word after the verb and hand as the aim' do
+      expect(CTTargets.split_aim('jab left right arm')).to eq(['jab left', 'right arm'])
+    end
+
+    it 'gives no aim for a bare verb, and an empty command for nil or blank' do
+      expect(CTTargets.split_aim('lob')).to eq(['lob', nil])
+      expect(CTTargets.split_aim(nil)).to eq(['', nil])
+      expect(CTTargets.split_aim('   ')).to eq(['', nil])
+    end
+  end
+
+  describe '.left_handed' do
+    it "puts 'left' right after the verb" do
+      expect(CTTargets.left_handed('jab')).to eq('jab left')
+      expect(CTTargets.left_handed('lob chest')).to eq('lob left chest')
+    end
+
+    it 'leaves an attack that already names a hand as it is' do
+      expect(CTTargets.left_handed('jab left')).to eq('jab left')
+      expect(CTTargets.left_handed('jab right chest')).to eq('jab right chest')
+    end
+
+    it 'does not change its argument' do
+      command = +'lob chest'
+      CTTargets.left_handed(command)
+      expect(command).to eq('lob chest')
     end
   end
 
