@@ -1057,8 +1057,13 @@ RSpec.describe HuntingBuddy do
 
     # Runs the room predicate hunting-buddy hands to find_empty_room, with
     # `say_echo` as the line the game sends back for our own empty-room say
-    # and `heard` as anything else that arrives while we wait.
-    def room_judged_empty?(say_echo:, heard: nil, avoid_buddies: false, pcs: [], group: [], search_finds: nil, heard_in_search: nil, arrives: nil, reget_lines: nil)
+    # and `heard` as anything else that arrives while we wait. `arrives`
+    # (one name or a list) shows up in the room's player list after the say,
+    # `arrives_in_search` during the SEARCH, both without a line naming them.
+    # `heard_in_rt` and `arrives_in_rt` do the same while the SEARCH's
+    # roundtime runs out, after it found someone hiding.
+    def room_judged_empty?(say_echo:, heard: nil, avoid_buddies: false, pcs: [], group: [], search_finds: nil, heard_in_search: nil, arrives: nil,
+                           arrives_in_search: nil, heard_in_rt: nil, arrives_in_rt: nil, reget_lines: nil)
       buddy.instance_variable_set(:@settings, settings)
       buddy.instance_variable_set(:@hunting_zones, { 'rats' => [1] })
       buddy.instance_variable_set(:@escort_zones, {})
@@ -1067,17 +1072,21 @@ RSpec.describe HuntingBuddy do
       DRRoom.group_members = group
       allow(DRC).to receive(:bput).with('search', any_args) do
         deliver(heard_in_search) if heard_in_search
+        DRRoom.pcs = DRRoom.pcs + Array(arrives_in_search)
         'Roundtime: 3 sec.'
       end
       allow(buddy).to receive(:reget).and_return(reget_lines || (search_finds ? [search_finds, 'You search around for a moment.'].reverse : []))
-      allow(buddy).to receive(:waitrt?)
+      allow(buddy).to receive(:waitrt?) do
+        deliver(heard_in_rt) if heard_in_rt
+        DRRoom.pcs = DRRoom.pcs + Array(arrives_in_rt)
+      end
       allow(buddy).to receive(:pause)
       allow(buddy).to receive(:fput) do |command|
         next unless command.start_with?('say ')
 
         deliver(say_echo)
         deliver(heard) if heard
-        DRRoom.pcs = DRRoom.pcs + [arrives] if arrives
+        DRRoom.pcs = DRRoom.pcs + Array(arrives)
       end
       allow(DRCT).to receive(:find_empty_room) { |_rooms, _idle, predicate, *_rest| predicate.call(1) }
 
@@ -1197,6 +1206,198 @@ RSpec.describe HuntingBuddy do
       it 'takes a room where SEARCH names the hidden buddy, by default' do
         expect(room_judged_empty?(say_echo: echo, search_finds: 'You notice Bob, who is quite obviously attempting to remain hidden.',
                                   heard_in_search: 'You notice Bob, who is quite obviously attempting to remain hidden.')).to be_truthy
+      end
+    end
+
+    # A hunting buddy makes a room acceptable whoever else is in it (unless
+    # avoid_buddies), and that holds whenever the buddy comes into sight: at
+    # the first look, during the SEARCH or during the listen. Here the buddy
+    # and a stranger show up in the room's player list without a line naming
+    # the buddy, so only the player list tells the room check he is there.
+    context 'with a hunting buddy (Bob) and a stranger (Mallory) in the same room' do
+      let(:settings) do
+        OpenStruct.new(custom_hunting_zones: {}, hunting_buddies: ['Bob'], hunting_nemesis: [],
+                       empty_hunting_room_messages: ['Is anyone hunting here?'],
+                       hunting_room_min_mana: 0, hunting_room_strict_mana: false, hunting_room_max_searches: 30)
+      end
+      let(:echo) { 'You say, "Is anyone hunting here?"' }
+
+      # A control: the first look took this room before the fix too.
+      it 'takes the room when both are in sight at the first look, by default' do
+        expect(room_judged_empty?(say_echo: echo, pcs: %w[Bob Mallory])).to be true
+      end
+
+      it 'takes the room when both show up while it listens, by default' do
+        expect(room_judged_empty?(say_echo: echo, arrives: %w[Bob Mallory])).to be true
+      end
+
+      it 'takes the room when both show up while it listens, with hunting_buddies a plain lower-case name' do
+        settings.hunting_buddies = 'bob'
+
+        expect(room_judged_empty?(say_echo: echo, arrives: %w[Bob Mallory])).to be true
+      end
+
+      it 'takes the room when the stranger arrives, speaks, and the buddy shows up while it listens, by default' do
+        expect(room_judged_empty?(say_echo: echo,
+                                  heard: %(<popStream/><preset id='speech'><a exist="-10213507" noun="Mallory">Mallory</a> says</preset>, "Hello darkness, my old friend..."),
+                                  arrives: %w[Bob Mallory])).to be true
+      end
+
+      it 'takes the room when the SEARCH finds the stranger hiding while the buddy comes into sight, by default' do
+        expect(room_judged_empty?(say_echo: echo, arrives_in_search: ['Bob'],
+                                  search_finds: 'You notice Mallory, who is quite obviously attempting to remain hidden.')).to be true
+      end
+
+      # Controls: without a buddy in sight the stranger still makes the room
+      # occupied, in the listen and after the SEARCH.
+      it 'still leaves the room when only the stranger shows up while it listens' do
+        expect(room_judged_empty?(say_echo: echo, arrives: ['Mallory'])).to be false
+      end
+
+      it 'still leaves the room when the SEARCH finds the stranger hiding and no buddy is in sight' do
+        expect(room_judged_empty?(say_echo: echo, search_finds: 'You notice Mallory, who is quite obviously attempting to remain hidden.')).to be false
+      end
+
+      it 'leaves the room when both show up while it listens, with avoid_buddies' do
+        expect(room_judged_empty?(say_echo: echo, avoid_buddies: true, arrives: %w[Bob Mallory])).to be false
+      end
+
+      # The first look leaves a room with a nemesis in it, or more people than
+      # hunting_buddies_max (2 here), before a buddy can welcome it; a buddy
+      # who comes into sight later doesn't get round that either.
+      it 'leaves the room when the buddy and a nemesis (Carl) show up while it listens' do
+        settings.hunting_nemesis = ['Carl']
+
+        expect(room_judged_empty?(say_echo: echo, arrives: %w[Bob Carl])).to be false
+      end
+
+      it 'leaves the room when the buddy and a nemesis (Carl) come into sight during the SEARCH' do
+        settings.hunting_nemesis = ['Carl']
+
+        expect(room_judged_empty?(say_echo: echo, arrives_in_search: %w[Bob Carl])).to be false
+      end
+
+      it 'leaves the room when the buddy shows up with more strangers than hunting_buddies_max while it listens' do
+        expect(room_judged_empty?(say_echo: echo, arrives: %w[Bob Mallory Trent])).to be false
+      end
+
+      it 'leaves the room when the buddy comes into sight with more strangers than hunting_buddies_max during the SEARCH' do
+        expect(room_judged_empty?(say_echo: echo, arrives_in_search: %w[Bob Mallory Trent])).to be false
+      end
+
+      it 'leaves the room when the stranger shows up while it listens beside a grouped buddy in sight, with avoid_buddies' do
+        expect(room_judged_empty?(say_echo: echo, avoid_buddies: true, pcs: ['Bob'], group: ['Bob'], arrives: ['Mallory'])).to be false
+      end
+
+      it 'leaves the room when the SEARCH finds the stranger hiding while the buddy comes into sight, with avoid_buddies' do
+        expect(room_judged_empty?(say_echo: echo, avoid_buddies: true, arrives_in_search: ['Bob'],
+                                  search_finds: 'You notice Mallory, who is quite obviously attempting to remain hidden.')).to be false
+      end
+
+      # Without avoid_buddies a buddy in sight doesn't welcome a room holding
+      # more people than hunting_buddies_max (2 here), even when everyone
+      # else is in your group.
+      it 'leaves the room when the buddy shows up with more grouped people than hunting_buddies_max while it listens' do
+        expect(room_judged_empty?(say_echo: echo, group: %w[Ann Cid], arrives: %w[Bob Ann Cid])).to be false
+      end
+
+      # In the game a player who walks in is named by a room line as well as
+      # added to the player list, and that line marks the buddy as heard. A
+      # heard buddy doesn't get round a nemesis in sight or the headcount
+      # either. The arrival line is the game's own ("Banshee Mallory just
+      # arrived."), with the buddy's name in place of the player's.
+      context 'when the buddy walks in, named by his arrival line' do
+        let(:arrival) { 'Banshee Bob just arrived.' }
+
+        it 'takes the room when he walks in with a stranger while it listens, by default' do
+          expect(room_judged_empty?(say_echo: echo, heard: arrival, arrives: %w[Bob Mallory])).to be true
+        end
+
+        it 'takes the room when the line names him without a title' do
+          expect(room_judged_empty?(say_echo: echo, heard: 'Bob just arrived.', arrives: %w[Bob Mallory])).to be true
+        end
+
+        it 'leaves the room when he walks in with a nemesis (Carl) while it listens' do
+          settings.hunting_nemesis = ['Carl']
+
+          expect(room_judged_empty?(say_echo: echo, heard: arrival, arrives: %w[Bob Carl])).to be false
+        end
+
+        it 'leaves the room when he walks in with more strangers than hunting_buddies_max while it listens' do
+          expect(room_judged_empty?(say_echo: echo, heard: arrival, arrives: %w[Bob Mallory Trent])).to be false
+        end
+
+        it 'leaves the room when he walks in with a nemesis (Carl) during a SEARCH that finds someone hiding' do
+          settings.hunting_nemesis = ['Carl']
+
+          expect(room_judged_empty?(say_echo: echo, heard_in_search: arrival, arrives_in_search: %w[Bob Carl],
+                                    search_finds: 'You notice Mallory, who is quite obviously attempting to remain hidden.')).to be false
+        end
+
+        it 'leaves the room when he walks in with more strangers than hunting_buddies_max during a SEARCH that finds someone hiding' do
+          expect(room_judged_empty?(say_echo: echo, heard_in_search: arrival, arrives_in_search: %w[Bob Mallory Trent],
+                                    search_finds: 'You notice Dave, who is quite obviously attempting to remain hidden.')).to be false
+        end
+
+        it 'leaves the room when he walks in with a nemesis (Carl) while the roundtime of a SEARCH that found someone hiding runs out' do
+          settings.hunting_nemesis = ['Carl']
+
+          expect(room_judged_empty?(say_echo: echo, heard_in_rt: arrival, arrives_in_rt: %w[Bob Carl],
+                                    search_finds: 'You notice Mallory, who is quite obviously attempting to remain hidden.')).to be false
+        end
+
+        it 'takes the room when he walks in alone while the roundtime of a SEARCH that found someone hiding runs out, by default' do
+          expect(room_judged_empty?(say_echo: echo, heard_in_rt: arrival, arrives_in_rt: ['Bob'],
+                                    search_finds: 'You notice Mallory, who is quite obviously attempting to remain hidden.')).to be true
+        end
+
+        it 'takes the room when he walks in alone during a SEARCH that finds someone hiding, by default' do
+          expect(room_judged_empty?(say_echo: echo, heard_in_search: arrival, arrives_in_search: ['Bob'],
+                                    search_finds: 'You notice Mallory, who is quite obviously attempting to remain hidden.')).to be true
+        end
+      end
+    end
+
+    # hunting_buddies_max caps how many people may be in sight (2 here), in
+    # your group or not, at the first look and while it listens.
+    context 'with more people in sight than hunting_buddies_max' do
+      it 'leaves the room at the first look even when all of them are in your group' do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', pcs: %w[Ann Bob Cid], group: %w[Ann Bob Cid])).to be false
+      end
+
+      it 'takes the room at the first look with exactly hunting_buddies_max of them, all in your group' do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', pcs: %w[Ann Bob], group: %w[Ann Bob])).to be true
+      end
+
+      it 'leaves the room when all of them, in your group, show up while it listens' do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', group: %w[Ann Bob Cid], arrives: %w[Ann Bob Cid])).to be false
+      end
+
+      it 'takes the room when exactly hunting_buddies_max of them, in your group, show up while it listens' do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', group: %w[Ann Bob], arrives: %w[Ann Bob])).to be true
+      end
+
+      it 'leaves the room when all of them, in your group, come into sight during a SEARCH that finds someone hiding' do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', group: %w[Ann Bob Cid], arrives_in_search: %w[Ann Bob Cid],
+                                  search_finds: 'You notice Mallory, who is quite obviously attempting to remain hidden.')).to be false
+      end
+    end
+
+    # A hunting nemesis in sight rules the room out at the first look, in
+    # your group or not; one who comes into sight later does too.
+    context 'with a hunting nemesis (Carl) in your group' do
+      let(:settings) do
+        OpenStruct.new(custom_hunting_zones: {}, hunting_buddies: [], hunting_nemesis: ['Carl'],
+                       empty_hunting_room_messages: ['Is anyone hunting here?'],
+                       hunting_room_min_mana: 0, hunting_room_strict_mana: false, hunting_room_max_searches: 30)
+      end
+
+      it 'leaves the room at the first look' do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', pcs: ['Carl'], group: ['Carl'])).to be false
+      end
+
+      it 'leaves the room when he shows up while it listens' do
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', group: ['Carl'], arrives: ['Carl'])).to be false
       end
     end
 
@@ -1578,6 +1779,34 @@ RSpec.describe HuntingBuddy do
 
       expect(found).to be false
       expect(room_check_flags).to eq([])
+    end
+
+    # A buddy in sight makes a room acceptable, but a stop that lands at the
+    # same moment still ends the search: the room is not taken.
+    context 'when a stop lands as a buddy and a stranger come into sight' do
+      it 'ends the search without taking the room, in the listen' do
+        found = search_for_room(on_say: lambda {
+          DRRoom.pcs = %w[Bob Mallory]
+          buddy.stop_hunting
+        }) { |predicate| predicate.call(1) }
+
+        expect(found).to be false
+        expect(room_check_flags).to eq([])
+      end
+
+      it 'ends the search without taking the room, after the SEARCH' do
+        found = search_for_room do |predicate|
+          allow(DRC).to receive(:bput).with('search', any_args) do
+            DRRoom.pcs = %w[Bob Mallory]
+            buddy.stop_hunting
+            'Roundtime: 3 sec.'
+          end
+          predicate.call(1)
+        end
+
+        expect(found).to be false
+        expect(buddy).not_to have_received(:fput)
+      end
     end
 
     it 'deletes the room-check flags when the search raises (hunting-buddy killed mid-search)' do
