@@ -208,6 +208,21 @@ class HuntingBuddy
   # took the hunt).
   NO_HUNTING_ZONE_SKIP_MESSAGE = '***STATUS*** Skipping hunt because it has no :zone: list'.freeze
 
+  # What hunting-buddy says when it skips a hunt that would stop for burgle
+  # on its first tick, as the heat-off line is already in.
+  BURGLE_TIME_SKIP_MESSAGE = "***STATUS*** Skipping hunt because it's burgle time".freeze
+
+  # The line the game sends once, when the burgle cooldown runs out.
+  BURGLE_HEAT_OFF_PATTERN = /^A tingling on the back of your neck draws attention to itself by disappearing, making you believe the heat is off from your last break in/
+
+  # burgle's replies to BURGLE RECALL: the heat is still on, or it is gone.
+  # burgle sends it right before it breaks in, so either reply after a
+  # heat-off line means that line has been spent (#burgle_heat_off_pending?).
+  BURGLE_RECALL_PATTERNS = [
+    /^You should wait at least \d+ roisaen for the heat to die down/,
+    /^The heat has died down from your last caper/
+  ].freeze
+
   # start_script calls #hunt makes for combat-trainer, one second apart,
   # before it gives up on a start Lich keeps refusing (a stopped copy whose
   # cleanup is still finishing; lich-5 normally clears it in milliseconds).
@@ -358,7 +373,7 @@ class HuntingBuddy
   # @return [HuntingBuddy]
   # @note Sets the +$HUNTING_BUDDY+ global (the script clears it again when it
   #   ends), loads every hunting-buddy-plugin-*.rb in scripts/custom and
-  #   registers the burgle cooldown flag afresh (#watch_for_burgle_cooldown),
+  #   registers the burgle cooldown flags afresh (#watch_for_burgle_cooldown),
   #   so a heat-off line during the walk to the first hunt counts and one
   #   left from an earlier run does not.
   def initialize
@@ -382,6 +397,7 @@ class HuntingBuddy
     # A new run starts with no heat-off line: one an earlier run left behind
     # (its on_death cut short) may have been used by a burgle since.
     Flags.delete('hunting-buddy-stop-to-burgle')
+    Flags.delete('hunting-buddy-burgle-heat')
     watch_for_burgle_cooldown
 
     @stop_on_low_threshold = @settings.stop_on_low_threshold
@@ -440,17 +456,62 @@ class HuntingBuddy
   # registering it again at each hunt's start lost a line that came in
   # between hunts, and the character hunted on past its burgle time. Registered
   # once (from #initialize, and by #hunt if it is missing), the line is kept
-  # until a hunt that stops for burgle uses it up; a hunt whose plan does
-  # not stop for burgle leaves it for the next one that does. on_death
-  # deletes it with hunting-buddy's other flags.
+  # until a hunt that stops for burgle uses it up, or a burgle does (see
+  # #burgle_heat_off_pending?); a hunt whose plan does not stop for burgle
+  # leaves it for the next one that does. on_death deletes both flags with
+  # hunting-buddy's other flags.
+  #
+  # Two flags: hunting-buddy-stop-to-burgle is set by the heat-off line
+  # alone, as before, for plugins that read it; hunting-buddy-burgle-heat
+  # is set by that line and by burgle's BURGLE RECALL replies, and as a
+  # flag holds the last line that matched, it tells which came last.
   #
   # @return [void]
   def watch_for_burgle_cooldown
-    return if Flags.matchers.key?('hunting-buddy-stop-to-burgle')
-
-    Flags.add('hunting-buddy-stop-to-burgle', /^A tingling on the back of your neck draws attention to itself by disappearing, making you believe the heat is off from your last break in/)
+    Flags.add('hunting-buddy-stop-to-burgle', BURGLE_HEAT_OFF_PATTERN) unless Flags.matchers.key?('hunting-buddy-stop-to-burgle')
+    Flags.add('hunting-buddy-burgle-heat', BURGLE_HEAT_OFF_PATTERN, *BURGLE_RECALL_PATTERNS) unless Flags.matchers.key?('hunting-buddy-burgle-heat')
   end
   private :watch_for_burgle_cooldown
+
+  # Is a heat-off line in that no burgle has spent yet? A BURGLE RECALL
+  # reply after the line means burgle has run since (it recalls right before
+  # it breaks in), which the wiki's setup does from a hunt's after scripts,
+  # between hunts: the line is then forgotten, so the next hunt that stops
+  # for burgle runs its time rather than stopping while the heat is back on.
+  # A recall that finds the heat gone counts too, even if burgle then gives
+  # up (no rope, a guard): the next hunt then runs its time, as it did
+  # before the line was kept across hunts.
+  #
+  # @return [Boolean]
+  def burgle_heat_off_pending?
+    last = Flags['hunting-buddy-burgle-heat']
+    forget_burgle_heat_off_line if last.is_a?(MatchData) && BURGLE_RECALL_PATTERNS.include?(last.regexp)
+    Flags['hunting-buddy-stop-to-burgle'] ? true : false
+  end
+  private :burgle_heat_off_pending?
+
+  # Forgets the heat-off line: a burgle stop or skip has used it, or a
+  # burgle has spent it.
+  #
+  # @return [void]
+  def forget_burgle_heat_off_line
+    Flags.reset('hunting-buddy-stop-to-burgle')
+    Flags.reset('hunting-buddy-burgle-heat')
+  end
+  private :forget_burgle_heat_off_line
+
+  # Should this hunt stop (or be skipped) for burgle now? A heat-off line no
+  # burgle has spent, a plan or settings that stop for burgle, and no raised
+  # yiamura holding the hunt in its room. The line is checked first, so a
+  # burgle since it came resets hunting-buddy-stop-to-burgle for plugins
+  # even in a hunt that does not stop for burgle.
+  #
+  # @param plan [HuntPlan]
+  # @return [Boolean]
+  def burgle_time?(plan)
+    burgle_heat_off_pending? && (@stop_to_burgle || plan.stop_on_burgle_cooldown) && yiamura_all_done? ? true : false
+  end
+  private :burgle_time?
 
   # One hunt's combat-trainer args, as a new list. `args:` may be a YAML list
   # or a plain value: a plain String is split into its words, as Lich splits
@@ -604,6 +665,14 @@ class HuntingBuddy
       low_skills = get_skills_below_low_threshold(plan.stop_on_low_skills)
       if low_skills.any?
         skip_hunt("***STATUS*** Skipping hunt because skills dropped below learning threshold: #{low_skills.join(', ')}", plan.during_actions, plan.after_actions)
+        next
+      end
+
+      # The heat-off line is kept across hunts, so a hunt can start with it
+      # in: one that stops for burgle would walk in and straight out again.
+      if burgle_time?(plan)
+        forget_burgle_heat_off_line
+        skip_hunt(BURGLE_TIME_SKIP_MESSAGE, plan.during_actions, plan.after_actions)
         next
       end
 
@@ -1845,9 +1914,9 @@ class HuntingBuddy
         @hunt_stop_reason = :duration
         break
       end
-      if Flags['hunting-buddy-stop-to-burgle'] && (@stop_to_burgle || plan.stop_on_burgle_cooldown) && yiamura_all_done?
+      if burgle_time?(plan)
         DRC.message("***STATUS*** Stopping because it's burgle time!")
-        Flags.reset('hunting-buddy-stop-to-burgle')
+        forget_burgle_heat_off_line
         @hunt_stop_reason = :burgle_time
         break
       end

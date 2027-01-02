@@ -3239,6 +3239,85 @@ RSpec.describe HuntingBuddy do
       end
     end
 
+    # burgle runs `burgle recall` right before it breaks in, and that is the
+    # only trace of a burgle hunting-buddy can see: the wiki's setup runs
+    # `burgle start` from a hunt's after scripts. Either reply means the
+    # heat-off line that came before it is spent.
+    context 'when a burgle runs between hunts' do
+      let(:heat_gone_line) { 'The heat has died down from your last caper.' }
+      let(:heat_on_line) { 'You should wait at least 32 roisaen for the heat to die down.' }
+
+      it "forgets the heat-off line once burgle's recall finds the heat gone, so the next hunt runs its time" do
+        clock = bound_hunt_loop(buddy)
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_burgle_cooldown: true))
+
+        deliver(heat_off_line)  # while the first hunt winds down
+        deliver(heat_gone_line) # `burgle start` in its after scripts, then the burgle
+        ticks_before = clock.ticks
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_burgle_cooldown: true))
+
+        expect(buddy.hunt_stop_reason).to eq(:duration)
+        expect(clock.ticks - ticks_before).to be > 50
+        expect(messages).not_to include("***STATUS*** Stopping because it's burgle time!")
+      end
+
+      it 'forgets it too when the recall says the heat is back on' do
+        bound_hunt_loop(buddy)
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_burgle_cooldown: true))
+
+        deliver(heat_off_line)
+        deliver(heat_on_line)
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_burgle_cooldown: true))
+
+        expect(buddy.hunt_stop_reason).to eq(:duration)
+      end
+
+      it 'keeps a heat-off line that comes after the recall, and the next hunt stops for burgle on it' do
+        bound_hunt_loop(buddy)
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_burgle_cooldown: true))
+
+        deliver(heat_on_line)  # too early: burgle exits without breaking in
+        deliver(heat_off_line) # the cooldown runs out on the walk
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 5, stop_on_burgle_cooldown: true))
+
+        expect(buddy.hunt_stop_reason).to eq(:burgle_time)
+      end
+
+      it 'forgets it when the burgle runs during a hunt that does not stop for burgle' do
+        bound_hunt_loop(buddy, on_pause: lambda { |clock|
+          deliver(heat_off_line) if clock.ticks == 3
+          deliver(heat_gone_line) if clock.ticks == 5
+        })
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_burgle_cooldown: true))
+
+        expect(buddy.hunt_stop_reason).to eq(:duration)
+      end
+
+      it 'does not count a script echoing the recall (DRC: > ...)' do
+        bound_hunt_loop(buddy)
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_burgle_cooldown: true))
+
+        deliver(heat_off_line)
+        deliver("DRC: > #{heat_gone_line}")
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 5, stop_on_burgle_cooldown: true))
+
+        expect(buddy.hunt_stop_reason).to eq(:burgle_time)
+      end
+
+      it 'resets the heat-off flag itself once a recall has spent it, for plugins that read it' do
+        bound_hunt_loop(buddy)
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1, stop_on_burgle_cooldown: true))
+
+        deliver(heat_off_line)
+        deliver(heat_gone_line)
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 1))
+
+        expect(Flags['hunting-buddy-stop-to-burgle']).to be_falsey
+      end
+    end
+
     context 'with a familiar drag from an earlier hunt' do
       it 'still forgets the drag at the next hunt start, so that hunt does not walk back' do
         bound_hunt_loop(buddy)
@@ -4970,6 +5049,113 @@ RSpec.describe HuntingBuddy do
 
       expect(messages).to eq(['***STATUS*** Stopping all hunting because manual intervention',
                               '***STATUS*** Returning to safe room: 851'])
+    end
+  end
+
+  # ===========================================================================
+  # main: a hunt that would stop for burgle at once is skipped before the walk
+  # ===========================================================================
+  #
+  # The heat-off line is kept from one hunt to the next, so a hunt can start
+  # with it already in. A hunt that stops for burgle would then walk in,
+  # start combat-trainer and stop on its first tick; it is skipped before the
+  # room search instead, like a hunt skipped for no moons or encumbrance, and
+  # its after scripts (where the wiki's setup runs `burgle start`) run.
+
+  describe '#main with the heat-off line already in' do
+    include GameLineFeed
+
+    let(:buddy) { HuntingBuddy.allocate }
+    let(:events) { [] }
+    let(:heat_off_line) do
+      'A tingling on the back of your neck draws attention to itself by disappearing, ' \
+        'making you believe the heat is off from your last break in.'
+    end
+
+    before do
+      buddy.instance_variable_set(:@settings, OpenStruct.new(
+                                                sell_loot_skip_bank: true, safe_room: 851, cyclic_no_release: [],
+                                                custom_hunting_zones: {}, hunting_buddies: [], hunting_nemesis: [],
+                                                hunting_room_min_mana: 0, hunting_room_strict_mana: false, hunting_room_max_searches: 30
+                                              ))
+      buddy.instance_variable_set(:@hunting_zones, { 'rats' => [1, 2] })
+      buddy.instance_variable_set(:@escort_zones, {})
+      buddy.instance_variable_set(:@stop_to_burgle, false)
+      allow(Room).to receive(:current).and_return(OpenStruct.new(id: 851))
+      allow(buddy).to receive(:check_bundling_rope)
+      allow(buddy).to receive(:check_prehunt_buffs)
+      allow(buddy).to receive_messages(need_boxes?: true, encumbered?: false)
+      allow(buddy).to receive(:hunt) { |plan| events << [:hunt, plan.args] }
+      allow(buddy).to receive(:run_blocking_script) { |name, args = []| events << [:run, name, args] }
+      allow(Script).to receive(:running?).and_return(false)
+      allow(DRC).to receive(:message) { |message| events << [:message, message] }
+      allow(DRC).to receive(:bput).with('stow feet', any_args).and_return('Stow what?')
+      allow(DRC).to receive_messages(right_hand: nil, left_hand: nil)
+      allow(DRCA).to receive(:release_cyclics)
+      allow(DRCT).to receive(:walk_to)
+      allow(DRCT).to receive(:find_empty_room) do |rooms, *_rest|
+        events << [:search, rooms]
+        true
+      end
+      allow(EquipmentManager).to receive(:new).and_return(double(wear_equipment_set?: true))
+      buddy.send(:watch_for_burgle_cooldown)
+      deliver(heat_off_line)
+    end
+
+    def run_main(*infos)
+      buddy.instance_variable_set(:@hunting_info, infos)
+      buddy.main
+    end
+
+    it 'skips a hunt that stops for burgle before the room search, runs its after scripts, and hunts the next one' do
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'after' => ['burgle start'], 'stop_on_burgle_cooldown' => true },
+               { :zone => 'rats', 'args' => ['b'], 'before' => [], 'after' => [], 'stop_on_burgle_cooldown' => true })
+
+      expect(events).to eq([
+                             [:message, "***STATUS*** Skipping hunt because it's burgle time"],
+                             [:message, '***STATUS*** EXECUTE burgle start'],
+                             [:run, 'burgle', ['start']],
+                             [:search, [1, 2]],
+                             [:hunt, ['b']],
+                             [:message, '***STATUS*** Returning to safe room: 851']
+                           ])
+      expect(Flags['hunting-buddy-stop-to-burgle']).to be_falsey
+    end
+
+    it 'skips it when stop_to_burgle is set in the settings rather than in the hunt' do
+      buddy.instance_variable_set(:@stop_to_burgle, true)
+
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(events.first).to eq([:message, "***STATUS*** Skipping hunt because it's burgle time"])
+      expect(events).not_to include([:hunt, ['a']])
+    end
+
+    it 'hunts as usual, and keeps the line, when the hunt does not stop for burgle' do
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'after' => [] })
+
+      expect(events).to include([:search, [1, 2]], [:hunt, ['a']])
+      expect(Flags['hunting-buddy-stop-to-burgle']).to be_truthy
+    end
+
+    it 'hunts as usual when a burgle in the before scripts spent the line' do
+      allow(buddy).to receive(:run_blocking_script) do |name, args = []|
+        events << [:run, name, args]
+        deliver('The heat has died down from your last caper.') if name == 'burgle'
+      end
+
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => ['burgle start'], 'after' => [], 'stop_on_burgle_cooldown' => true })
+
+      expect(events).to include([:search, [1, 2]], [:hunt, ['a']])
+      expect(events).not_to include([:message, "***STATUS*** Skipping hunt because it's burgle time"])
+    end
+
+    it 'hunts as usual while a raised yiamura holds the hunt in its room' do
+      allow(buddy).to receive(:yiamura_all_done?).and_return(false)
+
+      run_main({ :zone => 'rats', 'args' => ['a'], 'before' => [], 'after' => [], 'stop_on_burgle_cooldown' => true })
+
+      expect(events).to include([:hunt, ['a']])
     end
   end
 
