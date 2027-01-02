@@ -1037,6 +1037,26 @@ RSpec.describe SmeltDeeds do
       2.times { smelter.send(:carry_packet) }
     end
 
+    # The packet's last form used on one metal: the next metal has ingots to
+    # lower, so it must find (or buy) a packet before they go down.
+    it 'makes sure of a packet again for the next metal, forgetting the one the metal before used up' do
+      smelter.instance_variable_set(:@items, [])
+      smelter.instance_variable_set(:@by_id, {})
+      smelter.instance_variable_set(:@packet_id, '60')
+      allow(smelter).to receive(:metals).and_return(%w[platinum damite])
+      allow(smelter).to receive(:put_away_packet)
+      held_for = []
+      allow(smelter).to receive(:hold_packet) { held_for << smelter.instance_variable_get(:@packet_id) }
+      metals_run = 0
+      allow(smelter).to receive(:smelt_pack) do
+        smelter.send(:carry_packet)
+        Flags[SmeltDeeds::PACKET_FLAG] = true if (metals_run += 1) == 1
+        smelter.send(:stop_packet_watch)
+      end
+      %w[platinum damite].each { |metal| smelter.send(:run_material, metal) }
+      expect(held_for).to eq(['60', nil])
+    end
+
     it 'does not leave the forge to order a packet while ingots wait at the feet' do
       smelter.instance_variable_set(:@at_feet, { '50' => 30 })
       expect(DRCT).not_to receive(:order_item)

@@ -598,6 +598,9 @@ class SmeltDeeds
   # @return [void]
   def run_material(material)
     @counts = Hash.new(0)
+    # Each metal makes sure of a packet before lowering anything: the one
+    # before may have used the last form.
+    @packet_carried = false
     deeds = self.class.select_deeds(@items, @by_id, material, from: @args[:from], ingots: @args[:merge], metals: metals)
     where = @args[:from] ? " in #{@by_id[@args[:from]]&.name} (##{@args[:from]})" : ''
     kind = @args[:merge] ? 'ingot deed(s)' : 'deed(s)'
@@ -669,7 +672,7 @@ class SmeltDeeds
       deed_ingot
     end
     put_away_packet
-    Flags.delete(PACKET_FLAG)
+    stop_packet_watch
     echo "smelt-deeds: #{@counts[:smelted]} crucible(s) smelted from #{@counts[:tapped]} deed(s), " \
          "#{@counts[:deeded]} ingot deed(s) made; skipped #{@counts[:too_new]} too new"
   end
@@ -755,7 +758,7 @@ class SmeltDeeds
       end
     end
     put_away_packet
-    Flags.delete(PACKET_FLAG)
+    stop_packet_watch
     echo "smelt-deeds roll: #{@counts[:smelted]} crucible(s) from #{@counts[:tapped]} deed(s), " \
          "#{@counts[:deeded]} ingot deed(s) made"
   end
@@ -857,7 +860,7 @@ class SmeltDeeds
     last = pile.first
     deed_carry(last[:id], last[:vol]) if last && !last[:deed]
     put_away_packet
-    Flags.delete(PACKET_FLAG)
+    stop_packet_watch
     echo "smelt-deeds pack: #{@counts[:smelted]} crucible(s) from #{@counts[:tapped]} deed(s), " \
          "#{@counts[:deeded]} ingot deed(s) made"
   end
@@ -1078,7 +1081,7 @@ class SmeltDeeds
       deed_ingot
     end
     put_away_packet
-    Flags.delete(PACKET_FLAG)
+    stop_packet_watch
     echo "smelt-deeds merge: #{@counts[:smelted]} crucible(s) from #{@counts[:tapped]} ingot deed(s), " \
          "#{@counts[:deeded]} ingot deed(s) made"
   end
@@ -1531,6 +1534,14 @@ class SmeltDeeds
     before_dying { Flags.delete(PACKET_FLAG) }
     hold_packet
     put_away_packet
+  end
+
+  # Stops watching for the last form at the end of a metal. A packet used up
+  # meanwhile is forgotten first, so the next metal does not try to get it.
+  # @return [void]
+  def stop_packet_watch
+    @packet_id = nil if Flags[PACKET_FLAG]
+    Flags.delete(PACKET_FLAG)
   end
 
   # Orders a large packet at the crafting town's deed shop and walks back. Not
