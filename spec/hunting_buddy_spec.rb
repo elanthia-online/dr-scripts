@@ -1398,12 +1398,30 @@ RSpec.describe HuntingBuddy do
         expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: tentacle)).to be true
       end
 
-      # Someone else's attacks, as the combat window sends them: the article is a
-      # whole word, so these still mean someone is hunting here.
+      # The boundary covers every article, not just "a": a word that starts like
+      # "an" or "her" is no attack either. The first is the Lich map's description
+      # of a room (an altar in the mud); the second a line from a log, with the
+      # name replaced.
+      {
+        '"Deep gouges and claw scratches"' =>
+          "<component id='room desc'>Shattered and broken, a large wooden altar lies desecrated and befouled here, " \
+          'partially sunken into the thick mud.  Deep gouges and claw scratches mar the surface of the sacrilegious ' \
+          'monument, likely torn asunder by the wicked hand of a sluagh.</component>',
+        '"Mallory draws herself to full height"' =>
+          'Mallory draws herself to full height, rallying her comrades with righteous confidence as she charges into ' \
+          'battle like a star blazing through a midnight sky!'
+      }.each do |opening, line|
+        it "takes an empty room on #{opening}" do
+          expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be true
+        end
+      end
+
+      # Someone else's attacks, verbatim from the combat window apart from the
+      # name: the article is a whole word, so these still mean someone is hunting here.
       {
         'Mallory jabs a kertig greatsword' =>
-          '<pushStream id="combat" />Mallory jabs a kertig greatsword at a jeol moradu.  ' \
-          'The greatsword lands a heavy strike that tears the skin over the left elbow!  ',
+          '<pushStream id="combat" />Mallory jabs a kertig greatsword with a tempered blade at a jeol moradu.  ' \
+          'The greatsword lands a heavy strike that painfully mashes the right arm!  ',
         'Mallory gouges her fingers' =>
           '<pushStream id="combat" />Mallory gouges her fingers at a jeol moradu.  The fingers lands a good hit to its right leg!  '
       }.each do |opening, attack|
