@@ -1814,6 +1814,7 @@ RSpec.describe SmeltDeeds do
     end
 
     it 'remembers the private forge it found a crucible in' do
+      $test_data.town = { 'Crossing' => { 'currency' => 'kronars' } }
       allow(smelter).to receive(:load_settings).and_return(settings)
       allow(DRCC).to receive(:use_private_forge?).with(settings).and_return(true)
       allow(DRCC).to receive(:go_to_private_forge).with('Crossing', settings).and_return(true)
