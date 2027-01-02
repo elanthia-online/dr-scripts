@@ -819,11 +819,19 @@ RSpec.describe SmeltDeeds do
       smelter.send(:forge_preflight)
     end
 
-    it 'stops when the coin cannot be had' do
+    it 'gets one fee and goes ahead with a warning when ten cannot be had' do
+      allow(DRCC).to receive(:use_private_forge?).and_return(true)
+      expect(DRCM).to receive(:ensure_copper_on_hand).with(500_000, settings, 'Crossing').ordered.and_return(false)
+      expect(DRCM).to receive(:ensure_copper_on_hand).with(50_000, settings, 'Crossing').ordered.and_return(true)
+      smelter.send(:forge_preflight)
+      expect(displayed_messages).to include(a_string_starting_with('Could not get 500000 copper on hand for the private forge rent and its renewals; getting one fee (50000)'))
+    end
+
+    it 'stops when not even one fee can be had' do
       allow(DRCC).to receive(:use_private_forge?).and_return(true)
       allow(DRCM).to receive(:ensure_copper_on_hand).and_return(false)
       expect { smelter.send(:forge_preflight) }.to raise_error(SystemExit)
-      expect(displayed_messages).to include(a_string_starting_with('Could not get 500000 copper on hand'))
+      expect(displayed_messages).to include('Could not get 50000 copper on hand for the private forge rent. Stopping.')
     end
   end
 
@@ -837,6 +845,17 @@ RSpec.describe SmeltDeeds do
       expect(smelter).to receive(:forge_preflight).ordered
       expect(smelter).to receive(:refine_groups).ordered.and_throw(:stop)
       catch(:stop) { smelter.send(:smelt_pack, []) }
+    end
+
+    it 'is not run for refine when nothing is below quality 99' do
+      smelter = SmeltDeeds.new(%w[platinum pack refine])
+      pieces = [{ deed: :a, vol: 210, quality: 99 }, { deed: :b, vol: 210, quality: 99 }]
+      allow(smelter).to receive_messages(load_settings: OpenStruct.new, pack_pieces: pieces)
+      allow(smelter).to receive(:check_tools)
+      expect(smelter).not_to receive(:forge_preflight)
+      expect(smelter).not_to receive(:refine_groups)
+      smelter.send(:smelt_pack, [])
+      expect(displayed_messages).to include('pack: nothing to do.')
     end
 
     it 'runs before a plain pack loads a crucible' do

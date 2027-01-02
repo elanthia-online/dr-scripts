@@ -155,9 +155,9 @@ class SmeltDeeds
   # lose volume).
   TOP_QUALITY = 99
   FLUX_ORDER = 9 # borax flux at the crafting town's finisher-room
-  # Before a run in a private forge: this many rental fees on hand, for the
-  # rent and the hourly renewals ;smelt makes with MARK NOTICE when the rental
-  # runs low.
+  # Before a run in a private forge: this many rental fees on hand if they can
+  # be had (else one), for the rent and the hourly renewals ;smelt makes with
+  # MARK NOTICE when the rental runs low.
   RENTAL_FEES_ON_HAND = 10
 
   PUT_FULL = /at once would be dangerous/
@@ -788,8 +788,11 @@ class SmeltDeeds
       echo "refine: left as they are (Q#{TOP_QUALITY}): #{skipped.map { |p| "#{p[:vol]}V" }.join(', ')}" unless skipped.empty?
       return echo('pack refine: dry, nothing smelted.') if @args[:dry]
 
-      forge_preflight
-      refine_groups(plan, pieces, settings)
+      # Nothing to refine: no coin, flux or forge needed for it.
+      unless plan.empty?
+        forge_preflight
+        refine_groups(plan, pieces, settings)
+      end
     end
     full, pile = pieces.partition { |p| p[:vol] >= MAX_INGOT_VOLUME }
     total = pile.sum { |p| p[:vol] }
@@ -1400,7 +1403,8 @@ class SmeltDeeds
   # Once a run, before the first smelt, in a private forge: RENTAL_FEES_ON_HAND
   # rental fees on hand (DRCM, from the bank when short). ;smelt renews the
   # rental as it runs low, and the coin must already be carried by then: ;smelt
-  # does not go to the bank.
+  # does not go to the bank. When that much can't be had, one fee pays the rent
+  # and the run goes ahead with a warning: a short run may never renew.
   # @return [void]
   def forge_preflight
     return if @preflight_done
@@ -1413,10 +1417,15 @@ class SmeltDeeds
     # No private forge in the crafting town: the run uses a society crucible.
     return unless DRCC.private_forge_room(town)
 
-    coins = DRCC.private_forge_cost(settings) * RENTAL_FEES_ON_HAND
+    fee = DRCC.private_forge_cost(settings)
+    coins = fee * RENTAL_FEES_ON_HAND
     return if DRCM.ensure_copper_on_hand(coins, settings, town)
 
-    finish("Could not get #{coins} copper on hand for the private forge rent and its renewals. Stopping.")
+    echo "Could not get #{coins} copper on hand for the private forge rent and its renewals; getting one fee " \
+         "(#{fee}) instead. A long run may outlast the rental."
+    return if DRCM.ensure_copper_on_hand(fee, settings, town)
+
+    finish("Could not get #{fee} copper on hand for the private forge rent. Stopping.")
   end
 
   # Holds a deed packet: the one in use, the next carried one, or a large one
