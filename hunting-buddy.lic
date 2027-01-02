@@ -236,6 +236,13 @@ class HuntingBuddy
   # second, too short to span two ticks.
   COMBAT_TRAINER_MISSING_TICKS = 2
 
+  # Seconds on the hunt's clock (#monotonic_seconds) between the hunt loop's
+  # encumbrance checks for stop_on_encumbrance. Each check sends ENCUMBRANCE,
+  # so the loop does not check every tick; it checks on the first tick and
+  # then on the first tick at least this long after the last check, however
+  # long the ticks take.
+  ENCUMBRANCE_CHECK_SECONDS = 60
+
   # One hunting_info entry with its key aliases and defaults resolved. The
   # field names (and order) are what hunting-buddy prints in debug mode.
   HuntPlan = Struct.new(
@@ -1696,7 +1703,11 @@ class HuntingBuddy
   # hunting" status lines count the same minutes. The counter that
   # hunt_tick, hunt_status and after_hunt get counts loop ticks, as before;
   # hunt_status and the status lines still come every 60th tick, so with
-  # slow ticks they come less often than once a minute. Time hunting-buddy
+  # slow ticks they come less often than once a minute. The encumbrance
+  # check for stop_on_encumbrance goes by the clock: on the first tick, then
+  # on the first tick ENCUMBRANCE_CHECK_SECONDS or more after the last check
+  # (on a status tick it comes after hunt_status and before the status
+  # line, which an encumbrance stop leaves unsaid). Time hunting-buddy
   # spends paused (a manual ;pa, or another script's DRC.pause_all or
   # DRC.safe_pause_list) counts toward the duration too, so a long pause
   # shortens the hunting left, and if the duration is used up the hunt
@@ -1846,11 +1857,13 @@ class HuntingBuddy
     DRC.message("***STATUS*** combat-trainer not ready after 30 seconds; hunting on") if !combat_trainer_came_up && Script.running?('combat-trainer')
 
     # counter counts loop ticks and is what the plugin hooks get; the
-    # duration check and the status lines go by the clock, since a tick lasts
-    # longer than its one-second pause whenever a plugin's hunt_tick, a walk
-    # back after a familiar drag or the status checks take time.
+    # duration check, the encumbrance check and the minutes in the status
+    # lines go by the clock, since a tick lasts longer than its one-second
+    # pause whenever a plugin's hunt_tick, a walk back after a familiar drag
+    # or the status checks take time.
     counter = 0
     hunt_started_at = monotonic_seconds
+    encumbrance_checked_at = nil
     combat_trainer_missing_ticks = 0
     loop do
       clear
@@ -1949,15 +1962,21 @@ class HuntingBuddy
         unpause_script('combat-trainer') if Script.running?('combat-trainer')
         Flags.reset('hunting-buddy-familiar-drag')
       end
-      if (counter % 60).zero?
-        notify_hook(:hunt_status, self, counter: counter, duration: plan.duration)
-        # To avoid spamming encumbrance checks, this logic is inside
-        # the one minute status update section so it's done only periodically.
+      status_tick = (counter % 60).zero?
+      notify_hook(:hunt_status, self, counter: counter, duration: plan.duration) if status_tick
+      # ENCUMBRANCE is a game command, so it is sent once a minute on the
+      # clock, not every tick (nor every 60th tick, which slow ticks stretch
+      # to many minutes).
+      now = monotonic_seconds
+      if encumbrance_checked_at.nil? || now - encumbrance_checked_at >= ENCUMBRANCE_CHECK_SECONDS
+        encumbrance_checked_at = now
         if encumbered?(plan.stop_on_encumbrance)
           DRC.message("***STATUS*** Stopping because encumbrance: #{DRStats.encumbrance}, threshold: #{plan.stop_on_encumbrance}")
           @hunt_stop_reason = :encumbrance
           break
         end
+      end
+      if status_tick
         # Skills still short of the stop_on threshold. Empty when they're all
         # done but the hunt goes on (e.g. waiting for a raised yiamura).
         waiting_on = plan.stop_on_high_skills ? get_skills_below_high_threshold(plan.stop_on_high_skills) : []
