@@ -201,7 +201,7 @@ RSpec.describe WorkOrders do
 
     it 'defines VERSION as frozen string' do
       expect(described_class::VERSION).to be_frozen
-      expect(described_class::VERSION).to eq('1.1.2')
+      expect(described_class::VERSION).to eq('1.1.3')
     end
   end
 
@@ -2231,6 +2231,29 @@ RSpec.describe WorkOrders do
         end
       end
 
+      # crafting_training_spells as get_settings hands them over (lich-5
+      # SettingsTransformer fills in each spell's name from its abbrev).
+      it 'trains crafting_training_spells while the ticket is not ready, and releases the spell left prepared once collection ends' do
+        clerk(look: [waiting_look, ready_look], give: 'You hand the clerk your ticket and are handed back a diagonal-peen hammer.', turns: 2)
+        @world[:tickets] = 1
+        settings = workorders.instance_variable_get(:@settings)
+        settings.crafting_training_spells = { 'Utility' => { 'abbrev' => 'gaf', 'name' => 'Gauge Flow', 'skill' => 'Utility' } }
+        XMLData.prepared_spell = 'None'
+        allow(workorders).to receive(:waitrt?)
+        allow(DRCA).to receive(:crafting_magic_routine) do
+          @world[:log] << [@world[:room], 'crafting_magic_routine', '']
+          XMLData.prepared_spell = 'Gauge Flow'
+        end
+
+        workorders.send(:repair_items, info, [])
+
+        commands = @world[:log].map { |_room, command, _line| command }.reject { |command| command == 'crafting_magic_routine' }
+        expect(commands.last(2)).to eq(['give clerk', 'release spell'])
+        expect(DRCA).to have_received(:crafting_magic_routine).with(settings).exactly(30).times
+        expect(@world[:log].index { |_r, command, _l| command == 'crafting_magic_routine' }).to be > @world[:log].index { |_r, command, _l| command == 'look at my ticket' }
+        expect(Lich::Messaging).to have_received(:msg).with('plain', 'WorkOrders: Tool repair at NPC completed')
+      end
+
       it 'hands in at most 20 tickets in one run, putting the next one away' do
         clerk(look: ready_look, give: 'You hand the clerk your ticket and are handed back a diagonal-peen hammer.', turns: 30)
 
@@ -2735,6 +2758,205 @@ RSpec.describe WorkOrders do
         expect(workorders).to receive(:stow_tool).with('tongs')
 
         workorders.send(:repair_items, info, tools)
+      end
+    end
+  end
+
+  # ===========================================================================
+  # Training crafting_training_spells while a repair ticket is not ready
+  # ===========================================================================
+  describe 'training spells while a ticket is not ready' do
+    # crafting_training_spells as get_settings hands them over: lich-5's
+    # SettingsTransformer fills each entry in from the spell data by abbrev,
+    # name included (settings_config.rb spell_map_enrich_data_keys).
+    let(:training_spells) do
+      {
+        'Utility' => { 'abbrev' => 'gaf', 'name' => 'Gauge Flow', 'mana' => 25, 'skill' => 'Utility' },
+        'Warding' => { 'abbrev' => 'maf', 'name' => 'Manifest Force', 'mana' => 25, 'skill' => 'Warding' }
+      }
+    end
+    let(:ready_look) { 'Looking at the clerk ticket you see it is for a diagonal-peen hammer.  You recall that your hammer should be ready by now.' }
+    let(:waiting_look) { 'Looking at the clerk ticket you see it is for a diagonal-peen hammer.  You recall that your hammer should be ready any moment now.' }
+    # The monotonic clock; a pause moves it on by the seconds paused.
+    let(:clock) { [1000] }
+
+    before do
+      allow(DRCA).to receive(:crafting_magic_routine)
+      allow(workorders).to receive(:waitrt?)
+      allow(Process).to receive(:clock_gettime).and_call_original
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { clock.first }
+      pauses = 0
+      allow(workorders).to receive(:pause) do |seconds|
+        raise "paused #{pauses - 1} times: a loop with no way out" if (pauses += 1) > pause_limit
+
+        clock[0] += seconds
+      end
+      XMLData.prepared_spell = 'None'
+    end
+
+    # Answers each look at the ticket with the next of looks (the last one
+    # again once they run out), through the real ready/not_ready patterns.
+    def looks_answer(*looks)
+      allow(DRC).to receive(:bput).with('look at my ticket', any_args) do |_command, *patterns|
+        line = looks.size > 1 ? looks.shift : looks.first
+        hit = patterns.lazy.map { |pattern| line.match(/#{pattern}/i) }.find(&:itself)
+        hit ? hit[0] : ''
+      end
+    end
+
+    describe '#wait_for_ticket' do
+      [nil, {}].each do |spells|
+        it "waits 30 s in one pause, casting nothing, when crafting_training_spells is #{spells.inspect}" do
+          workorders.instance_variable_get(:@settings).crafting_training_spells = spells
+
+          workorders.send(:wait_for_ticket)
+
+          expect(workorders).to have_received(:pause).with(30).once
+          expect(workorders).to have_received(:pause).once
+          expect(DRCA).not_to have_received(:crafting_magic_routine)
+        end
+      end
+
+      it 'tends the training spells every second for the 30 s, then waits out the roundtime' do
+        settings = workorders.instance_variable_get(:@settings)
+        settings.crafting_training_spells = training_spells
+
+        workorders.send(:wait_for_ticket)
+
+        expect(DRCA).to have_received(:crafting_magic_routine).with(settings).exactly(30).times
+        expect(workorders).to have_received(:pause).with(1).exactly(30).times
+        expect(workorders).not_to have_received(:pause).with(30)
+        expect(workorders).to have_received(:waitrt?).once
+        expect(clock.first).to eq(1030)
+      end
+
+      it 'counts the time spent casting toward the 30 s' do
+        workorders.instance_variable_get(:@settings).crafting_training_spells = training_spells
+        # Each routine call takes 4 s (a cast, say), each pause 1 s.
+        allow(DRCA).to receive(:crafting_magic_routine) { clock[0] += 4 }
+
+        workorders.send(:wait_for_ticket)
+
+        expect(DRCA).to have_received(:crafting_magic_routine).exactly(6).times
+        expect(clock.first).to eq(1030)
+      end
+
+      it 'stops after 30 calls even when the clock does not move' do
+        workorders.instance_variable_get(:@settings).crafting_training_spells = training_spells
+        allow(workorders).to receive(:pause)
+
+        workorders.send(:wait_for_ticket)
+
+        expect(DRCA).to have_received(:crafting_magic_routine).exactly(30).times
+        expect(workorders).to have_received(:pause).with(1).exactly(30).times
+      end
+
+      it 'tends a training spell already being prepared (the routine casts it)' do
+        workorders.instance_variable_get(:@settings).crafting_training_spells = training_spells
+        XMLData.prepared_spell = 'Manifest Force'
+
+        workorders.send(:wait_for_ticket)
+
+        expect(DRCA).to have_received(:crafting_magic_routine).exactly(30).times
+      end
+
+      # lich-5's crafting_magic_routine looks a prepared spell up among
+      # crafting_training_spells and calls .last on what it finds, so one
+      # not among them (nil) would raise NoMethodError mid-collection.
+      it 'leaves alone a spell prepared that is not a training spell, and still waits the 30 s' do
+        workorders.instance_variable_get(:@settings).crafting_training_spells = training_spells
+        XMLData.prepared_spell = 'Fire Shards'
+
+        workorders.send(:wait_for_ticket)
+
+        expect(DRCA).not_to have_received(:crafting_magic_routine)
+        expect(workorders).to have_received(:pause).with(1).exactly(30).times
+        expect(clock.first).to eq(1030)
+      end
+
+      it 'stops tending once another spell is prepared mid-wait, and tends again once it is gone' do
+        workorders.instance_variable_get(:@settings).crafting_training_spells = training_spells
+        calls = 0
+        allow(DRCA).to receive(:crafting_magic_routine) { calls += 1 }
+        allow(workorders).to receive(:pause) do |seconds|
+          clock[0] += seconds
+          XMLData.prepared_spell = 'Fire Shards' if clock.first == 1005
+          XMLData.prepared_spell = 'None' if clock.first == 1015
+        end
+
+        workorders.send(:wait_for_ticket)
+
+        # Seconds 0-4 and 15-29 tend; 5-14 have Fire Shards prepared.
+        expect(calls).to eq(20)
+      end
+    end
+
+    describe '#ticket_wait' do
+      it 'tends the training spells between looks, and looks no more once the ticket is ready' do
+        workorders.instance_variable_get(:@settings).crafting_training_spells = training_spells
+        looks_answer(waiting_look, waiting_look, ready_look)
+
+        expect(workorders.send(:ticket_wait)).to eq(:ready)
+
+        expect(DRC).to have_received(:bput).with('look at my ticket', any_args).exactly(3).times
+        expect(DRCA).to have_received(:crafting_magic_routine).exactly(60).times
+        expect(workorders).to have_received(:waitrt?).twice
+      end
+
+      it 'casts nothing when the first look says ready' do
+        workorders.instance_variable_get(:@settings).crafting_training_spells = training_spells
+        looks_answer(ready_look)
+
+        expect(workorders.send(:ticket_wait)).to eq(:ready)
+
+        expect(DRCA).not_to have_received(:crafting_magic_routine)
+        expect(workorders).not_to have_received(:pause)
+      end
+
+      context 'with a ticket never ready' do
+        # 20 waits of 30 one-second pauses.
+        let(:pause_limit) { 650 }
+
+        it 'keeps the 20-wait bound with training spells set' do
+          workorders.instance_variable_get(:@settings).crafting_training_spells = training_spells
+          looks_answer(waiting_look)
+
+          expect(workorders.send(:ticket_wait)).to eq(:not_ready)
+
+          expect(DRC).to have_received(:bput).with('look at my ticket', any_args).exactly(21).times
+          expect(DRCA).to have_received(:crafting_magic_routine).exactly(600).times
+          expect(clock.first).to eq(1600)
+        end
+      end
+    end
+
+    describe '#release_ticket_wait_spell' do
+      before do
+        workorders.instance_variable_get(:@settings).crafting_training_spells = training_spells
+        allow(DRC).to receive(:bput).with('release spell', any_args).and_return('You let your concentration lapse')
+      end
+
+      it 'releases the training spell a wait left prepared, once' do
+        workorders.instance_variable_set(:@ticket_wait_trained, true)
+        XMLData.prepared_spell = 'Gauge Flow'
+
+        workorders.send(:release_ticket_wait_spell)
+        workorders.send(:release_ticket_wait_spell)
+
+        expect(DRC).to have_received(:bput).with('release spell', 'You let your concentration lapse', "You aren't preparing a spell").once
+      end
+
+      [['no wait trained', false, 'Gauge Flow'],
+       ['no spell is prepared', true, 'None'],
+       ['the spell prepared is not a training spell', true, 'Fire Shards']].each do |title, trained, prepared|
+        it "releases nothing when #{title}" do
+          workorders.instance_variable_set(:@ticket_wait_trained, trained)
+          XMLData.prepared_spell = prepared
+
+          workorders.send(:release_ticket_wait_spell)
+
+          expect(DRC).not_to have_received(:bput).with('release spell', any_args)
+        end
       end
     end
   end
