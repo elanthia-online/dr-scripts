@@ -3851,6 +3851,134 @@ RSpec.describe HuntingBuddy do
 
       expect(buddy.send(:monotonic_seconds)).to eq(5.0)
     end
+
+    # The encumbrance check sat inside the every-60th-tick status block, so
+    # with 10-second ticks a character who picked up too much kept hunting
+    # for up to 10 minutes past the threshold. It now runs on the clock, once
+    # a minute, while hunt_status and the status lines keep the 60th-tick
+    # timing plugins and the wiki rely on.
+    context 'with stop_on_encumbrance, checking encumbrance on the clock' do
+      # Fake-clock seconds of every ENCUMBRANCE hunting-buddy sends.
+      let(:encumbrance_checks) { [] }
+
+      before do
+        allow(buddy).to receive(:encumbered?).and_call_original
+      end
+
+      # Answers each ENCUMBRANCE with the next level given (the last one
+      # repeats), as lich-5 DRC.check_encumbrance does: the level number of
+      # the reply, e.g. 1 for "  Encumbrance : Light Burden" and 2 for
+      # "  Encumbrance : Somewhat Burdened". Records when each was sent.
+      def answer_encumbrance(clock, *levels)
+        allow(DRC).to receive(:check_encumbrance) do
+          encumbrance_checks << clock.elapsed
+          levels.size > 1 ? levels.shift : levels.first
+        end
+      end
+
+      # A plugin that records [fake-clock second, counter] for each
+      # hunt_status it gets, and :hunt_status in the shared call log.
+      def record_hunt_status(clock, calls = [])
+        seen = []
+        plugin = Object.new
+        plugin.define_singleton_method(:hunt_status) do |_buddy, counter:, **|
+          seen << [clock.elapsed, counter]
+          calls << [:hunt_status, counter]
+        end
+        HuntingBuddy.register_plugin(plugin)
+        seen
+      end
+
+      it 'checks encumbrance once a minute, while hunt_status still comes on ticks 0 and 60, when each tick takes 10 seconds' do
+        clock = bound_hunt_loop(buddy)
+        record_messages(clock)
+        slow_hunt_tick(clock, seconds: 9, break_on_tick: 61)
+        hunt_status_seen = record_hunt_status(clock)
+        answer_encumbrance(clock, 1) # "  Encumbrance : Light Burden"
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_encumbrance: 2))
+
+        # Tick n starts at 10n s and its plugin takes 9 s, so every 6th tick
+        # is the first a minute after the last check.
+        expect(encumbrance_checks).to eq([9, 69, 129, 189, 249, 309, 369, 429, 489, 549, 609])
+        expect(hunt_status_seen).to eq([[9, 0], [609, 60]])
+        expect(said.map(&:last).grep(/minutes of hunting/)).to eq(['***STATUS*** 30 minutes of hunting remaining',
+                                                                   '***STATUS*** 20 minutes of hunting remaining'])
+      end
+
+      it 'stops for encumbrance a minute into the hunt, not on the 60th tick 10 minutes in, when each tick takes 10 seconds' do
+        clock = bound_hunt_loop(buddy)
+        record_messages(clock)
+        slow_hunt_tick(clock, seconds: 9)
+        allow(DRStats).to receive(:encumbrance).and_return('Somewhat Burdened')
+        answer_encumbrance(clock, 1, 2) # Light Burden, then Somewhat Burdened
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_encumbrance: 2))
+
+        expect(said).to include([69, '***STATUS*** Stopping because encumbrance: Somewhat Burdened, threshold: 2'])
+        expect(buddy.hunt_stop_reason).to eq(:encumbrance)
+        expect(encumbrance_checks).to eq([9, 69])
+      end
+
+      it 'checks encumbrance on ticks 0, 60 and 120 with one-second ticks, not on every tick' do
+        clock = bound_hunt_loop(buddy)
+        record_messages(clock)
+        slow_hunt_tick(clock, seconds: 0, break_on_tick: 121)
+        answer_encumbrance(clock, 1)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_encumbrance: 2))
+
+        expect(encumbrance_checks).to eq([0, 60, 120])
+      end
+
+      # One tick that takes five minutes (a plugin walking, or a long pause)
+      # gets its check at once; the next waits a full minute from that one.
+      it 'checks on the tick after a five-minute gap, then a minute after that check' do
+        clock = bound_hunt_loop(buddy)
+        record_messages(clock)
+        plugin = Object.new
+        plugin.define_singleton_method(:hunt_tick) do |_buddy, counter:|
+          clock.now += 300 if counter == 1
+          :break if counter == 62
+        end
+        HuntingBuddy.register_plugin(plugin)
+        answer_encumbrance(clock, 1)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_encumbrance: 2))
+
+        expect(encumbrance_checks).to eq([0, 301, 361]) # tick 1 ends its plugin at 301 s; tick 61 starts at 361 s
+      end
+
+      it 'fires hunt_status before the encumbrance stop on a status tick, and says no minutes line' do
+        clock = bound_hunt_loop(buddy)
+        record_messages(clock)
+        calls = []
+        record_hunt_status(clock, calls)
+        allow(DRStats).to receive(:encumbrance).and_return('Somewhat Burdened')
+        allow(DRC).to receive(:check_encumbrance) do
+          calls << :encumbrance_check
+          2 # "  Encumbrance : Somewhat Burdened"
+        end
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_encumbrance: 2))
+
+        expect(calls).to eq([[:hunt_status, 0], :encumbrance_check])
+        expect(buddy.hunt_stop_reason).to eq(:encumbrance)
+        expect(said.map(&:last).grep(/minutes of hunting/)).to be_empty
+      end
+
+      it 'sends no ENCUMBRANCE at all during a hunt without stop_on_encumbrance' do
+        clock = bound_hunt_loop(buddy)
+        record_messages(clock)
+        slow_hunt_tick(clock, seconds: 9, break_on_tick: 61)
+        answer_encumbrance(clock, 11)
+
+        buddy.hunt(HuntingBuddy::HuntPlan.new(args: [], duration: 30, stop_on_encumbrance: nil))
+
+        expect(encumbrance_checks).to be_empty
+        expect(buddy.hunt_stop_reason).to be_nil
+      end
+    end
   end
 
   # ===========================================================================
