@@ -4638,11 +4638,12 @@ class TheurgyActions
   # ({#moved?}) ends the ritual where it stopped. A herb that can't be got
   # is named, and a RUB that doesn't say so ({#rubbed?}) puts the herb back;
   # either way theurgy stows what it holds and walks back out without
-  # waiting.
+  # waiting. A move out that doesn't go ({#left_bath?}) is said, with
+  # where it stopped, on either path.
   #
-  # @return [Boolean] true when bathed and woke; false when the walk, a
-  #   step into the bath, a herb or a rub failed, or no wake line came in
-  #   time (message printed)
+  # @return [Boolean] true when bathed, woke and walked back out; false
+  #   when the walk, a step into the bath, a herb or a rub failed, no wake
+  #   line came in time, or a move out didn't go (message printed)
   # @note Sends a walk, the moves in and out, GET and RUB per herb (PUT
   #   when a rub fails), STOW and STAND when needed.
   def bathe
@@ -4654,14 +4655,38 @@ class TheurgyActions
       next if rubbed?(herb, step)
 
       DRCI.stow_hands
-      (@data['bath']['path_out'] || []).each { |dir| move(dir) }
+      left_bath?(step)
       return false
     end
     woke = game_line_within_timeout('You wake up once more, blinking dazedly.', LONG_RITUAL_LINE_TIMEOUT)
     say("ending #{step}: you didn't wake from the bath within #{LONG_RITUAL_LINE_TIMEOUT} seconds.") unless woke
     DRC.fix_standing
-    (@data['bath']['path_out'] || []).each { |dir| move(dir) }
-    woke ? true : false
+    left = left_bath?(step)
+    woke && left ? true : false
+  end
+
+  # Walks back out of the bath: each move of the town's bath path_out in
+  # turn (base-theurgy.yaml: Crossing OUT, Ratha CLIMB EDGE). Stops at the
+  # first move that doesn't go (false or nil from Lich's move: the exit is
+  # wrong, or blocked for now) and says where it stopped, so the player
+  # knows the character may still be in the pool. The next step that walks
+  # starts from there: go2 knows the pool rooms and tries the same exit,
+  # and says so when it can't walk ({#walked_to?}).
+  #
+  # @param step [String] the step, for the message, e.g. "the bathe ritual"
+  # @return [Boolean] true when every move went (or there is none); false
+  #   at the first that didn't (message printed)
+  # @note Sends the moves out (Lich's move retries some obstacles itself).
+  def left_bath?(step)
+    (@data['bath']['path_out'] || []).each do |dir|
+      next if move(dir)
+
+      here = Room.current&.id
+      say("ending #{step}: couldn't leave the bath: going '#{dir}' did not work; " \
+          "you may still be in the pool#{" (room #{here})" if here}.")
+      return false
+    end
+    true
   end
 
   # Gets a herb ({#get_supply}, which names one that can't be got) and rubs
@@ -5889,8 +5914,8 @@ end
 # Theurgy exp threshold is reached ({#run}), and cleans up however the run
 # ends ({#clean_up}).
 class Theurgy
-  # The script's version, shown in the start banner ("== Theurgy v1.0.31 ==").
-  VERSION = '1.0.31'
+  # The script's version, shown in the start banner ("== Theurgy v1.0.32 ==").
+  VERSION = '1.0.32'
 
   # How long, in seconds, before_dying waits for a killed run thread's
   # ensure blocks before it rolls up the mat ({#wait_for_run_thread}).
