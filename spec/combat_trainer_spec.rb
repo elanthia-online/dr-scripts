@@ -23843,8 +23843,9 @@ RSpec.describe 'Spell and ability flags match only the game line' do
         gs
       end
 
-      # DRCMM.update_astral_data hands back a new hash, as it does for a moon
-      # ritual, so the disable must key on the buff's own data.
+      # This DRCMM.update_astral_data stub hands back a new hash; lich-5's fills
+      # in and returns the one it was given. Either way the disable must go
+      # through the buff as check_buffs passed it.
       def ritual_hearing(instance, line)
         allow(DRCMM).to receive(:update_astral_data) { |data, _settings| data.merge('cast' => 'cast') }
         allow(DRCA).to receive(:ritual) { deliver(line) if line }

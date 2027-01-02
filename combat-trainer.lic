@@ -5852,8 +5852,9 @@ class SpellProcess
     # broken / stowed and re-summoned / re-wielded exactly as before.
     game_state.stow_or_store_weapon
 
-    # Disabled by the buff's own data: update_astral_data and check_discern
-    # return new hashes, and check_buffs filters on the buff's own abbrev.
+    # Disabled through the buff as check_buffs passed it in (check_buffs
+    # filters on its abbrev), not through whatever update_astral_data and
+    # check_discern hand back; today they fill in and return that same hash.
     buff = data
     data = DRCMM.update_astral_data(data, @settings)
     if data # DRCMM.update_astral_data returns nil on failure
