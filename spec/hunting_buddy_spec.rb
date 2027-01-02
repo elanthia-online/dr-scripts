@@ -1367,6 +1367,70 @@ RSpec.describe HuntingBuddy do
       end
     end
 
+    # The "someone attacks a creature" check reads a capitalised word, an
+    # attack verb and then a whole "a/an/some/his/her/their". A word that only
+    # starts with one of those ("across", "are") is no attack.
+    context 'with a line whose attack verb is followed by a word starting like an article' do
+      # A room description reaches the room check after the SEARCH (logs show
+      # one arriving in every room search), in either shape the game sends it.
+      # The text is the Lich map's description of a room in a hunting zone
+      # (Dilapidated Cabin, Tunnel): "Deep gouges are ..." reads as "Deep gouges a...".
+      {
+        'the room-description component' =>
+          "<component id='room desc'>Deep gouges are cut in the walls, like scars in the stone, forming clean furrows " \
+          'as though the tool used was slicing through clay instead of hard rock.  A ruddy stain, vaguely resembling ' \
+          'a handprint, mars the surface alongside the gash.</component>',
+        'the LOOK room description' =>
+          %(<style id=""/><preset id='roomDesc'>Deep gouges are cut in the walls, like scars in the stone, forming clean ) +
+            'furrows as though the tool used was slicing through clay instead of hard rock.  A ruddy stain, vaguely ' \
+            'resembling a handprint, mars the surface alongside the gash.</preset>  '
+      }.each do |shape, description|
+        it "takes an empty room when #{shape} reads \"Deep gouges are cut in the walls\"" do
+          expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard_in_search: description)).to be true
+        end
+      end
+
+      # A creature's own movement, as a log shows it: "It sweeps across ...".
+      it 'takes an empty room when a creature "sweeps across the area"' do
+        tentacle = 'An immense, pallid white tentacle heavy with marine growths snakes through the opening.  ' \
+                   'It sweeps across the area and flails around blindly.'
+
+        expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: tentacle)).to be true
+      end
+
+      # The boundary covers every article, not just "a": a word that starts like
+      # "an" or "her" is no attack either. The first is the Lich map's description
+      # of a room (an altar in the mud); the second a line from a log, with the
+      # name replaced.
+      {
+        '"Deep gouges and claw scratches"' =>
+          "<component id='room desc'>Shattered and broken, a large wooden altar lies desecrated and befouled here, " \
+          'partially sunken into the thick mud.  Deep gouges and claw scratches mar the surface of the sacrilegious ' \
+          'monument, likely torn asunder by the wicked hand of a sluagh.</component>',
+        '"Mallory draws herself to full height"' =>
+          'Mallory draws herself to full height, rallying her comrades with righteous confidence as she charges into ' \
+          'battle like a star blazing through a midnight sky!'
+      }.each do |opening, line|
+        it "takes an empty room on #{opening}" do
+          expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: line)).to be true
+        end
+      end
+
+      # Someone else's attacks, verbatim from the combat window apart from the
+      # name: the article is a whole word, so these still mean someone is hunting here.
+      {
+        'Mallory jabs a kertig greatsword' =>
+          '<pushStream id="combat" />Mallory jabs a kertig greatsword with a tempered blade at a jeol moradu.  ' \
+          'The greatsword lands a heavy strike that painfully mashes the right arm!  ',
+        'Mallory gouges her fingers' =>
+          '<pushStream id="combat" />Mallory gouges her fingers at a jeol moradu.  The fingers lands a good hit to its right leg!  '
+      }.each do |opening, attack|
+        it "still leaves the room on someone's attack: #{opening}" do
+          expect(room_judged_empty?(say_echo: 'You say, "Is anyone hunting here?"', heard: attack)).to be false
+        end
+      end
+    end
+
     # "You hear ..." lines that say nothing about anyone being here. Each was
     # seen in a hunting room; the sanowret one (a crystal exhaling on its own)
     # is the one logs show turning down empty rooms. The sanowret line is in the
