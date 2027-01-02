@@ -896,9 +896,21 @@ class DRYamlValidator
     return if (@valid_ranged_skills & settings.weapon_training.keys).any?
 
     settings.hunting_info
-            .select { |info| (info['args'] || []).any? { |arg| arg =~ /r\d+/ } }
+            .select { |info| hunt_args(info['args']).any? { |arg| arg =~ /r\d+/ } }
             .each { |info| error("Hunt '#{info[:zone]}' has a retreat threshold set, but no ranged weapon skills to train. You may get stuck retreating and not training any weapons because enemies will not be attacked.") }
   end
+
+  # A hunting_info entry's args as a list of Strings, read the way
+  # hunting-buddy reads them: `args:` may be a YAML list or a plain value, and
+  # a plain String is split into its words, so `args: d0 r2` is ['d0', 'r2'].
+  #
+  # @param args [Array, String, Object, nil] the hunting_info entry's args
+  # @return [Array<String>]
+  def hunt_args(args)
+    list = args.is_a?(String) ? args.split : Array(args)
+    list.map(&:to_s)
+  end
+  private :hunt_args
 
   def assert_that_barb_combos_is_deprecated(settings)
     return unless settings.use_barb_combos
