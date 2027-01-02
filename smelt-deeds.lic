@@ -556,6 +556,7 @@ class SmeltDeeds
     material = @args[:material]
     @args[:error] ||= "Could not read #{material}" if material&.include?(' ') && !metals.include?(material)
     @args[:error] ||= 'refine works only with pack (;smelt-deeds <material> pack refine)' if @args[:refine] && !@args[:pack]
+    @args[:error] ||= 'merge and pack are separate modes; use one' if @args[:merge] && @args[:pack]
     return unless @args[:error]
 
     echo self.class.usage

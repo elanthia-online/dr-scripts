@@ -90,6 +90,12 @@ RSpec.describe SmeltDeeds do
       expect(displayed_messages).to include('refine works only with pack (;smelt-deeds <material> pack refine). Stopping.')
     end
 
+    # merge ran first and ignored pack (and refine) without a word.
+    it 'stops on merge with pack instead of merging the plain way' do
+      run_with(%w[damite merge pack refine])
+      expect(displayed_messages).to include('merge and pack are separate modes; use one. Stopping.')
+    end
+
     it 'takes refine with pack' do
       expect { SmeltDeeds.new(%w[damite pack refine]).send(:check_args) }.not_to raise_error
     end
