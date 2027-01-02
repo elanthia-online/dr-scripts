@@ -4559,11 +4559,12 @@ class SpellProcess
 
     # The spell is gone, or (on the target-dead line) still prepared but no
     # longer waited on: combat-trainer abandons it and prepares the next spell
-    # either way. The target-dead line is the game's reply to a cast, after
-    # which lich-5's cast? has released the spell; check_current drops such a
-    # spell before casting when it can see the creature is dead. The
-    # target-dead line keeps its own flag so that a later change can keep the
-    # still-prepared spell instead; that change must then leave casting set.
+    # either way. The target-dead line is the game's reply to a cast. A cast
+    # that keeps the spell (#cast_keeping_target_dead_spell, on a lich-5 whose
+    # cast? takes keep_on_target_dead) clears this flag itself and moves the
+    # pattern, leaving casting set; a flag still set here came from a cast
+    # lich-5's cast? then released. check_current drops such a spell before
+    # casting when it can see the creature is dead.
     if Flags['ct-spelllost'] || Flags['ct-spell-target-dead']
       abandon_spell(game_state)
       Flags.reset('ct-spelllost')
@@ -4979,18 +4980,26 @@ class SpellProcess
   # settings) is left as it is, and so is any cast when no live creature was
   # read for the pattern: the game then casts at the pattern as before.
   #
-  # @param barrage [Boolean] whether @custom_cast is the BARRAGE command
+  # The BARRAGE command is passed in for this one cast rather than stored in
+  # @custom_cast: a cast that keeps the spell (#cast_spell) is sent again on
+  # a later tick, when barrage may no longer be possible, and the stored
+  # cast (a spell's own 'cast' setting) must still be there for it.
+  #
+  # @param barrage_command [String, nil] 'barrage <verb>' for a Warrior Mage
+  #   barrage; nil for any other cast
   # @return [String, nil] the command for DRCA.cast?; nil for a plain CAST
   #   with no creature id
   # @example
-  #   cast_command(false) # => "cast #45813252" for a plain cast at a live moth
-  def cast_command(barrage)
-    return @custom_cast unless @custom_cast.nil? || barrage
+  #   cast_command # => "cast #45813252" for a plain cast at a live moth
+  #   cast_command('barrage jab') # => "barrage jab #45813252"
+  def cast_command(barrage_command = nil)
+    return @custom_cast if barrage_command.nil? && !@custom_cast.nil?
 
+    command = barrage_command || @custom_cast
     target_id = pattern_target_live_id
-    return @custom_cast unless target_id
+    return command unless target_id
 
-    CTTargets.command_at(@custom_cast || 'cast', target_id)
+    CTTargets.command_at(command || 'cast', target_id)
   end
 
   # Moves the prepared spell's target pattern off a creature it must not be
@@ -5022,6 +5031,8 @@ class SpellProcess
   # @param game_state [GameState] the shared combat state (is_offense_allowed?)
   # @param reason [Symbol] why the pattern creature is unusable, a key of
   #   PATTERN_TARGET_UNUSABLE
+  # @param skip_ids [Array<Integer>] creature ids not to move the pattern to,
+  #   e.g. the one a cast just met dead before the registry marks it so
   # @return [Boolean] true when TARGET #<id> was sent: the spell stays
   #   prepared unless the game answered that none is
   #   (RETARGET_NO_SPELL_REPLY), and then ct-spelllost abandons it on the
@@ -5029,11 +5040,11 @@ class SpellProcess
   # @note Sends up to CTTargets::RETARGET_LIMIT game commands (TARGET #<id>),
   #   another only after an answer that the creature is dead or gone; each
   #   waits up to RETARGET_REPLY_TIMEOUT seconds for its reply.
-  def retarget_pattern(game_state, reason)
+  def retarget_pattern(game_state, reason, skip_ids: [])
     return false if @pattern_retargets.to_i >= PATTERN_RETARGET_LIMIT
     return false unless game_state.is_offense_allowed? || @prepared_spell&.[]('harmless')
 
-    target, reply = CTTargets.at_live(@ignored_npcs, 'target', noun: @prepared_spell&.[]('target_enemy')) do |creature|
+    target, reply = CTTargets.at_live(@ignored_npcs, 'target', skip_ids, noun: @prepared_spell&.[]('target_enemy')) do |creature|
       Flags.reset('ct-spellcast')
       @pattern_moved_at = Time.now
       DRC.bput(CTTargets.command_at('target', creature.id), { 'timeout' => RETARGET_REPLY_TIMEOUT }, *RETARGET_REPLIES)
@@ -5102,12 +5113,13 @@ class SpellProcess
   # otherwise release it. Lich versions whose cast? has no
   # keep_on_target_dead keyword release it as before, and nothing is kept.
   #
-  # @param barrage [Boolean] whether the cast is a Warrior Mage barrage
+  # @param barrage_command [String, nil] 'barrage <verb>' for a Warrior Mage
+  #   barrage; nil for any other cast (see #cast_command)
   # @return [Array(Boolean, Boolean)] what DRCA.cast? returned, and whether
   #   the spell is still prepared after the target-dead line
   # @note Sends game commands (the cast, and whatever DRCA.cast? sends).
-  def cast_keeping_target_dead_spell(barrage)
-    command = cast_command(barrage)
+  def cast_keeping_target_dead_spell(barrage_command = nil)
+    command = cast_command(barrage_command)
     return [DRCA.cast?(command, @symbiosis, @before, @after), false] unless cast_keeps_target_dead_spell?
 
     Flags.reset('ct-spell-target-dead')
@@ -5192,16 +5204,24 @@ class SpellProcess
 
     # Warrior Mage's "elemental barrage" attack
     barrage = @prep == 'target' && @barrage && game_state.can_use_barrage_attack?
-    @custom_cast = "barrage #{barrage_verb(game_state)}" if barrage
+    barrage_command = "barrage #{barrage_verb(game_state)}" if barrage
 
     if game_state.is_offense_allowed? || @prepared_spell['harmless']
       snapshot = DRSkill.getxp(@skill)
-      success, kept = cast_keeping_target_dead_spell(barrage)
+      success, kept = cast_keeping_target_dead_spell(barrage_command)
       if kept
         # The cast met a creature that had died: the spell is still prepared.
-        # Its pattern moves to another creature and it is cast there on a
-        # later tick; with none to move to, it is released here.
-        return if retarget_pattern(game_state, :dead)
+        # Its pattern moves to another creature (never back to the one the
+        # game just said is dead, which the registry may not know yet) and it
+        # is cast there on a later tick; with none to move to, it is released
+        # here. A sorcery cast put the weapon away: it comes back out now, so
+        # the turns until the moved pattern forms, or a loss of the spell, do
+        # not run without it. casting_sorcery stays set, so the next cast puts
+        # it away again.
+        if retarget_pattern(game_state, :dead, skip_ids: [@pattern_target_id].compact)
+          game_state.restore_weapon if game_state.casting_sorcery
+          return
+        end
 
         release_spell_at_pattern_target(:dead)
       elsif (@symbiosis || spell_is_sorcery?(@prepared_spell)) && @use_auto_mana
